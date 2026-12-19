@@ -4755,16 +4755,7 @@ export function apply(
     // still evaluate shadow triggers, attribute writes and journal the event.
     const observational =
       event.kind !== 'fs.change' &&
-      definitionEvents.every(
-        (definitionEvent) =>
-          !activeTriggerKinds.has(definitionEvent.kind) &&
-          !workspaceDefinitions.some(
-            (definition) =>
-              definition.trigger.kind === definitionEvent.kind &&
-              (definition.trigger.condition !== undefined ||
-                definition.trigger.applicability !== undefined),
-          ),
-      )
+      definitionEvents.every((definitionEvent) => !activeTriggerKinds.has(definitionEvent.kind))
     if (observational) {
       if (stopped()) return
       const sessionSeen = seen.get(input.session) ?? new Map<string, number>()
@@ -6669,16 +6660,14 @@ export function apply(
           }
           // The owner's first live event after a load adopts each stranded
           // host-ended review once; another session's event never consumes it.
-          // Adoption runs off the pre-step critical path so a large run store
-          // cannot delay the first model request.
-          void adoptInterruptedReviews(
+          await adoptInterruptedReviews(
             activeWorkspace,
             sessionId,
             payload.agent,
             payload.turn,
             eventRequestedAt,
             payload.signal,
-          ).catch((error: unknown) => publishListenerError(activeWorkspace, error))
+          )
         }
       } catch (error) {
         // A phase cut off by a throw is measured work, not an unfinished step:
@@ -9116,7 +9105,8 @@ export function apply(
    * lock and advanced here, so it never waits for another explicit start; a
    * moved selection ends the attempt without creating a fresh run.
    */
-  const adoptInterruptedReviews = async (
+  const adoptionScans = new Map<string, Promise<void>>()
+  const adoptInterruptedReviews = (
     workspace: string,
     sessionId: string,
     agent: Agent,
@@ -9125,158 +9115,179 @@ export function apply(
     signal: AbortSignal | undefined,
   ): Promise<void> => {
     const aborted = (): boolean => signal?.aborted === true
-    if (aborted()) return
+    if (aborted()) return Promise.resolve()
     const scanKey = `${workspace}\u0000${sessionId}`
-    if (adoptionScannedSessions.has(scanKey)) return
-    // A reload can deliver the first owner event before the startup recovery
-    // ran: recover and load the saved obligations before listing adoption
-    // candidates, so a settle never races an unloaded due row. A recovery
-    // write still owed keeps the scan available for the next owner event.
-    await recoverIfNeeded(workspace).catch(() => undefined)
-    await ensureDueLoaded(workspace).catch(() => undefined)
-    const auth = storedAuth
-    if (auth === undefined) return
-    // Newest first: the round that carries the review is the newest resumable
-    // one, matching the resume matcher's order.
-    const adoptionListing = await listAuthenticatedRunsReporting(workspace, auth).catch(
-      () => undefined,
-    )
-    if (adoptionListing === undefined || !adoptionListing.complete) return
-    const runs = [...adoptionListing.runs].sort(
-      (left, right) => right.createdAt - left.createdAt || right.id.localeCompare(left.id),
-    )
-    if (runs.length === 0) return
-    const definitions = await definitionsFor(workspace)
-    const activeChanges = await activeChangeNames(workspace)
-    const archivedChanges = await archivedChangeNames(workspace)
-    // One winner per unit: the newest resumable round carries the review; an
-    // older interrupted round of the same unit is left for the queue.
-    const adoptedUnits = new Set<string>()
-    // A failed settlement or a recovery write still owed leaves the session
-    // eligible for the next owner event.
-    let incomplete = (failedRecoveries.get(workspace)?.size ?? 0) > 0
-    for (const run of runs) {
-      if (signal?.aborted ?? false) break
-      if (adoptionAttempts.has(run.id)) continue
-      if (run.status !== 'interrupted' || run.reason !== INTERRUPTED_REASON) continue
-      if (run.session !== sessionId) continue
-      const definition = definitions.find((entry) => entry.id === run.definition.id)
-      const step = definition?.steps.find((entry) => entry.executor === 'review')
-      if (definition === undefined || step === undefined) continue
-      // Only a review step that is actually pending is adopted or settled: an
-      // intake interrupted before its review keeps its run and pending step.
-      if (!reviewStepPending(run, definition) || pendingStep(run) !== step.id) continue
-      const changeName = typeof run.context.name === 'string' ? run.context.name : undefined
-      // The close's archived-change rule applies before adoption: a pending
-      // review of an archived change is settled cancelled once, never reopened
-      // for a failed attempt against artifacts that are gone.
-      if (
-        changeName !== undefined &&
-        !activeChanges.has(changeName) &&
-        archivedChanges.has(changeName)
-      ) {
-        let settledOk = false
-        await withRunLock(workspace, run.id, async () => {
-          // A stop during the lock wait must not write: the run stays as it is.
-          if (aborted()) return
-          const current = await readAuthenticatedRun(workspace, run.id, auth).catch(() => undefined)
-          if (current === undefined || current.status !== 'interrupted') return
-          if (aborted()) return
-          const settled = setRunStatus(
-            current,
-            'cancelled',
-            journal.time(),
-            'the change was archived; the review no longer runs',
-          )
-          const published = await writeCommit(workspace, settled, auth, aborted).catch(() => false)
-          if (aborted()) {
-            // A stop that raced the rename restores the interrupted state.
-            if (published) await writeCommit(workspace, current, auth).catch(() => undefined)
-            return
-          }
-          // A rejected write keeps the run interrupted and its keys claimed.
-          if (!published) return
-          // A cancelled run releases every accepted trigger identity, only after
-          // the cancellation actually committed.
-          forgetSettledTriggerKey(seen, settled)
-          settledOk = true
-        }).catch(() => undefined)
-        if (settledOk) adoptionAttempts.add(run.id)
-        else incomplete = true
-        continue
+    if (adoptionScannedSessions.has(scanKey)) return Promise.resolve()
+    const existing = adoptionScans.get(scanKey)
+    if (existing !== undefined) return existing
+    const scan = (async (): Promise<void> => {
+      // A reload can deliver the first owner event before the startup recovery
+      // ran: recover and load the saved obligations before listing adoption
+      // candidates, so a settle never races an unloaded due row. A recovery
+      // write still owed keeps the scan available for the next owner event.
+      await recoverIfNeeded(workspace).catch(() => undefined)
+      await ensureDueLoaded(workspace).catch(() => undefined)
+      const auth = storedAuth
+      if (auth === undefined) return
+      // Newest first: the round that carries the review is the newest resumable
+      // one, matching the resume matcher's order.
+      const adoptionListing = await listAuthenticatedRunsReporting(workspace, auth).catch(
+        () => undefined,
+      )
+      if (adoptionListing === undefined || !adoptionListing.complete) return
+      const runs = [...adoptionListing.runs].sort(
+        (left, right) => right.createdAt - left.createdAt || right.id.localeCompare(left.id),
+      )
+      if (runs.length === 0) {
+        adoptionScannedSessions.add(scanKey)
+        return
       }
-      const unitKey = reviewKeyOfContext(step, run.context)
-      const reservation = unitKey === undefined ? undefined : `${definition.id}\u0000${unitKey}`
-      if (reservation !== undefined && adoptedUnits.has(reservation)) continue
-      const explicit =
-        run.context.explicitReview === true && run.context.explicitReviewConsumed !== true
-      // A session-ended interruption and an automatic round with autostart off
-      // start nothing; only the explicit round may adopt without autostart.
-      if (!explicit && !reviewAutostartAllows(false, config.reviewAutostart)) continue
-      adoptionAttempts.add(run.id)
-      // The adoption inherits the owner event's cancellation: a stop ends the
-      // shared wait instead of parking it behind a slow predecessor.
-      const release = await acquireAdmission(workspace, {
-        session: sessionId,
-        ...(signal === undefined ? {} : { signal }),
-      })
-      try {
+      const definitions = await definitionsFor(workspace)
+      const activeChanges = await activeChangeNames(workspace)
+      const archivedChanges = await archivedChangeNames(workspace)
+      // One winner per unit: the newest resumable round carries the review; an
+      // older interrupted round of the same unit is left for the queue.
+      const adoptedUnits = new Set<string>()
+      // A failed settlement or a recovery write still owed leaves the session
+      // eligible for the next owner event.
+      let incomplete = (failedRecoveries.get(workspace)?.size ?? 0) > 0
+      for (const run of runs) {
         if (signal?.aborted ?? false) break
-        const started = await startOrResumeReview({
-          workspace,
-          sessionId,
-          auth,
-          definition,
-          step,
-          context: run.context,
-          explicit,
-          requestedAt,
+        if (adoptionAttempts.has(run.id)) continue
+        if (run.status !== 'interrupted' || run.reason !== INTERRUPTED_REASON) continue
+        if (run.session !== sessionId) continue
+        const definition = definitions.find((entry) => entry.id === run.definition.id)
+        const step = definition?.steps.find((entry) => entry.executor === 'review')
+        if (definition === undefined || step === undefined) continue
+        // Only a review step that is actually pending is adopted or settled: an
+        // intake interrupted before its review keeps its run and pending step.
+        if (!reviewStepPending(run, definition) || pendingStep(run) !== step.id) continue
+        const changeName = typeof run.context.name === 'string' ? run.context.name : undefined
+        // The close's archived-change rule applies before adoption: a pending
+        // review of an archived change is settled cancelled once, never reopened
+        // for a failed attempt against artifacts that are gone.
+        if (
+          changeName !== undefined &&
+          !activeChanges.has(changeName) &&
+          archivedChanges.has(changeName)
+        ) {
+          let settledOk = false
+          await withRunLock(workspace, run.id, async () => {
+            // A stop during the lock wait must not write: the run stays as it is.
+            if (aborted()) return
+            const current = await readAuthenticatedRun(workspace, run.id, auth).catch(
+              () => undefined,
+            )
+            if (current === undefined || current.status !== 'interrupted') return
+            if (aborted()) return
+            const settled = setRunStatus(
+              current,
+              'cancelled',
+              journal.time(),
+              'the change was archived; the review no longer runs',
+            )
+            const published = await writeCommit(workspace, settled, auth, aborted).catch(
+              () => false,
+            )
+            if (aborted()) {
+              // A stop that raced the rename restores the interrupted state.
+              if (published) await writeCommit(workspace, current, auth).catch(() => undefined)
+              return
+            }
+            // A rejected write keeps the run interrupted and its keys claimed.
+            if (!published) return
+            // A cancelled run releases every accepted trigger identity, only after
+            // the cancellation actually committed.
+            forgetSettledTriggerKey(seen, settled)
+            settledOk = true
+          }).catch(() => undefined)
+          if (settledOk) adoptionAttempts.add(run.id)
+          else incomplete = true
+          continue
+        }
+        const unitKey = reviewKeyOfContext(step, run.context)
+        const reservation = unitKey === undefined ? undefined : `${definition.id}\u0000${unitKey}`
+        if (reservation !== undefined && adoptedUnits.has(reservation)) continue
+        const explicit =
+          run.context.explicitReview === true && run.context.explicitReviewConsumed !== true
+        // A session-ended interruption and an automatic round with autostart off
+        // start nothing; only the explicit round may adopt without autostart.
+        if (!explicit && !reviewAutostartAllows(false, config.reviewAutostart)) continue
+        adoptionAttempts.add(run.id)
+        // The adoption inherits the owner event's cancellation: a stop ends the
+        // shared wait instead of parking it behind a slow predecessor.
+        const release = await acquireAdmission(workspace, {
+          session: sessionId,
           ...(signal === undefined ? {} : { signal }),
-          cancelled: () => signal?.aborted === true,
-          targetId: run.id,
-          adoption: true,
-          runs,
-          historyComplete: true,
-          create: () => {
-            throw new Error('a load-time adoption never creates a fresh run')
-          },
         })
-        // Reserve the unit only after the locked decision confirmed a resumed
-        // run or a live winner: a rejected newer candidate must not suppress an
-        // eligible older run of the same unit.
-        if (started.kind === 'started' || started.kind === 'live') {
-          if (reservation !== undefined) adoptedUnits.add(reservation)
-        }
-        if (started.kind !== 'started') continue
-        reviewStarting.set(started.run.id, started.run)
         try {
-          const legacy = legacySignalState()
-          await advanceRun(
+          if (signal?.aborted ?? false) break
+          const started = await startOrResumeReview({
             workspace,
-            started.run,
-            definition,
-            agent,
+            sessionId,
             auth,
-            legacy.installed,
-            legacy.enabled,
-            turn,
-            undefined,
-            undefined,
-            signal,
-            () => signal?.aborted === true,
-          )
+            definition,
+            step,
+            context: run.context,
+            explicit,
+            requestedAt,
+            ...(signal === undefined ? {} : { signal }),
+            cancelled: () => signal?.aborted === true,
+            targetId: run.id,
+            adoption: true,
+            runs,
+            historyComplete: true,
+            create: () => {
+              throw new Error('a load-time adoption never creates a fresh run')
+            },
+          })
+          // Reserve the unit only after the locked decision confirmed a resumed
+          // run or a live winner: a rejected newer candidate must not suppress an
+          // eligible older run of the same unit.
+          if (started.kind === 'started' || started.kind === 'live') {
+            if (reservation !== undefined) adoptedUnits.add(reservation)
+          }
+          if (started.kind !== 'started') continue
+          reviewStarting.set(started.run.id, started.run)
+          try {
+            const legacy = legacySignalState()
+            await advanceRun(
+              workspace,
+              started.run,
+              definition,
+              agent,
+              auth,
+              legacy.installed,
+              legacy.enabled,
+              turn,
+              undefined,
+              undefined,
+              signal,
+              () => signal?.aborted === true,
+            )
+          } finally {
+            reviewStarting.delete(started.run.id)
+          }
+        } catch (error) {
+          publishListenerError(workspace, error)
         } finally {
-          reviewStarting.delete(started.run.id)
+          await release()
         }
-      } catch (error) {
-        publishListenerError(workspace, error)
-      } finally {
-        await release()
       }
-    }
-    // Mark the session scanned only after every candidate was considered: a
-    // stop mid-scan or a failed settlement leaves the attempt for the next event.
-    if (!aborted() && !incomplete) adoptionScannedSessions.add(scanKey)
+      // Mark the session scanned only after every candidate was considered: a
+      // stop mid-scan or a failed settlement leaves the attempt for the next event.
+      if (!aborted() && !incomplete) adoptionScannedSessions.add(scanKey)
+    })()
+    adoptionScans.set(scanKey, scan)
+    void scan.then(
+      () => {
+        if (adoptionScans.get(scanKey) === scan) adoptionScans.delete(scanKey)
+      },
+      () => {
+        if (adoptionScans.get(scanKey) === scan) adoptionScans.delete(scanKey)
+      },
+    )
+    return scan
   }
   /**
    * The read-time review-step liveness for the status surface: live while the
@@ -12643,7 +12654,7 @@ export function apply(
             exec.name,
             `pre-execute ${exec.name}`,
             triggerRows,
-          )
+          ).catch((error: unknown) => publishListenerError(workspace, error))
         } else {
           if (auth === undefined) {
             try {

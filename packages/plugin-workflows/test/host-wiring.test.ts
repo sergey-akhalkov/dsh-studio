@@ -7823,6 +7823,73 @@ describe('observational event fast lane', () => {
     }
   })
 
+  it('keeps a shadow tool.result definition on the fast lane', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const definition = {
+      v: 1,
+      id: 'shadow-result',
+      name: 'Shadow result',
+      version: 1,
+      trigger: {
+        kind: 'tool.result',
+        match: {},
+        mode: 'shadow',
+        dedupe: 'callId',
+        applicability: 'checkpoint-required',
+      },
+      settings: {
+        allowModelStart: false,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+      },
+      steps: [
+        {
+          id: 'observe',
+          title: 'Observe',
+          executor: 'main',
+          prompt: 'Observe.',
+          evidence: { kind: 'file', path: 'out.md' },
+          next: 'end',
+        },
+      ],
+    }
+    const dispose = registerTestDefinition({
+      source: '@acme/plugin',
+      definitions: [definition],
+      triggers: [],
+    })
+    const host = fakeHost(workspace)
+    try {
+      apply(host.ctx as never)
+      const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+      const release = await acquireFileLock(workspace, 'admission', {
+        timeoutMs: 2_000,
+        pollMs: 5,
+      })
+      try {
+        await host.emit(
+          'tools/result',
+          { agent: host.agent, callId: 'shadow-fast-result', name: 'read', arguments: {} },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+        const file = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+        await withTimeout(
+          waitFor(async () =>
+            (await readFile(file, 'utf8').catch(() => '')).includes('shadow-fast-result'),
+          ),
+          'shadow tool result',
+        )
+      } finally {
+        await release()
+      }
+    } finally {
+      dispose()
+    }
+  })
+
   it('does not read the run store for an unmatched tool result', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
@@ -7878,7 +7945,7 @@ describe('observational event fast lane', () => {
     }
   })
 
-  it('keeps two sessions advancing through pre-step and tool results while admission is held', async () => {
+  it('keeps two sessions advancing through the full tool lifecycle while admission is held', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
@@ -7911,6 +7978,24 @@ describe('observational event fast lane', () => {
               { agent, callId: `fast-${String(index)}`, name: 'read', arguments: {} },
               { isError: false, content: [{ type: 'text', text: 'ok' }] },
             )
+            const decision = await host.emit(
+              'tools/pre-execute',
+              { agent, callId: `fast-next-${String(index)}`, name: 'read', arguments: {} },
+              async () => ({ kind: 'continue' }),
+            )
+            expect(decision).toEqual({ kind: 'continue' })
+            await host.emit(
+              'agent/pre-step',
+              {
+                agent,
+                turn: 1,
+                step: index + 2,
+                messages: [],
+                signal: new AbortController().signal,
+                modelSelection: { provider: 'p', model: 'm' },
+              },
+              async () => ({ kind: 'continue' }),
+            )
           }),
         ),
         'multi-session lifecycle',
@@ -7918,6 +8003,14 @@ describe('observational event fast lane', () => {
     } finally {
       await release()
     }
+    await withTimeout(
+      Promise.all(
+        [host.agent, second].map((agent) =>
+          host.emit('agent/turn-stopping', { agent, turn: 1 }),
+        ),
+      ),
+      'multi-session close',
+    )
   })
 })
 
