@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { writeAtomic } from './approval-store.js'
+import { type Definition, reviewStoreOf } from './definitions.js'
+import { reviewDigest } from './evidence.js'
+import type { MergeConflictIdentity } from './merge-authorization.js'
 import {
   beginPendingPublication,
   completePendingPublicationPath,
@@ -12,10 +16,6 @@ import {
   settlePendingPublication,
   withPendingPublicationJournalLock,
 } from './publication-journal.js'
-import { writeAtomic } from './approval-store.js'
-import { type Definition, reviewStoreOf } from './definitions.js'
-import { reviewDigest } from './evidence.js'
-import type { MergeConflictIdentity } from './merge-authorization.js'
 import {
   beginReviewAttempt,
   type ConcentratedFindingClass,

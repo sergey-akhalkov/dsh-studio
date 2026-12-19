@@ -1,7 +1,7 @@
-import { pendingRollbackBlocks } from './publication-journal.js';
 import { verifyAdoptionEvidence, verifySpecEligibility, verifyWholeSpecRecord } from './adoption.js';
 import { evaluateArchiveGate } from './gates.js';
 import { taskReviewCoverage } from './parity.js';
+import { pendingRollbackBlocks } from './publication-journal.js';
 import { issueAdoptionReceipt, listReceipts } from './receipts.js';
 import { hasTamperedRuns, listAuthenticatedRunsReporting } from './runs.js';
 /** The archive gate's decision with the evidence already read. */

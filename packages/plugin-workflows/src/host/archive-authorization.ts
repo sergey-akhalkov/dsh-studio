@@ -1,9 +1,9 @@
-import { pendingRollbackBlocks } from './publication-journal.js'
 import { verifyAdoptionEvidence, verifySpecEligibility, verifyWholeSpecRecord } from './adoption.js'
 import type { Definition } from './definitions.js'
 import { type ArchiveGateDecision, evaluateArchiveGate } from './gates.js'
 import type { HostAuth } from './host-auth.js'
 import { taskReviewCoverage } from './parity.js'
+import { pendingRollbackBlocks } from './publication-journal.js'
 import { issueAdoptionReceipt, listReceipts } from './receipts.js'
 import { hasTamperedRuns, listAuthenticatedRunsReporting } from './runs.js'
 

@@ -14,6 +14,12 @@ import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
+  pendingApprovalPathsOf,
+  portableApprovalChangeOf,
+  readPendingPublications,
+  stagedApprovalPending,
+} from '../packages/plugin-workflows/src/host/publication-journal.ts'
+import {
   APPROVAL_MARKER_FILE,
   type ApprovalCoverage,
   type ApprovalRecordState,
@@ -30,12 +36,6 @@ import {
   reviewerBindingOf,
   unparseableCheckedLines,
 } from '../packages/plugin-workflows/src/shared/approval.ts'
-import {
-  pendingApprovalPathsOf,
-  portableApprovalChangeOf,
-  readPendingPublications,
-  stagedApprovalPending,
-} from '../packages/plugin-workflows/src/host/publication-journal.ts'
 
 const MANUAL_AUDIT = 'run `pnpm reviews:check --all` manually'
 const ZERO_SHA = /^0+$/
@@ -708,7 +708,10 @@ export async function auditStaged(cwd: string): Promise<AuditResult> {
   const directories = stagedArchives(nameStatus)
   const stagedApprovals = stagedApprovalPaths(nameStatus)
   if (directories.length === 0 && stagedApprovals.length === 0) {
-    return { ok: true, lines: ['review approval: no archived change or portable approval is staged'] }
+    return {
+      ok: true,
+      lines: ['review approval: no archived change or portable approval is staged'],
+    }
   }
   const openspecRoot = findOpenSpecRoot(cwd)
   if (openspecRoot === undefined) {

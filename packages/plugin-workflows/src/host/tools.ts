@@ -640,9 +640,7 @@ async function startDueReviews(host: WorkflowsToolHost, at: number): Promise<str
     suppressed === 0
       ? `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(refused)} refused, ${String(live)} already live`
       : `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(suppressed)} suppressed, ${String(refused)} refused, ${String(live)} already live`
-  const lines = [
-    summary,
-  ]
+  const lines = [summary]
   for (const entry of outcomes.slice(0, MAX_BATCH_UNIT_LINES)) {
     lines.push(batchUnitLine(entry))
   }

@@ -1,12 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { pendingRollbackBlocks } from './publication-journal.js';
 import { CHANGE_NAME } from './command-parse.js';
 import { committedChangeSpecDigest, currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, } from './evidence.js';
 import { commitIdentity, defaultGit, isAncestor, readBlob, resolveCommit, treeBlobs, unmergedPaths, } from './git.js';
 import { readMergeState } from './merge-authorization.js';
 import { bindingAcceptsProvider, reviewerBinding, strictPortableApprovalError } from './parity.js';
 import { localRecordError } from './projection.js';
+import { pendingRollbackBlocks } from './publication-journal.js';
 import { isTerminalReviewError } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { numberedTasks } from './tasks.js';

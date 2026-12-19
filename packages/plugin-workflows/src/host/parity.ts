@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { pendingRollbackBlocks } from './publication-journal.js'
 import {
   type Definition,
   type LegacySignalState,
@@ -27,6 +26,7 @@ import {
   startTagsOf,
   tagNamesLane,
 } from './lanes.js'
+import { pendingRollbackBlocks } from './publication-journal.js'
 import type { ConcentratedClassSummary } from './review.js'
 import {
   type NumberedTaskLine,

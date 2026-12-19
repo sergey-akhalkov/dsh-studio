@@ -1,12 +1,12 @@
 import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { pendingRollbackBlocks } from './publication-journal.js';
 import { CHANGE_NAME } from './command-parse.js';
 import { MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewedDigestError, verifyEvidence, workspaceFilePresence, } from './evidence.js';
 import { automaticMergeOutcome, automaticMergeTree, commitChanges, commitIdentity, defaultGit, firstParentCommits, GitError, isAncestor, readBlob, resolveCommit, treeBlobs, unmergedPaths, } from './git.js';
 import { archivedChangeReadiness, evaluateIntegrationReadiness, } from './integration-readiness.js';
 import { bindingAcceptsProvider, reviewerBinding } from './parity.js';
 import { localRecordError } from './projection.js';
+import { pendingRollbackBlocks } from './publication-journal.js';
 import { concentratedClassSuffix, isTerminalReviewError } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 /**

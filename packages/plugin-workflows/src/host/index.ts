@@ -12,7 +12,6 @@ import type {
 } from '@deepseek-ai/dsh-subagent'
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
-import { readPendingPublications } from './publication-journal.js'
 import { AdmissionLockError, acquireFileLock } from './admission-lock.js'
 import { adoptChange } from './adoption.js'
 import { registerWorkflowRoutes } from './api.js'
@@ -206,6 +205,7 @@ import {
 } from './parity.js'
 import { listenerAfterPhase, listenerBeforePhase, PhaseTrace } from './phases.js'
 import { registerActiveRunsContext } from './prompt.js'
+import { readPendingPublications } from './publication-journal.js'
 import { issueCompletionReceipt, listReceipts } from './receipts.js'
 import { definitionsRegistry, type WorkflowsDefinitionsService } from './registry.js'
 import {

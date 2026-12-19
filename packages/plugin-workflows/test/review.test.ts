@@ -4447,7 +4447,9 @@ describe('stored verdict settlement', () => {
       now: 2_000,
     })
     const reason = blocked.steps.find((entry) => entry.id === 'review')?.reason ?? ''
-    expect(reason).toContain(`(record .dsh/workflows/records/task-review/auth/tasks/${sectionId}.json)`)
+    expect(reason).toContain(
+      `(record .dsh/workflows/records/task-review/auth/tasks/${sectionId}.json)`,
+    )
     expect(reason).not.toContain('workflows(action: "start"')
   })
 
@@ -5469,7 +5471,7 @@ describe('review prompt guidance', () => {
 
 describe('mixed findings guidance', () => {
   const guidance =
-  'repair reproduced P0 blockers, defer P1 observations in local review records, and re-review after the reviewed inputs change'
+    'repair reproduced P0 blockers, defer P1 observations in local review records, and re-review after the reviewed inputs change'
 
   async function checkedTask(): Promise<{
     root: string
