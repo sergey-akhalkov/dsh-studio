@@ -127,6 +127,7 @@ import {
 import {
   defaultGit,
   implementationFingerprint,
+  invalidateWorktreeDigest,
   resolveCommit,
   unmergedPaths,
   worktreeDigest,
@@ -487,6 +488,7 @@ export function definitionEventsOf(
           ]
     case 'fs.change': {
       const path = event.subject
+      invalidateWorktreeDigest(workspace, [path])
       // The path is carried raw; a trigger's `{name}` path segment captures the
       // change name, so the engine keeps no product path regex here.
       const events: DefinitionEvent[] = [
