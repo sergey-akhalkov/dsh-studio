@@ -121,6 +121,13 @@ export interface DueReviewStart {
   }
   /** A live or waiting review already covers the unit: report it, never start it. */
   readonly live?: boolean
+  /**
+   * A current blocking settlement suppresses ordinary dispatch: the batch
+   * reports it with its stored disposition and never starts a reviewer.
+   */
+  readonly disposition?: 'needs_repair' | 'review_error'
+  /** Bounded stored-verdict detail (verdict, digest, finding count). */
+  readonly detail?: string
 }
 
 export interface WorkflowsToolHost {
@@ -512,11 +519,12 @@ function batchLine(text: string, max = MAX_BATCH_LINE_CHARS): string {
 }
 
 interface BatchOutcome {
-  readonly outcome: 'started' | 'live' | 'refused'
+  readonly outcome: 'started' | 'live' | 'refused' | 'suppressed'
   readonly change: string
   readonly definition: string
   readonly unit: string
   readonly reason?: string
+  readonly disposition?: 'needs_repair' | 'review_error'
 }
 
 /**
@@ -524,8 +532,16 @@ interface BatchOutcome {
  * reason never clips away the definition, the unit, or the outcome.
  */
 function batchUnitLine(entry: BatchOutcome): string {
-  const reason = clipField(entry.reason ?? 'no reason', MAX_BATCH_REASON_CHARS)
-  const tail = entry.outcome === 'refused' ? `: refused (${reason})` : `: ${entry.outcome}`
+  const reason = clipField(
+    entry.reason ?? 'no reason',
+    entry.outcome === 'suppressed' ? 110 : MAX_BATCH_REASON_CHARS,
+  )
+  const tail =
+    entry.outcome === 'refused'
+      ? `: refused (${reason})`
+      : entry.outcome === 'suppressed'
+        ? `: suppressed (${entry.disposition ?? 'blocked'}: ${reason})`
+        : `: ${entry.outcome}`
   const head = `- ${clipField(entry.change, MAX_BATCH_CHANGE_CHARS)} ${clipField(entry.definition, 24)} ${clipField(entry.unit, MAX_BATCH_UNIT_CHARS)}`
   return batchLine(`${head}${tail}`)
 }
@@ -547,6 +563,14 @@ async function startDueReviews(host: WorkflowsToolHost, at: number): Promise<str
   })
   const issued = due.map(async (unit): Promise<BatchOutcome> => {
     if (unit.live === true) return { ...fields(unit), outcome: 'live' }
+    if (unit.disposition !== undefined) {
+      return {
+        ...fields(unit),
+        outcome: 'suppressed',
+        disposition: unit.disposition,
+        ...(unit.detail === undefined ? {} : { reason: unit.detail }),
+      }
+    }
     const definition = host.definitions.find((entry) => entry.id === unit.definition)
     if (definition === undefined) {
       return {
@@ -610,8 +634,9 @@ async function startDueReviews(host: WorkflowsToolHost, at: number): Promise<str
   )
   const started = outcomes.filter((entry) => entry.outcome === 'started').length
   const live = outcomes.filter((entry) => entry.outcome === 'live').length
+  const suppressed = outcomes.filter((entry) => entry.outcome === 'suppressed').length
   const lines = [
-    `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(outcomes.length - started - live)} refused, ${String(live)} already live`,
+    `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(suppressed)} suppressed, ${String(outcomes.length - started - live - suppressed)} refused, ${String(live)} already live`,
   ]
   for (const entry of outcomes.slice(0, MAX_BATCH_UNIT_LINES)) {
     lines.push(batchUnitLine(entry))

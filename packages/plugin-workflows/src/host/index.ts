@@ -16531,13 +16531,6 @@ export function apply(
         )
         const starts: DueReviewStart[] = []
         for (const row of rows) {
-          // A settled unit is history; a live or waiting one is selected only to
-          // be reported, never to start a second reviewer.
-          if (uncoveredDueReviews([row], [], feed.settled).length === 0) continue
-          if (row.unit === 'integration') {
-            const readiness = await integrationReadinessOf(workspace, row.change)
-            if (!readiness.ready) continue
-          }
           let selector: { readonly task?: string; readonly section?: string } | undefined = {}
           if (row.unit === 'tasks') {
             const key = row.unitKey ?? ''
@@ -16548,12 +16541,38 @@ export function apply(
                 : undefined
             if (selector === undefined) continue
           }
+          const label = row.unit === 'tasks' ? (row.label ?? row.unitKey ?? row.unit) : row.unit
+          const live = uncoveredDueReviews([row], feed.live, []).length === 0
+          const settledEntry = feed.settled.find((entry) => settledReviewCovers(entry, row))
+          // A live review is reported as live. A current PASS is not due; a
+          // current blocking verdict is reported with its stored disposition
+          // instead of being silently skipped or started.
+          if (settledEntry !== undefined && !live) {
+            if (settledEntry.verdict === 'FINDINGS' || settledEntry.verdict === 'ERROR') {
+              const digest = settledEntry.digest ?? settledEntry.scopeDigest ?? row.digest ?? ''
+              const detail = `${settledEntry.verdict}${settledEntry.failureClass === undefined ? '' : ` (${settledEntry.failureClass})`} at digest ${digest.slice(0, 12)}…; findings ${String(settledEntry.findings)}`
+              starts.push({
+                definition: row.definition,
+                change: row.change,
+                unit: label,
+                selection: { change: row.change, ...selector },
+                disposition:
+                  settledEntry.verdict === 'FINDINGS' ? 'needs_repair' : 'review_error',
+                detail,
+              })
+            }
+            continue
+          }
+          if (row.unit === 'integration') {
+            const readiness = await integrationReadinessOf(workspace, row.change)
+            if (!readiness.ready) continue
+          }
           starts.push({
             definition: row.definition,
             change: row.change,
-            unit: row.unit === 'tasks' ? (row.label ?? row.unitKey ?? row.unit) : row.unit,
+            unit: label,
             selection: { change: row.change, ...selector },
-            ...(uncoveredDueReviews([row], feed.live, []).length === 0 ? { live: true } : {}),
+            ...(live ? { live: true } : {}),
           })
         }
         const phaseOf = (definitionId: string): string => {
