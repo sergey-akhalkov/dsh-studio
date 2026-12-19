@@ -937,12 +937,25 @@ describe('continuous execution Host integration', () => {
       },
       async () => ({ kind: 'continue' }),
     )
-    const envelope = await signedState(workspace)
-    const state = envelope.state as {
+    type IntegrationState = {
       pendingIntakes?: Record<string, unknown>
       executions: Record<string, { outcomes: Array<{ id: string }> }>
       authorizations: Record<string, { scopeKind: string; allowedPaths: Record<string, string[]> }>
     }
+    let state: IntegrationState | undefined
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      try {
+        const candidate = (await signedState(workspace)).state as IntegrationState
+        if (Object.keys(candidate.authorizations).length > 0) {
+          state = candidate
+          break
+        }
+      } catch {
+        // The background owner observation is still persisting its first state.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    if (state === undefined) throw new Error('owner observation state did not become available')
     expect(state.pendingIntakes ?? {}).toEqual({})
     const authorization = Object.values(state.authorizations)[0]
     expect(authorization?.scopeKind).toBe('changes')

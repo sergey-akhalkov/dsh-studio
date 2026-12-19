@@ -6288,7 +6288,7 @@ export function apply(
           const activeWorkspace = workspace
           const sessionId = String(session.id)
           // Close the previous step's pairs before this one starts measuring.
-          await flushStepPhases(activeWorkspace, sessionId)
+          flushStepPhases(activeWorkspace, sessionId)
           trace = beginStepPhases(sessionId, payload.turn, payload.step)
           beforeOperation = trace.begin(listenerBeforePhase('agent/pre-step'))
           const previousTurn = turns.get(sessionId)
@@ -6307,7 +6307,7 @@ export function apply(
               const recoveryKey = `${activeWorkspace}\u0000${sessionId}`
               if (!executionRecoveryChecked.has(recoveryKey)) {
                 executionRecoveryChecked.add(recoveryKey)
-                await observe(
+                void observe(
                   executionService
                     .recordRecovery(activeWorkspace, sessionId)
                     .catch(() => undefined),
@@ -6376,13 +6376,12 @@ export function apply(
                   trackOwnerEvent(activeWorkspace, sessionId, eventId, ownerWrite)
                   ownerWrites.push(ownerWrite)
                 }
-                if (ownerWrites.length > 0) await awaitBriefly(Promise.all(ownerWrites))
                 if (
                   latestGoalChange !== undefined &&
                   executionGoalMilestoneSeen.get(sessionId) !== latestGoalChange
                 ) {
                   executionGoalMilestoneSeen.set(sessionId, latestGoalChange)
-                  await observe(
+                  void observe(
                     executionService
                       .recordSessionMilestone(
                         activeWorkspace,
@@ -6471,7 +6470,7 @@ export function apply(
           void recorder.catch((error: unknown) => publishListenerError(activeWorkspace, error))
           if (payload.signal?.aborted === true) {
             if (executionService.enabled) {
-              await executionService
+              void executionService
                 .stopSession(activeWorkspace, sessionId, 'owner_stop')
                 .catch(() => undefined)
             }
