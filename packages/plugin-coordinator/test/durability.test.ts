@@ -2,7 +2,14 @@ import { describe, expect, it } from 'vitest'
 import { boardDomainName } from '../src/host/board.ts'
 import { deliveryNoticeId } from '../src/host/notices.ts'
 import type { Harness } from './host-harness.ts'
-import { createHarness, FakeAgent, FakeStorageDomain, START, WORKSPACE } from './host-harness.ts'
+import {
+  createHarness,
+  FakeAgent,
+  FakeStorageDomain,
+  OTHER_WORKSPACE,
+  START,
+  WORKSPACE,
+} from './host-harness.ts'
 
 /**
  * The close races and recovery: one topic closes once under the workspace lock,
@@ -724,4 +731,86 @@ describe('durable outcome delivery', () => {
     expect(harness.board.delivery(topic2, 'root-b')?.deliveredAt).toBeDefined()
     expect(b.injections).toHaveLength(1)
   })
+
+  for (const mode of ['before-evaluate', 'during-publication'] as const) {
+    it(`repairs an interrupted prior publication before a moved manager closes its topics (${mode})`, async () => {
+      const harness = await createHarness()
+      const a = harness.root('root-a', { status: 'running' })
+      const b = harness.root('root-b', { status: 'running' })
+      harness.storage.failPutOnce('claims')
+      await expect(harness.escalate(a, 'Who builds the parser?', 'parser')).rejects.toThrow(
+        'interrupted',
+      )
+      const interrupted = harness.board
+        .topics(WORKSPACE)
+        .find((entry) => entry.question === 'Who builds the parser?')
+      if (interrupted === undefined) throw new Error('the interrupted topic was not recorded')
+      expect(interrupted.status).toBe('open')
+      expect(harness.board.claim(WORKSPACE, 'parser')).toBeUndefined()
+      expect(
+        harness.board.messagesFor(interrupted.id).filter((message) => message.kind === 'question'),
+      ).toHaveLength(0)
+      const managerId = harness.board.currentManager(WORKSPACE)?.sessionId ?? ''
+      expect(managerId).not.toBe('')
+
+      let second: Awaited<ReturnType<typeof harness.escalate>>
+      if (mode === 'before-evaluate') {
+        harness.workingDirectory.set(managerId, OTHER_WORKSPACE)
+        second = await harness.escalate(b, 'Who reviews the build?', 'build')
+      } else {
+        const gate = harness.storage.pausePutOnce('topics')
+        const pending = harness.escalate(b, 'Who reviews the build?', 'build')
+        await gate.reached
+        harness.workingDirectory.set(managerId, OTHER_WORKSPACE)
+        gate.release()
+        second = await pending
+      }
+      expect(second.kind).toBe('escalated')
+      expect(second.coordinator).not.toBe(managerId)
+      expect(harness.board.managerOf(managerId)?.status).toBe('retired')
+      expect(harness.board.topic(interrupted.id)).toMatchObject({
+        status: 'closed',
+        reason: 'unavailable',
+      })
+      expect(harness.board.claim(WORKSPACE, 'parser')?.claims.map((entry) => entry.root)).toEqual([
+        'root-a',
+      ])
+      expect(
+        harness.board.messagesFor(interrupted.id).filter((message) => message.kind === 'question'),
+      ).toHaveLength(1)
+      expect(harness.board.messagesFor(interrupted.id).map((message) => message.kind)).toEqual([
+        'question',
+        'outcome',
+      ])
+      expect(
+        harness.board.decisions().filter((entry) => entry.topicId === interrupted.id),
+      ).toHaveLength(1)
+
+      const restarted = await harness.restart(START + 1000)
+      expect(restarted.board.claim(WORKSPACE, 'parser')?.claims.map((entry) => entry.root)).toEqual(
+        ['root-a'],
+      )
+      expect(
+        restarted.board
+          .messagesFor(interrupted.id)
+          .filter((message) => message.kind === 'question'),
+      ).toHaveLength(1)
+      expect(restarted.board.topic(interrupted.id)).toMatchObject({
+        status: 'closed',
+        reason: 'unavailable',
+      })
+      await restarted.coordinator.evaluate()
+      expect(
+        restarted.board
+          .messagesFor(interrupted.id)
+          .filter((message) => message.kind === 'question'),
+      ).toHaveLength(1)
+      expect(
+        restarted.board.decisions().filter((entry) => entry.topicId === interrupted.id),
+      ).toHaveLength(1)
+      expect(restarted.board.claim(WORKSPACE, 'parser')?.claims.map((entry) => entry.root)).toEqual(
+        ['root-a'],
+      )
+    })
+  }
 })

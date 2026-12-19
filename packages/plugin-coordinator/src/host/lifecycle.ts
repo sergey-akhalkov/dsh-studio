@@ -1123,6 +1123,9 @@ export class Coordinator {
   ): Promise<void> {
     for (const topic of this.#deps.board.openTopics(manager.workspace)) {
       if (topic.id === excludeTopicId) continue
+      // Finish any interrupted publication before closing, so the claim,
+      // generation roots, and question message survive the coordinator change.
+      await this.#repairTopic(topic)
       await this.#closeTopicLocked(topic.id, { kind: 'fallback', reason })
     }
   }
