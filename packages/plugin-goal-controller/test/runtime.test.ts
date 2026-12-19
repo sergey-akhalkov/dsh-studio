@@ -1,8 +1,10 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { GoalView } from '@deepseek-ai/dsh-goal'
 import { describe, expect, it } from 'vitest'
 import {
+  type Config,
   coldSessionHasUnfinishedGoal,
   createRecord,
   DEFAULT_CONFIG,
@@ -10,7 +12,6 @@ import {
   detectOwnerStop,
   type ExecutionRecord,
   GoalControllerRuntime,
-  type GoalView,
   inspectAttempt,
   inspectProgress,
   MemoryRecordStore,
@@ -47,7 +48,7 @@ interface FakeAgent {
   cancel(cause: unknown, options?: unknown): void
 }
 
-function createGoal(overrides: Partial<GoalView> = {}): GoalView {
+function createGoal(overrides: Partial<Omit<GoalView, 'id'>> & { id?: string } = {}): GoalView {
   return {
     id: 'goal-1',
     revision: 1,
@@ -59,7 +60,7 @@ function createGoal(overrides: Partial<GoalView> = {}): GoalView {
     updatedAt: T0 - 10,
     activation: 'armed',
     ...overrides,
-  }
+  } as GoalView
 }
 
 function makeAgent(id = 'session-1', status: 'idle' | 'running' = 'idle'): FakeAgent {
@@ -165,15 +166,20 @@ function createHarness(
   const runtime = new GoalControllerRuntime(
     {
       agents: {
-        get: (id) => (id === agent.id ? (agent as never) : undefined),
+        get: (id: string) => (id === agent.id ? (agent as never) : undefined),
         list: () => [agent as never],
-        withoutInitiator: (task) => task(),
+        withoutInitiator: (task: () => unknown) => task(),
       },
       goals: goals as never,
       sessions: { flush: async () => true },
       logger: { warn: (message: string) => warnings.push(message) },
     } as never,
-    { ...DEFAULT_CONFIG, reconcileIntervalMs: 1000, ...options.config },
+    {
+      ...DEFAULT_CONFIG,
+      retryDelaysMs: [...DEFAULT_CONFIG.retryDelaysMs],
+      reconcileIntervalMs: 1000,
+      ...options.config,
+    } as Config,
     {
       store: spyStore,
       now: clock,
@@ -869,9 +875,9 @@ describe('GoalControllerRuntime recovery and cold discovery', () => {
     h.runtime = new GoalControllerRuntime(
       {
         agents: {
-          get: (id) => (liveAgent?.id === id ? (liveAgent as never) : undefined),
+          get: (id: string) => (liveAgent?.id === id ? (liveAgent as never) : undefined),
           list: () => [],
-          withoutInitiator: (task) => task(),
+          withoutInitiator: (task: () => unknown) => task(),
         },
         goals: {
           get: () => createGoal({ id: 'cold-goal' }),
@@ -884,7 +890,7 @@ describe('GoalControllerRuntime recovery and cold discovery', () => {
         sessions: { flush: async () => true },
         logger: { warn: (message: string) => h.warnings.push(message) },
       } as never,
-      { ...DEFAULT_CONFIG },
+      { ...DEFAULT_CONFIG, retryDelaysMs: [...DEFAULT_CONFIG.retryDelaysMs] },
       {
         store: new MemoryRecordStore(),
         now: () => T0,

@@ -1082,7 +1082,7 @@ describe('owner-only blockers', () => {
     expect(cleared.startAttempt).toBe(false)
     const resumed = decide({
       goal: goal({ revision: 3 }),
-      previous: { ...cleared.record, revision: 2 },
+      previous: { ...(cleared.record as ExecutionRecord), revision: 2 },
       event: { kind: 'reconcile' },
       options: options(T0 + 201),
     })
@@ -1199,7 +1199,7 @@ describe('technical round ceiling', () => {
     })
     const resumed = decide({
       goal: afterCap,
-      previous: { ...result.record, revision: 3 },
+      previous: { ...(result.record as ExecutionRecord), revision: 3 },
       event: { kind: 'reconcile' },
       options: options(T0 + 1),
     })

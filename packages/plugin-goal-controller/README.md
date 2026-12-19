@@ -66,4 +66,6 @@ Checkpoint self-claims, stale revisions, failed artifacts, and malformed,
 unavailable, quota-exhausted, or timed-out verification never complete a goal.
 The isolated real-Host acceptance suite is
 `scripts/goal-controller-acceptance.ts`; results are recorded in the change's
-`feasibility.md`.
+`feasibility.md`. Its owner-only login/MFA scenario is synthetic/local per the
+2026-12-18 owner decision: a local owner approval marker resolves the validated
+blocker without an external credential or MFA service.

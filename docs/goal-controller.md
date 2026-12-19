@@ -112,8 +112,9 @@ Known limits:
 - Only mechanical evidence has a built-in verifier. A deployment needing
   semantic assessment must provide the optional `goalControllerVerifier`
   service; without it, `check`/`assessment`/`checkpoint` claims cannot complete.
-- Real owner-only login/MFA resolution cannot be exercised without an external
-  owner action; the isolated suite exercises structured blocker validation and
-  automatic resume with a simulated dependency-cleared notification.
+- The owner-only login/MFA acceptance is synthetic/local per the 2026-12-18
+  owner decision: a structured blocker is validated, a local owner approval
+  marker resolves the dependency, and the controller resumes automatically
+  without an external credential or MFA service.
 - The installed Desktop runtime observed on this machine is 0.3.0-rc.3, outside
   the repository's supported `enginesDsh` range, and was not used for the probes.

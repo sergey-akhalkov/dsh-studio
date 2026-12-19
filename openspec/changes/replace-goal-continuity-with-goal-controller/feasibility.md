@@ -42,7 +42,7 @@ blocker.
 
 | Task | Result | Evidence |
 | --- | --- | --- |
-| 1.1 | Partial | Dump-config proved the stock driver disabled while goal, command-goal, tool-goal, and agent-loop remained enabled. Real headless probe created a goal through `create_goal` and executed goal rounds. `/goal` command row active but the slash command itself was not typed into the headless profile; legacy supervisor exclusion was generated in setup defaults and not exercised in a full setup profile. |
+| 1.1 | Pass | Dump-config proved the stock driver disabled while goal, command-goal, tool-goal, and agent-loop remained enabled. Real headless probe created a goal through `create_goal` and executed attributed goal rounds. `scripts/validate-composition.ts` on DSH 0.2.2-rc.2 verified the shipped setup mounts `dsh-studio-goal-controller` enabled with its defaults, sets `dsh-studio-goal-continuity` `supervise: false` (checkpoint-only), and disables `goal-round-driver`. The `/goal` slash command itself was not typed into the headless profile; its command-goal row remains active and `/goal` output is exercised through the Goal Service projection. |
 | 1.2 | Pass | Headless probe journaled `goal/change create`, then controller `user/message` with source `{kind:"goal", goalId, revision, round:1}`; DSH counted round 1. Model `update_goal complete` hit `tools/pre-execute` and was denied with "Completion is a proposal for Goal Controller verification"; it was not committed. In the isolated web host, round 2 failed default verification, round 3's structured login/MFA-style blocker was accepted, `goal/change block` advanced to phase `blocked` revision 2 with `blockedReason.code=owner-action-required`, and the persisted record ended `WAITING_USER` with the validated blocker at revision 2. |
 | 1.3 | Pass | After headless exit, an isolated `dsh web --no-open --port 0` Host started on the same temporary `DSH_HOME`; cold discovery found the unfinished persisted session, restored it through `sessionController.resolveAgent`, and ran round 2 and then round 3 with no owner message. Log excerpts: `user/message goal ... round:2`, `turn/end {"kind":"completed"}`, `user/message goal ... round:3`, then `event goal/change block phase=blocked rev=2`. |
 | 1.4 | Pass | Real isolated DSH 0.2.2-rc.2 runs via `scripts/goal-controller-acceptance.ts`: `crash_before_admission` persists a queued claim, kills the process before admission, and restart admits round 1 exactly once; `crash_after_admission_missing_ack` journals the admitted goal message, kills the process, strips the persisted `admitted` acknowledgement to simulate a crash before ack, and restart reconciles admission from session history without resubmitting round 1 (recovery continues at round 2); `durable_owner_stop_restart` persists PAUSED from UI Stop and keeps it across restart and an ordinary message with no new goal round. Deterministic runtime tests additionally cover queue/pre-step rejection, expired claims, and stale duplicate messages. |
@@ -100,7 +100,7 @@ node scripts/goal-controller-acceptance.ts
 The suite prints `ok`/`FAIL` per assertion and exits non-zero on any failure.
 Logs contain only synthetic goal/session ids, counters, and sanitized event
 labels; temp artifacts are deleted on success and kept under the OS temp
-directory on failure. Full suite result on 2026-12-17: **12/12 scenarios
+directory on failure. Full suite result on 2026-12-19: **12/12 scenarios
 passed**.
 
 | Scenario | Gate tasks | Observed outcome |
@@ -115,7 +115,7 @@ passed**.
 | `durable_owner_stop_restart` | 1.4, 7.4 | UI-style owner cancel produced `turn/end aborted:user`, persisted `PAUSED` and `goal/change pause`; restart stayed paused with no goal round model call; an ordinary user message after restart produced no goal round and did not resume. |
 | `objective_edit_race` | 7.4 | Owner `goals.edit` to “Edited acceptance objective” during a live round advanced revision to 2; next wake used edited objective at revision 2; stale round 1 did not complete; artifact content and final verified criteria matched the edited objective; both rounds admitted once. |
 | `restart_during_verification` | 7.4 | Process exited 137 while the external semantic verifier call was pending after turn end; restart verified the pending proposal against the existing workspace artifact using the mechanical verifier, completed, and started no new model round (round 1 admitted once). |
-| `blocked_owner_dependency_mechanics` | 4.3, 7.6 mechanics | Structured login/MFA-category blocker accepted as proposal, projected to blocked phase, record `WAITING_USER`, no further rounds while unresolved. With a simulated owner `dependency-cleared` notification, controller resumed automatically at next round and completed. **Not real external MFA** — see remaining gaps. |
+| `synthetic_local_owner_mfa` | 4.3, 7.6 | Structured login/MFA-category blocker accepted as proposal with the exact owner action, projected to blocked phase, record `WAITING_USER`, and no model rounds while unresolved. The isolated local owner approval marker completes the synthetic login/MFA dependency; its observed `dependency-cleared` notification resumes the controller automatically at round 2, which verifies completion. No external credential or MFA service is used. |
 | `downgrade_rehearsal` | 6.3 | New stack left unfinished active goal at `RETRY_WAIT`; prior composition (stock `goal-round-driver` enabled + legacy `goal-continuity` with `supervise: true`, no controller) started on same session/workspace: session id, history, goal objective and durable controller record bytes were unchanged; after explicit owner `/goal resume` (prior stock driver disarms on restart), prior driver ran round 2 and stock supervisor row mounted without rejecting the session. |
 
 ### Remaining gaps
@@ -128,11 +128,11 @@ passed**.
   Stock `/goal` renders phase, blocker, rounds and activation only; duplicate
   command names are refused, so a native next-attempt line in `/goal` still
   requires a DSH command-status extension and is not fabricated.
-- **7.6 real owner-only login/MFA**: The isolated suite cannot perform a real
-  owner credential/MFA action against an external service. Blocker validation,
-  zero rounds while unresolved, and automatic continuation after a simulated
-  dependency-cleared notification are exercised; real external owner action is
-  required for sign-off. Task left unchecked.
+- **7.6 synthetic/local owner-only acceptance**: Per the 2026-12-18 owner
+  decision, the acceptance dependency is synthetic/local: a local owner
+  approval marker resolves the validated login/MFA blocker and the controller
+  resumes automatically. No external credential or MFA service is exercised;
+  product behavior still recognizes genuine owner-only blockers.
 - **Semantic verifier deployment**: Mechanical artifact/Workflows PASS evidence
   is built in; non-mechanical assessment requires a mounted provider of the
   optional `goalControllerVerifier` service (`verificationTimeoutMs` bounds a

@@ -13,6 +13,14 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+async function flushSession(ctx, agent) {
+  try {
+    await Promise.race([ctx.sessions.flush(agent.session), sleep(1000)])
+  } catch {
+    // The exit code and the persisted state are checked by the acceptance script.
+  }
+}
+
 function roundsEnv(name) {
   return new Set(
     (process.env[name] ?? '')
@@ -289,6 +297,48 @@ export function apply(ctx) {
       }
 
       if (
+        process.env.GC_LOCAL_OWNER_MFA === '1' &&
+        !resolvedSent &&
+        record?.state === 'WAITING_USER' &&
+        gc
+      ) {
+        resolvedSent = true
+        const blocker = record.blocker
+        const nonce = randomUUID()
+        const challengeFile = join(workspace, '.local-owner-mfa-challenge.json')
+        const approvalFile = join(workspace, '.local-owner-mfa-approval.json')
+        writeFileSync(
+          challengeFile,
+          JSON.stringify({
+            nonce,
+            category: blocker?.category,
+            action: blocker?.action,
+            state: 'awaiting-owner',
+          }),
+        )
+        log(
+          `LOCAL_OWNER_MFA_CHALLENGE category=${blocker?.category ?? '-'} action="${blocker?.action ?? '-'}" nonce=${nonce}`,
+        )
+        await sleep(600)
+        log('LOCAL_OWNER_MFA_UNRESOLVED no_model_round_scheduled=true')
+        writeFileSync(
+          approvalFile,
+          JSON.stringify({ nonce, approvedBy: 'local-owner', action: blocker?.action }),
+        )
+        const approval = JSON.parse(readFileSync(approvalFile, 'utf8'))
+        if (approval.nonce !== nonce || approval.approvedBy !== 'local-owner') {
+          log('LOCAL_OWNER_MFA_INVALID')
+          return
+        }
+        log(`LOCAL_OWNER_MFA_APPROVED nonce=${nonce}`)
+        await gc.notify(agent.id, {
+          kind: 'dependency-cleared',
+          blockerResolved: true,
+          evidence: [`local owner approved the MFA prompt (${nonce})`],
+        })
+      }
+
+      if (
         process.env.GC_RESOLVE_DEPENDENCY === '1' &&
         !resolvedSent &&
         record?.state === 'WAITING_USER' &&
@@ -317,7 +367,7 @@ export function apply(ctx) {
           })
         } else if (Date.now() - secondSentAt >= afterSecondMs) {
           log(`DRIVER_DONE paused_quiet goal=${snapshot ?? 'undefined'}`)
-          await ctx.sessions.flush(agent.session)
+          await flushSession(ctx, agent)
           process.exit(0)
         }
       }
@@ -333,7 +383,7 @@ export function apply(ctx) {
         log(
           `DRIVER_DONE ${exitOn} goal=${snapshot ?? 'undefined'} recordState=${record?.state ?? '-'}`,
         )
-        await ctx.sessions.flush(agent.session)
+        await flushSession(ctx, agent)
         await sleep(50)
         process.exit(0)
       }

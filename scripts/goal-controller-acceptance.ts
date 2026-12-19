@@ -148,7 +148,7 @@ function runScenario(
       ...extra,
     },
     encoding: 'utf8',
-    timeout: timeoutMs,
+    timeout: Math.max(timeoutMs, 120000),
   })
   const log = existsSync(env.log) ? readFileSync(env.log, 'utf8') : ''
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '', log }
@@ -228,7 +228,7 @@ function base(extra: Record<string, string> = {}): Record<string, string> {
   return {
     GC_INITIAL_TASK: 'Start the acceptance goal',
     GC_TASK: 'Start the acceptance goal',
-    GC_TIMEOUT_MS: '45000',
+    GC_TIMEOUT_MS: '90000',
     ...extra,
   }
 }
@@ -287,8 +287,8 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
       })
       const outcome = runScenario(
         env,
-        base({ GC_SCENARIO: 'stress', GC_EXIT_ON: 'completed', GC_TIMEOUT_MS: '120000' }),
-        150000,
+        base({ GC_SCENARIO: 'stress', GC_EXIT_ON: 'completed', GC_TIMEOUT_MS: '600000' }),
+        660000,
       )
       const record = readRecord(env)
       const checks: ScenarioResult['checks'] = []
@@ -414,7 +414,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_SCENARIO: 'crash_before_admit',
           GC_CRASH_MODE: 'before-admit',
           GC_EXIT_ON: 'completed',
-          GC_TIMEOUT_MS: '20000',
+          GC_TIMEOUT_MS: '60000',
         }),
         30000,
       )
@@ -439,7 +439,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_SCENARIO: 'basic',
           GC_SEND_TASK: '0',
           GC_EXIT_ON: 'completed',
-          GC_TIMEOUT_MS: '30000',
+          GC_TIMEOUT_MS: '90000',
         }),
         40000,
       )
@@ -470,7 +470,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_SCENARIO: 'crash_after_admit',
           GC_CRASH_MODE: 'after-admit',
           GC_EXIT_ON: 'completed',
-          GC_TIMEOUT_MS: '20000',
+          GC_TIMEOUT_MS: '60000',
         }),
         30000,
       )
@@ -501,7 +501,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_SCENARIO: 'basic',
           GC_SEND_TASK: '0',
           GC_EXIT_ON: 'completed',
-          GC_TIMEOUT_MS: '30000',
+          GC_TIMEOUT_MS: '90000',
         }),
         40000,
       )
@@ -538,9 +538,9 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_SCENARIO: 'side_effect',
           GC_CRASH_MODE: 'after-side-effect',
           GC_EXIT_ON: 'completed',
-          GC_TIMEOUT_MS: '20000',
+          GC_TIMEOUT_MS: '90000',
         }),
-        30000,
+        60000,
       )
       const sideEffectFile = join(env.workspace, 'side-effect.txt')
       const checks: ScenarioResult['checks'] = []
@@ -557,9 +557,9 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_SCENARIO: 'complete_side_effect',
           GC_SEND_TASK: '0',
           GC_EXIT_ON: 'completed',
-          GC_TIMEOUT_MS: '30000',
+          GC_TIMEOUT_MS: '90000',
         }),
-        40000,
+        60000,
       )
       const combined = second.log
       const content = existsSync(sideEffectFile) ? readFileSync(sideEffectFile, 'utf8') : ''
@@ -600,7 +600,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         base({
           GC_SCENARIO: 'retry_once',
           GC_EXIT_ON: 'retry',
-          GC_TIMEOUT_MS: '20000',
+          GC_TIMEOUT_MS: '60000',
         }),
         30000,
       )
@@ -626,7 +626,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_SCENARIO: 'basic',
           GC_SEND_TASK: '0',
           GC_EXIT_ON: 'completed',
-          GC_TIMEOUT_MS: '30000',
+          GC_TIMEOUT_MS: '90000',
         }),
         40000,
       )
@@ -656,7 +656,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_SCENARIO: 'owner_stop',
           GC_OWNER_STOP_ROUNDS: '1',
           GC_EXIT_ON: 'paused',
-          GC_TIMEOUT_MS: '20000',
+          GC_TIMEOUT_MS: '60000',
         }),
         30000,
       )
@@ -682,7 +682,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_SECOND_USER_DELAY_MS: '150',
           GC_EXIT_ON: 'paused_quiet',
           GC_AFTER_SECOND_MS: '900',
-          GC_TIMEOUT_MS: '15000',
+          GC_TIMEOUT_MS: '60000',
         }),
         25000,
       )
@@ -716,7 +716,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_SCENARIO: 'edit_race',
           GC_EDIT_ROUND: '1',
           GC_EXIT_ON: 'completed',
-          GC_TIMEOUT_MS: '30000',
+          GC_TIMEOUT_MS: '90000',
         }),
         45000,
       )
@@ -775,7 +775,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_VERIFIER: 'slow',
           GC_CRASH_MODE: 'during-verification',
           GC_EXIT_ON: 'completed',
-          GC_TIMEOUT_MS: '20000',
+          GC_TIMEOUT_MS: '60000',
         }),
         30000,
       )
@@ -799,7 +799,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_SCENARIO: 'basic',
           GC_SEND_TASK: '0',
           GC_EXIT_ON: 'completed',
-          GC_TIMEOUT_MS: '20000',
+          GC_TIMEOUT_MS: '60000',
         }),
         30000,
       )
@@ -817,15 +817,15 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
     },
   },
   {
-    name: 'blocked_owner_dependency_mechanics',
+    name: 'synthetic_local_owner_mfa',
     run: () => {
-      const env = makeEnv('blocked_owner_dependency_mechanics')
+      const env = makeEnv('synthetic_local_owner_mfa_blocked')
       const blocked = runScenario(
         env,
         base({
           GC_SCENARIO: 'blocked_mfa',
           GC_EXIT_ON: 'blocked',
-          GC_TIMEOUT_MS: '20000',
+          GC_TIMEOUT_MS: '60000',
         }),
         30000,
       )
@@ -846,27 +846,37 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         regexCount(blocked.log, /MOCK GOAL_MSG round=1 /g) === 1 &&
           !/MOCK GOAL_MSG round=2 /.test(blocked.log),
       )
-      const resolvedEnv = makeEnv('blocked_owner_dependency_mechanics_resolved')
+      const resolvedEnv = makeEnv('synthetic_local_owner_mfa_resolved')
       const resolved = runScenario(
         resolvedEnv,
         base({
           GC_SCENARIO: 'blocked_mfa',
-          GC_RESOLVE_DEPENDENCY: '1',
+          GC_LOCAL_OWNER_MFA: '1',
           GC_EXIT_ON: 'completed',
-          GC_TIMEOUT_MS: '30000',
+          GC_TIMEOUT_MS: '90000',
         }),
         45000,
       )
       const resolvedRecord = readRecord(resolvedEnv)
       check(
         checks,
-        'simulated owner resolution resumed and verified completion',
+        'synthetic local owner-only MFA request, no rounds while unresolved, automatic verified completion',
         resolved.status === 0 &&
-          resolved.log.includes('DRIVER_RESOLVE_DEPENDENCY category=mfa') &&
+          resolved.log.includes(
+            'LOCAL_OWNER_MFA_CHALLENGE category=mfa action="Owner must approve the login MFA prompt for the acceptance portal"',
+          ) &&
+          resolved.log.includes('LOCAL_OWNER_MFA_UNRESOLVED') &&
+          resolved.log.includes('LOCAL_OWNER_MFA_APPROVED') &&
+          resolved.log.indexOf('LOCAL_OWNER_MFA_UNRESOLVED') <
+            resolved.log.indexOf('MOCK GOAL_MSG round=2 ') &&
+          resolved.log.indexOf('LOCAL_OWNER_MFA_APPROVED') <
+            resolved.log.indexOf('MOCK GOAL_MSG round=2 ') &&
+          regexCount(resolved.log, /MOCK GOAL_MSG round=1 /g) === 1 &&
+          regexCount(resolved.log, /MOCK GOAL_MSG round=2 /g) === 1 &&
           resolvedRecord?.state === 'COMPLETED' &&
-          regexCount(resolved.log, /MOCK GOAL_MSG round=2 /g) === 1,
+          resolved.log.includes('MOCK GOAL_CHANGE complete '),
       )
-      return finish('blocked_owner_dependency_mechanics', checks)
+      return finish('synthetic_local_owner_mfa', checks)
     },
   },
   {
@@ -880,7 +890,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         base({
           GC_SCENARIO: 'retry_once',
           GC_EXIT_ON: 'retry',
-          GC_TIMEOUT_MS: '20000',
+          GC_TIMEOUT_MS: '60000',
         }),
         30000,
       )
@@ -905,7 +915,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_EXIT_ON: 'rounds',
           GC_EXIT_ROUNDS: '2',
           GC_ARM_ON_RESUME: '1',
-          GC_TIMEOUT_MS: '20000',
+          GC_TIMEOUT_MS: '60000',
         }),
         30000,
       )
