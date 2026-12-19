@@ -653,6 +653,7 @@ export class GoalControllerRuntime {
                 pumping: false,
                 applyingGoalMutation: 0,
                 turnHasGoalRound: false,
+                pendingOwnerStop: false,
                 disposed: false,
             };
             this.states.set(agent.id, state);
@@ -1071,6 +1072,8 @@ export class GoalControllerRuntime {
             }
         }
         state.record = record;
+        if (record?.state === 'PAUSED' || record === undefined)
+            state.pendingOwnerStop = false;
         if (projectedGoal !== undefined)
             this.enqueue(state, { event: { kind: 'reconcile' } });
         if (decision.verify === true &&
@@ -1168,6 +1171,12 @@ export class GoalControllerRuntime {
                                 },
                             };
                         }
+                    }
+                    if (state.pendingOwnerStop === true) {
+                        this.enqueue(state, { event: { kind: 'owner-stop' } });
+                        return {
+                            record: failedRecord('the owner stopped the goal during completion verification'),
+                        };
                     }
                     const latest = this.readGoal(agent);
                     if (latest === undefined || latest.id !== goal.id || latest.revision !== goal.revision) {
@@ -1341,6 +1350,8 @@ export class GoalControllerRuntime {
     /** Handle `agent/pre-step` for goal-round admission fencing. */
     async preStep(payload, next) {
         const agent = payload.agent;
+        if (this.states.get(agent.id)?.pendingOwnerStop === true)
+            return { kind: 'reject' };
         const pausedState = this.states.get(agent.id);
         if (pausedState?.record?.state === 'PAUSED') {
             const synthetic = payload.messages.find((message) => {
@@ -1410,6 +1421,10 @@ export class GoalControllerRuntime {
                 });
             }
             return decision;
+        }
+        if (state?.pendingOwnerStop === true) {
+            this.enqueue(state, { event: { kind: 'owner-stop' } });
+            return { kind: 'reject' };
         }
         const currentGoal = this.readGoal(agent);
         const currentRecord = state?.record;
@@ -1598,6 +1613,7 @@ export class GoalControllerRuntime {
                     goal.phase !== 'complete' &&
                     state.record?.state !== 'PAUSED' &&
                     state.record?.state !== 'COMPLETED') {
+                    state.pendingOwnerStop = true;
                     this.enqueue(state, { event: { kind: 'owner-stop' } });
                     return;
                 }

@@ -1259,6 +1259,19 @@ export function decide(input: {
 
   // 1. Owner controls and revision first.
   if (event.kind === 'owner-clear' || goal === undefined) {
+    if (
+      event.kind === 'owner-clear' &&
+      goal !== undefined &&
+      previous !== undefined &&
+      (event.goalId !== undefined ? event.goalId !== goal.id : previous.goalId !== goal.id)
+    ) {
+      return {
+        record: previous,
+        changed: false,
+        startAttempt: false,
+        reason: 'stale clear for another goal ignored',
+      }
+    }
     return {
       ...(previous === undefined ? {} : { record: undefined }),
       changed: previous !== undefined,
@@ -1306,6 +1319,15 @@ export function decide(input: {
       cancelAttempt: true,
       goalAction: goal.phase === 'paused' ? undefined : { kind: 'pause' },
       reason: event.kind === 'owner-stop' ? 'durable owner Stop' : 'durable owner pause',
+    }
+  }
+
+  if (record.state === 'PAUSED' && event.kind !== 'owner-resume' && goalAction === undefined) {
+    return {
+      record,
+      changed,
+      startAttempt: false,
+      reason: 'goal is paused until explicit owner resume',
     }
   }
 
@@ -1486,6 +1508,10 @@ export function decide(input: {
       typeof raw === 'object' &&
       raw !== null &&
       typeof (raw as { verified?: unknown }).verified === 'boolean' &&
+      ((raw as { malformed?: unknown }).malformed === undefined ||
+        typeof (raw as { malformed?: unknown }).malformed === 'boolean') &&
+      ((raw as { unavailable?: unknown }).unavailable === undefined ||
+        typeof (raw as { unavailable?: unknown }).unavailable === 'boolean') &&
       ((raw as { missing?: unknown }).missing === undefined ||
         (Array.isArray((raw as { missing?: unknown }).missing) &&
           (raw as { missing: unknown[] }).missing.every((entry) => typeof entry === 'string'))) &&
@@ -1523,7 +1549,13 @@ export function decide(input: {
       })
       return { record, changed: true, startAttempt: false, reason: 'verification retry scheduled' }
     }
-    if (result.verified === true && (result.missing === undefined || result.missing.length === 0)) {
+    const scopeChanges = new Set(
+      (result.scopeChanges ?? []).map((entry) => entry.trim()).filter((entry) => entry.length > 0),
+    )
+    const correctiveMissing = (result.missing ?? []).filter(
+      (entry) => !scopeChanges.has(entry.trim()),
+    )
+    if (result.verified === true && correctiveMissing.length === 0) {
       // Optional improvements and scope changes never alter the accepted criteria.
       record = withDefined(record, {
         state: 'COMPLETED',
@@ -1550,9 +1582,9 @@ export function decide(input: {
       }
     }
     const missing =
-      result.missing === undefined || result.missing.length === 0
+      correctiveMissing.length === 0
         ? ['completion evidence did not cover every accepted criterion']
-        : result.missing
+        : correctiveMissing
     let corrections = record.corrections
     for (const gap of missing)
       corrections = boundedPush(corrections, `Unmet completion criterion: ${gap}`)
