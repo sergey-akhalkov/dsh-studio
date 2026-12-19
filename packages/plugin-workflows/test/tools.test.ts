@@ -616,6 +616,108 @@ describe('requestOwnerOverride arguments', () => {
       }),
     ).toThrow(/must be a boolean/u)
   })
+
+  it('rejects non-review definitions, task reviews without a selector, and whole-scope selectors', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const taskReview = definition('task-review', {
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+        gate: 'review',
+        gateIdentity: 'task-review',
+      },
+      steps: [
+        {
+          id: 'review',
+          title: 'Review the checked task',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-task', scope: 'task' },
+          evidence: {
+            kind: 'record',
+            rule: 'task-review',
+            change: '{name}',
+            scope: 'task',
+            task: '{taskId}',
+            verdicts: ['PASS', 'ERROR'],
+            path: '.dsh/workflows/records/task-review/{name}/tasks/{taskId}.json',
+          },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    const wholeReview = definition('spec-review', {
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+        gate: 'review',
+        gateIdentity: 'spec-review',
+      },
+      steps: [
+        {
+          id: 'review',
+          title: 'Review the spec',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-spec', scope: 'whole' },
+          evidence: {
+            kind: 'record',
+            rule: 'spec-review',
+            change: '{name}',
+            scope: 'whole',
+            phase: 'spec',
+            verdict: 'PASS',
+            digest: 'current',
+            path: '.dsh/workflows/records/spec-review/{name}/spec.json',
+          },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    const plain = definition('plain')
+    const target = host([taskReview, wholeReview, plain], [], calls)
+    await expect(
+      executeWorkflowsTool(
+        {
+          action: 'start',
+          definitionId: 'plain',
+          change: 'auth',
+          requestOwnerOverride: true,
+        },
+        target,
+      ),
+    ).rejects.toThrow(/only to a review start/u)
+    await expect(
+      executeWorkflowsTool(
+        {
+          action: 'start',
+          definitionId: 'task-review',
+          change: 'auth',
+          requestOwnerOverride: true,
+        },
+        target,
+      ),
+    ).rejects.toThrow(/needs one explicit task or section selector/u)
+    await expect(
+      executeWorkflowsTool(
+        {
+          action: 'start',
+          definitionId: 'spec-review',
+          change: 'auth',
+          section: '1',
+          requestOwnerOverride: true,
+        },
+        target,
+      ),
+    ).rejects.toThrow(/omit task and section/u)
+    expect(calls.starts).toBe(0)
+  })
 })
 
 describe('batch review start', () => {
