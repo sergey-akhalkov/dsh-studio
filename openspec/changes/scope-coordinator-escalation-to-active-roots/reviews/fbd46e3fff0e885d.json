@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "scope-coordinator-escalation-to-active-roots",
+  "scope": "task",
+  "taskId": "fbd46e3fff0e885d",
+  "digest": "384b23c16c1e2b43f8f4595e674e27f13ad550f60ba541d70363b00b1c3cc6cf",
+  "worktreeDigest": "0b441ab87c172e7c47fa434c5d1b6034c92721d9f431be8b14591afbf889103a",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-19T15:00:32.514Z"
+}
