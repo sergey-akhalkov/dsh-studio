@@ -8782,6 +8782,9 @@ export function apply(
   }
   /** Advance one run through its verified evidence; a deferred step never steers. */
   const reviewScheduler = new ReviewScheduler(reviewQueue, {
+    releaseOwnerOverride: (runId) => {
+      ownerOverrideRuns.delete(runId)
+    },
     ownerOverrideApplies: (runId, request, settled) => {
       const grant = ownerOverrideRuns.get(runId)
       if (grant === undefined) return false
@@ -10051,6 +10054,7 @@ export function apply(
           if (typeof reviewRun.context.ownerOverrideGrant !== 'string') return undefined
           const at = journal.time()
           const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${error}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`
+          ownerOverrideRuns.delete(reviewRun.id)
           return {
             run: setRunStatus(
               settleStep(reviewRun, step.id, 'failed', { at, reason, failureClass }),

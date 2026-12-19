@@ -195,6 +195,8 @@ export interface ReviewSchedulerHost {
     request: ReviewRunInput,
     settled: SettledReviewRound,
   ) => boolean
+  /** Drop a consumed authorization when its attempt ends without a new verdict. */
+  releaseOwnerOverride?: (runId: string) => void
 }
 
 /** One settled review's bounded facts, for the read-only review panel. */
@@ -2115,6 +2117,7 @@ export class ReviewScheduler {
           reason,
         )
         await this.host.persistRun(entry.workspace, failedRun).catch(() => undefined)
+        this.host.releaseOwnerOverride?.(entry.run.id)
         this.lastSettled.set(entry.run.id, {
           state: 'failed',
           ...(priorRecordRelative === undefined ? {} : { recordPath: priorRecordRelative }),
