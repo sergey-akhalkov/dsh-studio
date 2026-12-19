@@ -23,6 +23,10 @@ export interface PendingPublication {
   readonly change: string
   readonly runId: string
   readonly paths: readonly PendingPublicationPath[]
+  /** Local verdict record whose commit is the publication's commit point. */
+  readonly recordPath?: string
+  /** Portable approval `time` stamp owned by the attempt, for safe rollback. */
+  readonly approvalTime?: string
 }
 
 export type PendingPublicationsRead =
@@ -35,7 +39,9 @@ const CHANGE_SEGMENT = /^openspec\/changes\/([A-Za-z0-9._-]+)\/reviews\/[0-9a-f]
 /** The change name one portable approval path belongs to, active or archived. */
 export function portableApprovalChangeOf(path: string): string | undefined {
   const normalized = path.replaceAll('\\', '/')
-  const archived = /^openspec\/changes\/archive\/[^/]+\/reviews\/[0-9a-f]{16}\.json$/u.test(normalized)
+  const archived = /^openspec\/changes\/archive\/[^/]+\/reviews\/[0-9a-f]{16}\.json$/u.test(
+    normalized,
+  )
   if (archived) {
     const directory = normalized.split('/')[3] ?? ''
     return directory.replace(/^\d{4}-\d{2}-\d{2}-/, '')
@@ -77,7 +83,10 @@ export function parsePendingPublications(raw: string): PendingPublicationsRead {
       entry.runId === '' ||
       !Array.isArray(entry.paths)
     ) {
-      return { kind: 'malformed', error: 'pending publication entry needs change, runId, and paths' }
+      return {
+        kind: 'malformed',
+        error: 'pending publication entry needs change, runId, and paths',
+      }
     }
     const paths: PendingPublicationPath[] = []
     for (const rawPath of entry.paths) {
@@ -85,8 +94,15 @@ export function parsePendingPublications(raw: string): PendingPublicationsRead {
         return { kind: 'malformed', error: 'pending publication path must be an object' }
       }
       const pathEntry = rawPath as Record<string, unknown>
-      if (typeof pathEntry.path !== 'string' || portableApprovalChangeOf(pathEntry.path) === undefined) {
-        return { kind: 'malformed', error: 'pending publication path is not a portable approval path' }
+      if (
+        typeof pathEntry.path !== 'string' ||
+        portableApprovalChangeOf(pathEntry.path) === undefined ||
+        pathEntry.path.replaceAll('\\', '/').split('/').includes('..')
+      ) {
+        return {
+          kind: 'malformed',
+          error: 'pending publication path is not a portable approval path',
+        }
       }
       if (pathEntry.prior !== undefined && typeof pathEntry.prior !== 'string') {
         return { kind: 'malformed', error: 'pending publication prior bytes must be a string' }
@@ -96,7 +112,22 @@ export function parsePendingPublications(raw: string): PendingPublicationsRead {
         ...(pathEntry.prior === undefined ? {} : { prior: pathEntry.prior }),
       })
     }
-    publications.push({ change: entry.change, runId: entry.runId, paths })
+    if (
+      (entry.recordPath !== undefined && typeof entry.recordPath !== 'string') ||
+      (entry.approvalTime !== undefined && typeof entry.approvalTime !== 'string')
+    ) {
+      return {
+        kind: 'malformed',
+        error: 'pending publication recordPath and approvalTime must be strings',
+      }
+    }
+    publications.push({
+      change: entry.change,
+      runId: entry.runId,
+      paths,
+      ...(entry.recordPath === undefined ? {} : { recordPath: entry.recordPath }),
+      ...(entry.approvalTime === undefined ? {} : { approvalTime: entry.approvalTime }),
+    })
   }
   return { kind: 'ok', publications }
 }
@@ -131,14 +162,43 @@ export function pendingApprovalPathsOf(
 }
 
 /**
+ * Whether pending exceptional-publication rollback data blocks an approval
+ * boundary (completion, readiness, managed merge, archive). A missing journal
+ * never blocks; a malformed/unreadable journal fails closed; a publication
+ * entry blocks its change (or every change when no change is named).
+ */
+export function pendingRollbackBlocks(
+  workspace: string,
+  change?: string,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const read = readPendingPublications(workspace)
+  if (read.kind === 'malformed') {
+    return {
+      ok: false,
+      reason: `pending exceptional-publication rollback data is unreadable: ${read.error}`,
+    }
+  }
+  if (
+    read.kind === 'ok' &&
+    read.publications.some((entry) => change === undefined || entry.change === change)
+  ) {
+    return {
+      ok: false,
+      reason:
+        change === undefined
+          ? 'an exceptional publication rollback is pending'
+          : `an exceptional publication rollback is pending for change "${change}"`,
+    }
+  }
+  return { ok: true }
+}
+
+/**
  * Whether a staged approval path is covered by a pending publication of its
  * change. An archived staged path maps to the undated change name, because the
  * pending journal was written before the archive move.
  */
-export function stagedApprovalPending(
-  read: PendingPublicationsRead,
-  stagedPath: string,
-): boolean {
+export function stagedApprovalPending(read: PendingPublicationsRead, stagedPath: string): boolean {
   if (read.kind !== 'ok') return false
   const normalized = stagedPath.replaceAll('\\', '/')
   const change = portableApprovalChangeOf(normalized)
@@ -211,6 +271,72 @@ export async function settlePendingPublication(
   )
   if (publications.length === current.publications.length) return
   await writeJournal(workspace, publications)
+}
+
+/** Replace the workspace journal atomically (removing it when empty). */
+export async function writePendingPublications(
+  workspace: string,
+  publications: readonly PendingPublication[],
+): Promise<void> {
+  await writeJournal(workspace, publications)
+}
+
+/**
+ * Roll back one unfinished publication's approvals: restore prior bytes for
+ * replaced approvals still owned by the attempt, remove created approvals still
+ * owned by it, and leave newer successor approvals untouched. Returns false
+ * when a destination is unreadable or ownership cannot be proven (fail closed).
+ */
+export async function rollbackPendingPublication(
+  workspace: string,
+  publication: PendingPublication,
+): Promise<boolean> {
+  let complete = true
+  for (const entry of publication.paths) {
+    const target = join(workspace, entry.path)
+    let current: string | undefined
+    try {
+      current = readFileSync(target, 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') current = undefined
+      else {
+        complete = false
+        continue
+      }
+    }
+    if (current !== undefined) {
+      let currentTime: string | undefined
+      try {
+        const parsed = JSON.parse(current) as { time?: unknown }
+        currentTime = typeof parsed.time === 'string' ? parsed.time : undefined
+      } catch {
+        // Unreadable/corrupt destination is never ours to overwrite.
+        complete = false
+        continue
+      }
+      if (publication.approvalTime === undefined) {
+        // Without the attempt's ownership stamp, never touch existing evidence.
+        complete = false
+        continue
+      }
+      if (currentTime !== publication.approvalTime) {
+        // A newer successor approval owns the destination: preserve it.
+        continue
+      }
+    }
+    try {
+      if (entry.prior !== undefined) {
+        const temporary = `${target}.rollback.${process.pid}`
+        await writeFile(temporary, entry.prior, 'utf8')
+        await rename(temporary, target)
+      } else if (current !== undefined) {
+        await unlink(target)
+      }
+    } catch {
+      complete = false
+    }
+  }
+  return complete
 }
 
 /** Read the prior portable approval bytes for rollback, failing closed on unreadable files. */

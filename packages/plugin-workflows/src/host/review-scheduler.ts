@@ -3,8 +3,12 @@ import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   beginPendingPublication,
+  type PendingPublication,
   priorApprovalBytes,
+  readPendingPublications,
+  rollbackPendingPublication,
   settlePendingPublication,
+  writePendingPublications,
 } from '../shared/publication-journal.js'
 import { writeAtomic } from './approval-store.js'
 import { type Definition, reviewStoreOf } from './definitions.js'
@@ -494,6 +498,7 @@ export class ReviewScheduler {
    */
   async settlePendingRollbacks(workspace: string): Promise<boolean> {
     await this.loadPendingRestores(workspace)
+    await this.recoverPendingPublications(workspace)
     for (const [key, pending] of [...this.pendingRestores]) {
       if (pending.workspace !== workspace) continue
       await this.retryPendingRestore(key).catch(() => undefined)
@@ -525,6 +530,8 @@ export class ReviewScheduler {
   private readonly pendingRestores = new Map<string, PendingRestore>()
   /** Workspaces whose persisted rollback registry was already reloaded. */
   private readonly loadedRestores = new Set<string>()
+  /** Workspaces whose durable pending-publication journal was recovered. */
+  private readonly recoveredPublications = new Set<string>()
   /** Serialize the registry writes of one workspace so a reload reads one state. */
   private readonly restoreWrites = new Map<string, Promise<void>>()
   /** Runs a fence discarded: their saved approvals must never be restored. */
@@ -954,6 +961,42 @@ export class ReviewScheduler {
     // The workspace is loaded now: rewrite the union so pre-load rollbacks and
     // the recovered entries are both durable.
     this.persistPendingRestores(workspace)
+  }
+
+  /**
+   * Recover unfinished exceptional publications from the durable journal on
+   * first scheduler use of a workspace: a committed local verdict clears the
+   * entry, otherwise owned portable approvals are rolled back (prior bytes
+   * restored, created files removed, successors preserved). An unreadable
+   * destination keeps its entry and recovery retries; a malformed journal is
+   * left untouched so every reader fails closed.
+   */
+  private async recoverPendingPublications(workspace: string): Promise<void> {
+    if (this.recoveredPublications.has(workspace) || this.disposed) return
+    const read = readPendingPublications(workspace)
+    if (read.kind === 'none') {
+      this.recoveredPublications.add(workspace)
+      return
+    }
+    if (read.kind === 'malformed') return
+    this.recoveredPublications.add(workspace)
+    if (read.publications.length === 0) return
+    const remaining: PendingPublication[] = []
+    for (const publication of read.publications) {
+      if (publication.recordPath !== undefined) {
+        try {
+          const raw = await readFile(join(workspace, publication.recordPath), 'utf8')
+          const record = JSON.parse(raw) as { runId?: unknown; verdict?: unknown }
+          if (record.runId === publication.runId && record.verdict === 'PASS') continue
+        } catch {
+          // Not committed yet (or unreadable): rollback ownership rules decide.
+        }
+      }
+      const done = await rollbackPendingPublication(workspace, publication).catch(() => false)
+      if (!done) remaining.push(publication)
+    }
+    await writePendingPublications(workspace, remaining).catch(() => undefined)
+    if (remaining.length > 0) this.recoveredPublications.delete(workspace)
   }
 
   private async discardFencedRecordUnlocked(
@@ -2236,6 +2279,10 @@ export class ReviewScheduler {
         await beginPendingPublication(entry.workspace, {
           change: entry.change,
           runId: entry.run.id,
+          ...(priorRecordRelative === undefined ? {} : { recordPath: priorRecordRelative }),
+          ...(finalOutcome.record.time === undefined
+            ? {}
+            : { approvalTime: finalOutcome.record.time }),
           paths: taskIds.map((taskId) => {
             const path = portableApprovalPath(entry.change, taskId)
             const prior = priorApprovalBytes(entry.workspace, path)
@@ -2749,6 +2796,7 @@ export class ReviewScheduler {
     // First use of this workspace: a plugin reload starts an empty scheduler,
     // so resume the rollbacks a disposed instance held in its registry.
     await this.loadPendingRestores(input.workspace)
+    await this.recoverPendingPublications(input.workspace)
     const reviewer = input.request.reviewer.id
     const key = liveIdentity({
       workspace: input.workspace,

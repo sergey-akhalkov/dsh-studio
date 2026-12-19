@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { pendingRollbackBlocks } from '../shared/publication-journal.js'
 import { CHANGE_NAME } from './command-parse.js'
 import {
   committedChangeSpecDigest,
@@ -20,8 +21,8 @@ import {
 import { readMergeState } from './merge-authorization.js'
 import { bindingAcceptsProvider, reviewerBinding, strictPortableApprovalError } from './parity.js'
 import { localRecordError } from './projection.js'
-import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import { isTerminalReviewError } from './review.js'
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import type { ReviewLiveEntry, ReviewSettledEntry } from './review-status.js'
 import { numberedTasks } from './tasks.js'
 
@@ -330,6 +331,13 @@ export async function archivedChangeReadiness(input: {
   if (!CHANGE_NAME.test(change)) {
     return unverifiable(`"${bounded(change)}" is not a valid change name`, 'name the change')
   }
+  const pending = pendingRollbackBlocks(workspace, change)
+  if (!pending.ok) {
+    return incomplete(
+      pending.reason,
+      'complete pending exceptional-publication rollback recovery before integration readiness',
+    )
+  }
   const planPath = `openspec/changes/${change}/tasks.md`
   const blobs = await treeBlobs(
     workspace,
@@ -442,6 +450,13 @@ export async function evaluateIntegrationReadiness(
     return unverifiable(
       `"${bounded(change)}" is not a valid change name`,
       'name the change directory under openspec/changes',
+    )
+  }
+  const pending = pendingRollbackBlocks(workspace, change)
+  if (!pending.ok) {
+    return incomplete(
+      pending.reason,
+      'complete pending exceptional-publication rollback recovery before integration readiness',
     )
   }
   const runGit = input.runGit ?? defaultGit

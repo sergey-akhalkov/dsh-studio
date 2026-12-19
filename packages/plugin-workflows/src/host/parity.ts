@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { pendingRollbackBlocks } from '../shared/publication-journal.js'
 import {
   type Definition,
   type LegacySignalState,
@@ -3868,6 +3869,8 @@ export function taskReviewCompletion(
     return undefined
   }
   if (/^\s*-\s*\[ \]\s+\d+(?:\.\d+)*\s+\S/mu.test(markdown)) return undefined
+  const pending = pendingRollbackBlocks(workspace, change)
+  if (!pending.ok) return { ok: false, text: pending.reason }
   const rule = reviewerBinding(workspace)?.taskRule ?? 'task-review'
   const coverage = taskReviewCoverage(workspace, change, rule, options)
   return {

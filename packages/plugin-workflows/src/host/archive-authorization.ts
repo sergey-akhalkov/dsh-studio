@@ -1,3 +1,4 @@
+import { pendingRollbackBlocks } from '../shared/publication-journal.js'
 import { verifyAdoptionEvidence, verifySpecEligibility, verifyWholeSpecRecord } from './adoption.js'
 import type { Definition } from './definitions.js'
 import { type ArchiveGateDecision, evaluateArchiveGate } from './gates.js'
@@ -24,6 +25,13 @@ export async function decideArchiveAuthorization(
   change: string,
   deps: ArchiveEvidenceDeps,
 ): Promise<ArchiveGateDecision> {
+  const pending = pendingRollbackBlocks(workspace, change)
+  if (!pending.ok) {
+    return {
+      kind: 'deny',
+      reason: `the archive of "${change}" is refused: ${pending.reason}; complete rollback recovery before archiving`,
+    }
+  }
   const specRecord = await verifyWholeSpecRecord(workspace, change)
   // A spec-less change is eligible only while its marker (or a delta spec)
   // exists; the marker removal after PASS names it in the refusal.

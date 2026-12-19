@@ -7,8 +7,10 @@ import {
   PENDING_PUBLICATION_FILE,
   parsePendingPublications,
   pendingApprovalPathsOf,
+  pendingRollbackBlocks,
   portableApprovalChangeOf,
   readPendingPublications,
+  rollbackPendingPublication,
   settlePendingPublication,
   stagedApprovalPending,
 } from '../src/shared/publication-journal.ts'
@@ -68,5 +70,47 @@ describe('pending publication journal', () => {
       }),
     ).rejects.toThrow(/not valid JSON/u)
     expect(await readFile(join(root, PENDING_PUBLICATION_FILE), 'utf8')).toBe('not json')
+  })
+
+  it('rolls back only approvals owned by the attempt and preserves a successor', async () => {
+    const root = await workspace()
+    const reviews = join(root, 'openspec', 'changes', 'auth', 'reviews')
+    await mkdir(reviews, { recursive: true })
+    const createdPath = activePath
+    const replacedPath = 'openspec/changes/auth/reviews/aaaaaaaaaaaaaaaa.json'
+    const successorPath = 'openspec/changes/auth/reviews/bbbbbbbbbbbbbbbb.json'
+    await writeFile(join(root, createdPath), '{"time":"t1"}\n', 'utf8')
+    await writeFile(join(root, replacedPath), '{"time":"t1","attempt":true}\n', 'utf8')
+    await writeFile(join(root, successorPath), '{"time":"t2","successor":true}\n', 'utf8')
+    const complete = await rollbackPendingPublication(root, {
+      change: 'auth',
+      runId: 'run-1',
+      approvalTime: 't1',
+      paths: [
+        { path: createdPath },
+        { path: replacedPath, prior: '{"prior":true}\n' },
+        { path: successorPath, prior: '{"prior":true}\n' },
+      ],
+    })
+    expect(complete).toBe(true)
+    await expect(readFile(join(root, createdPath), 'utf8')).rejects.toThrow()
+    expect(await readFile(join(root, replacedPath), 'utf8')).toBe('{"prior":true}\n')
+    expect(await readFile(join(root, successorPath), 'utf8')).toBe(
+      '{"time":"t2","successor":true}\n',
+    )
+  })
+
+  it('blocks approval boundaries for pending or malformed journal data', async () => {
+    const root = await workspace()
+    expect(pendingRollbackBlocks(root, 'auth')).toEqual({ ok: true })
+    await beginPendingPublication(root, {
+      change: 'auth',
+      runId: 'run-1',
+      paths: [{ path: activePath }],
+    })
+    expect(pendingRollbackBlocks(root, 'auth').ok).toBe(false)
+    expect(pendingRollbackBlocks(root, 'other').ok).toBe(true)
+    await writeFile(join(root, PENDING_PUBLICATION_FILE), 'broken', 'utf8')
+    expect(pendingRollbackBlocks(root, 'other').ok).toBe(false)
   })
 })

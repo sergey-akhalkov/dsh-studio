@@ -1,5 +1,6 @@
 import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { pendingRollbackBlocks } from '../shared/publication-journal.js'
 import { CHANGE_NAME } from './command-parse.js'
 import {
   MAX_REVIEW_RECORD_BYTES,
@@ -1485,6 +1486,8 @@ export async function authorizeMerge(input: MergeAuthorizationInput): Promise<Me
   const runGit = input.runGit ?? defaultGit
   const { workspace, change } = input
   if (!CHANGE_NAME.test(change)) return denial(`"${bounded(change)}" is not a valid change name`)
+  const pending = pendingRollbackBlocks(workspace, change)
+  if (!pending.ok) return denial(pending.reason)
   if (input.branch.trim() === '' || input.base.trim() === '') {
     return denial('the source branch and target base must both be named')
   }
