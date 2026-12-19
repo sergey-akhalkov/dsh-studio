@@ -569,15 +569,6 @@ async function startWorkflows(host: ResumeHost, args: Record<string, unknown>): 
   await tool.execute(args, { agent: host.agent, signal: new AbortController().signal })
 }
 
-async function waitBounded(check: () => boolean | Promise<boolean>, ms = 5_000): Promise<boolean> {
-  const deadline = Date.now() + ms
-  while (Date.now() < deadline) {
-    if (await check()) return true
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  }
-  return await check()
-}
-
 function interruptedReview(workspace: string, now = 1_000): WorkflowRun {
   return setRunStatus(
     createRun({
@@ -634,15 +625,13 @@ describe('resume start paths', () => {
         change: 'auth',
         section: '1',
       })
-      expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+      await waitFor(() => host.activations.length === 1)
       expect(host.activations).toHaveLength(1)
       const recordPath = await recordPathOf(workspace)
-      expect(
-        await waitBounded(async () => {
-          const text = await readFile(recordPath, 'utf8').catch(() => undefined)
-          return text !== undefined
-        }),
-      ).toBe(true)
+      await waitFor(async () => {
+        const text = await readFile(recordPath, 'utf8').catch(() => undefined)
+        return text !== undefined
+      })
       const record = JSON.parse(await readFile(recordPath, 'utf8')) as { runId?: string }
       expect(record.runId).toBe(run.id)
       const runs = await listAuthenticatedRuns(workspace, auth)
@@ -672,7 +661,7 @@ describe('resume start paths', () => {
         change: 'auth',
         section: '1',
       })
-      expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+      await waitFor(() => host.activations.length === 1)
       const recordPath = await recordPathOf(workspace)
       expect(await readFile(recordPath, 'utf8').catch(() => undefined)).toBeUndefined()
       const current = await readAuthenticatedRun(workspace, run.id, auth)
@@ -708,7 +697,13 @@ describe('resume start paths', () => {
         change: 'auth',
         section: '1',
       })
-      expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+      await waitFor(() => host.activations.length === 1)
+      await waitFor(async () => {
+        const phases = (await readAuthenticatedRun(workspace, run.id, auth))?.steps.find(
+          (step) => step.id === 'review',
+        )?.phases
+        return phases?.snapshotPreparedAt !== undefined && phases.activationAt !== undefined
+      })
       const phases = (await readAuthenticatedRun(workspace, run.id, auth))?.steps.find(
         (step) => step.id === 'review',
       )?.phases
@@ -762,7 +757,7 @@ describe('resume start paths', () => {
           change: 'auth',
           section: '1',
         })
-        expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+        await waitFor(() => host.activations.length === 1)
         const live = (await readAuthenticatedRun(workspace, run.id, auth))?.steps.find(
           (step) => step.id === 'review',
         )
@@ -771,12 +766,10 @@ describe('resume start paths', () => {
         else expect(live?.fallbackReason).toBeUndefined()
         host.releases[0]?.()
         const recordPath = await recordPathOf(workspace)
-        expect(
-          await waitBounded(async () => {
-            const text = await readFile(recordPath, 'utf8').catch(() => undefined)
-            return text !== undefined
-          }),
-        ).toBe(true)
+        await waitFor(async () => {
+          const text = await readFile(recordPath, 'utf8').catch(() => undefined)
+          return text !== undefined
+        })
         const settled = (await readAuthenticatedRun(workspace, run.id, auth))?.steps.find(
           (step) => step.id === 'review',
         )
@@ -813,7 +806,7 @@ describe('resume start paths', () => {
         change: 'auth',
         section: '1',
       })
-      expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+      await waitFor(() => host.activations.length === 1)
       const runs = await listAuthenticatedRuns(workspace, auth)
       expect(runs).toHaveLength(2)
       const foreignStored = runs.find((entry) => entry.id === foreign.id)
@@ -947,7 +940,7 @@ describe('resume start paths', () => {
           change: 'auth',
           section: '1',
         })
-        expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+        await waitFor(() => host.activations.length === 1)
         expect(host.activations).toHaveLength(1)
         const runs = await listAuthenticatedRuns(workspace, auth)
         expect(runs).toHaveLength(2)

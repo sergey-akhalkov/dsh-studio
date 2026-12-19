@@ -160,6 +160,39 @@ async function waitUntilBounded(
   return await check()
 }
 
+const PENDING_PREPARATION = 'workflows state is being prepared'
+
+function transientOutcome(outcome: unknown): boolean {
+  const reason =
+    typeof outcome === 'object' && outcome !== null && 'reason' in outcome
+      ? String((outcome as { reason?: unknown }).reason ?? '')
+      : typeof outcome === 'string'
+        ? outcome
+        : ''
+  return (
+    reason.includes(PENDING_PREPARATION) ||
+    reason.includes('run history could not be read completely')
+  )
+}
+
+/** Prepared decisions are computed in the background; retry a transient probe. */
+async function emitPrepared(dispatch: () => Promise<unknown>, steers: string[]): Promise<unknown> {
+  let outcome: unknown
+  for (let attempt = 0; attempt < 6000; attempt += 1) {
+    const steerStart = steers.length
+    outcome = await dispatch()
+    const addedPendingSteer = steers
+      .slice(steerStart)
+      .some((text) => text.includes(PENDING_PREPARATION))
+    if (!transientOutcome(outcome) && !addedPendingSteer) return outcome
+    for (let index = steers.length - 1; index >= steerStart; index -= 1) {
+      if ((steers[index] ?? '').includes(PENDING_PREPARATION)) steers.splice(index, 1)
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  return outcome
+}
+
 async function writeTaskApproval(workspace: string, taskId: string, minute = '01'): Promise<void> {
   const reviews = join(workspace, 'openspec', 'changes', 'auth', 'reviews')
   await mkdir(reviews, { recursive: true })
@@ -659,9 +692,11 @@ function delayedReviewHost(
     effect: collectEffect,
   }
   const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
-    let result: unknown
-    for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-    return result
+    return await emitPrepared(async () => {
+      let result: unknown
+      for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+      return result
+    }, steers)
   }
   HOST_SIGNALS.set(ctx, signals)
   return {
@@ -818,11 +853,15 @@ describe('native review host admission', { timeout: 300_000 }, () => {
     })
     const listeners = new Map<string, Listener[]>()
     let activationCalls = 0
+    const steers: string[] = []
     const agent = {
       id: 'session-1',
       session: { id: 'session-1', header: { origin: 'root' } },
       ctx: { on: () => () => {} },
-      steer: () => {},
+      steer: (message: unknown) => {
+        const content = (message as { content?: Array<{ text?: string }> }).content
+        steers.push(content?.map((block) => block.text ?? '').join('') ?? '')
+      },
       inject: () => {},
     }
     const add = (name: string, listener: Listener): void => {
@@ -867,9 +906,11 @@ describe('native review host admission', { timeout: 300_000 }, () => {
       effect: collectEffect,
     }
     const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
-      let result: unknown
-      for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-      return result
+      return await emitPrepared(async () => {
+        let result: unknown
+        for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+        return result
+      }, steers)
     }
     try {
       apply(ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
@@ -909,11 +950,15 @@ describe('native review host admission', { timeout: 300_000 }, () => {
     })
     const listeners = new Map<string, Listener[]>()
     const routes: FetchRoute[] = []
+    const steers: string[] = []
     const agent = {
       id: 'session-1',
       session: { id: 'session-1', header: { origin: 'root' } },
       ctx: { on: () => () => {} },
-      steer: () => {},
+      steer: (message: unknown) => {
+        const content = (message as { content?: Array<{ text?: string }> }).content
+        steers.push(content?.map((block) => block.text ?? '').join('') ?? '')
+      },
       inject: () => {},
     }
     const add = (name: string, listener: Listener): void => {
@@ -960,9 +1005,11 @@ describe('native review host admission', { timeout: 300_000 }, () => {
       effect: collectEffect,
     }
     const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
-      let result: unknown
-      for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-      return result
+      return await emitPrepared(async () => {
+        let result: unknown
+        for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+        return result
+      }, steers)
     }
     try {
       apply(ctx as never, { reviewers: { codex: { provider: 'missing-provider' } } })
@@ -1705,7 +1752,8 @@ describe('shared whole-spec review admission', { timeout: 300_000 }, () => {
         session: { id: 'session-2', header: { origin: 'root' as const } },
         steer: (message: unknown) => {
           const content = (message as { content?: Array<{ text?: string }> }).content
-          steersTwo.push(content?.map((block) => block.text ?? '').join('') ?? '')
+          const text = content?.map((block) => block.text ?? '').join('') ?? ''
+          if (!text.includes(PENDING_PREPARATION)) steersTwo.push(text)
         },
       }
       // Session 2 starts the shared review and leaves it live.
@@ -4333,6 +4381,7 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
       if (runId === undefined) throw new Error('the start named no run')
       const runOf = async (): Promise<WorkflowRun | undefined> =>
         readAuthenticatedRun(workspace, runId, auth)
+      await host.waitForActivation(1)
       // While the reviewer is held, the completion obligation stays open: the
       // published approval does not exist yet.
       expect((await runOf())?.steps.find((step) => step.id === 'complete-review')?.state).toBe(
@@ -4391,6 +4440,7 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
       )
       const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
       if (runId === undefined) throw new Error('the start named no run')
+      await host.waitForActivation(1)
       host.releases[0]?.()
       // The first task's PASS is not enough: the second checked task keeps the
       // completion obligation open without starting another reviewer.
@@ -4524,6 +4574,7 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
       )
       const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
       if (runId === undefined) throw new Error('the start named no run')
+      await host.waitForActivation(1)
       host.releases[0]?.()
       await host.signals.waitForRun(
         (event) =>
