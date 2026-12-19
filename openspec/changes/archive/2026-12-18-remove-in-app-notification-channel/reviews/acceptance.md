@@ -140,6 +140,40 @@ rows/defaults, owner-row preservation, backup, and packaged client hash for a fr
 Desktop-equivalent profile without touching the live profile. It does not certify machine-specific
 state of the owner's live Desktop profile and performed no live installation.
 
+## Final integration gate (2026-12-18)
+
+On branch `finish-notifications-release` based on `main` at
+`a48439e6315dfead1a7e75bd89614943f3abb075` (`chore(release): 7.5.0`), the prepared 7.6.0 tree ran
+the repository's `pnpm validate` at the configured worker pool (`VITEST_MAX_WORKERS` unset) and
+exited `0`. Only version manifests, the lockfile, and the generated setup manifests differ from
+`a48439e63` in that prepared tree; the plugin sources and built bundles are unchanged.
+
+- `pnpm typecheck`: exit 0, no diagnostics.
+- `pnpm lint`: `Checked 1032 files in 14s. No fixes applied.` (warnings and infos only).
+- `pnpm build`: 29 workspace packages, 10 client bundles.
+- `pnpm test`: 395 test files passed (395); 8672 tests passed, 17 skipped (8689); 0 failed;
+  duration 991.33 s. All eight `packages/plugin-notifications/test` suites passed.
+- `pnpm gen:check`: `1068 generated files match (29 plugin(s))`.
+- `pnpm validate:repo`: `2569 file(s) scanned, 29 plugin package(s), AGENTS.md 15996 bytes
+  (budget 16000), no problems`.
+- `pnpm exec openspec validate remove-in-app-notification-channel --strict`: exit 0,
+  `Change 'remove-in-app-notification-channel' is valid`, run before archive on the final
+  pre-archive tree (artifact digest
+  `ca288a708bf80a9394942d6cabc14a21047c9d7bfb45b28beece10e37fde5301`).
+
+An earlier full `pnpm check` attempt on `265f5bef1` at the same worker pool was interrupted by a
+Host restart after 93 minutes. In it typecheck, lint, and build passed and seven cases in five
+unrelated suites hit multi-minute timeouts under heavy machine load. Rerunning those suites
+individually at the same pool with `--retry=0` passed for
+`packages/plugin-worktrees/test/git.test.ts`,
+`packages/plugin-workflows/test/acceptance.test.ts`,
+`packages/plugin-worktrees/test/pane.test.ts`, and
+`packages/plugin-workflows/test/host-wiring.test.ts`. In
+`packages/plugin-workflows/test/review-host.test.ts` the two performance measurements that had
+timed out passed, but two pre-existing lifecycle tests remain timing-flaky (EPERM on a test
+rename and duplicate completed signals; filed as issue #74). That file is unrelated to this
+change.
+
 ## Owner-gated live remainder (not ticked)
 
 ### Tasks 4.2–4.3 — owner-visible Windows Desktop delivery: OPEN
@@ -175,14 +209,17 @@ modifying the live Desktop profile and forbids installing into or reloading it.
 
 ### Tasks 5.1–5.2 — pinned integration gate
 
-Task 5.1 remains OPEN for lead: one `pnpm check` at the configured worker pool (`VITEST_MAX_WORKERS`
-unset) on the final frozen integration revision with no live review running.
+Task 5.1 was completed on 2026-12-18 by the final `pnpm validate` gate above: it ran `pnpm check`
+(typecheck, lint, build, all 395 test files) plus `gen:check` and `validate:repo` with
+`VITEST_MAX_WORKERS` unset and no live review running, all exit 0.
 
 Task 5.2 was verified and ticked on the branch revision `2e911770b` on 2026-12-16:
 `pnpm gen:check`, `pnpm validate:repo`, and
 `pnpm exec openspec validate remove-in-app-notification-channel --strict` all exited `0` (results in
-the table above). The full suite was not rerun in this lane; if lead's frozen integration revision
-differs from `2e911770b`, rerun the three validators there as part of 5.1.
+the table above). All three were re-verified on the final integration tree on 2026-12-18:
+`gen:check` and `validate:repo` in the release gate above, and strict OpenSpec validation before
+archive on artifact digest `ca288a708bf80a9394942d6cabc14a21047c9d7bfb45b28beece10e37fde5301`
+with exit 0.
 
 ## Review, sync, and archive remainder
 

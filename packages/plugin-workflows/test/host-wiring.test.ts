@@ -7075,6 +7075,74 @@ describe('pre-execute trigger gates', () => {
     }
   }
 
+  it('evaluates checkpoint-required applicability before taking the unmatched fast path', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const definition = customGated('acme-intake-applicable', 'acme intake {name}')
+    definition.trigger = {
+      ...(definition.trigger as Record<string, unknown>),
+      applicability: 'checkpoint-required',
+    }
+    const dispose = registerTestDefinition({
+      source: '@acme/plugin',
+      definitions: [definition],
+      triggers: [],
+    })
+    try {
+      const host = fakeHost(workspace)
+      apply(host.ctx as never)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      for (const name of ['read', 'read', 'read', 'read', 'write']) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${name}`,
+            name,
+            arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      const decision = (await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: 'call-applicable-intake',
+          name: 'pwsh',
+          arguments: { command: 'acme intake auth' },
+        },
+        async () => ({ kind: 'continue' }),
+      )) as { kind?: string; reason?: string }
+      expect(decision.kind).toBe('deny')
+      expect(decision.reason).toContain('requirements')
+      await waitFor(async () =>
+        (await journalRows(workspace)).some((entry) =>
+          Array.isArray(entry.triggers)
+            ? (entry.triggers as Array<Record<string, unknown>>).some(
+                (row) =>
+                  row.id === 'definition:acme-intake-applicable' && row.reason === 'run-created',
+              )
+            : false,
+        ),
+      )
+    } finally {
+      dispose()
+    }
+  })
+
   it('runs a differently named gated definition through the public registry service', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
@@ -7536,6 +7604,85 @@ describe('concurrent pre-execute evaluation', () => {
       name.endsWith('.json'),
     )
     expect(runs).toHaveLength(1)
+  })
+})
+
+describe('unmatched pre-execute fast path', () => {
+  it('does not wait for the admission lock and still records the evaluation', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    try {
+      let nextCalled = false
+      const outcome = await Promise.race([
+        host.emit(
+          'tools/pre-execute',
+          { agent: host.agent, callId: 'call-unmatched-read', name: 'read', arguments: {} },
+          async () => {
+            nextCalled = true
+            return { kind: 'continue' }
+          },
+        ),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('unmatched pre-execute waited on admission')), 1_500),
+        ),
+      ])
+      expect(outcome).toEqual({ kind: 'continue' })
+      expect(nextCalled).toBe(true)
+      const file = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+      await waitFor(async () => {
+        const raw = await readFile(file, 'utf8').catch(() => '')
+        return raw
+          .trim()
+          .split('\n')
+          .some((line) => {
+            try {
+              const entry = JSON.parse(line) as { kind?: unknown; subject?: unknown }
+              return entry.kind === 'tools/pre-execute' && entry.subject === 'read'
+            } catch {
+              return false
+            }
+          })
+      })
+    } finally {
+      await release()
+    }
+  })
+
+  it('serializes archive authorization behind the workspace admission lock', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    let settled = false
+    const pending = host
+      .emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: 'call-archive-lock',
+          name: 'pwsh',
+          arguments: { command: 'openspec archive auth' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      .then((decision) => {
+        settled = true
+        return decision
+      })
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      expect(settled).toBe(false)
+    } finally {
+      await release()
+    }
+    await expect(pending).resolves.toMatchObject({ kind: 'deny' })
   })
 })
 
