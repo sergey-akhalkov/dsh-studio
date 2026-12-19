@@ -1,6 +1,5 @@
 import { join } from 'node:path'
 import {
-  type HostProjectionDelta,
   PRIORITY,
   RUNTIME_CONTRACT_VERSION,
   type RuntimeLease,
@@ -9,7 +8,11 @@ import {
 import { type EventInput, EventIntake, type EventSubmitResult } from './event-intake.js'
 import { type JournalAppendResult, RuntimeJournal } from './journal.js'
 import { LeaseManager, type LeaseManagerOptions } from './leases.js'
-import { ProjectionStore, type ProjectionStoreOptions } from './projections.js'
+import {
+  type PreparedProjectionDelta,
+  ProjectionStore,
+  type ProjectionStoreOptions,
+} from './projections.js'
 import { type RuntimeJob, RuntimeScheduler } from './scheduler.js'
 
 export interface CoordinatorOptions {
@@ -268,7 +271,7 @@ export class RuntimeCoordinator {
     }
   }
 
-  publishDelta(delta: HostProjectionDelta): boolean {
+  publishDelta(delta: PreparedProjectionDelta): boolean {
     return this.projections.applyDelta(delta)
   }
 
