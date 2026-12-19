@@ -5624,3 +5624,102 @@ that depends on the current integration evidence.
 
 - **WHEN** the change is parked or an archive or dependent managed merge remains incomplete
 - **THEN** the lead retains the outstanding observations in local records and handoffs and postpones the archived documentation update
+
+### Requirement: Unmatched tool calls bypass workflow admission
+
+The pre-execute gate SHALL take the workspace admission hold only when at least one installed
+definition can match the observed event or a command gate needs it. An unmatched tool call SHALL NOT
+wait for the workflow admission lock, startup recovery, trigger-identity seeding, or authenticated
+run history, and SHALL still record its trigger evaluation rows.
+
+#### Scenario: Unmatched tool call while admission is held
+
+- **WHEN** another process holds the workspace admission lock and a tool call matches no installed definition
+- **THEN** the pre-execute gate records the unmatched evaluation and allows the call without waiting for the lock
+
+#### Scenario: Matching intake call while admission is held
+
+- **WHEN** a matching intake trigger arrives while another process holds the workspace admission lock
+- **THEN** the gate waits for the hold, rechecks current history, and keeps its existing fail-closed intake, archive, and authorization decisions
+
+### Requirement: Background run recovery does not block unrelated tool calls
+
+Run recovery MAY run eagerly when a workspace or session is observed, but an unmatched tool call
+SHALL NOT await it. Matching trigger evaluation and archive authorization SHALL await recovery before
+reading run evidence so stale interrupted runs never decide those checks.
+
+#### Scenario: Large run store on startup
+
+- **WHEN** a workspace has a large run history and the first tool call matches no definition
+- **THEN** the call proceeds while recovery continues in the background
+
+#### Scenario: Matching event during recovery
+
+- **WHEN** a matching trigger or archive check arrives while startup recovery is still running
+- **THEN** that decision awaits recovery and observes the reconciled runs
+
+### Requirement: Bounded journal maintenance per append
+
+Each workflow journal append SHALL remain linear in the appended record and SHALL NOT list and stat
+every retained event file solely to rotate or prune on every call. Rotation at the session cap,
+workspace byte cap, and retention window SHALL remain enforced.
+
+#### Scenario: Many retained event files
+
+- **WHEN** a workspace retains many journal event files and one pre-execute evaluation is appended
+- **THEN** the append completes without listing and statting every retained file
+
+#### Scenario: Workspace byte cap
+
+- **WHEN** appends push the estimated workspace journal size past its cap
+- **THEN** the oldest event files are pruned and the cap is restored
+
+### Requirement: Cheap merge classification for ordinary shell commands
+
+The pre-execute gate SHALL parse shell commands without invoking Git and SHALL query Git branch state
+only when the command is merge-shaped.
+
+#### Scenario: Ordinary shell command
+
+- **WHEN** the pre-execute gate sees a shell command that is not a Git merge command
+- **THEN** it classifies the command as ignored without spawning a Git process
+
+### Requirement: Observational event fast lane
+
+A recorded DSH event whose definition event kind has no matching active definition SHALL be
+evaluated from cached definitions and triggers and journaled without acquiring the workspace
+admission lock, reading authenticated run history, awaiting startup recovery, seeding trigger
+identities, loading the host auth key, running Git, or scanning due review state. Write/edit tool
+results SHALL still update session involvement before the gate that depends on it runs.
+
+#### Scenario: Unmatched tool result while admission is held
+
+- **WHEN** another process holds the workspace admission lock and a `tools/result` event matches no active definition
+- **THEN** the result record is evaluated and journaled promptly without waiting for the lock or reading the run store
+
+#### Scenario: Active tool-result definition keeps serialization
+
+- **WHEN** an installed active definition declares a `tool.result` trigger
+- **THEN** the event takes the existing serialized path with recovery, history verification and admission
+
+#### Scenario: Large run history does not delay ordinary results
+
+- **WHEN** the workspace has thousands of runs and an ordinary `Read` result is recorded
+- **THEN** the result path performs no run-store verification and its duration does not grow with the number of runs
+
+### Requirement: Workflows self-repair isolation
+
+Workflows changes SHALL be developable, testable and reviewable while the live Workflows plugin is
+disabled, using repository tests and an isolated harness. A session freeze caused by Workflows SHALL
+be treated as a blocking P0 and SHALL NOT be closed by a hotfix unless the original full lifecycle
+symptom is reproduced and re-verified under multi-session load.
+
+#### Scenario: Fixing Workflows with Workflows disabled
+
+- **WHEN** an engineer fixes a Workflows hang while the live plugin is off
+- **THEN** the change is proposed, implemented, reviewed and verified through repository tests and isolated fixtures without requiring Workflows gates in the live profile
+
+#### Scenario: Hotfix acceptance
+
+- **WHEN** a hotfix claims to fix a session freeze
+- **THEN** evidence includes the full tool lifecycle (pre-step, tool, result, next step, turn close) with multiple sessions, a large run history and a held admission lock before release

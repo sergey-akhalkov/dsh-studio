@@ -1755,3 +1755,30 @@ classification is `repo-root`; and the representative acceptance uses 20 real Ho
 starts (median 338 ms, P95 416 ms, max 869 ms, 0 missing; mode snapshot 20). The joint task 1.40
 nine-file run is green (524 tests), build/gen/gen:check/validate:repo and strict OpenSpec
 validation pass. Review records, sync, archive, task 1.45 and release remain for the lead.
+
+The `remove-in-app-notification-channel` change was archived on 2026-12-18 after its
+`@dsh-studio/plugin-notifications` implementation had landed on `main`. It removed the in-app
+channel (overlay registration, cards, store, expiry timers, Escape handling, translations and
+card-only tests) and routes an eligible waiting or finished event to the native OS notification,
+sound, and title counter whenever the owner is outside the affected conversation, including while
+another chat or Settings is focused. The reported card-over-chat symptom traced to a missing
+`layout` injection (`panelShowsConversation()` compared `undefined === null`); the runtime now
+requires `sessions`, `uiSession` and `layout`. Finished sound follows the notifier's actual
+posting result, including an asynchronous `onerror` fallback within the shared five-second limit,
+and notification tags are opaque local tokens carrying no session id or interaction key. The
+`session-notifications` main spec was synced (10 requirements modified, `Dismissal` removed). The
+archived tasks record 19/22 checked: the owner-visible Windows Desktop toast checks (4.2–4.3) and
+their live record (4.4) stay open as owner follow-ups because the agent session may not install
+into or reload the live Desktop profile; the 4.1 profile-copy `pnpm dogfood` check passed on a
+synthetic Desktop-equivalent profile in its lane, and the release tree also passed `pnpm dogfood`
+against a copy of the actual `desktop` profile (with the known retired-row warning). Gate evidence
+on the prepared 7.6.0 tree (base `a48439e63`): `pnpm validate` exited 0 with typecheck, lint,
+build (29 packages, 10 client bundles), 395 test files / 8672 tests passed (17 skipped),
+`gen:check` (1068 files), and `validate:repo` (2569 files); strict OpenSpec validation passed
+before archive on artifact digest
+`ca288a708bf80a9394942d6cabc14a21047c9d7bfb45b28beece10e37fde5301`; 19/19 portable task-review
+PASS records and a current whole-spec PASS (`ca288a70…`, re-reviewed in the release worktree)
+were committed with the archive. The unrelated
+`packages/plugin-workflows/test/review-host.test.ts` lifecycle flake observed during the gate is
+filed as issue #74. The 7.6.0 release commit (`chore(release): 7.6.0`) bumps all packages
+together.
