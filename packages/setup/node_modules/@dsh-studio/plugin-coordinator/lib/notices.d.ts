@@ -23,9 +23,15 @@ export declare function boundText(text: string, max: number): string;
 export declare function coordinatorNotice(text: string, summary: string, id?: string): UserMessage;
 /** Stable notice identity for one durable per-recipient delivery. */
 export declare function deliveryNoticeId(topicId: string, sessionId: string): string;
+/** How delivery treats an idle recipient. */
+export interface NoticeOptions {
+    /** `followup` wakes an idle recipient; `skip` leaves it untouched. */
+    readonly idle?: 'followup' | 'skip';
+}
 /**
  * Deliver one coordination notice: a working agent receives injected context,
- * an idle agent one follow-up turn. Returns whether the agent accepted the
- * message; a rejected or throwing send stays pending for a later retry.
+ * an idle agent one follow-up turn when allowed. Returns whether the agent
+ * accepted the message; a rejected or throwing send stays pending for a later
+ * retry.
  */
-export declare function deliverNotice(agent: NoticeAgent, text: string, summary: string, id?: string): Promise<boolean>;
+export declare function deliverNotice(agent: NoticeAgent, text: string, summary: string, id?: string, options?: NoticeOptions): Promise<boolean>;

@@ -8,6 +8,10 @@ import { coordinatorTitle } from './session-lookup.js';
 export const AUTHORITY_LINE = 'Coordination decisions are advisory and never authorize a destructive action; that approval remains with the acting Session.';
 /** Most live roots one topic fan-out lists in a notice. */
 const MAX_NOTICE_ROOTS = 20;
+/** Generic refusal for a decision caller without live coordinator authority. */
+const DECISION_REFUSAL = 'Only the current coordinator can publish a decision.';
+/** Neutral acknowledgement when authority ends after a decision was processed. */
+const DECISION_PROCESSED = 'The decision request was processed; live board details are unavailable.';
 /** Bound a model-facing string. */
 function bound(text, max) {
     return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
@@ -113,7 +117,7 @@ export class Coordinator {
         return workspace;
     }
     /** The setup callback that installs the coordinator prompt and guard once per Agent scope. */
-    #scopeFor(workspace, number) {
+    #scopeFor(workspace, number, sessionId) {
         const label = workspaceLabel(workspace);
         return (scope) => {
             if (this.#scoped.has(scope))
@@ -123,7 +127,7 @@ export class Coordinator {
                 workspace,
                 workspaceLabel: label,
                 number,
-                boardText: () => this.#deps.board.render(workspace),
+                boardText: () => this.#boardTextFor(workspace, sessionId) ?? '',
             });
         };
     }
@@ -131,7 +135,23 @@ export class Coordinator {
     #installScope(manager, agent) {
         if (agent.ctx === undefined)
             return;
-        this.#scopeFor(manager.workspace, manager.number)(agent.ctx);
+        this.#scopeFor(manager.workspace, manager.number, manager.sessionId)(agent.ctx);
+    }
+    /** The live agent allowed to read the workspace board, when this Session is its current manager. */
+    #authorizedCoordinator(workspace, sessionId) {
+        const manager = this.#deps.board.currentManager(workspace);
+        if (manager === undefined || manager.sessionId !== sessionId)
+            return undefined;
+        const agent = this.#deps.agents.get(sessionId);
+        if (agent === undefined || agent.session.id !== sessionId)
+            return undefined;
+        return this.#inWorkspace(agent, workspace) ? agent : undefined;
+    }
+    /** The live board for the authorized current coordinator, or nothing for anyone else. */
+    #boardTextFor(workspace, sessionId) {
+        if (this.#authorizedCoordinator(workspace, sessionId) === undefined)
+            return undefined;
+        return this.#deps.board.render(workspace);
     }
     /**
      * Compose the coordinator role on an Agent that appeared outside this
@@ -176,7 +196,17 @@ export class Coordinator {
      */
     #noticeConsumed(agent, noticeId) {
         try {
-            return agent.session.deriveMessages?.().some((message) => message.id === noticeId) === true;
+            if (agent.session.deriveMessages?.().some((message) => message.id === noticeId) === true) {
+                return true;
+            }
+        }
+        catch {
+            // An unreadable Session log still leaves the inbox queues to check.
+        }
+        try {
+            const inbox = agent.inbox;
+            return (inbox?.nextStep?.some((message) => message.id === noticeId) === true ||
+                inbox?.nextTurn?.some((message) => message.id === noticeId) === true);
         }
         catch {
             return false;
@@ -281,12 +311,15 @@ export class Coordinator {
                 sessionId,
                 meta: { cwd: workspace },
                 agentOptions: this.#agentRoute(),
-                setup: this.#scopeFor(workspace, number),
+                setup: this.#scopeFor(workspace, number, sessionId),
             });
             agent = handle.agent;
         }
         catch (error) {
             throw new ManagerUnavailableError(`coordinator: the workspace coordinator could not be created (${error instanceof Error ? error.message : String(error)})`);
+        }
+        if (!this.#inWorkspace(agent, workspace)) {
+            throw new ManagerUnavailableError(`coordinator: the workspace coordinator was created outside ${workspace}`);
         }
         const label = workspaceLabel(workspace);
         try {
@@ -327,7 +360,10 @@ export class Coordinator {
         const successor = await this.#createManager(manager.workspace, inheritedRoots);
         await this.#deps.board.putManager({ ...manager, status: 'retired' });
         if (handover) {
-            await deliverNotice(successor.agent, `You are taking over as coordinator #${successor.manager.number} for ${workspaceLabel(manager.workspace)}. The predecessor's transcript is not copied; this durable board is your state.\n${this.#deps.board.render(manager.workspace)}`, 'Coordinator handover');
+            const agent = this.#authorizedCoordinator(manager.workspace, successor.manager.sessionId);
+            if (agent !== undefined) {
+                await deliverNotice(agent, `You are taking over as coordinator #${successor.manager.number} for ${workspaceLabel(manager.workspace)}. The predecessor's transcript is not copied; this durable board is your state.\n${this.#deps.board.render(manager.workspace)}`, 'Coordinator handover');
+            }
         }
         return successor;
     }
@@ -346,7 +382,7 @@ export class Coordinator {
                     const handle = await this.#deps.agents.resume({
                         resumeSessionId: manager.sessionId,
                         agentOptions: this.#agentRoute(),
-                        setup: this.#scopeFor(workspace, manager.number),
+                        setup: this.#scopeFor(workspace, manager.number, manager.sessionId),
                     });
                     agent = handle.agent;
                 }
@@ -356,6 +392,12 @@ export class Coordinator {
                     await this.#deps.board.putManager({ ...manager, status: 'retired' });
                     return await this.#createManager(workspace);
                 }
+            }
+            if (!this.#inWorkspace(agent, workspace)) {
+                this.#log(`coordinator: ${manager.sessionId} is outside the workspace; a successor takes over`);
+                await this.#closeOpenTopics(manager, 'unavailable');
+                await this.#deps.board.putManager({ ...manager, status: 'retired' });
+                return await this.#createManager(workspace);
             }
             this.#installScope(manager, agent);
             // A manager resumed by ordinary chat still gets its role and guard, and
@@ -405,7 +447,7 @@ export class Coordinator {
     /** Send one settled topic's outcome to one Agent; false means it was not accepted. */
     #sendOutcome(topic, agent) {
         const fallback = topic.decidedBy === 'fallback';
-        return deliverNotice(agent, `Coordination topic ${topic.id} was settled${fallback ? ' by fallback' : ''}: ${topic.outcome ?? ''}\n${AUTHORITY_LINE}`, fallback ? 'Coordination fallback outcome' : 'Coordination decision', deliveryNoticeId(topic.id, agent.session.id));
+        return deliverNotice(agent, `Coordination topic ${topic.id} was settled${fallback ? ' by fallback' : ''}: ${topic.outcome ?? ''}\n${AUTHORITY_LINE}`, fallback ? 'Coordination fallback outcome' : 'Coordination decision', deliveryNoticeId(topic.id, agent.session.id), { idle: agent.session.id === topic.asker ? 'followup' : 'skip' });
     }
     /** Deliver the closed topic's durable pending outcomes to its live roots. */
     async #deliverOutcomes(topic) {
@@ -451,7 +493,9 @@ export class Coordinator {
             };
         }
         const workspace = this.#workspaceOf(caller.session);
-        const peers = this.#liveRoots(workspace).filter((agent) => agent.session.id !== caller.session.id && !this.#isManager(agent.session.id));
+        const peers = this.#liveRoots(workspace).filter((agent) => agent.session.id !== caller.session.id &&
+            !this.#isManager(agent.session.id) &&
+            agent.status === 'running');
         if (peers.length === 0)
             return { kind: 'no-peers', text: 'no peers' };
         const question = requireText(input.question, 'question');
@@ -516,23 +560,67 @@ export class Coordinator {
             }
             return { selected, topic };
         });
-        const { selected, topic, closed } = result;
-        if (selected === undefined) {
-            return {
-                kind: 'unavailable',
-                text: `The workspace coordinator was unavailable; the question was recorded as topic ${topic.id} and settled without coordination: ${closed?.text ?? ''}`,
-                topicId: topic.id,
-            };
+        let selected = result.selected;
+        let closed = result.closed;
+        const { topic } = result;
+        while (selected !== undefined) {
+            const live = this.#authorizedCoordinator(topic.workspace, selected.manager.sessionId);
+            if (live === selected.agent) {
+                const accepted = await deliverNotice(live, `New coordination topic ${topic.id} from ${topic.asker}${resource === undefined ? '' : ` about ${resource}`}: ${bound(question, 1200)}\nPublish one outcome with the coordinator tool: action \`decide\`, topicId \`${topic.id}\`.`, `Coordination topic ${topic.id}`);
+                if (accepted) {
+                    for (const peer of peers) {
+                        if (!this.#inWorkspace(peer, topic.workspace))
+                            continue;
+                        await deliverNotice(peer, `Coordination topic ${topic.id} opened for ${resource ?? 'the workspace'}: ${bound(question, 800)}\nThe coordinator records the outcome; this notice is not an approval for any action.`, `Coordination topic ${topic.id}`, undefined, { idle: 'skip' });
+                    }
+                    return {
+                        kind: 'escalated',
+                        text: `escalated to coordinator Session ${selected.manager.sessionId} (#${selected.manager.number}) as topic ${topic.id}; continue working, the outcome arrives as a coordination notice.`,
+                        topicId: topic.id,
+                        coordinator: selected.manager.sessionId,
+                    };
+                }
+                closed = await this.#withLock(topic.workspace, () => this.#closeTopicLocked(topic.id, { kind: 'fallback', reason: 'failure' }));
+                return this.#unavailableOutcome(topic, closed);
+            }
+            const replacement = await this.#withLock(topic.workspace, async () => {
+                const manager = this.#deps.board.currentManager(topic.workspace);
+                if (manager !== undefined && manager.sessionId === selected?.manager.sessionId) {
+                    this.#log(`coordinator: ${manager.sessionId} left the workspace before question delivery; a successor takes over`);
+                    await this.#closeOpenTopics(manager, 'unavailable', topic.id);
+                    await this.#deps.board.putManager({ ...manager, status: 'retired' });
+                }
+                try {
+                    const next = await this.#selectManagerLocked(topic.workspace);
+                    const roots = [...new Set([...next.manager.roots, ...topic.participants])];
+                    if (roots.length !== next.manager.roots.length) {
+                        const updated = { ...next.manager, roots };
+                        await this.#deps.board.putManager(updated);
+                        return { manager: updated, agent: next.agent };
+                    }
+                    return next;
+                }
+                catch (error) {
+                    if (!(error instanceof ManagerUnavailableError))
+                        throw error;
+                    this.#log(`coordinator: the workspace coordinator could not be created (${error.message})`);
+                    closed = await this.#closeTopicLocked(topic.id, {
+                        kind: 'fallback',
+                        reason: 'unavailable',
+                    });
+                    return undefined;
+                }
+            });
+            selected = replacement;
         }
-        await deliverNotice(selected.agent, `New coordination topic ${topic.id} from ${topic.asker}${resource === undefined ? '' : ` about ${resource}`}: ${bound(question, 1200)}\nPublish one outcome with the coordinator tool: action \`decide\`, topicId \`${topic.id}\`.`, `Coordination topic ${topic.id}`);
-        for (const peer of peers) {
-            await deliverNotice(peer, `Coordination topic ${topic.id} opened for ${resource ?? 'the workspace'}: ${bound(question, 800)}\nThe coordinator records the outcome; this notice is not an approval for any action.`, `Coordination topic ${topic.id}`);
-        }
+        return this.#unavailableOutcome(topic, closed);
+    }
+    /** Report a question that no eligible coordinator could accept. */
+    #unavailableOutcome(topic, closed) {
         return {
-            kind: 'escalated',
-            text: `escalated to coordinator Session ${selected.manager.sessionId} (#${selected.manager.number}) as topic ${topic.id}; continue working, the outcome arrives as a coordination notice.`,
+            kind: 'unavailable',
+            text: `The workspace coordinator was unavailable; the question was recorded as topic ${topic.id} and settled without coordination: ${closed?.text ?? ''}`,
             topicId: topic.id,
-            coordinator: selected.manager.sessionId,
         };
     }
     /** The model-facing default outcome for a decision that names no text. */
@@ -573,10 +661,13 @@ export class Coordinator {
      * section.
      */
     async decide(caller, input) {
-        const manager = this.#deps.board.managerOf(caller.session.id);
-        if (manager === undefined || manager.status !== 'current') {
-            return { settled: false, text: 'Only the current coordinator can publish a decision.' };
+        const record = this.#deps.board.managerOf(caller.session.id);
+        if (record === undefined ||
+            record.status !== 'current' ||
+            this.#authorizedCoordinator(record.workspace, caller.session.id) === undefined) {
+            return { settled: false, text: DECISION_REFUSAL };
         }
+        const manager = record;
         const topicId = requireText(input.topicId, 'topicId', 200);
         const topic = this.#deps.board.topic(topicId);
         if (topic === undefined || topic.workspace !== manager.workspace) {
@@ -590,13 +681,23 @@ export class Coordinator {
             };
         }
         const requestedOutcome = optionalText(input.outcome, 'outcome', 1000);
-        const result = await this.#withLock(manager.workspace, () => this.#closeTopicLocked(topicId, {
-            kind: 'decision',
-            managerId: manager.sessionId,
-            ...(requestedHolder === undefined ? {} : { holder: requestedHolder }),
-            ...(requestedOutcome === undefined ? {} : { outcome: requestedOutcome }),
-        }));
+        const result = await this.#withLock(manager.workspace, async () => {
+            if (this.#authorizedCoordinator(manager.workspace, caller.session.id) === undefined) {
+                return undefined;
+            }
+            return this.#closeTopicLocked(topicId, {
+                kind: 'decision',
+                managerId: manager.sessionId,
+                ...(requestedHolder === undefined ? {} : { holder: requestedHolder }),
+                ...(requestedOutcome === undefined ? {} : { outcome: requestedOutcome }),
+            });
+        });
+        if (result === undefined)
+            return { settled: false, text: DECISION_REFUSAL };
         await this.#withLock(manager.workspace, () => this.#rotateIfQuiet(manager.workspace));
+        if (this.#authorizedCoordinator(manager.workspace, caller.session.id) === undefined) {
+            return { settled: result.settled, text: DECISION_PROCESSED };
+        }
         return result;
     }
     /**
@@ -756,8 +857,10 @@ export class Coordinator {
         return { settled: true, text: this.#outcomeText(decision) };
     }
     /** Close every open topic of one workspace with one fallback reason. Caller holds the lock. */
-    async #closeOpenTopics(manager, reason) {
+    async #closeOpenTopics(manager, reason, excludeTopicId) {
         for (const topic of this.#deps.board.openTopics(manager.workspace)) {
+            if (topic.id === excludeTopicId)
+                continue;
             await this.#closeTopicLocked(topic.id, { kind: 'fallback', reason });
         }
     }
@@ -797,8 +900,14 @@ export class Coordinator {
             const handle = await this.#deps.agents.resume({
                 resumeSessionId: sessionId,
                 agentOptions: this.#agentRoute(),
-                setup: this.#scopeFor(workspace, manager.number),
+                setup: this.#scopeFor(workspace, manager.number, manager.sessionId),
             });
+            if (!this.#inWorkspace(handle.agent, workspace)) {
+                this.#log(`coordinator: ${sessionId} resumed outside the workspace; a successor takes over`);
+                await this.#closeOpenTopics(manager, 'unavailable');
+                await this.#deps.board.putManager({ ...manager, status: 'retired' });
+                return;
+            }
             this.#installScope(manager, handle.agent);
         }
         catch (error) {

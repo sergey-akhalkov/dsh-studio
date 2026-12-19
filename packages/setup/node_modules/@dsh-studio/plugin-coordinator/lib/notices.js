@@ -26,13 +26,17 @@ export function deliveryNoticeId(topicId, sessionId) {
 }
 /**
  * Deliver one coordination notice: a working agent receives injected context,
- * an idle agent one follow-up turn. Returns whether the agent accepted the
- * message; a rejected or throwing send stays pending for a later retry.
+ * an idle agent one follow-up turn when allowed. Returns whether the agent
+ * accepted the message; a rejected or throwing send stays pending for a later
+ * retry.
  */
-export async function deliverNotice(agent, text, summary, id) {
+export async function deliverNotice(agent, text, summary, id, options = {}) {
     const message = coordinatorNotice(text, summary, id);
+    const running = agent.status === 'running';
+    if (!running && options.idle === 'skip')
+        return false;
     try {
-        if (agent.status === 'running')
+        if (running)
             await agent.inject(message);
         else
             await agent.followup(message);
