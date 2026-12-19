@@ -1331,6 +1331,30 @@ export class ReviewScheduler {
       },
       fail: async (entry, error, failureClass: FailureClass) => {
         if (this.disposed) return
+        if (typeof entry.request.run.context.ownerOverrideGrant === 'string') {
+          const at = Date.now()
+          const message = error instanceof Error ? error.message : String(error)
+          const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${message}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`
+          const failed = setRunStatus(
+            settleStep(entry.run, entry.request.step.id, 'failed', {
+              at,
+              reason,
+              failureClass,
+            }),
+            'failed',
+            at,
+            reason,
+          )
+          await this.host.persistRun(entry.workspace, failed).catch(() => undefined)
+          this.host.releaseOwnerOverride?.(entry.run.id)
+          this.rememberSettled(
+            entry,
+            'failed',
+            { run: failed, error: message },
+            new Date(at).toISOString(),
+          )
+          return
+        }
         const failure = await recordReviewFailure({
           ...this.attemptRequest(entry),
           error: error instanceof Error ? error.message : String(error),
@@ -1504,6 +1528,15 @@ export class ReviewScheduler {
       if (started === 'timeout') {
         if (this.disposed || !this.queue.owns(entry.file.id)) return
         void attempt.result.catch(() => undefined)
+        if (typeof entry.request.run.context.ownerOverrideGrant === 'string') {
+          await this.settleExceptionalWithoutVerdict(
+            entry,
+            'provider activation timed out before the reviewer started; the reviewer could not be confirmed cancelled, so its review slot stays held until teardown completes',
+            'timeout',
+            true,
+          )
+          return
+        }
         const failure = await recordReviewFailure({
           ...this.attemptRequest(entry),
           error:
@@ -1911,6 +1944,33 @@ export class ReviewScheduler {
   }
 
   /** The request stamped with the transport attempts this settlement used. */
+  /** Preserve the prior verdict when an exceptional attempt ends without one. */
+  private async settleExceptionalWithoutVerdict(
+    entry: ScheduledEntry,
+    error: string,
+    failureClass: string,
+    quarantine: boolean,
+  ): Promise<void> {
+    const at = Date.now()
+    const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${error}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`
+    const failed = setRunStatus(
+      settleStep(entry.run, entry.request.step.id, 'failed', { at, reason, failureClass }),
+      'failed',
+      at,
+      reason,
+    )
+    await this.host.persistRun(entry.workspace, failed).catch(() => undefined)
+    this.host.releaseOwnerOverride?.(entry.run.id)
+    this.lastSettled.set(entry.run.id, {
+      state: 'failed',
+      settledAt: new Date(at).toISOString(),
+      findings: 0,
+      classes: [],
+    })
+    if (quarantine) this.quarantine(entry, 'failed')
+    else await this.queue.complete(entry, 'failed')
+  }
+
   private attemptRequest(entry: ScheduledEntry): ReviewRunInput {
     return {
       ...entry.request,
@@ -2045,6 +2105,15 @@ export class ReviewScheduler {
     // A verdict from a reviewer that may still be alive is never published.
     if (outcome.result.kind === 'verdict') {
       if (!teardownConfirmed) {
+        if (typeof entry.request.run.context.ownerOverrideGrant === 'string') {
+          await this.settleExceptionalWithoutVerdict(
+            entry,
+            'the reviewer teardown could not be confirmed, so its verdict is not published; the review slot stays held until teardown completes',
+            'timeout',
+            true,
+          )
+          return
+        }
         const failure = await recordReviewFailure({
           ...this.attemptRequest(entry),
           error:
@@ -2074,6 +2143,15 @@ export class ReviewScheduler {
         return
       }
       if (reason !== undefined) {
+        if (typeof entry.request.run.context.ownerOverrideGrant === 'string') {
+          await this.settleExceptionalWithoutVerdict(
+            entry,
+            `reviewed inputs changed after the reviewer finished: ${reason}`,
+            'reviewed-inputs-changed',
+            false,
+          )
+          return
+        }
         const failure = await recordReviewFailure({
           ...this.attemptRequest(entry),
           error: `reviewed inputs changed after the reviewer finished: ${reason}`,
@@ -2207,6 +2285,7 @@ export class ReviewScheduler {
           )
           journaled = false
         }
+        if (exceptionalRound) this.host.releaseOwnerOverride?.(entry.run.id)
         if (
           exceptionalRound &&
           priorRecordRelative !== undefined &&
@@ -2355,6 +2434,20 @@ export class ReviewScheduler {
       async (error: unknown): Promise<ReviewRunResult> => {
         // A publication fault must still settle visibly; the queue then releases
         // or quarantines by the actual teardown state.
+        if (typeof entry.request.run.context.ownerOverrideGrant === 'string') {
+          const at = Date.now()
+          const message = error instanceof Error ? error.message : String(error)
+          const reason = `the owner-authorized exceptional review attempt failed without a new verdict (publication-error): ${message}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`
+          return {
+            run: setRunStatus(
+              settleStep(entry.run, entry.request.step.id, 'failed', { at, reason }),
+              'failed',
+              at,
+              reason,
+            ),
+            error: message,
+          }
+        }
         return await recordReviewFailure({
           ...request,
           error: error instanceof Error ? error.message : String(error),
