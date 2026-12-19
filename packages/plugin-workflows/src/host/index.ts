@@ -356,6 +356,7 @@ import {
   writeRun,
   writeRunSync,
 } from './runs.js'
+import { HostRuntimeBridge } from './runtime/host-bridge.js'
 import {
   hostSubagentRunner as buildSubagentRunner,
   capturedAssignmentIdForChild,
@@ -2621,6 +2622,18 @@ export function apply(
   const definitionsByWorkspace = new WorkspaceKeyedMap<readonly Definition[]>()
   let storedAuth: HostAuth | undefined
   let authPromise: Promise<HostAuth | undefined> | undefined
+  let runtimeBridge: HostRuntimeBridge | undefined
+  /** Lazily start the background runtime once the host key is available. */
+  const runtimeFor = (): HostRuntimeBridge | undefined => {
+    if (runtimeBridge !== undefined) return runtimeBridge
+    if (storedAuth === undefined) return undefined
+    runtimeBridge = new HostRuntimeBridge({
+      ownerId: `host-${String(process.pid)}`,
+      hmacKey: storedAuth.runtimeJournalKey(),
+      runtimeRoot: (workspace) => join(workspace, '.dsh', 'workflows', 'runtime'),
+    })
+    return runtimeBridge
+  }
   /** Load the host key once; a failure is reported and leaves runs unsigned. */
   const ensureAuth = (): Promise<HostAuth | undefined> => {
     authPromise ??= HostAuth.load()
@@ -6298,6 +6311,13 @@ export function apply(
           turnSteps.set(sessionId, payload.step)
           metricsFor(sessionId, payload.turn)
           const origin = session.header.origin === 'subagent' ? 'subagent' : 'root'
+          void runtimeFor()?.submit(activeWorkspace, {
+            kind: 'turn/started',
+            sessionId,
+            turnId: String(payload.turn),
+            stepId: String(payload.step),
+            payload: { origin: origin === 'root' ? 'root' : 'subagent', step: payload.step },
+          })
           if (origin === 'root' && executionService.enabled) {
             const observationDeadline = Date.now() + 150
             const observe = (work: Promise<unknown>): Promise<void> =>

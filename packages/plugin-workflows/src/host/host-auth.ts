@@ -50,6 +50,11 @@ export class HostAuth {
     return new HostAuth(value)
   }
 
+  /** Derived key for the host-local durable runtime journal (never the raw host key). */
+  runtimeJournalKey(): Buffer {
+    return createHmac('sha256', this.key).update('dsh-workflows-runtime-journal-v1').digest()
+  }
+
   /** Load the host key, creating one atomically when it does not exist. */
   static async load(
     options: { keyFile?: string; env?: NodeJS.ProcessEnv } = {},
