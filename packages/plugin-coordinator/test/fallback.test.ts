@@ -666,3 +666,118 @@ describe('moved manager precedence before the next evaluation', () => {
     }
   }
 })
+
+describe('escalation result and stale topic guards', () => {
+  it('does not leak a fallback outcome or holder through an unavailable escalation result', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a', { status: 'running' })
+    const b = harness.root('root-b', { status: 'running' })
+    const first = await harness.escalate(b, 'Who holds the parser?', 'parser')
+    const manager = managerAgent(harness, first.coordinator ?? '')
+    const decided = await harness.decide(manager, first.topicId ?? '', {
+      holder: 'root-b',
+      outcome: 'root-b holds parser',
+    })
+    expect(decided.settled).toBe(true)
+    clearNotices(a)
+    clearNotices(b)
+    clearNotices(manager)
+    manager.status = 'idle'
+    manager.followupFailure = 'the question was rejected'
+
+    const gate = harness.storage.pausePutOnce('topics')
+    const tool = coordinatorToolDefinition(harness.coordinator)
+    const pending = tool.execute(
+      { action: 'escalate', question: 'Who keeps the parser?', resource: 'parser' },
+      { agent: a, signal: new AbortController().signal },
+    ) as Promise<{ text: string }>
+    await gate.reached
+    harness.workingDirectory.set('root-a', OTHER_WORKSPACE)
+    gate.release()
+    const result = await pending
+
+    expect(Object.keys(result)).toEqual(['text'])
+    expect(result.text).toContain('unavailable')
+    expect(result.text).not.toContain('root-b')
+    expect(result.text).not.toContain('parser')
+    expect(result.text).not.toContain('keeps parser')
+    const topic = harness.board
+      .topics(WORKSPACE)
+      .find((entry) => entry.question === 'Who keeps the parser?')
+    expect(topic).toBeDefined()
+    expect(result.text).toContain(topic?.id ?? '')
+    expect(topic).toMatchObject({
+      status: 'closed',
+      reason: 'failure',
+      holder: 'root-b',
+    })
+    expect(topic?.outcome).toContain('root-b keeps parser')
+    // The moved asker receives neither the tool-result leak nor an outcome wake.
+    expect(a.injections).toHaveLength(0)
+    expect(a.followups).toHaveLength(0)
+    expect(harness.board.delivery(topic?.id ?? '', 'root-a')?.deliveredAt).toBeUndefined()
+    // The running peer still receives the fallback outcome through delivery only.
+    expect(b.followups).toHaveLength(0)
+    expect(b.injections).toHaveLength(1)
+    expect(textOf(b.injections[0])).toContain('root-b keeps parser')
+  })
+
+  it('refuses to route an expired question to a successor and closes it once as timeout', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a')
+    const b = harness.root('root-b', { status: 'running' })
+    const first = await harness.escalate(a, 'First question', 'parser')
+    const managerId = first.coordinator ?? ''
+    const manager = managerAgent(harness, managerId)
+    const firstDecision = await harness.decide(manager, first.topicId ?? '', {
+      outcome: 'first settled',
+    })
+    expect(firstDecision.settled).toBe(true)
+    clearNotices(a)
+    clearNotices(b)
+    clearNotices(manager)
+
+    const gate = harness.storage.pausePutOnce('messages')
+    const pending = harness.escalate(a, 'Second question', 'build')
+    await gate.reached
+    harness.workingDirectory.set(managerId, OTHER_WORKSPACE)
+    harness.clock.advance(DEADLINE)
+    const evaluation = harness.coordinator.evaluate()
+    gate.release()
+    const [second] = await Promise.all([pending, evaluation])
+
+    expect(second.kind).toBe('unavailable')
+    expect(second.coordinator).toBeUndefined()
+    expect(second.topicId).toBeDefined()
+    const topicId = second.topicId ?? ''
+    expect(second.text).toContain('unavailable')
+    expect(second.text).toContain(topicId)
+    expect(second.text).not.toContain('escalated')
+    expect(harness.board.topic(topicId)).toMatchObject({
+      status: 'closed',
+      reason: 'timeout',
+      decidedBy: 'fallback',
+    })
+    expect(harness.board.decisions().filter((entry) => entry.topicId === topicId)).toMatchObject([
+      { reason: 'timeout', decidedBy: 'fallback' },
+    ])
+    // Neither the question nor an opening notice reaches a coordinator.
+    for (const agent of harness.agents.live.values()) {
+      for (const notice of agent.notices()) {
+        expect(textOf(notice)).not.toContain('Second question')
+      }
+    }
+    // The timeout outcome is delivered by role: idle asker follow-up, running peer injection.
+    expect(a.injections).toHaveLength(0)
+    expect(a.followups).toHaveLength(1)
+    expect(textOf(a.followups[0])).toContain('deadline expired')
+    expect(b.followups).toHaveLength(0)
+    expect(b.injections).toHaveLength(1)
+    expect(textOf(b.injections[0])).toContain('deadline expired')
+
+    await harness.coordinator.evaluate()
+    expect(harness.board.decisions().filter((entry) => entry.topicId === topicId)).toHaveLength(1)
+    expect(a.followups).toHaveLength(1)
+    expect(b.injections).toHaveLength(1)
+  })
+})

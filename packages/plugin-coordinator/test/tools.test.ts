@@ -321,4 +321,26 @@ describe('coordinator tool and notices', () => {
     expect(refused.settled).toBe(false)
     expect(harness.board.topic(outcome.topicId ?? '')?.status).toBe('open')
   })
+
+  it('excludes a live retired manager from peer selection and opening notices', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a', { status: 'running' })
+    const b = harness.root('root-b', { status: 'running' })
+    const first = await harness.escalate(a, 'First question', 'parser')
+    const managerId = first.coordinator ?? ''
+    const retired = managerAgent(harness, managerId)
+    await harness.coordinator.managerUnavailable(managerId)
+    expect(harness.board.managerOf(managerId)?.status).toBe('retired')
+    expect(harness.agents.get(managerId)).toBeDefined()
+    retired.status = 'running'
+    retired.injections.length = 0
+    retired.followups.length = 0
+    retired.drainInbox()
+
+    const second = await harness.escalate(b, 'Second question', 'build')
+    expect(second.kind).toBe('escalated')
+    expect(harness.board.topic(second.topicId ?? '')?.participants).toEqual(['root-b', 'root-a'])
+    expect(harness.board.topic(second.topicId ?? '')?.participants).not.toContain(managerId)
+    expect(retired.notices()).toHaveLength(0)
+  })
 })

@@ -431,6 +431,39 @@ describe('quiet and immediate rotation', () => {
   })
 })
 
+describe('live agent replacement', () => {
+  it('keeps the current coordinator when its live agent instance is replaced for the same Session', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a', { status: 'running' })
+    harness.root('root-b', { status: 'running' })
+    const first = await harness.escalate(a, 'First question', 'parser')
+    const managerId = first.coordinator ?? ''
+    const oldManager = managerAgent(harness, managerId)
+    oldManager.injections.length = 0
+    oldManager.followups.length = 0
+    oldManager.drainInbox()
+    const gate = harness.storage.pausePutOnce('topics')
+    const pending = harness.escalate(a, 'Second question', 'build')
+    await gate.reached
+    const replacement = new FakeAgent(managerId, 'idle')
+    replacement.ctx = harness.agents.scopes.get(managerId)
+    harness.agents.add(replacement)
+    gate.release()
+    const second = await pending
+
+    expect(second.kind).toBe('escalated')
+    expect(second.coordinator).toBe(managerId)
+    expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(managerId)
+    expect(harness.board.managerOf(managerId)?.status).toBe('current')
+    expect(harness.board.topic(first.topicId ?? '')?.status).toBe('open')
+    expect(harness.board.topic(second.topicId ?? '')?.status).toBe('open')
+    expect(harness.agents.created).toHaveLength(1)
+    expect(replacement.followups).toHaveLength(1)
+    expect(textOf(replacement.followups[0])).toContain('Second question')
+    expect(oldManager.notices()).toHaveLength(0)
+  })
+})
+
 describe('managed handover', () => {
   it('gives the successor the durable board without the predecessor transcript', async () => {
     const { harness, managerId, topicId } = await firstEscalation()
@@ -573,5 +606,56 @@ describe('live board authority', () => {
     const text = scope?.boardText() ?? ''
     expect(text).not.toContain(first.topicId ?? '')
     expect(text).not.toContain('Open topics:')
+  })
+})
+
+describe('concurrent escalation publication', () => {
+  it('keeps concurrent undispatched questions open when the selected coordinator moves', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a', { status: 'running' })
+    const b = harness.root('root-b', { status: 'running' })
+    const gate = harness.storage.pausePutOnce('topics')
+    const pendingA = harness.escalate(a, 'First question', 'parser')
+    await gate.reached
+    const firstManagerId = harness.agents.created[0]?.agent.session.id
+    if (firstManagerId === undefined) throw new Error('the first coordinator was not created')
+    const movedManager = managerAgent(harness, firstManagerId)
+    harness.workingDirectory.set(firstManagerId, OTHER_WORKSPACE)
+    const pendingB = harness.escalate(b, 'Second question', 'build')
+    gate.release()
+    const [first, second] = await Promise.all([pendingA, pendingB])
+
+    expect(first.kind).toBe('escalated')
+    expect(second.kind).toBe('escalated')
+    expect(first.coordinator).toBeDefined()
+    expect(first.coordinator).not.toBe(firstManagerId)
+    expect(second.coordinator).toBe(first.coordinator)
+    const open = harness.board.openTopics(WORKSPACE)
+    expect(open).toHaveLength(2)
+    expect(open.map((topic) => topic.id).sort()).toEqual(
+      [first.topicId ?? '', second.topicId ?? ''].sort(),
+    )
+    expect(open.every((topic) => topic.status === 'open')).toBe(true)
+    expect(open.find((topic) => topic.id === first.topicId)).toMatchObject({
+      question: 'First question',
+      participants: ['root-a', 'root-b'],
+    })
+    expect(open.find((topic) => topic.id === second.topicId)).toMatchObject({
+      question: 'Second question',
+      participants: ['root-b', 'root-a'],
+    })
+    expect(harness.board.managerOf(firstManagerId)?.status).toBe('retired')
+    expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(first.coordinator)
+    expect(harness.board.decisions()).toHaveLength(0)
+    expect(movedManager.notices()).toHaveLength(0)
+    const successor = managerAgent(harness, first.coordinator ?? '')
+    const delivered = noticeTexts(successor.notices())
+    expect(delivered.some((text) => text.includes(first.topicId ?? ''))).toBe(true)
+    expect(delivered.some((text) => text.includes(second.topicId ?? ''))).toBe(true)
+    for (const topicId of [first.topicId ?? '', second.topicId ?? '']) {
+      expect(
+        harness.board.messagesFor(topicId).filter((message) => message.kind === 'question'),
+      ).toHaveLength(1)
+    }
   })
 })

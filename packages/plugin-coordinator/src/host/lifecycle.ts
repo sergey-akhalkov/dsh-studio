@@ -698,88 +698,88 @@ export class Coordinator {
     if (peers.length === 0) return { kind: 'no-peers', text: 'no peers' }
     const question = requireText(input.question, 'question')
     const resource = optionalText(input.resource, 'resource', 300)
-    // Selection and the claim it may race on are one serialized block: two
-    // simultaneous first escalations share one manager and keep both claims.
-    const result = await this.#withLock(
-      workspace,
-      async (): Promise<{
-        readonly selected?: ManagerSelection
-        readonly topic: TopicRecord
-        readonly closed?: DecisionOutcome
-      }> => {
-        let selected: ManagerSelection | undefined
-        try {
-          selected = await this.#selectManagerLocked(workspace)
-        } catch (error) {
-          // Only a failed create/resume settles the question unavailable. A
-          // storage error is not manager unavailability and must surface.
-          if (!(error instanceof ManagerUnavailableError)) throw error
-          // The question is still recorded and settled when no coordinator can
-          // be created, so the asker learns the outcome instead of losing it.
-          this.#log(
-            `coordinator: the workspace coordinator could not be created (${error.message})`,
-          )
-        }
-        const openedAt = this.#deps.now()
-        const participants = [caller.session.id, ...peers.map((peer) => peer.session.id)].filter(
-          (sessionId, index, all) => all.indexOf(sessionId) === index,
-        )
-        const topic: TopicRecord = {
-          id: `topic-${randomUUID()}`,
-          workspace,
-          asker: caller.session.id,
-          question,
-          ...(resource === undefined ? {} : { resource }),
-          participants,
-          openedAt,
-          status: 'open',
-        }
-        // The topic is the recoverable escalation record: it is durable before
-        // the claim, generation roots, and question message it implies, so an
-        // interrupted publication is finished from the topic on the next
-        // evaluation and never leaves a lease or generation member without one.
-        await this.#deps.board.putTopic(topic)
-        if (resource !== undefined) await this.#recordClaim(workspace, resource, caller.session.id)
-        if (selected !== undefined) {
-          await this.#deps.board.putManager({
-            ...selected.manager,
-            roots: [...new Set([...selected.manager.roots, ...participants])],
-            lastActivityAt: openedAt,
-          })
-        }
-        await this.#deps.board.putMessage({
-          id: `message-${randomUUID()}`,
-          topicId: topic.id,
-          workspace,
-          author: caller.session.id,
-          kind: 'question',
-          text: question,
-          at: openedAt,
+    const answerDeadline = this.#deps.config.answerMinutes * 60_000
+    // Selection, publication, and dispatch are one serialized block: two
+    // simultaneous first escalations share one manager and keep both claims,
+    // and no escalation can sweep a question that has not been dispatched yet.
+    return await this.#withLock(workspace, async (): Promise<EscalationOutcome> => {
+      let current: ManagerSelection | undefined
+      try {
+        current = await this.#selectManagerLocked(workspace)
+      } catch (error) {
+        // Only a failed create/resume settles the question unavailable. A
+        // storage error is not manager unavailability and must surface.
+        if (!(error instanceof ManagerUnavailableError)) throw error
+        // The question is still recorded and settled when no coordinator can
+        // be created, so the asker learns the outcome instead of losing it.
+        this.#log(`coordinator: the workspace coordinator could not be created (${error.message})`)
+      }
+      const openedAt = this.#deps.now()
+      const participants = [caller.session.id, ...peers.map((peer) => peer.session.id)].filter(
+        (sessionId, index, all) => all.indexOf(sessionId) === index,
+      )
+      const topic: TopicRecord = {
+        id: `topic-${randomUUID()}`,
+        workspace,
+        asker: caller.session.id,
+        question,
+        ...(resource === undefined ? {} : { resource }),
+        participants,
+        openedAt,
+        status: 'open',
+      }
+      // The topic is the recoverable escalation record: it is durable before
+      // the claim, generation roots, and question message it implies, so an
+      // interrupted publication is finished from the topic on the next
+      // evaluation and never leaves a lease or generation member without one.
+      await this.#deps.board.putTopic(topic)
+      if (resource !== undefined) await this.#recordClaim(workspace, resource, caller.session.id)
+      if (current !== undefined) {
+        await this.#deps.board.putManager({
+          ...current.manager,
+          roots: [...new Set([...current.manager.roots, ...participants])],
+          lastActivityAt: openedAt,
         })
-        if (selected === undefined) {
-          const closed = await this.#closeTopicLocked(topic.id, {
-            kind: 'fallback',
-            reason: 'unavailable',
-          })
-          return { topic, closed }
-        }
-        return { selected, topic }
-      },
-    )
-    let selected = result.selected
-    let closed = result.closed
-    const { topic } = result
-    while (selected !== undefined) {
-      const live = this.#authorizedCoordinator(topic.workspace, selected.manager.sessionId)
-      if (live === selected.agent) {
-        const accepted = await deliverNotice(
-          live,
-          `New coordination topic ${topic.id} from ${topic.asker}${
-            resource === undefined ? '' : ` about ${resource}`
-          }: ${bound(question, 1200)}\nPublish one outcome with the coordinator tool: action \`decide\`, topicId \`${topic.id}\`.`,
-          `Coordination topic ${topic.id}`,
-        )
-        if (accepted) {
+      }
+      await this.#deps.board.putMessage({
+        id: `message-${randomUUID()}`,
+        topicId: topic.id,
+        workspace,
+        author: caller.session.id,
+        kind: 'question',
+        text: question,
+        at: openedAt,
+      })
+      if (current === undefined) {
+        await this.#closeTopicLocked(topic.id, { kind: 'fallback', reason: 'unavailable' })
+        return this.#unavailableOutcome(topic)
+      }
+      while (current !== undefined) {
+        const live = this.#authorizedCoordinator(topic.workspace, current.manager.sessionId)
+        if (live !== undefined) {
+          const fresh = this.#deps.board.topic(topic.id)
+          if (
+            fresh === undefined ||
+            fresh.status !== 'open' ||
+            this.#deps.board.decisionFor(fresh.id) !== undefined ||
+            this.#deps.now() - fresh.openedAt >= answerDeadline
+          ) {
+            if (fresh?.status === 'open') {
+              await this.#closeTopicLocked(fresh.id, { kind: 'fallback', reason: 'unavailable' })
+            }
+            return this.#unavailableOutcome(topic)
+          }
+          const accepted = await deliverNotice(
+            live,
+            `New coordination topic ${topic.id} from ${topic.asker}${
+              resource === undefined ? '' : ` about ${resource}`
+            }: ${bound(question, 1200)}\nPublish one outcome with the coordinator tool: action \`decide\`, topicId \`${topic.id}\`.`,
+            `Coordination topic ${topic.id}`,
+          )
+          if (!accepted) {
+            await this.#closeTopicLocked(topic.id, { kind: 'fallback', reason: 'failure' })
+            return this.#unavailableOutcome(topic)
+          }
           for (const peer of peers) {
             if (!this.#inWorkspace(peer, topic.workspace)) continue
             await deliverNotice(
@@ -792,19 +792,13 @@ export class Coordinator {
           }
           return {
             kind: 'escalated',
-            text: `escalated to coordinator Session ${selected.manager.sessionId} (#${selected.manager.number}) as topic ${topic.id}; continue working, the outcome arrives as a coordination notice.`,
+            text: `escalated to coordinator Session ${current.manager.sessionId} (#${current.manager.number}) as topic ${topic.id}; continue working, the outcome arrives as a coordination notice.`,
             topicId: topic.id,
-            coordinator: selected.manager.sessionId,
+            coordinator: current.manager.sessionId,
           }
         }
-        closed = await this.#withLock(topic.workspace, () =>
-          this.#closeTopicLocked(topic.id, { kind: 'fallback', reason: 'failure' }),
-        )
-        return this.#unavailableOutcome(topic, closed)
-      }
-      const replacement = await this.#withLock(topic.workspace, async () => {
         const manager = this.#deps.board.currentManager(topic.workspace)
-        if (manager !== undefined && manager.sessionId === selected?.manager.sessionId) {
+        if (manager !== undefined && manager.sessionId === current.manager.sessionId) {
           this.#log(
             `coordinator: ${manager.sessionId} left the workspace before question delivery; a successor takes over`,
           )
@@ -817,31 +811,31 @@ export class Coordinator {
           if (roots.length !== next.manager.roots.length) {
             const updated = { ...next.manager, roots }
             await this.#deps.board.putManager(updated)
-            return { manager: updated, agent: next.agent }
+            current = { manager: updated, agent: next.agent }
+          } else {
+            current = next
           }
-          return next
         } catch (error) {
           if (!(error instanceof ManagerUnavailableError)) throw error
           this.#log(
             `coordinator: the workspace coordinator could not be created (${error.message})`,
           )
-          closed = await this.#closeTopicLocked(topic.id, {
+          await this.#closeTopicLocked(topic.id, {
             kind: 'fallback',
             reason: 'unavailable',
           })
-          return undefined
+          return this.#unavailableOutcome(topic)
         }
-      })
-      selected = replacement
-    }
-    return this.#unavailableOutcome(topic, closed)
+      }
+      return this.#unavailableOutcome(topic)
+    })
   }
 
   /** Report a question that no eligible coordinator could accept. */
-  #unavailableOutcome(topic: TopicRecord, closed?: DecisionOutcome): EscalationOutcome {
+  #unavailableOutcome(topic: TopicRecord): EscalationOutcome {
     return {
       kind: 'unavailable',
-      text: `The workspace coordinator was unavailable; the question was recorded as topic ${topic.id} and settled without coordination: ${closed?.text ?? ''}`,
+      text: `The workspace coordinator was unavailable; the question was recorded as topic ${topic.id} and settled without coordination.`,
       topicId: topic.id,
     }
   }
