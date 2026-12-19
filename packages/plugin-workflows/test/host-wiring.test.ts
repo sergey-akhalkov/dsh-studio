@@ -14331,6 +14331,8 @@ describe('workflows start action selectors', () => {
       name: 'auth',
       taskId: taskIdOf('First task'),
     })
+    // Review activation runs in the background now; let it settle before the next start.
+    await new Promise((resolve) => setTimeout(resolve, 500))
     await start({
       action: 'start',
       definitionId: 'task-review',
@@ -19507,6 +19509,10 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     expect(String(record.error)).toContain('reviewQueue')
     expect(stub.releases).toHaveLength(0)
     const { readdir } = await import('node:fs/promises')
+    await waitFor(async () => {
+      const entries = await readdir(join(dir, '.dsh', 'workflows', 'snapshots')).catch(() => [])
+      return entries.length === 0
+    }, 5_000)
     const snapshots = await readdir(join(dir, '.dsh', 'workflows', 'snapshots')).catch(() => [])
     expect(snapshots).toHaveLength(0)
   })
@@ -20013,6 +20019,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     const text = await runStart(host, { action: 'start', all: true })
     // Both starts were issued before the first activation resolved, so both
     // reviewers exist without a second call.
+    await waitFor(() => activations.length >= 2, 5_000)
     expect(activations).toHaveLength(2)
     expect(text.split('\n')[0]).toBe('2 due review units: 2 started, 0 refused, 0 already live')
     expect(text).toContain('auth spec-review spec: started')
