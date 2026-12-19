@@ -569,6 +569,55 @@ describe('workflows tool', () => {
   })
 })
 
+describe('requestOwnerOverride arguments', () => {
+  it('accepts an explicit review unit start with the flag', () => {
+    expect(
+      parseWorkflowsToolArgs({
+        action: 'start',
+        definitionId: 'task-review',
+        change: 'auth',
+        task: '0123456789abcdef',
+        requestOwnerOverride: true,
+      }),
+    ).toMatchObject({ requestOwnerOverride: true, task: '0123456789abcdef' })
+  })
+
+  it('rejects batch starts, other actions, missing targets, and non-boolean values', () => {
+    expect(() =>
+      parseWorkflowsToolArgs({ action: 'start', all: true, requestOwnerOverride: true }),
+    ).toThrow(/not available to batch starts/u)
+    expect(() =>
+      parseWorkflowsToolArgs({
+        action: 'resume',
+        runId: 'run-1',
+        requestOwnerOverride: true,
+      }),
+    ).toThrow(/only to the start action/u)
+    expect(() =>
+      parseWorkflowsToolArgs({
+        action: 'start',
+        definitionId: 'task-review',
+        requestOwnerOverride: true,
+      }),
+    ).toThrow(/needs the change/u)
+    expect(() =>
+      parseWorkflowsToolArgs({
+        action: 'start',
+        change: 'auth',
+        requestOwnerOverride: true,
+      }),
+    ).toThrow(/needs a review definitionId/u)
+    expect(() =>
+      parseWorkflowsToolArgs({
+        action: 'start',
+        definitionId: 'task-review',
+        change: 'auth',
+        requestOwnerOverride: 'yes',
+      }),
+    ).toThrow(/must be a boolean/u)
+  })
+})
+
 describe('batch review start', () => {
   function settings(allowModelStart = true): Record<string, unknown> {
     return { allowModelStart, risk: 'low', gateOwnership: 'own', maxBlocks: 3, allowIntent: false }
