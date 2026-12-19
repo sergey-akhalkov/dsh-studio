@@ -1414,9 +1414,6 @@ describe('step phase timing', { timeout: 300_000 }, () => {
     const names = spans.map((span) => span.phase)
     for (const phase of [
       'queue-wait',
-      'history-seeding',
-      'shared-wait',
-      'shared-hold',
       'intent',
       'fingerprint',
       'recorder',
@@ -1424,6 +1421,9 @@ describe('step phase timing', { timeout: 300_000 }, () => {
       'listener:agent/pre-step:after',
     ]) {
       expect(names).toContain(phase)
+    }
+    for (const phase of ['history-seeding', 'shared-wait', 'shared-hold']) {
+      expect(names).not.toContain(phase)
     }
     // Every pair is closed on the journal's clock and never runs backwards.
     for (const span of spans) {

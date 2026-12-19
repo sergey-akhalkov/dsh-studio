@@ -6177,7 +6177,7 @@ export function apply(
           const activeWorkspace = workspace
           const sessionId = String(session.id)
           // Close the previous step's pairs before this one starts measuring.
-          flushStepPhases(activeWorkspace, sessionId)
+          await flushStepPhases(activeWorkspace, sessionId)
           trace = beginStepPhases(sessionId, payload.turn, payload.step)
           beforeOperation = trace.begin(listenerBeforePhase('agent/pre-step'))
           const previousTurn = turns.get(sessionId)
@@ -6691,7 +6691,7 @@ export function apply(
         turns.set(String(session.id), payload.turn)
         // The turn's last step closes here; a stop leaves its open pair started
         // so the surface reports it as unfinished rather than measured.
-        flushStepPhases(workspace, String(session.id))
+        await flushStepPhases(workspace, String(session.id))
         const summary = `turn ${String(payload.turn)} stop attempt`
         const stopWorkspace = workspace
         const stopSessionId = String(session.id)
