@@ -345,16 +345,21 @@ describe('continuous execution Host integration', () => {
       scope: { kind: 'changes', changes: ['alpha'] },
     })
     expect(intake.status).toBe('authorized')
-    const decision = (await host.emit(
-      'tools/pre-execute',
-      {
-        agent: host.agent,
-        callId: 'call-complete',
-        name: 'update_goal',
-        arguments: { action: 'complete' },
-      },
-      async () => ({ kind: 'continue' }),
-    )) as { kind?: string; reason?: string } | undefined
+    let decision: { kind?: string; reason?: string } | undefined
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      decision = (await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: 'call-complete',
+          name: 'update_goal',
+          arguments: { action: 'complete' },
+        },
+        async () => ({ kind: 'continue' }),
+      )) as { kind?: string; reason?: string } | undefined
+      if (decision?.reason?.includes('managed completion refused') === true) break
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
     expect(decision?.kind).toBe('deny')
     expect(decision?.reason).toContain('managed completion refused')
   })
@@ -511,16 +516,21 @@ describe('continuous execution Host integration', () => {
     expect(refusal).toContain('managed completion refused')
     expect(refusal).toContain('add-beta')
     expect(refusal).toContain('add-gamma')
-    const decision = (await host.emit(
-      'tools/pre-execute',
-      {
-        agent: host.agent,
-        callId: 'call-goal',
-        name: 'update_goal',
-        arguments: { action: 'complete' },
-      },
-      async () => ({ kind: 'continue' }),
-    )) as { kind?: string; reason?: string } | undefined
+    let decision: { kind?: string; reason?: string } | undefined
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      decision = (await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: 'call-goal',
+          name: 'update_goal',
+          arguments: { action: 'complete' },
+        },
+        async () => ({ kind: 'continue' }),
+      )) as { kind?: string; reason?: string } | undefined
+      if (decision?.reason?.includes('managed completion refused') === true) break
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
     expect(decision?.kind).toBe('deny')
     expect(decision?.reason).toContain('managed completion refused')
     expect(decision?.reason).toContain('add-beta')
@@ -1127,10 +1137,18 @@ describe('continuous execution Host integration', () => {
       turn: 1,
       signal: controller.signal,
     })
-    const stoppedStatus = await service.status(
+    let stoppedStatus = await service.status(
       { sessionId: 'session-1', workspace, repositoryId: workspace },
       { executionId },
     )
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (stoppedStatus.ok && (stoppedStatus as { state?: string }).state === 'stopped') break
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      stoppedStatus = await service.status(
+        { sessionId: 'session-1', workspace, repositoryId: workspace },
+        { executionId },
+      )
+    }
     expect(stoppedStatus.ok).toBe(true)
     if (stoppedStatus.ok) expect(stoppedStatus.state).toBe('stopped')
     await service.reconcileNow(workspace)

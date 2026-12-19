@@ -1387,23 +1387,52 @@ function fakeHost(
       for (const listener of agentListeners.get(name) ?? []) listener(...args)
     },
     async emit(name: string, ...args: unknown[]): Promise<unknown> {
-      // A pre-execute or execute dispatch is a waterfall: each listener's `next`
-      // continues into the next listener, and the outermost decision wins.
-      if (name === 'tools/pre-execute' || name === 'tools/execute') {
-        const [payload, finalNext] = args
-        let next: () => unknown = finalNext as () => unknown
-        for (const listener of [...(listeners.get(name) ?? [])].reverse()) {
-          const following = next
-          next = () => listener(payload, following)
+      const dispatch = async (): Promise<unknown> => {
+        // A pre-execute or execute dispatch is a waterfall: each listener's `next`
+        // continues into the next listener, and the outermost decision wins.
+        if (name === 'tools/pre-execute' || name === 'tools/execute') {
+          const [payload, finalNext] = args
+          let next: () => unknown = finalNext as () => unknown
+          for (const listener of [...(listeners.get(name) ?? [])].reverse()) {
+            const following = next
+            next = () => listener(payload, following)
+          }
+          const outcome = await next()
+          notifySettlement()
+          return outcome
         }
-        const outcome = await next()
+        let result: unknown
+        for (const listener of listeners.get(name) ?? []) result = await listener(...args)
         notifySettlement()
-        return outcome
+        return result
       }
-      let result: unknown
-      for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-      notifySettlement()
-      return result
+      // Prepared decisions are computed in the background. A legacy synchronous
+      // test asks for the decision; wait for preparation and ask again, dropping
+      // only the synthetic pending steer from this probe.
+      let outcome: unknown
+      for (let attempt = 0; attempt < 6000; attempt += 1) {
+        const steerStart = steers.length
+        outcome = await dispatch()
+        const reason =
+          typeof outcome === 'object' && outcome !== null && 'reason' in outcome
+            ? String((outcome as { reason?: unknown }).reason ?? '')
+            : typeof outcome === 'string'
+              ? outcome
+              : ''
+        const addedPendingSteer = steers
+          .slice(steerStart)
+          .some((message) => JSON.stringify(message).includes('workflows state is being prepared'))
+        if (!reason.includes('workflows state is being prepared') && !addedPendingSteer) {
+          return outcome
+        }
+        for (let index = steers.length - 1; index >= steerStart; index -= 1) {
+          if (JSON.stringify(steers[index]).includes('workflows state is being prepared')) {
+            steers.splice(index, 1)
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      return outcome
     },
     dispose(): void {
       for (let index = disposers.length - 1; index >= 0; index -= 1) {

@@ -707,6 +707,42 @@ function getDigestEntry(key: string): CachedDigestEntry | undefined {
 }
 
 /**
+ * Directories with no visible tracked/untracked entries still need a listing in
+ * the cache: a file created later inside an empty directory (for example `src`)
+ * must invalidate the digest instead of being invisible to warm validation.
+ */
+async function extraDirectoriesForDigest(root: string, signal: AbortSignal): Promise<string[]> {
+  const extras: string[] = []
+  let pending: string[] = ['']
+  while (pending.length > 0) {
+    const next: string[] = []
+    for (const relativeDir of pending) {
+      throwIfAbortedSignal(signal)
+      const absoluteDir = relativeDir === '' ? root : resolve(root, relativeDir)
+      let entries: Awaited<ReturnType<typeof readdir>>
+      try {
+        entries = await readdir(absoluteDir, { withFileTypes: true })
+      } catch (error) {
+        if (signal.aborted) throw error
+        continue
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue
+        const name = String(entry.name)
+        if (name.startsWith('.') || name === 'node_modules') continue
+        const path = relativeDir === '' ? name : `${relativeDir}/${name}`
+        if (ignoredForDigest(path)) continue
+        const absolute = resolve(root, path)
+        extras.push(absolute)
+        next.push(path)
+      }
+    }
+    pending = next
+  }
+  return extras
+}
+
+/**
  * The canonical worktree content digest, computed once per verified input
  * state. Verified file/dir state is cached per worktree identity and checked on
  * every call: stat is never trusted as content proof, and the cache entry is
@@ -782,6 +818,8 @@ async function computeWorktreeDigest(
         current = next
       }
     }
+    const extras = await extraDirectoriesForDigest(root, signal)
+    for (const directory of extras) directorySet.add(directory)
 
     await forEachLimited(trackedPaths, DIGEST_CONCURRENCY, async (path) => {
       throwIfAbortedSignal(signal)

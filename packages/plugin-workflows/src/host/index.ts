@@ -356,6 +356,7 @@ import {
   writeRun,
   writeRunSync,
 } from './runs.js'
+import { PRIORITY } from './runtime/contracts.js'
 import { HostRuntimeBridge } from './runtime/host-bridge.js'
 import {
   hostSubagentRunner as buildSubagentRunner,
@@ -389,10 +390,11 @@ import {
   askResultOutcome,
   checkpointRequired,
   classifyIntent,
+  type DefinitionEvaluation,
   type DefinitionEvent,
   evaluateDefinitions,
   evaluateDefinitionTrigger,
-  evaluateIntents,
+  evaluateIntentDefinition,
   forgetSettledTriggerKey,
   intentDedupeKey,
   type ObligationReason,
@@ -2634,6 +2636,83 @@ export function apply(
     })
     return runtimeBridge
   }
+  const runInBackground = <T>(
+    workspace: string,
+    label: string,
+    work: () => Promise<T>,
+  ): Promise<T> => {
+    const bridge = runtimeFor()
+    if (bridge !== undefined) {
+      const submitted = bridge.enqueue(workspace, {
+        id: `${label}:${randomUUID()}`,
+        priority: PRIORITY.gateOrCancel,
+        workspaceId: workspace,
+        heavy: true,
+        run: work,
+      })
+      if (submitted.ok) return submitted.promise
+    }
+    return new Promise<T>((resolvePromise, rejectPromise) => {
+      const timer = setTimeout(() => {
+        void Promise.resolve().then(work).then(resolvePromise, rejectPromise)
+      }, 0)
+      timer.unref?.()
+    })
+  }
+  const backgroundTask = (workspace: string, label: string, work: () => Promise<void>): void => {
+    if (pluginDisposed) return
+    void runInBackground(workspace, label, async () => {
+      if (pluginDisposed) return
+      try {
+        await work()
+      } catch (error) {
+        publishListenerError(workspace, error)
+      }
+    }).catch(() => undefined)
+  }
+  const submitRuntimeEvent = (
+    workspace: string,
+    kind: Parameters<HostRuntimeBridge['submit']>[1]['kind'],
+    payload: Parameters<HostRuntimeBridge['submit']>[1]['payload'],
+    context: Omit<
+      Parameters<HostRuntimeBridge['submit']>[1],
+      'workspaceId' | 'kind' | 'payload'
+    > = {},
+  ): void => {
+    const bridge = runtimeFor()
+    if (bridge === undefined) return
+    try {
+      bridge.submit(workspace, { kind, payload, ...context })
+    } catch {
+      // Runtime intake is observational; a rejected compact event never fails a handler.
+    }
+  }
+  type ChangeLeadAssignment = Awaited<
+    ReturnType<typeof executionService.resolveChangeLeadBySession>
+  >
+  const changeLeadAssignments = new Map<string, { readonly assignment: ChangeLeadAssignment }>()
+  const changeLeadRefreshing = new Set<string>()
+  const changeLeadKey = (workspace: string, sessionId: string): string =>
+    `${workspaceStoreKey(workspace)}\u0000${sessionId}`
+  const refreshChangeLeadAssignment = (workspace: string, sessionId: string): void => {
+    if (!executionService.enabled || pluginDisposed) return
+    const key = changeLeadKey(workspace, sessionId)
+    if (changeLeadRefreshing.has(key)) return
+    const generation = sessionGeneration(sessionId)
+    changeLeadRefreshing.add(key)
+    backgroundTask(workspace, 'change-lead-state', async () => {
+      try {
+        const assignment = await executionService
+          .resolveChangeLeadBySession(workspace, sessionId)
+          .catch(() => null)
+        if (assignment === null) return
+        if (pluginDisposed || sessionGeneration(sessionId) !== generation) return
+        changeLeadAssignments.set(key, { assignment })
+      } finally {
+        changeLeadRefreshing.delete(key)
+      }
+    })
+  }
   /** Load the host key once; a failure is reported and leaves runs unsigned. */
   const ensureAuth = (): Promise<HostAuth | undefined> => {
     authPromise ??= HostAuth.load()
@@ -2798,7 +2877,7 @@ export function apply(
    * otherwise one short wait for the in-flight load. Undefined means the
    * catalog is not proven ready, so a protected command must fail closed now.
    */
-  const definitionsForBounded = async (workspace: string): Promise<Definition[] | undefined> => {
+  const definitionsReady = (workspace: string): Definition[] | undefined => {
     const loaded = definitionsByWorkspace.get(workspace)
     if (
       loaded !== undefined &&
@@ -2807,9 +2886,14 @@ export function apply(
     ) {
       return [...loaded]
     }
-    // Never make a handler wait for disk: start the cold load off-path and
-    // fail closed until the prepared catalog is ready.
-    void loadDefinitions(workspace).catch(() => undefined)
+    return undefined
+  }
+  const definitionsForBounded = async (workspace: string): Promise<Definition[] | undefined> => {
+    const loaded = definitionsReady(workspace)
+    if (loaded !== undefined) return loaded
+    backgroundTask(workspace, 'definitions', async () => {
+      await loadDefinitions(workspace)
+    })
     return undefined
   }
   /** Start one run for an active trigger; persistence happens before success. */
@@ -3636,7 +3720,7 @@ export function apply(
                 checkActive: async () => {
                   if (reclaimChange === undefined) return false
                   const names = await activeChangeNames(workspace).catch(() => undefined)
-                  return names !== undefined && names.has(reclaimChange)
+                  return names?.has(reclaimChange) === true
                 },
               },
             ).catch(() => undefined)
@@ -3876,7 +3960,7 @@ export function apply(
           }
           const checkActive = async (): Promise<boolean> => {
             const names = await activeChangeNames(workspace).catch(() => undefined)
-            return names !== undefined && names.has(change)
+            return names?.has(change) === true
           }
           if (otherFence()) return
           if (!(await checkActive()) || otherFence()) return
@@ -3909,6 +3993,7 @@ export function apply(
   }
   /** Mark unfinished runs from a previous process interrupted, never completed. */
   const recoveries = new Map<string, Promise<void>>()
+  const recoveriesSettled = new Set<string>()
   // Runs whose recovery write failed: a retry pass touches only these ids, so a
   // run that resumed since the failure is never re-interrupted.
   const failedRecoveries = new Map<string, Set<string>>()
@@ -3918,7 +4003,10 @@ export function apply(
     if (existing !== undefined) return existing
     const promise = (async () => {
       try {
-        if ((await storedRuns(workspace)).length === 0 || pluginDisposed) return
+        if ((await storedRuns(workspace)).length === 0 || pluginDisposed) {
+          if (!pluginDisposed) recoveriesSettled.add(workspace)
+          return
+        }
         const auth = await ensureAuth()
         if (auth === undefined || pluginDisposed) return
         const retry = failedRecoveries.get(workspace)
@@ -3945,6 +4033,7 @@ export function apply(
           // The failure also keeps a load-time adoption scan available.
           failedRecoveries.set(workspace, new Set(result.failed))
           recoveries.delete(workspace)
+          recoveriesSettled.delete(workspace)
           console.error(
             `workflows: ${String(result.failed.length)} run(s) failed to recover (${result.failed.join(', ')}); the next event retries only them`,
           )
@@ -3974,7 +4063,7 @@ export function apply(
               checkActive: async () => {
                 if (change === undefined) return false
                 const names = await activeChangeNames(workspace).catch(() => undefined)
-                return names !== undefined && names.has(change)
+                return names?.has(change) === true
               },
             }).catch(() => undefined)
           }
@@ -4013,8 +4102,10 @@ export function apply(
           // Retention runs at boot, before the next session adds history.
           await pruneRuns(workspace, { auth })
           await refreshPromptRuns(workspace)
+          if (!failedRecoveries.has(workspace)) recoveriesSettled.add(workspace)
         }
       } catch (error) {
+        recoveriesSettled.delete(workspace)
         console.error(
           `workflows: run recovery failed (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`,
         )
@@ -4046,6 +4137,7 @@ export function apply(
         watchChanges(workspace)
         void loadDefinitions(workspace)
         recoverIfNeeded(workspace)
+        refreshChangeLeadAssignment(workspace, String(session.id))
       }
     } catch {
       // A session without a usable workspace keeps the rest of the host working.
@@ -4053,6 +4145,11 @@ export function apply(
   }
   ctx.effect(() => () => {
     pluginDisposed = true
+    if (runtimeBridge !== undefined) {
+      const bridge = runtimeBridge
+      runtimeBridge = undefined
+      void bridge.dispose().catch(() => undefined)
+    }
     for (const health of healths.values()) health.dispose()
     healths.clear()
     for (const watcher of watchers.values()) void watcher.dispose()
@@ -4743,6 +4840,7 @@ export function apply(
   const intentTurns = new Map<string, number>()
   /** The turn whose early lane evaluation already ran per session. */
   const laneEarlyTurns = new Map<string, number>()
+  const laneEarlyRunning = new Set<string>()
   /**
    * The lane-assignment refusal for one change, shared by the turn close and the
    * early pre-step evaluation. It fails open on an uncertified parity report for
@@ -6332,6 +6430,7 @@ export function apply(
             stepId: String(payload.step),
             payload: { origin: origin === 'root' ? 'root' : 'subagent', step: payload.step },
           })
+          refreshChangeLeadAssignment(activeWorkspace, sessionId)
           if (origin === 'root' && executionService.enabled) {
             const observationDeadline = Date.now() + 150
             const observe = (work: Promise<unknown>): Promise<void> =>
@@ -6516,34 +6615,39 @@ export function apply(
           const text = lastUserText(payload.messages as readonly unknown[])
           if (text !== undefined && intentTurns.get(sessionId) !== payload.turn) {
             intentTurns.set(sessionId, payload.turn)
-            trace.begin('intent')
-            const intentAborted = (): boolean => payload.signal?.aborted === true
-            const classification = classifyIntent(text)
-            const definitions = await definitionsForBounded(activeWorkspace)
-            if (definitions === undefined) {
-              trace.end('intent')
-              return delegate()
-            }
-            if (intentAborted()) {
-              trace.end('intent')
-              return delegate()
-            }
-            const intentDefinitions = definitions.filter(
-              (definition) => definition.trigger.kind === 'intent',
-            )
-            if (classification !== undefined && intentDefinitions.length > 0) {
-              // Intent admission stays serialized behind the pre-step recording:
-              // its history recheck must see a rival run admitted in that gap.
+            const intentTurn = payload.turn
+            const intentSignal = payload.signal
+            const intentGeneration = sessionGeneration(sessionId)
+            backgroundTask(activeWorkspace, 'intent', async () => {
+              const intentAborted = (): boolean =>
+                pluginDisposed ||
+                intentGeneration !== sessionGeneration(sessionId) ||
+                intentSignal?.aborted === true ||
+                turnCancelled(sessionId, intentTurn)
+              const classification = classifyIntent(text)
+              if (classification !== undefined) {
+                submitRuntimeEvent(
+                  activeWorkspace,
+                  'owner/intent',
+                  {
+                    intent: classification.intent,
+                    confidence: classification.confidence,
+                    classifier: classification.classifier,
+                  },
+                  { sessionId, turnId: String(intentTurn) },
+                )
+              }
+              await ensureAuth().catch(() => undefined)
+              const definitions = await definitionsFor(activeWorkspace)
+              if (intentAborted()) return
+              const intentDefinitions = definitions.filter(
+                (definition) => definition.trigger.kind === 'intent',
+              )
+              if (classification === undefined || intentDefinitions.length === 0) return
               await recorder.catch(() => undefined)
-              if (intentAborted()) {
-                trace.end('intent')
-                return delegate()
-              }
+              if (intentAborted()) return
               await recoverIfNeeded(activeWorkspace)
-              if (intentAborted()) {
-                trace.end('intent')
-                return delegate()
-              }
+              if (intentAborted()) return
               const intentAuth = storedAuth
               const prepareIntentHistory = async (): Promise<{
                 readonly runs: readonly WorkflowRun[]
@@ -6559,21 +6663,15 @@ export function apply(
                 }
               }
               let intentHistory = await prepareIntentHistory()
-              if (intentAborted()) {
-                trace.end('intent')
-                return delegate()
-              }
-              const intentWait = trace?.begin('shared-wait')
+              if (intentAborted()) return
               let releaseIntentAdmission = await acquireAdmission(activeWorkspace, {
                 session: sessionId,
-                turn: payload.turn,
-                ...(payload.signal === undefined ? {} : { signal: payload.signal }),
+                turn: intentTurn,
+                ...(intentSignal === undefined ? {} : { signal: intentSignal }),
               })
-              if (intentWait !== undefined) trace?.end(intentWait)
               if (intentAborted()) {
                 await releaseIntentAdmission()
-                trace.end('intent')
-                return delegate()
+                return
               }
               const intentRevisionIsCurrent = async (): Promise<boolean> => {
                 if (intentAuth === undefined) return true
@@ -6591,35 +6689,25 @@ export function apply(
                 for (let attempt = 0; attempt < 64 && intentComplete; attempt += 1) {
                   if (await intentRevisionIsCurrent()) break
                   await releaseIntentAdmission()
-                  if (intentAborted()) {
-                    trace.end('intent')
-                    return delegate()
-                  }
+                  if (intentAborted()) return
                   const revisionBefore = runStoreRevision(activeWorkspace)
                   intentHistory = await prepareIntentHistory()
                   const revisionAfter = runStoreRevision(activeWorkspace)
                   intentComplete = intentHistory.complete && revisionBefore === revisionAfter
-                  if (intentAborted()) {
-                    trace.end('intent')
-                    return delegate()
-                  }
-                  const refreshedWait = trace?.begin('shared-wait')
+                  if (intentAborted()) return
                   releaseIntentAdmission = await acquireAdmission(activeWorkspace, {
                     session: sessionId,
-                    turn: payload.turn,
-                    ...(payload.signal === undefined ? {} : { signal: payload.signal }),
+                    turn: intentTurn,
+                    ...(intentSignal === undefined ? {} : { signal: intentSignal }),
                   })
-                  if (refreshedWait !== undefined) trace?.end(refreshedWait)
                   if (intentAborted()) {
                     await releaseIntentAdmission()
-                    trace.end('intent')
-                    return delegate()
+                    return
                   }
                 }
                 if (intentComplete && !(await intentRevisionIsCurrent())) intentComplete = false
               }
               const intentRuns: WorkflowRun[] = [...intentHistory.runs]
-              const intentHold = trace?.begin('shared-hold')
               try {
                 const intentFull =
                   !intentComplete ||
@@ -6627,118 +6715,167 @@ export function apply(
                 let intentStarted = 0
                 const sessionSeen = seen.get(sessionId) ?? new Map<string, number>()
                 seen.set(sessionId, sessionSeen)
-                const rows = evaluateIntents(intentDefinitions, classification, {
+                const intentContext = {
                   allowIntent: engineAllowIntent,
                   confirmed: true,
                   enabled: true,
                   ready: true,
                   session: sessionId,
                   workspace: activeWorkspace,
-                  turn: payload.turn,
-                  isDuplicate: (key) => sessionSeen.has(key),
-                  markKey: (key) => sessionSeen.set(key, journal.time()),
-                  startRun: (definition) => {
-                    const auth = storedAuth
-                    if (auth === undefined) {
-                      return {
-                        ok: false,
-                        reason: 'the host key is unavailable; no run was created',
-                      }
+                  turn: intentTurn,
+                  isDuplicate: (key: string) => sessionSeen.has(key),
+                  markKey: (key: string) => {
+                    sessionSeen.set(key, journal.time())
+                  },
+                }
+                const startIntentRun = async (
+                  definition: (typeof intentDefinitions)[number],
+                ): Promise<{
+                  readonly ok: boolean
+                  readonly reason?: string
+                  readonly runId?: string
+                }> => {
+                  const auth = storedAuth
+                  if (auth === undefined) {
+                    return {
+                      ok: false,
+                      reason: 'the host key is unavailable; no run was created',
                     }
-                    if (
-                      !isReviewDefinition(definition) &&
-                      (intentFull || liveSlotCount(intentRuns) + intentStarted >= maxRuns)
-                    ) {
-                      return {
-                        ok: false,
-                        reason: !intentComplete
-                          ? 'the run history could not be read completely; no run was created'
-                          : `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
-                      }
+                  }
+                  if (
+                    !isReviewDefinition(definition) &&
+                    (intentFull || liveSlotCount(intentRuns) + intentStarted >= maxRuns)
+                  ) {
+                    return {
+                      ok: false,
+                      reason: !intentComplete
+                        ? 'the run history could not be read completely; no run was created'
+                        : `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
                     }
-                    if (!intentComplete) {
-                      return {
-                        ok: false,
-                        reason: 'the run history could not be read completely; no run was created',
-                      }
+                  }
+                  if (!intentComplete) {
+                    return {
+                      ok: false,
+                      reason: 'the run history could not be read completely; no run was created',
                     }
-                    reserveStart(activeWorkspace)
-                    try {
-                      // The stop wins over starting a workflow intent run.
-                      if (intentAborted()) {
-                        return { ok: false, reason: 'the turn was stopped; no run was started' }
-                      }
-                      const key = intentDedupeKey(definition, classification, {
-                        session: sessionId,
-                        turn: payload.turn,
-                      })
-                      const entryGeneration = sessionGeneration(sessionId)
-                      const run = createRun({
-                        definition: {
-                          id: definition.id,
-                          name: definition.name,
-                          version: definition.version,
-                        },
-                        trigger: 'intent',
-                        session: sessionId,
-                        workspace: activeWorkspace,
-                        context: {
-                          intent: classification.intent,
-                          confidence: classification.confidence,
-                          classifier: classification.classifier,
-                        },
-                        steps: definition.steps.map((step) => step.id),
-                        now: journal.time(),
-                        ...(key === undefined ? {} : { dedupeKey: key }),
-                      })
-                      creationCounter += 1
-                      runCreationOrder.set(run.id, creationCounter)
-                      knownRunsById.set(run.id, run.session)
-                      const fenced =
-                        endedSessionIds.has(sessionId) ||
-                        entryGeneration !== sessionGeneration(sessionId)
-                      writeRunSync(
-                        activeWorkspace,
-                        fenced
-                          ? setRunStatus(
-                              run,
-                              'interrupted',
-                              journal.time(),
-                              'the session ended before the run started',
-                            )
-                          : run,
-                        auth,
-                        { cancelled: intentAborted },
-                      )
-                      if (intentAborted()) {
-                        // The stop landed during the write: the unresumed run is
-                        // left interrupted rather than announced as started.
-                        writeRunSync(
-                          activeWorkspace,
-                          setRunStatus(
+                  }
+                  reserveStart(activeWorkspace)
+                  try {
+                    if (intentAborted()) {
+                      return { ok: false, reason: 'the turn was stopped; no run was started' }
+                    }
+                    const key = intentDedupeKey(definition, classification, {
+                      session: sessionId,
+                      turn: intentTurn,
+                    })
+                    const entryGeneration = sessionGeneration(sessionId)
+                    const run = createRun({
+                      definition: {
+                        id: definition.id,
+                        name: definition.name,
+                        version: definition.version,
+                      },
+                      trigger: 'intent',
+                      session: sessionId,
+                      workspace: activeWorkspace,
+                      context: {
+                        intent: classification.intent,
+                        confidence: classification.confidence,
+                        classifier: classification.classifier,
+                      },
+                      steps: definition.steps.map((step) => step.id),
+                      now: journal.time(),
+                      ...(key === undefined ? {} : { dedupeKey: key }),
+                    })
+                    creationCounter += 1
+                    runCreationOrder.set(run.id, creationCounter)
+                    knownRunsById.set(run.id, run.session)
+                    const fenced =
+                      endedSessionIds.has(sessionId) ||
+                      entryGeneration !== sessionGeneration(sessionId)
+                    const published = await writeRun(
+                      activeWorkspace,
+                      fenced
+                        ? setRunStatus(
                             run,
                             'interrupted',
                             journal.time(),
-                            'the turn was stopped before the run started',
-                          ),
-                          auth,
-                        )
-                        return { ok: false, reason: 'the turn was stopped; no run was started' }
-                      }
-                      _lifecycleEpoch += 1
-                      intentStarted += 1
-                      return { ok: true, runId: run.id }
-                    } catch (error) {
-                      return { ok: false, reason: runFailure(error) }
-                    } finally {
-                      releaseStart(activeWorkspace)
+                            'the session ended before the run started',
+                          )
+                        : run,
+                      auth,
+                      { cancelled: intentAborted },
+                    )
+                    if (!published || intentAborted()) {
+                      await writeRun(
+                        activeWorkspace,
+                        setRunStatus(
+                          run,
+                          'interrupted',
+                          journal.time(),
+                          'the turn was stopped before the run started',
+                        ),
+                        auth,
+                      ).catch(() => undefined)
+                      return { ok: false, reason: 'the turn was stopped; no run was started' }
                     }
-                  },
-                })
+                    _lifecycleEpoch += 1
+                    intentStarted += 1
+                    return { ok: true, runId: run.id }
+                  } catch (error) {
+                    return { ok: false, reason: runFailure(error) }
+                  } finally {
+                    releaseStart(activeWorkspace)
+                  }
+                }
+                const rows: DefinitionEvaluation[] = []
+                for (const definition of intentDefinitions) {
+                  const row = evaluateIntentDefinition(definition, classification, intentContext)
+                  if (!row.matched) {
+                    rows.push(row)
+                    continue
+                  }
+                  const key = intentDedupeKey(definition, classification, {
+                    session: sessionId,
+                    turn: intentTurn,
+                  })
+                  if (definition.trigger.mode !== 'active') {
+                    if (key !== undefined) intentContext.markKey(key)
+                    rows.push({ ...row, reason: 'would-fire' })
+                    continue
+                  }
+                  if (!engineAllowIntent || !definition.settings.allowIntent) {
+                    const reason = definition.settings.allowIntent
+                      ? 'active intent stays shadow because allowIntent is false'
+                      : 'active intent refused because this definition did not opt in with allowIntent'
+                    rows.push({
+                      ...row,
+                      reason: 'would-fire',
+                      detail: row.detail === undefined ? reason : `${row.detail}; ${reason}`,
+                    })
+                    continue
+                  }
+                  const outcome = await startIntentRun(definition)
+                  if (outcome.ok) {
+                    if (key !== undefined) intentContext.markKey(key)
+                    rows.push({
+                      ...row,
+                      reason: 'run-created',
+                      ...(outcome.runId === undefined ? {} : { runId: outcome.runId }),
+                    })
+                  } else {
+                    const reason = outcome.reason ?? 'the run was not started'
+                    rows.push({
+                      ...row,
+                      reason: 'run-suppressed',
+                      detail: row.detail === undefined ? reason : `${row.detail}; ${reason}`,
+                    })
+                  }
+                }
                 await recordEngineEvaluation(
                   activeWorkspace,
                   sessionId,
-                  payload.turn,
+                  intentTurn,
                   'intent',
                   classification.intent,
                   `intent ${classification.intent} (${classification.confidence.toFixed(2)})`,
@@ -6753,17 +6890,10 @@ export function apply(
                   })),
                 )
               } finally {
-                if (intentHold !== undefined) trace?.end(intentHold)
                 await releaseIntentAdmission()
               }
-            }
-            trace.end('intent')
+            })
           }
-          // The first retained task tick evaluates the owned lane gate before the
-          // close: the close stays the backstop, and this non-blocking steer
-          // arrives while the turn still runs. One evaluation per turn, and it
-          // never prunes: a note for a completed lane is still close-time
-          // progress evidence.
           const seededFork = (session.header as { isSeeded?: unknown }).isSeeded === true
           if (
             !seededFork &&
@@ -6771,80 +6901,109 @@ export function apply(
             laneEarlyTurns.get(sessionId) !== payload.turn
           ) {
             const metrics = turnMetrics.get(sessionId)
-            if (metrics !== undefined && metrics.turn === payload.turn && metrics.ticked.size > 0) {
-              const signal = payload.signal
-              // A stopped turn does no git work and sends nothing.
-              if (signal.aborted) return delegate()
-              // A tick outside an active change is not the trigger and must not
-              // consume the turn's one evaluation.
-              const active = await activeChangeNames(activeWorkspace)
-              if (signal.aborted) return delegate()
-              const tickedChanges = [...metrics.ticked.keys()].filter((change) =>
-                active.has(change),
-              )
-              if (tickedChanges.length > 0) {
-                laneEarlyTurns.set(sessionId, payload.turn)
-                const calls = sessionToolCalls.get(sessionId) ?? []
-                const baseline = baselineFingerprintOf(sessionId, payload.turn)
-                const baselineFingerprint = baseline.fingerprint
-                let currentFingerprint: string | undefined
-                try {
-                  currentFingerprint =
-                    baseline.uncertain || baselineFingerprint === undefined
-                      ? undefined
-                      : await implementationFingerprint(activeWorkspace, defaultGit, signal)
-                } catch (error) {
-                  // A user stop cancels the fingerprint instead of failing the step.
-                  if (signal.aborted) return delegate()
-                  throw error
-                }
-                if (signal.aborted) return delegate()
-                const implementationChanged =
-                  baseline.uncertain ||
-                  (currentFingerprint !== undefined && currentFingerprint !== baselineFingerprint)
-                const codeChanged =
-                  implementationChanged ||
-                  codeChangedThisTurn(calls, activeWorkspace, payload.turn) ||
-                  metrics.lastWriteAt !== undefined
-                // Share the close's read-only collection: an involved sibling
-                // change with a shell-only implementation edit is evaluated too.
-                const changes = (await involvedChangesOf(activeWorkspace, sessionId, payload.turn))
-                  .changes
-                for (const change of tickedChanges) changes.add(change)
-                const texts: string[] = []
-                for (const change of [...changes].sort()) {
-                  if (signal.aborted) return delegate()
-                  const text = await ownedLaneRefusal(
-                    activeWorkspace,
-                    sessionId,
-                    change,
-                    payload.turn,
-                    calls,
-                    codeChanged,
-                    metrics.ticked.get(change),
-                    payload.agent,
-                  )
-                  if (text !== undefined) texts.push(text)
-                }
-                if (texts.length > 0 && !signal.aborted) {
-                  const message = {
-                    id: randomUUID(),
-                    role: 'user' as const,
-                    content: [{ type: 'text', text: texts.join('\n') }],
-                    source: { kind: 'workflows-gate' },
-                  }
-                  payload.agent.steer(message as never)
-                  // The turn may abort before the step claims this message.
-                  const remove = (): void => {
+            const signal = payload.signal
+            if (
+              metrics !== undefined &&
+              metrics.turn === payload.turn &&
+              metrics.ticked.size > 0 &&
+              signal?.aborted !== true
+            ) {
+              const earlyKey = `${workspaceStoreKey(activeWorkspace)}\u0000${sessionId}\u0000${String(payload.turn)}`
+              if (!laneEarlyRunning.has(earlyKey)) {
+                laneEarlyRunning.add(earlyKey)
+                const turn = payload.turn
+                const agent = payload.agent
+                const generation = sessionGeneration(sessionId)
+                const tickedSnapshot = new Map(
+                  [...metrics.ticked].map(([change, ids]) => [change, new Set(ids)] as const),
+                )
+                const calls = [...(sessionToolCalls.get(sessionId) ?? [])]
+                const baseline = baselineFingerprintOf(sessionId, turn)
+                const lastWriteAt = metrics.lastWriteAt
+                backgroundTask(activeWorkspace, 'lane-early', async () => {
+                  try {
+                    const stopped = (): boolean =>
+                      pluginDisposed ||
+                      generation !== sessionGeneration(sessionId) ||
+                      signal?.aborted === true ||
+                      turnCancelled(sessionId, turn)
+                    if (stopped()) return
+                    const active = await activeChangeNames(activeWorkspace).catch(() => undefined)
+                    if (active === undefined || stopped()) return
+                    const tickedChanges = [...tickedSnapshot.keys()].filter((change) =>
+                      active.has(change),
+                    )
+                    if (tickedChanges.length === 0) return
+                    laneEarlyTurns.set(sessionId, turn)
+                    let currentFingerprint: string | undefined
                     try {
-                      payload.agent.inbox.remove(message.id as never)
-                    } catch {
-                      // A disposed agent owns no inbox any more.
+                      currentFingerprint =
+                        baseline.uncertain || baseline.fingerprint === undefined
+                          ? undefined
+                          : await implementationFingerprint(activeWorkspace, defaultGit, signal)
+                    } catch (error) {
+                      if (stopped()) return
+                      throw error
                     }
+                    if (stopped()) return
+                    const implementationChanged =
+                      baseline.uncertain ||
+                      (currentFingerprint !== undefined &&
+                        currentFingerprint !== baseline.fingerprint)
+                    const codeChanged =
+                      implementationChanged ||
+                      codeChangedThisTurn(calls, activeWorkspace, turn) ||
+                      lastWriteAt !== undefined
+                    const changes = (await involvedChangesOf(activeWorkspace, sessionId, turn))
+                      .changes
+                    for (const change of tickedChanges) changes.add(change)
+                    const texts: string[] = []
+                    for (const change of [...changes].sort()) {
+                      if (stopped()) return
+                      const text = await ownedLaneRefusal(
+                        activeWorkspace,
+                        sessionId,
+                        change,
+                        turn,
+                        calls,
+                        codeChanged,
+                        tickedSnapshot.get(change),
+                        agent,
+                      )
+                      if (text !== undefined) texts.push(text)
+                    }
+                    if (texts.length > 0 && !stopped()) {
+                      const message = {
+                        id: randomUUID(),
+                        role: 'user' as const,
+                        content: [{ type: 'text', text: texts.join('\n') }],
+                        source: { kind: 'workflows-gate' },
+                      }
+                      agent.steer(message as never)
+                      const remove = (): void => {
+                        try {
+                          agent.inbox.remove(message.id as never)
+                        } catch {
+                          // A disposed agent owns no inbox any more.
+                        }
+                      }
+                      if (stopped()) remove()
+                      else signal?.addEventListener('abort', remove, { once: true })
+                    }
+                    submitRuntimeEvent(
+                      activeWorkspace,
+                      'owner/milestone',
+                      {
+                        kind: 'early-lane',
+                        changes: changes.size,
+                        refused: texts.length > 0,
+                      },
+                      { sessionId, turnId: String(turn) },
+                    )
+                  } finally {
+                    laneEarlyRunning.delete(earlyKey)
                   }
-                  if (signal.aborted) remove()
-                  else signal.addEventListener('abort', remove, { once: true })
-                }
+                })
               }
             }
           }
@@ -6882,7 +7041,7 @@ export function apply(
         turns.set(String(session.id), payload.turn)
         // The turn's last step closes here; a stop leaves its open pair started
         // so the surface reports it as unfinished rather than measured.
-        await flushStepPhases(workspace, String(session.id))
+        flushStepPhases(workspace, String(session.id))
         const summary = `turn ${String(payload.turn)} stop attempt`
         const stopWorkspace = workspace
         const stopSessionId = String(session.id)
@@ -6895,7 +7054,7 @@ export function apply(
         }
         if (payload.signal?.aborted === true) {
           if (executionService.enabled) {
-            await executionService
+            void executionService
               .stopSession(stopWorkspace, stopSessionId, 'owner_stop')
               .catch(() => undefined)
           }
@@ -7289,6 +7448,7 @@ export function apply(
         }
         if (observed.length > 100) observed.shift()
         sessionToolCalls.set(sessionId, observed)
+        refreshChangeLeadAssignment(workspace, sessionId)
         pendingCallSeq.delete(String(exec.callId))
         if (
           observation.ok &&
@@ -8114,6 +8274,10 @@ export function apply(
     }
   }
   const managedMergeDecisions = new Map<string, { readonly key: string }>()
+  const preparedManagedMerges = new Map<string, { readonly decision: ManagedMergeDecision }>()
+  const managedMergePreparing = new Set<string>()
+  const managedMergeCommandKey = (workspace: string, command: string): string =>
+    `${workspaceStoreKey(workspace)}\u0000${command.trim()}`
   const managedMergeCallKey = (workspace: string, callId: unknown): string | undefined =>
     callId === undefined || String(callId) === ''
       ? undefined
@@ -11280,7 +11444,7 @@ export function apply(
               guard: stopped,
               checkActive: async () => {
                 const names = await activeChangeNames(workspace).catch(() => undefined)
-                return names !== undefined && names.has(change)
+                return names?.has(change) === true
               },
             },
           ).catch(() => undefined)
@@ -12105,7 +12269,7 @@ export function apply(
               disposalFenced.has(reconciled.id),
             checkActive: async () => {
               const names = await activeChangeNames(input.workspace).catch(() => undefined)
-              return names !== undefined && names.has(change)
+              return names?.has(change) === true
             },
           },
         ).catch(() => undefined)
@@ -12736,95 +12900,1125 @@ export function apply(
     return undefined
   }
 
-  // Tools pre-execute: intake, archive, and the authorization write guard.
+  const evaluatePreExecuteRules = async (
+    exec: Readonly<ToolExecution>,
+    next: () => Promise<unknown>,
+  ): Promise<unknown> => {
+    try {
+      const agent = exec.agent
+      if (agent === undefined) return await next()
+      // Capture the session lifecycle before any await: a disposal during the
+      // receipt/change reads must invalidate this call's gate.
+      const sessionId = String(agent.session.id)
+      const sessionGenerationAtEntry = sessionGeneration(sessionId)
+      const eventRequestedAt = journal.time()
+      // Capture the originating turn before any await: a later turn's
+      // cancellation state must not decide this start. A reload clears the
+      // maps, so a signal-less call binds the journaled open turn below.
+      let entryTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId)
+      const cancelled = (): boolean =>
+        exec.signal?.aborted === true ||
+        sessionGeneration(sessionId) !== sessionGenerationAtEntry ||
+        turnCancelled(sessionId, entryTurn)
+      // Invocation order: a call that started before a checkpoint amendment
+      // but returned after it must not count as a later remedy call.
+      if (workspaceFor(services, agent.session) !== undefined) {
+        pendingCallSeq.set(String(exec.callId), nextObservationSeq(String(agent.session.id)))
+      }
+      const workspace = workspaceFor(services, agent.session)
+      if (workspace === undefined) return await next()
+      const preExecuteBaseline = implementationBaseline.get(sessionId)
+      const preExecuteTurn = entryTurn ?? turns.get(sessionId)
+      if (preExecuteBaseline?.pending !== undefined && preExecuteBaseline.turn === preExecuteTurn) {
+        preExecuteBaseline.tainted = true
+      }
+      if (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name)) {
+        const sequence = pendingCallSeq.get(String(exec.callId))
+        if (sequence !== undefined && isRecord(exec.arguments)) {
+          void executionService
+            .recordHostObservation(workspace, sessionId, String(exec.callId), sequence, {
+              kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
+              arguments: exec.arguments,
+            })
+            .catch((error: unknown) => publishListenerError(workspace, error))
+        }
+      }
+      let auth = storedAuth
+      const command = shellCommandOf(exec)
+      const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments)
+      if (exec.name === 'work_checkpoint') {
+        void executionService.recordSessionMilestone(
+          workspace,
+          sessionId,
+          'checkpoint',
+          undefined,
+          `checkpoint:${String(exec.callId)}`,
+        )
+      }
+      // Loaded definitions are synchronous; an in-flight cold load gets one
+      // millisecond-scale wait, otherwise the protected command fails closed.
+      const definitions = await definitionsForBounded(workspace)
+      if (definitions === undefined) {
+        return {
+          kind: 'deny' as const,
+          reason: 'workflows definitions are still loading; retry the call',
+        }
+      }
+      // A signal-less call after a reload cannot see its turn's stop unless
+      // the journal names the open turn; with none and the owner executing,
+      // the review start is left pending for the next owner event.
+      let reviewStartPending: string | undefined
+      if (
+        entryTurn === undefined &&
+        exec.signal === undefined &&
+        definitions.some((definition) =>
+          definition.steps.some((step) => step.executor === 'review'),
+        )
+      ) {
+        // The comparison uses the turn captured before the definitions await
+        // and the journal read: a stop plus a new turn in between must defer.
+        const liveTurnAtEntry = entryTurn
+        entryTurn = await journalTurnOf(workspace, sessionId)
+        if (turns.get(sessionId) !== liveTurnAtEntry || entryTurn === undefined) {
+          entryTurn = undefined
+          reviewStartPending = REVIEW_START_DEFERRED_REASON
+        }
+      }
+      // Startup recovery and identity seeding stay in the background for
+      // ordinary calls: only an event that can act or a command gate may wait.
+      if (!statusRead) void recoverIfNeeded(workspace)
+      const observed: DefinitionEvent = {
+        kind: 'tool.pre-execute',
+        subject: exec.name,
+        tool: exec.name,
+        workspace,
+        session: sessionId,
+        ...(exec.callId === undefined ? {} : { callId: String(exec.callId) }),
+        ...(entryTurn === undefined ? {} : { turn: entryTurn }),
+        ...(command === undefined ? {} : { command }),
+      }
+      const previewMetrics = turnMetrics.get(sessionId)
+      const previews = definitions.map((definition) => {
+        const applicability =
+          definition.trigger.applicability === 'checkpoint-required'
+            ? checkpointRequired({
+                toolCalls: previewMetrics?.toolCalls ?? 0,
+                ...(previewMetrics?.lastTool === undefined
+                  ? {}
+                  : { lastTool: previewMetrics.lastTool }),
+                ...(previewMetrics?.lastAskOutcome === undefined
+                  ? {}
+                  : { lastAskOutcome: previewMetrics.lastAskOutcome }),
+                written: previewMetrics?.written ?? 0,
+                workers: previewMetrics?.workers ?? 0,
+              })
+            : undefined
+        return {
+          definition,
+          evaluation: evaluateDefinitionTrigger(definition, observed, {
+            ...(applicability === undefined ? {} : { applicability }),
+            isDuplicate: () => false,
+          }),
+        }
+      })
+      const couldAct = previews.some(({ evaluation }) => evaluation.matched)
+      if (cancelled()) {
+        return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+      }
+      if (!couldAct) {
+        const triggerRows: TriggerEvaluationRecord[] = previews.map(
+          ({ definition, evaluation }) => ({
+            id: `definition:${definition.id}`,
+            matched: evaluation.matched,
+            reason: evaluation.reason,
+            ...(evaluation.path === undefined ? {} : { path: evaluation.path }),
+            ...(evaluation.filter === undefined ? {} : { filter: evaluation.filter }),
+            ...(evaluation.detail === undefined ? {} : { detail: evaluation.detail }),
+          }),
+        )
+        void recordEngineEvaluation(
+          workspace,
+          sessionId,
+          turns.get(sessionId),
+          'tools/pre-execute',
+          exec.name,
+          `pre-execute ${exec.name}`,
+          triggerRows,
+        ).catch((error: unknown) => publishListenerError(workspace, error))
+      } else {
+        if (auth === undefined) {
+          try {
+            auth = await ensureAuth()
+          } catch {
+            auth = undefined
+          }
+        }
+        const activeAuth = auth
+        // Startup recovery must finish before the dedupe seed and admission: a
+        // crashed predecessor still reads `running` until recovery interrupts it,
+        // and a matching command with a new trigger identity would create a
+        // second run that the restart cleanup then supersedes.
+        if (!statusRead) await recoverIfNeeded(workspace)
+        const trace = phaseTrace(sessionId)
+        const seed = (): Promise<void> =>
+          seedTriggerIdentities(workspace, sessionId, cancelled).catch(() => undefined)
+        await (trace === undefined ? seed() : trace.measure('history-seeding', seed))
+        // Prepare outside the shared hold: only an event that can start or resume
+        // work needs the verified history, and that read happens before admission
+        // so a slow one never blocks an independent admission. The in-process
+        // snapshot keeps the common case free; its probe re-checks the store.
+        // The completeness flag travels with the runs: a partial listing must
+        // never stand in for an empty history at the intake decision.
+        const prepareHistory = async (): Promise<{
+          readonly runs: WorkflowRun[]
+          readonly complete: boolean
+          readonly revision?: string
+        }> => {
+          if (activeAuth === undefined) return { runs: [], complete: true }
+          const snapshot = await stableRunsCached(workspace, activeAuth, cancelled)
+          return {
+            runs: [...snapshot.runs],
+            complete: snapshot.stable && snapshot.revision !== undefined,
+            ...(snapshot.revision === undefined ? {} : { revision: snapshot.revision }),
+          }
+        }
+        let preparedHistory: Awaited<ReturnType<typeof prepareHistory>> | undefined
+        let preparedRevision: string | undefined
+        {
+          const revisionBefore = runStoreRevision(workspace)
+          preparedHistory =
+            trace === undefined
+              ? await prepareHistory()
+              : await trace.measure('history-verification', prepareHistory)
+          const revisionAfter = runStoreRevision(workspace)
+          // A read that crossed a store write cannot prove one revision.
+          preparedRevision = preparedHistory.revision
+          if (revisionBefore !== revisionAfter) preparedHistory = undefined
+        }
+        if (cancelled()) {
+          // The turn stopped during preparation: no run is started for it, and
+          // the gate stays closed so the stopped call runs no guarded work.
+          return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+        }
+        if (preparedHistory?.complete !== true) {
+          return {
+            kind: 'deny',
+            reason:
+              'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
+          }
+        }
+        const firstWait = trace?.begin('shared-wait')
+        let releaseAdmission = await acquireAdmission(workspace, {
+          session: sessionId,
+          ...(entryTurn === undefined ? {} : { turn: entryTurn }),
+          ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+        })
+        if (firstWait !== undefined) trace?.end(firstWait)
+        const revisionIsCurrent = async (): Promise<boolean> => {
+          if (preparedRevision === undefined) return true
+          try {
+            const proof = await readRunStoreProof(workspace, cancelled)
+            return proof.complete && proof.revision === preparedRevision
+          } catch {
+            return false
+          }
+        }
+        // A prepared listing authorizes a reservation only at the revision it was
+        // read at: when another admission wrote meanwhile, release access and
+        // refresh outside the hold before checking coverage again.
+        for (let attempt = 0; attempt < 64 && preparedHistory !== undefined; attempt += 1) {
+          if (await revisionIsCurrent()) break
+          await releaseAdmission()
+          if (cancelled()) return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+          const revisionBefore = runStoreRevision(workspace)
+          const nextHistory =
+            trace === undefined
+              ? await prepareHistory()
+              : await trace.measure('history-verification', prepareHistory)
+          const revisionAfter = runStoreRevision(workspace)
+          preparedHistory = revisionBefore === revisionAfter ? nextHistory : undefined
+          preparedRevision = preparedHistory?.revision
+          if (!preparedHistory?.complete) {
+            return {
+              kind: 'deny',
+              reason:
+                'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
+            }
+          }
+          const refreshedWait = trace?.begin('shared-wait')
+          releaseAdmission = await acquireAdmission(workspace, {
+            session: sessionId,
+            ...(entryTurn === undefined ? {} : { turn: entryTurn }),
+            ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+          })
+          if (refreshedWait !== undefined) trace?.end(refreshedWait)
+          if (cancelled()) {
+            await releaseAdmission()
+            return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+          }
+        }
+        if (preparedHistory !== undefined && !(await revisionIsCurrent())) {
+          await releaseAdmission()
+          return {
+            kind: 'deny',
+            reason:
+              'workflows: the run history changed while it was being verified, so no workflow admission was made; retry the call',
+          }
+        }
+        if (cancelled()) {
+          await releaseAdmission()
+          return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+        }
+        const sharedHold = trace?.begin('shared-hold')
+        try {
+          // The prepared history carries its completeness; nothing re-reads the
+          // store while the shared hold is held.
+          type KnownHistory = { readonly runs: WorkflowRun[]; readonly complete: boolean }
+          let knownRunsCache: KnownHistory | undefined = preparedHistory
+          const knownRuns = async (): Promise<KnownHistory> => {
+            if (knownRunsCache !== undefined) return knownRunsCache
+            const loaded: KnownHistory =
+              activeAuth === undefined
+                ? { runs: [], complete: true }
+                : { runs: [], complete: false }
+            knownRunsCache = loaded
+            return loaded
+          }
+          const sessionSeen = seen.get(sessionId) ?? new Map<string, number>()
+          seen.set(sessionId, sessionSeen)
+          const currentMetrics = turnMetrics.get(sessionId)
+          const triggerRows: TriggerEvaluationRecord[] = []
+          let startedThisEvent = 0
+          let concurrentIntakeReason: string | undefined
+          let capacityReason: string | undefined
+          let keyUnavailableReason: string | undefined
+          let historyIncompleteReason: string | undefined
+          let intakeDecision: Awaited<ReturnType<typeof evaluateIntakeGate>> | undefined
+          for (const definition of definitions) {
+            const applicability =
+              definition.trigger.applicability === 'checkpoint-required'
+                ? checkpointRequired({
+                    toolCalls: currentMetrics?.toolCalls ?? 0,
+                    ...(currentMetrics?.lastTool === undefined
+                      ? {}
+                      : { lastTool: currentMetrics.lastTool }),
+                    ...(currentMetrics?.lastAskOutcome === undefined
+                      ? {}
+                      : { lastAskOutcome: currentMetrics.lastAskOutcome }),
+                    written: currentMetrics?.written ?? 0,
+                    workers: currentMetrics?.workers ?? 0,
+                  })
+                : undefined
+            const evaluation = evaluateDefinitionTrigger(definition, observed, {
+              ...(applicability === undefined ? {} : { applicability }),
+              isDuplicate: (key) => sessionSeen.has(key),
+            })
+            const row: TriggerEvaluationRecord = {
+              id: `definition:${definition.id}`,
+              matched: evaluation.matched,
+              reason: evaluation.reason,
+              ...(evaluation.path === undefined ? {} : { path: evaluation.path }),
+              ...(evaluation.filter === undefined ? {} : { filter: evaluation.filter }),
+              ...(evaluation.detail === undefined ? {} : { detail: evaluation.detail }),
+            }
+            const capture = evaluation.capture
+            const createsIntake = definition.settings.gate === 'intake' && capture !== undefined
+            if (!evaluation.matched && evaluation.reason !== 'dedupe') {
+              triggerRows.push(row)
+              continue
+            }
+            if (definition.trigger.mode === 'shadow') {
+              if (!evaluation.matched) {
+                // A duplicate shadow event keeps the dedupe reason instead of
+                // being reported as a fresh would-fire.
+                triggerRows.push(row)
+                continue
+              }
+              const key = obligationDedupeKey(
+                definition.id,
+                definition.trigger,
+                observed,
+                evaluation.capture,
+              )
+              if (key !== undefined) sessionSeen.set(key, journal.time())
+              triggerRows.push({ ...row, reason: 'would-fire' })
+              continue
+            }
+            const repeats = definition.trigger.repeat === true
+            const dedupeKey = obligationDedupeKey(
+              definition.id,
+              definition.trigger,
+              observed,
+              evaluation.capture,
+            )
+            // A concurrent call that already reserved the key must not start a
+            // second run or invoke the intake gate again, unless the trigger
+            // repeats on every matching event.
+            if (!repeats && dedupeKey !== undefined && inFlightTriggers.has(dedupeKey)) {
+              triggerRows.push({
+                ...row,
+                matched: true,
+                reason: 'run-suppressed',
+                detail: 'a matching event is already being evaluated',
+              })
+              if (createsIntake) {
+                concurrentIntakeReason = `an intake evaluation for "${capture}" is already in progress; no second run was created`
+              }
+              continue
+            }
+            const reserve = !repeats && evaluation.matched && dedupeKey !== undefined
+            if (reserve) inFlightTriggers.add(dedupeKey)
+            try {
+              // An intake call is authorized only after the active trigger
+              // matched (or deduped to an existing intake); a shadow or filtered
+              // trigger never creates a run and must not invoke the intake gate.
+              if (createsIntake && (evaluation.matched || evaluation.reason === 'dedupe')) {
+                if (activeAuth === undefined) {
+                  triggerRows.push({
+                    ...row,
+                    matched: true,
+                    reason: 'run-suppressed',
+                    detail: 'the host key is unavailable; no run was created',
+                  })
+                  keyUnavailableReason = `workflows: the host key is unavailable, so the intake run for "${capture}" was not created; the call was refused`
+                  continue
+                }
+                // An unreadable record cannot stand in for an absent run: the
+                // gate would start a second intake over a resumable one it could
+                // not see. Defer the admission instead of deciding on partial
+                // history; the next call retries the read.
+                const history = await knownRuns()
+                if (!history.complete) {
+                  triggerRows.push({
+                    ...row,
+                    matched: true,
+                    reason: 'run-suppressed',
+                    detail:
+                      'the run history could not be read completely; no intake run was created',
+                  })
+                  historyIncompleteReason = `workflows: the run history could not be read completely, so the intake run for "${capture}" was not created; retry the call`
+                  continue
+                }
+                let decision: Awaited<ReturnType<typeof evaluateIntakeGate>>
+                try {
+                  decision = await evaluateIntakeGate({
+                    name: capture,
+                    session: sessionId,
+                    workspace,
+                    callId: String(exec.callId),
+                    definition,
+                    runs: history.runs,
+                    receipts: await listReceipts(workspace, activeAuth),
+                    ownedCallIds: new Set(ownedCalls.list()),
+                    changeExists: await changeDirectoryExists(workspace, capture),
+                    startRun: async (entry, name) => {
+                      if (
+                        atRunLimit(workspace, (await knownRuns()).runs) ||
+                        liveSlotCount((await knownRuns()).runs) + startedThisEvent >= maxRuns
+                      ) {
+                        throw new Error('workflows-run-limit')
+                      }
+                      const run = await startRunForUnlocked(
+                        workspace,
+                        sessionId,
+                        activeAuth,
+                        entry,
+                        { name },
+                        dedupeKey,
+                        cancelled,
+                        history,
+                      )
+                      startedThisEvent += 1
+                      return { runId: run.id }
+                    },
+                    resumeRun: async (runId) => {
+                      const entryGeneration = sessionGenerationAtEntry
+                      let refusal: string | undefined
+                      const committed = await withRunLock(workspace, runId, async () => {
+                        try {
+                          const prior = await readAuthenticatedRun(workspace, runId, activeAuth)
+                          if (prior !== undefined) {
+                            const denied = await integrationResumeRefusal(workspace, prior)
+                            if (denied !== undefined) {
+                              refusal = denied
+                              return undefined
+                            }
+                          }
+                          const result = await resumeRun(
+                            workspace,
+                            runId,
+                            activeAuth,
+                            Date.now(),
+                            sessionId,
+                            false,
+                          )
+                          return await commitResume(
+                            workspace,
+                            result,
+                            prior,
+                            sessionId,
+                            activeAuth,
+                            entryGeneration,
+                          )
+                        } catch {
+                          return undefined
+                        }
+                      })
+                      if (committed === undefined) {
+                        throw new Error(refusal ?? 'the run could not be resumed; retry')
+                      }
+                      return { stepId: committed.stepId }
+                    },
+                  })
+                } catch (error) {
+                  if (error instanceof Error && error.message === 'workflows-run-limit') {
+                    triggerRows.push({
+                      ...row,
+                      matched: true,
+                      reason: 'run-suppressed',
+                      detail: 'the run limit is reached; no intake run was created',
+                    })
+                    capacityReason = `workflows: the run limit (${String(maxRuns)}) is reached, so the intake run for "${capture}" was not created; the call was refused`
+                    continue
+                  }
+                  throw error
+                }
+                // A later gated definition may not overwrite an earlier denial:
+                // every matching gate must authorize the command independently.
+                if (
+                  intakeDecision === undefined ||
+                  (intakeDecision.kind === 'allow' && decision.kind === 'deny')
+                ) {
+                  intakeDecision = decision
+                }
+                if (decision.kind === 'deny' && decision.action === 'started') {
+                  if (dedupeKey !== undefined) sessionSeen.set(dedupeKey, journal.time())
+                  triggerRows.push({
+                    ...row,
+                    matched: true,
+                    reason: 'run-created',
+                    ...(decision.runId === undefined ? {} : { runId: decision.runId }),
+                    detail: decision.reason,
+                  })
+                } else if (decision.kind === 'deny') {
+                  triggerRows.push({
+                    ...row,
+                    matched: true,
+                    reason: 'run-suppressed',
+                    ...(decision.runId === undefined ? {} : { runId: decision.runId }),
+                    detail: decision.reason,
+                  })
+                } else {
+                  triggerRows.push({
+                    ...row,
+                    matched: true,
+                    reason: 'run-suppressed',
+                    detail: decision.reason,
+                  })
+                }
+                continue
+              }
+              if (!evaluation.matched) {
+                triggerRows.push(row)
+                continue
+              }
+              // A non-intake active definition starts its own observational run.
+              if (activeAuth === undefined) {
+                triggerRows.push({
+                  ...row,
+                  matched: true,
+                  reason: 'run-suppressed',
+                  detail: 'the host key is unavailable; no run was created',
+                })
+                continue
+              }
+              if (
+                definition.settings.gate !== 'review' &&
+                (atRunLimit(workspace, (await knownRuns()).runs) ||
+                  liveSlotCount((await knownRuns()).runs) + startedThisEvent >= maxRuns)
+              ) {
+                triggerRows.push({
+                  ...row,
+                  matched: true,
+                  reason: 'run-suppressed',
+                  detail: 'the run limit is reached; no run was created',
+                })
+                continue
+              }
+              try {
+                const context = capture === undefined ? {} : { name: capture }
+                const started = await startOrResumeReview({
+                  workspace,
+                  sessionId,
+                  auth: activeAuth,
+                  definition,
+                  step: definition.steps.find((step) => step.executor === 'review'),
+                  activationStep: definition.steps[0],
+                  context,
+                  explicit: false,
+                  requestedAt: eventRequestedAt,
+                  cancelled,
+                  runs: (await knownRuns()).runs,
+                  historyComplete: (await knownRuns()).complete,
+                  ...(reviewStartPending !== undefined &&
+                  definition.steps.some((step) => step.executor === 'review')
+                    ? { deferred: reviewStartPending }
+                    : {}),
+                  dedupeKey,
+                  create: async (selection, createCancelled) =>
+                    startRunForUnlocked(
+                      workspace,
+                      sessionId,
+                      activeAuth,
+                      definition,
+                      selection,
+                      dedupeKey,
+                      createCancelled ?? cancelled,
+                      await knownRuns(),
+                    ),
+                })
+                if (started.kind === 'started' || started.kind === 'live') {
+                  if (started.kind === 'started' && !started.resumed) startedThisEvent += 1
+                  if (!repeats && dedupeKey !== undefined) {
+                    sessionSeen.set(dedupeKey, journal.time())
+                  }
+                  triggerRows.push({
+                    ...row,
+                    matched: true,
+                    reason: 'run-created',
+                    runId: started.run.id,
+                  })
+                } else {
+                  if (started.kind === 'failed' && reserve && dedupeKey !== undefined) {
+                    sessionSeen.delete(dedupeKey)
+                  }
+                  triggerRows.push({
+                    ...row,
+                    matched: true,
+                    reason: 'run-suppressed',
+                    detail:
+                      started.kind === 'stopped'
+                        ? 'the turn was stopped'
+                        : started.kind === 'skipped'
+                          ? 'no eligible review unit for this change'
+                          : started.kind === 'overflow'
+                            ? 'the section is over the context limit; review its tasks individually'
+                            : started.reason,
+                  })
+                }
+              } catch (error) {
+                if (reserve && dedupeKey !== undefined) sessionSeen.delete(dedupeKey)
+                triggerRows.push({
+                  ...row,
+                  matched: true,
+                  reason: 'run-suppressed',
+                  detail: boundedError(error),
+                })
+              }
+            } finally {
+              if (reserve && dedupeKey !== undefined) inFlightTriggers.delete(dedupeKey)
+            }
+          }
+          await recordEngineEvaluation(
+            workspace,
+            sessionId,
+            turns.get(sessionId),
+            'tools/pre-execute',
+            exec.name,
+            `pre-execute ${exec.name}`,
+            triggerRows,
+          )
+          if (intakeDecision?.kind === 'deny') {
+            return { kind: 'deny', reason: intakeDecision.reason }
+          }
+          if (historyIncompleteReason !== undefined) {
+            return { kind: 'deny', reason: historyIncompleteReason }
+          }
+          if (concurrentIntakeReason !== undefined) {
+            return { kind: 'deny', reason: concurrentIntakeReason }
+          }
+          if (keyUnavailableReason !== undefined) {
+            return { kind: 'deny', reason: keyUnavailableReason }
+          }
+          if (capacityReason !== undefined) {
+            return { kind: 'deny', reason: capacityReason }
+          }
+        } finally {
+          if (sharedHold !== undefined) trace?.end(sharedHold)
+          await releaseAdmission()
+        }
+      }
+      let pendingManagedMerge: ManagedMergeDecision | undefined
+      if (command !== undefined) {
+        const declaredWorkdir = shellWorkdirOf(exec)
+        const resolvedWorkdir =
+          declaredWorkdir === undefined
+            ? normalize(workspace)
+            : normalize(
+                isAbsolute(declaredWorkdir) ? declaredWorkdir : join(workspace, declaredWorkdir),
+              )
+        const relativeWorkdir = relative(normalize(workspace), resolvedWorkdir)
+        const inside =
+          relativeWorkdir === '' ||
+          (!isAbsolute(relativeWorkdir) &&
+            relativeWorkdir !== '..' &&
+            !relativeWorkdir.startsWith(`..${sep}`) &&
+            !relativeWorkdir.startsWith('../') &&
+            !relativeWorkdir.startsWith('..\\'))
+        const archive = parseArchiveCommand(
+          command,
+          workspace,
+          inside ? resolvedWorkdir : undefined,
+        )
+        // Any archive mention the ordinary parser could not read is refused,
+        // even inside quoted text or a comment; a command that mentions no
+        // archive still proceeds. A message/body value and a readable
+        // non-archive OpenSpec subcommand are data, not an archive mention.
+        if (archive === undefined && !isNonArchiveOpenSpecCommand(command)) {
+          const mention = rawArchiveAction(maskMessageArguments(command))
+          if (mention !== undefined) {
+            return {
+              kind: 'deny',
+              reason:
+                mention === 'move'
+                  ? 'the archive move could not be parsed safely; use openspec archive <name> or a plain move of openspec/changes/<name> into openspec/changes/archive/'
+                  : 'the archive command could not be parsed safely; use openspec archive <name> with a valid change name',
+            }
+          }
+        }
+        if (archive?.kind === 'archive' && archive.form === 'openspec') {
+          if (/--store(?:=|\s)/iu.test(command)) {
+            return {
+              kind: 'deny',
+              reason:
+                'the archive command selects a different OpenSpec store; workflow evidence is read only for the session workspace store',
+            }
+          }
+          let cursor = resolvedWorkdir
+          for (;;) {
+            const hasOpenSpec = await stat(join(cursor, 'openspec'))
+              .then((info) => info.isDirectory())
+              .catch(() => false)
+            if (hasOpenSpec) {
+              const foldPath = (value: string): string =>
+                process.platform === 'win32' ? value.toLowerCase() : value
+              if (foldPath(normalize(cursor)) !== foldPath(normalize(workspace))) {
+                return {
+                  kind: 'deny',
+                  reason: `the archive command targets the nested OpenSpec project "${cursor}"; evidence is read only for the session workspace "${normalize(workspace)}"`,
+                }
+              }
+              break
+            }
+            const parent = dirname(cursor)
+            if (parent === cursor || relative(workspace, parent).startsWith('..')) break
+            cursor = parent
+          }
+        }
+        if (archive?.kind === 'archive') {
+          if (archive.multipleSources === true) {
+            return {
+              kind: 'deny',
+              reason:
+                'a multi-source archive move cannot be authorized as one obligation; archive each change separately',
+            }
+          }
+          if (!inside) {
+            return {
+              kind: 'deny',
+              reason: `the archive command runs in "${resolvedWorkdir}", outside the session workspace "${normalize(workspace)}"; its evidence cannot authorize this archive`,
+            }
+          }
+          if (!statusRead) await recoverIfNeeded(workspace)
+          if (ownerEventsPending(workspace, sessionId)) {
+            return {
+              kind: 'deny',
+              reason:
+                'workflows is still saving the preceding owner event; retry the archive after it settles',
+            }
+          }
+          if (observationsPending(workspace, sessionId)) {
+            return {
+              kind: 'deny',
+              reason: 'workflows is still applying the preceding tool observation; retry the call',
+            }
+          }
+          let archiveAuth = auth
+          if (archiveAuth === undefined) {
+            try {
+              archiveAuth = await ensureAuth()
+            } catch {
+              archiveAuth = undefined
+            }
+          }
+          const releaseArchive = await acquireAdmission(workspace, {
+            session: sessionId,
+            ...(entryTurn === undefined ? {} : { turn: entryTurn }),
+            ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+          })
+          try {
+            if (cancelled()) {
+              return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+            }
+            const decision = await decideArchiveAuthorization(workspace, archive.change, {
+              ...(archiveAuth === undefined ? {} : { auth: archiveAuth }),
+              definitions,
+            })
+            if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
+            const integrationRefusal = await integrationArchiveRefusal(
+              workspace,
+              archive.change,
+              definitions,
+            )
+            if (integrationRefusal !== undefined) {
+              return { kind: 'deny', reason: integrationRefusal }
+            }
+          } finally {
+            await releaseArchive()
+          }
+        }
+        if (parseMergeCommand(command, { base: 'main' }) !== undefined) {
+          if (ownerEventsPending(workspace, sessionId)) {
+            return {
+              kind: 'deny',
+              reason:
+                'workflows is still saving the preceding owner event; retry the merge after it settles',
+            }
+          }
+          if (observationsPending(workspace, sessionId)) {
+            return {
+              kind: 'deny',
+              reason: 'workflows is still applying the preceding tool observation; retry the call',
+            }
+          }
+        }
+        const managedMerge = await managedMergeDecision(workspace, command)
+        if (managedMerge.kind === 'deny') {
+          return { kind: 'deny', reason: managedMerge.reason }
+        }
+        if (managedMerge.kind === 'base-update' || managedMerge.kind === 'change-merge') {
+          if (!inside) {
+            return {
+              kind: 'deny',
+              reason: `the managed merge command runs in "${resolvedWorkdir}", outside the session workspace "${normalize(workspace)}"`,
+            }
+          }
+          if (workflowsMergeGateService === undefined) {
+            return {
+              kind: 'deny',
+              reason: 'the managed merge gate service is unavailable; no merge was executed',
+            }
+          }
+          if (managedMerge.kind === 'change-merge') {
+            const authorized = await workflowsMergeGateService.authorize({
+              workspace: managedMerge.changeWorkspace,
+              change: managedMerge.change,
+              branch: managedMerge.branch,
+              base: managedMerge.base,
+            })
+            if (!authorized.ok) return { kind: 'deny', reason: authorized.reason }
+          }
+        }
+        pendingManagedMerge = managedMerge
+      }
+      // The goal must not complete while an involved change's checked task
+      // has no portable PASS; another session's change never decides this goal.
+      const completionGoalEpoch = ((): string | undefined => {
+        try {
+          const continuity = optionalService<{
+            epochFor?: (value: unknown) => unknown
+          }>('goalContinuityStatus')
+          const rawEpoch = continuity?.epochFor?.(agent)
+          if (
+            isRecord(rawEpoch) &&
+            typeof rawEpoch.goalId === 'string' &&
+            typeof rawEpoch.objectiveDigest === 'string' &&
+            typeof rawEpoch.materialCounter === 'number'
+          ) {
+            return `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`
+          }
+        } catch {
+          // Absence of a goal epoch leaves the session-linked execution guard active.
+        }
+        return undefined
+      })()
+      if (exec.name === 'update_goal') {
+        if (ownerEventsPending(workspace, sessionId)) {
+          return {
+            kind: 'deny',
+            reason:
+              'workflows is still saving the preceding owner event; retry goal completion after it settles',
+          }
+        }
+        await awaitObservations(workspace, sessionId)
+      }
+      const goalRefusal = await goalCompletionRefusal({
+        workspace,
+        definitions,
+        involved: async () => {
+          const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId))
+          return snapshot.complete ? snapshot.changes : undefined
+        },
+        managedCompletion: async () => {
+          const turn = entryTurn ?? turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0
+          return executionService.completionRefusal({
+            workspace,
+            sessionId,
+            turn,
+            checkpointId: checkpointIdFor(sessionId, turn),
+            callId: String(exec.callId ?? ''),
+            outcome: 'done',
+            arguments: isRecord(exec.arguments) ? exec.arguments : {},
+            legacyAutomation:
+              (config as { readonly checkpoint?: { readonly automation?: boolean } }).checkpoint
+                ?.automation === true,
+            ...(completionGoalEpoch === undefined ? {} : { goalEpoch: completionGoalEpoch }),
+          })
+        },
+        exec: {
+          name: exec.name,
+          ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),
+        },
+      })
+      if (goalRefusal !== undefined) return { kind: 'deny', reason: goalRefusal }
+      const writeDecision = authorizationWriteDecision({
+        workspace,
+        exec: { name: exec.name, arguments: exec.arguments },
+        ownedCallIds: new Set(ownedCalls.list()),
+        callId: String(exec.callId),
+      })
+      if (writeDecision?.kind === 'deny') return { kind: 'deny', reason: writeDecision.reason }
+      if (pendingManagedMerge !== undefined) {
+        const callKey = managedMergeCallKey(workspace, exec.callId)
+        if (callKey !== undefined) {
+          managedMergeDecisions.set(callKey, {
+            key: managedMergeDecisionKey(pendingManagedMerge),
+          })
+        }
+        if (command !== undefined) {
+          preparedManagedMerges.set(managedMergeCommandKey(workspace, command), {
+            decision: pendingManagedMerge,
+          })
+        }
+      }
+      return await next()
+    } catch (error) {
+      return {
+        kind: 'deny',
+        reason: `workflows: the pre-execute gate failed internally (${boundedError(error)}); the call was not run`,
+      }
+    }
+  }
+
+  const preExecutePrepared = new Map<
+    string,
+    {
+      readonly revision: string
+      readonly decision:
+        | { readonly kind: 'deny'; readonly reason: string }
+        | { readonly kind: 'continue' }
+    }
+  >()
+  const preExecutePreparing = new Set<string>()
+  const preparedHostStates = new Set<string>()
+  const preparingHostStates = new Set<string>()
+  const hostStateKey = (workspace: string, sessionId: string): string =>
+    `${workspaceStoreKey(workspace)}\u0000${sessionId}`
+  const preExecuteStateRevision = (workspace: string, sessionId: string): string => {
+    const calls = sessionToolCalls.get(sessionId) ?? []
+    const metrics = turnMetrics.get(sessionId)
+    return [
+      sessionGeneration(sessionId),
+      calls.length,
+      calls.at(-1)?.seq ?? 0,
+      metrics?.turn ?? -1,
+      metrics?.toolCalls ?? 0,
+      metrics?.written ?? 0,
+      metrics?.workers ?? 0,
+      metrics?.lastWriteAt ?? 0,
+      metrics?.lastCheckAt ?? 0,
+      definitionLoadRevisions.get(workspace) ?? -1,
+      definitionsRegistry.revision,
+      definitionLoadFailed.get(workspace) === true ? 1 : 0,
+      definitionsReady(workspace) === undefined ? 0 : 1,
+      sessionShellResults.get(sessionId)?.length ?? 0,
+    ].join('|')
+  }
+  const preExecuteOperationKey = (
+    workspace: string,
+    sessionId: string,
+    exec: Readonly<ToolExecution>,
+    command: string | undefined,
+  ): string => {
+    const operation =
+      command !== undefined
+        ? `${shellWorkdirOf(exec) ?? ''}\u0000${command}`
+        : (() => {
+            try {
+              return JSON.stringify(exec.arguments ?? null)
+            } catch {
+              return String(exec.callId ?? exec.name)
+            }
+          })()
+    return `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${exec.name}\u0000${operation}`
+  }
+  const applyPreExecuteSideEffects = (
+    exec: Readonly<ToolExecution>,
+    workspace: string,
+    sessionId: string,
+    entryTurn: number | undefined,
+  ): void => {
+    pendingCallSeq.set(String(exec.callId), nextObservationSeq(sessionId))
+    const preExecuteBaseline = implementationBaseline.get(sessionId)
+    const preExecuteTurn = entryTurn ?? turns.get(sessionId)
+    if (preExecuteBaseline?.pending !== undefined && preExecuteBaseline.turn === preExecuteTurn) {
+      preExecuteBaseline.tainted = true
+    }
+    if (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name)) {
+      const sequence = pendingCallSeq.get(String(exec.callId))
+      if (sequence !== undefined && isRecord(exec.arguments)) {
+        void executionService
+          .recordHostObservation(workspace, sessionId, String(exec.callId), sequence, {
+            kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
+            arguments: exec.arguments,
+          })
+          .catch((error: unknown) => publishListenerError(workspace, error))
+      }
+    }
+    if (exec.name === 'work_checkpoint') {
+      void executionService.recordSessionMilestone(
+        workspace,
+        sessionId,
+        'checkpoint',
+        undefined,
+        `checkpoint:${String(exec.callId)}`,
+      )
+    }
+  }
+  const prepareHostState = (workspace: string, sessionId: string): void => {
+    const key = hostStateKey(workspace, sessionId)
+    if (preparedHostStates.has(key) || preparingHostStates.has(key) || pluginDisposed) return
+    preparingHostStates.add(key)
+    backgroundTask(workspace, 'host-state', async () => {
+      try {
+        await ensureAuth().catch(() => undefined)
+        await loadDefinitions(workspace)
+        await recoverIfNeeded(workspace).catch(() => undefined)
+        if (pluginDisposed) return
+        await seedTriggerIdentities(workspace, sessionId).catch(() => undefined)
+        const auth = storedAuth
+        if (auth !== undefined) {
+          await stableRunsCached(workspace, auth).catch(() => undefined)
+        }
+        if (
+          storedAuth !== undefined &&
+          definitionsReady(workspace) !== undefined &&
+          recoveriesSettled.has(workspace)
+        ) {
+          preparedHostStates.add(key)
+        }
+      } finally {
+        preparingHostStates.delete(key)
+      }
+    })
+  }
+  const workflowsMutationActions = new Set([
+    'start',
+    'resume',
+    'cancel',
+    'adopt',
+    'note',
+    'evidence',
+    'execution_begin',
+    'execution_stop',
+    'integration_enqueue',
+    'integration_verify',
+    'integration_integrate',
+  ])
+  const schedulePreExecuteEvaluation = (
+    exec: Readonly<ToolExecution>,
+    workspace: string,
+    sessionId: string,
+    operationKey: string,
+    requestedGeneration: number,
+  ): void => {
+    if (preExecutePreparing.has(operationKey) || pluginDisposed) return
+    preExecutePreparing.add(operationKey)
+    backgroundTask(workspace, 'pre-execute', async () => {
+      try {
+        await ensureAuth().catch(() => undefined)
+        await loadDefinitions(workspace)
+        await recoverIfNeeded(workspace).catch(() => undefined)
+        if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration) return
+        for (let attempt = 0; attempt < 3000; attempt += 1) {
+          if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration) return
+          if (
+            !ownerEventsPending(workspace, sessionId) &&
+            !observationsPending(workspace, sessionId)
+          ) {
+            break
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+        const result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }))
+        if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration) return
+        const decision =
+          isRecord(result) && result.kind === 'deny'
+            ? {
+                kind: 'deny' as const,
+                reason:
+                  typeof result.reason === 'string'
+                    ? result.reason
+                    : 'workflows refused the call; retry the call',
+              }
+            : { kind: 'continue' as const }
+        const revision = preExecuteStateRevision(workspace, sessionId)
+        if (preExecutePrepared.size >= 512) {
+          const oldest = preExecutePrepared.keys().next().value
+          if (oldest !== undefined) preExecutePrepared.delete(oldest)
+        }
+        preExecutePrepared.set(operationKey, { revision, decision })
+        submitRuntimeEvent(
+          workspace,
+          'gate/requested',
+          { tool: exec.name, verdict: decision.kind === 'continue' ? 'ALLOW' : 'DENY' },
+          { sessionId },
+        )
+      } finally {
+        preExecutePreparing.delete(operationKey)
+      }
+    })
+  }
   listenEngine(() =>
     ctx.on('tools/pre-execute', async (exec, next) => {
       try {
         const agent = exec.agent
         if (agent === undefined) return await next()
-        // Capture the session lifecycle before any await: a disposal during the
-        // receipt/change reads must invalidate this call's gate.
+        const workspace = workspaceFor(services, agent.session)
+        if (workspace === undefined) return await next()
         const sessionId = String(agent.session.id)
         const sessionGenerationAtEntry = sessionGeneration(sessionId)
-        const eventRequestedAt = journal.time()
-        // Capture the originating turn before any await: a later turn's
-        // cancellation state must not decide this start. A reload clears the
-        // maps, so a signal-less call binds the journaled open turn below.
-        let entryTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId)
+        const entryTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId)
         const cancelled = (): boolean =>
           exec.signal?.aborted === true ||
           sessionGeneration(sessionId) !== sessionGenerationAtEntry ||
           turnCancelled(sessionId, entryTurn)
-        // Invocation order: a call that started before a checkpoint amendment
-        // but returned after it must not count as a later remedy call.
-        if (workspaceFor(services, agent.session) !== undefined) {
-          pendingCallSeq.set(String(exec.callId), nextObservationSeq(String(agent.session.id)))
-        }
-        const workspace = workspaceFor(services, agent.session)
-        if (workspace === undefined) return await next()
-        const preExecuteBaseline = implementationBaseline.get(sessionId)
-        const preExecuteTurn = entryTurn ?? turns.get(sessionId)
-        if (
-          preExecuteBaseline?.pending !== undefined &&
-          preExecuteBaseline.turn === preExecuteTurn
-        ) {
-          preExecuteBaseline.tainted = true
-        }
-        if (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name)) {
-          const sequence = pendingCallSeq.get(String(exec.callId))
-          if (sequence !== undefined && isRecord(exec.arguments)) {
-            void executionService
-              .recordHostObservation(workspace, sessionId, String(exec.callId), sequence, {
-                kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
-                arguments: exec.arguments,
-              })
-              .catch((error: unknown) => publishListenerError(workspace, error))
-          }
-        }
-        let auth = storedAuth
+        if (cancelled()) return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
         const command = shellCommandOf(exec)
         const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments)
-        if (exec.name === 'work_checkpoint') {
-          void executionService.recordSessionMilestone(
-            workspace,
-            sessionId,
-            'checkpoint',
-            undefined,
-            `checkpoint:${String(exec.callId)}`,
-          )
-        }
-        // Loaded definitions are synchronous; an in-flight cold load gets one
-        // millisecond-scale wait, otherwise the protected command fails closed.
-        const definitions = await definitionsForBounded(workspace)
+        const writeDecision = authorizationWriteDecision({
+          workspace,
+          exec: { name: exec.name, arguments: exec.arguments },
+          ownedCallIds: new Set(ownedCalls.list()),
+          callId: String(exec.callId),
+        })
+        if (writeDecision?.kind === 'deny') return { kind: 'deny', reason: writeDecision.reason }
+        const definitions = definitionsReady(workspace)
         if (definitions === undefined) {
-          return {
-            kind: 'deny' as const,
-            reason: 'workflows definitions are still loading; retry the call',
-          }
+          backgroundTask(workspace, 'definitions', async () => {
+            await loadDefinitions(workspace)
+          })
         }
-        // A signal-less call after a reload cannot see its turn's stop unless
-        // the journal names the open turn; with none and the owner executing,
-        // the review start is left pending for the next owner event.
-        let reviewStartPending: string | undefined
-        if (
-          entryTurn === undefined &&
-          exec.signal === undefined &&
-          definitions.some((definition) =>
-            definition.steps.some((step) => step.executor === 'review'),
-          )
-        ) {
-          // The comparison uses the turn captured before the definitions await
-          // and the journal read: a stop plus a new turn in between must defer.
-          const liveTurnAtEntry = entryTurn
-          entryTurn = await journalTurnOf(workspace, sessionId)
-          if (turns.get(sessionId) !== liveTurnAtEntry || entryTurn === undefined) {
-            entryTurn = undefined
-            reviewStartPending = REVIEW_START_DEFERRED_REASON
-          }
-        }
-        // Startup recovery and identity seeding stay in the background for
-        // ordinary calls: only an event that can act or a command gate may wait.
-        if (!statusRead) void recoverIfNeeded(workspace)
         const observed: DefinitionEvent = {
           kind: 'tool.pre-execute',
           subject: exec.name,
@@ -12836,34 +14030,135 @@ export function apply(
           ...(command === undefined ? {} : { command }),
         }
         const previewMetrics = turnMetrics.get(sessionId)
-        const previews = definitions.map((definition) => {
-          const applicability =
-            definition.trigger.applicability === 'checkpoint-required'
-              ? checkpointRequired({
-                  toolCalls: previewMetrics?.toolCalls ?? 0,
-                  ...(previewMetrics?.lastTool === undefined
-                    ? {}
-                    : { lastTool: previewMetrics.lastTool }),
-                  ...(previewMetrics?.lastAskOutcome === undefined
-                    ? {}
-                    : { lastAskOutcome: previewMetrics.lastAskOutcome }),
-                  written: previewMetrics?.written ?? 0,
-                  workers: previewMetrics?.workers ?? 0,
-                })
-              : undefined
-          return {
-            definition,
-            evaluation: evaluateDefinitionTrigger(definition, observed, {
-              ...(applicability === undefined ? {} : { applicability }),
-              isDuplicate: () => false,
-            }),
-          }
-        })
+        const previews =
+          definitions?.map((definition) => {
+            const applicability =
+              definition.trigger.applicability === 'checkpoint-required'
+                ? checkpointRequired({
+                    toolCalls: previewMetrics?.toolCalls ?? 0,
+                    ...(previewMetrics?.lastTool === undefined
+                      ? {}
+                      : { lastTool: previewMetrics.lastTool }),
+                    ...(previewMetrics?.lastAskOutcome === undefined
+                      ? {}
+                      : { lastAskOutcome: previewMetrics.lastAskOutcome }),
+                    written: previewMetrics?.written ?? 0,
+                    workers: previewMetrics?.workers ?? 0,
+                  })
+                : undefined
+            return {
+              definition,
+              evaluation: evaluateDefinitionTrigger(definition, observed, {
+                ...(applicability === undefined ? {} : { applicability }),
+                isDuplicate: () => false,
+              }),
+            }
+          }) ?? []
         const couldAct = previews.some(({ evaluation }) => evaluation.matched)
-        if (cancelled()) {
-          return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+        const declaredWorkdir = shellWorkdirOf(exec)
+        const resolvedWorkdir =
+          declaredWorkdir === undefined
+            ? normalize(workspace)
+            : normalize(
+                isAbsolute(declaredWorkdir) ? declaredWorkdir : join(workspace, declaredWorkdir),
+              )
+        const relativeWorkdir = relative(normalize(workspace), resolvedWorkdir)
+        const inside =
+          relativeWorkdir === '' ||
+          (!isAbsolute(relativeWorkdir) &&
+            relativeWorkdir !== '..' &&
+            !relativeWorkdir.startsWith(`..${sep}`) &&
+            !relativeWorkdir.startsWith('../') &&
+            !relativeWorkdir.startsWith('..\\'))
+        let archiveProtected = false
+        let mergeProtected = false
+        if (command !== undefined) {
+          const archive = parseArchiveCommand(
+            command,
+            workspace,
+            inside ? resolvedWorkdir : undefined,
+          )
+          if (archive === undefined && !isNonArchiveOpenSpecCommand(command)) {
+            if (rawArchiveAction(maskMessageArguments(command)) !== undefined)
+              archiveProtected = true
+          }
+          if (archive?.kind === 'archive') archiveProtected = true
+          const shape = parseMergeCommand(command, { base: 'main' })
+          if (shape !== undefined && shape.kind !== 'merge-control') mergeProtected = true
         }
-        if (!couldAct) {
+        const goalComplete =
+          exec.name === 'update_goal' &&
+          isRecord(exec.arguments) &&
+          exec.arguments.action === 'complete'
+        const workflowsMutation =
+          exec.name === 'workflows' &&
+          isRecord(exec.arguments) &&
+          typeof exec.arguments.action === 'string' &&
+          workflowsMutationActions.has(exec.arguments.action)
+        const protectedCall =
+          couldAct ||
+          archiveProtected ||
+          mergeProtected ||
+          goalComplete ||
+          workflowsMutation ||
+          (definitions === undefined && command !== undefined)
+        submitRuntimeEvent(
+          workspace,
+          'tool/requested',
+          { tool: exec.name, protected: protectedCall },
+          {
+            sessionId,
+            ...(exec.callId === undefined
+              ? {}
+              : { stepId: `call:${String(exec.callId).slice(0, 200)}` }),
+          },
+        )
+        if (
+          couldAct ||
+          archiveProtected ||
+          mergeProtected ||
+          goalComplete ||
+          (definitions === undefined && command !== undefined)
+        ) {
+          const operationKey = preExecuteOperationKey(workspace, sessionId, exec, command)
+          const revision = preExecuteStateRevision(workspace, sessionId)
+          const cached = preExecutePrepared.get(operationKey)
+          if (cached !== undefined && cached.revision === revision) {
+            preExecutePrepared.delete(operationKey)
+            if (cached.decision.kind === 'deny') {
+              return { kind: 'deny', reason: cached.decision.reason }
+            }
+            applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn)
+            return await next()
+          }
+          schedulePreExecuteEvaluation(
+            exec,
+            workspace,
+            sessionId,
+            operationKey,
+            sessionGenerationAtEntry,
+          )
+          return {
+            kind: 'deny',
+            reason: 'workflows state is being prepared; retry the call',
+          }
+        }
+        if (workflowsMutation) {
+          const key = hostStateKey(workspace, sessionId)
+          if (
+            !preparedHostStates.has(key) ||
+            storedAuth === undefined ||
+            definitionsReady(workspace) === undefined ||
+            !recoveriesSettled.has(workspace)
+          ) {
+            prepareHostState(workspace, sessionId)
+            return {
+              kind: 'deny',
+              reason: 'workflows state is being prepared; retry the call',
+            }
+          }
+        }
+        if (!couldAct && !statusRead && definitions !== undefined) {
           const triggerRows: TriggerEvaluationRecord[] = previews.map(
             ({ definition, evaluation }) => ({
               id: `definition:${definition.id}`,
@@ -12874,489 +14169,7 @@ export function apply(
               ...(evaluation.detail === undefined ? {} : { detail: evaluation.detail }),
             }),
           )
-          void recordEngineEvaluation(
-            workspace,
-            sessionId,
-            turns.get(sessionId),
-            'tools/pre-execute',
-            exec.name,
-            `pre-execute ${exec.name}`,
-            triggerRows,
-          ).catch((error: unknown) => publishListenerError(workspace, error))
-        } else {
-          if (auth === undefined) {
-            try {
-              auth = await ensureAuth()
-            } catch {
-              auth = undefined
-            }
-          }
-          const activeAuth = auth
-          // Startup recovery must finish before the dedupe seed and admission: a
-          // crashed predecessor still reads `running` until recovery interrupts it,
-          // and a matching command with a new trigger identity would create a
-          // second run that the restart cleanup then supersedes.
-          if (!statusRead) await recoverIfNeeded(workspace)
-          const trace = phaseTrace(sessionId)
-          const seed = (): Promise<void> =>
-            seedTriggerIdentities(workspace, sessionId, cancelled).catch(() => undefined)
-          await (trace === undefined ? seed() : trace.measure('history-seeding', seed))
-          // Prepare outside the shared hold: only an event that can start or resume
-          // work needs the verified history, and that read happens before admission
-          // so a slow one never blocks an independent admission. The in-process
-          // snapshot keeps the common case free; its probe re-checks the store.
-          // The completeness flag travels with the runs: a partial listing must
-          // never stand in for an empty history at the intake decision.
-          const prepareHistory = async (): Promise<{
-            readonly runs: WorkflowRun[]
-            readonly complete: boolean
-            readonly revision?: string
-          }> => {
-            if (activeAuth === undefined) return { runs: [], complete: true }
-            const snapshot = await stableRunsCached(workspace, activeAuth, cancelled)
-            return {
-              runs: [...snapshot.runs],
-              complete: snapshot.stable && snapshot.revision !== undefined,
-              ...(snapshot.revision === undefined ? {} : { revision: snapshot.revision }),
-            }
-          }
-          let preparedHistory: Awaited<ReturnType<typeof prepareHistory>> | undefined
-          let preparedRevision: string | undefined
-          {
-            const revisionBefore = runStoreRevision(workspace)
-            preparedHistory =
-              trace === undefined
-                ? await prepareHistory()
-                : await trace.measure('history-verification', prepareHistory)
-            const revisionAfter = runStoreRevision(workspace)
-            // A read that crossed a store write cannot prove one revision.
-            preparedRevision = preparedHistory.revision
-            if (revisionBefore !== revisionAfter) preparedHistory = undefined
-          }
-          if (cancelled()) {
-            // The turn stopped during preparation: no run is started for it, and
-            // the gate stays closed so the stopped call runs no guarded work.
-            return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
-          }
-          if (preparedHistory?.complete !== true) {
-            return {
-              kind: 'deny',
-              reason:
-                'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
-            }
-          }
-          const firstWait = trace?.begin('shared-wait')
-          let releaseAdmission = await acquireAdmission(workspace, {
-            session: sessionId,
-            ...(entryTurn === undefined ? {} : { turn: entryTurn }),
-            ...(exec.signal === undefined ? {} : { signal: exec.signal }),
-          })
-          if (firstWait !== undefined) trace?.end(firstWait)
-          const revisionIsCurrent = async (): Promise<boolean> => {
-            if (preparedRevision === undefined) return true
-            try {
-              const proof = await readRunStoreProof(workspace, cancelled)
-              return proof.complete && proof.revision === preparedRevision
-            } catch {
-              return false
-            }
-          }
-          // A prepared listing authorizes a reservation only at the revision it was
-          // read at: when another admission wrote meanwhile, release access and
-          // refresh outside the hold before checking coverage again.
-          for (let attempt = 0; attempt < 64 && preparedHistory !== undefined; attempt += 1) {
-            if (await revisionIsCurrent()) break
-            await releaseAdmission()
-            if (cancelled()) return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
-            const revisionBefore = runStoreRevision(workspace)
-            const nextHistory =
-              trace === undefined
-                ? await prepareHistory()
-                : await trace.measure('history-verification', prepareHistory)
-            const revisionAfter = runStoreRevision(workspace)
-            preparedHistory = revisionBefore === revisionAfter ? nextHistory : undefined
-            preparedRevision = preparedHistory?.revision
-            if (!preparedHistory?.complete) {
-              return {
-                kind: 'deny',
-                reason:
-                  'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
-              }
-            }
-            const refreshedWait = trace?.begin('shared-wait')
-            releaseAdmission = await acquireAdmission(workspace, {
-              session: sessionId,
-              ...(entryTurn === undefined ? {} : { turn: entryTurn }),
-              ...(exec.signal === undefined ? {} : { signal: exec.signal }),
-            })
-            if (refreshedWait !== undefined) trace?.end(refreshedWait)
-            if (cancelled()) {
-              await releaseAdmission()
-              return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
-            }
-          }
-          if (preparedHistory !== undefined && !(await revisionIsCurrent())) {
-            await releaseAdmission()
-            return {
-              kind: 'deny',
-              reason:
-                'workflows: the run history changed while it was being verified, so no workflow admission was made; retry the call',
-            }
-          }
-          if (cancelled()) {
-            await releaseAdmission()
-            return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
-          }
-          const sharedHold = trace?.begin('shared-hold')
-          try {
-            // The prepared history carries its completeness; nothing re-reads the
-            // store while the shared hold is held.
-            type KnownHistory = { readonly runs: WorkflowRun[]; readonly complete: boolean }
-            let knownRunsCache: KnownHistory | undefined = preparedHistory
-            const knownRuns = async (): Promise<KnownHistory> => {
-              if (knownRunsCache !== undefined) return knownRunsCache
-              const loaded: KnownHistory =
-                activeAuth === undefined
-                  ? { runs: [], complete: true }
-                  : { runs: [], complete: false }
-              knownRunsCache = loaded
-              return loaded
-            }
-            const sessionSeen = seen.get(sessionId) ?? new Map<string, number>()
-            seen.set(sessionId, sessionSeen)
-            const currentMetrics = turnMetrics.get(sessionId)
-            const triggerRows: TriggerEvaluationRecord[] = []
-            let startedThisEvent = 0
-            let concurrentIntakeReason: string | undefined
-            let capacityReason: string | undefined
-            let keyUnavailableReason: string | undefined
-            let historyIncompleteReason: string | undefined
-            let intakeDecision: Awaited<ReturnType<typeof evaluateIntakeGate>> | undefined
-            for (const definition of definitions) {
-              const applicability =
-                definition.trigger.applicability === 'checkpoint-required'
-                  ? checkpointRequired({
-                      toolCalls: currentMetrics?.toolCalls ?? 0,
-                      ...(currentMetrics?.lastTool === undefined
-                        ? {}
-                        : { lastTool: currentMetrics.lastTool }),
-                      ...(currentMetrics?.lastAskOutcome === undefined
-                        ? {}
-                        : { lastAskOutcome: currentMetrics.lastAskOutcome }),
-                      written: currentMetrics?.written ?? 0,
-                      workers: currentMetrics?.workers ?? 0,
-                    })
-                  : undefined
-              const evaluation = evaluateDefinitionTrigger(definition, observed, {
-                ...(applicability === undefined ? {} : { applicability }),
-                isDuplicate: (key) => sessionSeen.has(key),
-              })
-              const row: TriggerEvaluationRecord = {
-                id: `definition:${definition.id}`,
-                matched: evaluation.matched,
-                reason: evaluation.reason,
-                ...(evaluation.path === undefined ? {} : { path: evaluation.path }),
-                ...(evaluation.filter === undefined ? {} : { filter: evaluation.filter }),
-                ...(evaluation.detail === undefined ? {} : { detail: evaluation.detail }),
-              }
-              const capture = evaluation.capture
-              const createsIntake = definition.settings.gate === 'intake' && capture !== undefined
-              if (!evaluation.matched && evaluation.reason !== 'dedupe') {
-                triggerRows.push(row)
-                continue
-              }
-              if (definition.trigger.mode === 'shadow') {
-                if (!evaluation.matched) {
-                  // A duplicate shadow event keeps the dedupe reason instead of
-                  // being reported as a fresh would-fire.
-                  triggerRows.push(row)
-                  continue
-                }
-                const key = obligationDedupeKey(
-                  definition.id,
-                  definition.trigger,
-                  observed,
-                  evaluation.capture,
-                )
-                if (key !== undefined) sessionSeen.set(key, journal.time())
-                triggerRows.push({ ...row, reason: 'would-fire' })
-                continue
-              }
-              const repeats = definition.trigger.repeat === true
-              const dedupeKey = obligationDedupeKey(
-                definition.id,
-                definition.trigger,
-                observed,
-                evaluation.capture,
-              )
-              // A concurrent call that already reserved the key must not start a
-              // second run or invoke the intake gate again, unless the trigger
-              // repeats on every matching event.
-              if (!repeats && dedupeKey !== undefined && inFlightTriggers.has(dedupeKey)) {
-                triggerRows.push({
-                  ...row,
-                  matched: true,
-                  reason: 'run-suppressed',
-                  detail: 'a matching event is already being evaluated',
-                })
-                if (createsIntake) {
-                  concurrentIntakeReason = `an intake evaluation for "${capture}" is already in progress; no second run was created`
-                }
-                continue
-              }
-              const reserve = !repeats && evaluation.matched && dedupeKey !== undefined
-              if (reserve) inFlightTriggers.add(dedupeKey)
-              try {
-                // An intake call is authorized only after the active trigger
-                // matched (or deduped to an existing intake); a shadow or filtered
-                // trigger never creates a run and must not invoke the intake gate.
-                if (createsIntake && (evaluation.matched || evaluation.reason === 'dedupe')) {
-                  if (activeAuth === undefined) {
-                    triggerRows.push({
-                      ...row,
-                      matched: true,
-                      reason: 'run-suppressed',
-                      detail: 'the host key is unavailable; no run was created',
-                    })
-                    keyUnavailableReason = `workflows: the host key is unavailable, so the intake run for "${capture}" was not created; the call was refused`
-                    continue
-                  }
-                  // An unreadable record cannot stand in for an absent run: the
-                  // gate would start a second intake over a resumable one it could
-                  // not see. Defer the admission instead of deciding on partial
-                  // history; the next call retries the read.
-                  const history = await knownRuns()
-                  if (!history.complete) {
-                    triggerRows.push({
-                      ...row,
-                      matched: true,
-                      reason: 'run-suppressed',
-                      detail:
-                        'the run history could not be read completely; no intake run was created',
-                    })
-                    historyIncompleteReason = `workflows: the run history could not be read completely, so the intake run for "${capture}" was not created; retry the call`
-                    continue
-                  }
-                  let decision: Awaited<ReturnType<typeof evaluateIntakeGate>>
-                  try {
-                    decision = await evaluateIntakeGate({
-                      name: capture,
-                      session: sessionId,
-                      workspace,
-                      callId: String(exec.callId),
-                      definition,
-                      runs: history.runs,
-                      receipts: await listReceipts(workspace, activeAuth),
-                      ownedCallIds: new Set(ownedCalls.list()),
-                      changeExists: await changeDirectoryExists(workspace, capture),
-                      startRun: async (entry, name) => {
-                        if (
-                          atRunLimit(workspace, (await knownRuns()).runs) ||
-                          liveSlotCount((await knownRuns()).runs) + startedThisEvent >= maxRuns
-                        ) {
-                          throw new Error('workflows-run-limit')
-                        }
-                        const run = await startRunForUnlocked(
-                          workspace,
-                          sessionId,
-                          activeAuth,
-                          entry,
-                          { name },
-                          dedupeKey,
-                          cancelled,
-                          history,
-                        )
-                        startedThisEvent += 1
-                        return { runId: run.id }
-                      },
-                      resumeRun: async (runId) => {
-                        const entryGeneration = sessionGenerationAtEntry
-                        let refusal: string | undefined
-                        const committed = await withRunLock(workspace, runId, async () => {
-                          try {
-                            const prior = await readAuthenticatedRun(workspace, runId, activeAuth)
-                            if (prior !== undefined) {
-                              const denied = await integrationResumeRefusal(workspace, prior)
-                              if (denied !== undefined) {
-                                refusal = denied
-                                return undefined
-                              }
-                            }
-                            const result = await resumeRun(
-                              workspace,
-                              runId,
-                              activeAuth,
-                              Date.now(),
-                              sessionId,
-                              false,
-                            )
-                            return await commitResume(
-                              workspace,
-                              result,
-                              prior,
-                              sessionId,
-                              activeAuth,
-                              entryGeneration,
-                            )
-                          } catch {
-                            return undefined
-                          }
-                        })
-                        if (committed === undefined) {
-                          throw new Error(refusal ?? 'the run could not be resumed; retry')
-                        }
-                        return { stepId: committed.stepId }
-                      },
-                    })
-                  } catch (error) {
-                    if (error instanceof Error && error.message === 'workflows-run-limit') {
-                      triggerRows.push({
-                        ...row,
-                        matched: true,
-                        reason: 'run-suppressed',
-                        detail: 'the run limit is reached; no intake run was created',
-                      })
-                      capacityReason = `workflows: the run limit (${String(maxRuns)}) is reached, so the intake run for "${capture}" was not created; the call was refused`
-                      continue
-                    }
-                    throw error
-                  }
-                  // A later gated definition may not overwrite an earlier denial:
-                  // every matching gate must authorize the command independently.
-                  if (
-                    intakeDecision === undefined ||
-                    (intakeDecision.kind === 'allow' && decision.kind === 'deny')
-                  ) {
-                    intakeDecision = decision
-                  }
-                  if (decision.kind === 'deny' && decision.action === 'started') {
-                    if (dedupeKey !== undefined) sessionSeen.set(dedupeKey, journal.time())
-                    triggerRows.push({
-                      ...row,
-                      matched: true,
-                      reason: 'run-created',
-                      ...(decision.runId === undefined ? {} : { runId: decision.runId }),
-                      detail: decision.reason,
-                    })
-                  } else if (decision.kind === 'deny') {
-                    triggerRows.push({
-                      ...row,
-                      matched: true,
-                      reason: 'run-suppressed',
-                      ...(decision.runId === undefined ? {} : { runId: decision.runId }),
-                      detail: decision.reason,
-                    })
-                  } else {
-                    triggerRows.push({
-                      ...row,
-                      matched: true,
-                      reason: 'run-suppressed',
-                      detail: decision.reason,
-                    })
-                  }
-                  continue
-                }
-                if (!evaluation.matched) {
-                  triggerRows.push(row)
-                  continue
-                }
-                // A non-intake active definition starts its own observational run.
-                if (activeAuth === undefined) {
-                  triggerRows.push({
-                    ...row,
-                    matched: true,
-                    reason: 'run-suppressed',
-                    detail: 'the host key is unavailable; no run was created',
-                  })
-                  continue
-                }
-                if (
-                  definition.settings.gate !== 'review' &&
-                  (atRunLimit(workspace, (await knownRuns()).runs) ||
-                    liveSlotCount((await knownRuns()).runs) + startedThisEvent >= maxRuns)
-                ) {
-                  triggerRows.push({
-                    ...row,
-                    matched: true,
-                    reason: 'run-suppressed',
-                    detail: 'the run limit is reached; no run was created',
-                  })
-                  continue
-                }
-                try {
-                  const context = capture === undefined ? {} : { name: capture }
-                  const started = await startOrResumeReview({
-                    workspace,
-                    sessionId,
-                    auth: activeAuth,
-                    definition,
-                    step: definition.steps.find((step) => step.executor === 'review'),
-                    activationStep: definition.steps[0],
-                    context,
-                    explicit: false,
-                    requestedAt: eventRequestedAt,
-                    cancelled,
-                    runs: (await knownRuns()).runs,
-                    historyComplete: (await knownRuns()).complete,
-                    ...(reviewStartPending !== undefined &&
-                    definition.steps.some((step) => step.executor === 'review')
-                      ? { deferred: reviewStartPending }
-                      : {}),
-                    dedupeKey,
-                    create: async (selection, createCancelled) =>
-                      startRunForUnlocked(
-                        workspace,
-                        sessionId,
-                        activeAuth,
-                        definition,
-                        selection,
-                        dedupeKey,
-                        createCancelled ?? cancelled,
-                        await knownRuns(),
-                      ),
-                  })
-                  if (started.kind === 'started' || started.kind === 'live') {
-                    if (started.kind === 'started' && !started.resumed) startedThisEvent += 1
-                    if (!repeats && dedupeKey !== undefined) {
-                      sessionSeen.set(dedupeKey, journal.time())
-                    }
-                    triggerRows.push({
-                      ...row,
-                      matched: true,
-                      reason: 'run-created',
-                      runId: started.run.id,
-                    })
-                  } else {
-                    if (started.kind === 'failed' && reserve && dedupeKey !== undefined) {
-                      sessionSeen.delete(dedupeKey)
-                    }
-                    triggerRows.push({
-                      ...row,
-                      matched: true,
-                      reason: 'run-suppressed',
-                      detail:
-                        started.kind === 'stopped'
-                          ? 'the turn was stopped'
-                          : started.kind === 'skipped'
-                            ? 'no eligible review unit for this change'
-                            : started.kind === 'overflow'
-                              ? 'the section is over the context limit; review its tasks individually'
-                              : started.reason,
-                    })
-                  }
-                } catch (error) {
-                  if (reserve && dedupeKey !== undefined) sessionSeen.delete(dedupeKey)
-                  triggerRows.push({
-                    ...row,
-                    matched: true,
-                    reason: 'run-suppressed',
-                    detail: boundedError(error),
-                  })
-                }
-              } finally {
-                if (reserve && dedupeKey !== undefined) inFlightTriggers.delete(dedupeKey)
-              }
-            }
+          backgroundTask(workspace, 'pre-execute-record', async () => {
             await recordEngineEvaluation(
               workspace,
               sessionId,
@@ -13366,275 +14179,15 @@ export function apply(
               `pre-execute ${exec.name}`,
               triggerRows,
             )
-            if (intakeDecision?.kind === 'deny') {
-              return { kind: 'deny', reason: intakeDecision.reason }
-            }
-            if (historyIncompleteReason !== undefined) {
-              return { kind: 'deny', reason: historyIncompleteReason }
-            }
-            if (concurrentIntakeReason !== undefined) {
-              return { kind: 'deny', reason: concurrentIntakeReason }
-            }
-            if (keyUnavailableReason !== undefined) {
-              return { kind: 'deny', reason: keyUnavailableReason }
-            }
-            if (capacityReason !== undefined) {
-              return { kind: 'deny', reason: capacityReason }
-            }
-          } finally {
-            if (sharedHold !== undefined) trace?.end(sharedHold)
-            await releaseAdmission()
-          }
+          })
         }
-        let pendingManagedMerge: ManagedMergeDecision | undefined
-        if (command !== undefined) {
-          const declaredWorkdir = shellWorkdirOf(exec)
-          const resolvedWorkdir =
-            declaredWorkdir === undefined
-              ? normalize(workspace)
-              : normalize(
-                  isAbsolute(declaredWorkdir) ? declaredWorkdir : join(workspace, declaredWorkdir),
-                )
-          const relativeWorkdir = relative(normalize(workspace), resolvedWorkdir)
-          const inside =
-            relativeWorkdir === '' ||
-            (!isAbsolute(relativeWorkdir) &&
-              relativeWorkdir !== '..' &&
-              !relativeWorkdir.startsWith(`..${sep}`) &&
-              !relativeWorkdir.startsWith('../') &&
-              !relativeWorkdir.startsWith('..\\'))
-          const archive = parseArchiveCommand(
-            command,
-            workspace,
-            inside ? resolvedWorkdir : undefined,
-          )
-          // Any archive mention the ordinary parser could not read is refused,
-          // even inside quoted text or a comment; a command that mentions no
-          // archive still proceeds. A message/body value and a readable
-          // non-archive OpenSpec subcommand are data, not an archive mention.
-          if (archive === undefined && !isNonArchiveOpenSpecCommand(command)) {
-            const mention = rawArchiveAction(maskMessageArguments(command))
-            if (mention !== undefined) {
-              return {
-                kind: 'deny',
-                reason:
-                  mention === 'move'
-                    ? 'the archive move could not be parsed safely; use openspec archive <name> or a plain move of openspec/changes/<name> into openspec/changes/archive/'
-                    : 'the archive command could not be parsed safely; use openspec archive <name> with a valid change name',
-              }
-            }
-          }
-          if (archive?.kind === 'archive' && archive.form === 'openspec') {
-            if (/--store(?:=|\s)/iu.test(command)) {
-              return {
-                kind: 'deny',
-                reason:
-                  'the archive command selects a different OpenSpec store; workflow evidence is read only for the session workspace store',
-              }
-            }
-            let cursor = resolvedWorkdir
-            for (;;) {
-              const hasOpenSpec = await stat(join(cursor, 'openspec'))
-                .then((info) => info.isDirectory())
-                .catch(() => false)
-              if (hasOpenSpec) {
-                const foldPath = (value: string): string =>
-                  process.platform === 'win32' ? value.toLowerCase() : value
-                if (foldPath(normalize(cursor)) !== foldPath(normalize(workspace))) {
-                  return {
-                    kind: 'deny',
-                    reason: `the archive command targets the nested OpenSpec project "${cursor}"; evidence is read only for the session workspace "${normalize(workspace)}"`,
-                  }
-                }
-                break
-              }
-              const parent = dirname(cursor)
-              if (parent === cursor || relative(workspace, parent).startsWith('..')) break
-              cursor = parent
-            }
-          }
-          if (archive?.kind === 'archive') {
-            if (archive.multipleSources === true) {
-              return {
-                kind: 'deny',
-                reason:
-                  'a multi-source archive move cannot be authorized as one obligation; archive each change separately',
-              }
-            }
-            if (!inside) {
-              return {
-                kind: 'deny',
-                reason: `the archive command runs in "${resolvedWorkdir}", outside the session workspace "${normalize(workspace)}"; its evidence cannot authorize this archive`,
-              }
-            }
-            if (!statusRead) await recoverIfNeeded(workspace)
-            if (ownerEventsPending(workspace, sessionId)) {
-              return {
-                kind: 'deny',
-                reason:
-                  'workflows is still saving the preceding owner event; retry the archive after it settles',
-              }
-            }
-            if (observationsPending(workspace, sessionId)) {
-              return {
-                kind: 'deny',
-                reason:
-                  'workflows is still applying the preceding tool observation; retry the call',
-              }
-            }
-            let archiveAuth = auth
-            if (archiveAuth === undefined) {
-              try {
-                archiveAuth = await ensureAuth()
-              } catch {
-                archiveAuth = undefined
-              }
-            }
-            const releaseArchive = await acquireAdmission(workspace, {
-              session: sessionId,
-              ...(entryTurn === undefined ? {} : { turn: entryTurn }),
-              ...(exec.signal === undefined ? {} : { signal: exec.signal }),
-            })
-            try {
-              if (cancelled()) {
-                return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
-              }
-              const decision = await decideArchiveAuthorization(workspace, archive.change, {
-                ...(archiveAuth === undefined ? {} : { auth: archiveAuth }),
-                definitions,
-              })
-              if (decision.kind === 'deny') return { kind: 'deny', reason: decision.reason }
-              const integrationRefusal = await integrationArchiveRefusal(
-                workspace,
-                archive.change,
-                definitions,
-              )
-              if (integrationRefusal !== undefined) {
-                return { kind: 'deny', reason: integrationRefusal }
-              }
-            } finally {
-              await releaseArchive()
-            }
-          }
-          if (parseMergeCommand(command, { base: 'main' }) !== undefined) {
-            if (ownerEventsPending(workspace, sessionId)) {
-              return {
-                kind: 'deny',
-                reason:
-                  'workflows is still saving the preceding owner event; retry the merge after it settles',
-              }
-            }
-            if (observationsPending(workspace, sessionId)) {
-              return {
-                kind: 'deny',
-                reason:
-                  'workflows is still applying the preceding tool observation; retry the call',
-              }
-            }
-          }
-          const managedMerge = await managedMergeDecision(workspace, command)
-          if (managedMerge.kind === 'deny') {
-            return { kind: 'deny', reason: managedMerge.reason }
-          }
-          if (managedMerge.kind === 'base-update' || managedMerge.kind === 'change-merge') {
-            if (!inside) {
-              return {
-                kind: 'deny',
-                reason: `the managed merge command runs in "${resolvedWorkdir}", outside the session workspace "${normalize(workspace)}"`,
-              }
-            }
-            if (workflowsMergeGateService === undefined) {
-              return {
-                kind: 'deny',
-                reason: 'the managed merge gate service is unavailable; no merge was executed',
-              }
-            }
-            if (managedMerge.kind === 'change-merge') {
-              const authorized = await workflowsMergeGateService.authorize({
-                workspace: managedMerge.changeWorkspace,
-                change: managedMerge.change,
-                branch: managedMerge.branch,
-                base: managedMerge.base,
-              })
-              if (!authorized.ok) return { kind: 'deny', reason: authorized.reason }
-            }
-          }
-          pendingManagedMerge = managedMerge
-        }
-        // The goal must not complete while an involved change's checked task
-        // has no portable PASS; another session's change never decides this goal.
-        const completionGoalEpoch = ((): string | undefined => {
-          try {
-            const continuity = optionalService<{
-              epochFor?: (value: unknown) => unknown
-            }>('goalContinuityStatus')
-            const rawEpoch = continuity?.epochFor?.(agent)
-            if (
-              isRecord(rawEpoch) &&
-              typeof rawEpoch.goalId === 'string' &&
-              typeof rawEpoch.objectiveDigest === 'string' &&
-              typeof rawEpoch.materialCounter === 'number'
-            ) {
-              return `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`
-            }
-          } catch {
-            // Absence of a goal epoch leaves the session-linked execution guard active.
-          }
-          return undefined
-        })()
-        if (exec.name === 'update_goal') {
-          if (ownerEventsPending(workspace, sessionId)) {
-            return {
-              kind: 'deny',
-              reason:
-                'workflows is still saving the preceding owner event; retry goal completion after it settles',
-            }
-          }
-          await awaitObservations(workspace, sessionId)
-        }
-        const goalRefusal = await goalCompletionRefusal({
-          workspace,
-          definitions,
-          involved: async () => {
-            const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId))
-            return snapshot.complete ? snapshot.changes : undefined
-          },
-          managedCompletion: async () => {
-            const turn = entryTurn ?? turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0
-            return executionService.completionRefusal({
-              workspace,
-              sessionId,
-              turn,
-              checkpointId: checkpointIdFor(sessionId, turn),
-              callId: String(exec.callId ?? ''),
-              outcome: 'done',
-              arguments: isRecord(exec.arguments) ? exec.arguments : {},
-              legacyAutomation:
-                (config as { readonly checkpoint?: { readonly automation?: boolean } }).checkpoint
-                  ?.automation === true,
-              ...(completionGoalEpoch === undefined ? {} : { goalEpoch: completionGoalEpoch }),
-            })
-          },
-          exec: {
-            name: exec.name,
-            ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),
-          },
-        })
-        if (goalRefusal !== undefined) return { kind: 'deny', reason: goalRefusal }
-        const writeDecision = authorizationWriteDecision({
-          workspace,
-          exec: { name: exec.name, arguments: exec.arguments },
-          ownedCallIds: new Set(ownedCalls.list()),
-          callId: String(exec.callId),
-        })
-        if (writeDecision?.kind === 'deny') return { kind: 'deny', reason: writeDecision.reason }
-        if (pendingManagedMerge !== undefined) {
-          const callKey = managedMergeCallKey(workspace, exec.callId)
-          if (callKey !== undefined) {
-            managedMergeDecisions.set(callKey, {
-              key: managedMergeDecisionKey(pendingManagedMerge),
-            })
-          }
+        applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn)
+        if (
+          storedAuth === undefined ||
+          definitionsReady(workspace) === undefined ||
+          !recoveriesSettled.has(workspace)
+        ) {
+          prepareHostState(workspace, sessionId)
         }
         return await next()
       } catch (error) {
@@ -13646,17 +14199,173 @@ export function apply(
     }),
   )
 
-  // Managed merge execution: the around-dispatch wrapper performs only the exact
-  // pinned merge the pre-execute gate authorized; every other call passes through.
+  const executeManagedMergeNow = async (
+    exec: Readonly<ToolExecution>,
+    expectedKey: string | undefined,
+  ): Promise<ToolExecutionResult> => {
+    try {
+      const agent = exec.agent
+      if (agent === undefined) {
+        return managedMergeFailure('workflows: the managed merge has no live agent')
+      }
+      const workspace = workspaceFor(services, agent.session)
+      if (workspace === undefined) {
+        return managedMergeFailure('workflows: the managed merge has no live workspace')
+      }
+      const command = shellCommandOf(exec)
+      if (command === undefined) {
+        return managedMergeFailure('workflows: the managed merge has no shell command')
+      }
+      const declaredWorkdir = shellWorkdirOf(exec)
+      const workdir =
+        declaredWorkdir === undefined
+          ? normalize(workspace)
+          : normalize(
+              isAbsolute(declaredWorkdir) ? declaredWorkdir : join(workspace, declaredWorkdir),
+            )
+      const relWorkdir = relative(normalize(workspace), workdir)
+      const inside =
+        relWorkdir === '' ||
+        (!isAbsolute(relWorkdir) &&
+          relWorkdir !== '..' &&
+          !relWorkdir.startsWith(`..${sep}`) &&
+          !relWorkdir.startsWith('../') &&
+          !relWorkdir.startsWith('..\\'))
+      const managed = await managedMergeDecision(workspace, command)
+      if (expectedKey !== undefined && managedMergeDecisionKey(managed) !== expectedKey) {
+        return managedMergeFailure(
+          'the managed change merge classification changed before execution; no merge was executed',
+        )
+      }
+      const callKey = managedMergeCallKey(workspace, exec.callId)
+      if (callKey !== undefined) {
+        const initial = managedMergeDecisions.get(callKey)
+        if (initial !== undefined) {
+          managedMergeDecisions.delete(callKey)
+          if (initial.key !== managedMergeDecisionKey(managed)) {
+            return managedMergeFailure(
+              'the managed change merge classification changed before execution; no merge was executed',
+            )
+          }
+        }
+      }
+      if (managed.kind === 'deny') return managedMergeFailure(managed.reason)
+      if (managed.kind === 'ignore' || managed.kind === 'lane-assembly') {
+        return managedMergeFailure(
+          'the managed change merge classification is no longer executable; no merge was executed',
+        )
+      }
+      if (!inside) {
+        return managedMergeFailure(
+          `the managed merge runs in "${workdir}", outside the session workspace "${normalize(workspace)}"`,
+        )
+      }
+      if (workflowsMergeGateService === undefined) {
+        return managedMergeFailure(
+          'the managed merge gate service is unavailable; no merge was executed',
+        )
+      }
+      if (managed.kind === 'base-update') {
+        const branchHead = await resolveCommit(workspace, managed.branch, defaultGit)
+        const head = await resolveCommit(workspace, 'HEAD', defaultGit)
+        if (branchHead === undefined || head !== branchHead) {
+          return managedMergeFailure(
+            `the checkout is not at the change branch "${managed.branch}"; the managed base update runs nothing`,
+          )
+        }
+        const result = await workflowsMergeGateService.baseUpdate({
+          workspace,
+          change: managed.change,
+          branch: managed.branch,
+          base: managed.base,
+          signal: exec.signal,
+        })
+        if (!result.ok) {
+          return managedMergeFailure(`the managed base update is refused: ${result.reason}`)
+        }
+        const text =
+          result.transition === 'no-op'
+            ? `managed base update: no-op at ${result.head}`
+            : `managed base update: merged at ${result.head}`
+        void executionService.recordWorkspaceMilestone(
+          workspace,
+          'integration_transition',
+          undefined,
+          `base-update:${managed.change}:${result.head}`,
+        )
+        return {
+          isError: false,
+          value: { text },
+          content: [{ type: 'text', text }],
+        }
+      }
+      const pinnedBranch = await resolveCommit(workspace, managed.branch, defaultGit)
+      const pinnedBase = await resolveCommit(workdir, managed.base, defaultGit)
+      if (pinnedBranch === undefined || pinnedBase === undefined) {
+        return managedMergeFailure(
+          'the source branch or target base cannot be resolved; the managed merge runs nothing',
+        )
+      }
+      const currentBase = await resolveCommit(workdir, 'HEAD', defaultGit)
+      if (currentBase !== pinnedBase) {
+        return managedMergeFailure(
+          'the target checkout head does not match the checked base pair; recheck the live pair and retry',
+        )
+      }
+      const authorized = await workflowsMergeGateService.authorize({
+        workspace: managed.changeWorkspace,
+        change: managed.change,
+        branch: managed.branch,
+        base: managed.base,
+      })
+      if (!authorized.ok) return managedMergeFailure(authorized.reason)
+      const [finalBranch, finalBase] = await Promise.all([
+        resolveCommit(workspace, managed.branch, defaultGit),
+        resolveCommit(workdir, managed.base, defaultGit),
+      ])
+      if (finalBranch !== pinnedBranch || finalBase !== pinnedBase) {
+        return managedMergeFailure(
+          'the branch or base moved during authorization; recheck the live pair and retry',
+        )
+      }
+      try {
+        await defaultGit(['merge', '--no-ff', '--no-edit', pinnedBranch], workdir, exec.signal)
+      } catch (error) {
+        return managedMergeFailure(
+          `the managed merge failed: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+      const mergedHead = await resolveCommit(workdir, 'HEAD', defaultGit)
+      const text = `managed merge: ${managed.branch} (${pinnedBranch}) into ${managed.base} at ${mergedHead ?? 'unknown'}`
+      void executionService.recordWorkspaceMilestone(
+        workspace,
+        'integration_transition',
+        undefined,
+        `merge:${managed.change}:${String(mergedHead ?? '')}`,
+      )
+      return {
+        isError: false,
+        value: { text },
+        content: [{ type: 'text', text }],
+      }
+    } catch (error) {
+      return managedMergeFailure(
+        `workflows: the managed merge wrapper failed internally (${boundedError(error)}); no merge was executed`,
+      )
+    }
+  }
+
   listenEngine(() =>
-    ctx.on('tools/execute', async (exec, next) => {
+    ctx.on('tools/execute', (exec, next) => {
       try {
         const agent = exec.agent
-        if (agent === undefined) return await next()
+        if (agent === undefined) return next()
         const workspace = workspaceFor(services, agent.session)
-        if (workspace === undefined) return await next()
+        if (workspace === undefined) return next()
         const command = shellCommandOf(exec)
-        if (command === undefined) return await next()
+        if (command === undefined) return next()
+        const shape = parseMergeCommand(command, { base: 'main' })
+        if (shape === undefined || shape.kind === 'merge-control') return next()
         const declaredWorkdir = shellWorkdirOf(exec)
         const workdir =
           declaredWorkdir === undefined
@@ -13672,119 +14381,65 @@ export function apply(
             !relWorkdir.startsWith(`..${sep}`) &&
             !relWorkdir.startsWith('../') &&
             !relWorkdir.startsWith('..\\'))
-        const managed = await managedMergeDecision(workspace, command)
-        const callKey = managedMergeCallKey(workspace, exec.callId)
-        if (callKey !== undefined) {
-          const initial = managedMergeDecisions.get(callKey)
-          if (initial !== undefined) {
-            managedMergeDecisions.delete(callKey)
-            if (initial.key !== managedMergeDecisionKey(managed)) {
-              return managedMergeFailure(
-                'the managed change merge classification changed before execution; no merge was executed',
-              )
-            }
+        const key = managedMergeCommandKey(workspace, command)
+        const prepared = preparedManagedMerges.get(key)
+        if (prepared === undefined) {
+          if (!managedMergePreparing.has(key)) {
+            managedMergePreparing.add(key)
+            backgroundTask(workspace, 'managed-merge-prepare', async () => {
+              try {
+                const decision = await managedMergeDecision(workspace, command).catch(
+                  (error: unknown): ManagedMergeDecision => ({
+                    kind: 'deny',
+                    reason: `the managed merge cannot be classified: ${boundedError(error)}`,
+                  }),
+                )
+                if (preparedManagedMerges.size >= 128) {
+                  const oldest = preparedManagedMerges.keys().next().value
+                  if (oldest !== undefined) preparedManagedMerges.delete(oldest)
+                }
+                preparedManagedMerges.set(key, { decision })
+              } finally {
+                managedMergePreparing.delete(key)
+              }
+            })
           }
+          return Promise.resolve(
+            managedMergeFailure(
+              'workflows: the managed merge decision is being prepared; retry the call',
+            ),
+          )
         }
-        if (managed.kind === 'deny') return managedMergeFailure(managed.reason)
-        if (managed.kind === 'ignore' || managed.kind === 'lane-assembly') {
-          return await next()
-        }
+        preparedManagedMerges.delete(key)
+        const managed = prepared.decision
+        if (managed.kind === 'deny') return Promise.resolve(managedMergeFailure(managed.reason))
+        if (managed.kind === 'ignore' || managed.kind === 'lane-assembly') return next()
         if (!inside) {
-          return managedMergeFailure(
-            `the managed merge runs in "${workdir}", outside the session workspace "${normalize(workspace)}"`,
+          return Promise.resolve(
+            managedMergeFailure(
+              `the managed merge runs in "${workdir}", outside the session workspace "${normalize(workspace)}"`,
+            ),
           )
         }
         if (workflowsMergeGateService === undefined) {
-          return managedMergeFailure(
-            'the managed merge gate service is unavailable; no merge was executed',
+          return Promise.resolve(
+            managedMergeFailure(
+              'the managed merge gate service is unavailable; no merge was executed',
+            ),
           )
         }
-        if (managed.kind === 'base-update') {
-          const branchHead = await resolveCommit(workspace, managed.branch, defaultGit)
-          const head = await resolveCommit(workspace, 'HEAD', defaultGit)
-          if (branchHead === undefined || head !== branchHead) {
-            return managedMergeFailure(
-              `the checkout is not at the change branch "${managed.branch}"; the managed base update runs nothing`,
-            )
-          }
-          const result = await workflowsMergeGateService.baseUpdate({
-            workspace,
-            change: managed.change,
-            branch: managed.branch,
-            base: managed.base,
-            signal: exec.signal,
-          })
-          if (!result.ok) {
-            return managedMergeFailure(`the managed base update is refused: ${result.reason}`)
-          }
-          const text =
-            result.transition === 'no-op'
-              ? `managed base update: no-op at ${result.head}`
-              : `managed base update: merged at ${result.head}`
-          void executionService.recordWorkspaceMilestone(
-            workspace,
-            'integration_transition',
-            undefined,
-            `base-update:${managed.change}:${result.head}`,
-          )
-          return {
-            isError: false,
-            value: { text },
-            content: [{ type: 'text', text }],
-          }
-        }
-        const pinnedBranch = await resolveCommit(workspace, managed.branch, defaultGit)
-        const pinnedBase = await resolveCommit(workdir, managed.base, defaultGit)
-        if (pinnedBranch === undefined || pinnedBase === undefined) {
-          return managedMergeFailure(
-            'the source branch or target base cannot be resolved; the managed merge runs nothing',
-          )
-        }
-        const currentBase = await resolveCommit(workdir, 'HEAD', defaultGit)
-        if (currentBase !== pinnedBase) {
-          return managedMergeFailure(
-            'the target checkout head does not match the checked base pair; recheck the live pair and retry',
-          )
-        }
-        const authorized = await workflowsMergeGateService.authorize({
-          workspace: managed.changeWorkspace,
-          change: managed.change,
-          branch: managed.branch,
-          base: managed.base,
-        })
-        if (!authorized.ok) return managedMergeFailure(authorized.reason)
-        const [finalBranch, finalBase] = await Promise.all([
-          resolveCommit(workspace, managed.branch, defaultGit),
-          resolveCommit(workdir, managed.base, defaultGit),
-        ])
-        if (finalBranch !== pinnedBranch || finalBase !== pinnedBase) {
-          return managedMergeFailure(
-            'the branch or base moved during authorization; recheck the live pair and retry',
-          )
-        }
-        try {
-          await defaultGit(['merge', '--no-ff', '--no-edit', pinnedBranch], workdir, exec.signal)
-        } catch (error) {
-          return managedMergeFailure(
-            `the managed merge failed: ${error instanceof Error ? error.message : String(error)}`,
-          )
-        }
-        const mergedHead = await resolveCommit(workdir, 'HEAD', defaultGit)
-        const text = `managed merge: ${managed.branch} (${pinnedBranch}) into ${managed.base} at ${mergedHead ?? 'unknown'}`
-        void executionService.recordWorkspaceMilestone(
-          workspace,
-          'integration_transition',
-          undefined,
-          `merge:${managed.change}:${String(mergedHead ?? '')}`,
+        return runInBackground(workspace, 'managed-merge', () =>
+          executeManagedMergeNow(exec, managedMergeDecisionKey(managed)),
+        ).catch((error: unknown) =>
+          managedMergeFailure(
+            `workflows: the managed merge wrapper failed internally (${boundedError(error)}); no merge was executed`,
+          ),
         )
-        return {
-          isError: false,
-          value: { text },
-          content: [{ type: 'text', text }],
-        }
       } catch (error) {
-        return managedMergeFailure(
-          `workflows: the managed merge wrapper failed internally (${boundedError(error)}); no merge was executed`,
+        return Promise.resolve(
+          managedMergeFailure(
+            `workflows: the managed merge wrapper failed internally (${boundedError(error)}); no merge was executed`,
+          ),
         )
       }
     }),
@@ -13793,26 +14448,30 @@ export function apply(
   // Direct Change Lead writes are admitted through the shared repository
   // writing reservation before execution and released when the call settles.
   listenEngine(() =>
-    ctx.on('tools/execute', async (exec, next) => {
+    ctx.on('tools/execute', (exec, next) => {
       try {
         const agent = exec.agent
-        if (agent === undefined) return await next()
+        if (agent === undefined) return next()
         const workspace = workspaceFor(services, agent.session)
-        if (workspace === undefined) return await next()
+        if (workspace === undefined) return next()
         const sessionId = String(agent.session.id)
         const writePaths = new Set<string>()
         const intent = recognizeFileWrite({ name: exec.name, arguments: exec.arguments })
         if (intent !== undefined) {
           if (intent.conflict) {
-            return managedMergeFailure(
-              'workflows: the Change Lead write call names conflicting path targets; nothing was written',
+            return Promise.resolve(
+              managedMergeFailure(
+                'workflows: the Change Lead write call names conflicting path targets; nothing was written',
+              ),
             )
           }
           for (const path of intent.paths) {
             const relativePath = workspaceRelativePath(workspace, path)
             if (relativePath === undefined || relativePath === '') {
-              return managedMergeFailure(
-                `workflows: the Change Lead write target "${path}" escapes its canonical workspace; nothing was written`,
+              return Promise.resolve(
+                managedMergeFailure(
+                  `workflows: the Change Lead write target "${path}" escapes its canonical workspace; nothing was written`,
+                ),
               )
             }
             writePaths.add(relativePath)
@@ -13823,12 +14482,28 @@ export function apply(
           arguments: exec.arguments,
         })
         for (const path of shell.paths) writePaths.add(path)
-        if (writePaths.size === 0 && !shell.escaped) return await next()
-        const assignment = await executionService.resolveChangeLeadBySession(workspace, sessionId)
-        if (assignment === undefined) return await next()
+        if (writePaths.size === 0 && !shell.escaped) return next()
+        if (!executionService.enabled) return next()
+        const key = changeLeadKey(workspace, sessionId)
+        const cached = changeLeadAssignments.get(key)
+        if (cached === undefined) {
+          refreshChangeLeadAssignment(workspace, sessionId)
+          return Promise.resolve(
+            managedMergeFailure(
+              'workflows: the Change Lead write guard is being prepared; retry the call',
+            ),
+          )
+        }
+        const assignment = cached.assignment
+        if (assignment === undefined) {
+          refreshChangeLeadAssignment(workspace, sessionId)
+          return next()
+        }
         if (shell.escaped) {
-          return managedMergeFailure(
-            'workflows: the Change Lead shell write target escapes its canonical workspace; nothing was written',
+          return Promise.resolve(
+            managedMergeFailure(
+              'workflows: the Change Lead shell write target escapes its canonical workspace; nothing was written',
+            ),
           )
         }
         const fold = (value: string): string => {
@@ -13836,32 +14511,45 @@ export function apply(
           return process.platform === 'win32' ? normalized.toLowerCase() : normalized
         }
         if (fold(workspace) !== fold(assignment.canonicalWorkspace)) {
-          return managedMergeFailure(
-            'workflows: a Change Lead may write only inside its canonical change workspace; nothing was written',
+          return Promise.resolve(
+            managedMergeFailure(
+              'workflows: a Change Lead may write only inside its canonical change workspace; nothing was written',
+            ),
           )
         }
         const callId = String(exec.callId ?? `${sessionId}:change-lead-write`)
-        const admitted = await executionService.admitChangeLeadWrite(workspace, {
-          change: assignment.change,
-          leadSessionId: sessionId,
-          callId,
-          paths: [...writePaths].sort(),
-        })
-        if (!admitted.ok) return managedMergeFailure(admitted.reason)
-        try {
-          return await next()
-        } finally {
-          await executionService
-            .releaseChangeLeadWrite(workspace, {
+        const paths = [...writePaths].sort()
+        return runInBackground(workspace, 'change-lead-write', async () => {
+          try {
+            const admitted = await executionService.admitChangeLeadWrite(workspace, {
               change: assignment.change,
               leadSessionId: sessionId,
               callId,
+              paths,
             })
-            .catch(() => undefined)
-        }
+            if (!admitted.ok) return managedMergeFailure(admitted.reason)
+            try {
+              return await next()
+            } finally {
+              await executionService
+                .releaseChangeLeadWrite(workspace, {
+                  change: assignment.change,
+                  leadSessionId: sessionId,
+                  callId,
+                })
+                .catch(() => undefined)
+            }
+          } catch (error) {
+            return managedMergeFailure(
+              `workflows: the Change Lead write admission failed internally (${boundedError(error)}); the call was not run`,
+            )
+          }
+        })
       } catch (error) {
-        return managedMergeFailure(
-          `workflows: the Change Lead write admission failed internally (${boundedError(error)}); the call was not run`,
+        return Promise.resolve(
+          managedMergeFailure(
+            `workflows: the Change Lead write admission failed internally (${boundedError(error)}); the call was not run`,
+          ),
         )
       }
     }),
@@ -14232,569 +14920,591 @@ export function apply(
     return texts.length === 0 ? undefined : texts.join('\n')
   }
 
-  // Turn close: steer the first owned open blockTurnClose step, bounded.
-  listenEngine(() =>
-    ctx.on('agent/turn-stopping', async (payload) => {
-      try {
-        if (payload.agent.session.header.origin === 'subagent') return
-        // A user stop wins over every gate: nothing is dispatched or submitted
-        // after it, and an already submitted message is revoked from the inbox
-        // when the turn's signal aborts (design D11). A host without the signal
-        // keeps the pre-existing behavior.
-        const stopSignal: AbortSignal | undefined = payload.signal
-        const stopKey = `${String(payload.agent.session.id)}\u0000${String(payload.turn)}`
-        const stopSessionId = String(payload.agent.session.id)
-        const stopWorkspace = workspaceFor(services, payload.agent.session)
-        const stopManagedForTurn = (): void => {
-          if (stopWorkspace !== undefined) stopManagedExecution(stopWorkspace, stopSessionId)
+  const evaluateTurnCloseRules = async (
+    payload: {
+      readonly agent: Agent
+      readonly turn: number
+      readonly signal?: AbortSignal
+    },
+    steer: (text: string) => void,
+    expectedGeneration: number,
+  ): Promise<void> => {
+    try {
+      if (payload.agent.session.header.origin === 'subagent') return
+      const liveSessionId = String(payload.agent.session.id)
+      if (expectedGeneration !== sessionGeneration(liveSessionId) || pluginDisposed) return
+      // A user stop wins over every gate: nothing is dispatched or submitted
+      // after it, and an already submitted message is revoked from the inbox
+      // when the turn's signal aborts (design D11). A host without the signal
+      // keeps the pre-existing behavior.
+      const stopSignal: AbortSignal | undefined = payload.signal
+      const stopKey = `${String(payload.agent.session.id)}\u0000${String(payload.turn)}`
+      const stopSessionId = String(payload.agent.session.id)
+      const stopWorkspace = workspaceFor(services, payload.agent.session)
+      const stopManagedForTurn = (): void => {
+        if (stopWorkspace !== undefined) stopManagedExecution(stopWorkspace, stopSessionId)
+      }
+      const markTurnStopped = (): void => {
+        markStopped(stopKey)
+        stopManagedForTurn()
+      }
+      if (stopSignal?.aborted === true) markTurnStopped()
+      else stopSignal?.addEventListener('abort', markTurnStopped, { once: true })
+      // A function, not a narrowed property read: an abort can land during any
+      // await of this listener.
+      const stopped = (): boolean =>
+        pluginDisposed ||
+        stopSignal?.aborted === true ||
+        turnCancelled(liveSessionId, payload.turn) ||
+        expectedGeneration !== sessionGeneration(liveSessionId)
+      if (stopped()) {
+        if (stopWorkspace !== undefined && executionService.enabled) {
+          await executionService
+            .stopSession(stopWorkspace, stopSessionId, 'owner_stop')
+            .catch(() => undefined)
         }
-        const markTurnStopped = (): void => {
-          markStopped(stopKey)
-          stopManagedForTurn()
-        }
-        if (stopSignal?.aborted === true) markTurnStopped()
-        else stopSignal?.addEventListener('abort', markTurnStopped, { once: true })
-        // A function, not a narrowed property read: an abort can land during any
-        // await of this listener.
-        const stopped = (): boolean => stopSignal?.aborted === true
-        if (stopped()) {
-          if (stopWorkspace !== undefined && executionService.enabled) {
-            await executionService
-              .stopSession(stopWorkspace, stopSessionId, 'owner_stop')
-              .catch(() => undefined)
-          }
-          return
-        }
-        const gateMessages = new Set<string>()
-        const revokeGateMessages = (): void => {
-          for (const id of gateMessages) {
-            try {
-              payload.agent.inbox.remove(id as never)
-            } catch {
-              // A disposed agent owns no inbox any more.
-            }
-          }
-          gateMessages.clear()
-        }
-        stopSignal?.addEventListener('abort', revokeGateMessages, { once: true })
-        const steer = (text: string): void => {
-          if (stopped()) return
-          const message = {
-            id: randomUUID(),
-            role: 'user' as const,
-            content: [{ type: 'text', text }],
-            source: { kind: 'workflows-gate' },
-          }
-          payload.agent.steer(message as never)
-          gateMessages.add(message.id)
-        }
-        // Capture the session lifecycle before any await: a disposal and
-        // recreation during the queue/auth/store waits must abandon this close.
-        const sessionGenerationAtEntry = sessionGeneration(String(payload.agent.session.id))
-        const turnRequestedAt = journal.time()
-        const workspace = workspaceFor(services, payload.agent.session)
-        if (workspace === undefined) return
-        // The journal record that creates an observational run is queued before
-        // this listener; settle it so a run created by this stop is advanced now.
-        const queuedRecord = recordQueues.get(String(payload.agent.session.id))
-        if (queuedRecord !== undefined) await queuedRecord.catch(() => undefined)
-        await ensureAuth()
-        const auth = storedAuth
-        if (auth === undefined) return
-        const definitions = await definitionsFor(workspace)
-        const snapshot = await stableRunsCached(workspace, auth)
-        if (sessionGenerationAtEntry !== sessionGeneration(String(payload.agent.session.id))) {
-          // The session ended while this close awaited its queue or store; the
-          // new agent owns the next close, not this stale one.
-          await refreshPromptRuns(workspace)
-          return
-        }
-        if (stopped()) {
-          // The user stopped the turn during the wait: persist nothing, start
-          // nothing, and let the next turn own the obligation.
-          await refreshPromptRuns(workspace)
-          return
-        }
-        if (!snapshot.stable) {
-          // Never dispatch or persist from a listing a cancel/dispose can race.
-          // Fail open like an internal error; the next stop retries the read.
-          await refreshPromptRuns(workspace)
-          return
-        }
-        // The snapshot array is shared with the cache: copy before settling it.
-        const runs = [...snapshot.runs]
-        const runGenerationsAtRead = snapshot.generations
-        const sessionGenerationAtRead = sessionGenerationAtEntry
-        const sessionId = String(payload.agent.session.id)
-        // A recovered task review whose coverage became complete after startup
-        // still owes its completion; the close reclaims it across sessions.
-        const reclaimed = await reclaimRecoveredRuns(
-          workspace,
-          sessionId,
-          auth,
-          definitions,
-          runs,
-          stopped,
+        return
+      }
+      // Capture the session lifecycle before any await: a disposal and
+      // recreation during the queue/auth/store waits must abandon this close.
+      const sessionGenerationAtEntry = expectedGeneration
+      if (sessionGenerationAtEntry !== sessionGeneration(String(payload.agent.session.id))) return
+      const turnRequestedAt = journal.time()
+      const workspace = workspaceFor(services, payload.agent.session)
+      if (workspace === undefined) return
+      // The journal record that creates an observational run is queued before
+      // this listener; settle it so a run created by this stop is advanced now.
+      await ensureAuth()
+      const auth = storedAuth
+      if (auth === undefined) return
+      const definitions = await definitionsFor(workspace)
+      const snapshot = await stableRunsCached(workspace, auth)
+      if (sessionGenerationAtEntry !== sessionGeneration(String(payload.agent.session.id))) {
+        // The session ended while this close awaited its queue or store; the
+        // new agent owns the next close, not this stale one.
+        await refreshPromptRuns(workspace)
+        return
+      }
+      if (stopped()) {
+        // The user stopped the turn during the wait: persist nothing, start
+        // nothing, and let the next turn own the obligation.
+        await refreshPromptRuns(workspace)
+        return
+      }
+      if (!snapshot.stable) {
+        // Never dispatch or persist from a listing a cancel/dispose can race.
+        // Fail open like an internal error; the next stop retries the read.
+        await refreshPromptRuns(workspace)
+        return
+      }
+      // The snapshot array is shared with the cache: copy before settling it.
+      const runs = [...snapshot.runs]
+      const runGenerationsAtRead = snapshot.generations
+      const sessionGenerationAtRead = sessionGenerationAtEntry
+      const sessionId = String(payload.agent.session.id)
+      // The turn-start implementation baseline runs in the background; settle it
+      // here so a shell-only code edit is still visible to the close gates.
+      const pendingBaseline = implementationBaseline.get(sessionId)
+      if (pendingBaseline?.turn === payload.turn && pendingBaseline.pending !== undefined) {
+        await pendingBaseline.pending.catch(() => undefined)
+      }
+      if (stopped()) {
+        await refreshPromptRuns(workspace)
+        return
+      }
+      // A recovered task review whose coverage became complete after startup
+      // still owes its completion; the close reclaims it across sessions.
+      const reclaimed = await reclaimRecoveredRuns(
+        workspace,
+        sessionId,
+        auth,
+        definitions,
+        runs,
+        stopped,
+      )
+      for (const [id, settled] of reclaimed) {
+        const index = runs.findIndex((entry) => entry.id === id)
+        if (index !== -1) runs.splice(index, 1, settled)
+      }
+      // A later code write invalidates a completed verification for the same
+      // turn; reopen the run so a fresh check is required before the close.
+      const verifyWriteAt =
+        turnMetrics.get(sessionId)?.turn === payload.turn
+          ? turnMetrics.get(sessionId)?.lastWriteAt
+          : undefined
+      if (verifyWriteAt !== undefined) {
+        const bufferCheckAt = (sessionShellResults.get(sessionId) ?? [])
+          .filter(
+            (result) =>
+              result.foreground &&
+              result.ok !== false &&
+              result.exitCode === 0 &&
+              result.aborted !== true &&
+              result.signal === undefined &&
+              result.timedOut !== true &&
+              result.sandboxDenied !== true &&
+              verifySettings.commands.some((configured) =>
+                commandMatches(configured, result.command),
+              ) &&
+              (result.cwd === undefined || sameCheckDirectory(result.cwd, workspace)),
+          )
+          .map((result) => result.at)
+          .sort((left, right) => right - left)[0]
+        const metricsCheckAt = turnMetrics.get(sessionId)?.lastCheckAt
+        const checkTimes = [bufferCheckAt, metricsCheckAt].filter(
+          (entry): entry is number => entry !== undefined,
         )
-        for (const [id, settled] of reclaimed) {
-          const index = runs.findIndex((entry) => entry.id === id)
-          if (index !== -1) runs.splice(index, 1, settled)
-        }
-        // A later code write invalidates a completed verification for the same
-        // turn; reopen the run so a fresh check is required before the close.
-        const verifyWriteAt =
-          turnMetrics.get(sessionId)?.turn === payload.turn
-            ? turnMetrics.get(sessionId)?.lastWriteAt
-            : undefined
-        if (verifyWriteAt !== undefined) {
-          const bufferCheckAt = (sessionShellResults.get(sessionId) ?? [])
-            .filter(
-              (result) =>
-                result.foreground &&
-                result.ok !== false &&
-                result.exitCode === 0 &&
-                result.aborted !== true &&
-                result.signal === undefined &&
-                result.timedOut !== true &&
-                result.sandboxDenied !== true &&
-                verifySettings.commands.some((configured) =>
-                  commandMatches(configured, result.command),
-                ) &&
-                (result.cwd === undefined || sameCheckDirectory(result.cwd, workspace)),
-            )
-            .map((result) => result.at)
-            .sort((left, right) => right - left)[0]
-          const metricsCheckAt = turnMetrics.get(sessionId)?.lastCheckAt
-          const checkTimes = [bufferCheckAt, metricsCheckAt].filter(
-            (entry): entry is number => entry !== undefined,
-          )
-          const lastCheckAt = checkTimes.length === 0 ? undefined : Math.max(...checkTimes)
-          const completedVerify = runs.find(
-            (run) =>
-              run.definition.id === 'verify' &&
-              run.session === sessionId &&
-              run.status === 'completed' &&
-              Number(run.dedupeKey?.split('\u0000').at(-1)) === payload.turn,
-          )
-          if (
-            completedVerify !== undefined &&
-            (lastCheckAt === undefined || verifyWriteAt > lastCheckAt)
-          ) {
-            const reopened: WorkflowRun = {
-              ...completedVerify,
-              status: 'running',
-              updatedAt: journal.time(),
-              steps: completedVerify.steps.map((step) => ({
-                ...(Object.fromEntries(
-                  Object.entries(step).filter(([key]) => key !== 'evidence' && key !== 'reason'),
-                ) as typeof step),
-                state: 'open' as const,
-                steers: 0,
-              })),
-            }
-            const persisted = await persistRun(
-              workspace,
-              reopened,
-              auth,
-              runGenerationsAtRead.get(completedVerify.id),
-              sessionGenerationAtRead,
-              completedVerify.updatedAt,
-              stopped,
-            )
-            runs.splice(runs.indexOf(completedVerify), 1, persisted)
-          }
-        }
-        const eligible = runs.filter(
+        const lastCheckAt = checkTimes.length === 0 ? undefined : Math.max(...checkTimes)
+        const completedVerify = runs.find(
           (run) =>
+            run.definition.id === 'verify' &&
             run.session === sessionId &&
-            (run.status === 'running' ||
-              run.status === 'blocked' ||
-              // A terminal task-review run still owns its change's completion
-              // coverage, so the close cannot skip it after exhaustion.
-              (run.definition.id === 'task-review' && run.status === 'failed')),
+            run.status === 'completed' &&
+            Number(run.dedupeKey?.split('\u0000').at(-1)) === payload.turn,
         )
-        const ownerId = mainStepOwners.get(sessionId)
-        const owner = ownerId === undefined ? undefined : eligible.find((run) => run.id === ownerId)
-        if (ownerId !== undefined && owner === undefined) mainStepOwners.delete(sessionId)
-        const ordered =
-          owner === undefined ? eligible : [owner, ...eligible.filter((run) => run.id !== owner.id)]
-        const legacy = legacySignalState()
-        const workflowOwnsCheckpoint = !legacy.enabled.has('goal-continuity/work_checkpoint')
-        const checkpointObservations = (session: string): CheckpointObservation[] =>
-          (sessionToolCalls.get(session) ?? []).map((call) => ({
-            toolName: call.name,
-            arguments: call.arguments,
-            ok: call.ok,
-            ...(call.at === undefined ? {} : { at: call.at }),
-            ...(call.detail === undefined ? {} : { detail: call.detail }),
-            ...(call.seq === undefined ? {} : { seq: call.seq }),
-            ...(call.callId === undefined ? {} : { callId: call.callId }),
-          }))
-        const checkpointFreshness = (
-          session: string,
-          turn: number,
-        ): { fresh: boolean; checkpointAt?: number } => {
-          const calls = (sessionToolCalls.get(session) ?? []).filter(
-            (call) => call.name === 'work_checkpoint' && call.ok && call.turn === turn,
+        if (
+          completedVerify !== undefined &&
+          (lastCheckAt === undefined || verifyWriteAt > lastCheckAt)
+        ) {
+          const reopened: WorkflowRun = {
+            ...completedVerify,
+            status: 'running',
+            updatedAt: journal.time(),
+            steps: completedVerify.steps.map((step) => ({
+              ...(Object.fromEntries(
+                Object.entries(step).filter(([key]) => key !== 'evidence' && key !== 'reason'),
+              ) as typeof step),
+              state: 'open' as const,
+              steers: 0,
+            })),
+          }
+          const persisted = await persistRun(
+            workspace,
+            reopened,
+            auth,
+            runGenerationsAtRead.get(completedVerify.id),
+            sessionGenerationAtRead,
+            completedVerify.updatedAt,
+            stopped,
           )
-          const last = calls.at(-1)
-          const steps = turnSteps.get(session) ?? 0
-          return {
-            fresh:
-              last !== undefined && steps - (last.step ?? 0) < checkpointApplicability.stepInterval,
-            ...(last?.at === undefined ? {} : { checkpointAt: last.at }),
-          }
+          runs.splice(runs.indexOf(completedVerify), 1, persisted)
         }
-        const workerToolVisible = (agent: unknown): boolean => {
+      }
+      const eligible = runs.filter(
+        (run) =>
+          run.session === sessionId &&
+          (run.status === 'running' ||
+            run.status === 'blocked' ||
+            // A terminal task-review run still owns its change's completion
+            // coverage, so the close cannot skip it after exhaustion.
+            (run.definition.id === 'task-review' && run.status === 'failed')),
+      )
+      const ownerId = mainStepOwners.get(sessionId)
+      const owner = ownerId === undefined ? undefined : eligible.find((run) => run.id === ownerId)
+      if (ownerId !== undefined && owner === undefined) mainStepOwners.delete(sessionId)
+      const ordered =
+        owner === undefined ? eligible : [owner, ...eligible.filter((run) => run.id !== owner.id)]
+      const legacy = legacySignalState()
+      const workflowOwnsCheckpoint = !legacy.enabled.has('goal-continuity/work_checkpoint')
+      const checkpointObservations = (session: string): CheckpointObservation[] =>
+        (sessionToolCalls.get(session) ?? []).map((call) => ({
+          toolName: call.name,
+          arguments: call.arguments,
+          ok: call.ok,
+          ...(call.at === undefined ? {} : { at: call.at }),
+          ...(call.detail === undefined ? {} : { detail: call.detail }),
+          ...(call.seq === undefined ? {} : { seq: call.seq }),
+          ...(call.callId === undefined ? {} : { callId: call.callId }),
+        }))
+      const checkpointFreshness = (
+        session: string,
+        turn: number,
+      ): { fresh: boolean; checkpointAt?: number } => {
+        const calls = (sessionToolCalls.get(session) ?? []).filter(
+          (call) => call.name === 'work_checkpoint' && call.ok && call.turn === turn,
+        )
+        const last = calls.at(-1)
+        const steps = turnSteps.get(session) ?? 0
+        return {
+          fresh:
+            last !== undefined && steps - (last.step ?? 0) < checkpointApplicability.stepInterval,
+          ...(last?.at === undefined ? {} : { checkpointAt: last.at }),
+        }
+      }
+      const workerToolVisible = (agent: unknown): boolean => {
+        try {
+          const tools = ctx.get('tools') as
+            | { get?: (name: string, caller?: unknown) => unknown }
+            | undefined
+          return ['subagent', 'subagent_fork', 'spawn_teammate', 'workflow'].some(
+            (name) => tools?.get?.(name, agent) !== undefined,
+          )
+        } catch {
+          return true
+        }
+      }
+      const replyEvidence = ((): {
+        checkpointOrder?: number
+        lastDirectMessageSeq?: number
+        pendingAsks?: readonly string[]
+        answerOrders?: Array<{
+          askCallId: string
+          order: number
+          seq?: number
+          questionIds: readonly string[]
+        }>
+        replies: Array<{ askCallId: string; order: number; questionIds: readonly string[] }>
+      } => {
+        let continuity:
+          | {
+              amendmentCoversFor?: (...args: unknown[]) => unknown
+              amendmentJournalStateFor?: (agent: unknown) => unknown
+              reaskLinksFor?: (agent: unknown) => unknown
+              heldQuestionIdsFor?: (agent: unknown, askCallId: unknown) => unknown
+            }
+          | undefined
+        try {
+          continuity = ctx.get('goalContinuityStatus') as typeof continuity
+        } catch {
+          continuity = undefined
+        }
+        let events: readonly { type?: string; data?: unknown }[]
+        try {
+          events = payload.agent.session.snapshotEvents() as never
+        } catch {
+          return { replies: [] }
+        }
+        if (!Array.isArray(events)) return { replies: [] }
+        const checkpointCalls = new Set<string>()
+        const askCalls = new Set<string>()
+        // The question ids from the sent ask, so a reply that skips a sibling
+        // still proves the full question set the close must cover.
+        const askQuestionIdsByCall = new Map<string, readonly string[]>()
+        /** Asks whose timed result is still pending; a later reply settles one. */
+        const pendingAskCalls = new Set<string>()
+        const replies: Array<{
+          askCallId: string
+          order: number
+          /** The durable event sequence, matched to the receipt's answerSeq. */
+          seq: number
+          questionIds: readonly string[]
+          /** The questions this reply actually answered; a skipped one is absent. */
+          answeredIds: readonly string[]
+          /** The digest of the answer batch, matched to the receipt's answerDigest. */
+          answerDigest?: string
+          turn: number
+        }> = []
+        /** The last successful checkpoint in each turn: its call and optional digest. */
+        const lastCheckpointByTurn = new Map<
+          number,
+          { callId: string; digest?: string; order: number }
+        >()
+        let turn = 0
+        let checkpointOrder: number | undefined
+        let lastDirectMessageSeq: number | undefined
+        /** The plan named by the last successful checkpoint call in this scan. */
+        let lastPlan: { action?: string; id?: string; outcome?: string } | undefined
+        const checkpointPlanCalls = new Map<
+          string,
+          { action?: string; id?: string; outcome?: string }
+        >()
+        /** The text blocks of one message content array. */
+        const textOf = (content: unknown): string =>
+          Array.isArray(content)
+            ? content
+                .map((block) =>
+                  typeof block === 'object' &&
+                  block !== null &&
+                  (block as { type?: string }).type === 'text' &&
+                  typeof (block as { text?: unknown }).text === 'string'
+                    ? (block as { text: string }).text
+                    : '',
+                )
+                .join('')
+            : ''
+        /** The question ids one answer batch names; a non-JSON text names none. */
+        const answerIdsOf = (text: string): string[] | undefined => {
           try {
-            const tools = ctx.get('tools') as
-              | { get?: (name: string, caller?: unknown) => unknown }
-              | undefined
-            return ['subagent', 'subagent_fork', 'spawn_teammate', 'workflow'].some(
-              (name) => tools?.get?.(name, agent) !== undefined,
-            )
+            const value: unknown = JSON.parse(text)
+            if (
+              typeof value !== 'object' ||
+              value === null ||
+              !Array.isArray((value as { answers?: unknown }).answers)
+            ) {
+              return undefined
+            }
+            return ((value as { answers: unknown[] }).answers ?? [])
+              .map((entry) =>
+                typeof entry === 'object' && entry !== null
+                  ? (entry as { id?: unknown }).id
+                  : undefined,
+              )
+              .filter((entry): entry is string => typeof entry === 'string')
           } catch {
-            return true
+            return undefined
           }
         }
-        const replyEvidence = ((): {
-          checkpointOrder?: number
-          lastDirectMessageSeq?: number
-          pendingAsks?: readonly string[]
-          answerOrders?: Array<{
-            askCallId: string
-            order: number
-            seq?: number
-            questionIds: readonly string[]
-          }>
-          replies: Array<{ askCallId: string; order: number; questionIds: readonly string[] }>
-        } => {
-          let continuity:
+        /** The questions one answer batch actually answered (a skip has no choice). */
+        const selectedIdsOf = (text: string): string[] | undefined => {
+          try {
+            const value: unknown = JSON.parse(text)
+            if (!isRecord(value) || !Array.isArray((value as { answers?: unknown }).answers)) {
+              return undefined
+            }
+            return (value as { answers: unknown[] }).answers
+              .filter(
+                (entry): entry is { id: string; selected?: unknown[]; custom?: unknown } =>
+                  isRecord(entry) &&
+                  typeof entry.id === 'string' &&
+                  ((Array.isArray(entry.selected) && entry.selected.length > 0) ||
+                    (typeof entry.custom === 'string' && entry.custom.trim() !== '')),
+              )
+              .map((entry) => entry.id)
+          } catch {
+            return undefined
+          }
+        }
+        /** One answer batch parsed the way the goal host hashes it. */
+        const answerDigestOfText = (text: string): string | undefined => {
+          try {
+            const value: unknown = JSON.parse(text)
+            if (!isRecord(value) || !Array.isArray((value as { answers?: unknown }).answers)) {
+              return undefined
+            }
+            const answers: Array<{
+              readonly id: string
+              readonly selected: readonly string[]
+              readonly custom: string
+            }> = []
+            for (const raw of (value as { answers: unknown[] }).answers) {
+              if (!isRecord(raw) || typeof raw.id !== 'string') return undefined
+              const selected = Array.isArray(raw.selected)
+                ? raw.selected.filter((entry): entry is string => typeof entry === 'string')
+                : []
+              answers.push({
+                id: raw.id,
+                selected,
+                custom: typeof raw.custom === 'string' ? raw.custom : '',
+              })
+            }
+            return createHash('sha256')
+              .update(
+                JSON.stringify(
+                  [...answers]
+                    .map((answer) => ({
+                      id: answer.id,
+                      selected: [...answer.selected],
+                      custom: answer.custom,
+                    }))
+                    .sort((left, right) => left.id.localeCompare(right.id)),
+                ),
+              )
+              .digest('hex')
+              .slice(0, 32)
+          } catch {
+            return undefined
+          }
+        }
+        /** The question ids one sent `ask_user_question` arguments value names. */
+        const askedIdsOf = (raw: unknown): string[] | undefined => {
+          try {
+            const value: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw
+            if (
+              typeof value !== 'object' ||
+              value === null ||
+              !Array.isArray((value as { questions?: unknown }).questions)
+            ) {
+              return undefined
+            }
+            return ((value as { questions: unknown[] }).questions ?? [])
+              .map((entry) =>
+                typeof entry === 'object' && entry !== null
+                  ? (entry as { id?: unknown }).id
+                  : undefined,
+              )
+              .filter((entry): entry is string => typeof entry === 'string')
+          } catch {
+            return undefined
+          }
+        }
+        // The goal-creation boundary limits which questions belong to this goal;
+        // checkpoint and direct-message order spans the whole session, so a goal
+        // created after a revocation cannot hide it from the close.
+        let start = 0
+        for (let index = 0; index < events.length; index += 1) {
+          const event = events[index] as {
+            type?: string
+            data?: { operation?: string; goal?: { id?: string } }
+          }
+          if (event?.type === 'goal/change' && event.data?.operation === 'create') {
+            start = index + 1
+          }
+        }
+        for (let index = 0; index < events.length; index += 1) {
+          const event = events[index] as
             | {
-                amendmentCoversFor?: (...args: unknown[]) => unknown
-                amendmentJournalStateFor?: (agent: unknown) => unknown
-                reaskLinksFor?: (agent: unknown) => unknown
-                heldQuestionIdsFor?: (agent: unknown, askCallId: unknown) => unknown
+                type?: string
+                data?: {
+                  name?: string
+                  callId?: unknown
+                  turn?: unknown
+                  text?: unknown
+                  content?: unknown
+                  arguments?: unknown
+                  message?: { toolCallId?: unknown; isError?: boolean; content?: unknown }
+                  source?: { kind?: string; callId?: string }
+                }
               }
             | undefined
-          try {
-            continuity = ctx.get('goalContinuityStatus') as typeof continuity
-          } catch {
-            continuity = undefined
+          if (event?.type === 'turn/start') {
+            if (typeof event.data?.turn === 'number') turn = event.data.turn
+            continue
           }
-          let events: readonly { type?: string; data?: unknown }[]
-          try {
-            events = payload.agent.session.snapshotEvents() as never
-          } catch {
-            return { replies: [] }
-          }
-          if (!Array.isArray(events)) return { replies: [] }
-          const checkpointCalls = new Set<string>()
-          const askCalls = new Set<string>()
-          // The question ids from the sent ask, so a reply that skips a sibling
-          // still proves the full question set the close must cover.
-          const askQuestionIdsByCall = new Map<string, readonly string[]>()
-          /** Asks whose timed result is still pending; a later reply settles one. */
-          const pendingAskCalls = new Set<string>()
-          const replies: Array<{
-            askCallId: string
-            order: number
-            /** The durable event sequence, matched to the receipt's answerSeq. */
-            seq: number
-            questionIds: readonly string[]
-            /** The questions this reply actually answered; a skipped one is absent. */
-            answeredIds: readonly string[]
-            /** The digest of the answer batch, matched to the receipt's answerDigest. */
-            answerDigest?: string
-            turn: number
-          }> = []
-          /** The last successful checkpoint in each turn: its call and optional digest. */
-          const lastCheckpointByTurn = new Map<
-            number,
-            { callId: string; digest?: string; order: number }
-          >()
-          let turn = 0
-          let checkpointOrder: number | undefined
-          let lastDirectMessageSeq: number | undefined
-          /** The plan named by the last successful checkpoint call in this scan. */
-          let lastPlan: { action?: string; id?: string; outcome?: string } | undefined
-          const checkpointPlanCalls = new Map<
-            string,
-            { action?: string; id?: string; outcome?: string }
-          >()
-          /** The text blocks of one message content array. */
-          const textOf = (content: unknown): string =>
-            Array.isArray(content)
-              ? content
-                  .map((block) =>
-                    typeof block === 'object' &&
-                    block !== null &&
-                    (block as { type?: string }).type === 'text' &&
-                    typeof (block as { text?: unknown }).text === 'string'
-                      ? (block as { text: string }).text
-                      : '',
-                  )
-                  .join('')
-              : ''
-          /** The question ids one answer batch names; a non-JSON text names none. */
-          const answerIdsOf = (text: string): string[] | undefined => {
-            try {
-              const value: unknown = JSON.parse(text)
-              if (
-                typeof value !== 'object' ||
-                value === null ||
-                !Array.isArray((value as { answers?: unknown }).answers)
-              ) {
-                return undefined
-              }
-              return ((value as { answers: unknown[] }).answers ?? [])
-                .map((entry) =>
-                  typeof entry === 'object' && entry !== null
-                    ? (entry as { id?: unknown }).id
-                    : undefined,
-                )
-                .filter((entry): entry is string => typeof entry === 'string')
-            } catch {
-              return undefined
-            }
-          }
-          /** The questions one answer batch actually answered (a skip has no choice). */
-          const selectedIdsOf = (text: string): string[] | undefined => {
-            try {
-              const value: unknown = JSON.parse(text)
-              if (!isRecord(value) || !Array.isArray((value as { answers?: unknown }).answers)) {
-                return undefined
-              }
-              return (value as { answers: unknown[] }).answers
-                .filter(
-                  (entry): entry is { id: string; selected?: unknown[]; custom?: unknown } =>
-                    isRecord(entry) &&
-                    typeof entry.id === 'string' &&
-                    ((Array.isArray(entry.selected) && entry.selected.length > 0) ||
-                      (typeof entry.custom === 'string' && entry.custom.trim() !== '')),
-                )
-                .map((entry) => entry.id)
-            } catch {
-              return undefined
-            }
-          }
-          /** One answer batch parsed the way the goal host hashes it. */
-          const answerDigestOfText = (text: string): string | undefined => {
-            try {
-              const value: unknown = JSON.parse(text)
-              if (!isRecord(value) || !Array.isArray((value as { answers?: unknown }).answers)) {
-                return undefined
-              }
-              const answers: Array<{
-                readonly id: string
-                readonly selected: readonly string[]
-                readonly custom: string
-              }> = []
-              for (const raw of (value as { answers: unknown[] }).answers) {
-                if (!isRecord(raw) || typeof raw.id !== 'string') return undefined
-                const selected = Array.isArray(raw.selected)
-                  ? raw.selected.filter((entry): entry is string => typeof entry === 'string')
-                  : []
-                answers.push({
-                  id: raw.id,
-                  selected,
-                  custom: typeof raw.custom === 'string' ? raw.custom : '',
-                })
-              }
-              return createHash('sha256')
-                .update(
-                  JSON.stringify(
-                    [...answers]
-                      .map((answer) => ({
-                        id: answer.id,
-                        selected: [...answer.selected],
-                        custom: answer.custom,
-                      }))
-                      .sort((left, right) => left.id.localeCompare(right.id)),
-                  ),
-                )
-                .digest('hex')
-                .slice(0, 32)
-            } catch {
-              return undefined
-            }
-          }
-          /** The question ids one sent `ask_user_question` arguments value names. */
-          const askedIdsOf = (raw: unknown): string[] | undefined => {
-            try {
-              const value: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw
-              if (
-                typeof value !== 'object' ||
-                value === null ||
-                !Array.isArray((value as { questions?: unknown }).questions)
-              ) {
-                return undefined
-              }
-              return ((value as { questions: unknown[] }).questions ?? [])
-                .map((entry) =>
-                  typeof entry === 'object' && entry !== null
-                    ? (entry as { id?: unknown }).id
-                    : undefined,
-                )
-                .filter((entry): entry is string => typeof entry === 'string')
-            } catch {
-              return undefined
-            }
-          }
-          // The goal-creation boundary limits which questions belong to this goal;
-          // checkpoint and direct-message order spans the whole session, so a goal
-          // created after a revocation cannot hide it from the close.
-          let start = 0
-          for (let index = 0; index < events.length; index += 1) {
-            const event = events[index] as {
-              type?: string
-              data?: { operation?: string; goal?: { id?: string } }
-            }
-            if (event?.type === 'goal/change' && event.data?.operation === 'create') {
-              start = index + 1
-            }
-          }
-          for (let index = 0; index < events.length; index += 1) {
-            const event = events[index] as
-              | {
-                  type?: string
-                  data?: {
-                    name?: string
-                    callId?: unknown
-                    turn?: unknown
-                    text?: unknown
-                    content?: unknown
-                    arguments?: unknown
-                    message?: { toolCallId?: unknown; isError?: boolean; content?: unknown }
-                    source?: { kind?: string; callId?: string }
+          if (event?.type === 'tool/call') {
+            if (event.data?.name === 'work_checkpoint') {
+              const callId = String(event.data.callId)
+              checkpointCalls.add(callId)
+              try {
+                const raw =
+                  typeof event.data.arguments === 'string'
+                    ? JSON.parse(event.data.arguments)
+                    : event.data.arguments
+                if (isRecord(raw)) {
+                  const outcome = typeof raw.outcome === 'string' ? raw.outcome : undefined
+                  const bottleneck = isRecord(raw.bottleneck) ? raw.bottleneck : undefined
+                  const action =
+                    bottleneck !== undefined && typeof bottleneck.action === 'string'
+                      ? bottleneck.action
+                      : undefined
+                  const id =
+                    bottleneck !== undefined && typeof bottleneck.id === 'string'
+                      ? bottleneck.id
+                      : undefined
+                  if (action !== undefined || id !== undefined || outcome === 'done') {
+                    checkpointPlanCalls.set(callId, {
+                      ...(action === undefined ? {} : { action }),
+                      ...(id === undefined ? {} : { id }),
+                      ...(outcome === undefined ? {} : { outcome }),
+                    })
                   }
                 }
-              | undefined
-            if (event?.type === 'turn/start') {
-              if (typeof event.data?.turn === 'number') turn = event.data.turn
-              continue
-            }
-            if (event?.type === 'tool/call') {
-              if (event.data?.name === 'work_checkpoint') {
-                const callId = String(event.data.callId)
-                checkpointCalls.add(callId)
-                try {
-                  const raw =
-                    typeof event.data.arguments === 'string'
-                      ? JSON.parse(event.data.arguments)
-                      : event.data.arguments
-                  if (isRecord(raw)) {
-                    const outcome = typeof raw.outcome === 'string' ? raw.outcome : undefined
-                    const bottleneck = isRecord(raw.bottleneck) ? raw.bottleneck : undefined
-                    const action =
-                      bottleneck !== undefined && typeof bottleneck.action === 'string'
-                        ? bottleneck.action
-                        : undefined
-                    const id =
-                      bottleneck !== undefined && typeof bottleneck.id === 'string'
-                        ? bottleneck.id
-                        : undefined
-                    if (action !== undefined || id !== undefined || outcome === 'done') {
-                      checkpointPlanCalls.set(callId, {
-                        ...(action === undefined ? {} : { action }),
-                        ...(id === undefined ? {} : { id }),
-                        ...(outcome === undefined ? {} : { outcome }),
-                      })
-                    }
-                  }
-                } catch {
-                  // An unreadable plan names no live dependency.
-                }
-              } else if (event.data?.name === 'ask_user_question' && index >= start) {
-                const callId = String(event.data.callId)
-                askCalls.add(callId)
-                const asked = askedIdsOf(event.data?.arguments)
-                if (asked !== undefined && asked.length > 0) {
-                  askQuestionIdsByCall.set(callId, asked)
-                }
+              } catch {
+                // An unreadable plan names no live dependency.
               }
-              continue
-            }
-            if (event?.type === 'tool/result') {
-              const callId = String(event.data?.message?.toolCallId)
-              if (event.data?.message?.isError !== true && checkpointCalls.has(callId)) {
-                checkpointOrder = index
-                const plan = checkpointPlanCalls.get(callId)
-                // A done plan has no live dependency; it must not inherit the
-                // previous plan's user_decision bottleneck.
-                lastPlan = plan?.outcome === 'done' ? undefined : (plan ?? lastPlan)
-                const digest = /Decision digest ([a-f0-9]{64})/u.exec(
-                  textOf(event.data?.message?.content),
-                )?.[1]
-                // Replace the whole entry: a later call without a digest must not
-                // inherit the previous call's digest.
-                lastCheckpointByTurn.set(turn, {
-                  callId,
-                  ...(digest === undefined ? {} : { digest }),
-                  order: index,
-                })
-                continue
+            } else if (event.data?.name === 'ask_user_question' && index >= start) {
+              const callId = String(event.data.callId)
+              askCalls.add(callId)
+              const asked = askedIdsOf(event.data?.arguments)
+              if (asked !== undefined && asked.length > 0) {
+                askQuestionIdsByCall.set(callId, asked)
               }
-              if (index < start) continue
-              if (event.data?.message?.isError === true || !askCalls.has(callId)) continue
-              const contentText = textOf(event.data?.message?.content)
-              const answered = answerIdsOf(contentText)
-              if (answered !== undefined) {
-                pendingAskCalls.delete(callId)
-                const answerDigest = answerDigestOfText(contentText)
-                replies.push({
-                  askCallId: callId,
-                  order: index,
-                  seq:
-                    typeof (event as { seq?: unknown }).seq === 'number'
-                      ? (event as { seq: number }).seq
-                      : index,
-                  questionIds: askQuestionIdsByCall.get(callId) ?? answered,
-                  answeredIds: selectedIdsOf(contentText) ?? [],
-                  ...(answerDigest === undefined ? {} : { answerDigest }),
-                  turn,
-                })
-              } else if (/pending/iu.test(contentText)) {
-                pendingAskCalls.add(callId)
-              }
-              continue
             }
-            if (event?.type !== 'user/message') continue
-            const source = event.data?.source
-            // A direct user message after the checkpoint revokes an answered
-            // decision; the close needs its event order to check that.
-            if (source?.kind === 'user') {
-              lastDirectMessageSeq = index
+            continue
+          }
+          if (event?.type === 'tool/result') {
+            const callId = String(event.data?.message?.toolCallId)
+            if (event.data?.message?.isError !== true && checkpointCalls.has(callId)) {
+              checkpointOrder = index
+              const plan = checkpointPlanCalls.get(callId)
+              // A done plan has no live dependency; it must not inherit the
+              // previous plan's user_decision bottleneck.
+              lastPlan = plan?.outcome === 'done' ? undefined : (plan ?? lastPlan)
+              const digest = /Decision digest ([a-f0-9]{64})/u.exec(
+                textOf(event.data?.message?.content),
+              )?.[1]
+              // Replace the whole entry: a later call without a digest must not
+              // inherit the previous call's digest.
+              lastCheckpointByTurn.set(turn, {
+                callId,
+                ...(digest === undefined ? {} : { digest }),
+                order: index,
+              })
               continue
             }
             if (index < start) continue
-            if (source?.kind !== 'user-question-reply' || source.callId === undefined) continue
-            pendingAskCalls.delete(source.callId)
-            // The reply carries its own answer batch: its question ids prove
-            // which questions it actually answered.
-            const replyText =
-              typeof event.data?.text === 'string' ? event.data.text : textOf(event.data?.content)
-            const replyDigest = answerDigestOfText(replyText)
-            replies.push({
-              askCallId: source.callId,
-              order: index,
-              seq:
-                typeof (event as { seq?: unknown }).seq === 'number'
-                  ? (event as { seq: number }).seq
-                  : index,
-              questionIds: askQuestionIdsByCall.get(source.callId) ?? answerIdsOf(replyText) ?? [],
-              answeredIds: selectedIdsOf(replyText) ?? [],
-              ...(replyDigest === undefined ? {} : { answerDigest: replyDigest }),
-              turn,
-            })
+            if (event.data?.message?.isError === true || !askCalls.has(callId)) continue
+            const contentText = textOf(event.data?.message?.content)
+            const answered = answerIdsOf(contentText)
+            if (answered !== undefined) {
+              pendingAskCalls.delete(callId)
+              const answerDigest = answerDigestOfText(contentText)
+              replies.push({
+                askCallId: callId,
+                order: index,
+                seq:
+                  typeof (event as { seq?: unknown }).seq === 'number'
+                    ? (event as { seq: number }).seq
+                    : index,
+                questionIds: askQuestionIdsByCall.get(callId) ?? answered,
+                answeredIds: selectedIdsOf(contentText) ?? [],
+                ...(answerDigest === undefined ? {} : { answerDigest }),
+                turn,
+              })
+            } else if (/pending/iu.test(contentText)) {
+              pendingAskCalls.add(callId)
+            }
+            continue
           }
-          /**
-           * The answered (ask, question) keys one saved turn checkpoint records,
-           * bound to the call the journal observed writing that turn's checkpoint
-           * and to its event order so an earlier write cannot settle a later answer.
-           */
-          const savedAnswersByTurn = new Map<
-            number,
+          if (event?.type !== 'user/message') continue
+          const source = event.data?.source
+          // A direct user message after the checkpoint revokes an answered
+          // decision; the close needs its event order to check that.
+          if (source?.kind === 'user') {
+            lastDirectMessageSeq = index
+            continue
+          }
+          if (index < start) continue
+          if (source?.kind !== 'user-question-reply' || source.callId === undefined) continue
+          pendingAskCalls.delete(source.callId)
+          // The reply carries its own answer batch: its question ids prove
+          // which questions it actually answered.
+          const replyText =
+            typeof event.data?.text === 'string' ? event.data.text : textOf(event.data?.content)
+          const replyDigest = answerDigestOfText(replyText)
+          replies.push({
+            askCallId: source.callId,
+            order: index,
+            seq:
+              typeof (event as { seq?: unknown }).seq === 'number'
+                ? (event as { seq: number }).seq
+                : index,
+            questionIds: askQuestionIdsByCall.get(source.callId) ?? answerIdsOf(replyText) ?? [],
+            answeredIds: selectedIdsOf(replyText) ?? [],
+            ...(replyDigest === undefined ? {} : { answerDigest: replyDigest }),
+            turn,
+          })
+        }
+        /**
+         * The answered (ask, question) keys one saved turn checkpoint records,
+         * bound to the call the journal observed writing that turn's checkpoint
+         * and to its event order so an earlier write cannot settle a later answer.
+         */
+        const savedAnswersByTurn = new Map<
+          number,
+          | {
+              readonly answers: Map<
+                string,
+                { readonly answerSeq: number; readonly answerDigest: string }
+              >
+              readonly order: number
+            }
+          | undefined
+        >()
+        const savedAnswerKeys = (
+          checkpointTurn: number,
+        ):
+          | {
+              readonly answers: Map<
+                string,
+                { readonly answerSeq: number; readonly answerDigest: string }
+              >
+              readonly order: number
+            }
+          | undefined => {
+          if (savedAnswersByTurn.has(checkpointTurn)) {
+            return savedAnswersByTurn.get(checkpointTurn)
+          }
+          let saved:
             | {
                 readonly answers: Map<
                   string,
@@ -14803,1795 +15513,1916 @@ export function apply(
                 readonly order: number
               }
             | undefined
-          >()
-          const savedAnswerKeys = (
-            checkpointTurn: number,
-          ):
-            | {
-                readonly answers: Map<
-                  string,
-                  { readonly answerSeq: number; readonly answerDigest: string }
-                >
-                readonly order: number
-              }
-            | undefined => {
-            if (savedAnswersByTurn.has(checkpointTurn)) {
-              return savedAnswersByTurn.get(checkpointTurn)
-            }
-            let saved:
-              | {
-                  readonly answers: Map<
-                    string,
-                    { readonly answerSeq: number; readonly answerDigest: string }
-                  >
-                  readonly order: number
-                }
-              | undefined
-            try {
-              const record = readCheckpointRecord(
-                workspace,
-                `.dsh/work-checkpoints/${sessionHash(String(payload.agent.session.id))}/${String(checkpointTurn)}.json`,
-              )
-              const expected = lastCheckpointByTurn.get(checkpointTurn)
-              // The saved record must be the one the journal authenticated: the
-              // call id alone lets an edited record drop a selection and still pass.
-              if (
-                record !== undefined &&
-                expected !== undefined &&
-                record.callId === expected.callId &&
-                expected.digest !== undefined &&
-                record.digest === expected.digest &&
-                checkpointRecordDigest(record) === expected.digest &&
-                Array.isArray(record.decisions)
-              ) {
-                const answers = new Map<
-                  string,
-                  { readonly answerSeq: number; readonly answerDigest: string }
-                >()
-                if (Array.isArray(record.decisionKeys)) {
-                  const decisionKeys = record.decisionKeys
-                  for (const [position, entry] of record.decisions.entries()) {
-                    if (!isRecord(entry) || entry.kind !== 'answered') continue
-                    if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string') {
-                      continue
-                    }
-                    const key = decisionKeys[position]
-                    if (
-                      isRecord(key) &&
-                      typeof key.id === 'string' &&
-                      typeof key.askCallId === 'string' &&
-                      typeof key.answerSeq === 'number' &&
-                      Number.isSafeInteger(key.answerSeq) &&
-                      typeof key.answerDigest === 'string' &&
-                      /^[a-f0-9]{32}$/u.test(key.answerDigest)
-                    ) {
-                      answers.set(`${key.askCallId}\u0000${key.id}`, {
-                        answerSeq: key.answerSeq,
-                        answerDigest: key.answerDigest,
-                      })
-                    }
+          try {
+            const record = readCheckpointRecord(
+              workspace,
+              `.dsh/work-checkpoints/${sessionHash(String(payload.agent.session.id))}/${String(checkpointTurn)}.json`,
+            )
+            const expected = lastCheckpointByTurn.get(checkpointTurn)
+            // The saved record must be the one the journal authenticated: the
+            // call id alone lets an edited record drop a selection and still pass.
+            if (
+              record !== undefined &&
+              expected !== undefined &&
+              record.callId === expected.callId &&
+              expected.digest !== undefined &&
+              record.digest === expected.digest &&
+              checkpointRecordDigest(record) === expected.digest &&
+              Array.isArray(record.decisions)
+            ) {
+              const answers = new Map<
+                string,
+                { readonly answerSeq: number; readonly answerDigest: string }
+              >()
+              if (Array.isArray(record.decisionKeys)) {
+                const decisionKeys = record.decisionKeys
+                for (const [position, entry] of record.decisions.entries()) {
+                  if (!isRecord(entry) || entry.kind !== 'answered') continue
+                  if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string') {
+                    continue
+                  }
+                  const key = decisionKeys[position]
+                  if (
+                    isRecord(key) &&
+                    typeof key.id === 'string' &&
+                    typeof key.askCallId === 'string' &&
+                    typeof key.answerSeq === 'number' &&
+                    Number.isSafeInteger(key.answerSeq) &&
+                    typeof key.answerDigest === 'string' &&
+                    /^[a-f0-9]{32}$/u.test(key.answerDigest)
+                  ) {
+                    answers.set(`${key.askCallId}\u0000${key.id}`, {
+                      answerSeq: key.answerSeq,
+                      answerDigest: key.answerDigest,
+                    })
                   }
                 }
-                if (answers.size > 0) saved = { answers, order: expected.order }
               }
-            } catch {
-              saved = undefined
+              if (answers.size > 0) saved = { answers, order: expected.order }
             }
-            savedAnswersByTurn.set(checkpointTurn, saved)
-            return saved
+          } catch {
+            saved = undefined
           }
-          /**
-           * Whether any verified amendment between the answer and this close
-           * recorded the reply: the answer turn's own checkpoint, a later turn's
-           * accepted amendment, or the durable acceptance the goal host keeps
-           * beside a replaced turn file.
-           */
-          let reaskLinks: readonly { priorAskCallId: string; askCallId: string }[] | undefined
-          /** The reply's call and the confirmed re-asks linked to it, transitively. */
-          const linkedCalls = (callId: string): readonly string[] => {
-            if (reaskLinks === undefined) {
-              let links: { priorAskCallId: string; askCallId: string }[] = []
-              try {
-                const raw = continuity?.reaskLinksFor?.(payload.agent)
-                if (Array.isArray(raw)) {
-                  links = raw.filter(
-                    (entry): entry is { priorAskCallId: string; askCallId: string } =>
-                      isRecord(entry) &&
-                      typeof entry.priorAskCallId === 'string' &&
-                      typeof entry.askCallId === 'string',
-                  )
-                }
-              } catch {
-                links = []
-              }
-              reaskLinks = links
-            }
-            const calls = [callId]
-            for (let pass = 0; pass < 8; pass += 1) {
-              let added = false
-              for (const link of reaskLinks) {
-                if (calls.includes(link.priorAskCallId) && !calls.includes(link.askCallId)) {
-                  calls.push(link.askCallId)
-                  added = true
-                }
-              }
-              if (!added) break
-            }
-            return calls
-          }
-          const alreadySettled = (reply: {
-            readonly askCallId: string
-            readonly order: number
-            readonly seq: number
-            readonly answerDigest?: string
-            readonly questionIds: readonly string[]
-            readonly turn: number
-          }): boolean => {
-            if (reply.turn === 0 || reply.turn === payload.turn) return false
-            if (reply.questionIds.length === 0) return false
-            // An unreadable acceptance journal is not an absent one: historical
-            // checkpoint receipts cannot close the question either.
+          savedAnswersByTurn.set(checkpointTurn, saved)
+          return saved
+        }
+        /**
+         * Whether any verified amendment between the answer and this close
+         * recorded the reply: the answer turn's own checkpoint, a later turn's
+         * accepted amendment, or the durable acceptance the goal host keeps
+         * beside a replaced turn file.
+         */
+        let reaskLinks: readonly { priorAskCallId: string; askCallId: string }[] | undefined
+        /** The reply's call and the confirmed re-asks linked to it, transitively. */
+        const linkedCalls = (callId: string): readonly string[] => {
+          if (reaskLinks === undefined) {
+            let links: { priorAskCallId: string; askCallId: string }[] = []
             try {
-              if (continuity?.amendmentJournalStateFor?.(payload.agent) === 'unreadable') {
-                return false
+              const raw = continuity?.reaskLinksFor?.(payload.agent)
+              if (Array.isArray(raw)) {
+                links = raw.filter(
+                  (entry): entry is { priorAskCallId: string; askCallId: string } =>
+                    isRecord(entry) &&
+                    typeof entry.priorAskCallId === 'string' &&
+                    typeof entry.askCallId === 'string',
+                )
               }
             } catch {
+              links = []
+            }
+            reaskLinks = links
+          }
+          const calls = [callId]
+          for (let pass = 0; pass < 8; pass += 1) {
+            let added = false
+            for (const link of reaskLinks) {
+              if (calls.includes(link.priorAskCallId) && !calls.includes(link.askCallId)) {
+                calls.push(link.askCallId)
+                added = true
+              }
+            }
+            if (!added) break
+          }
+          return calls
+        }
+        const alreadySettled = (reply: {
+          readonly askCallId: string
+          readonly order: number
+          readonly seq: number
+          readonly answerDigest?: string
+          readonly questionIds: readonly string[]
+          readonly turn: number
+        }): boolean => {
+          if (reply.turn === 0 || reply.turn === payload.turn) return false
+          if (reply.questionIds.length === 0) return false
+          // An unreadable acceptance journal is not an absent one: historical
+          // checkpoint receipts cannot close the question either.
+          try {
+            if (continuity?.amendmentJournalStateFor?.(payload.agent) === 'unreadable') {
               return false
             }
-            const identity = (value: string): string =>
-              createHash('sha256').update(value).digest('hex').slice(0, 32)
+          } catch {
+            return false
+          }
+          const identity = (value: string): string =>
+            createHash('sha256').update(value).digest('hex').slice(0, 32)
+          if (
+            reply.questionIds.every((id) => {
+              try {
+                return linkedCalls(reply.askCallId).some(
+                  (call) => continuity?.amendmentCoversFor?.(payload.agent, call, id) === true,
+                )
+              } catch {
+                return false
+              }
+            })
+          ) {
+            return true
+          }
+          if (reply.answerDigest === undefined) return false
+          const answerSeq = reply.seq
+          const answerDigest = reply.answerDigest
+          for (let turn = reply.turn; turn <= payload.turn; turn += 1) {
+            const saved = savedAnswerKeys(turn)
+            // An earlier checkpoint cannot settle a later answer event.
+            if (saved === undefined || saved.order <= reply.order) continue
+            const calls = linkedCalls(reply.askCallId)
             if (
-              reply.questionIds.every((id) => {
-                try {
-                  return linkedCalls(reply.askCallId).some(
-                    (call) => continuity?.amendmentCoversFor?.(payload.agent, call, id) === true,
+              reply.questionIds.every((id) =>
+                calls.some((call) => {
+                  const pair = saved.answers.get(`${identity(call)}\u0000${identity(id)}`)
+                  return (
+                    pair !== undefined &&
+                    pair.answerSeq === answerSeq &&
+                    pair.answerDigest === answerDigest
                   )
-                } catch {
-                  return false
-                }
-              })
+                }),
+              )
             ) {
               return true
             }
-            if (reply.answerDigest === undefined) return false
-            const answerSeq = reply.seq
-            const answerDigest = reply.answerDigest
-            for (let turn = reply.turn; turn <= payload.turn; turn += 1) {
-              const saved = savedAnswerKeys(turn)
-              // An earlier checkpoint cannot settle a later answer event.
-              if (saved === undefined || saved.order <= reply.order) continue
-              const calls = linkedCalls(reply.askCallId)
-              if (
-                reply.questionIds.every((id) =>
-                  calls.some((call) => {
-                    const pair = saved.answers.get(`${identity(call)}\u0000${identity(id)}`)
-                    return (
-                      pair !== undefined &&
-                      pair.answerSeq === answerSeq &&
-                      pair.answerDigest === answerDigest
-                    )
-                  }),
-                )
-              ) {
-                return true
-              }
-            }
-            return false
           }
-          return {
-            ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
-            ...(lastDirectMessageSeq === undefined ? {} : { lastDirectMessageSeq }),
-            // Unfiltered answer events, so the close can order a revocation
-            // against the answer a receipt accepted.
-            answerOrders: replies.map((reply) => ({
-              askCallId: reply.askCallId,
-              order: reply.order,
-              ...(reply.seq === undefined ? {} : { seq: reply.seq }),
-              questionIds: reply.questionIds,
-            })),
-            ...(pendingAskCalls.size === 0
-              ? {}
-              : (() => {
-                  // Only a pending ask the supervisor still holds blocks the
-                  // close; an active assumed decision releases its questions.
-                  const held = [...pendingAskCalls].filter((callId) => {
-                    try {
-                      const raw = continuity?.heldQuestionIdsFor?.(payload.agent, callId)
-                      if (!Array.isArray(raw)) return true
-                      return raw.length > 0
-                    } catch {
-                      return true
-                    }
-                  })
-                  return held.length === 0 ? {} : { pendingAsks: held }
-                })()),
-            replies: replies
-              .map((reply) => {
-                // The supervisor's own per-question hold is the authority: a
-                // released answer (revoked or epoch-invalid) is not demanded.
-                try {
-                  const raw = continuity?.heldQuestionIdsFor?.(payload.agent, reply.askCallId)
-                  if (Array.isArray(raw)) {
-                    const held = raw.filter((id): id is string => typeof id === 'string')
-                    return {
-                      ...reply,
-                      questionIds: reply.questionIds.filter((id) => held.includes(id)),
-                    }
+          return false
+        }
+        return {
+          ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
+          ...(lastDirectMessageSeq === undefined ? {} : { lastDirectMessageSeq }),
+          // Unfiltered answer events, so the close can order a revocation
+          // against the answer a receipt accepted.
+          answerOrders: replies.map((reply) => ({
+            askCallId: reply.askCallId,
+            order: reply.order,
+            ...(reply.seq === undefined ? {} : { seq: reply.seq }),
+            questionIds: reply.questionIds,
+          })),
+          ...(pendingAskCalls.size === 0
+            ? {}
+            : (() => {
+                // Only a pending ask the supervisor still holds blocks the
+                // close; an active assumed decision releases its questions.
+                const held = [...pendingAskCalls].filter((callId) => {
+                  try {
+                    const raw = continuity?.heldQuestionIdsFor?.(payload.agent, callId)
+                    if (!Array.isArray(raw)) return true
+                    return raw.length > 0
+                  } catch {
+                    return true
                   }
-                } catch {
-                  // Fall through to the close's own best-effort revocation rule.
+                })
+                return held.length === 0 ? {} : { pendingAsks: held }
+              })()),
+          replies: replies
+            .map((reply) => {
+              // The supervisor's own per-question hold is the authority: a
+              // released answer (revoked or epoch-invalid) is not demanded.
+              try {
+                const raw = continuity?.heldQuestionIdsFor?.(payload.agent, reply.askCallId)
+                if (Array.isArray(raw)) {
+                  const held = raw.filter((id): id is string => typeof id === 'string')
+                  return {
+                    ...reply,
+                    questionIds: reply.questionIds.filter((id) => held.includes(id)),
+                  }
                 }
-                // A direct message revokes only the answered questions; skipped
-                // siblings stay required, and a revoked answered question stays
-                // only while the last plan still names it.
-                if (lastDirectMessageSeq === undefined || lastDirectMessageSeq <= reply.order) {
-                  return reply
-                }
-                const plan = lastPlan?.action === 'user_decision' ? lastPlan : undefined
-                const keptAnswered =
-                  plan === undefined
-                    ? []
-                    : plan.id === reply.askCallId
-                      ? reply.answeredIds
-                      : reply.answeredIds.filter((id) => plan.id === id)
-                const skipped = reply.questionIds.filter((id) => !reply.answeredIds.includes(id))
-                return {
-                  ...reply,
-                  questionIds: [...new Set([...skipped, ...keptAnswered])],
-                }
-              })
-              .filter((reply) => reply.questionIds.length > 0)
-              .filter((reply) => !alreadySettled(reply))
-              .map(({ askCallId, order, questionIds }) => ({ askCallId, order, questionIds })),
-          }
-        })()
-        const goalContinuity = optionalService<{
-          defaultOnPending?: boolean
-          epochFor?: (agent: unknown) => unknown
-          reaskLinksFor?: (agent: unknown) => unknown
-          assumptionActiveFor?: (
-            agent: unknown,
-            askCallId: unknown,
-            askCallIdKey?: unknown,
-            legacy?: unknown,
-          ) => unknown
-          /** The accepted-amendment journal's read state; absence is not an error. */
-          amendmentJournalStateFor?: (agent: unknown) => unknown
-        }>('goalContinuityStatus')
-        const effectiveDefaultOnPending = goalContinuity?.defaultOnPending === true
-        const isGoalEpoch = (
-          value: unknown,
-        ): value is { goalId: string; objectiveDigest: string; materialCounter: number } => {
-          if (typeof value !== 'object' || value === null) return false
-          const epoch = value as {
-            goalId?: unknown
-            objectiveDigest?: unknown
-            materialCounter?: unknown
-          }
-          return (
-            typeof epoch.goalId === 'string' &&
-            typeof epoch.objectiveDigest === 'string' &&
-            typeof epoch.materialCounter === 'number'
-          )
+              } catch {
+                // Fall through to the close's own best-effort revocation rule.
+              }
+              // A direct message revokes only the answered questions; skipped
+              // siblings stay required, and a revoked answered question stays
+              // only while the last plan still names it.
+              if (lastDirectMessageSeq === undefined || lastDirectMessageSeq <= reply.order) {
+                return reply
+              }
+              const plan = lastPlan?.action === 'user_decision' ? lastPlan : undefined
+              const keptAnswered =
+                plan === undefined
+                  ? []
+                  : plan.id === reply.askCallId
+                    ? reply.answeredIds
+                    : reply.answeredIds.filter((id) => plan.id === id)
+              const skipped = reply.questionIds.filter((id) => !reply.answeredIds.includes(id))
+              return {
+                ...reply,
+                questionIds: [...new Set([...skipped, ...keptAnswered])],
+              }
+            })
+            .filter((reply) => reply.questionIds.length > 0)
+            .filter((reply) => !alreadySettled(reply))
+            .map(({ askCallId, order, questionIds }) => ({ askCallId, order, questionIds })),
         }
-        const goalEpoch = ((): unknown => {
-          try {
-            return goalContinuity?.epochFor?.(payload.agent)
-          } catch {
-            return undefined
-          }
-        })()
-        const isReaskLinks = (
-          value: unknown,
-        ): value is readonly { priorAskCallId: string; askCallId: string }[] =>
-          Array.isArray(value) &&
-          value.every(
-            (entry) =>
-              typeof entry === 'object' &&
-              entry !== null &&
-              typeof (entry as { priorAskCallId?: unknown }).priorAskCallId === 'string' &&
-              typeof (entry as { askCallId?: unknown }).askCallId === 'string',
-          )
-        const reaskLinks = ((): unknown => {
-          try {
-            return goalContinuity?.reaskLinksFor?.(payload.agent)
-          } catch {
-            return undefined
-          }
-        })()
-        const checkpointOptions = async (turn: number) => {
-          const managed = await executionService
-            .checkpointContext(workspace, sessionId, journal.time())
-            .catch(() => undefined)
-          return {
-            ...checkpointFreshness(sessionId, turn),
-            workerVisible: workerToolVisible(payload.agent),
-            enforceParallel: checkpointApplicability.enforceParallel,
-            assignments: [
-              ...(
-                laneAssignments.get(sessionId) ?? new Map<string, Map<string, LaneAssignment>>()
-              ).values(),
-            ].flatMap((lanes) => [...lanes.values()]),
-            questionReplies: replyEvidence.replies,
-            ...(replyEvidence.answerOrders === undefined
-              ? {}
-              : { answerOrders: replyEvidence.answerOrders }),
-            ...(replyEvidence.pendingAsks === undefined
-              ? {}
-              : { pendingAsks: replyEvidence.pendingAsks }),
-            ...(replyEvidence.checkpointOrder === undefined
-              ? {}
-              : { checkpointOrder: replyEvidence.checkpointOrder }),
-            ...(replyEvidence.lastDirectMessageSeq === undefined
-              ? {}
-              : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
-            defaultOnPending: effectiveDefaultOnPending,
-            ...(typeof goalContinuity?.amendmentJournalStateFor === 'function'
-              ? {
-                  amendmentJournalState: (() => {
-                    try {
-                      const state = goalContinuity.amendmentJournalStateFor?.(payload.agent)
-                      return state === 'ok' || state === 'missing' ? state : 'unreadable'
-                    } catch {
-                      return 'unreadable' as const
-                    }
-                  })(),
-                }
-              : {}),
-            ...(typeof goalContinuity?.assumptionActiveFor === 'function'
-              ? {
-                  assumptionActive: (
-                    askCallId: string,
-                    askCallIdKey: string | undefined,
-                    legacy: boolean,
-                  ): boolean => {
-                    try {
-                      return (
-                        goalContinuity.assumptionActiveFor?.(
-                          payload.agent,
-                          askCallId,
-                          askCallIdKey,
-                          legacy,
-                        ) === true
-                      )
-                    } catch {
-                      return false
-                    }
-                  },
-                }
-              : {}),
-            ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
-            ...(isReaskLinks(reaskLinks) ? { reaskLinks } : {}),
-            ...(managed === undefined ? {} : { managed }),
-          }
+      })()
+      const goalContinuity = optionalService<{
+        defaultOnPending?: boolean
+        epochFor?: (agent: unknown) => unknown
+        reaskLinksFor?: (agent: unknown) => unknown
+        assumptionActiveFor?: (
+          agent: unknown,
+          askCallId: unknown,
+          askCallIdKey?: unknown,
+          legacy?: unknown,
+        ) => unknown
+        /** The accepted-amendment journal's read state; absence is not an error. */
+        amendmentJournalStateFor?: (agent: unknown) => unknown
+      }>('goalContinuityStatus')
+      const effectiveDefaultOnPending = goalContinuity?.defaultOnPending === true
+      const isGoalEpoch = (
+        value: unknown,
+      ): value is { goalId: string; objectiveDigest: string; materialCounter: number } => {
+        if (typeof value !== 'object' || value === null) return false
+        const epoch = value as {
+          goalId?: unknown
+          objectiveDigest?: unknown
+          materialCounter?: unknown
         }
-        const checkpointTurnOf = (path: string): number | undefined => {
-          const name = path.replaceAll('\\', '/').split('/').at(-1) ?? ''
-          const turn = Number(name.replace(/\.json$/u, ''))
-          return Number.isSafeInteger(turn) ? turn : undefined
+        return (
+          typeof epoch.goalId === 'string' &&
+          typeof epoch.objectiveDigest === 'string' &&
+          typeof epoch.materialCounter === 'number'
+        )
+      }
+      const goalEpoch = ((): unknown => {
+        try {
+          return goalContinuity?.epochFor?.(payload.agent)
+        } catch {
+          return undefined
         }
-        let refusedThisClose = false
-        // One per-turn delivery budget across every review-refusal steer site. A
-        // review refusal that reaches the bound stops holding the turn but never
-        // settles the run; the first site that actually submits fixes the cap.
-        const reviewDelivery = (maxBlocks: number): ReviewDelivery =>
-          reviewDeliveryFor(reviewRefusals, sessionId, payload.turn, maxBlocks)
-        // The engine dispatches every due lane unit itself: a code fix leaves
-        // tasks.md unchanged, so no fs.change creates a run and a due unit must
-        // not wait for a tick. Each start uses the trigger's own start path with
-        // a synthetic turn event, so neither the trigger's dedupe key nor its
-        // per-turn suppression blocks or consumes the start.
-        let dispatchFailure: string | undefined
-        /** Lane units this close skipped (autostart off); they refuse as due. */
-        const skippedDueUnits = new Set<string>()
-        /** The exact active change names from this close's listing, when readable. */
-        let closeActiveNames: ReadonlySet<string> | undefined
-        const dueUnitKey = (change: string, unit: ReviewUnit): string =>
-          unit.section !== undefined
-            ? `${change}\u0000section:${unit.section.key}`
-            : `${change}\u0000task:${String(unit.missing[0]?.id ?? '')}`
-        const resumeGenerationOverrides = new Map<string, number>()
-        const dispatchStarting = new Set<string>()
-        const dispatchDueUnits = async (): Promise<void> => {
-          try {
+      })()
+      const isReaskLinks = (
+        value: unknown,
+      ): value is readonly { priorAskCallId: string; askCallId: string }[] =>
+        Array.isArray(value) &&
+        value.every(
+          (entry) =>
+            typeof entry === 'object' &&
+            entry !== null &&
+            typeof (entry as { priorAskCallId?: unknown }).priorAskCallId === 'string' &&
+            typeof (entry as { askCallId?: unknown }).askCallId === 'string',
+        )
+      const reaskLinks = ((): unknown => {
+        try {
+          return goalContinuity?.reaskLinksFor?.(payload.agent)
+        } catch {
+          return undefined
+        }
+      })()
+      const checkpointOptions = async (turn: number) => {
+        const managed = await executionService
+          .checkpointContext(workspace, sessionId, journal.time())
+          .catch(() => undefined)
+        return {
+          ...checkpointFreshness(sessionId, turn),
+          workerVisible: workerToolVisible(payload.agent),
+          enforceParallel: checkpointApplicability.enforceParallel,
+          assignments: [
+            ...(
+              laneAssignments.get(sessionId) ?? new Map<string, Map<string, LaneAssignment>>()
+            ).values(),
+          ].flatMap((lanes) => [...lanes.values()]),
+          questionReplies: replyEvidence.replies,
+          ...(replyEvidence.answerOrders === undefined
+            ? {}
+            : { answerOrders: replyEvidence.answerOrders }),
+          ...(replyEvidence.pendingAsks === undefined
+            ? {}
+            : { pendingAsks: replyEvidence.pendingAsks }),
+          ...(replyEvidence.checkpointOrder === undefined
+            ? {}
+            : { checkpointOrder: replyEvidence.checkpointOrder }),
+          ...(replyEvidence.lastDirectMessageSeq === undefined
+            ? {}
+            : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
+          defaultOnPending: effectiveDefaultOnPending,
+          ...(typeof goalContinuity?.amendmentJournalStateFor === 'function'
+            ? {
+                amendmentJournalState: (() => {
+                  try {
+                    const state = goalContinuity.amendmentJournalStateFor?.(payload.agent)
+                    return state === 'ok' || state === 'missing' ? state : 'unreadable'
+                  } catch {
+                    return 'unreadable' as const
+                  }
+                })(),
+              }
+            : {}),
+          ...(typeof goalContinuity?.assumptionActiveFor === 'function'
+            ? {
+                assumptionActive: (
+                  askCallId: string,
+                  askCallIdKey: string | undefined,
+                  legacy: boolean,
+                ): boolean => {
+                  try {
+                    return (
+                      goalContinuity.assumptionActiveFor?.(
+                        payload.agent,
+                        askCallId,
+                        askCallIdKey,
+                        legacy,
+                      ) === true
+                    )
+                  } catch {
+                    return false
+                  }
+                },
+              }
+            : {}),
+          ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
+          ...(isReaskLinks(reaskLinks) ? { reaskLinks } : {}),
+          ...(managed === undefined ? {} : { managed }),
+        }
+      }
+      const checkpointTurnOf = (path: string): number | undefined => {
+        const name = path.replaceAll('\\', '/').split('/').at(-1) ?? ''
+        const turn = Number(name.replace(/\.json$/u, ''))
+        return Number.isSafeInteger(turn) ? turn : undefined
+      }
+      let refusedThisClose = false
+      // One per-turn delivery budget across every review-refusal steer site. A
+      // review refusal that reaches the bound stops holding the turn but never
+      // settles the run; the first site that actually submits fixes the cap.
+      const reviewDelivery = (maxBlocks: number): ReviewDelivery =>
+        reviewDeliveryFor(reviewRefusals, sessionId, payload.turn, maxBlocks)
+      // The engine dispatches every due lane unit itself: a code fix leaves
+      // tasks.md unchanged, so no fs.change creates a run and a due unit must
+      // not wait for a tick. Each start uses the trigger's own start path with
+      // a synthetic turn event, so neither the trigger's dedupe key nor its
+      // per-turn suppression blocks or consumes the start.
+      let dispatchFailure: string | undefined
+      /** Lane units this close skipped (autostart off); they refuse as due. */
+      const skippedDueUnits = new Set<string>()
+      /** The exact active change names from this close's listing, when readable. */
+      let closeActiveNames: ReadonlySet<string> | undefined
+      const dueUnitKey = (change: string, unit: ReviewUnit): string =>
+        unit.section !== undefined
+          ? `${change}\u0000section:${unit.section.key}`
+          : `${change}\u0000task:${String(unit.missing[0]?.id ?? '')}`
+      const resumeGenerationOverrides = new Map<string, number>()
+      const dispatchStarting = new Set<string>()
+      const dispatchDueUnits = async (): Promise<void> => {
+        try {
+          if (stopped()) return
+          // The close must start from the exact obligations a restart restored.
+          await ensureDueLoaded(workspace)
+          // Serialize the final live-coverage decision and the start commit with
+          // the tool and pre-execute starts, so two callers cannot persist two
+          // runs for one unit. Prepare history outside the hold and prove it
+          // current inside; a store move refreshes outside before dispatch.
+          let prepared = await stableRunsCached(workspace, auth, stopped)
+          let releaseAdmission: () => Promise<void> = async () => undefined
+          let fresh = false
+          for (let attempt = 0; attempt < 64; attempt += 1) {
+            releaseAdmission = await acquireAdmission(workspace, {
+              session: sessionId,
+              turn: payload.turn,
+              ...(stopSignal === undefined ? {} : { signal: stopSignal }),
+            })
+            if (stopped()) {
+              await releaseAdmission()
+              return
+            }
+            const expected = prepared.revision
+            let current = false
+            if (prepared.stable && expected !== undefined) {
+              try {
+                const proof = await readRunStoreProof(workspace, stopped)
+                current = proof.complete && proof.revision === expected
+              } catch {
+                current = false
+              }
+            }
+            if (current) {
+              fresh = true
+              break
+            }
+            await releaseAdmission()
             if (stopped()) return
-            // The close must start from the exact obligations a restart restored.
-            await ensureDueLoaded(workspace)
-            // Serialize the final live-coverage decision and the start commit with
-            // the tool and pre-execute starts, so two callers cannot persist two
-            // runs for one unit. Prepare history outside the hold and prove it
-            // current inside; a store move refreshes outside before dispatch.
-            let prepared = await stableRunsCached(workspace, auth, stopped)
-            let releaseAdmission: () => Promise<void> = async () => undefined
-            let fresh = false
-            for (let attempt = 0; attempt < 64; attempt += 1) {
-              releaseAdmission = await acquireAdmission(workspace, {
-                session: sessionId,
-                turn: payload.turn,
-                ...(stopSignal === undefined ? {} : { signal: stopSignal }),
-              })
-              if (stopped()) {
-                await releaseAdmission()
-                return
-              }
-              const expected = prepared.revision
-              let current = false
-              if (prepared.stable && expected !== undefined) {
-                try {
-                  const proof = await readRunStoreProof(workspace, stopped)
-                  current = proof.complete && proof.revision === expected
-                } catch {
-                  current = false
-                }
-              }
-              if (current) {
-                fresh = true
-                break
-              }
-              await releaseAdmission()
-              if (stopped()) return
-              prepared = await stableRunsCached(workspace, auth, stopped)
-            }
-            if (!fresh) {
-              await releaseAdmission()
-              throw new Error(
-                'the run history changed while it was being verified, so no review was started; retry',
-              )
-            }
-            runs.splice(0, runs.length, ...prepared.runs)
-            try {
-              // The close re-evaluates every involved change's task lanes: replace
-              // their due rows first so a lane settled since the last close does
-              // not linger in the panel as `due, not started`.
-              const closeChanges = [
-                ...(await involvedChangesOf(workspace, sessionId, payload.turn)).changes,
-              ].sort()
-              // Read every plan first: the cached rows must be updated synchronously
-              // afterwards, so a verdict that retires a row during these reads is
-              // never overwritten by a stale copy.
-              const planStates = new Map<string, 'complete' | 'reopened' | 'unknown'>()
-              for (const change of closeChanges) {
-                const plan = await readWorkspaceFile(
+            prepared = await stableRunsCached(workspace, auth, stopped)
+          }
+          if (!fresh) {
+            await releaseAdmission()
+            throw new Error(
+              'the run history changed while it was being verified, so no review was started; retry',
+            )
+          }
+          runs.splice(0, runs.length, ...prepared.runs)
+          try {
+            // The close re-evaluates every involved change's task lanes: replace
+            // their due rows first so a lane settled since the last close does
+            // not linger in the panel as `due, not started`.
+            const closeChanges = [
+              ...(await involvedChangesOf(workspace, sessionId, payload.turn)).changes,
+            ].sort()
+            // Read every plan first: the cached rows must be updated synchronously
+            // afterwards, so a verdict that retires a row during these reads is
+            // never overwritten by a stale copy.
+            const planStates = new Map<string, 'complete' | 'reopened' | 'unknown'>()
+            for (const change of closeChanges) {
+              const plan = await readWorkspaceFile(
+                workspace,
+                `openspec/changes/${change}/tasks.md`,
+                4 * 1024 * 1024,
+              ).catch(() => undefined)
+              // An unreadable plan is unknown, not empty: keep the row. A
+              // confirmed absence means the list no longer exists, so the
+              // completion-triggered integration row is retired.
+              if (plan === undefined) {
+                const presence = await workspaceFilePresence(
                   workspace,
                   `openspec/changes/${change}/tasks.md`,
-                  4 * 1024 * 1024,
-                ).catch(() => undefined)
-                // An unreadable plan is unknown, not empty: keep the row. A
-                // confirmed absence means the list no longer exists, so the
-                // completion-triggered integration row is retired.
-                if (plan === undefined) {
-                  const presence = await workspaceFilePresence(
-                    workspace,
-                    `openspec/changes/${change}/tasks.md`,
-                  ).catch((): WorkspacePathPresence => 'unreadable')
-                  planStates.set(change, presence === 'absent' ? 'reopened' : 'unknown')
+                ).catch((): WorkspacePathPresence => 'unreadable')
+                planStates.set(change, presence === 'absent' ? 'reopened' : 'unknown')
+                continue
+              }
+              const tasks = numberedTasks(plan.text)
+              planStates.set(
+                change,
+                tasks.length === 0 || tasks.some((task) => !task.checked) ? 'reopened' : 'complete',
+              )
+            }
+            // Prune rows for changes that no longer exist by exact active names
+            // from one listing: a case-only rename must retire the old name, and
+            // a failed listing must keep every row.
+            const activeNames = await readdir(join(workspace, 'openspec', 'changes')).catch(
+              () => undefined,
+            )
+            const active =
+              activeNames === undefined
+                ? undefined
+                : new Set(
+                    activeNames.filter((name) => CHANGE_NAME.test(name) && name !== 'archive'),
+                  )
+            closeActiveNames = active
+            // An evaluation must not re-record a row for a name the listing no
+            // longer has: a case-only rename retires the old name for good.
+            const dispatchChanges =
+              active === undefined
+                ? closeChanges
+                : closeChanges.filter((change) => active.has(change))
+            // Re-read after the awaits, then apply only synchronous filters.
+            let due = dueReviewsByWorkspace.get(workspace) ?? []
+            // Only a completion-triggered integration unit is retired when the
+            // task list reopens; an independently triggered integration review
+            // (for example on a proposal edit) keeps its own row and marker.
+            const completionTriggered = (id: string): boolean => {
+              const definition = definitions.find((entry) => entry.id === id)
+              if (definition === undefined) return false
+              const step = definition.steps.find((entry) => entry.executor === 'review')
+              // Only the built-in integration definition is completion-triggered;
+              // a custom turn-close integration review keeps its own condition.
+              return (
+                definition.id === 'integration-review' &&
+                definition.settings.gate === 'review' &&
+                step?.review?.phase === 'integration' &&
+                definition.trigger.kind === 'turn.stopping'
+              )
+            }
+            for (const change of closeChanges) {
+              // An integration row is due only while the change's task list is
+              // complete; a reopened or absent list retires it, and a failed
+              // read keeps every row until the next evaluation succeeds.
+              if (planStates.get(change) === 'complete') continue
+              if (planStates.get(change) === 'unknown') continue
+              due = due.filter(
+                (row) => !(row.change === change && completionTriggered(row.definition)),
+              )
+              // A skip recorded earlier in this turn no longer applies once
+              // the list is reopened: retire only the completion obligation,
+              // never the still-due spec marker.
+              for (const key of [...skippedWholeScope]) {
+                const parts = key.split('\u0000')
+                if (
+                  parts.length !== 5 ||
+                  parts[0] !== workspace ||
+                  parts[1] !== sessionId ||
+                  parts[3] !== change
+                ) {
                   continue
                 }
-                const tasks = numberedTasks(plan.text)
-                planStates.set(
-                  change,
-                  tasks.length === 0 || tasks.some((task) => !task.checked)
-                    ? 'reopened'
-                    : 'complete',
-                )
+                const definitionId = parts[4]
+                if (definitionId === undefined) continue
+                if (completionTriggered(definitionId)) skippedWholeScope.delete(key)
               }
-              // Prune rows for changes that no longer exist by exact active names
-              // from one listing: a case-only rename must retire the old name, and
-              // a failed listing must keep every row.
-              const activeNames = await readdir(join(workspace, 'openspec', 'changes')).catch(
-                () => undefined,
-              )
-              const active =
-                activeNames === undefined
-                  ? undefined
-                  : new Set(
-                      activeNames.filter((name) => CHANGE_NAME.test(name) && name !== 'archive'),
-                    )
-              closeActiveNames = active
-              // An evaluation must not re-record a row for a name the listing no
-              // longer has: a case-only rename retires the old name for good.
-              const dispatchChanges =
-                active === undefined
-                  ? closeChanges
-                  : closeChanges.filter((change) => active.has(change))
-              // Re-read after the awaits, then apply only synchronous filters.
-              let due = dueReviewsByWorkspace.get(workspace) ?? []
-              // Only a completion-triggered integration unit is retired when the
-              // task list reopens; an independently triggered integration review
-              // (for example on a proposal edit) keeps its own row and marker.
-              const completionTriggered = (id: string): boolean => {
-                const definition = definitions.find((entry) => entry.id === id)
-                if (definition === undefined) return false
+            }
+            // A complete plan owes the completion-triggered integration unit
+            // even before its readiness settles: the due row names the
+            // explicit start whose refusal carries the current remedy.
+            const completionDue: Array<{
+              readonly change: string
+              readonly definition: Definition
+              readonly digest?: string
+              readonly conflictAt?: MergeConflictIdentity
+            }> = []
+            for (const change of dispatchChanges) {
+              if (planStates.get(change) !== 'complete') continue
+              for (const definition of definitions) {
+                if (!completionTriggered(definition.id)) continue
                 const step = definition.steps.find((entry) => entry.executor === 'review')
-                // Only the built-in integration definition is completion-triggered;
-                // a custom turn-close integration review keeps its own condition.
-                return (
-                  definition.id === 'integration-review' &&
-                  definition.settings.gate === 'review' &&
-                  step?.review?.phase === 'integration' &&
-                  definition.trigger.kind === 'turn.stopping'
-                )
-              }
-              for (const change of closeChanges) {
-                // An integration row is due only while the change's task list is
-                // complete; a reopened or absent list retires it, and a failed
-                // read keeps every row until the next evaluation succeeds.
-                if (planStates.get(change) === 'complete') continue
-                if (planStates.get(change) === 'unknown') continue
-                due = due.filter(
-                  (row) => !(row.change === change && completionTriggered(row.definition)),
-                )
-                // A skip recorded earlier in this turn no longer applies once
-                // the list is reopened: retire only the completion obligation,
-                // never the still-due spec marker.
-                for (const key of [...skippedWholeScope]) {
-                  const parts = key.split('\u0000')
-                  if (
-                    parts.length !== 5 ||
-                    parts[0] !== workspace ||
-                    parts[1] !== sessionId ||
-                    parts[3] !== change
-                  ) {
-                    continue
-                  }
-                  const definitionId = parts[4]
-                  if (definitionId === undefined) continue
-                  if (completionTriggered(definitionId)) skippedWholeScope.delete(key)
-                }
-              }
-              // A complete plan owes the completion-triggered integration unit
-              // even before its readiness settles: the due row names the
-              // explicit start whose refusal carries the current remedy.
-              const completionDue: Array<{
-                readonly change: string
-                readonly definition: Definition
-                readonly digest?: string
-                readonly conflictAt?: MergeConflictIdentity
-              }> = []
-              for (const change of dispatchChanges) {
-                if (planStates.get(change) !== 'complete') continue
-                for (const definition of definitions) {
-                  if (!completionTriggered(definition.id)) continue
-                  const step = definition.steps.find((entry) => entry.executor === 'review')
-                  if (step === undefined) continue
-                  const settled = await settledWholeScopeOf(
-                    workspace,
-                    definition,
-                    step,
-                    change,
-                    reviewTimeoutMs(),
-                  ).catch(() => undefined)
-                  if (settled?.verdict === 'PASS') continue
-                  const digest = await currentWholeScopeDigest(
-                    workspace,
-                    step,
-                    change,
-                    reviewTimeoutMs(),
-                  ).catch(() => undefined)
-                  const conflictAt = await currentConflictAt(workspace, change).catch(
-                    () => undefined,
-                  )
-                  completionDue.push({
-                    change,
-                    definition,
-                    ...(digest === undefined ? {} : { digest }),
-                    ...(conflictAt === undefined ? {} : { conflictAt }),
-                  })
-                }
-              }
-              if (active !== undefined) due = due.filter((row) => active.has(row.change))
-              dueReviewsByWorkspace.set(workspace, due)
-              persistDueReviews(workspace)
-              for (const row of completionDue) {
-                recordDueReview(workspace, {
-                  session: sessionId,
-                  change: row.change,
-                  definition: row.definition.id,
-                  unit: 'integration',
-                  title: row.definition.name,
-                  ...(row.digest === undefined ? {} : { digest: row.digest }),
-                  ...(row.conflictAt === undefined ? {} : { conflictAt: row.conflictAt }),
-                  command: reviewStartCommand(row.change, row.definition.id),
-                })
-              }
-              const taskReview = definitions.find((entry) => entry.id === 'task-review')
-              if (taskReview === undefined) return
-              const taskReviewStep = taskReview.steps.find((entry) => entry.executor === 'review')
-              if (taskReviewStep === undefined) return
-              const settledUnitOf = taskUnitSettlementOf(workspace, taskReview, taskReviewStep)
-              const taskIdsOf = (values: Readonly<Record<string, unknown>>): string[] =>
-                Array.isArray(values.taskIds)
-                  ? values.taskIds.filter((id): id is string => typeof id === 'string')
-                  : typeof values.taskId === 'string'
-                    ? [values.taskId]
-                    : []
-              // Only an admitted reviewer (or this host's just-resumed run) covers a
-              // unit: a stored running/blocked run with no executor and an
-              // interrupted run never suppress the unit's start.
-              const liveRuns = (change: string): WorkflowRun[] =>
-                runs.filter((run) => {
-                  if (run.definition.id !== 'task-review') return false
-                  if (run.context.name !== change) return false
-                  if (run.status !== 'running' && run.status !== 'blocked') return false
-                  if (!reviewStepPending(run, taskReview)) return false
-                  if (reviewLive(run) || reviewStarting.has(run.id)) return true
-                  const key = reviewKeyOfContext(taskReviewStep, run.context)
-                  return (
-                    key !== undefined &&
-                    // Only the owner's close may treat its resumed run as covered:
-                    // another session's close must not dispatch that run.
-                    run.session === sessionId &&
-                    resumedReviewUnits.get(`${workspace}\u0000${run.definition.id}\u0000${key}`) ===
-                      run.id
-                  )
-                })
-              const dispatched: WorkflowRun[] = []
-              const event: DefinitionEvent = {
-                kind: 'turn.stopping',
-                subject: 'turn-close',
-                session: sessionId,
-                turn: payload.turn,
-              }
-              const recordStarted = (
-                started: Extract<ReviewStartResult, { kind: 'started' }>,
-              ): void => {
-                dispatched.push(started.run)
-                dispatchStarting.add(started.run.id)
-                reviewStarting.set(started.run.id, started.run)
-                if (started.resumed) {
-                  resumeGenerationOverrides.set(started.run.id, started.generation)
-                }
-              }
-              const createRunFor =
-                (definition: Definition) =>
-                async (
-                  context: Readonly<Record<string, unknown>>,
-                  cancelled?: () => boolean,
-                ): Promise<WorkflowRun> => {
-                  const outcome = await startDefinitionRun(
-                    workspace,
-                    definition,
-                    event,
-                    false,
-                    context,
-                    cancelled,
-                  )
-                  if (!outcome.ok || outcome.runId === undefined) {
-                    throw new Error(outcome.reason ?? 'the review run was not started')
-                  }
-                  const created = await readAuthenticatedRun(workspace, outcome.runId, auth)
-                  if (created === undefined) {
-                    throw new Error(
-                      `run "${outcome.runId}" could not be authenticated after it started`,
-                    )
-                  }
-                  return created
-                }
-              const dispatchOutcome = async (
-                started: ReviewStartResult,
-              ): Promise<'started' | 'covered' | 'skipped' | 'stopped' | 'failed' | 'overflow'> => {
-                if (started.kind === 'started') {
-                  recordStarted(started)
-                  return 'started'
-                }
-                if (started.kind === 'live') return 'covered'
-                if (started.kind === 'skipped') return 'skipped'
-                if (started.kind === 'stopped') return 'stopped'
-                if (started.kind === 'overflow') return 'overflow'
-                if (started.kind === 'refused' || started.kind === 'failed') {
-                  dispatchFailure ??= started.reason
-                  return 'failed'
-                }
-                return 'covered'
-              }
-              /**
-               * The rows one uncovered lane unit reports: its label matches the
-               * live row's (section title or resolved task text) and its command
-               * names the section or task selector the close gate's steer uses. An
-               * oversized section dispatches per task, so its due row names that task.
-               */
-              const dueRowsOf = (
-                change: string,
-                unit: ReviewUnit,
-                sectionRun: boolean,
-              ): ReviewDueEntry[] => {
-                const row = {
-                  session: sessionId,
+                if (step === undefined) continue
+                const settled = await settledWholeScopeOf(
+                  workspace,
+                  definition,
+                  step,
                   change,
-                  definition: taskReview.id,
-                  unit: 'tasks' as const,
-                  sessions: [sessionId],
-                  // A new or expanded obligation is observed now; an unchanged
-                  // one keeps its first observation in `retainDueReview`.
-                  since: new Date(journal.time()).toISOString(),
-                }
-                // An oversized section — or one whose explicit command cannot fit
-                // while its automatic run can — dispatches per task: one due row
-                // per missing task with its own selector, never the rejected
-                // section command or only the first task.
-                if (
-                  unit.section !== undefined &&
-                  (!sectionRun || !sectionCommandFits(change, unit))
-                ) {
-                  return unit.missing.map((task) => ({
-                    ...row,
-                    unitKey: `task:${task.id}`,
-                    label: `${task.number} ${task.text}`,
-                    title: taskReview.name,
-                    covered: [task.id],
-                    command: reviewStartCommand(
-                      change,
-                      taskReview.id,
-                      `task: ${JSON.stringify(task.id)}`,
-                    ),
-                  }))
-                }
-                const section = sectionRun ? unit.section : undefined
-                const task = section === undefined ? unit.missing[0] : undefined
-                if (task === undefined && unit.section === undefined) return []
-                return [
-                  {
-                    ...row,
-                    ...(section === undefined
-                      ? { unitKey: `task:${String(task?.id)}` }
-                      : { unitKey: `section:${sectionRecordId(section.key)}` }),
-                    ...(section !== undefined
-                      ? { label: section.title }
-                      : task !== undefined
-                        ? { label: `${task.number} ${task.text}` }
-                        : {}),
-                    title: taskReview.name,
-                    covered:
-                      section === undefined
-                        ? task === undefined
-                          ? []
-                          : [task.id]
-                        : unit.covered.map((entry) => entry.id),
-                    command: reviewStartCommand(
-                      change,
-                      taskReview.id,
-                      section === undefined
-                        ? `task: ${JSON.stringify(String(task?.id))}`
-                        : `section: ${JSON.stringify(sectionSelector(section.key))}`,
-                    ),
-                  },
-                ]
+                  reviewTimeoutMs(),
+                ).catch(() => undefined)
+                if (settled?.verdict === 'PASS') continue
+                const digest = await currentWholeScopeDigest(
+                  workspace,
+                  step,
+                  change,
+                  reviewTimeoutMs(),
+                ).catch(() => undefined)
+                const conflictAt = await currentConflictAt(workspace, change).catch(() => undefined)
+                completionDue.push({
+                  change,
+                  definition,
+                  ...(digest === undefined ? {} : { digest }),
+                  ...(conflictAt === undefined ? {} : { conflictAt }),
+                })
               }
-              for (const change of dispatchChanges) {
-                // Task identity hashes only the text, so a sibling section of this
-                // change that shares the text must not start a second run. Coverage
-                // is per change: two changes with the same task text review apart.
-                const startedCovered = new Set<string>()
-                if (stopped()) return
-                // An unconsumed explicit retry is resumed before an older verdict
-                // suppresses its unit: a matching PASS settles it with zero
-                // activations, an older FINDINGS or terminal ERROR resumes it once.
-                // Discovery is newest-first and applies the same key/version check
-                // as the authenticated read; a section or a whole-scope round uses
-                // one call per stable unit key.
-                const explicitRuns = runs
-                  .filter(
-                    (run) =>
-                      run.status === 'interrupted' &&
-                      run.session === sessionId &&
-                      run.context.name === change &&
-                      run.context.explicitReview === true &&
-                      run.context.explicitReviewConsumed !== true,
+            }
+            if (active !== undefined) due = due.filter((row) => active.has(row.change))
+            dueReviewsByWorkspace.set(workspace, due)
+            persistDueReviews(workspace)
+            for (const row of completionDue) {
+              recordDueReview(workspace, {
+                session: sessionId,
+                change: row.change,
+                definition: row.definition.id,
+                unit: 'integration',
+                title: row.definition.name,
+                ...(row.digest === undefined ? {} : { digest: row.digest }),
+                ...(row.conflictAt === undefined ? {} : { conflictAt: row.conflictAt }),
+                command: reviewStartCommand(row.change, row.definition.id),
+              })
+            }
+            const taskReview = definitions.find((entry) => entry.id === 'task-review')
+            if (taskReview === undefined) return
+            const taskReviewStep = taskReview.steps.find((entry) => entry.executor === 'review')
+            if (taskReviewStep === undefined) return
+            const settledUnitOf = taskUnitSettlementOf(workspace, taskReview, taskReviewStep)
+            const taskIdsOf = (values: Readonly<Record<string, unknown>>): string[] =>
+              Array.isArray(values.taskIds)
+                ? values.taskIds.filter((id): id is string => typeof id === 'string')
+                : typeof values.taskId === 'string'
+                  ? [values.taskId]
+                  : []
+            // Only an admitted reviewer (or this host's just-resumed run) covers a
+            // unit: a stored running/blocked run with no executor and an
+            // interrupted run never suppress the unit's start.
+            const liveRuns = (change: string): WorkflowRun[] =>
+              runs.filter((run) => {
+                if (run.definition.id !== 'task-review') return false
+                if (run.context.name !== change) return false
+                if (run.status !== 'running' && run.status !== 'blocked') return false
+                if (!reviewStepPending(run, taskReview)) return false
+                if (reviewLive(run) || reviewStarting.has(run.id)) return true
+                const key = reviewKeyOfContext(taskReviewStep, run.context)
+                return (
+                  key !== undefined &&
+                  // Only the owner's close may treat its resumed run as covered:
+                  // another session's close must not dispatch that run.
+                  run.session === sessionId &&
+                  resumedReviewUnits.get(`${workspace}\u0000${run.definition.id}\u0000${key}`) ===
+                    run.id
+                )
+              })
+            const dispatched: WorkflowRun[] = []
+            const event: DefinitionEvent = {
+              kind: 'turn.stopping',
+              subject: 'turn-close',
+              session: sessionId,
+              turn: payload.turn,
+            }
+            const recordStarted = (
+              started: Extract<ReviewStartResult, { kind: 'started' }>,
+            ): void => {
+              dispatched.push(started.run)
+              dispatchStarting.add(started.run.id)
+              reviewStarting.set(started.run.id, started.run)
+              if (started.resumed) {
+                resumeGenerationOverrides.set(started.run.id, started.generation)
+              }
+            }
+            const createRunFor =
+              (definition: Definition) =>
+              async (
+                context: Readonly<Record<string, unknown>>,
+                cancelled?: () => boolean,
+              ): Promise<WorkflowRun> => {
+                const outcome = await startDefinitionRun(
+                  workspace,
+                  definition,
+                  event,
+                  false,
+                  context,
+                  cancelled,
+                )
+                if (!outcome.ok || outcome.runId === undefined) {
+                  throw new Error(outcome.reason ?? 'the review run was not started')
+                }
+                const created = await readAuthenticatedRun(workspace, outcome.runId, auth)
+                if (created === undefined) {
+                  throw new Error(
+                    `run "${outcome.runId}" could not be authenticated after it started`,
                   )
-                  .sort(
-                    (left, right) =>
-                      right.createdAt - left.createdAt || right.id.localeCompare(left.id),
-                  )
-                const handledExplicitKeys = new Set<string>()
-                for (const explicit of explicitRuns) {
-                  if (stopped()) return
-                  const definition = definitions.find(
-                    (entry) => entry.id === explicit.definition.id,
-                  )
-                  const reviewStep = definition?.steps.find((step) => step.executor === 'review')
-                  if (definition === undefined || reviewStep === undefined) continue
-                  const key = reviewKeyOfContext(reviewStep, explicit.context)
-                  if (key === undefined) continue
-                  const handledKey = `${definition.id}:${key}`
-                  if (handledExplicitKeys.has(handledKey)) continue
-                  // The full matcher runs before the unit is marked handled: a
-                  // newest interrupted run with a stale key or definition version
-                  // must not displace an older eligible explicit retry.
-                  const recordId =
-                    typeof explicit.context.taskId === 'string'
-                      ? explicit.context.taskId
-                      : undefined
-                  const publishedRunId = await publishedReviewRunId(
-                    workspace,
-                    definition,
-                    reviewStep,
+                }
+                return created
+              }
+            const dispatchOutcome = async (
+              started: ReviewStartResult,
+            ): Promise<'started' | 'covered' | 'skipped' | 'stopped' | 'failed' | 'overflow'> => {
+              if (started.kind === 'started') {
+                recordStarted(started)
+                return 'started'
+              }
+              if (started.kind === 'live') return 'covered'
+              if (started.kind === 'skipped') return 'skipped'
+              if (started.kind === 'stopped') return 'stopped'
+              if (started.kind === 'overflow') return 'overflow'
+              if (started.kind === 'refused' || started.kind === 'failed') {
+                dispatchFailure ??= started.reason
+                return 'failed'
+              }
+              return 'covered'
+            }
+            /**
+             * The rows one uncovered lane unit reports: its label matches the
+             * live row's (section title or resolved task text) and its command
+             * names the section or task selector the close gate's steer uses. An
+             * oversized section dispatches per task, so its due row names that task.
+             */
+            const dueRowsOf = (
+              change: string,
+              unit: ReviewUnit,
+              sectionRun: boolean,
+            ): ReviewDueEntry[] => {
+              const row = {
+                session: sessionId,
+                change,
+                definition: taskReview.id,
+                unit: 'tasks' as const,
+                sessions: [sessionId],
+                // A new or expanded obligation is observed now; an unchanged
+                // one keeps its first observation in `retainDueReview`.
+                since: new Date(journal.time()).toISOString(),
+              }
+              // An oversized section — or one whose explicit command cannot fit
+              // while its automatic run can — dispatches per task: one due row
+              // per missing task with its own selector, never the rejected
+              // section command or only the first task.
+              if (
+                unit.section !== undefined &&
+                (!sectionRun || !sectionCommandFits(change, unit))
+              ) {
+                return unit.missing.map((task) => ({
+                  ...row,
+                  unitKey: `task:${task.id}`,
+                  label: `${task.number} ${task.text}`,
+                  title: taskReview.name,
+                  covered: [task.id],
+                  command: reviewStartCommand(
                     change,
-                    recordId,
-                  )
-                  const matched = resumeCandidateFor({
-                    runs: explicitRuns,
-                    definition,
-                    definitionVersion: definition.version,
-                    session: sessionId,
-                    step: reviewStep,
-                    reviewKey: key,
-                    ...(publishedRunId === undefined ? {} : { publishedRunId }),
-                    targetId: explicit.id,
-                    ...(reviewStep.review?.phase === 'integration'
-                      ? {
-                          enforceConflict: true,
-                          ...(await currentConflictAt(workspace, change).then((conflictAt) =>
-                            conflictAt === undefined ? {} : { conflictAt },
-                          )),
-                        }
+                    taskReview.id,
+                    `task: ${JSON.stringify(task.id)}`,
+                  ),
+                }))
+              }
+              const section = sectionRun ? unit.section : undefined
+              const task = section === undefined ? unit.missing[0] : undefined
+              if (task === undefined && unit.section === undefined) return []
+              return [
+                {
+                  ...row,
+                  ...(section === undefined
+                    ? { unitKey: `task:${String(task?.id)}` }
+                    : { unitKey: `section:${sectionRecordId(section.key)}` }),
+                  ...(section !== undefined
+                    ? { label: section.title }
+                    : task !== undefined
+                      ? { label: `${task.number} ${task.text}` }
                       : {}),
-                  })
-                  if (matched === undefined) continue
-                  handledExplicitKeys.add(handledKey)
-                  const started = await startOrResumeReview({
+                  title: taskReview.name,
+                  covered:
+                    section === undefined
+                      ? task === undefined
+                        ? []
+                        : [task.id]
+                      : unit.covered.map((entry) => entry.id),
+                  command: reviewStartCommand(
+                    change,
+                    taskReview.id,
+                    section === undefined
+                      ? `task: ${JSON.stringify(String(task?.id))}`
+                      : `section: ${JSON.stringify(sectionSelector(section.key))}`,
+                  ),
+                },
+              ]
+            }
+            for (const change of dispatchChanges) {
+              // Task identity hashes only the text, so a sibling section of this
+              // change that shares the text must not start a second run. Coverage
+              // is per change: two changes with the same task text review apart.
+              const startedCovered = new Set<string>()
+              if (stopped()) return
+              // An unconsumed explicit retry is resumed before an older verdict
+              // suppresses its unit: a matching PASS settles it with zero
+              // activations, an older FINDINGS or terminal ERROR resumes it once.
+              // Discovery is newest-first and applies the same key/version check
+              // as the authenticated read; a section or a whole-scope round uses
+              // one call per stable unit key.
+              const explicitRuns = runs
+                .filter(
+                  (run) =>
+                    run.status === 'interrupted' &&
+                    run.session === sessionId &&
+                    run.context.name === change &&
+                    run.context.explicitReview === true &&
+                    run.context.explicitReviewConsumed !== true,
+                )
+                .sort(
+                  (left, right) =>
+                    right.createdAt - left.createdAt || right.id.localeCompare(left.id),
+                )
+              const handledExplicitKeys = new Set<string>()
+              for (const explicit of explicitRuns) {
+                if (stopped()) return
+                const definition = definitions.find((entry) => entry.id === explicit.definition.id)
+                const reviewStep = definition?.steps.find((step) => step.executor === 'review')
+                if (definition === undefined || reviewStep === undefined) continue
+                const key = reviewKeyOfContext(reviewStep, explicit.context)
+                if (key === undefined) continue
+                const handledKey = `${definition.id}:${key}`
+                if (handledExplicitKeys.has(handledKey)) continue
+                // The full matcher runs before the unit is marked handled: a
+                // newest interrupted run with a stale key or definition version
+                // must not displace an older eligible explicit retry.
+                const recordId =
+                  typeof explicit.context.taskId === 'string' ? explicit.context.taskId : undefined
+                const publishedRunId = await publishedReviewRunId(
+                  workspace,
+                  definition,
+                  reviewStep,
+                  change,
+                  recordId,
+                )
+                const matched = resumeCandidateFor({
+                  runs: explicitRuns,
+                  definition,
+                  definitionVersion: definition.version,
+                  session: sessionId,
+                  step: reviewStep,
+                  reviewKey: key,
+                  ...(publishedRunId === undefined ? {} : { publishedRunId }),
+                  targetId: explicit.id,
+                  ...(reviewStep.review?.phase === 'integration'
+                    ? {
+                        enforceConflict: true,
+                        ...(await currentConflictAt(workspace, change).then((conflictAt) =>
+                          conflictAt === undefined ? {} : { conflictAt },
+                        )),
+                      }
+                    : {}),
+                })
+                if (matched === undefined) continue
+                handledExplicitKeys.add(handledKey)
+                const started = await startOrResumeReview({
+                  workspace,
+                  sessionId,
+                  auth,
+                  definition,
+                  step: reviewStep,
+                  context: explicit.context,
+                  explicit: true,
+                  requestedAt: turnRequestedAt,
+                  targetId: explicit.id,
+                  signal: stopSignal,
+                  runs,
+                  historyComplete: true,
+                  create: createRunFor(definition),
+                })
+                const outcome = await dispatchOutcome(started)
+                if (outcome === 'stopped') return
+                if (started.kind === 'started' || started.kind === 'live') {
+                  // Populate from the returned run's refreshed coverage: a moved
+                  // task must not suppress its new section on this same close.
+                  for (const id of coveredIdsOf(started.run.context)) startedCovered.add(id)
+                }
+              }
+              const evaluated = await reviewUnits(workspace, change, settledUnitOf)
+              if (evaluated === undefined) {
+                // A failed evaluation keeps the previous rows: the panel and
+                // the close refusal still name the known obligations.
+                continue
+              }
+              const units = evaluated
+              const dueRows: ReviewDueEntry[] = []
+              for (const unit of units) {
+                if (stopped()) return
+                // A unit its own stored verdict settles starts no reviewer; the
+                // close surface names it instead.
+                if (unit.settled !== undefined) continue
+                if (unit.covered.some((task) => startedCovered.has(task.id))) continue
+                // A normal section identity dispatches one run over every checked
+                // task, so it is covered only by a single run naming all of them —
+                // the same predicate the close uses. The oversized fallback and
+                // per-task units dispatch the missing tasks alone; their union
+                // over those ids is coverage.
+                const openLiveRuns = liveRuns(change)
+                const liveIds = new Set(openLiveRuns.flatMap((run) => taskIdsOf(run.context)))
+                const identity = sectionUnitIdentity(change, unit)
+                const covered =
+                  identity !== undefined
+                    ? openLiveRuns.some((run) => {
+                        const ids = new Set(taskIdsOf(run.context))
+                        const wanted = new Set(unit.covered.map((task) => task.id))
+                        // A section is covered only at its current checked set:
+                        // a run of A and B never covers the shrunk section [A].
+                        return ids.size === wanted.size && [...wanted].every((id) => ids.has(id))
+                      })
+                    : unit.missing.every((task) => liveIds.has(task.id))
+                if (covered) continue
+                dueRows.push(...dueRowsOf(change, unit, identity !== undefined))
+                const contexts: Readonly<Record<string, unknown>>[] =
+                  identity === undefined
+                    ? unit.missing.map((task) => ({ name: change, taskId: task.id }))
+                    : [identity]
+                // A section that grew over the context limit while the start
+                // waited falls back to the refreshed section's missing tasks,
+                // including one checked during the wait.
+                const refreshedMissingOf = async (
+                  sectionKey: string | undefined,
+                  fallback: readonly { readonly id: string }[],
+                ): Promise<readonly { readonly id: string }[]> => {
+                  if (sectionKey === undefined) return fallback
+                  const refreshed = await reviewUnits(workspace, change, settledUnitOf)
+                  return (
+                    refreshed?.find((entry) => entry.section?.key === sectionKey)?.missing ??
+                    fallback
+                  )
+                }
+                const recordStartedCoverage = (result: ReviewStartResult): void => {
+                  if (result.kind !== 'started' && result.kind !== 'live') return
+                  for (const id of taskIdsOf(result.run.context)) startedCovered.add(id)
+                }
+                for (const context of contexts) {
+                  if (stopped()) return
+                  const outcome = await startOrResumeReview({
                     workspace,
                     sessionId,
                     auth,
-                    definition,
-                    step: reviewStep,
-                    context: explicit.context,
-                    explicit: true,
+                    definition: taskReview,
+                    step: taskReviewStep,
+                    context,
+                    explicit: false,
                     requestedAt: turnRequestedAt,
-                    targetId: explicit.id,
                     signal: stopSignal,
                     runs,
                     historyComplete: true,
-                    create: createRunFor(definition),
+                    create: createRunFor(taskReview),
                   })
-                  const outcome = await dispatchOutcome(started)
-                  if (outcome === 'stopped') return
-                  if (started.kind === 'started' || started.kind === 'live') {
-                    // Populate from the returned run's refreshed coverage: a moved
-                    // task must not suppress its new section on this same close.
-                    for (const id of coveredIdsOf(started.run.context)) startedCovered.add(id)
-                  }
-                }
-                const evaluated = await reviewUnits(workspace, change, settledUnitOf)
-                if (evaluated === undefined) {
-                  // A failed evaluation keeps the previous rows: the panel and
-                  // the close refusal still name the known obligations.
-                  continue
-                }
-                const units = evaluated
-                const dueRows: ReviewDueEntry[] = []
-                for (const unit of units) {
-                  if (stopped()) return
-                  // A unit its own stored verdict settles starts no reviewer; the
-                  // close surface names it instead.
-                  if (unit.settled !== undefined) continue
-                  if (unit.covered.some((task) => startedCovered.has(task.id))) continue
-                  // A normal section identity dispatches one run over every checked
-                  // task, so it is covered only by a single run naming all of them —
-                  // the same predicate the close uses. The oversized fallback and
-                  // per-task units dispatch the missing tasks alone; their union
-                  // over those ids is coverage.
-                  const openLiveRuns = liveRuns(change)
-                  const liveIds = new Set(openLiveRuns.flatMap((run) => taskIdsOf(run.context)))
-                  const identity = sectionUnitIdentity(change, unit)
-                  const covered =
-                    identity !== undefined
-                      ? openLiveRuns.some((run) => {
-                          const ids = new Set(taskIdsOf(run.context))
-                          const wanted = new Set(unit.covered.map((task) => task.id))
-                          // A section is covered only at its current checked set:
-                          // a run of A and B never covers the shrunk section [A].
-                          return ids.size === wanted.size && [...wanted].every((id) => ids.has(id))
-                        })
-                      : unit.missing.every((task) => liveIds.has(task.id))
-                  if (covered) continue
-                  dueRows.push(...dueRowsOf(change, unit, identity !== undefined))
-                  const contexts: Readonly<Record<string, unknown>>[] =
-                    identity === undefined
-                      ? unit.missing.map((task) => ({ name: change, taskId: task.id }))
-                      : [identity]
-                  // A section that grew over the context limit while the start
-                  // waited falls back to the refreshed section's missing tasks,
-                  // including one checked during the wait.
-                  const refreshedMissingOf = async (
-                    sectionKey: string | undefined,
-                    fallback: readonly { readonly id: string }[],
-                  ): Promise<readonly { readonly id: string }[]> => {
-                    if (sectionKey === undefined) return fallback
-                    const refreshed = await reviewUnits(workspace, change, settledUnitOf)
-                    return (
-                      refreshed?.find((entry) => entry.section?.key === sectionKey)?.missing ??
-                      fallback
-                    )
-                  }
-                  const recordStartedCoverage = (result: ReviewStartResult): void => {
-                    if (result.kind !== 'started' && result.kind !== 'live') return
-                    for (const id of taskIdsOf(result.run.context)) startedCovered.add(id)
-                  }
-                  for (const context of contexts) {
-                    if (stopped()) return
-                    const outcome = await startOrResumeReview({
-                      workspace,
-                      sessionId,
-                      auth,
-                      definition: taskReview,
-                      step: taskReviewStep,
-                      context,
-                      explicit: false,
-                      requestedAt: turnRequestedAt,
-                      signal: stopSignal,
-                      runs,
-                      historyComplete: true,
-                      create: createRunFor(taskReview),
-                    })
-                    const handled = await dispatchOutcome(outcome)
-                    if (handled === 'stopped') return
-                    if (handled === 'skipped') {
-                      // A section whose explicit command cannot fit is refused
-                      // per task, so its skip must cover those task keys.
-                      if (
-                        unit.section !== undefined &&
-                        (identity === undefined || !sectionCommandFits(change, unit))
-                      ) {
-                        for (const task of unit.missing) {
-                          skippedDueUnits.add(`${change}\u0000task:${task.id}`)
-                        }
-                      } else {
-                        skippedDueUnits.add(dueUnitKey(change, unit))
+                  const handled = await dispatchOutcome(outcome)
+                  if (handled === 'stopped') return
+                  if (handled === 'skipped') {
+                    // A section whose explicit command cannot fit is refused
+                    // per task, so its skip must cover those task keys.
+                    if (
+                      unit.section !== undefined &&
+                      (identity === undefined || !sectionCommandFits(change, unit))
+                    ) {
+                      for (const task of unit.missing) {
+                        skippedDueUnits.add(`${change}\u0000task:${task.id}`)
                       }
-                    }
-                    recordStartedCoverage(outcome)
-                    if (handled === 'overflow') {
-                      // Review the refreshed missing tasks individually, never a
-                      // task the refreshed plan dropped.
-                      for (const task of await refreshedMissingOf(
-                        unit.section?.key,
-                        unit.missing,
-                      )) {
-                        const sub = await startOrResumeReview({
-                          workspace,
-                          sessionId,
-                          auth,
-                          definition: taskReview,
-                          step: taskReviewStep,
-                          context: { name: change, taskId: task.id },
-                          explicit: false,
-                          requestedAt: turnRequestedAt,
-                          signal: stopSignal,
-                          runs,
-                          historyComplete: true,
-                          create: createRunFor(taskReview),
-                        })
-                        const subHandled = await dispatchOutcome(sub)
-                        if (subHandled === 'stopped') return
-                        if (subHandled === 'skipped') {
-                          skippedDueUnits.add(`${change}\u0000task:${task.id}`)
-                        }
-                        recordStartedCoverage(sub)
-                      }
-                      break
+                    } else {
+                      skippedDueUnits.add(dueUnitKey(change, unit))
                     }
                   }
+                  recordStartedCoverage(outcome)
+                  if (handled === 'overflow') {
+                    // Review the refreshed missing tasks individually, never a
+                    // task the refreshed plan dropped.
+                    for (const task of await refreshedMissingOf(unit.section?.key, unit.missing)) {
+                      const sub = await startOrResumeReview({
+                        workspace,
+                        sessionId,
+                        auth,
+                        definition: taskReview,
+                        step: taskReviewStep,
+                        context: { name: change, taskId: task.id },
+                        explicit: false,
+                        requestedAt: turnRequestedAt,
+                        signal: stopSignal,
+                        runs,
+                        historyComplete: true,
+                        create: createRunFor(taskReview),
+                      })
+                      const subHandled = await dispatchOutcome(sub)
+                      if (subHandled === 'stopped') return
+                      if (subHandled === 'skipped') {
+                        skippedDueUnits.add(`${change}\u0000task:${task.id}`)
+                      }
+                      recordStartedCoverage(sub)
+                    }
+                    break
+                  }
                 }
-                // Reconcile this change's task rows from the completed
-                // evaluation: the result replaces them, an empty result clears
-                // them, and a still-due unit keeps its observation and sessions.
-                dueReviewsByWorkspace.set(
-                  workspace,
-                  reconcileDueReviews(
-                    dueReviewsByWorkspace.get(workspace) ?? [],
-                    change,
-                    taskReview.id,
-                    'tasks',
-                    dueRows,
-                    new Date(journal.time()).toISOString(),
-                  ),
-                )
-                persistDueReviews(workspace)
               }
-              if (dispatched.length === 0 || stopped()) return
-              // The gate's own decision and steer read the same run list; the new
-              // units must be advanced by this close, not only by the next one. A
-              // resumed or settled-from-record run replaces its stale snapshot entry.
-              for (const run of dispatched) {
-                const index = runs.findIndex((entry) => entry.id === run.id)
-                if (index === -1) runs.push(run)
-                else runs.splice(index, 1, run)
-                ordered.push(run)
-              }
-            } finally {
-              await releaseAdmission()
+              // Reconcile this change's task rows from the completed
+              // evaluation: the result replaces them, an empty result clears
+              // them, and a still-due unit keeps its observation and sessions.
+              dueReviewsByWorkspace.set(
+                workspace,
+                reconcileDueReviews(
+                  dueReviewsByWorkspace.get(workspace) ?? [],
+                  change,
+                  taskReview.id,
+                  'tasks',
+                  dueRows,
+                  new Date(journal.time()).toISOString(),
+                ),
+              )
+              persistDueReviews(workspace)
             }
-          } catch (error) {
-            // A failed dispatch must not leave an admission hint behind.
-            for (const id of dispatchStarting) reviewStarting.delete(id)
-            dispatchStarting.clear()
-            throw error
+            if (dispatched.length === 0 || stopped()) return
+            // The gate's own decision and steer read the same run list; the new
+            // units must be advanced by this close, not only by the next one. A
+            // resumed or settled-from-record run replaces its stale snapshot entry.
+            for (const run of dispatched) {
+              const index = runs.findIndex((entry) => entry.id === run.id)
+              if (index === -1) runs.push(run)
+              else runs.splice(index, 1, run)
+              ordered.push(run)
+            }
+          } finally {
+            await releaseAdmission()
           }
-        }
-        await dispatchDueUnits()
-        if (stopped()) {
+        } catch (error) {
+          // A failed dispatch must not leave an admission hint behind.
           for (const id of dispatchStarting) reviewStarting.delete(id)
           dispatchStarting.clear()
-          await refreshPromptRuns(workspace)
-          return
+          throw error
         }
-        // The owner's first live event after a reload may be this close: adopt a
-        // stranded host-ended review here, after ordinary same-unit starts had
-        // their precedence in the dispatch above.
-        void adoptInterruptedReviews(
-          workspace,
-          sessionId,
-          payload.agent,
-          payload.turn,
-          turnRequestedAt,
-          stopSignal,
-        ).catch((error: unknown) => publishListenerError(workspace, error))
-        // Advance every run first: an owned tool step (the review start) must
-        // dispatch for every newly checked task before one close is refused.
-        const advanced = new Map<string, WorkflowRun>()
-        const advancedGenerations = new Map<string, number>()
-        const definitionOf = new Map<string, Definition>()
-        // A review run bound to an archived change is neither advanced nor
-        // gated: its artifacts are gone, so an advance would rewrite its history
-        // with a failed attempt and the gate would refuse every close. A missing
-        // change keeps both, so its failure stays visible.
-        const activeChanges = await activeChangeNames(workspace)
-        const archivedChanges = await archivedChangeNames(workspace)
-        const archivedReviewRun = (run: WorkflowRun, definition: Definition): boolean =>
-          definition.steps.some((step) => step.executor === 'review') &&
-          typeof run.context.name === 'string' &&
-          !activeChanges.has(run.context.name) &&
-          archivedChanges.has(run.context.name)
-        // A fresh run's admission hint lives until its advance hands off to the
-        // scheduler (or the run is skipped): clearing it earlier lets a
-        // concurrent start see a persisted run with neither marker nor executor.
-        const dispatchMarkerDone = (runId: string): void => {
-          if (!dispatchStarting.delete(runId)) return
-          reviewStarting.delete(runId)
-        }
-        try {
-          for (const run of ordered) {
-            // A stop after the dispatch must not start or persist another advance.
-            if (stopped()) break
-            const definition = definitions.find((entry) => entry.id === run.definition.id)
-            if (definition === undefined) {
-              dispatchMarkerDone(run.id)
-              continue
-            }
-            const generation =
-              resumeGenerationOverrides.get(run.id) ??
-              runGenerationsAtRead.get(run.id) ??
-              runGeneration(run.id)
-            if (archivedReviewRun(run, definition)) {
-              // The review can never run for an archived change: settle an
-              // unresolved run cancelled once so it stops holding the close (and a
-              // maxRuns slot), and leave a terminal run's history untouched.
-              const unresolved = run.status === 'running' || run.status === 'blocked'
-              const settled = unresolved
-                ? {
-                    ...run,
-                    status: 'cancelled' as const,
-                    updatedAt: journal.time(),
-                    reason: 'the change was archived; the review no longer runs',
-                  }
-                : run
-              if (settled !== run) {
-                await persistRun(
-                  workspace,
-                  settled,
-                  auth,
-                  generation,
-                  sessionGenerationAtRead,
-                  run.updatedAt,
-                  stopped,
-                )
-              }
-              advanced.set(run.id, settled)
-              advancedGenerations.set(run.id, generation)
-              definitionOf.set(run.id, definition)
-              dispatchMarkerDone(run.id)
-              continue
-            }
-            // A retro run must not complete on the record alone: while the host
-            // checkpoint remedy/age rule fails, keep the run open and steer.
-            if (
-              workflowOwnsCheckpoint &&
-              definition.id === 'retro' &&
-              typeof run.context.checkpoint === 'string' &&
-              checkpointTurnOf(run.context.checkpoint) === payload.turn
-            ) {
-              const DEBUG_ISSUE = checkpointGateIssue(
+      }
+      await dispatchDueUnits()
+      if (stopped()) {
+        for (const id of dispatchStarting) reviewStarting.delete(id)
+        dispatchStarting.clear()
+        await refreshPromptRuns(workspace)
+        return
+      }
+      // The owner's first live event after a reload may be this close: adopt a
+      // stranded host-ended review here, after ordinary same-unit starts had
+      // their precedence in the dispatch above.
+      void adoptInterruptedReviews(
+        workspace,
+        sessionId,
+        payload.agent,
+        payload.turn,
+        turnRequestedAt,
+        stopSignal,
+      ).catch((error: unknown) => publishListenerError(workspace, error))
+      // Advance every run first: an owned tool step (the review start) must
+      // dispatch for every newly checked task before one close is refused.
+      const advanced = new Map<string, WorkflowRun>()
+      const advancedGenerations = new Map<string, number>()
+      const definitionOf = new Map<string, Definition>()
+      // A review run bound to an archived change is neither advanced nor
+      // gated: its artifacts are gone, so an advance would rewrite its history
+      // with a failed attempt and the gate would refuse every close. A missing
+      // change keeps both, so its failure stays visible.
+      const activeChanges = await activeChangeNames(workspace)
+      const archivedChanges = await archivedChangeNames(workspace)
+      const archivedReviewRun = (run: WorkflowRun, definition: Definition): boolean =>
+        definition.steps.some((step) => step.executor === 'review') &&
+        typeof run.context.name === 'string' &&
+        !activeChanges.has(run.context.name) &&
+        archivedChanges.has(run.context.name)
+      // A fresh run's admission hint lives until its advance hands off to the
+      // scheduler (or the run is skipped): clearing it earlier lets a
+      // concurrent start see a persisted run with neither marker nor executor.
+      const dispatchMarkerDone = (runId: string): void => {
+        if (!dispatchStarting.delete(runId)) return
+        reviewStarting.delete(runId)
+      }
+      try {
+        for (const run of ordered) {
+          // A stop after the dispatch must not start or persist another advance.
+          if (stopped()) break
+          const definition = definitions.find((entry) => entry.id === run.definition.id)
+          if (definition === undefined) {
+            dispatchMarkerDone(run.id)
+            continue
+          }
+          const generation =
+            resumeGenerationOverrides.get(run.id) ??
+            runGenerationsAtRead.get(run.id) ??
+            runGeneration(run.id)
+          if (archivedReviewRun(run, definition)) {
+            // The review can never run for an archived change: settle an
+            // unresolved run cancelled once so it stops holding the close (and a
+            // maxRuns slot), and leave a terminal run's history untouched.
+            const unresolved = run.status === 'running' || run.status === 'blocked'
+            const settled = unresolved
+              ? {
+                  ...run,
+                  status: 'cancelled' as const,
+                  updatedAt: journal.time(),
+                  reason: 'the change was archived; the review no longer runs',
+                }
+              : run
+            if (settled !== run) {
+              await persistRun(
                 workspace,
-                run.context.checkpoint,
-                checkpointObservations(sessionId),
-                checkpointApplicability.bottleneckAge,
-                await checkpointOptions(payload.turn),
+                settled,
+                auth,
+                generation,
+                sessionGenerationAtRead,
+                run.updatedAt,
+                stopped,
               )
-              if (DEBUG_ISSUE !== undefined) {
-                advanced.set(run.id, run)
-                advancedGenerations.set(run.id, generation)
-                definitionOf.set(run.id, definition)
-                dispatchMarkerDone(run.id)
-                continue
-              }
             }
-            // A terminal task-review run is not advanced again; the gate below
-            // still evaluates its change's completion coverage.
-            if (run.definition.id === 'task-review' && run.status === 'failed') {
+            advanced.set(run.id, settled)
+            advancedGenerations.set(run.id, generation)
+            definitionOf.set(run.id, definition)
+            dispatchMarkerDone(run.id)
+            continue
+          }
+          // A retro run must not complete on the record alone: while the host
+          // checkpoint remedy/age rule fails, keep the run open and steer.
+          if (
+            workflowOwnsCheckpoint &&
+            definition.id === 'retro' &&
+            typeof run.context.checkpoint === 'string' &&
+            checkpointTurnOf(run.context.checkpoint) === payload.turn
+          ) {
+            const DEBUG_ISSUE = checkpointGateIssue(
+              workspace,
+              run.context.checkpoint,
+              checkpointObservations(sessionId),
+              checkpointApplicability.bottleneckAge,
+              await checkpointOptions(payload.turn),
+            )
+            if (DEBUG_ISSUE !== undefined) {
               advanced.set(run.id, run)
               advancedGenerations.set(run.id, generation)
               definitionOf.set(run.id, definition)
               dispatchMarkerDone(run.id)
               continue
             }
-            const current = await advanceRun(
-              workspace,
-              run,
-              definition,
-              payload.agent,
-              auth,
-              legacy.installed,
-              legacy.enabled,
-              payload.turn,
-              generation,
-              sessionGenerationAtRead,
-              stopSignal,
-            )
-            advanced.set(run.id, current)
+          }
+          // A terminal task-review run is not advanced again; the gate below
+          // still evaluates its change's completion coverage.
+          if (run.definition.id === 'task-review' && run.status === 'failed') {
+            advanced.set(run.id, run)
             advancedGenerations.set(run.id, generation)
             definitionOf.set(run.id, definition)
             dispatchMarkerDone(run.id)
-            // A superseded run no longer suppresses a restored identical event;
-            // this pass always visits every run, unlike the gate loop that breaks
-            // at the first refusal.
-            if (current.status === 'cancelled' && (current.reason ?? '').includes('superseded')) {
-              const sessionSeen = seen.get(current.session)
-              const released = new Set<string>(current.triggerKeys ?? [])
-              if (current.dedupeKey !== undefined) released.add(current.dedupeKey)
-              for (const key of released) sessionSeen?.delete(key)
-              // Invalidate the cached checked-task baseline for this change too:
-              // a restore may land before the deletion event flushes.
-              if (typeof current.context.name === 'string') {
-                checkedTasksSeen.set(`${current.session}\u0000${current.context.name}`, new Set())
-              }
-            }
-          }
-        } finally {
-          // A stop, an exception, or a skipped advance leaves no hint behind.
-          for (const id of dispatchStarting) reviewStarting.delete(id)
-          dispatchStarting.clear()
-        }
-        // A review run is owed only by a session that created or modified its
-        // change. The change watcher can only name the session active at
-        // delivery time, so a foreign change's run must never hold this close
-        // (spec: "Session-scoped review triggers", "Foreign session not steered").
-        const involved = (await involvedChangesOf(workspace, sessionId, payload.turn)).changes
-        for (const run of ordered) {
-          if (stopped()) break
-          const current = advanced.get(run.id)
-          const definition = definitionOf.get(run.id)
-          if (current === undefined || definition === undefined) continue
-          // The same archived review run is skipped here as well: the advance
-          // above kept its stored state, and the close owes it nothing.
-          if (archivedReviewRun(current, definition)) continue
-          // A watcher observation can only name the session active at delivery
-          // time, so it never holds this close before the first attributed
-          // write; the owning session's own start does, by trigger provenance.
-          const watcherOnly = current.trigger === 'fs.change' || current.session !== sessionId
-          if (
-            definition.steps.some((step) => step.executor === 'review') &&
-            typeof current.context.name === 'string' &&
-            !involved.has(current.context.name) &&
-            watcherOnly
-          ) {
-            if (owner !== undefined && run.id === owner.id) mainStepOwners.delete(sessionId)
             continue
           }
-          // A prior turn's retro obligation is obsolete: work_checkpoint only
-          // writes the current turn's record, so supersede it (keeping its
-          // violation history) instead of demanding the old record forever.
-          if (
-            current.definition.id === 'retro' &&
-            (current.status === 'running' || current.status === 'blocked') &&
-            typeof current.context.checkpoint === 'string' &&
-            checkpointTurnOf(current.context.checkpoint) !== payload.turn
-          ) {
-            const superseded = {
-              ...current,
-              status: 'cancelled' as const,
-              updatedAt: journal.time(),
-            }
-            await persistRun(
-              workspace,
-              superseded,
-              auth,
-              advancedGenerations.get(current.id),
-              sessionGenerationAtRead,
-              current.updatedAt,
-              stopped,
-            )
-            ordered.splice(ordered.indexOf(run), 1, superseded)
-            continue
-          }
-          const sessionCalls = sessionToolCalls.get(sessionId) ?? []
-          const observations = sessionCalls.map((call) => ({
-            toolName: call.name,
-            arguments: call.arguments,
-            ok: call.ok,
-            ...(call.at === undefined ? {} : { at: call.at }),
-            ...(call.detail === undefined ? {} : { detail: call.detail }),
-            ...(call.seq === undefined ? {} : { seq: call.seq }),
-          }))
-          // The pending task-review runs this close may point at instead of
-          // asking for a new start.
-          // Pending reviews come from every live session's runs, not only this
-          // session's, and only while their review step is still unsettled.
-          // The advanced states from this close's first pass decide whether a
-          // review is still pending; the pre-advance list would present a just
-          // settled ERROR as pending.
-          const currentRuns = runs.map((entry) => advanced.get(entry.id) ?? entry)
-          const currentRunsById = new Map(currentRuns.map((entry) => [entry.id, entry]))
-          // A pending step is live only while the executor holds it, its
-          // admission is in flight, or it waits on a live covering review; a
-          // blocked run with no executor is not coverage and must not make the
-          // waiting close.
-          const reviewOpenRuns = pendingReviewRuns(currentRuns, definitions).filter((entry) => {
-            if (reviewLive(entry)) return true
-            const run = currentRunsById.get(entry.id)
-            return (
-              run !== undefined &&
-              reviewLivenessOf(workspace, run, definitions)?.state === 'waiting'
-            )
-          })
-          // A run containing an owned review step is gated by its due units:
-          // while every due unit has a live review the close waits instead of
-          // refusing, and no refusal budget ever releases it (design D3/D9).
-          const reviewStep = definition.steps.find((step) => step.executor === 'review')
-          const reviewOwned =
-            reviewStep !== undefined &&
-            resolveOwnership(definition, legacy.installed, legacy.enabled).steps.some(
-              (entry) => entry.id === reviewStep.id && entry.ownership === 'own',
-            )
-          // A live successor of the same whole-scope unit covers it, but this run
-          // is never its own successor: a settled step still held by the
-          // scheduler's teardown is not a reason to wait. An in-flight admission
-          // before the scheduler holds it counts as coverage too.
-          const liveUnitRun =
-            reviewStep === undefined || reviewStep.review?.scope === 'task'
-              ? undefined
-              : reviewScheduler?.liveUnit({
-                  workspace,
-                  rule: reviewIdentityOf(definition, reviewStep),
-                  change: String(current.context.name),
-                  phase: reviewPhase(reviewStep.review?.scope ?? 'whole', reviewStep.review?.phase),
-                })
-          const siblingUnitRunId =
-            reviewStep === undefined
-              ? undefined
-              : ((liveUnitRun?.id === current.id ? undefined : liveUnitRun?.id) ??
-                startingReviewUnitId(
-                  workspace,
-                  definition,
-                  reviewStep,
-                  String(current.context.name),
-                  definitions,
-                  current.id,
-                ))
-          // The whole-scope identity is the digest, not the run id: a live run bound
-          // to an older digest cannot cover the current obligation.
-          const closeExpectedDigest =
-            reviewOwned && reviewStep !== undefined && typeof current.context.name === 'string'
-              ? await currentWholeScopeDigest(
-                  workspace,
-                  reviewStep,
-                  String(current.context.name),
-                  reviewTimeoutMs(),
-                ).catch(() => undefined)
-              : undefined
-          const closeLiveDigest = reviewScheduler?.digestFor(current.id)
-          const closeLiveScopeDigest = reviewScheduler?.scopeDigestFor(current.id)
-          const review =
-            reviewOwned && reviewStep !== undefined && typeof current.context.name === 'string'
-              ? await reviewCloseStatus(
-                  workspace,
-                  current.context.name,
-                  definition,
-                  reviewStep,
-                  current,
-                  reviewOpenRuns,
-                  reviewScheduler?.liveRunById(current.id) !== undefined,
-                  closeLiveDigest,
-                  closeLiveScopeDigest,
-                  closeExpectedDigest,
-                  dispatchFailure,
-                  siblingUnitRunId,
-                  siblingUnitRunId === undefined
-                    ? undefined
-                    : reviewScheduler?.digestFor(siblingUnitRunId),
-                  siblingUnitRunId === undefined
-                    ? undefined
-                    : reviewScheduler?.scopeDigestFor(siblingUnitRunId),
-                  reviewTimeoutMs(),
-                )
-              : undefined
-          // A whole-scope unit with no live review is due with no run: report it
-          // with the explicit start, the same remedy the gate refusal names.
-          if (
-            review !== undefined &&
-            review.uncovered.length > 0 &&
-            review.live.length === 0 &&
-            reviewStep !== undefined &&
-            reviewStep.review?.scope !== 'task' &&
-            typeof current.context.name === 'string'
-          ) {
-            const dueChange = current.context.name
-            const scopeDigest = await currentWholeScopeDigest(
-              workspace,
-              reviewStep,
-              dueChange,
-              reviewTimeoutMs(),
-            ).catch(() => undefined)
-            const conflictAt =
-              reviewStep.review?.phase === 'integration'
-                ? await currentConflictAt(workspace, dueChange).catch(() => undefined)
-                : undefined
-            recordDueReview(workspace, {
-              session: current.session,
-              change: dueChange,
-              // The model-startable retry definition is what the refusal names.
-              definition: retryReviewDefinitionId(definition),
-              unit: reviewStep.review?.phase === 'integration' ? 'integration' : 'spec',
-              title:
-                definitions.find((entry) => entry.id === retryReviewDefinitionId(definition))
-                  ?.name ?? definition.name,
-              ...(scopeDigest === undefined ? {} : { digest: scopeDigest }),
-              ...(conflictAt === undefined ? {} : { conflictAt }),
-              command: reviewStartCommand(dueChange, retryReviewDefinitionId(definition)),
-            })
-          }
-          const completion =
-            definition.id === 'task-review' && typeof current.context.name === 'string'
-              ? taskReviewCompletion(workspace, current.context.name, { openRuns: reviewOpenRuns })
-              : undefined
-          // While unchecked tasks remain the completion coverage is deferred, so
-          // the review step's own steer names the selected unit instead.
-          const unitIssue =
-            completion === undefined &&
-            definition.id === 'task-review' &&
-            isOpenRun(current) &&
-            typeof current.context.name === 'string'
-              ? await reviewRunSteer(workspace, current.context.name, current.context, {
-                  openRuns: reviewOpenRuns,
-                  ...(reviewStep === undefined
-                    ? {}
-                    : { settledOf: taskUnitSettlementOf(workspace, definition, reviewStep) }),
-                }).then((text) =>
-                  text === undefined
-                    ? undefined
-                    : { ok: false, text: `rule "task-review": ${text}` },
-                )
-              : undefined
-          const checkpointIssue =
-            definition.id === 'retro' && typeof current.context.checkpoint === 'string'
-              ? checkpointGateIssue(
-                  workspace,
-                  current.context.checkpoint,
-                  observations,
-                  checkpointApplicability.bottleneckAge,
-                  await checkpointOptions(payload.turn),
-                )
-              : undefined
-          const closeContext = {
+          const current = await advanceRun(
             workspace,
-            values: current.context,
-            ...(definition.id === 'verify'
-              ? {
-                  checkCommands: verifySettings.commands,
-                  ...(turnMetrics.get(sessionId)?.lastWriteAt === undefined
-                    ? {}
-                    : {
-                        lastWriteAt: turnMetrics.get(sessionId)?.lastWriteAt,
-                        ...(turnMetrics.get(sessionId)?.lastWritePath === undefined
-                          ? {}
-                          : { lastWritePath: turnMetrics.get(sessionId)?.lastWritePath }),
-                        ...(turnMetrics.get(sessionId)?.lastCheckAt === undefined
-                          ? {}
-                          : { lastCheckAt: turnMetrics.get(sessionId)?.lastCheckAt }),
-                      }),
-                }
-              : {}),
-          }
-          const outcome = evaluateTurnClose({
-            run: current,
+            run,
             definition,
-            agent: {
-              steer: (text: string) => steer(text),
-            },
-            evidenceContext: closeContext,
-            turn: payload.turn,
-            maxBlocks: definition.settings.maxBlocks,
-            delivery: reviewDelivery(definition.settings.maxBlocks),
-            installedLegacy: legacy.installed,
-            enabledLegacy: legacy.enabled,
-            provisionalReviews: await provisionalReviewSteps(current, definition, closeContext),
-            ...(review === undefined ? {} : { review }),
-            ...(completion === undefined && unitIssue === undefined
-              ? {}
-              : { completion: completion ?? unitIssue }),
-            ...(checkpointIssue === undefined ? {} : { checkpointIssue }),
-            onError: (error) => publishListenerError(workspace, error),
-          })
-          if (outcome.run !== current && !stopped()) {
-            // A completed-soft settlement is final: fence its queued or late
-            // reviewer before persisting so no verdict can publish over it.
-            if (isSoftSettled(outcome.run)) {
-              reviewScheduler.fence(run.id)
-              // A fence is final now: drop the cached and retained PASS at the
-              // fence itself, not only when the settlement callback arrives.
-              durableReviews.discard(run.id)
-              // A published terminal ERROR stays observable through the fence.
-              settledReviewsByWorkspace.set(
-                workspace,
-                discardSettledReview(settledReviewsByWorkspace.get(workspace) ?? [], run.id),
-              )
+            payload.agent,
+            auth,
+            legacy.installed,
+            legacy.enabled,
+            payload.turn,
+            generation,
+            sessionGenerationAtRead,
+            stopSignal,
+          )
+          advanced.set(run.id, current)
+          advancedGenerations.set(run.id, generation)
+          definitionOf.set(run.id, definition)
+          dispatchMarkerDone(run.id)
+          // A superseded run no longer suppresses a restored identical event;
+          // this pass always visits every run, unlike the gate loop that breaks
+          // at the first refusal.
+          if (current.status === 'cancelled' && (current.reason ?? '').includes('superseded')) {
+            const sessionSeen = seen.get(current.session)
+            const released = new Set<string>(current.triggerKeys ?? [])
+            if (current.dedupeKey !== undefined) released.add(current.dedupeKey)
+            for (const key of released) sessionSeen?.delete(key)
+            // Invalidate the cached checked-task baseline for this change too:
+            // a restore may land before the deletion event flushes.
+            if (typeof current.context.name === 'string') {
+              checkedTasksSeen.set(`${current.session}\u0000${current.context.name}`, new Set())
             }
-            await persistRun(
-              workspace,
-              outcome.run,
-              auth,
-              advancedGenerations.get(run.id),
-              sessionGenerationAtRead,
-              current.updatedAt,
-              stopped,
-            )
-          }
-          // Keep the session's main-step owner until its step settles; a
-          // second run may take over only after that.
-          if (outcome.kind !== 'allow') {
-            mainStepOwners.set(sessionId, run.id)
-            // A review refusal past the per-turn delivery bound keeps the run
-            // open without holding the turn: submit nothing and keep evaluating
-            // the remaining runs and the post-loop obligations.
-            if (outcome.kind === 'refuse' && !outcome.hold) continue
-            refusedThisClose = true
-            break
-          }
-          if (owner !== undefined && run.id === owner.id) {
-            mainStepOwners.delete(sessionId)
           }
         }
-        // A settled whole-scope non-PASS verdict refuses the close even when this
-        // session owns no review run for it: the unit is still due, and no
-        // reviewer starts until the reviewed digest or coverage moves or a fresh
-        // round is explicitly requested.
-        if (!refusedThisClose && !stopped()) {
-          const ownedReviewStep = (definition: Definition, step: Step): boolean =>
-            resolveOwnership(definition, legacy.installed, legacy.enabled).steps.some(
-              (entry) => entry.id === step.id && entry.ownership === 'own',
-            )
-          for (const definition of definitions) {
-            const settledStep = wholeScopeReviewStepOf(definition)
-            if (settledStep === undefined || !ownedReviewStep(definition, settledStep)) continue
-            const delivery = reviewDelivery(definition.settings.maxBlocks)
-            for (const name of [...involved].sort()) {
-              // Past the per-turn review delivery bound the verdict still keeps
-              // the unit due and the run open, but no further message is sent.
-              if (delivery.remaining() <= 0) break
-              if (!CHANGE_NAME.test(name) || archivedChanges.has(name)) continue
-              const liveUnit = reviewScheduler?.liveUnit({
+      } finally {
+        // A stop, an exception, or a skipped advance leaves no hint behind.
+        for (const id of dispatchStarting) reviewStarting.delete(id)
+        dispatchStarting.clear()
+      }
+      // A review run is owed only by a session that created or modified its
+      // change. The change watcher can only name the session active at
+      // delivery time, so a foreign change's run must never hold this close
+      // (spec: "Session-scoped review triggers", "Foreign session not steered").
+      const involved = (await involvedChangesOf(workspace, sessionId, payload.turn)).changes
+      for (const run of ordered) {
+        if (stopped()) break
+        const current = advanced.get(run.id)
+        const definition = definitionOf.get(run.id)
+        if (current === undefined || definition === undefined) continue
+        // The same archived review run is skipped here as well: the advance
+        // above kept its stored state, and the close owes it nothing.
+        if (archivedReviewRun(current, definition)) continue
+        // A watcher observation can only name the session active at delivery
+        // time, so it never holds this close before the first attributed
+        // write; the owning session's own start does, by trigger provenance.
+        const watcherOnly = current.trigger === 'fs.change' || current.session !== sessionId
+        if (
+          definition.steps.some((step) => step.executor === 'review') &&
+          typeof current.context.name === 'string' &&
+          !involved.has(current.context.name) &&
+          watcherOnly
+        ) {
+          if (owner !== undefined && run.id === owner.id) mainStepOwners.delete(sessionId)
+          continue
+        }
+        // A prior turn's retro obligation is obsolete: work_checkpoint only
+        // writes the current turn's record, so supersede it (keeping its
+        // violation history) instead of demanding the old record forever.
+        if (
+          current.definition.id === 'retro' &&
+          (current.status === 'running' || current.status === 'blocked') &&
+          typeof current.context.checkpoint === 'string' &&
+          checkpointTurnOf(current.context.checkpoint) !== payload.turn
+        ) {
+          const superseded = {
+            ...current,
+            status: 'cancelled' as const,
+            updatedAt: journal.time(),
+          }
+          await persistRun(
+            workspace,
+            superseded,
+            auth,
+            advancedGenerations.get(current.id),
+            sessionGenerationAtRead,
+            current.updatedAt,
+            stopped,
+          )
+          ordered.splice(ordered.indexOf(run), 1, superseded)
+          continue
+        }
+        const sessionCalls = sessionToolCalls.get(sessionId) ?? []
+        const observations = sessionCalls.map((call) => ({
+          toolName: call.name,
+          arguments: call.arguments,
+          ok: call.ok,
+          ...(call.at === undefined ? {} : { at: call.at }),
+          ...(call.detail === undefined ? {} : { detail: call.detail }),
+          ...(call.seq === undefined ? {} : { seq: call.seq }),
+        }))
+        // The pending task-review runs this close may point at instead of
+        // asking for a new start.
+        // Pending reviews come from every live session's runs, not only this
+        // session's, and only while their review step is still unsettled.
+        // The advanced states from this close's first pass decide whether a
+        // review is still pending; the pre-advance list would present a just
+        // settled ERROR as pending.
+        const currentRuns = runs.map((entry) => advanced.get(entry.id) ?? entry)
+        const currentRunsById = new Map(currentRuns.map((entry) => [entry.id, entry]))
+        // A pending step is live only while the executor holds it, its
+        // admission is in flight, or it waits on a live covering review; a
+        // blocked run with no executor is not coverage and must not make the
+        // waiting close.
+        const reviewOpenRuns = pendingReviewRuns(currentRuns, definitions).filter((entry) => {
+          if (reviewLive(entry)) return true
+          const run = currentRunsById.get(entry.id)
+          return (
+            run !== undefined && reviewLivenessOf(workspace, run, definitions)?.state === 'waiting'
+          )
+        })
+        // A run containing an owned review step is gated by its due units:
+        // while every due unit has a live review the close waits instead of
+        // refusing, and no refusal budget ever releases it (design D3/D9).
+        const reviewStep = definition.steps.find((step) => step.executor === 'review')
+        const reviewOwned =
+          reviewStep !== undefined &&
+          resolveOwnership(definition, legacy.installed, legacy.enabled).steps.some(
+            (entry) => entry.id === reviewStep.id && entry.ownership === 'own',
+          )
+        // A live successor of the same whole-scope unit covers it, but this run
+        // is never its own successor: a settled step still held by the
+        // scheduler's teardown is not a reason to wait. An in-flight admission
+        // before the scheduler holds it counts as coverage too.
+        const liveUnitRun =
+          reviewStep === undefined || reviewStep.review?.scope === 'task'
+            ? undefined
+            : reviewScheduler?.liveUnit({
                 workspace,
-                rule: reviewIdentityOf(definition, settledStep),
-                change: name,
-                phase: reviewPhase('whole', settledStep.review?.phase),
+                rule: reviewIdentityOf(definition, reviewStep),
+                change: String(current.context.name),
+                phase: reviewPhase(reviewStep.review?.scope ?? 'whole', reviewStep.review?.phase),
               })
-              // A live run covers this change only at the digest it is bound to:
-              // its ordinary digest or its scoped worktree digest. An older-digest
-              // run leaves the current obligation uncovered; a run with neither
-              // digest keeps the liveness fallback.
-              // The shared-thread lookup deliberately ignores the rule; coverage
-              // must not: the live run has to be this definition's own attempt or
-              // one that writes the same shared record store.
-              const liveOwnsDefinition =
-                liveUnit === undefined ||
-                (() => {
-                  if (liveUnit.definition.id === definition.id) return true
-                  const liveDefinition = definitions.find(
-                    (entry) => entry.id === liveUnit.definition.id,
-                  )
-                  if (liveDefinition === undefined) return false
-                  const liveStep = liveDefinition.steps.find((entry) => entry.executor === 'review')
-                  if (liveStep === undefined) return false
-                  return (
-                    reviewStoreOf(liveDefinition, liveStep) ===
-                    reviewStoreOf(definition, settledStep)
-                  )
-                })()
-              const liveDigest =
-                liveUnit === undefined ? undefined : reviewScheduler?.digestFor(liveUnit.id)
-              const liveScopeDigest =
-                liveUnit === undefined ? undefined : reviewScheduler?.scopeDigestFor(liveUnit.id)
-              const currentDigest =
-                liveUnit === undefined
+        const siblingUnitRunId =
+          reviewStep === undefined
+            ? undefined
+            : ((liveUnitRun?.id === current.id ? undefined : liveUnitRun?.id) ??
+              startingReviewUnitId(
+                workspace,
+                definition,
+                reviewStep,
+                String(current.context.name),
+                definitions,
+                current.id,
+              ))
+        // The whole-scope identity is the digest, not the run id: a live run bound
+        // to an older digest cannot cover the current obligation.
+        const closeExpectedDigest =
+          reviewOwned && reviewStep !== undefined && typeof current.context.name === 'string'
+            ? await currentWholeScopeDigest(
+                workspace,
+                reviewStep,
+                String(current.context.name),
+                reviewTimeoutMs(),
+              ).catch(() => undefined)
+            : undefined
+        const closeLiveDigest = reviewScheduler?.digestFor(current.id)
+        const closeLiveScopeDigest = reviewScheduler?.scopeDigestFor(current.id)
+        const review =
+          reviewOwned && reviewStep !== undefined && typeof current.context.name === 'string'
+            ? await reviewCloseStatus(
+                workspace,
+                current.context.name,
+                definition,
+                reviewStep,
+                current,
+                reviewOpenRuns,
+                reviewScheduler?.liveRunById(current.id) !== undefined,
+                closeLiveDigest,
+                closeLiveScopeDigest,
+                closeExpectedDigest,
+                dispatchFailure,
+                siblingUnitRunId,
+                siblingUnitRunId === undefined
                   ? undefined
-                  : await currentWholeScopeDigest(
-                      workspace,
-                      settledStep,
-                      name,
-                      reviewTimeoutMs(),
-                    ).catch(() => undefined)
-              const liveCoversDigest =
-                liveUnit !== undefined &&
-                liveOwnsDefinition &&
-                (currentDigest === undefined ||
-                  (liveDigest === undefined && liveScopeDigest === undefined) ||
-                  liveDigest === currentDigest ||
-                  liveScopeDigest === currentDigest)
-              const requiredConflict =
-                settledStep.review?.phase === 'integration'
-                  ? await currentConflictAt(workspace, name).catch(() => undefined)
-                  : undefined
-              const liveCoversConflict =
-                settledStep.review?.phase !== 'integration' || liveUnit === undefined
-                  ? true
-                  : (() => {
-                      const conflict = reviewConflictOfRun(liveUnit)
-                      return (
-                        conflict?.baseHead === requiredConflict?.baseHead &&
-                        conflict?.branchHead === requiredConflict?.branchHead
-                      )
-                    })()
-              // An explicit retry preparing its snapshot is a live admission
-              // even before the scheduler holds it: the close waits, not refuses.
+                  : reviewScheduler?.digestFor(siblingUnitRunId),
+                siblingUnitRunId === undefined
+                  ? undefined
+                  : reviewScheduler?.scopeDigestFor(siblingUnitRunId),
+                reviewTimeoutMs(),
+              )
+            : undefined
+        // A whole-scope unit with no live review is due with no run: report it
+        // with the explicit start, the same remedy the gate refusal names.
+        if (
+          review !== undefined &&
+          review.uncovered.length > 0 &&
+          review.live.length === 0 &&
+          reviewStep !== undefined &&
+          reviewStep.review?.scope !== 'task' &&
+          typeof current.context.name === 'string'
+        ) {
+          const dueChange = current.context.name
+          const scopeDigest = await currentWholeScopeDigest(
+            workspace,
+            reviewStep,
+            dueChange,
+            reviewTimeoutMs(),
+          ).catch(() => undefined)
+          const conflictAt =
+            reviewStep.review?.phase === 'integration'
+              ? await currentConflictAt(workspace, dueChange).catch(() => undefined)
+              : undefined
+          recordDueReview(workspace, {
+            session: current.session,
+            change: dueChange,
+            // The model-startable retry definition is what the refusal names.
+            definition: retryReviewDefinitionId(definition),
+            unit: reviewStep.review?.phase === 'integration' ? 'integration' : 'spec',
+            title:
+              definitions.find((entry) => entry.id === retryReviewDefinitionId(definition))?.name ??
+              definition.name,
+            ...(scopeDigest === undefined ? {} : { digest: scopeDigest }),
+            ...(conflictAt === undefined ? {} : { conflictAt }),
+            command: reviewStartCommand(dueChange, retryReviewDefinitionId(definition)),
+          })
+        }
+        const completion =
+          definition.id === 'task-review' && typeof current.context.name === 'string'
+            ? taskReviewCompletion(workspace, current.context.name, { openRuns: reviewOpenRuns })
+            : undefined
+        // While unchecked tasks remain the completion coverage is deferred, so
+        // the review step's own steer names the selected unit instead.
+        const unitIssue =
+          completion === undefined &&
+          definition.id === 'task-review' &&
+          isOpenRun(current) &&
+          typeof current.context.name === 'string'
+            ? await reviewRunSteer(workspace, current.context.name, current.context, {
+                openRuns: reviewOpenRuns,
+                ...(reviewStep === undefined
+                  ? {}
+                  : { settledOf: taskUnitSettlementOf(workspace, definition, reviewStep) }),
+              }).then((text) =>
+                text === undefined ? undefined : { ok: false, text: `rule "task-review": ${text}` },
+              )
+            : undefined
+        const checkpointIssue =
+          definition.id === 'retro' && typeof current.context.checkpoint === 'string'
+            ? checkpointGateIssue(
+                workspace,
+                current.context.checkpoint,
+                observations,
+                checkpointApplicability.bottleneckAge,
+                await checkpointOptions(payload.turn),
+              )
+            : undefined
+        const closeContext = {
+          workspace,
+          values: current.context,
+          ...(definition.id === 'verify'
+            ? {
+                checkCommands: verifySettings.commands,
+                ...(turnMetrics.get(sessionId)?.lastWriteAt === undefined
+                  ? {}
+                  : {
+                      lastWriteAt: turnMetrics.get(sessionId)?.lastWriteAt,
+                      ...(turnMetrics.get(sessionId)?.lastWritePath === undefined
+                        ? {}
+                        : { lastWritePath: turnMetrics.get(sessionId)?.lastWritePath }),
+                      ...(turnMetrics.get(sessionId)?.lastCheckAt === undefined
+                        ? {}
+                        : { lastCheckAt: turnMetrics.get(sessionId)?.lastCheckAt }),
+                    }),
+              }
+            : {}),
+        }
+        const outcome = evaluateTurnClose({
+          run: current,
+          definition,
+          agent: {
+            steer: (text: string) => steer(text),
+          },
+          evidenceContext: closeContext,
+          turn: payload.turn,
+          maxBlocks: definition.settings.maxBlocks,
+          delivery: reviewDelivery(definition.settings.maxBlocks),
+          installedLegacy: legacy.installed,
+          enabledLegacy: legacy.enabled,
+          provisionalReviews: await provisionalReviewSteps(current, definition, closeContext),
+          ...(review === undefined ? {} : { review }),
+          ...(completion === undefined && unitIssue === undefined
+            ? {}
+            : { completion: completion ?? unitIssue }),
+          ...(checkpointIssue === undefined ? {} : { checkpointIssue }),
+          onError: (error) => publishListenerError(workspace, error),
+        })
+        if (outcome.run !== current && !stopped()) {
+          // A completed-soft settlement is final: fence its queued or late
+          // reviewer before persisting so no verdict can publish over it.
+          if (isSoftSettled(outcome.run)) {
+            reviewScheduler.fence(run.id)
+            // A fence is final now: drop the cached and retained PASS at the
+            // fence itself, not only when the settlement callback arrives.
+            durableReviews.discard(run.id)
+            // A published terminal ERROR stays observable through the fence.
+            settledReviewsByWorkspace.set(
+              workspace,
+              discardSettledReview(settledReviewsByWorkspace.get(workspace) ?? [], run.id),
+            )
+          }
+          await persistRun(
+            workspace,
+            outcome.run,
+            auth,
+            advancedGenerations.get(run.id),
+            sessionGenerationAtRead,
+            current.updatedAt,
+            stopped,
+          )
+        }
+        // Keep the session's main-step owner until its step settles; a
+        // second run may take over only after that.
+        if (outcome.kind !== 'allow') {
+          mainStepOwners.set(sessionId, run.id)
+          // A review refusal past the per-turn delivery bound keeps the run
+          // open without holding the turn: submit nothing and keep evaluating
+          // the remaining runs and the post-loop obligations.
+          if (outcome.kind === 'refuse' && !outcome.hold) continue
+          refusedThisClose = true
+          break
+        }
+        if (owner !== undefined && run.id === owner.id) {
+          mainStepOwners.delete(sessionId)
+        }
+      }
+      // A settled whole-scope non-PASS verdict refuses the close even when this
+      // session owns no review run for it: the unit is still due, and no
+      // reviewer starts until the reviewed digest or coverage moves or a fresh
+      // round is explicitly requested.
+      if (!refusedThisClose && !stopped()) {
+        const ownedReviewStep = (definition: Definition, step: Step): boolean =>
+          resolveOwnership(definition, legacy.installed, legacy.enabled).steps.some(
+            (entry) => entry.id === step.id && entry.ownership === 'own',
+          )
+        for (const definition of definitions) {
+          const settledStep = wholeScopeReviewStepOf(definition)
+          if (settledStep === undefined || !ownedReviewStep(definition, settledStep)) continue
+          const delivery = reviewDelivery(definition.settings.maxBlocks)
+          for (const name of [...involved].sort()) {
+            // Past the per-turn review delivery bound the verdict still keeps
+            // the unit due and the run open, but no further message is sent.
+            if (delivery.remaining() <= 0) break
+            if (!CHANGE_NAME.test(name) || archivedChanges.has(name)) continue
+            const liveUnit = reviewScheduler?.liveUnit({
+              workspace,
+              rule: reviewIdentityOf(definition, settledStep),
+              change: name,
+              phase: reviewPhase('whole', settledStep.review?.phase),
+            })
+            // A live run covers this change only at the digest it is bound to:
+            // its ordinary digest or its scoped worktree digest. An older-digest
+            // run leaves the current obligation uncovered; a run with neither
+            // digest keeps the liveness fallback.
+            // The shared-thread lookup deliberately ignores the rule; coverage
+            // must not: the live run has to be this definition's own attempt or
+            // one that writes the same shared record store.
+            const liveOwnsDefinition =
+              liveUnit === undefined ||
+              (() => {
+                if (liveUnit.definition.id === definition.id) return true
+                const liveDefinition = definitions.find(
+                  (entry) => entry.id === liveUnit.definition.id,
+                )
+                if (liveDefinition === undefined) return false
+                const liveStep = liveDefinition.steps.find((entry) => entry.executor === 'review')
+                if (liveStep === undefined) return false
+                return (
+                  reviewStoreOf(liveDefinition, liveStep) === reviewStoreOf(definition, settledStep)
+                )
+              })()
+            const liveDigest =
+              liveUnit === undefined ? undefined : reviewScheduler?.digestFor(liveUnit.id)
+            const liveScopeDigest =
+              liveUnit === undefined ? undefined : reviewScheduler?.scopeDigestFor(liveUnit.id)
+            const currentDigest =
+              liveUnit === undefined
+                ? undefined
+                : await currentWholeScopeDigest(
+                    workspace,
+                    settledStep,
+                    name,
+                    reviewTimeoutMs(),
+                  ).catch(() => undefined)
+            const liveCoversDigest =
+              liveUnit !== undefined &&
+              liveOwnsDefinition &&
+              (currentDigest === undefined ||
+                (liveDigest === undefined && liveScopeDigest === undefined) ||
+                liveDigest === currentDigest ||
+                liveScopeDigest === currentDigest)
+            const requiredConflict =
+              settledStep.review?.phase === 'integration'
+                ? await currentConflictAt(workspace, name).catch(() => undefined)
+                : undefined
+            const liveCoversConflict =
+              settledStep.review?.phase !== 'integration' || liveUnit === undefined
+                ? true
+                : (() => {
+                    const conflict = reviewConflictOfRun(liveUnit)
+                    return (
+                      conflict?.baseHead === requiredConflict?.baseHead &&
+                      conflict?.branchHead === requiredConflict?.branchHead
+                    )
+                  })()
+            // An explicit retry preparing its snapshot is a live admission
+            // even before the scheduler holds it: the close waits, not refuses.
+            if (
+              (liveCoversDigest && liveCoversConflict) ||
+              startingReviewUnitId(workspace, definition, settledStep, name, definitions) !==
+                undefined
+            ) {
+              continue
+            }
+            const settled = await settledWholeScopeOf(
+              workspace,
+              definition,
+              settledStep,
+              name,
+              reviewTimeoutMs(),
+            )
+            if (settled === undefined) {
+              // No current record: steer only a whole-scope unit this turn's
+              // trigger evaluation actually skipped (autostart off), never a
+              // retained panel row and never a failed start, which keeps its
+              // own bounded refusal below.
               if (
-                (liveCoversDigest && liveCoversConflict) ||
-                startingReviewUnitId(workspace, definition, settledStep, name, definitions) !==
-                  undefined
+                !skippedWholeScope.has(
+                  skippedWholeScopeKey(workspace, sessionId, payload.turn, name, definition.id),
+                ) ||
+                dispatchFailure !== undefined
               ) {
                 continue
               }
-              const settled = await settledWholeScopeOf(
-                workspace,
-                definition,
-                settledStep,
-                name,
-                reviewTimeoutMs(),
+              steer(
+                `the close is refused: the ${definition.id} review for "${name}" is due and has not started; start it with ${reviewStartCommand(name, definition.id)}`,
               )
-              if (settled === undefined) {
-                // No current record: steer only a whole-scope unit this turn's
-                // trigger evaluation actually skipped (autostart off), never a
-                // retained panel row and never a failed start, which keeps its
-                // own bounded refusal below.
-                if (
-                  !skippedWholeScope.has(
-                    skippedWholeScopeKey(workspace, sessionId, payload.turn, name, definition.id),
-                  ) ||
-                  dispatchFailure !== undefined
-                ) {
-                  continue
-                }
-                steer(
-                  `the close is refused: the ${definition.id} review for "${name}" is due and has not started; start it with ${reviewStartCommand(name, definition.id)}`,
-                )
-                delivery.spend()
-                refusedThisClose = true
-                break
-              }
-              if (settled.verdict === 'PASS') continue
-              steer(`the close is refused: ${settledWholeScopeText(definition, name, settled)}`)
               delivery.spend()
               refusedThisClose = true
               break
             }
-            if (refusedThisClose) break
+            if (settled.verdict === 'PASS') continue
+            steer(`the close is refused: ${settledWholeScopeText(definition, name, settled)}`)
+            delivery.spend()
+            refusedThisClose = true
+            break
           }
-          // A settled lane unit refuses too: its start is suppressed, so no
-          // local review run exists to surface the verdict through. A unit an
-          // explicit retry already covers stays a silent waiting close.
-          const taskSettlement = definitions.find((entry) => entry.id === 'task-review')
-          const taskSettlementStep = taskSettlement?.steps.find(
-            (entry) => entry.executor === 'review',
-          )
-          if (
-            !refusedThisClose &&
-            taskSettlement !== undefined &&
-            taskSettlementStep !== undefined &&
-            ownedReviewStep(taskSettlement, taskSettlementStep)
-          ) {
-            const settledUnitOf = taskUnitSettlementOf(
-              workspace,
-              taskSettlement,
-              taskSettlementStep,
+          if (refusedThisClose) break
+        }
+        // A settled lane unit refuses too: its start is suppressed, so no
+        // local review run exists to surface the verdict through. A unit an
+        // explicit retry already covers stays a silent waiting close.
+        const taskSettlement = definitions.find((entry) => entry.id === 'task-review')
+        const taskSettlementStep = taskSettlement?.steps.find(
+          (entry) => entry.executor === 'review',
+        )
+        if (
+          !refusedThisClose &&
+          taskSettlement !== undefined &&
+          taskSettlementStep !== undefined &&
+          ownedReviewStep(taskSettlement, taskSettlementStep)
+        ) {
+          const settledUnitOf = taskUnitSettlementOf(workspace, taskSettlement, taskSettlementStep)
+          const rule = reviewerBinding(workspace)?.taskRule
+          const currentRuns = runs.map((entry) => advanced.get(entry.id) ?? entry)
+          const delivery = reviewDelivery(taskSettlement.settings.maxBlocks)
+          const taskOpenRuns: ReviewUnitRun[] = currentRuns
+            .filter(
+              (entry) =>
+                entry.definition.id === 'task-review' &&
+                (reviewLive(entry) ||
+                  reviewLivenessOf(workspace, entry, definitions)?.state === 'waiting'),
             )
-            const rule = reviewerBinding(workspace)?.taskRule
-            const currentRuns = runs.map((entry) => advanced.get(entry.id) ?? entry)
-            const delivery = reviewDelivery(taskSettlement.settings.maxBlocks)
-            const taskOpenRuns: ReviewUnitRun[] = currentRuns
-              .filter(
-                (entry) =>
-                  entry.definition.id === 'task-review' &&
-                  (reviewLive(entry) ||
-                    reviewLivenessOf(workspace, entry, definitions)?.state === 'waiting'),
+            .map((entry) => ({
+              id: entry.id,
+              change: String(entry.context.name ?? ''),
+              context: entry.context,
+            }))
+          for (const name of [...involved].sort()) {
+            if (delivery.remaining() <= 0) break
+            if (!CHANGE_NAME.test(name) || archivedChanges.has(name)) continue
+            // A name the listing no longer holds is retired, not refused.
+            if (closeActiveNames !== undefined && !closeActiveNames.has(name)) continue
+            const evaluated = await reviewUnits(workspace, name, settledUnitOf)
+            if (evaluated === undefined) {
+              const cached = (dueReviewsByWorkspace.get(workspace) ?? []).filter(
+                (row) => row.change === name && row.unit === 'tasks',
               )
-              .map((entry) => ({
-                id: entry.id,
-                change: String(entry.context.name ?? ''),
-                context: entry.context,
-              }))
-            for (const name of [...involved].sort()) {
-              if (delivery.remaining() <= 0) break
-              if (!CHANGE_NAME.test(name) || archivedChanges.has(name)) continue
-              // A name the listing no longer holds is retired, not refused.
-              if (closeActiveNames !== undefined && !closeActiveNames.has(name)) continue
-              const evaluated = await reviewUnits(workspace, name, settledUnitOf)
-              if (evaluated === undefined) {
-                const cached = (dueReviewsByWorkspace.get(workspace) ?? []).filter(
-                  (row) => row.change === name && row.unit === 'tasks',
-                )
-                if (cached.length === 0) continue
-                const labels = cached
-                  .slice(0, 3)
-                  .map((row) => row.label ?? row.unitKey ?? row.definition)
-                  .join('; ')
-                steer(
-                  `the close is refused: the task-review lanes of "${name}" could not be re-evaluated; ${String(cached.length)} due unit(s) remain: ${labels.slice(0, 200)}`,
-                )
-                delivery.spend()
-                refusedThisClose = true
-                break
-              }
-              const units = evaluated
-              // A live or waiting run is a waiting close instead. An unsettled
-              // unit refuses only when this close skipped its automatic start
-              // (autostart off); a failed start keeps its own refusal. An
-              // oversized section has no section identity: refuse per task.
-              let dueUnit: ReviewUnit | undefined
-              for (const entry of units) {
-                const identity = sectionUnitIdentity(name, entry)
-                // The refusal offers a section command only when the explicit
-                // start accepts it; otherwise it expands to the per-task rows.
-                const offered =
-                  entry.section !== undefined &&
-                  identity !== undefined &&
-                  sectionCommandFits(name, entry)
-                if (entry.section !== undefined && !offered) {
-                  for (const task of entry.missing) {
-                    if (!skippedDueUnits.has(`${name}\u0000task:${task.id}`)) continue
-                    const taskUnit: ReviewUnit = { covered: entry.covered, missing: [task] }
-                    if (liveUnitRuns(name, taskUnit, taskOpenRuns, false).length > 0) continue
-                    // The expanded task carries its own settlement, so its
-                    // refusal names the verdict, digest, record, and retry.
-                    const settlement = await settledUnitOf(name, taskUnit)
-                    dueUnit =
-                      settlement === undefined ? taskUnit : { ...taskUnit, settled: settlement }
-                    break
-                  }
-                  if (dueUnit !== undefined) break
-                  continue
-                }
-                if (entry.settled === undefined && !skippedDueUnits.has(dueUnitKey(name, entry))) {
-                  continue
-                }
-                if (liveUnitRuns(name, entry, taskOpenRuns, identity !== undefined).length === 0) {
-                  dueUnit = entry
+              if (cached.length === 0) continue
+              const labels = cached
+                .slice(0, 3)
+                .map((row) => row.label ?? row.unitKey ?? row.definition)
+                .join('; ')
+              steer(
+                `the close is refused: the task-review lanes of "${name}" could not be re-evaluated; ${String(cached.length)} due unit(s) remain: ${labels.slice(0, 200)}`,
+              )
+              delivery.spend()
+              refusedThisClose = true
+              break
+            }
+            const units = evaluated
+            // A live or waiting run is a waiting close instead. An unsettled
+            // unit refuses only when this close skipped its automatic start
+            // (autostart off); a failed start keeps its own refusal. An
+            // oversized section has no section identity: refuse per task.
+            let dueUnit: ReviewUnit | undefined
+            for (const entry of units) {
+              const identity = sectionUnitIdentity(name, entry)
+              // The refusal offers a section command only when the explicit
+              // start accepts it; otherwise it expands to the per-task rows.
+              const offered =
+                entry.section !== undefined &&
+                identity !== undefined &&
+                sectionCommandFits(name, entry)
+              if (entry.section !== undefined && !offered) {
+                for (const task of entry.missing) {
+                  if (!skippedDueUnits.has(`${name}\u0000task:${task.id}`)) continue
+                  const taskUnit: ReviewUnit = { covered: entry.covered, missing: [task] }
+                  if (liveUnitRuns(name, taskUnit, taskOpenRuns, false).length > 0) continue
+                  // The expanded task carries its own settlement, so its
+                  // refusal names the verdict, digest, record, and retry.
+                  const settlement = await settledUnitOf(name, taskUnit)
+                  dueUnit =
+                    settlement === undefined ? taskUnit : { ...taskUnit, settled: settlement }
                   break
                 }
+                if (dueUnit !== undefined) break
+                continue
               }
-              if (dueUnit === undefined) continue
-              steer(
-                `the close is refused: rule "${rule ?? 'task-review'}": ${reviewUnitText(name, dueUnit, { ...(rule === undefined ? {} : { rule }) })}`,
-              )
-              delivery.spend()
-              refusedThisClose = true
-              break
+              if (entry.settled === undefined && !skippedDueUnits.has(dueUnitKey(name, entry))) {
+                continue
+              }
+              if (liveUnitRuns(name, entry, taskOpenRuns, identity !== undefined).length === 0) {
+                dueUnit = entry
+                break
+              }
             }
+            if (dueUnit === undefined) continue
+            steer(
+              `the close is refused: rule "${rule ?? 'task-review'}": ${reviewUnitText(name, dueUnit, { ...(rule === undefined ? {} : { rule }) })}`,
+            )
+            delivery.spend()
+            refusedThisClose = true
+            break
           }
         }
-        // A due unit whose start failed is refused, never released: the next
-        // close retries it and the failure names the cause. It shares the
-        // per-turn review delivery bound and holds the close only when steered.
-        if (!refusedThisClose && !stopped() && dispatchFailure !== undefined) {
-          const delivery = reviewDelivery(
-            definitions.find((entry) => entry.id === 'task-review')?.settings.maxBlocks ?? 3,
+      }
+      // A due unit whose start failed is refused, never released: the next
+      // close retries it and the failure names the cause. It shares the
+      // per-turn review delivery bound and holds the close only when steered.
+      if (!refusedThisClose && !stopped() && dispatchFailure !== undefined) {
+        const delivery = reviewDelivery(
+          definitions.find((entry) => entry.id === 'task-review')?.settings.maxBlocks ?? 3,
+        )
+        if (delivery.remaining() > 0) {
+          steer(
+            `the close is refused: the review run for a due unit could not start: ${dispatchFailure.slice(0, 200)}; the next close retries it`,
           )
-          if (delivery.remaining() > 0) {
-            steer(
-              `the close is refused: the review run for a due unit could not start: ${dispatchFailure.slice(0, 200)}; the next close retries it`,
+          delivery.spend()
+          refusedThisClose = true
+        }
+      }
+      // A completed retro run must not hide a checkpoint that went stale
+      // later in the same turn: re-check the current-turn record on every
+      // close and steer when the obligation reappears.
+      if (!refusedThisClose && workflowOwnsCheckpoint && !stopped()) {
+        const candidate = runs.find(
+          (run) =>
+            run.definition.id === 'retro' &&
+            typeof run.context.checkpoint === 'string' &&
+            checkpointTurnOf(run.context.checkpoint) === payload.turn &&
+            run.session === sessionId,
+        )
+        // Use the post-advance state; a retrospective run cancelled by this
+        // close (or ended by a disposal) must not be revived by this cleanup.
+        const currentRetro =
+          candidate === undefined ? undefined : (advanced.get(candidate.id) ?? candidate)
+        if (
+          currentRetro !== undefined &&
+          currentRetro.status !== 'cancelled' &&
+          currentRetro.status !== 'interrupted' &&
+          currentRetro.status !== 'failed' &&
+          typeof currentRetro.context.checkpoint === 'string'
+        ) {
+          const issue = checkpointGateIssue(
+            workspace,
+            currentRetro.context.checkpoint,
+            checkpointObservations(sessionId),
+            checkpointApplicability.bottleneckAge,
+            await checkpointOptions(payload.turn),
+          )
+          const blocks =
+            currentRetro.turnBlocksTurn === payload.turn ? (currentRetro.turnBlocks ?? 0) : 0
+          const limit = definitions.find((entry) => entry.id === 'retro')?.settings.maxBlocks ?? 3
+          const alreadyUnchecked = (currentRetro.violations ?? []).some(
+            (violation) => violation.reason?.includes('checkpoint freshness refused') === true,
+          )
+          if (issue !== undefined && !alreadyUnchecked && blocks < limit) {
+            await persistRun(
+              workspace,
+              {
+                ...incrementTurnBlocks(currentRetro, journal.time()),
+                turnBlocksTurn: payload.turn,
+              },
+              auth,
+              runGenerationsAtRead.get(currentRetro.id),
+              sessionGenerationAtRead,
+              currentRetro.updatedAt,
+              stopped,
             )
+            steer(issue.text)
+            refusedThisClose = true
+          } else if (issue !== undefined && blocks === limit) {
+            const violated = addViolation(
+              currentRetro,
+              `checkpoint freshness refused ${String(limit)} time(s); the close is allowed once as a VIOLATION`,
+              { at: journal.time() },
+            )
+            await persistRun(
+              workspace,
+              { ...violated, turnBlocksTurn: payload.turn, turnBlocks: limit + 1 },
+              auth,
+              runGenerationsAtRead.get(currentRetro.id),
+              sessionGenerationAtRead,
+              currentRetro.updatedAt,
+              stopped,
+            )
+            steer(`Work checkpoint UNCHECKED: ${issue.text} This is not a pass.`)
+          }
+        }
+      }
+      // The engine-owned work-progress and lane gates share this listener and
+      // the turn-close delivery bound: past it they submit nothing and the
+      // obligation stays due for the next turn, which starts a fresh budget.
+      if (!refusedThisClose && !stopped()) {
+        const delivery = reviewDelivery(
+          definitions.find((entry) => entry.id === 'task-review')?.settings.maxBlocks ?? 3,
+        )
+        if (delivery.remaining() > 0) {
+          const ownedText = await ownedGateRefusal(
+            workspace,
+            sessionId,
+            payload.turn,
+            payload.agent,
+          )
+          if (ownedText !== undefined) {
+            steer(ownedText)
             delivery.spend()
             refusedThisClose = true
           }
         }
-        // A completed retro run must not hide a checkpoint that went stale
-        // later in the same turn: re-check the current-turn record on every
-        // close and steer when the obligation reappears.
-        if (!refusedThisClose && workflowOwnsCheckpoint && !stopped()) {
-          const candidate = runs.find(
-            (run) =>
-              run.definition.id === 'retro' &&
-              typeof run.context.checkpoint === 'string' &&
-              checkpointTurnOf(run.context.checkpoint) === payload.turn &&
-              run.session === sessionId,
-          )
-          // Use the post-advance state; a retrospective run cancelled by this
-          // close (or ended by a disposal) must not be revived by this cleanup.
-          const currentRetro =
-            candidate === undefined ? undefined : (advanced.get(candidate.id) ?? candidate)
+      }
+      await refreshPromptRuns(workspace)
+    } catch (error) {
+      publishListenerError(workspaceFor(services, payload.agent.session), error)
+    }
+  }
+
+  interface PreparedTurnClose {
+    readonly externalRevision: string
+    readonly steers: readonly string[]
+  }
+  const preparedTurnCloses = new Map<string, PreparedTurnClose>()
+  const preparingTurnCloses = new Map<string, string>()
+  const closeExternalRevision = (workspace: string, sessionId: string, turn: number): string => {
+    const calls = sessionToolCalls.get(sessionId) ?? []
+    const metrics = turnMetrics.get(sessionId)
+    const metricTurn = metrics?.turn === turn ? metrics : undefined
+    const ticked =
+      metricTurn === undefined
+        ? ''
+        : [...metricTurn.ticked]
+            .map(([change, ids]) => `${change}:${String(ids.size)}`)
+            .sort()
+            .join(',')
+    const assignments = [...(laneAssignments.get(sessionId) ?? [])]
+      .filter(([, lanes]) => lanes.size > 0)
+      .map(([change, lanes]) => `${change}:${String(lanes.size)}`)
+      .sort()
+      .join(',')
+    return [
+      sessionGeneration(sessionId),
+      calls.length,
+      calls.at(-1)?.seq ?? 0,
+      metrics?.turn ?? -1,
+      metrics?.toolCalls ?? 0,
+      metrics?.written ?? 0,
+      metrics?.workers ?? 0,
+      metrics?.lastWriteAt ?? 0,
+      metrics?.lastCheckAt ?? 0,
+      metricTurn?.lastAskOutcome ?? '',
+      ticked,
+      assignments,
+      sessionShellResults.get(sessionId)?.length ?? 0,
+      turns.get(sessionId) ?? -1,
+      turnSteps.get(sessionId) ?? -1,
+      definitionLoadRevisions.get(workspace) ?? -1,
+      definitionsRegistry.revision,
+    ].join('|')
+  }
+  const deliverTurnCloseSteers = (
+    agent: Agent,
+    stopSignal: AbortSignal | undefined,
+    texts: readonly string[],
+  ): void => {
+    if (texts.length === 0) return
+    const gateMessages = new Set<string>()
+    const revoke = (): void => {
+      for (const id of gateMessages) {
+        try {
+          agent.inbox.remove(id as never)
+        } catch {
+          // A disposed agent owns no inbox any more.
+        }
+      }
+      gateMessages.clear()
+    }
+    stopSignal?.addEventListener('abort', revoke, { once: true })
+    for (const text of texts) {
+      if (stopSignal?.aborted === true || pluginDisposed) break
+      const message = {
+        id: randomUUID(),
+        role: 'user' as const,
+        content: [{ type: 'text', text }],
+        source: { kind: 'workflows-gate' },
+      }
+      agent.steer(message as never)
+      gateMessages.add(message.id)
+    }
+    if (stopSignal?.aborted === true || pluginDisposed) revoke()
+  }
+  listenEngine(() =>
+    ctx.on('agent/turn-stopping', (payload) => {
+      try {
+        if (payload.agent.session.header.origin === 'subagent') return
+        const stopSignal: AbortSignal | undefined = payload.signal
+        const sessionId = String(payload.agent.session.id)
+        const turn = payload.turn
+        const stopKey = `${sessionId}\u0000${String(turn)}`
+        const workspace = workspaceFor(services, payload.agent.session)
+        const markTurnStopped = (): void => {
+          markStopped(stopKey)
+          if (workspace !== undefined) stopManagedExecution(workspace, sessionId)
+        }
+        if (stopSignal?.aborted === true) markTurnStopped()
+        else stopSignal?.addEventListener('abort', markTurnStopped, { once: true })
+        if (stopSignal?.aborted === true) return
+        if (workspace === undefined) return
+        const generation = sessionGeneration(sessionId)
+        const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`
+        const externalRevision = closeExternalRevision(workspace, sessionId, turn)
+        const closeRecord = recordQueues.get(sessionId)
+        submitRuntimeEvent(
+          workspace,
+          'turn/stopping',
+          { turn, generation },
+          { sessionId, turnId: String(turn) },
+        )
+        const prepared = preparedTurnCloses.get(baseKey)
+        if (prepared !== undefined) {
+          preparedTurnCloses.delete(baseKey)
           if (
-            currentRetro !== undefined &&
-            currentRetro.status !== 'cancelled' &&
-            currentRetro.status !== 'interrupted' &&
-            currentRetro.status !== 'failed' &&
-            typeof currentRetro.context.checkpoint === 'string'
+            prepared.externalRevision === externalRevision &&
+            !turnCancelled(sessionId, turn) &&
+            generation === sessionGeneration(sessionId) &&
+            !pluginDisposed
           ) {
-            const issue = checkpointGateIssue(
-              workspace,
-              currentRetro.context.checkpoint,
-              checkpointObservations(sessionId),
-              checkpointApplicability.bottleneckAge,
-              await checkpointOptions(payload.turn),
-            )
-            const blocks =
-              currentRetro.turnBlocksTurn === payload.turn ? (currentRetro.turnBlocks ?? 0) : 0
-            const limit = definitions.find((entry) => entry.id === 'retro')?.settings.maxBlocks ?? 3
-            const alreadyUnchecked = (currentRetro.violations ?? []).some(
-              (violation) => violation.reason?.includes('checkpoint freshness refused') === true,
-            )
-            if (issue !== undefined && !alreadyUnchecked && blocks < limit) {
-              await persistRun(
-                workspace,
-                {
-                  ...incrementTurnBlocks(currentRetro, journal.time()),
-                  turnBlocksTurn: payload.turn,
+            deliverTurnCloseSteers(payload.agent, stopSignal, prepared.steers)
+            return
+          }
+        }
+        if (!preparingTurnCloses.has(baseKey)) {
+          preparingTurnCloses.set(baseKey, externalRevision)
+          backgroundTask(workspace, 'turn-close', async () => {
+            try {
+              const stopped = (): boolean =>
+                pluginDisposed ||
+                stopSignal?.aborted === true ||
+                turnCancelled(sessionId, turn) ||
+                generation !== sessionGeneration(sessionId)
+              if (stopped()) return
+              // The observer's close record creates an observational run this
+              // evaluation advances. Never wait unbounded on its queue: a held
+              // lock or pending observation must not deadlock the preparation.
+              if (closeRecord !== undefined) {
+                await awaitBriefly(
+                  closeRecord.catch(() => undefined),
+                  500,
+                )
+                if (stopped()) return
+              }
+              const collected: string[] = []
+              await evaluateTurnCloseRules(
+                payload,
+                (text) => {
+                  if (!stopped()) collected.push(text)
                 },
-                auth,
-                runGenerationsAtRead.get(currentRetro.id),
-                sessionGenerationAtRead,
-                currentRetro.updatedAt,
-                stopped,
+                generation,
               )
-              steer(issue.text)
-              refusedThisClose = true
-            } else if (issue !== undefined && blocks === limit) {
-              const violated = addViolation(
-                currentRetro,
-                `checkpoint freshness refused ${String(limit)} time(s); the close is allowed once as a VIOLATION`,
-                { at: journal.time() },
-              )
-              await persistRun(
-                workspace,
-                { ...violated, turnBlocksTurn: payload.turn, turnBlocks: limit + 1 },
-                auth,
-                runGenerationsAtRead.get(currentRetro.id),
-                sessionGenerationAtRead,
-                currentRetro.updatedAt,
-                stopped,
-              )
-              steer(`Work checkpoint UNCHECKED: ${issue.text} This is not a pass.`)
+              const finalExternal = closeExternalRevision(workspace, sessionId, turn)
+              if (stopped() || finalExternal !== externalRevision) return
+              if (preparedTurnCloses.size >= 256) {
+                const oldest = preparedTurnCloses.keys().next().value
+                if (oldest !== undefined) preparedTurnCloses.delete(oldest)
+              }
+              preparedTurnCloses.set(baseKey, {
+                externalRevision: finalExternal,
+                steers: collected,
+              })
+            } finally {
+              preparingTurnCloses.delete(baseKey)
             }
-          }
+          })
         }
-        // The engine-owned work-progress and lane gates share this listener and
-        // the turn-close delivery bound: past it they submit nothing and the
-        // obligation stays due for the next turn, which starts a fresh budget.
-        if (!refusedThisClose && !stopped()) {
-          const delivery = reviewDelivery(
-            definitions.find((entry) => entry.id === 'task-review')?.settings.maxBlocks ?? 3,
-          )
-          if (delivery.remaining() > 0) {
-            const ownedText = await ownedGateRefusal(
-              workspace,
-              sessionId,
-              payload.turn,
-              payload.agent,
-            )
-            if (ownedText !== undefined) {
-              steer(ownedText)
-              delivery.spend()
-              refusedThisClose = true
-            }
-          }
-        }
-        await refreshPromptRuns(workspace)
+        deliverTurnCloseSteers(payload.agent, stopSignal, [
+          'workflows state is being prepared; retry close',
+        ])
       } catch (error) {
         publishListenerError(workspaceFor(services, payload.agent.session), error)
       }
