@@ -161,6 +161,18 @@ describe('Workflows handler spans', () => {
     const host = fakeHost(workspace)
     apply(host.ctx as never, {}, observeHost(spans))
     try {
+      // Definition loading is prepared asynchronously; warm the catalog before
+      // asserting exact per-emit span counts.
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const probe = await host.emit(
+          'tools/pre-execute',
+          { agent: host.agent, callId: 'span-probe', name: 'read', arguments: {} },
+          async () => ({ kind: 'continue' }),
+        )
+        if ((probe as { kind?: string }).kind === 'continue') break
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      spans.length = 0
       const next = async (): Promise<unknown> => {
         now += 50
         return { kind: 'continue' }
