@@ -51,6 +51,7 @@ export function parseWorkflowsToolArgs(value) {
         'evidence',
         'task',
         'section',
+        'requestOwnerOverride',
         'status',
         'reason',
         'scope',
@@ -136,6 +137,20 @@ export function parseWorkflowsToolArgs(value) {
     const all = args.all;
     if (all !== undefined && typeof all !== 'boolean')
         fail('all must be a boolean');
+    const requestOwnerOverride = args.requestOwnerOverride;
+    if (requestOwnerOverride !== undefined && typeof requestOwnerOverride !== 'boolean') {
+        fail('requestOwnerOverride must be a boolean');
+    }
+    if (requestOwnerOverride === true) {
+        if (action !== 'start')
+            fail('requestOwnerOverride is available only to the start action');
+        if (all === true)
+            fail('requestOwnerOverride is not available to batch starts');
+        if (definitionId === undefined)
+            fail('requestOwnerOverride needs a review definitionId');
+        if (change === undefined)
+            fail('requestOwnerOverride needs the change it reviews');
+    }
     let scope;
     if (args.scope !== undefined) {
         const raw = objectArgs(args.scope);
@@ -279,6 +294,7 @@ export function parseWorkflowsToolArgs(value) {
         ...(evidence === undefined ? {} : { evidence }),
         ...(task === undefined ? {} : { task }),
         ...(section === undefined ? {} : { section }),
+        ...(requestOwnerOverride === undefined ? {} : { requestOwnerOverride }),
         ...(status === undefined ? {} : { status }),
         ...(reason === undefined ? {} : { reason }),
         ...(scope === undefined ? {} : { scope }),
@@ -338,8 +354,12 @@ function batchLine(text, max = MAX_BATCH_LINE_CHARS) {
  * reason never clips away the definition, the unit, or the outcome.
  */
 function batchUnitLine(entry) {
-    const reason = clipField(entry.reason ?? 'no reason', MAX_BATCH_REASON_CHARS);
-    const tail = entry.outcome === 'refused' ? `: refused (${reason})` : `: ${entry.outcome}`;
+    const reason = clipField(entry.reason ?? 'no reason', entry.outcome === 'suppressed' ? 110 : MAX_BATCH_REASON_CHARS);
+    const tail = entry.outcome === 'refused'
+        ? `: refused (${reason})`
+        : entry.outcome === 'suppressed'
+            ? `: suppressed (${entry.disposition ?? 'blocked'}: ${reason})`
+            : `: ${entry.outcome}`;
     const head = `- ${clipField(entry.change, MAX_BATCH_CHANGE_CHARS)} ${clipField(entry.definition, 24)} ${clipField(entry.unit, MAX_BATCH_UNIT_CHARS)}`;
     return batchLine(`${head}${tail}`);
 }
@@ -363,6 +383,14 @@ async function startDueReviews(host, at) {
     const issued = due.map(async (unit) => {
         if (unit.live === true)
             return { ...fields(unit), outcome: 'live' };
+        if (unit.disposition !== undefined) {
+            return {
+                ...fields(unit),
+                outcome: 'suppressed',
+                disposition: unit.disposition,
+                ...(unit.detail === undefined ? {} : { reason: unit.detail }),
+            };
+        }
         const definition = host.definitions.find((entry) => entry.id === unit.definition);
         if (definition === undefined) {
             return {
@@ -423,8 +451,13 @@ async function startDueReviews(host, at) {
         });
     const started = outcomes.filter((entry) => entry.outcome === 'started').length;
     const live = outcomes.filter((entry) => entry.outcome === 'live').length;
+    const suppressed = outcomes.filter((entry) => entry.outcome === 'suppressed').length;
+    const refused = outcomes.length - started - live - suppressed;
+    const summary = suppressed === 0
+        ? `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(refused)} refused, ${String(live)} already live`
+        : `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(suppressed)} suppressed, ${String(refused)} refused, ${String(live)} already live`;
     const lines = [
-        `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(outcomes.length - started - live)} refused, ${String(live)} already live`,
+        summary,
     ];
     for (const entry of outcomes.slice(0, MAX_BATCH_UNIT_LINES)) {
         lines.push(batchUnitLine(entry));
@@ -501,6 +534,19 @@ export async function executeWorkflowsTool(value, host, requestedAt) {
             if (!definition.settings.allowModelStart) {
                 fail(`definition "${definition.id}" refuses a model start; the user must run /workflows run ${definition.id}`);
             }
+            if (request.requestOwnerOverride === true) {
+                const reviewStep = definition.steps.find((step) => step.executor === 'review');
+                if (reviewStep === undefined) {
+                    fail(`requestOwnerOverride is available only to a review start, not "${definition.id}"`);
+                }
+                const taskScoped = reviewStep.review?.scope === 'task';
+                if (taskScoped && request.task === undefined && request.section === undefined) {
+                    fail('requestOwnerOverride needs one explicit task or section selector for a task-scoped review');
+                }
+                if (!taskScoped && (request.task !== undefined || request.section !== undefined)) {
+                    fail(`definition "${definition.id}" reviews the whole scope; omit task and section`);
+                }
+            }
             const maxRuns = host.maxRuns ?? 20;
             // A review start is bounded by the plan, not by the run history, so it
             // reads no store listing for the generic limit.
@@ -520,7 +566,7 @@ export async function executeWorkflowsTool(value, host, requestedAt) {
                     ...(request.task === undefined ? {} : { task: request.task }),
                     ...(request.section === undefined ? {} : { section: request.section }),
                 };
-            const started = await host.startRun(definition, at, selection);
+            const started = await host.startRun(definition, at, selection, request.requestOwnerOverride === true);
             return `run ${started.run.id} started at step "${started.firstStep}"`;
         }
         case 'resume': {

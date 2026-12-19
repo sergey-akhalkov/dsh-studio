@@ -1498,21 +1498,16 @@ async function settleFromRecord(input, record, recordPath, now) {
     // An ERROR that otherwise matches the step's record contract is provisional
     // turn-close evidence: only a PASS completes the step, so the close stays
     // allowed with the failure visible, approval and completion stay unavailable.
-    // A terminal ERROR has no automatic retry: it names the explicit fresh round.
-    // FINDINGS and a stale or foreign record stay blocked.
+    // A terminal ERROR has no automatic retry and no ordinary fresh-round
+    // remedy: only changed reviewed inputs or a direct owner-authorized exception
+    // makes another round eligible. FINDINGS and a stale or foreign record stay blocked.
     const errorContract = samePublication && record.verdict === 'ERROR' ? errorContractOf(declared) : undefined;
     const provisional = errorContract === undefined ? undefined : await verifyEvidence(errorContract, input.context);
     if (provisional?.ok === true) {
         const detail = record.error ?? (check.ok ? '' : check.failure.detail);
         const failureClass = typeof record.failureClass === 'string' ? ` (${record.failureClass})` : '';
         const reason = isTerminalReviewError(record.failureClass)
-            ? `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic retry starts at this digest: ${detail.slice(0, 160)}; ${reviewFreshRoundCommand({
-                definition: input.definition,
-                run: input.run,
-                change: record.change,
-                ...(record.section === undefined ? {} : { section: record.section }),
-                ...(record.taskId === undefined ? {} : { taskId: record.taskId }),
-            })}`
+            ? `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic retry starts at this digest: ${detail.slice(0, 160)}; an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception`
             : `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and the next close retries the review: ${detail.slice(0, 160)}`;
         return {
             run: withFrozenReviewEvidence(settleStep(input.run, input.step.id, 'failed', {
@@ -1532,7 +1527,7 @@ async function settleFromRecord(input, record, recordPath, now) {
         };
     }
     const reason = record.verdict === 'FINDINGS'
-        ? `the review returned FINDINGS (${String(record.findings.length)} P0/P1)${concentratedClassSuffix(record.findings)}; ${FINDINGS_REPAIR_GUIDANCE}, then re-run the review`
+        ? `the review returned FINDINGS (${String(record.findings.length)} P0/P1)${concentratedClassSuffix(record.findings)}; ${FINDINGS_REPAIR_GUIDANCE}`
         : !check.ok
             ? `the review record at ${recordPath} does not satisfy the step: ${check.failure.detail}`
             : `the verified evidence is not the record this review wrote at ${recordPath}; the step stays open`;
@@ -1563,6 +1558,28 @@ const TERMINAL_ERROR_CLASS = 'invalid-output';
 /** Whether an ERROR record carries the terminal failure class. */
 export function isTerminalReviewError(failureClass) {
     return failureClass === TERMINAL_ERROR_CLASS;
+}
+/**
+ * The single disposition evaluation shared by starts, close, status, recovery,
+ * and readiness. `settled` is the authoritative record already matched to the
+ * unit's current binding and coverage; `approved: false` marks a stored PASS the
+ * evidence contract rejected (for example a missing portable approval), which
+ * stays due instead of suppressing an eligible round.
+ */
+export function reviewDisposition(input) {
+    if (input.live === true)
+        return 'live';
+    const settled = input.settled;
+    if (settled === undefined)
+        return 'due';
+    if (settled.verdict === 'PASS')
+        return input.approved === false ? 'due' : 'approved';
+    if (settled.verdict === 'FINDINGS')
+        return 'needs_repair';
+    if (settled.verdict === 'ERROR') {
+        return isTerminalReviewError(settled.record.failureClass) ? 'review_error' : 'due';
+    }
+    return 'due';
 }
 /**
  * The explicit fresh-round command naming the settled unit, so following it
@@ -1836,8 +1853,9 @@ export async function settleStoredReviewRound(input) {
             evidence,
         }), step.id, settled.record);
     }
-    // The remedy names the settled unit, so following it retries this section or
-    // task instead of the first unapproved unit a bare change start would pick.
+    // A settled FINDINGS or terminal ERROR never offers an ordinary fresh round:
+    // only changed reviewed inputs or a direct owner-authorized exception can
+    // start another round. A nonterminal transport ERROR keeps its retry remedy.
     const freshRound = reviewFreshRoundCommand({
         definition: input.definition,
         run: input.run,
@@ -1845,8 +1863,11 @@ export async function settleStoredReviewRound(input) {
         ...(settled.record.section === undefined ? {} : { section: settled.record.section }),
         ...(settled.record.taskId === undefined ? {} : { taskId: settled.record.taskId }),
     });
-    const remedy = `fix the findings so the reviewed digest moves, or ${freshRound}`;
-    const findingsRemedy = `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`;
+    const terminalError = settled.verdict === 'ERROR' && isTerminalReviewError(settled.record.failureClass);
+    const remedy = terminalError
+        ? 'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception'
+        : `fix the findings so the reviewed digest moves, or ${freshRound}`;
+    const findingsRemedy = `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`;
     if (settled.verdict === 'FINDINGS') {
         const classSummary = concentratedClassSuffix(settled.record.findings);
         // An unchanged record keeps its state, reason, and timestamp even when a
@@ -1892,6 +1913,15 @@ async function writeErrorRecord(input, record, error, failureClass, now) {
     const superseded = await supersededOutcome(input, now);
     if (superseded !== undefined)
         return superseded;
+    if (typeof input.run.context.ownerOverrideGrant === 'string') {
+        // An exceptional owner-authorized round never replaces the prior blocking
+        // verdict with an ERROR record: the failure diagnostic stays on the run.
+        const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${error}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`;
+        return {
+            run: setRunStatus(settleStep(input.run, input.step.id, 'failed', { at: now, reason, failureClass }), 'failed', now, reason),
+            error,
+        };
+    }
     const failed = {
         ...record,
         settledAt: new Date(now).toISOString(),
@@ -2614,6 +2644,8 @@ export async function publishReviewOutcome(input, outcome, now = input.now ?? Da
     }
     if (published.scope === 'task' && published.verdict === 'PASS') {
         // The committed approval is written first; a failed publish publishes no PASS.
+        // In an owner-authorized exceptional round the scheduler rolls partial
+        // approvals back and preserves the prior blocking record instead of ERROR.
         const writePortable = input.writePortable ??
             ((workspace, record) => writePortableApproval(workspace, record, input.cancelled));
         // A section PASS approves every covered checked task: one per-task commit

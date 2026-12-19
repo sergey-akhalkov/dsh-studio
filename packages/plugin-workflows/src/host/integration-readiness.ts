@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { pendingRollbackBlocks } from '../shared/publication-journal.js'
+import { pendingRollbackBlocks } from './publication-journal.js'
 import { CHANGE_NAME } from './command-parse.js'
 import {
   committedChangeSpecDigest,
@@ -536,7 +536,7 @@ export async function evaluateIntegrationReadiness(
         ? `${FINDINGS_REPAIR_GUIDANCE}; re-review the task unit after the reviewed inputs change, then recheck integration readiness`
         : isTerminalReviewError(firstSettled.failureClass)
           ? `an unchanged ordinary task review round is suppressed for terminal ${String(firstSettled.failureClass)}; change the reviewed inputs or obtain a direct owner-authorized exception, then recheck integration readiness`
-          : `fix the task review failure and retry under the existing bounded retry policy, then recheck integration readiness`,
+          : `fix the task review failure and retry the task review under the existing bounded retry policy, then recheck integration readiness`,
     )
   }
   const spec = await specPassDigest(workspace, change)

@@ -1,2 +1,2 @@
 /** Shared lead-facing remedy for a FINDINGS verdict. */
-export const FINDINGS_REPAIR_GUIDANCE = 'fix reproduced P0 blockers and defer P1 observations in local review records';
+export const FINDINGS_REPAIR_GUIDANCE = 'repair reproduced P0 blockers, defer P1 observations in local review records, and re-review after the reviewed inputs change';

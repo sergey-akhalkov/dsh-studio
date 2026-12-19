@@ -1,4 +1,4 @@
-import { pendingRollbackBlocks } from '../shared/publication-journal.js'
+import { pendingRollbackBlocks } from './publication-journal.js'
 import { verifyAdoptionEvidence, verifySpecEligibility, verifyWholeSpecRecord } from './adoption.js'
 import type { Definition } from './definitions.js'
 import { type ArchiveGateDecision, evaluateArchiveGate } from './gates.js'

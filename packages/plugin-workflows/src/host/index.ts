@@ -12,7 +12,7 @@ import type {
 } from '@deepseek-ai/dsh-subagent'
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
-import { readPendingPublications } from '../shared/publication-journal.js'
+import { readPendingPublications } from './publication-journal.js'
 import { AdmissionLockError, acquireFileLock } from './admission-lock.js'
 import { adoptChange } from './adoption.js'
 import { registerWorkflowRoutes } from './api.js'

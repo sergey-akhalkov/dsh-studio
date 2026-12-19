@@ -33,6 +33,11 @@ export interface WorkflowsToolRequest {
     readonly task?: string;
     /** A task-scoped review start's section selector (the tasks.md level-2 key). */
     readonly section?: string;
+    /**
+     * Review start only: ask the owner directly for one exceptional unchanged
+     * round when a current FINDINGS or terminal ERROR settlement would suppress it.
+     */
+    readonly requestOwnerOverride?: boolean;
     readonly status?: ProgressStatus;
     readonly reason?: string;
     /** execution_begin only: the scope proposed for reconciliation with owner intake. */
@@ -98,6 +103,13 @@ export interface DueReviewStart {
     };
     /** A live or waiting review already covers the unit: report it, never start it. */
     readonly live?: boolean;
+    /**
+     * A current blocking settlement suppresses ordinary dispatch: the batch
+     * reports it with its stored disposition and never starts a reviewer.
+     */
+    readonly disposition?: 'needs_repair' | 'review_error';
+    /** Bounded stored-verdict detail (verdict, digest, finding count). */
+    readonly detail?: string;
 }
 export interface WorkflowsToolHost {
     readonly workspace: string;
@@ -121,7 +133,7 @@ export interface WorkflowsToolHost {
         readonly change?: string;
         readonly task?: string;
         readonly section?: string;
-    }): Promise<{
+    }, requestOwnerOverride?: boolean): Promise<{
         readonly run: WorkflowRun;
         readonly firstStep: string;
         readonly reused?: boolean;

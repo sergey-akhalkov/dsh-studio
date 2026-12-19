@@ -1,11 +1,14 @@
 import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { pendingRollbackBlocks } from './publication-journal.js';
 import { CHANGE_NAME } from './command-parse.js';
 import { MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewedDigestError, verifyEvidence, workspaceFilePresence, } from './evidence.js';
 import { automaticMergeOutcome, automaticMergeTree, commitChanges, commitIdentity, defaultGit, firstParentCommits, GitError, isAncestor, readBlob, resolveCommit, treeBlobs, unmergedPaths, } from './git.js';
 import { archivedChangeReadiness, evaluateIntegrationReadiness, } from './integration-readiness.js';
 import { bindingAcceptsProvider, reviewerBinding } from './parity.js';
 import { localRecordError } from './projection.js';
+import { concentratedClassSuffix, isTerminalReviewError } from './review.js';
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 /**
  * The durable merge state and the managed change-merge decision. The state is a
  * workspace-local companion record beside the integration review record: it
@@ -1146,6 +1149,9 @@ export async function authorizeMerge(input) {
     const { workspace, change } = input;
     if (!CHANGE_NAME.test(change))
         return denial(`"${bounded(change)}" is not a valid change name`);
+    const pending = pendingRollbackBlocks(workspace, change);
+    if (!pending.ok)
+        return denial(pending.reason);
     if (input.branch.trim() === '' || input.base.trim() === '') {
         return denial('the source branch and target base must both be named');
     }
@@ -1170,7 +1176,22 @@ export async function authorizeMerge(input) {
     }
     const record = recordRead.record;
     if (record.verdict !== 'PASS') {
-        return denial(`the current integration verdict is ${String(record.verdict)}; run workflows(action: "start", definitionId: "integration-review", change: "${change}")`);
+        const recordPath = `.dsh/workflows/records/${INTEGRATION_RECORD}/${change}/integration.json`;
+        const findings = Array.isArray(record.findings)
+            ? record.findings
+            : [];
+        const digest = typeof record.digest === 'string' ? record.digest : 'unknown';
+        if (record.verdict === 'FINDINGS') {
+            return denial(`the current integration review is settled on FINDINGS (${String(findings.length)} P0/P1) at digest ${digest} (record ${recordPath})${concentratedClassSuffix(findings)}; ${FINDINGS_REPAIR_GUIDANCE}; repair reproduced P0 blockers, defer P1 observations in local review records, and re-review only after the reviewed inputs or conflict coverage change; an unchanged ordinary round is suppressed and the owner exception is a separate host-mediated action`);
+        }
+        if (record.verdict === 'ERROR') {
+            const failureClass = typeof record.failureClass === 'string' ? ` (${record.failureClass})` : '';
+            const detail = typeof record.error === 'string' ? `: ${record.error.slice(0, 160)}` : '';
+            return denial(`the current integration review is settled on ERROR${failureClass} at digest ${digest} (record ${recordPath})${detail}${concentratedClassSuffix(findings)}; ${isTerminalReviewError(record.failureClass)
+                ? 'an unchanged ordinary round is suppressed until the reviewed inputs or conflict coverage change or the owner authorizes an exception'
+                : 'fix the start or transport failure and retry'}`);
+        }
+        return denial(`the current integration verdict is ${String(record.verdict)}; only a current PASS authorizes a managed merge`);
     }
     const binding = integrationBindingError(record, workspace);
     if (binding !== undefined)

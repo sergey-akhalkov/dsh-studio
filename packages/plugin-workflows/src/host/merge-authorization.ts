@@ -1,6 +1,6 @@
 import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { pendingRollbackBlocks } from '../shared/publication-journal.js'
+import { pendingRollbackBlocks } from './publication-journal.js'
 import { CHANGE_NAME } from './command-parse.js'
 import {
   MAX_REVIEW_RECORD_BYTES,

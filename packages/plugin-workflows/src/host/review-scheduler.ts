@@ -11,7 +11,7 @@ import {
   rollbackPendingPublication,
   settlePendingPublication,
   withPendingPublicationJournalLock,
-} from '../shared/publication-journal.js'
+} from './publication-journal.js'
 import { writeAtomic } from './approval-store.js'
 import { type Definition, reviewStoreOf } from './definitions.js'
 import { reviewDigest } from './evidence.js'

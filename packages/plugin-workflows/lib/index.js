@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import z from '@deepseek-ai/schemastery';
+import { readPendingPublications } from './publication-journal.js';
 import { AdmissionLockError, acquireFileLock } from './admission-lock.js';
 import { adoptChange } from './adoption.js';
 import { registerWorkflowRoutes } from './api.js';
@@ -44,7 +45,7 @@ import { issueCompletionReceipt, listReceipts } from './receipts.js';
 import { definitionsRegistry } from './registry.js';
 import { cancelRun, INTERRUPTED_REASON, pendingStep, recoverRuns, resumableStep, resumeRun, } from './resume.js';
 import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf, retiredRootOfChild, } from './retired-roots.js';
-import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, currentReviewUnitDigests, DEFAULT_REVIEW_QUEUE, DEFAULT_REVIEW_TIMEOUT_MS, InputMutationError, isTerminalReviewError, localReviewRecordPath, ProviderStartError, passContractOf, preparedReviewDigest, provisionalReviewSteps, REVIEW_QUEUE_LIMITS, REVIEW_TIMEOUT_LIMITS, readSettledReviewRound, recordReviewFailure, resolveReviewer, resolveReviewers, resolveReviewQueue, resolveReviewTimeoutSource, reviewDigest, reviewFreshRoundCommand, reviewPhase, reviewUnitDigests, reviewUnitKey, sectionReviewDigest, settleDuplicateReviewAttempt, settleStoredReviewRound, TASK_ID_PATTERN, } from './review.js';
+import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, currentReviewUnitDigests, DEFAULT_REVIEW_QUEUE, DEFAULT_REVIEW_TIMEOUT_MS, InputMutationError, isTerminalReviewError, localReviewRecordPath, ProviderStartError, passContractOf, preparedReviewDigest, provisionalReviewSteps, REVIEW_QUEUE_LIMITS, REVIEW_TIMEOUT_LIMITS, readSettledReviewRound, recordReviewFailure, resolveReviewer, resolveReviewers, resolveReviewQueue, resolveReviewTimeoutSource, reviewDigest, reviewDisposition, reviewPhase, reviewUnitDigests, reviewUnitKey, sectionReviewDigest, settleDuplicateReviewAttempt, settleStoredReviewRound, TASK_ID_PATTERN, } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js';
 import { publishedReviewRunId, publishedReviewState, readUnitReviewRecord, recordedReviewIdentity, resumeCandidateFor, resumeCandidateMatches, reviewKeyOfContext, supersedeInterruptedReviews, } from './review-restart.js';
@@ -53,7 +54,7 @@ import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, mergeRe
 import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, assignmentReviewStatus as reviewStatusAssignmentStatus, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
 import { addViolation, clearReviewOutcomePhases, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, sameWorkspace, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
 import { hostSubagentRunner as buildSubagentRunner, capturedAssignmentIdForChild, isContinuableProvider, } from './subagent-adapter.js';
-import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewedUnitCurrent, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
+import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewedUnitCurrent, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelectable, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
 import { executeWorkflowsTool, } from './tools.js';
 import { askResultOutcome, checkpointRequired, classifyIntent, evaluateDefinitions, evaluateDefinitionTrigger, evaluateIntents, forgetSettledTriggerKey, intentDedupeKey, obligationDedupeKey, triggerCapture, triggerEventMatches, } from './triggers.js';
 import { attributedChangeNames, shellWritePaths } from './write-attribution.js';
@@ -786,31 +787,29 @@ export function startingReviewUnitIdOf(entries, workspace, definition, step, cha
     }
     return undefined;
 }
-/** The refusal of a whole-scope unit settled on a non-PASS verdict: verdict, digest, record, remedies. */
+/** The diagnostic of a whole-scope unit settled on a non-PASS verdict: verdict, digest, record, next action. */
 function settledWholeScopeText(definition, change, settled) {
-    const freshRound = `start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`;
-    const remedy = settled.verdict === 'FINDINGS'
-        ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
-        : `fix the findings so the reviewed digest moves, or ${freshRound}`;
+    void change;
     if (settled.verdict === 'FINDINGS') {
-        return `the ${definition.id} review is settled on FINDINGS (${String(settled.record.findings.length)} P0/P1) at digest ${settled.digest} (record ${settled.recordPath})${concentratedClassSuffix(settled.record.findings)}; ${remedy}`;
+        return `the ${definition.id} review is settled on FINDINGS (${String(settled.record.findings.length)} P0/P1) at digest ${settled.digest} (record ${settled.recordPath})${concentratedClassSuffix(settled.record.findings)}; ${FINDINGS_REPAIR_GUIDANCE}`;
     }
     if (settled.verdict === 'ERROR') {
         const failureClass = settled.record.failureClass;
         const detail = settled.record.error === undefined ? '' : `: ${settled.record.error.slice(0, 160)}`;
-        return `the ${definition.id} review is settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} at digest ${settled.digest} (record ${settled.recordPath})${detail}${concentratedClassSuffix(settled.record.findings)}; ${remedy}`;
+        return `the ${definition.id} review is settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} at digest ${settled.digest} (record ${settled.recordPath})${detail}${concentratedClassSuffix(settled.record.findings)}; an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception`;
     }
     return `the ${definition.id} review is settled on PASS at digest ${settled.digest} (record ${settled.recordPath})`;
 }
 /** The `run-suppressed` detail of a settled whole-scope review trigger. */
 function settledWholeScopeSuppression(definition, change, settled) {
+    void change;
     // `digest: <hash>` keeps the journal's credential-shape scanner from reading
     // the verdict line as an HTTP Digest credential and redacting the whole row;
     // "digest <word>" would match it, so the remedy does not repeat that shape.
     const remedy = settled.verdict === 'FINDINGS'
         ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
-        : 'fix the findings and re-review';
-    return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); ${remedy}, or start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`;
+        : 'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception';
+    return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); ${remedy}`;
 }
 /**
  * The stored verdict of one whole-scope unit at its live prepared digest:
@@ -939,7 +938,7 @@ function taskUnitSettlementOf(workspace, definition, step) {
         const recordId = unit.section === undefined ? unit.missing[0]?.id : sectionRecordId(unit.section.key);
         if (recordId === undefined)
             return undefined;
-        const settled = await readSettledReviewRound({
+        let settled = await readSettledReviewRound({
             workspace,
             definition,
             step,
@@ -947,6 +946,26 @@ function taskUnitSettlementOf(workspace, definition, step) {
             recordId,
             ...(unit.section === undefined ? {} : { covered: unit.covered.map((task) => task.id) }),
         });
+        // A single-task section upgraded from a task-scoped record keeps that
+        // record authoritative at its original binding until a section verdict
+        // replaces it, so the close still sees a current FINDINGS or terminal ERROR.
+        let legacyTaskId;
+        if (settled === undefined && unit.section !== undefined && unit.covered.length === 1) {
+            const only = unit.covered[0];
+            if (only !== undefined) {
+                const candidate = await readSettledReviewRound({
+                    workspace,
+                    definition,
+                    step,
+                    change,
+                    recordId: only.id,
+                }).catch(() => undefined);
+                if (candidate !== undefined && candidate.verdict !== 'PASS') {
+                    settled = candidate;
+                    legacyTaskId = only.id;
+                }
+            }
+        }
         if (settled === undefined || settled.verdict === 'PASS')
             return undefined;
         const inputs = await currentInputsOf(change);
@@ -956,7 +975,7 @@ function taskUnitSettlementOf(workspace, definition, step) {
         try {
             const sectionKey = unit.section?.key;
             section =
-                sectionKey === undefined
+                sectionKey === undefined || legacyTaskId !== undefined
                     ? undefined
                     : resolveSectionReview(inputs.plan, {
                         key: sectionKey,
@@ -969,9 +988,11 @@ function taskUnitSettlementOf(workspace, definition, step) {
         }
         const recordScope = typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined;
         if (recordScope !== undefined) {
-            const owned = reviewOwnedPaths(inputs.plan, unit.section === undefined
-                ? { taskId: unit.missing[0]?.id }
-                : { sectionKey: unit.section.key });
+            const owned = reviewOwnedPaths(inputs.plan, legacyTaskId !== undefined
+                ? { taskId: legacyTaskId }
+                : unit.section === undefined
+                    ? { taskId: unit.missing[0]?.id }
+                    : { sectionKey: unit.section.key });
             const scopeTree = await scopedReviewTree(workspace, join(workspace, 'openspec', 'changes', change), owned, defaultGit, AbortSignal.timeout(30_000));
             const scopeDigest = scopeTree === undefined
                 ? undefined
@@ -1003,6 +1024,7 @@ function taskUnitSettlementOf(workspace, definition, step) {
             verdict: settled.verdict,
             digest: settled.digest,
             recordPath: settled.recordPath,
+            findings: settled.record.findings.length,
             ...(settled.record.failureClass === undefined
                 ? {}
                 : { failureClass: settled.record.failureClass }),
@@ -1054,13 +1076,21 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
             if (verdict !== undefined && verdict !== 'PASS') {
                 if (siblingLiveRunId !== undefined)
                     return successorLive();
-                // A settled round surfaces with its verdict, digest, record, and the two
-                // remedies instead of promising a restart the settlement will not start.
+                // A settled round surfaces with its verdict, digest, record, and the next
+                // action instead of promising an ordinary restart the settlement will not start.
                 // A current PASS at the unit's path settles it even when this run's
                 // recorded evidence named another record.
                 const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs);
                 if (settled?.verdict === 'PASS')
                     return undefined;
+                if (settled !== undefined && reviewDisposition({ settled }) === 'needs_repair') {
+                    return {
+                        uncovered: [],
+                        live: [],
+                        needsRepair: [settledWholeScopeText(definition, change, settled)],
+                        ...(dispatchFailure === undefined ? {} : { failure: dispatchFailure }),
+                    };
+                }
                 return {
                     uncovered: [
                         settled === undefined
@@ -1074,11 +1104,19 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
         }
         if (state === 'blocked') {
             // A whole-scope FINDINGS settles the step blocked; its own verdict keeps
-            // the close refused with the record and the explicit fresh-round remedy.
+            // the close refused unless a live successor covers it.
             const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs);
             if (settled !== undefined && settled.verdict !== 'PASS') {
                 if (siblingLiveRunId !== undefined)
                     return successorLive();
+                if (settled.verdict === 'FINDINGS') {
+                    return {
+                        uncovered: [],
+                        live: [],
+                        needsRepair: [settledWholeScopeText(definition, change, settled)],
+                        ...(dispatchFailure === undefined ? {} : { failure: dispatchFailure }),
+                    };
+                }
                 return {
                     uncovered: [settledWholeScopeText(definition, change, settled)],
                     live: [],
@@ -1091,6 +1129,14 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
                 return successorLive();
             const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs);
             if (settled !== undefined && settled.verdict !== 'PASS') {
+                if (settled.verdict === 'FINDINGS') {
+                    return {
+                        uncovered: [],
+                        live: [],
+                        needsRepair: [settledWholeScopeText(definition, change, settled)],
+                        ...(dispatchFailure === undefined ? {} : { failure: dispatchFailure }),
+                    };
+                }
                 return {
                     uncovered: [settledWholeScopeText(definition, change, settled)],
                     live: [],
@@ -1154,6 +1200,7 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
     const rule = reviewerBinding(workspace)?.taskRule;
     const live = [];
     const uncovered = [];
+    const needsRepair = [];
     for (const unit of units) {
         // A section whose advertised command would exceed the explicit-start bound
         // expands into per-task units, each carrying its own settlement, so the
@@ -1174,7 +1221,26 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
                         live.push(entry.id);
                 continue;
             }
-            uncovered.push(reviewUnitText(change, entryUnit, { ...(rule === undefined ? {} : { rule }), openRuns }));
+            const text = reviewUnitText(change, entryUnit, {
+                ...(rule === undefined ? {} : { rule }),
+                openRuns,
+            });
+            const disposition = entryUnit.settled === undefined
+                ? 'due'
+                : reviewDisposition({
+                    settled: {
+                        verdict: entryUnit.settled.verdict,
+                        record: {
+                            ...(entryUnit.settled.failureClass === undefined
+                                ? {}
+                                : { failureClass: entryUnit.settled.failureClass }),
+                        },
+                    },
+                });
+            if (disposition === 'needs_repair')
+                needsRepair.push(text);
+            else
+                uncovered.push(text);
         }
     }
     // A failed attempt leaves the unit due; its class and attempt count stay
@@ -1184,8 +1250,18 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
     const failure = failed?.state === 'failed' && failed.reason !== undefined
         ? `The last review attempt on run "${run.id}" failed: ${failed.reason.slice(0, 300)}`
         : undefined;
-    const causes = [failure, dispatchFailure].filter((text) => text !== undefined);
-    return { uncovered, live, ...(causes.length === 0 ? {} : { failure: causes.join(' ') }) };
+    // A repair handoff stays allowed after a failed exceptional attempt: its
+    // retained diagnostic is informational and never recreates a due obligation.
+    const handoff = needsRepair.length > 0 && uncovered.length === 0 && live.length === 0;
+    const diagnostic = handoff ? failure : undefined;
+    const causes = [handoff ? undefined : failure, dispatchFailure].filter((text) => text !== undefined);
+    return {
+        uncovered,
+        live,
+        ...(needsRepair.length === 0 ? {} : { needsRepair }),
+        ...(diagnostic === undefined ? {} : { diagnostic }),
+        ...(causes.length === 0 ? {} : { failure: causes.join(' ') }),
+    };
 }
 /** Whether a definition is a review gate; those starts are exempt from `maxRuns`. */
 function isReviewDefinition(definition) {
@@ -1616,6 +1692,32 @@ export function apply(ctx, config = {}, observers) {
      * exists only when a user clicked the button.
      */
     async function authorizeArchiveFromClick(workspace, change) {
+        // A manual archive settles pending exceptional-publication rollback for the
+        // change before moving its directory; an unreadable or unfinished rollback
+        // keeps the click refused instead of archiving unfinished evidence.
+        const rollbackSettled = await reviewScheduler
+            .settlePendingRollbacks(workspace)
+            .catch(() => false);
+        if (!rollbackSettled) {
+            return {
+                ok: false,
+                reason: `the archive of "${change}" is refused: a pending exceptional-publication rollback could not be completed; retry after recovery`,
+            };
+        }
+        const pendingPublications = readPendingPublications(workspace);
+        if (pendingPublications.kind === 'malformed') {
+            return {
+                ok: false,
+                reason: `the archive of "${change}" is refused: ${pendingPublications.error}`,
+            };
+        }
+        if (pendingPublications.kind === 'ok' &&
+            pendingPublications.publications.some((publication) => publication.change === change)) {
+            return {
+                ok: false,
+                reason: `the archive of "${change}" is refused: an unfinished exceptional publication is pending rollback for this change; complete recovery before archiving`,
+            };
+        }
         const auth = storedAuth ?? (await ensureAuth());
         if (auth === undefined) {
             return {
@@ -2390,18 +2492,9 @@ export function apply(ctx, config = {}, observers) {
                     const reason = verdict === 'PASS'
                         ? stored.reason
                         : (() => {
-                            const freshRound = reviewFreshRoundCommand({
-                                definition,
-                                run,
-                                change,
-                                ...(typeof run.context.section === 'string' && run.context.section !== ''
-                                    ? { section: run.context.section }
-                                    : {}),
-                                ...(recordId === undefined ? {} : { taskId: recordId }),
-                            });
                             const remedy = verdict === 'FINDINGS'
-                                ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
-                                : `fix the findings so the reviewed digest moves, or ${freshRound}`;
+                                ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
+                                : 'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception';
                             const classSummary = concentratedClassSuffix(recordFindings);
                             const detail = verdict === 'ERROR' && typeof record.error === 'string'
                                 ? `: ${record.error.slice(0, 160)}`
@@ -2426,18 +2519,6 @@ export function apply(ctx, config = {}, observers) {
                     return setRunStatus(settled, 'blocked', journal.time(), reason);
                 }
                 const evidence = { kind: 'record', path: recordPath, digest: digest ?? '' };
-                // The fresh-round remedy names the recovered unit, so following it
-                // retries this section or task instead of the first unapproved unit. A
-                // gated flow's shared whole-spec review retries through the built-in
-                // model-startable definition, never the flow that refuses a model start.
-                const retryDefinition = retryReviewDefinitionId(definition);
-                const selector = definition.settings.gate !== 'review'
-                    ? ''
-                    : typeof run.context.section === 'string' && run.context.section !== ''
-                        ? `, section: ${JSON.stringify(sectionSelector(run.context.section))}`
-                        : recordId === undefined
-                            ? ''
-                            : `, task: ${JSON.stringify(recordId)}`;
                 if (verdict === 'PASS' && digest !== undefined) {
                     const declared = reviewStep.evidence ?? { kind: 'declaration' };
                     const check = await verifyEvidence(declared, {
@@ -2512,7 +2593,7 @@ export function apply(ctx, config = {}, observers) {
                         ? record.findings
                         : [];
                     const findings = recordFindings.length;
-                    const reason = `the review settled on FINDINGS (${String(findings)} P0/P1) at digest ${digest ?? ''} (record ${recordPath})${concentratedClassSuffix(recordFindings)}; ${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or start a fresh round with workflows(action: "start", definitionId: "${retryDefinition}", change: "${change}"${selector})`;
+                    const reason = `the review settled on FINDINGS (${String(findings)} P0/P1) at digest ${digest ?? ''} (record ${recordPath})${concentratedClassSuffix(recordFindings)}; ${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`;
                     return setRunStatus(settleStep(run, reviewStep.id, 'blocked', {
                         at: journal.time(),
                         reason,
@@ -2531,7 +2612,7 @@ export function apply(ctx, config = {}, observers) {
                         ? record.findings
                         : [];
                     const detail = typeof record.error === 'string' ? `: ${record.error.slice(0, 160)}` : '';
-                    const reason = `the review settled on ERROR (invalid-output) at digest ${digest ?? ''} (record ${recordPath})${detail}${concentratedClassSuffix(recordFindings)}; fix the findings so the reviewed digest moves, or start a fresh round with workflows(action: "start", definitionId: "${retryDefinition}", change: "${change}"${selector})`;
+                    const reason = `the review settled on ERROR (invalid-output) at digest ${digest ?? ''} (record ${recordPath})${detail}${concentratedClassSuffix(recordFindings)}; an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception`;
                     return setRunStatus(settleStep(run, reviewStep.id, 'blocked', {
                         at: journal.time(),
                         reason,
@@ -7050,7 +7131,11 @@ export function apply(ctx, config = {}, observers) {
         // The verdict ends exactly the unit obligations it actually covers: a grown
         // or shrunk section or a moved digest keeps its own due row.
         const retained = dueReviewsByWorkspace.get(workspace) ?? [];
-        const next = retained.filter((row) => !settledReviewCovers(entry, row));
+        // Keep a blocking settlement's row so a batch start can report its stored
+        // disposition; a PASS still ends the obligation. Due feeds filter settled
+        // rows through uncoveredDueReviews, so this retention never presents the
+        // unit as newly due.
+        const next = retained.filter((row) => !settledReviewCovers(entry, row) || entry.verdict !== 'PASS');
         if (next.length !== retained.length) {
             dueReviewsByWorkspace.set(workspace, next);
             persistDueReviews(workspace);
@@ -7127,6 +7212,55 @@ export function apply(ctx, config = {}, observers) {
     };
     /** Advance one run through its verified evidence; a deferred step never steers. */
     const reviewScheduler = new ReviewScheduler(reviewQueue, {
+        legacyTaskScopeDigest: async (request, taskId) => {
+            const ws = request.context.workspace;
+            if (typeof ws !== 'string' || ws === '')
+                return undefined;
+            const plan = await readTasksPlan(ws, request.change).catch(() => undefined);
+            if (plan === undefined)
+                return undefined;
+            const owned = reviewOwnedPaths(plan, { taskId });
+            if (owned.length === 0)
+                return undefined;
+            const scopeTree = await scopedReviewTree(ws, join(ws, 'openspec', 'changes', request.change), owned, defaultGit, AbortSignal.timeout(reviewTimeoutMs())).catch(() => undefined);
+            if (scopeTree === undefined)
+                return undefined;
+            return preparedReviewDigest({
+                specDigest: request.prepared.specDigest,
+                tree: scopeTree,
+                artifactDigest: request.prepared.artifactDigest ?? request.prepared.specDigest,
+            }, request.step);
+        },
+        releaseOwnerOverride: (runId) => {
+            ownerOverrideRuns.delete(runId);
+        },
+        ownerOverrideApplies: (runId, request, settled) => {
+            const grant = ownerOverrideRuns.get(runId);
+            if (grant === undefined)
+                return false;
+            const covered = settled.covered;
+            const recordScope = typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined;
+            const currentDigest = preparedReviewDigest(request.prepared, request.step);
+            const bound = recordScope !== undefined
+                ? request.prepared.scopeDigest === recordScope
+                : settled.digest === currentDigest;
+            return (bound &&
+                sameWorkspace(grant.workspace, request.context.workspace) &&
+                grant.session === request.session &&
+                grant.definitionId === request.definition.id &&
+                grant.rule === reviewIdentityOf(request.definition, request.step) &&
+                grant.phase ===
+                    reviewPhase(request.step.review?.scope ?? 'whole', request.step.review?.phase) &&
+                grant.change === request.change &&
+                grant.recordPath === settled.recordPath &&
+                grant.digest === settled.digest &&
+                grant.verdict === settled.verdict &&
+                grant.fingerprint === JSON.stringify(settled.record) &&
+                grant.taskIds.length === covered.length &&
+                grant.taskIds.every((id) => covered.includes(id)) &&
+                (grant.taskId === undefined ||
+                    grant.taskId === (request.prepared.section?.recordId ?? request.task?.id)));
+        },
         // The live reference object, not a snapshot: its getters must survive so a
         // settings edit changes the next retry decision.
         readTimeoutMs: reviewTimeoutMs,
@@ -7152,6 +7286,13 @@ export function apply(ctx, config = {}, observers) {
             notifyObserver(observer === undefined ? undefined : () => observer(structuredClone(status)));
         },
         onRecordedReview: (targetWorkspace, result, stepId) => {
+            const recorded = result.record;
+            if (recorded !== undefined &&
+                (recorded.verdict === 'PASS' ||
+                    recorded.verdict === 'FINDINGS' ||
+                    (recorded.verdict === 'ERROR' && isTerminalReviewError(recorded.failureClass)))) {
+                ownerOverrideRuns.delete(result.run.id);
+            }
             retainTerminalReview(targetWorkspace, result, stepId);
             if (executionService.enabled &&
                 (result.record?.verdict === 'PASS' ||
@@ -7254,6 +7395,9 @@ export function apply(ctx, config = {}, observers) {
      * A per-process hint; after a restart the run is interrupted and matched again.
      */
     const resumedReviewUnits = new Map();
+    const ownerOverrideGrants = new Map();
+    /** Authorizations consumed at admission, revalidated before activation. */
+    const ownerOverrideRuns = new Map();
     /** Runs this host resumed; a resumed run performs no fresh-round restart cleanup. */
     const resumedRunIds = new Set();
     /** Owner sessions whose one load-time adoption pass already ran. */
@@ -8034,17 +8178,105 @@ export function apply(ctx, config = {}, observers) {
                         ? {}
                         : { covered: sectionValue.covered.map((entry) => entry.id) }),
                 });
+                // A direct owner confirmation authorizes exactly one exceptional round
+                // for one explicit unit and the exact blocking settlement it was asked
+                // about. Consume it here only after revalidating that full binding.
+                const storedRoundIsCurrent = async (settled) => {
+                    if (settled.verdict === 'PASS' || spec.scope !== 'task')
+                        return true;
+                    const soleCovered = sectionValue !== undefined && sectionValue.covered.length === 1
+                        ? sectionValue.covered[0]
+                        : undefined;
+                    const legacyTaskId = soleCovered !== undefined && soleCovered.id === settled.record.taskId
+                        ? soleCovered.id
+                        : undefined;
+                    const effectiveSection = legacyTaskId === undefined ? sectionValue : undefined;
+                    const recordScope = typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined;
+                    if (recordScope !== undefined) {
+                        const plan = await readTasksPlan(workspace, change);
+                        const owned = reviewOwnedPaths(plan, legacyTaskId !== undefined
+                            ? { taskId: legacyTaskId }
+                            : sectionValue !== undefined
+                                ? { sectionKey: sectionValue.key }
+                                : task !== undefined
+                                    ? { taskId: task.id }
+                                    : {});
+                        const scopeTree = await scopedReviewTree(workspace, changeDir, owned, defaultGit, AbortSignal.timeout(30_000)).catch(() => undefined);
+                        if (scopeTree === undefined)
+                            return false;
+                        const digest = preparedReviewDigest({
+                            specDigest,
+                            tree: scopeTree,
+                            artifactDigest: specDigest,
+                            ...(effectiveSection === undefined ? {} : { section: effectiveSection }),
+                        }, step);
+                        return digest === recordScope;
+                    }
+                    const tree = await reviewInputTree(workspace, { dir: changeDir }, defaultGit, AbortSignal.timeout(30_000)).catch(() => undefined);
+                    const live = await worktreeDigest(workspace, defaultGit, AbortSignal.timeout(30_000)).catch(() => undefined);
+                    const digests = reviewUnitDigests({
+                        step,
+                        ...(effectiveSection === undefined ? {} : { section: effectiveSection }),
+                        specDigest,
+                        ...(tree === undefined ? {} : { tree }),
+                        ...(live === undefined ? {} : { live }),
+                    });
+                    return digests.includes(settled.digest);
+                };
+                let ownerOverrideConsumed = false;
+                let overrideSettlement = storedRound;
+                if (overrideSettlement === undefined &&
+                    sectionValue !== undefined &&
+                    sectionValue.covered.length === 1 &&
+                    sectionValue.covered[0] !== undefined) {
+                    const legacy = await readSettledReviewRound({
+                        workspace,
+                        definition: reviewDefinition,
+                        step,
+                        change,
+                        recordId: sectionValue.covered[0].id,
+                    }).catch(() => undefined);
+                    if (legacy !== undefined && legacy.verdict !== 'PASS')
+                        overrideSettlement = legacy;
+                }
+                if (overrideSettlement !== undefined && overrideSettlement.verdict !== 'PASS') {
+                    const grantId = typeof reviewRun.context.ownerOverrideGrant === 'string'
+                        ? reviewRun.context.ownerOverrideGrant
+                        : undefined;
+                    const grant = grantId === undefined ? undefined : ownerOverrideGrants.get(grantId);
+                    if (grantId !== undefined && grant !== undefined) {
+                        const covered = overrideSettlement.covered;
+                        const matches = sameWorkspace(grant.workspace, workspace) &&
+                            grant.session === reviewRun.session &&
+                            grant.definitionId === reviewDefinition.id &&
+                            grant.rule === reviewIdentityOf(reviewDefinition, step) &&
+                            grant.phase === reviewPhase(spec.scope, spec.phase) &&
+                            grant.change === change &&
+                            grant.recordPath === overrideSettlement.recordPath &&
+                            grant.digest === overrideSettlement.digest &&
+                            grant.verdict === overrideSettlement.verdict &&
+                            grant.fingerprint === JSON.stringify(overrideSettlement.record) &&
+                            grant.taskIds.length === covered.length &&
+                            grant.taskIds.every((id) => covered.includes(id)) &&
+                            (grant.taskId === undefined || grant.taskId === recordId);
+                        if (matches) {
+                            ownerOverrideGrants.delete(grantId);
+                            ownerOverrideRuns.set(reviewRun.id, grant);
+                            ownerOverrideConsumed = true;
+                        }
+                    }
+                }
                 if (storedRound !== undefined) {
-                    // An explicit start bypasses the settlement only until its own round
-                    // publishes a verdict; once its step carries a record at the unit
-                    // path, the normal settlement applies to every later advance — even
-                    // when another round later replaced the shared record. The consumed
-                    // marker leaves the covered-approval validation active.
-                    const stored = reviewRun.steps.find((entry) => entry.id === step.id);
-                    const published = stored?.evidence?.kind === 'record' && stored.evidence.path === storedRound.recordPath;
-                    const explicitPending = reviewRun.context.explicitReview === true &&
-                        reviewRun.context.explicitReviewConsumed !== true;
-                    if (!explicitPending || published) {
+                    // An explicit start is selection intent, not authorization: a matching
+                    // blocking settlement suppresses it until inputs or coverage move.
+                    // A task or section verdict's freshness is decided by the scheduler
+                    // against its prepared digest/scopeDigest, so non-PASS task verdicts
+                    // are handed there; PASS reuse and whole-scope verdicts settle here.
+                    const taskScope = spec.scope === 'task';
+                    const current = taskScope && storedRound.verdict !== 'PASS'
+                        ? await storedRoundIsCurrent(storedRound)
+                        : true;
+                    if ((!taskScope || storedRound.verdict === 'PASS' || current) && !ownerOverrideConsumed) {
                         const settledRun = await settleStoredReviewRound({
                             run: reviewRun,
                             definition: reviewDefinition,
@@ -8053,8 +8285,14 @@ export function apply(ctx, config = {}, observers) {
                             settled: storedRound,
                             now: journal.time(),
                         });
-                        forgetResumedUnit();
-                        return consumeReviewRequest(settledRun);
+                        // A local PASS whose portable approval is missing or nonmatching is
+                        // not a settlement: leave the unit eligible for an ordinary round.
+                        const refusedPass = storedRound.verdict === 'PASS' &&
+                            settledRun.steps.find((entry) => entry.id === step.id)?.state !== 'done';
+                        if (!refusedPass) {
+                            forgetResumedUnit();
+                            return consumeReviewRequest(settledRun);
+                        }
                     }
                 }
                 else if (sectionValue !== undefined) {
@@ -8086,6 +8324,20 @@ export function apply(ctx, config = {}, observers) {
                         return setRunStatus(settleStep(reviewRun, step.id, 'cancelled', { at: journal.time(), reason }), 'cancelled', journal.time(), reason);
                     }
                 }
+                // An exceptional owner-authorized round that fails without a new
+                // verdict preserves the prior blocking record: the diagnostic stays on
+                // the run and no replacement ERROR record is published.
+                const preserveExceptionalFailure = (error, failureClass) => {
+                    if (typeof reviewRun.context.ownerOverrideGrant !== 'string')
+                        return undefined;
+                    const at = journal.time();
+                    const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${error}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`;
+                    ownerOverrideRuns.delete(reviewRun.id);
+                    return {
+                        run: setRunStatus(settleStep(reviewRun, step.id, 'failed', { at, reason, failureClass }), 'failed', at, reason),
+                        error,
+                    };
+                };
                 const failurePrepared = async () => {
                     const liveTree = spec.scope === 'task' || bindsWorktree
                         ? await worktreeDigest(workspace, defaultGit).catch(() => undefined)
@@ -8136,21 +8388,23 @@ export function apply(ctx, config = {}, observers) {
                     const prepared = await failurePrepared();
                     if (aborted())
                         return undefined;
-                    const failure = await recordReviewFailure({
-                        run: reviewRun,
-                        definition: reviewDefinition,
-                        step,
-                        reviewer: { id: spec.target, provider: 'unconfigured' },
-                        context,
-                        change,
-                        ...(task === undefined ? {} : { task }),
-                        prepared,
-                        session: sessionId,
-                        error: resolved.error,
-                        failureClass: 'config',
-                        now: journal.time(),
-                        cancelled: aborted,
-                    });
+                    const exceptionalFailure = preserveExceptionalFailure(resolved.error, 'config');
+                    const failure = exceptionalFailure ??
+                        (await recordReviewFailure({
+                            run: reviewRun,
+                            definition: reviewDefinition,
+                            step,
+                            reviewer: { id: spec.target, provider: 'unconfigured' },
+                            context,
+                            change,
+                            ...(task === undefined ? {} : { task }),
+                            prepared,
+                            session: sessionId,
+                            error: resolved.error,
+                            failureClass: 'config',
+                            now: journal.time(),
+                            cancelled: aborted,
+                        }));
                     retainTerminalReview(workspace, failure, step.id);
                     // The stop can land during the record write: abandon the advance and
                     // leave the run open; the record stays as evidence.
@@ -8167,21 +8421,24 @@ export function apply(ctx, config = {}, observers) {
                     const prepared = await failurePrepared();
                     if (aborted())
                         return undefined;
-                    const failure = await recordReviewFailure({
-                        run: reviewRun,
-                        definition: reviewDefinition,
-                        step,
-                        reviewer: resolved.reviewer,
-                        context,
-                        change,
-                        ...(task === undefined ? {} : { task }),
-                        prepared,
-                        session: sessionId,
-                        error: `review target "${resolved.reviewer.id}" (provider "${resolved.reviewer.provider}") cannot start: the host subagent service is unavailable; register a subagent provider or restart the host with the subagent service, then re-run the review`,
-                        failureClass: 'provider-not-started',
-                        now: journal.time(),
-                        cancelled: aborted,
-                    });
+                    const unavailable = `review target "${resolved.reviewer.id}" (provider "${resolved.reviewer.provider}") cannot start: the host subagent service is unavailable; register a subagent provider or restart the host with the subagent service, then re-run the review`;
+                    const exceptionalFailure = preserveExceptionalFailure(unavailable, 'provider-not-started');
+                    const failure = exceptionalFailure ??
+                        (await recordReviewFailure({
+                            run: reviewRun,
+                            definition: reviewDefinition,
+                            step,
+                            reviewer: resolved.reviewer,
+                            context,
+                            change,
+                            ...(task === undefined ? {} : { task }),
+                            prepared,
+                            session: sessionId,
+                            error: unavailable,
+                            failureClass: 'provider-not-started',
+                            now: journal.time(),
+                            cancelled: aborted,
+                        }));
                     retainTerminalReview(workspace, failure, step.id);
                     // The stop can land during the record write: abandon the advance and
                     // leave the run open; the record stays as evidence.
@@ -8804,12 +9061,14 @@ export function apply(ctx, config = {}, observers) {
                         // disabled queue fails loud instead of starting an unmanaged child.
                         if (aborted())
                             return undefined;
-                        const failure = await recordReviewFailure({
-                            ...request,
-                            error: 'the native review queue is disabled; Release A runs reviews only through reviewQueue — enable it in the workflows row config and re-run',
-                            failureClass: 'config',
-                            cancelled: aborted,
-                        }).catch(() => undefined);
+                        const queueDisabled = 'the native review queue is disabled; Release A runs reviews only through reviewQueue — enable it in the workflows row config and re-run';
+                        const failure = preserveExceptionalFailure(queueDisabled, 'config') ??
+                            (await recordReviewFailure({
+                                ...request,
+                                error: queueDisabled,
+                                failureClass: 'config',
+                                cancelled: aborted,
+                            }).catch(() => undefined));
                         if (failure !== undefined)
                             retainTerminalReview(workspace, failure, step.id);
                         if (current.prepared.reviewCwd !== undefined) {
@@ -12556,9 +12815,17 @@ export function apply(ctx, config = {}, observers) {
                                 if (stopped())
                                     return;
                                 // A unit its own stored verdict settles starts no reviewer; the
-                                // close surface names it instead.
-                                if (unit.settled !== undefined)
+                                // close surface names it instead. A blocking settlement keeps a
+                                // retained row so batch starts can report its stored disposition.
+                                if (unit.settled !== undefined) {
+                                    const blocking = unit.settled.verdict === 'FINDINGS' ||
+                                        (unit.settled.verdict === 'ERROR' &&
+                                            unit.settled.failureClass === 'invalid-output');
+                                    if (blocking) {
+                                        dueRows.push(...dueRowsOf(change, unit, sectionUnitIdentity(change, unit) !== undefined));
+                                    }
                                     continue;
+                                }
                                 if (unit.covered.some((task) => startedCovered.has(task.id)))
                                     continue;
                                 // A normal section identity dispatches one run over every checked
@@ -13133,6 +13400,8 @@ export function apply(ctx, config = {}, observers) {
                         }
                         if (settled.verdict === 'PASS')
                             continue;
+                        if (reviewDisposition({ settled }) === 'needs_repair')
+                            continue;
                         steer(`the close is refused: ${settledWholeScopeText(definition, name, settled)}`);
                         delivery.spend();
                         refusedThisClose = true;
@@ -13208,6 +13477,8 @@ export function apply(ctx, config = {}, observers) {
                                     // The expanded task carries its own settlement, so its
                                     // refusal names the verdict, digest, record, and retry.
                                     const settlement = await settledUnitOf(name, taskUnit);
+                                    if (settlement?.verdict === 'FINDINGS')
+                                        continue;
                                     dueUnit =
                                         settlement === undefined ? taskUnit : { ...taskUnit, settled: settlement };
                                     break;
@@ -13219,6 +13490,8 @@ export function apply(ctx, config = {}, observers) {
                             if (entry.settled === undefined && !skippedDueUnits.has(dueUnitKey(name, entry))) {
                                 continue;
                             }
+                            if (entry.settled?.verdict === 'FINDINGS')
+                                continue;
                             if (liveUnitRuns(name, entry, taskOpenRuns, identity !== undefined).length === 0) {
                                 dueUnit = entry;
                                 break;
@@ -13342,12 +13615,49 @@ export function apply(ctx, config = {}, observers) {
             throw new Error(`definition "${definition.id}" is not a review`);
         }
         const context = { name: change };
+        // Resolve an explicit task selector to its lane unit when the section has
+        // one checked task or already carries an authoritative section verdict;
+        // otherwise a multi-task section without a section verdict keeps the task
+        // as its own scoped unit.
+        const resolveTaskSelection = async (plan, task) => {
+            const section = taskSections(plan).find((entry) => entry.title !== '' &&
+                sectionSelectable(plan, entry.key) &&
+                entry.tasks.some((candidate) => candidate.id === task.id));
+            if (section !== undefined) {
+                const soleChecked = section.covered.length === 1 && section.covered[0]?.id === task.id;
+                let hasSectionRecord = false;
+                if (!soleChecked) {
+                    const settled = await readSettledReviewRound({
+                        workspace,
+                        definition,
+                        step,
+                        change,
+                        recordId: sectionRecordId(section.key),
+                        covered: section.covered.map((entry) => entry.id),
+                    }).catch(() => undefined);
+                    hasSectionRecord = settled !== undefined;
+                }
+                if (soleChecked || hasSectionRecord) {
+                    const identity = {
+                        name: change,
+                        taskId: sectionRecordId(section.key),
+                        section: section.key,
+                        sectionTitle: section.title,
+                        taskIds: section.covered.map((entry) => entry.id),
+                    };
+                    if (reviewContextWithinBound({ ...identity, explicitReview: true }))
+                        return identity;
+                }
+            }
+            return { name: change, taskId: task.id };
+        };
         if (selection.task === undefined && selection.section === undefined) {
             if (step.review?.scope !== 'task')
                 return context;
             // Preserve the legacy next-checked-task selection: the first checked task
             // that still lacks its portable PASS, in plan order.
-            const checked = numberedTasks(await readTasksPlan(workspace, change)).filter((task) => task.checked);
+            const plan = await readTasksPlan(workspace, change);
+            const checked = numberedTasks(plan).filter((task) => task.checked);
             if (checked.length === 0) {
                 throw new Error(`change "${change}" has no checked task; tick the completed task in tasks.md, then start its review`);
             }
@@ -13355,14 +13665,14 @@ export function apply(ctx, config = {}, observers) {
             if (next === undefined) {
                 throw new Error(`every checked task of change "${change}" already has a PASS; pass a task or section to re-review, or archive the change`);
             }
-            context.taskId = next.id;
-            return context;
+            return await resolveTaskSelection(plan, next);
         }
         if (step.review?.scope !== 'task') {
             throw new Error(`definition "${definition.id}" reviews the whole scope; omit task and section`);
         }
         if (selection.task !== undefined) {
-            const tasks = numberedTasks(await readTasksPlan(workspace, change));
+            const plan = await readTasksPlan(workspace, change);
+            const tasks = numberedTasks(plan);
             const checked = tasks.filter((task) => task.checked);
             if (checked.length === 0) {
                 throw new Error(`change "${change}" has no checked task; tick the completed task in tasks.md, then start its review`);
@@ -13377,8 +13687,7 @@ export function apply(ctx, config = {}, observers) {
             if (!task.checked) {
                 throw new Error(`task "${task.number} ${task.text}" is not checked in change "${change}"; only checked tasks can be reviewed`);
             }
-            context.taskId = task.id;
-            return context;
+            return await resolveTaskSelection(plan, task);
         }
         const section = resolveTaskSection(await readTasksPlan(workspace, change), selection.section ?? '', change);
         const identity = {
@@ -13392,6 +13701,45 @@ export function apply(ctx, config = {}, observers) {
             throw new Error(`section "${section.key}" of change "${change}" is over the ${String(MAX_CONTEXT_BYTES)}-byte context limit; split the section or review tasks individually`);
         }
         return identity;
+    };
+    /**
+     * The exceptional publication refuses before its first portable approval
+     * write unless the repository's pre-commit staged-approval guard is selected
+     * and verifiable; a fresh clone without the hook gets the install remedy.
+     */
+    const canonicalStagedApprovalHook = [
+        '#!/bin/sh',
+        '# Audit the archived changes this commit stages before the commit exists.',
+        '# The audit fails closed: an unreadable staged range or missing approval refuses',
+        '# the commit and points at `pnpm reviews:check --all`.',
+        'if ! command -v pnpm >/dev/null 2>&1; then',
+        '  echo "pre-commit: pnpm was not found; run \'pnpm reviews:check --all\' manually (fails closed)." >&2',
+        '  exit 1',
+        'fi',
+        'exec pnpm reviews:check --staged',
+        '',
+    ].join('\n');
+    const stagedApprovalGuardAvailable = async (workspace) => {
+        try {
+            const configured = (await defaultGit(['config', '--get', 'core.hooksPath'], workspace))
+                .toString()
+                .trim();
+            if (configured === '' || isAbsolute(configured))
+                return false;
+            const hooksDir = resolve(workspace, configured);
+            if (!isInside(resolve(workspace), hooksDir))
+                return false;
+            const expectedDir = resolve(workspace, '.githooks');
+            if (hooksDir !== expectedDir)
+                return false;
+            const hook = await readFile(join(hooksDir, 'pre-commit'), 'utf8');
+            // Compare full content with the independent trusted canonical hook: an
+            // early exit, unreachable audit line, or suppressed result is rejected.
+            return hook.replaceAll('\r\n', '\n') === canonicalStagedApprovalHook;
+        }
+        catch {
+            return false;
+        }
     };
     const toolHostFor = (agent, workspace, auth, definitions, sessionGenerationAtEntry, entryTurn, entrySignal) => {
         const questions = questionsFor(agent);
@@ -13519,16 +13867,18 @@ export function apply(ctx, config = {}, observers) {
                 const feed = await liveReviewsIn(workspace, [sessionId]);
                 const rows = (dueReviewsByWorkspace.get(workspace) ?? []).filter((row) => (row.sessions ?? [row.session]).includes(sessionId));
                 const starts = [];
-                for (const row of rows) {
-                    // A settled unit is history; a live or waiting one is selected only to
-                    // be reported, never to start a second reviewer.
-                    if (uncoveredDueReviews([row], [], feed.settled).length === 0)
-                        continue;
-                    if (row.unit === 'integration') {
-                        const readiness = await integrationReadinessOf(workspace, row.change);
-                        if (!readiness.ready)
-                            continue;
+                const taskDefinition = definitions.find((entry) => entry.id === 'task-review');
+                const taskStep = taskDefinition?.steps.find((entry) => entry.executor === 'review');
+                const currentUnitsByChange = new Map();
+                const currentUnitsOf = async (change) => {
+                    if (!currentUnitsByChange.has(change)) {
+                        currentUnitsByChange.set(change, taskDefinition === undefined || taskStep === undefined
+                            ? undefined
+                            : await reviewUnits(workspace, change, taskUnitSettlementOf(workspace, taskDefinition, taskStep)).catch(() => undefined));
                     }
+                    return currentUnitsByChange.get(change);
+                };
+                for (const row of rows) {
                     let selector = {};
                     if (row.unit === 'tasks') {
                         const key = row.unitKey ?? '';
@@ -13540,12 +13890,71 @@ export function apply(ctx, config = {}, observers) {
                         if (selector === undefined)
                             continue;
                     }
+                    const label = row.unit === 'tasks' ? (row.label ?? row.unitKey ?? row.unit) : row.unit;
+                    const live = uncoveredDueReviews([row], feed.live, []).length === 0;
+                    let settledEntry = feed.settled.find((entry) => settledReviewCovers(entry, row));
+                    if (settledEntry !== undefined &&
+                        !live &&
+                        row.unit === 'tasks' &&
+                        (settledEntry.verdict === 'FINDINGS' || settledEntry.verdict === 'ERROR')) {
+                        // Task due rows carry coverage, not the current digest: verify the
+                        // blocking settlement against the live binding before suppressing.
+                        const taskId = row.unitKey?.startsWith('task:')
+                            ? row.unitKey.slice('task:'.length)
+                            : undefined;
+                        const sectionHash = row.unitKey?.startsWith('section:')
+                            ? row.unitKey.slice('section:'.length)
+                            : undefined;
+                        const units = await currentUnitsOf(row.change);
+                        const currentUnit = units?.find((entry) => {
+                            if (sectionHash !== undefined) {
+                                return (entry.section !== undefined && sectionRecordId(entry.section.key) === sectionHash);
+                            }
+                            if (taskId === undefined)
+                                return false;
+                            return entry.section === undefined
+                                ? entry.missing.some((task) => task.id === taskId)
+                                : entry.covered.length === 1 && entry.covered[0]?.id === taskId;
+                        });
+                        const currentSettled = currentUnit?.settled;
+                        const matchesCurrent = currentSettled !== undefined &&
+                            ((settledEntry.verdict === 'FINDINGS' && currentSettled.verdict === 'FINDINGS') ||
+                                (settledEntry.verdict === 'ERROR' &&
+                                    currentSettled.verdict === 'ERROR' &&
+                                    currentSettled.failureClass === settledEntry.failureClass));
+                        if (!matchesCurrent) {
+                            settledEntry = undefined;
+                        }
+                    }
+                    // A live review is reported as live. A current PASS is not due; a
+                    // current blocking verdict is reported with its stored disposition
+                    // instead of being silently skipped or started.
+                    if (settledEntry !== undefined && !live) {
+                        if (settledEntry.verdict === 'FINDINGS' || settledEntry.verdict === 'ERROR') {
+                            const digest = settledEntry.digest ?? settledEntry.scopeDigest ?? row.digest ?? '';
+                            const detail = `${settledEntry.verdict}${settledEntry.failureClass === undefined ? '' : ` (${settledEntry.failureClass})`} at digest ${digest.slice(0, 12)}…; findings ${String(settledEntry.findings)}`;
+                            starts.push({
+                                definition: row.definition,
+                                change: row.change,
+                                unit: label,
+                                selection: { change: row.change, ...selector },
+                                disposition: settledEntry.verdict === 'FINDINGS' ? 'needs_repair' : 'review_error',
+                                detail,
+                            });
+                        }
+                        continue;
+                    }
+                    if (row.unit === 'integration') {
+                        const readiness = await integrationReadinessOf(workspace, row.change);
+                        if (!readiness.ready)
+                            continue;
+                    }
                     starts.push({
                         definition: row.definition,
                         change: row.change,
-                        unit: row.unit === 'tasks' ? (row.label ?? row.unitKey ?? row.unit) : row.unit,
+                        unit: label,
                         selection: { change: row.change, ...selector },
-                        ...(uncoveredDueReviews([row], feed.live, []).length === 0 ? { live: true } : {}),
+                        ...(live ? { live: true } : {}),
                     });
                 }
                 const phaseOf = (definitionId) => {
@@ -13561,7 +13970,7 @@ export function apply(ctx, config = {}, observers) {
                     : `1\u0000${unit.change}\u0000${unit.unit}`;
                 return starts.sort((left, right) => keyOf(left).localeCompare(keyOf(right)));
             },
-            startRun: async (definition, at, selection) => {
+            startRun: async (definition, at, selection, requestOwnerOverride) => {
                 const sessionId = String(agent.session.id);
                 const reviewStep = definition.steps.find((step) => step.executor === 'review');
                 // A signal-less model start may outlive its turn's in-memory binding
@@ -13614,6 +14023,94 @@ export function apply(ctx, config = {}, observers) {
                         ...(await reviewStartContext(workspace, definition, selection)),
                         explicitReview: true,
                     };
+                    if (requestOwnerOverride === true) {
+                        if (reviewStep.review?.scope === 'task') {
+                            if (selection.task === undefined && selection.section === undefined) {
+                                throw new Error('workflows: requestOwnerOverride needs one explicit task or section selector for a task-scoped review');
+                            }
+                        }
+                        else if (selection.task !== undefined || selection.section !== undefined) {
+                            throw new Error(`workflows: definition "${definition.id}" reviews the whole scope; omit task and section`);
+                        }
+                        const changeName = String(context.name);
+                        const taskIdValue = typeof context.taskId === 'string' ? context.taskId : undefined;
+                        const covered = Array.isArray(context.taskIds)
+                            ? context.taskIds.filter((entry) => typeof entry === 'string')
+                            : taskIdValue === undefined
+                                ? []
+                                : [taskIdValue];
+                        let blocking;
+                        try {
+                            if (reviewStep.review?.scope === 'task') {
+                                blocking = await readSettledReviewRound({
+                                    workspace,
+                                    definition,
+                                    step: reviewStep,
+                                    change: changeName,
+                                    ...(taskIdValue === undefined ? {} : { recordId: taskIdValue }),
+                                    ...(context.section === undefined ? {} : { covered }),
+                                });
+                                // An upgraded single-task section may still carry its legacy
+                                // task-scoped verdict as the authoritative settlement.
+                                if (blocking === undefined &&
+                                    context.section !== undefined &&
+                                    covered.length === 1 &&
+                                    covered[0] !== undefined) {
+                                    blocking = await readSettledReviewRound({
+                                        workspace,
+                                        definition,
+                                        step: reviewStep,
+                                        change: changeName,
+                                        recordId: covered[0],
+                                    });
+                                }
+                            }
+                            else {
+                                blocking = await settledWholeScopeOf(workspace, definition, reviewStep, changeName, reviewTimeoutMs());
+                            }
+                        }
+                        catch {
+                            blocking = undefined;
+                        }
+                        if (blocking !== undefined && blocking.verdict !== 'PASS') {
+                            if (!(await stagedApprovalGuardAvailable(workspace))) {
+                                throw new Error('workflows: the exceptional unchanged review round is refused before any portable approval write because the repository pre-commit staged-approval guard is not selected and verifiable; run `pnpm hooks:install` in the repository and retry');
+                            }
+                            if (questions === undefined) {
+                                throw new Error('workflows: the owner question service is unavailable, so no exceptional unchanged review round was authorized; nothing started');
+                            }
+                            const unit = typeof context.section === 'string'
+                                ? `section "${context.section}"`
+                                : taskIdValue === undefined
+                                    ? 'the whole reviewed scope'
+                                    : `task "${taskIdValue}"`;
+                            const asked = await questions.ask({
+                                question: `Start one exceptional unchanged review round for ${unit} of change "${changeName}"? It is settled on ${blocking.verdict} at digest ${blocking.digest} (record ${blocking.recordPath}). This starts one reviewer without approval, is valid for one attempt, and ordinary unchanged rounds remain suppressed.`,
+                                accepted: ['yes'],
+                                timeoutAction: 'block',
+                            });
+                            const authorized = asked.timedOut !== true && (asked.answer ?? '').trim().toLowerCase() === 'yes';
+                            if (!authorized || cancelled()) {
+                                throw new Error('workflows: the owner did not authorize the exceptional unchanged review round; nothing started');
+                            }
+                            const grantId = randomUUID();
+                            ownerOverrideGrants.set(grantId, {
+                                workspace,
+                                session: sessionId,
+                                definitionId: definition.id,
+                                rule: reviewIdentityOf(definition, reviewStep),
+                                phase: reviewPhase(reviewStep.review?.scope ?? 'whole', reviewStep.review?.phase),
+                                change: changeName,
+                                ...(taskIdValue === undefined ? {} : { taskId: taskIdValue }),
+                                taskIds: covered,
+                                recordPath: blocking.recordPath,
+                                digest: blocking.digest,
+                                verdict: blocking.verdict,
+                                fingerprint: JSON.stringify(blocking.record),
+                            });
+                            context = { ...context, ownerOverrideGrant: grantId };
+                        }
+                    }
                     // The selection helper bounds the request before the explicit flag:
                     // check the complete signed context that will be created, including
                     // the consumed flag a publication appends.
@@ -13987,6 +14484,10 @@ export function apply(ctx, config = {}, observers) {
                     section: {
                         type: 'string',
                         description: 'A task-scoped review start only: the tasks.md level-2 heading number (1, 1.x) or its normalized title; mutually exclusive with task.',
+                    },
+                    requestOwnerOverride: {
+                        type: 'boolean',
+                        description: 'The start action only, for one explicit review unit: ask the owner directly for one exceptional unchanged round when a current FINDINGS or terminal ERROR settlement would suppress the start.',
                     },
                     status: {
                         type: 'string',

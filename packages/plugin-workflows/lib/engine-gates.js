@@ -399,10 +399,9 @@ export function reviewUnitText(change, unit, options = {}) {
     const names = pending.map((run) => `"${run.id}"`).join(', ');
     const action = (selector) => {
         if (settled !== undefined) {
-            const remedy = settled.verdict === 'FINDINGS'
-                ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
-                : 'fix the findings so the reviewed digest moves';
-            return `; ${remedy}, or start a fresh round with workflows(action: "start", definitionId: "${rule}", change: "${change}", ${selector})`;
+            return settled.verdict === 'FINDINGS'
+                ? `; ${FINDINGS_REPAIR_GUIDANCE}`
+                : '; an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception';
         }
         return pending.length === 0
             ? `; start it with workflows(action: "start", definitionId: "${rule}", change: "${change}", ${selector})`
@@ -411,7 +410,9 @@ export function reviewUnitText(change, unit, options = {}) {
     const section = unit.section;
     const settledNote = settled === undefined
         ? undefined
-        : `is settled on ${settled.verdict}${settled.failureClass === undefined ? '' : ` (${settled.failureClass})`} at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath})`;
+        : `is settled on ${settled.verdict === 'FINDINGS'
+            ? `FINDINGS${settled.findings === undefined ? '' : ` (${String(settled.findings)} P0/P1)`}`
+            : `${settled.verdict}${settled.failureClass === undefined ? '' : ` (${settled.failureClass})`}`} at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath})`;
     const classLine = settled?.classes === undefined ? undefined : concentratedClassText(settled.classes);
     const classSuffix = classLine === undefined ? '' : `; ${classLine}`;
     if (section === undefined) {
@@ -452,9 +453,11 @@ export function reviewUnitSummary(change, unit, options = {}) {
     const settled = unit.settled;
     const settledNote = settled === undefined
         ? undefined
-        : `settled on ${settled.verdict} at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath}); ${settled.verdict === 'FINDINGS'
-            ? `${FINDINGS_REPAIR_GUIDANCE}, then start a fresh round explicitly`
-            : 'start a fresh round explicitly only after fixing it'}`;
+        : `settled on ${settled.verdict === 'FINDINGS'
+            ? `FINDINGS${settled.findings === undefined ? '' : ` (${String(settled.findings)} P0/P1)`}`
+            : `${settled.verdict}${settled.failureClass === undefined ? '' : ` (${settled.failureClass})`}`} at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath}); ${settled.verdict === 'FINDINGS'
+            ? FINDINGS_REPAIR_GUIDANCE
+            : 'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception'}`;
     if (section === undefined) {
         const task = unit.missing[0];
         if (task === undefined)

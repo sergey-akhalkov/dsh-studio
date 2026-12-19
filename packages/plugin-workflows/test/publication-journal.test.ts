@@ -13,7 +13,7 @@ import {
   rollbackPendingPublication,
   settlePendingPublication,
   stagedApprovalPending,
-} from '../src/shared/publication-journal.ts'
+} from '../src/host/publication-journal.ts'
 
 const roots: string[] = []
 

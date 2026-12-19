@@ -35,7 +35,7 @@ import {
   portableApprovalChangeOf,
   readPendingPublications,
   stagedApprovalPending,
-} from '../packages/plugin-workflows/src/shared/publication-journal.ts'
+} from '../packages/plugin-workflows/src/host/publication-journal.ts'
 
 const MANUAL_AUDIT = 'run `pnpm reviews:check --all` manually'
 const ZERO_SHA = /^0+$/

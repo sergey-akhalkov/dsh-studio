@@ -598,6 +598,25 @@ export interface SettledReviewRound {
 }
 /** Whether an ERROR record carries the terminal failure class. */
 export declare function isTerminalReviewError(failureClass: unknown): boolean;
+/** What one review unit may do next at its current reviewed inputs. */
+export type ReviewDisposition = 'approved' | 'live' | 'needs_repair' | 'review_error' | 'due';
+/**
+ * The single disposition evaluation shared by starts, close, status, recovery,
+ * and readiness. `settled` is the authoritative record already matched to the
+ * unit's current binding and coverage; `approved: false` marks a stored PASS the
+ * evidence contract rejected (for example a missing portable approval), which
+ * stays due instead of suppressing an eligible round.
+ */
+export declare function reviewDisposition(input: {
+    readonly settled?: {
+        readonly verdict: ReviewVerdict;
+        readonly record: {
+            readonly failureClass?: unknown;
+        };
+    } | undefined;
+    readonly approved?: boolean;
+    readonly live?: boolean;
+}): ReviewDisposition;
 /**
  * The explicit fresh-round command naming the settled unit, so following it
  * retries that section or task instead of the first unapproved unit a bare
