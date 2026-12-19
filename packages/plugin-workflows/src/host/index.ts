@@ -17200,29 +17200,30 @@ export function apply(
           return { run, firstStep: definition.steps[0]?.id ?? 'end', reused }
         }
         const admitsReview = reviewStep !== undefined
-        try {
-          // A model start executes its first step now: a review dispatch admits
-          // the reviewer before the tool returns, so the gate waits on a live
-          // review instead of a run that only starts when the turn closes.
-          const legacyState = legacySignalState()
-          const current = await advanceRun(
-            workspace,
-            run,
-            definition,
-            agent,
-            auth,
-            legacyState.installed,
-            legacyState.enabled,
-            startTurn ?? 1,
-            undefined,
-            undefined,
-            entrySignal,
-            cancelled,
-          )
-          return { run: current, firstStep: definition.steps[0]?.id ?? 'end', reused }
-        } finally {
-          if (admitsReview) reviewStarting.delete(run.id)
-        }
+        // The run is already durably admitted. Review input preparation and
+        // reviewer activation are background work; returning here keeps the
+        // workflows tool and the host event loop independent of snapshot/Git
+        // duration. The run id/first step remain the synchronous contract.
+        const legacyState = legacySignalState()
+        void advanceRun(
+          workspace,
+          run,
+          definition,
+          agent,
+          auth,
+          legacyState.installed,
+          legacyState.enabled,
+          startTurn ?? 1,
+          undefined,
+          undefined,
+          entrySignal,
+          cancelled,
+        )
+          .catch(() => undefined)
+          .finally(() => {
+            if (admitsReview) reviewStarting.delete(run.id)
+          })
+        return { run, firstStep: definition.steps[0]?.id ?? 'end', reused }
       },
       resumeRun: async (runId) => {
         await recoverIfNeeded(workspace)
