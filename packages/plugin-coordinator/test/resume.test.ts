@@ -38,7 +38,7 @@ describe('manager composition on an externally resumed Agent', () => {
   it('composes a manager already live when the plugin loads', async () => {
     const first = await createHarness()
     const a = first.root('root-a')
-    first.root('root-b')
+    first.root('root-b', { status: 'running' })
     const outcome = await first.escalate(a, 'Who builds the parser?', 'parser')
     const managerId = outcome.coordinator ?? ''
     expect(managerId).not.toBe('')
@@ -62,8 +62,8 @@ describe('manager composition on an externally resumed Agent', () => {
 
   it('composes a manager resumed by ordinary chat before handing it a topic', async () => {
     const harness = await createHarness()
-    const a = harness.root('root-a')
-    const b = harness.root('root-b')
+    const a = harness.root('root-a', { status: 'running' })
+    const b = harness.root('root-b', { status: 'running' })
     const first = await harness.escalate(a, 'Who builds the parser?', 'parser')
     const managerId = first.coordinator ?? ''
     expect(first.kind).toBe('escalated')
@@ -91,7 +91,7 @@ describe('user constraint in the coordinator chat', () => {
   it('keeps a user-typed constraint in the coordinator chat and still decides', async () => {
     const harness: Harness = await createHarness()
     const a = harness.root('root-a')
-    harness.root('root-b')
+    harness.root('root-b', { status: 'running' })
     const outcome = await harness.escalate(a, 'Who builds the parser?', 'parser')
     const manager = harness.agents.get(outcome.coordinator ?? '')
     if (manager === undefined) throw new Error('the coordinator agent is not live')
@@ -111,6 +111,7 @@ describe('user constraint in the coordinator chat', () => {
 
     // The constraint and the plugin's topic notice are the messages the
     // coordinator's next turn actually starts with.
+    manager.drainInbox()
     const input = manager.turnInput()
     const constraintInTurn = input.find((message) => message.id === 'constraint-c7')
     expect(constraintInTurn).toBeDefined()

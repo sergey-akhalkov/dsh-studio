@@ -493,7 +493,7 @@ describe('durable coordinator board', () => {
   it('writes through the domain so a restart preserves unanswered deadlines and leases', async () => {
     const harness = await createHarness()
     const root = harness.root('root-a')
-    const peer = harness.root('root-b')
+    const peer = harness.root('root-b', { status: 'running' })
     const outcome = await harness.escalate(root, 'Who owns the build?', 'build')
     expect(outcome.kind).toBe('escalated')
     const managerRecord = harness.board.currentManager(WORKSPACE)

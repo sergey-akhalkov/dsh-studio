@@ -1,17 +1,31 @@
 import { describe, expect, it } from 'vitest'
 import type { Harness } from './host-harness.ts'
-import { createHarness, FakeAgent, WORKSPACE } from './host-harness.ts'
+import { createHarness, FakeAgent, OTHER_WORKSPACE, WORKSPACE } from './host-harness.ts'
 
 /**
  * Manager creation, reuse, and rotation: one current coordinator per workspace
- * generation, quiet rotation only at zero open topics, and immediate rotation at
- * the hard thresholds.
+ * generation, quiet rotation only at zero open topics, immediate rotation at
+ * the hard thresholds, and live workspace authority over the board.
  */
+
+function textOf(message: { content: readonly unknown[] } | undefined): string {
+  return (message?.content ?? [])
+    .map((block) =>
+      typeof block === 'object' && block !== null && 'text' in block
+        ? String((block as { text: unknown }).text)
+        : '',
+    )
+    .join('')
+}
+
+function noticeTexts(messages: readonly { content: readonly unknown[] }[]): string[] {
+  return messages.map((message) => textOf(message))
+}
 
 async function firstEscalation() {
   const harness = await createHarness()
-  const a = harness.root('root-a')
-  const b = harness.root('root-b')
+  const a = harness.root('root-a', { status: 'running' })
+  const b = harness.root('root-b', { status: 'running' })
   const outcome = await harness.escalate(a, 'Who builds the parser?', 'parser')
   if (outcome.coordinator === undefined || outcome.topicId === undefined) {
     throw new Error('the first escalation did not produce a coordinator')
@@ -29,34 +43,60 @@ async function closeBothTopics(
   harness: Harness,
   managerId: string,
   topicIds: string[],
-): Promise<void> {
+): Promise<Array<{ settled: boolean; text: string }>> {
   const agent = managerAgent(harness, managerId)
+  const results: Array<{ settled: boolean; text: string }> = []
   for (const topicId of topicIds) {
     const outcome = await harness.decide(agent, topicId, { outcome: 'settled by the coordinator' })
     expect(outcome.settled).toBe(true)
+    results.push(outcome)
   }
+  return results
 }
 
 describe('coordinator creation and reuse', () => {
   it('returns no peers and creates nothing for a lone root', async () => {
     const harness = await createHarness()
     const a = harness.root('root-a')
-    // A subagent and a root in another workspace are not peers.
-    harness.agents.add(
-      new FakeAgent('child', 'idle', { parentSession: 'root-a', origin: 'subagent' }),
+    // A running subagent and a running root in another workspace are not peers.
+    const child = harness.agents.add(
+      new FakeAgent('child', 'running', { parentSession: 'root-a', origin: 'subagent' }),
     )
-    harness.root('elsewhere', { workspace: '/work/other' })
+    harness.subagents.roots.set('child', 'root-a')
+    harness.root('elsewhere', { workspace: OTHER_WORKSPACE, status: 'running' })
     const outcome = await harness.escalate(a, 'Who builds?', 'parser')
     expect(outcome).toEqual({ kind: 'no-peers', text: 'no peers' })
     expect(harness.board.managers()).toHaveLength(0)
     expect(harness.board.topics()).toHaveLength(0)
+    expect(harness.board.claim(WORKSPACE, 'parser')).toBeUndefined()
     expect(harness.agents.created).toHaveLength(0)
+    expect(child.notices()).toHaveLength(0)
+  })
+
+  it('returns no peers before manager selection when every other live root is idle', async () => {
+    const first = await createHarness()
+    const a0 = first.root('root-a')
+    first.root('root-b', { status: 'running' })
+    const opened = await first.escalate(a0, 'Who builds the parser?', 'parser')
+    expect(opened.kind).toBe('escalated')
+    const restarted = await first.restart()
+    const a = restarted.root('root-a')
+    const b = restarted.root('root-b')
+    const outcome = await restarted.escalate(a, 'Who reviews it?', 'build')
+    expect(outcome).toEqual({ kind: 'no-peers', text: 'no peers' })
+    expect(restarted.agents.resumed).toHaveLength(0)
+    expect(restarted.agents.created).toHaveLength(0)
+    expect(restarted.board.topics(WORKSPACE)).toHaveLength(1)
+    expect(restarted.board.claim(WORKSPACE, 'build')).toBeUndefined()
+    expect(restarted.board.deliveries()).toHaveLength(0)
+    expect(a.notices()).toHaveLength(0)
+    expect(b.notices()).toHaveLength(0)
   })
 
   it('declines a direct subagent call without creating a topic or manager', async () => {
     const harness = await createHarness()
     harness.root('root-a')
-    harness.root('root-b')
+    harness.root('root-b', { status: 'running' })
     const child = harness.agents.add(
       new FakeAgent('child', 'idle', { parentSession: 'root-a', origin: 'subagent' }),
     )
@@ -65,6 +105,15 @@ describe('coordinator creation and reuse', () => {
     expect(outcome.kind).toBe('declined')
     expect(harness.board.managers()).toHaveLength(0)
     expect(harness.board.topics()).toHaveLength(0)
+  })
+
+  it('declines an escalation from a coordinator manager', async () => {
+    const { harness, managerId } = await firstEscalation()
+    const manager = managerAgent(harness, managerId)
+    const outcome = await harness.escalate(manager, 'Who builds?')
+    expect(outcome.kind).toBe('declined')
+    expect(harness.board.topics(WORKSPACE)).toHaveLength(1)
+    expect(harness.board.managers()).toHaveLength(1)
   })
 
   it('creates one pinned parentless root titled #1 on the first eligible escalation', async () => {
@@ -87,13 +136,17 @@ describe('coordinator creation and reuse', () => {
       roots: ['root-a', 'root-b'],
     })
     expect(harness.board.openTopics(WORKSPACE)).toHaveLength(1)
-    expect(harness.board.topic(topicId)).toMatchObject({ asker: 'root-a', status: 'open' })
+    expect(harness.board.topic(topicId)).toMatchObject({
+      asker: 'root-a',
+      participants: ['root-a', 'root-b'],
+      status: 'open',
+    })
   })
 
   it('settles two simultaneous first escalations on one coordinator', async () => {
     const harness = await createHarness()
-    const a = harness.root('root-a')
-    const b = harness.root('root-b')
+    const a = harness.root('root-a', { status: 'running' })
+    const b = harness.root('root-b', { status: 'running' })
     const [first, second] = await Promise.all([
       harness.escalate(a, 'Who builds the parser?', 'parser'),
       harness.escalate(b, 'Who writes the tests?', 'parser'),
@@ -109,8 +162,8 @@ describe('coordinator creation and reuse', () => {
   it('resumes an unarchived resumable manager instead of creating a successor', async () => {
     const { harness, managerId } = await firstEscalation()
     const restarted = await harness.restart()
-    const restartedA = restarted.root('root-a')
-    restarted.root('root-b')
+    const restartedA = restarted.root('root-a', { status: 'running' })
+    restarted.root('root-b', { status: 'running' })
     const outcome = await restarted.escalate(restartedA, 'Who builds?', 'parser')
     expect(outcome.kind).toBe('escalated')
     expect(outcome.coordinator).toBe(managerId)
@@ -132,6 +185,93 @@ describe('coordinator creation and reuse', () => {
       'Coordinator · repo · #2',
     )
   })
+
+  it('retires a running manager moved before reuse and delivers to a successor in the workspace', async () => {
+    const harness = await createHarness()
+    harness.agents.nextStatus = 'running'
+    const a = harness.root('root-a', { status: 'running' })
+    const b = harness.root('root-b', { status: 'running' })
+    const first = await harness.escalate(a, 'Who builds the parser?', 'parser')
+    const managerId = first.coordinator ?? ''
+    const manager = managerAgent(harness, managerId)
+    expect(manager.status).toBe('running')
+    manager.injections.length = 0
+    manager.followups.length = 0
+    harness.workingDirectory.set(managerId, OTHER_WORKSPACE)
+
+    const second = await harness.escalate(a, 'Who reviews the parser?', 'build')
+    expect(second.kind).toBe('escalated')
+    expect(second.coordinator).toBeDefined()
+    expect(second.coordinator).not.toBe(managerId)
+    expect(manager.injections).toHaveLength(0)
+    expect(manager.followups).toHaveLength(0)
+    expect(harness.board.topic(first.topicId ?? '')).toMatchObject({
+      status: 'closed',
+      reason: 'unavailable',
+    })
+    expect(harness.board.managerOf(managerId)?.status).toBe('retired')
+    expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(second.coordinator)
+    expect(harness.board.currentManager(WORKSPACE)?.number).toBe(2)
+    const successor = managerAgent(harness, second.coordinator ?? '')
+    expect(successor.injections).toHaveLength(1)
+    expect(textOf(successor.injections[0])).toContain('Who reviews the parser?')
+    expect(textOf(successor.injections[0])).toContain(second.topicId ?? '')
+    expect(harness.board.claim(WORKSPACE, 'build')?.claims.map((entry) => entry.root)).toEqual([
+      'root-a',
+    ])
+    expect(b.injections.length).toBeGreaterThan(0)
+  })
+
+  for (const status of ['idle', 'running'] as const) {
+    it(`moves a ${status} selected coordinator during publication and routes the same topic to a successor`, async () => {
+      const harness = await createHarness()
+      harness.agents.nextStatus = status
+      const a = harness.root('root-a', { status: 'running' })
+      const b = harness.root('root-b', { status: 'running' })
+      const first = await harness.escalate(a, 'Who builds the parser?', 'parser')
+      const managerId = first.coordinator ?? ''
+      const manager = managerAgent(harness, managerId)
+      expect(manager.status).toBe(status)
+      manager.injections.length = 0
+      manager.followups.length = 0
+
+      const gate = harness.storage.pausePutOnce('topics')
+      const pending = harness.escalate(a, 'Who reviews the parser?', 'parser')
+      await gate.reached
+      harness.workingDirectory.set(managerId, OTHER_WORKSPACE)
+      gate.release()
+      const second = await pending
+
+      expect(second.kind).toBe('escalated')
+      expect(second.coordinator).toBeDefined()
+      expect(second.coordinator).not.toBe(managerId)
+      expect(manager.injections).toHaveLength(0)
+      expect(manager.followups).toHaveLength(0)
+      expect(harness.board.managerOf(managerId)?.status).toBe('retired')
+      expect(harness.board.topic(first.topicId ?? '')).toMatchObject({
+        status: 'closed',
+        reason: 'unavailable',
+      })
+      const open = harness.board.openTopics(WORKSPACE)
+      expect(open).toHaveLength(1)
+      expect(open[0]).toMatchObject({
+        id: second.topicId,
+        question: 'Who reviews the parser?',
+        participants: ['root-a', 'root-b'],
+      })
+      expect(harness.board.claim(WORKSPACE, 'parser')?.claims.map((entry) => entry.root)).toEqual([
+        'root-a',
+      ])
+      const successor = managerAgent(harness, second.coordinator ?? '')
+      expect(successor.session.id).toBe(second.coordinator)
+      expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(second.coordinator)
+      const delivered = noticeTexts(successor.notices())
+      expect(delivered.some((text) => text.includes('Who reviews the parser?'))).toBe(true)
+      expect(delivered.some((text) => text.includes(second.topicId ?? ''))).toBe(true)
+      expect(harness.board.delivery(second.topicId ?? '', 'root-a')).toBeUndefined()
+      expect(b.injections.length).toBeGreaterThan(0)
+    })
+  }
 })
 
 describe('quiet and immediate rotation', () => {
@@ -144,7 +284,12 @@ describe('quiet and immediate rotation', () => {
       rotationPending: true,
     })
     expect(harness.agents.created).toHaveLength(1)
-    await closeBothTopics(harness, managerId, [topicId, second.topicId ?? ''])
+    const results = await closeBothTopics(harness, managerId, [topicId, second.topicId ?? ''])
+    expect(results[0]?.text).toContain(topicId)
+    expect(results[1]?.settled).toBe(true)
+    expect(results[1]?.text).toContain('processed')
+    expect(results[1]?.text).not.toContain(second.topicId ?? '')
+    expect(results[1]?.text).not.toContain('settled by the coordinator')
     const successor = harness.board.currentManager(WORKSPACE)
     expect(successor?.sessionId).not.toBe(managerId)
     expect(successor?.number).toBe(2)
@@ -256,7 +401,7 @@ describe('quiet and immediate rotation', () => {
     expect(harness.agents.created).toHaveLength(2)
   })
 
-  it('keeps a retired manager readable and refuses its late decision', async () => {
+  it('keeps a retired manager readable and refuses its late decision without board details', async () => {
     const { harness, managerId, topicId } = await firstEscalation()
     harness.tokenMeter.setRatio(managerId, 0.85)
     await harness.coordinator.evaluate()
@@ -266,10 +411,17 @@ describe('quiet and immediate rotation', () => {
     expect(harness.agents.get(managerId)).toBeDefined()
     expect(harness.workspaceRegistry.archivedSessionIds).not.toContain(managerId)
     const oldAgent = managerAgent(harness, managerId)
+    oldAgent.user('retired chat stays readable')
+    const transcriptBefore = oldAgent.session.deriveMessages().map((message) => message.id)
     const late = await harness.decide(oldAgent, topicId, { outcome: 'the old manager decided' })
     expect(late.settled).toBe(false)
+    expect(late.text).not.toContain(topicId)
+    expect(late.text).not.toContain(managerId)
+    expect(late.text).not.toContain('the old manager decided')
+    expect(late.text).not.toContain('status')
     expect(harness.board.topic(topicId)?.status).toBe('open')
     expect(harness.board.decisions()).toHaveLength(0)
+    expect(oldAgent.session.deriveMessages().map((message) => message.id)).toEqual(transcriptBefore)
     const successor = await harness.decide(managerAgent(harness, successorId), topicId, {
       outcome: 'the successor decided',
     })
@@ -282,6 +434,9 @@ describe('quiet and immediate rotation', () => {
 describe('managed handover', () => {
   it('gives the successor the durable board without the predecessor transcript', async () => {
     const { harness, managerId, topicId } = await firstEscalation()
+    const predecessor = managerAgent(harness, managerId)
+    predecessor.user('predecessor private note')
+    const predecessorTranscript = predecessor.session.deriveMessages().map((message) => message.id)
     harness.tokenMeter.setRatio(managerId, 0.85)
     await harness.coordinator.evaluate()
     const successorId = harness.board.currentManager(WORKSPACE)?.sessionId ?? ''
@@ -297,5 +452,126 @@ describe('managed handover', () => {
     expect(harness.agents.created.at(-1)?.agent.session.id).toBe(successorId)
     expect(harness.sessionTitle.titles.get(successorId)).toBe('Coordinator · repo · #2')
     expect(harness.agents.get(successorId)?.session.header?.parentSession).toBeUndefined()
+    const successor = managerAgent(harness, successorId)
+    const handover = successor.notices().find((message) => message.source.kind === 'coordinator')
+    expect(handover).toBeDefined()
+    const handoverText = textOf(handover)
+    expect(handoverText).toContain('predecessor')
+    expect(handoverText).toContain(topicId)
+    expect(handoverText).toContain('Who builds the parser?')
+    expect(handoverText).not.toContain('predecessor private note')
+    expect(successor.session.deriveMessages()).toHaveLength(0)
+    successor.drainInbox()
+    expect(textOf(successor.session.deriveMessages()[0])).not.toContain('predecessor private note')
+    // The predecessor's transcript stays intact in its own chat.
+    expect(
+      harness.agents
+        .get(managerId)
+        ?.session.deriveMessages()
+        .map((m) => m.id),
+    ).toEqual(predecessorTranscript)
+  })
+
+  it('omits handover and wake-up when the successor is outside the workspace', async () => {
+    const { harness, managerId } = await firstEscalation()
+    const predecessor = managerAgent(harness, managerId)
+    predecessor.injections.length = 0
+    predecessor.followups.length = 0
+    const originalPin = harness.workspaceRegistry.pinSession.bind(harness.workspaceRegistry)
+    harness.workspaceRegistry.pinSession = async (sessionId) => {
+      await originalPin(sessionId)
+      if (sessionId !== managerId) harness.workingDirectory.set(sessionId, OTHER_WORKSPACE)
+    }
+    harness.tokenMeter.setRatio(managerId, 0.85)
+    await harness.coordinator.evaluate()
+    const successorId = harness.board.currentManager(WORKSPACE)?.sessionId ?? ''
+    expect(successorId).not.toBe(managerId)
+    expect(harness.board.managerOf(managerId)?.status).toBe('retired')
+    const successor = managerAgent(harness, successorId)
+    expect(successor.injections).toHaveLength(0)
+    expect(successor.followups).toHaveLength(0)
+    expect(successor.notices()).toHaveLength(0)
+    expect(harness.agents.scopes.get(successorId)?.boardText() ?? '').not.toContain('Open topics:')
+    expect(predecessor.notices()).toHaveLength(0)
+  })
+})
+
+describe('live board authority', () => {
+  it('withholds live board context from a moved manager even before retirement', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a', { status: 'running' })
+    harness.root('root-b', { status: 'running' })
+    const first = await harness.escalate(a, 'Who builds the parser?', 'parser')
+    const managerId = first.coordinator ?? ''
+    const manager = managerAgent(harness, managerId)
+    manager.user('user constraint kept in old chat')
+    const scope = harness.agents.scopes.get(managerId)
+    expect(scope).toBeDefined()
+    expect(scope?.boardText()).toContain(first.topicId ?? '')
+    const transcriptBefore = manager.session.deriveMessages().map((message) => message.id)
+    const noticesBefore = manager.notices().length
+
+    harness.workingDirectory.set(managerId, OTHER_WORKSPACE)
+    const movedText = scope?.boardText() ?? ''
+    expect(movedText).not.toContain(first.topicId ?? '')
+    expect(movedText).not.toContain('Open topics:')
+
+    await harness.coordinator.managerUnavailable(managerId)
+    expect(harness.board.managerOf(managerId)?.status).toBe('retired')
+    const second = await harness.escalate(a, 'Who reviews the new parser?', 'build')
+    expect(second.kind).toBe('escalated')
+    expect(second.coordinator).not.toBe(managerId)
+    const successorScope = harness.agents.scopes.get(second.coordinator ?? '')
+    expect(successorScope?.boardText()).toContain(second.topicId ?? '')
+    expect(successorScope?.boardText()).toContain('Who reviews the new parser?')
+
+    harness.workingDirectory.set(managerId, WORKSPACE)
+    const retiredText = scope?.boardText() ?? ''
+    expect(retiredText).not.toContain(second.topicId ?? '')
+    expect(retiredText).not.toContain('Who reviews the new parser?')
+    expect(retiredText).not.toContain('Open topics:')
+    expect(manager.session.deriveMessages().map((message) => message.id)).toEqual(transcriptBefore)
+    expect(manager.notices().length).toBe(noticesBefore)
+    expect(harness.workspaceRegistry.archivedSessionIds).not.toContain(managerId)
+  })
+
+  it('withholds live board context from a retired manager that stayed in the workspace', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a', { status: 'running' })
+    harness.root('root-b', { status: 'running' })
+    const first = await harness.escalate(a, 'Who builds the parser?', 'parser')
+    const managerId = first.coordinator ?? ''
+    const manager = managerAgent(harness, managerId)
+    const scope = harness.agents.scopes.get(managerId)
+    expect(scope?.boardText()).toContain(first.topicId ?? '')
+    const transcriptBefore = manager.session.deriveMessages().map((message) => message.id)
+
+    harness.workspaceRegistry.archivedSessionIds.push(managerId)
+    const second = await harness.escalate(a, 'Who reviews?', 'build')
+    expect(second.kind).toBe('escalated')
+    expect(second.coordinator).not.toBe(managerId)
+    expect(harness.agents.get(managerId)).toBeDefined()
+    const oldText = scope?.boardText() ?? ''
+    expect(oldText).not.toContain(first.topicId ?? '')
+    expect(oldText).not.toContain(second.topicId ?? '')
+    expect(oldText).not.toContain('Who reviews?')
+    expect(oldText).not.toContain('Open topics:')
+    const successorScope = harness.agents.scopes.get(second.coordinator ?? '')
+    expect(successorScope?.boardText()).toContain(second.topicId ?? '')
+    expect(manager.session.deriveMessages().map((message) => message.id)).toEqual(transcriptBefore)
+  })
+
+  it('withholds the board when the current manager has no live agent', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a')
+    harness.root('root-b', { status: 'running' })
+    const first = await harness.escalate(a, 'Who builds?', 'parser')
+    const managerId = first.coordinator ?? ''
+    const scope = harness.agents.scopes.get(managerId)
+    expect(scope?.boardText()).toContain(first.topicId ?? '')
+    harness.agents.live.delete(managerId)
+    const text = scope?.boardText() ?? ''
+    expect(text).not.toContain(first.topicId ?? '')
+    expect(text).not.toContain('Open topics:')
   })
 })

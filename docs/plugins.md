@@ -789,17 +789,32 @@ process: Desktop and a separately running web daemon each coordinate only the Se
 **Escalation.** A live root calls the `coordinator` tool with `action: "escalate"`, the question, and
 an optional disputed resource, then keeps working; the tool result names the coordinator Session and
 the topic and the outcome arrives later as a coordination notice. The plugin resolves the workspace
-from the caller's working directory and counts live parentless roots in that workspace and Host,
-excluding every manager Session. A lone root gets `no peers` and the plugin creates no manager and no
-topic. A subagent, or any caller whose root is not itself, is declined with a pointer to its root.
-Sessions in another workspace or another Host never count as peers, produce a notice, or share the
-lease table.
+from the caller's working directory and counts only other parentless root Sessions in that workspace
+and Host whose agent is `running` at selection time. The caller, current and retired coordinator
+managers, and subagents are excluded; pinning has no effect on eligibility. When no other root is
+running, escalation returns exactly `{"text":"no peers"}` before manager selection: it creates or
+resumes no coordinator, records no topic or claim, sends no notice, and wakes nobody. A subagent, or
+any caller whose root is not itself, is declined with a pointer to its root. Sessions in another
+workspace or another Host never count as peers, produce a notice, or share the lease table. The plugin
+records the asker and every selected peer exactly once as participants, and reports `escalated` and
+sends opening notices only after the coordinator accepts the question. Opening notices are transient:
+each is injected only into a selected peer still running in the workspace at dispatch; an idle peer
+or one that changed workspace is skipped without a pending notice or wake-up and remains a
+participant.
 
 **Lifecycle.** The first eligible escalation creates one ordinary, parentless root Session with
 `ctx.agents.create`, titled `Coordinator · <workspace> · #N`, pins it, and records it as the current
-manager. Later escalations reuse a live manager or resume it with `ctx.agents.resume`. A manager the
-user archived is excluded and a successor with the next number takes over. Manager selection is
-serialized per workspace, so two simultaneous first escalations settle on one coordinator.
+manager. Later escalations reuse a live manager or resume it with `ctx.agents.resume` only while its
+live agent remains in the topic's workspace and Host. A manager the user archived is excluded and a
+successor with the next number takes over. Manager selection is serialized per workspace, so two
+simultaneous first escalations settle on one coordinator. The plugin checks the coordinator's live
+workspace at reuse, at dispatch immediately before sending the question, and on recovery. If the
+manager has moved, it receives neither `inject` nor `followup` and no live board context: the plugin
+completes prior topics from their saved decisions first, closes overdue undecided prior topics as
+`timeout` and the rest as `unavailable`, retires the moved manager, and seeks an eligible successor in
+the original workspace. The new topic keeps its original ID, question, participants, and claim; an
+accepting successor receives that same open topic without a second question record, or the topic
+closes once as `unavailable` with no opening notices when no successor can be selected.
 
 A quiet point is zero open topics. When a manager reaches the quiet pressure, turn, or idle threshold,
 or when none of its coordinated roots is live (generation turnover), rotation waits for the board to
@@ -807,30 +822,46 @@ close its open topics; when the board already has none, it turns over immediatel
 threshold rotates immediately, including with topics open; the consecutive-failure threshold retires
 a manager whose failed turn has already settled its topics. The successor is a fresh pinned root with
 the next number that reads the durable board, including open topics, decisions, and lease holders;
-the predecessor's transcript is not copied. Retirement leaves
-the predecessor readable, does not archive it, and a retired manager can no longer publish an outcome.
+the predecessor's transcript is not copied. Retirement leaves the predecessor readable, does not
+archive it, and a retired manager can no longer publish an outcome. Every live board read by an agent
+or tool, including dynamic system context, handover, and `decide` results, requires the recipient to
+be the workspace's current manager with a live agent in that workspace on the same Host. A moved or
+retired manager loses live board data even if it returns to the workspace, while its earlier chat
+history stays intact and readable. An unauthorized `decide` call receives a generic refusal without
+topic or decision details and changes nothing; a decision already processed before a quiet rotation
+returns a neutral confirmation without board data.
 
 **Autonomous decisions.** The coordinator's scoped prompt carries the board on every model step and
 tells it to decide and publish without asking the user. Its scoped `tools.guard` denies
 `ask_user_question` for that agent only. The coordinator publishes with
 `action: "decide"`, the `topicId`, an optional `holder`, and a short `outcome`; the plugin records the
 decision, applies the lease outcome, closes the topic, and only then notifies the participating roots.
-A message the user types into the coordinator's own chat is an ordinary user message and an external
-constraint; the coordinator continues without requesting a reply. A late or repeated decision cannot
-replace a recorded outcome.
+Outcomes are injected into running participants; only an idle asker may be woken by `followup`. An
+outcome for any other idle participant stays durably pending without `deliveredAt` or a wake-up until
+that root is running again. The same role and activity rules apply to decisions, fallback outcomes,
+immediate delivery, periodic evaluation, agent adoption, Host recovery, and previously persisted
+topics. Notice IDs remain `coordinator-outcome:<topicId>:<sessionId>`; receipt checks search both the
+Session log and the accessible `inbox.nextStep` / `inbox.nextTurn` queues, so a notice already queued
+in an inbox has its missing delivery marker repaired without a second send. Rejected sends remain
+pending and retryable. A message the user types into the coordinator's own chat is an ordinary user
+message and an external constraint; the coordinator continues without requesting a reply. A late or
+repeated decision cannot replace a recorded outcome.
 
 **Authority.** Decisions are advisory except for the plugin's own lease table. A coordination decision
 never authorizes a destructive action: approval stays with the acting Session's ordinary approval
 path, and the outcome notice says so.
 
-**Fallback.** At 30 minutes unanswered, or as soon as the manager is unavailable (it cannot resume) or
-a coordinator turn fails, the plugin settles the topic itself without waiting for the user. A first
-escalation whose coordinator cannot be created still records the question and settles it unavailable,
-so the asker learns the outcome instead of losing it; a storage write error is not manager
-unavailability and fails the call instead. The
-current holder keeps the resource or the resource stays unassigned on a tie, write scope cannot
-expand, the reason is recorded once, and the affected roots receive the same notice the coordinator
-would have sent; a late answer is refused. An unanswered topic uses its original opening time, so a
+**Fallback.** At 30 minutes unanswered, or as soon as the manager is unavailable (it cannot resume or
+has left the workspace), a coordinator turn fails, or the coordinator rejects question delivery, the
+plugin settles the topic itself without waiting for the user. Rejection by either an idle
+coordinator's `followup` or a running coordinator's `inject` settles the recorded new topic once as
+`failure`, sends no opening notices, and returns unavailability with the topic ID and no coordinator
+ID. A first escalation whose coordinator cannot be created still records the question and settles it
+unavailable, so the asker learns the outcome instead of losing it; a storage write error is not
+manager unavailability and fails the call instead. The current holder keeps the resource or the
+resource stays unassigned on a tie, write scope cannot expand, the reason is recorded once, and the
+affected roots receive the same notice the coordinator would have sent subject to the role and
+activity rules above; a late answer is refused. An unanswered topic uses its original opening time, so a
 Host restart applies an already-due deadline. The board lives in a per-Host storage domain
 (`dsh_studio_coordinator_<profile>_<digest>`, a storage unit name stable across that Host's
 restarts) with manager, topic, message, decision, and claim records; a restart reconstructs it
