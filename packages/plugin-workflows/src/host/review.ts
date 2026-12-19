@@ -2187,7 +2187,12 @@ export type ReviewDisposition = 'approved' | 'live' | 'needs_repair' | 'review_e
  * stays due instead of suppressing an eligible round.
  */
 export function reviewDisposition(input: {
-  readonly settled?: Pick<SettledReviewRound, 'verdict' | 'record'> | undefined
+  readonly settled?:
+    | {
+        readonly verdict: ReviewVerdict
+        readonly record: { readonly failureClass?: unknown }
+      }
+    | undefined
   readonly approved?: boolean
   readonly live?: boolean
 }): ReviewDisposition {
@@ -2540,7 +2545,8 @@ export async function settleStoredReviewRound(input: {
     ...(settled.record.section === undefined ? {} : { section: settled.record.section }),
     ...(settled.record.taskId === undefined ? {} : { taskId: settled.record.taskId }),
   })
-  const terminalError = settled.verdict === 'ERROR' && isTerminalReviewError(settled.record.failureClass)
+  const terminalError =
+    settled.verdict === 'ERROR' && isTerminalReviewError(settled.record.failureClass)
   const remedy = terminalError
     ? 'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception'
     : `fix the findings so the reviewed digest moves, or ${freshRound}`

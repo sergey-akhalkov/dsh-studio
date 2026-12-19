@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import {
+  beginPendingPublication,
+  priorApprovalBytes,
+  settlePendingPublication,
+} from '../shared/publication-journal.js'
 import { writeAtomic } from './approval-store.js'
 import { type Definition, reviewStoreOf } from './definitions.js'
 import { reviewDigest } from './evidence.js'
@@ -14,10 +19,9 @@ import {
   consumeReviewRequest,
   containedRecordTarget,
   isTerminalReviewError,
-  preparedReviewDigest,
   portableApprovalPath,
+  preparedReviewDigest,
   publishReviewOutcome,
-  reviewRecordPathOf,
   type ResolvedReviewer,
   type ReviewAttemptHandle,
   type ReviewAttemptOutcome,
@@ -27,15 +31,12 @@ import {
   readReviewRecordFingerprint,
   readSettledReviewRound,
   recordReviewFailure,
+  reviewDisposition,
+  reviewRecordPathOf,
   type SettledReviewRound,
   sectionReviewDigest,
   settleStoredReviewRound,
 } from './review.js'
-import {
-  beginPendingPublication,
-  priorApprovalBytes,
-  settlePendingPublication,
-} from '../shared/publication-journal.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import {
   type ClassifiedFailure,
@@ -1609,7 +1610,10 @@ export class ReviewScheduler {
           recordId: only.id,
         }).catch(() => undefined)
         if (candidate !== undefined && candidate.verdict !== 'PASS') {
-          const taskDigest = preparedReviewDigest({ ...request.prepared, section: undefined }, request.step)
+          const taskDigest = preparedReviewDigest(
+            { ...request.prepared, section: undefined },
+            request.step,
+          )
           const candidateScope =
             typeof candidate.record.scopeDigest === 'string'
               ? candidate.record.scopeDigest
@@ -1635,17 +1639,22 @@ export class ReviewScheduler {
     // scopeDigest when recorded, otherwise the prepared reviewed digest.
     const matched =
       recordScope !== undefined
-      ? request.prepared.scopeDigest === recordScope
-        ? effective
-        : undefined
-      : effective.digest === bindingDigest
-        ? effective
-        : undefined
+        ? request.prepared.scopeDigest === recordScope
+          ? effective
+          : undefined
+        : effective.digest === bindingDigest
+          ? effective
+          : undefined
     if (matched === undefined) return undefined
+    const disposition = reviewDisposition({ settled: matched })
+    if (disposition === 'due') return undefined
     // A direct owner confirmation authorizes one exceptional unchanged round;
     // the host revalidates it against the exact settled verdict here, under the
     // scheduler's admission synchronization and immediately before activation.
-    if (this.host.ownerOverrideApplies?.(request.run.id, request, matched) === true) {
+    if (
+      (disposition === 'needs_repair' || disposition === 'review_error') &&
+      this.host.ownerOverrideApplies?.(request.run.id, request, matched) === true
+    ) {
       return undefined
     }
     return matched
@@ -2084,8 +2093,7 @@ export class ReviewScheduler {
       }
     }
     const finalOutcome = teardownConfirmed ? outcome : withUnconfirmedTeardown(outcome)
-    const exceptionalRound =
-      typeof entry.request.run.context.ownerOverrideGrant === 'string'
+    const exceptionalRound = typeof entry.request.run.context.ownerOverrideGrant === 'string'
     // Capture the prior authoritative local record before an exceptional round
     // can touch it; a failed attempt without a new verdict must leave it
     // byte-identical and authoritative instead of replacing it with ERROR.
@@ -2094,10 +2102,9 @@ export class ReviewScheduler {
     if (exceptionalRound) {
       try {
         priorRecordRelative = reviewRecordPathOf(entry.request)
-        priorRecordBytes = await readFile(
-          join(entry.workspace, priorRecordRelative),
-          'utf8',
-        ).catch(() => undefined)
+        priorRecordBytes = await readFile(join(entry.workspace, priorRecordRelative), 'utf8').catch(
+          () => undefined,
+        )
       } catch {
         priorRecordRelative = undefined
         priorRecordBytes = undefined

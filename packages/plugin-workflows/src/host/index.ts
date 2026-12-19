@@ -12,6 +12,7 @@ import type {
 } from '@deepseek-ai/dsh-subagent'
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
+import { readPendingPublications } from '../shared/publication-journal.js'
 import { AdmissionLockError, acquireFileLock } from './admission-lock.js'
 import { adoptChange } from './adoption.js'
 import { registerWorkflowRoutes } from './api.js'
@@ -249,6 +250,7 @@ import {
   resolveReviewQueue,
   resolveReviewTimeoutSource,
   reviewDigest,
+  reviewDisposition,
   reviewPhase,
   reviewUnitDigests,
   reviewUnitKey,
@@ -260,7 +262,6 @@ import {
   TASK_ID_PATTERN,
 } from './review.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
-import { readPendingPublications } from '../shared/publication-journal.js'
 import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js'
 import {
   publishedReviewRunId,
@@ -1552,8 +1553,8 @@ function taskUnitSettlementOf(
         legacyTaskId !== undefined
           ? { taskId: legacyTaskId }
           : unit.section === undefined
-          ? { taskId: unit.missing[0]?.id }
-          : { sectionKey: unit.section.key },
+            ? { taskId: unit.missing[0]?.id }
+            : { sectionKey: unit.section.key },
       )
       const scopeTree = await scopedReviewTree(
         workspace,
@@ -1673,7 +1674,7 @@ async function reviewCloseStatus(
         // recorded evidence named another record.
         const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs)
         if (settled?.verdict === 'PASS') return undefined
-        if (settled?.verdict === 'FINDINGS') {
+        if (settled !== undefined && reviewDisposition({ settled }) === 'needs_repair') {
           return {
             uncovered: [],
             live: [],
@@ -1819,7 +1820,20 @@ async function reviewCloseStatus(
         ...(rule === undefined ? {} : { rule }),
         openRuns,
       })
-      if (entryUnit.settled?.verdict === 'FINDINGS') needsRepair.push(text)
+      const disposition =
+        entryUnit.settled === undefined
+          ? 'due'
+          : reviewDisposition({
+              settled: {
+                verdict: entryUnit.settled.verdict,
+                record: {
+                  ...(entryUnit.settled.failureClass === undefined
+                    ? {}
+                    : { failureClass: entryUnit.settled.failureClass }),
+                },
+              },
+            })
+      if (disposition === 'needs_repair') needsRepair.push(text)
       else uncovered.push(text)
     }
   }
@@ -10117,21 +10131,23 @@ export function apply(
           const prepared = await failurePrepared()
           if (aborted()) return undefined
           const exceptionalFailure = preserveExceptionalFailure(resolved.error, 'config')
-          const failure = exceptionalFailure ?? await recordReviewFailure({
-            run: reviewRun,
-            definition: reviewDefinition,
-            step,
-            reviewer: { id: spec.target, provider: 'unconfigured' },
-            context,
-            change,
-            ...(task === undefined ? {} : { task }),
-            prepared,
-            session: sessionId,
-            error: resolved.error,
-            failureClass: 'config',
-            now: journal.time(),
-            cancelled: aborted,
-          })
+          const failure =
+            exceptionalFailure ??
+            (await recordReviewFailure({
+              run: reviewRun,
+              definition: reviewDefinition,
+              step,
+              reviewer: { id: spec.target, provider: 'unconfigured' },
+              context,
+              change,
+              ...(task === undefined ? {} : { task }),
+              prepared,
+              session: sessionId,
+              error: resolved.error,
+              failureClass: 'config',
+              now: journal.time(),
+              cancelled: aborted,
+            }))
           retainTerminalReview(workspace, failure, step.id)
           // The stop can land during the record write: abandon the advance and
           // leave the run open; the record stays as evidence.
@@ -10147,21 +10163,23 @@ export function apply(
           if (aborted()) return undefined
           const unavailable = `review target "${resolved.reviewer.id}" (provider "${resolved.reviewer.provider}") cannot start: the host subagent service is unavailable; register a subagent provider or restart the host with the subagent service, then re-run the review`
           const exceptionalFailure = preserveExceptionalFailure(unavailable, 'provider-not-started')
-          const failure = exceptionalFailure ?? await recordReviewFailure({
-            run: reviewRun,
-            definition: reviewDefinition,
-            step,
-            reviewer: resolved.reviewer,
-            context,
-            change,
-            ...(task === undefined ? {} : { task }),
-            prepared,
-            session: sessionId,
-            error: unavailable,
-            failureClass: 'provider-not-started',
-            now: journal.time(),
-            cancelled: aborted,
-          })
+          const failure =
+            exceptionalFailure ??
+            (await recordReviewFailure({
+              run: reviewRun,
+              definition: reviewDefinition,
+              step,
+              reviewer: resolved.reviewer,
+              context,
+              change,
+              ...(task === undefined ? {} : { task }),
+              prepared,
+              session: sessionId,
+              error: unavailable,
+              failureClass: 'provider-not-started',
+              now: journal.time(),
+              cancelled: aborted,
+            }))
           retainTerminalReview(workspace, failure, step.id)
           // The stop can land during the record write: abandon the advance and
           // leave the run open; the record stays as evidence.
@@ -16343,8 +16361,7 @@ export function apply(
           entry.tasks.some((candidate) => candidate.id === task.id),
       )
       if (section !== undefined) {
-        const soleChecked =
-          section.covered.length === 1 && section.covered[0]?.id === task.id
+        const soleChecked = section.covered.length === 1 && section.covered[0]?.id === task.id
         let hasSectionRecord = false
         if (!soleChecked) {
           const settled = await readSettledReviewRound({
@@ -16449,9 +16466,7 @@ export function apply(
    */
   const stagedApprovalGuardAvailable = async (workspace: string): Promise<boolean> => {
     try {
-      const configured = (
-        await defaultGit(['config', '--get', 'core.hooksPath'], workspace)
-      )
+      const configured = (await defaultGit(['config', '--get', 'core.hooksPath'], workspace))
         .toString()
         .trim()
       if (configured === '' || isAbsolute(configured)) return false
@@ -16624,8 +16639,7 @@ export function apply(
                 change: row.change,
                 unit: label,
                 selection: { change: row.change, ...selector },
-                disposition:
-                  settledEntry.verdict === 'FINDINGS' ? 'needs_repair' : 'review_error',
+                disposition: settledEntry.verdict === 'FINDINGS' ? 'needs_repair' : 'review_error',
                 detail,
               })
             }
@@ -16733,8 +16747,7 @@ export function apply(
               )
             }
             const changeName = String(context.name)
-            const taskIdValue =
-              typeof context.taskId === 'string' ? context.taskId : undefined
+            const taskIdValue = typeof context.taskId === 'string' ? context.taskId : undefined
             const covered = Array.isArray(context.taskIds)
               ? context.taskIds.filter((entry): entry is string => typeof entry === 'string')
               : taskIdValue === undefined
@@ -16785,8 +16798,7 @@ export function apply(
                 timeoutAction: 'block',
               })
               const authorized =
-                asked.timedOut !== true &&
-                (asked.answer ?? '').trim().toLowerCase() === 'yes'
+                asked.timedOut !== true && (asked.answer ?? '').trim().toLowerCase() === 'yes'
               if (!authorized || cancelled()) {
                 throw new Error(
                   'workflows: the owner did not authorize the exceptional unchanged review round; nothing started',
@@ -16798,10 +16810,7 @@ export function apply(
                 session: sessionId,
                 definitionId: definition.id,
                 rule: reviewIdentityOf(definition, reviewStep),
-                phase: reviewPhase(
-                  reviewStep.review?.scope ?? 'whole',
-                  reviewStep.review?.phase,
-                ),
+                phase: reviewPhase(reviewStep.review?.scope ?? 'whole', reviewStep.review?.phase),
                 change: changeName,
                 ...(taskIdValue === undefined ? {} : { taskId: taskIdValue }),
                 taskIds: covered,

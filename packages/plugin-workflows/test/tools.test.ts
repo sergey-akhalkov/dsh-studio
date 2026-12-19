@@ -718,6 +718,50 @@ describe('batch review start', () => {
     expect(calls.starts).toBe(0)
   })
 
+  it('reports five unchanged blocking units with stored dispositions and starts zero reviewers', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const entry = definition('task-review', { settings: settings() })
+    let starts = 0
+    const due: DueReviewStart[] = [
+      ...Array.from({ length: 4 }, (_, index) => ({
+        definition: 'task-review',
+        change: `change-${String(index)}`,
+        unit: `1.${String(index + 1)} Unit ${String(index)}`,
+        selection: { change: `change-${String(index)}`, section: `1` },
+        disposition: 'needs_repair' as const,
+        detail: `FINDINGS at digest ${'a'.repeat(12)}…; findings 2`,
+      })),
+      {
+        definition: 'task-review',
+        change: 'change-error',
+        unit: '1.5 Error',
+        selection: { change: 'change-error', section: '1' },
+        disposition: 'review_error' as const,
+        detail: `ERROR (invalid-output) at digest ${'b'.repeat(12)}…; findings 0`,
+      },
+    ]
+    const target: WorkflowsToolHost = {
+      ...host([entry], [], calls),
+      dueReviewStarts: async () => due,
+      startRun: async () => {
+        starts += 1
+        return { run: runFor('/workspace'), firstStep: 'review' }
+      },
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    expect(text.split('\n')[0]).toBe(
+      '5 due review units: 0 started, 5 suppressed, 0 refused, 0 already live',
+    )
+    expect(text).toContain('change-0 task-review 1.1 Unit 0: suppressed (needs_repair:')
+    expect(text).toContain('change-3 task-review 1.4 Unit 3: suppressed (needs_repair:')
+    expect(text).toContain(
+      'change-error task-review 1.5 Error: suppressed (review_error: ERROR (invalid-output) at digest bbbbbbbbbbbb…; findings 0)',
+    )
+    expect(text).toContain('FINDINGS at digest aaaaaaaaaaaa')
+    expect(starts).toBe(0)
+    expect(calls.starts).toBe(0)
+  })
+
   it('bounds the report and turns one failed start into its own refusal line', async () => {
     const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
     const entry = definition('task-review', { settings: settings() })
