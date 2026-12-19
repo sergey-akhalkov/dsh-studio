@@ -945,6 +945,15 @@ export function decide(input) {
         });
         changed = true;
     }
+    if (record.verification !== undefined && record.verification.proposalId === undefined) {
+        record = withDefined(record, {
+            verification: {
+                ...record.verification,
+                proposalId: options.nextId?.() ?? `proposal-${record.revision}-${now}`,
+            },
+        });
+        changed = true;
+    }
     // 3. Explicit completion and verified completion.
     if (event.kind === 'completion-proposal') {
         if (goal.phase === 'complete' || record.state === 'COMPLETED') {
@@ -954,11 +963,13 @@ export function decide(input) {
             const prior = record.verification;
             const evidence = [...prior.evidence];
             for (const entry of event.evidence) {
-                const duplicate = evidence.some((existing) => existing.criterion === entry.criterion &&
+                const index = evidence.findIndex((existing) => existing.criterion === entry.criterion &&
                     existing.kind === entry.kind &&
                     existing.ref === entry.ref &&
                     existing.evidence === entry.evidence);
-                if (!duplicate)
+                if (index >= 0)
+                    evidence[index] = entry;
+                else
                     evidence.push(entry);
             }
             const source = prior.source === 'checkpoint' && event.source !== 'checkpoint' ? event.source : prior.source;
@@ -994,11 +1005,26 @@ export function decide(input) {
                 reason: 'completion evidence updated; verification requested',
             };
         }
+        const evidence = [
+            ...(record.verification?.proposalRevision === goal.revision
+                ? record.verification.evidence
+                : []),
+        ];
+        for (const entry of event.evidence) {
+            const index = evidence.findIndex((existing) => existing.criterion === entry.criterion &&
+                existing.kind === entry.kind &&
+                existing.ref === entry.ref &&
+                existing.evidence === entry.evidence);
+            if (index >= 0)
+                evidence[index] = entry;
+            else
+                evidence.push(entry);
+        }
         const verification = {
             proposalId: options.nextId?.() ?? `proposal-${goal.revision}-${now}`,
             proposalRevision: goal.revision,
             source: event.source,
-            evidence: event.evidence,
+            evidence,
             requestedAt: now,
             attempt: 1,
         };
@@ -1030,11 +1056,28 @@ export function decide(input) {
     if (event.kind === 'verification-result') {
         if (event.proposalRevision !== goal.revision ||
             record.verification === undefined ||
-            (event.goalId !== undefined && event.goalId !== goal.id) ||
-            (event.proposalId !== undefined && event.proposalId !== record.verification.proposalId)) {
+            event.goalId !== goal.id ||
+            event.proposalId === undefined ||
+            record.verification.proposalId === undefined ||
+            event.proposalId !== record.verification.proposalId) {
             return { record, changed, startAttempt: false, reason: 'stale verification result ignored' };
         }
-        const result = event.result;
+        const raw = event.result;
+        const validResult = typeof raw === 'object' &&
+            raw !== null &&
+            typeof raw.verified === 'boolean' &&
+            (raw.missing === undefined ||
+                (Array.isArray(raw.missing) &&
+                    raw.missing.every((entry) => typeof entry === 'string'))) &&
+            (raw.scopeChanges === undefined ||
+                (Array.isArray(raw.scopeChanges) &&
+                    raw.scopeChanges.every((entry) => typeof entry === 'string'))) &&
+            (raw.optionalImprovements === undefined ||
+                (Array.isArray(raw.optionalImprovements) &&
+                    raw.optionalImprovements.every((entry) => typeof entry === 'string')));
+        const result = validResult
+            ? raw
+            : { verified: false, malformed: true, missing: ['malformed verification output'] };
         if (result.unavailable === true || result.malformed === true) {
             const nextAttempt = record.verification.attempt + 1;
             const delay = retryDelayMs(nextAttempt - 1, options.retryDelaysMs, options.random);
@@ -1054,7 +1097,9 @@ export function decide(input) {
             });
             return { record, changed: true, startAttempt: false, reason: 'verification retry scheduled' };
         }
-        if (result.verified && (result.missing === undefined || result.missing.length === 0)) {
+        if (result.verified === true &&
+            (result.missing === undefined || result.missing.length === 0) &&
+            (result.scopeChanges === undefined || result.scopeChanges.length === 0)) {
             // Optional improvements and scope changes never alter the accepted criteria.
             record = withDefined(record, {
                 state: 'COMPLETED',
