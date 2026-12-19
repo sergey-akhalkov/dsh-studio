@@ -1424,9 +1424,7 @@ function fakeHost(
         const addedPendingSteer = steers
           .slice(steerStart)
           .some((message) => JSON.stringify(message).includes('workflows state is being prepared'))
-        const transient =
-          reason.includes('workflows state is being prepared') ||
-          reason.includes('run history could not be read completely')
+        const transient = reason.includes('workflows state is being prepared')
         if (!transient && !addedPendingSteer) {
           return outcome
         }
@@ -9310,6 +9308,9 @@ describe('configured maxRuns', { timeout: 120_000 }, () => {
         (run) => run.definition.id === 'task-review',
       ),
     )
+    // Let the background trigger record finish its run-store write so the next
+    // prepared pre-execute does not observe a transiently moving revision.
+    await new Promise((resolve) => setTimeout(resolve, 1_000))
     // A non-review trigger at the same capacity is still refused.
     await host.emit(
       'tools/pre-execute',
