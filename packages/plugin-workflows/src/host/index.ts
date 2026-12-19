@@ -110,7 +110,12 @@ import {
   requestMainStep,
   type ToolRunner,
 } from './executors.js'
-import { type FsChangeWatcher, isInside, startFsChangeWatcher } from './fs-change.js'
+import {
+  type FsChangeEvent,
+  type FsChangeWatcher,
+  isInside,
+  startFsChangeWatcher,
+} from './fs-change.js'
 import {
   authorizationWriteDecision,
   evaluateIntakeGate,
@@ -357,8 +362,9 @@ import {
   writeRun,
   writeRunSync,
 } from './runs.js'
-import { PRIORITY } from './runtime/contracts.js'
+import { type HandlerSpan, PRIORITY } from './runtime/contracts.js'
 import { HostRuntimeBridge } from './runtime/host-bridge.js'
+import { HandlerLatencyRecorder, type MeasuredHandler, measuredCallback } from './runtime/spans.js'
 import {
   hostSubagentRunner as buildSubagentRunner,
   capturedAssignmentIdForChild,
@@ -1875,6 +1881,8 @@ export interface WorkflowsObservers {
   ) => void
   /** Called after the host's internal review settlement handling. */
   readonly reviewSettled?: (status: ReviewSettlementStatus) => void
+  /** Called once with each handler's own-work span; an isolated metrics sink. */
+  readonly handlerSpan?: (span: HandlerSpan) => void
 }
 
 function notifyObserver(notify: (() => void) | undefined): void {
@@ -2117,6 +2125,48 @@ export function apply(
     console.error('workflows: required Host services are unavailable; the recorder is inert')
     return
   }
+  const handlerLatency = new HandlerLatencyRecorder()
+  const handlerSpanObserver = observers?.handlerSpan
+  if (handlerSpanObserver !== undefined) {
+    handlerLatency.subscribe((span) => handlerSpanObserver({ ...span }))
+  }
+  const handlerEvents: Readonly<
+    Record<string, { readonly handler: MeasuredHandler; readonly next: boolean }>
+  > = {
+    'agent/pre-step': { handler: 'agent/pre-step', next: true },
+    'tools/pre-execute': { handler: 'tools/pre-execute', next: true },
+    'tools/execute': { handler: 'tools/execute', next: true },
+    'tools/result': { handler: 'tools/result', next: false },
+    'agent/turn-stopping': { handler: 'agent/turn-stopping', next: false },
+    'agent/created': { handler: 'agent/created', next: false },
+    'agent/disposed': { handler: 'agent/disposed', next: false },
+    'subagent/start': { handler: 'subagent/start', next: false },
+    'subagent/end': { handler: 'subagent/end', next: false },
+  }
+  const measuredOnFor = (target: Context): typeof ctx.on => {
+    return ((name: string, listener: (...args: unknown[]) => unknown) => {
+      const event = handlerEvents[name]
+      const wrapped =
+        event === undefined
+          ? listener
+          : event.next
+            ? (...args: unknown[]) => {
+                const next = args[args.length - 1] as () => unknown
+                return handlerLatency.measureWithNext(event.handler, next, (tracked) => {
+                  const forwarded = [...args]
+                  forwarded[forwarded.length - 1] = tracked
+                  return listener(...forwarded)
+                })
+              }
+            : (...args: unknown[]) => handlerLatency.measure(event.handler, () => listener(...args))
+      return Reflect.apply(
+        target.on as unknown as (name: string, listener: unknown) => unknown,
+        target,
+        [name, wrapped],
+      )
+    }) as typeof ctx.on
+  }
+  const measuredOn = measuredOnFor(ctx)
   const executionScopeResolver: ScopeResolver = {
     activeChanges: async (workspace) => [...(await activeChangeNames(workspace))].sort(),
     readChange: async (workspace, change) => {
@@ -6276,7 +6326,7 @@ export function apply(
     void startFsChangeWatcher({
       workspace,
       fs: services.fs,
-      onChange: async (event) => {
+      onChange: measuredCallback(handlerLatency, 'fs/change', async (event: FsChangeEvent) => {
         if (pluginDisposed) return
         const eventRequestedAt = journal.time()
         // A live review must see any file mutation, including one restored
@@ -6339,7 +6389,7 @@ export function apply(
           false,
           eventRequestedAt,
         )
-      },
+      }),
       onError: (error) => {
         if (pluginDisposed) return
         watchFailed = true
@@ -6376,7 +6426,7 @@ export function apply(
   }
 
   listen(() =>
-    ctx.on('agent/pre-step', async (payload, next) => {
+    measuredOn('agent/pre-step', async (payload, next) => {
       const eventRequestedAt = journal.time()
       let workspace: string | undefined
       let trace: PhaseTrace | undefined
@@ -7042,7 +7092,7 @@ export function apply(
   )
 
   listen(() =>
-    ctx.on('agent/turn-stopping', async (payload) => {
+    measuredOn('agent/turn-stopping', async (payload) => {
       if (recordedTurnStopPayloads.has(payload)) return
       recordedTurnStopPayloads.add(payload)
       const eventRequestedAt = journal.time()
@@ -7135,7 +7185,7 @@ export function apply(
   }
 
   listen(() =>
-    ctx.on('tools/result', (exec: Readonly<ToolExecution>, result) => {
+    measuredOn('tools/result', (exec: Readonly<ToolExecution>, result) => {
       const eventRequestedAt = journal.time()
       let workspace: string | undefined
       try {
@@ -7648,10 +7698,11 @@ export function apply(
   })
   const bindLifecycle = (agent: Agent): void => {
     if (bindings.has(agent)) return
+    const measuredOnAgent = measuredOnFor(agent.ctx as unknown as Context)
     const owned: Array<() => unknown> = []
     try {
       owned.push(
-        agent.ctx.on('subagent/start', (info) => {
+        measuredOnAgent('subagent/start', (info) => {
           try {
             recordSubagent(agent, 'subagent/start', info)
             const session = String(agent.session.id)
@@ -7758,7 +7809,7 @@ export function apply(
         }),
       )
       owned.push(
-        agent.ctx.on('subagent/end', (info) => {
+        measuredOnAgent('subagent/end', (info) => {
           try {
             recordSubagent(agent, 'subagent/end', info)
             {
@@ -7972,7 +8023,7 @@ export function apply(
     }
   }
   listen(() =>
-    ctx.on('agent/created', ({ agent }) => {
+    measuredOn('agent/created', ({ agent }) => {
       try {
         // A new agent generation makes the session live again.
         endedSessionIds.delete(String(agent.session.id))
@@ -8034,7 +8085,7 @@ export function apply(
     await refreshPromptRuns(workspace)
   }
   listen(() =>
-    ctx.on('agent/disposed', ({ agent }) => {
+    measuredOn('agent/disposed', ({ agent }) => {
       unbindLifecycle(agent)
       // Fence the session synchronously; the store read below is asynchronous
       // and an in-flight advance must not win the race. The session generation
@@ -14011,7 +14062,7 @@ export function apply(
     })
   }
   listenEngine(() =>
-    ctx.on('tools/pre-execute', async (exec, next) => {
+    measuredOn('tools/pre-execute', async (exec, next) => {
       try {
         const agent = exec.agent
         if (agent === undefined) return await next()
@@ -14149,7 +14200,9 @@ export function apply(
         ) {
           const operationKey = preExecuteOperationKey(workspace, sessionId, exec, command)
           const revision = preExecuteStateRevision(workspace, sessionId)
-          const cached = preExecutePrepared.get(operationKey)
+          const cached = handlerLatency.measure('gate.lookup', () =>
+            preExecutePrepared.get(operationKey),
+          )
           if (cached !== undefined && cached.revision === revision) {
             preExecutePrepared.delete(operationKey)
             if (cached.decision.kind === 'deny') {
@@ -14384,7 +14437,7 @@ export function apply(
   }
 
   listenEngine(() =>
-    ctx.on('tools/execute', (exec, next) => {
+    measuredOn('tools/execute', (exec, next) => {
       try {
         const agent = exec.agent
         if (agent === undefined) return next()
@@ -14476,7 +14529,7 @@ export function apply(
   // Direct Change Lead writes are admitted through the shared repository
   // writing reservation before execution and released when the call settles.
   listenEngine(() =>
-    ctx.on('tools/execute', (exec, next) => {
+    measuredOn('tools/execute', (exec, next) => {
       try {
         const agent = exec.agent
         if (agent === undefined) return next()
@@ -14588,7 +14641,7 @@ export function apply(
   // reservation record is the one goal-continuity reads too, so the same call
   // is accepted by both installed guards.
   listenEngine(() =>
-    ctx.on('tools/pre-execute', async (exec, next) => {
+    measuredOn('tools/pre-execute', async (exec, next) => {
       try {
         const agent = exec.agent
         if (agent === undefined) return await next()
@@ -17349,7 +17402,7 @@ export function apply(
     if (stopSignal?.aborted === true || pluginDisposed) revoke()
   }
   listenEngine(() =>
-    ctx.on('agent/turn-stopping', (payload) => {
+    measuredOn('agent/turn-stopping', (payload) => {
       try {
         if (payload.agent.session.header.origin === 'subagent') return
         const stopSignal: AbortSignal | undefined = payload.signal
@@ -18360,19 +18413,29 @@ export function apply(
             const auth = storedAuth
             if (auth === undefined) throw new Error('workflows: the host key is unavailable')
             const definitions = await definitionsFor(workspace)
+            const action =
+              isRecord(args) && typeof args.action === 'string' ? args.action : undefined
+            const toolHandler: MeasuredHandler | undefined =
+              action === 'status'
+                ? 'workflows.status'
+                : action !== undefined && workflowsMutationActions.has(action)
+                  ? 'workflows.mutation'
+                  : undefined
+            const host = toolHostFor(
+              agent,
+              workspace,
+              auth,
+              definitions,
+              sessionGenerationAtEntry,
+              entryTurn,
+              exec.signal,
+            )
+            if (toolHandler === undefined) {
+              return { text: await executeWorkflowsTool(args, host, requestedAt) }
+            }
             return {
-              text: await executeWorkflowsTool(
-                args,
-                toolHostFor(
-                  agent,
-                  workspace,
-                  auth,
-                  definitions,
-                  sessionGenerationAtEntry,
-                  entryTurn,
-                  exec.signal,
-                ),
-                requestedAt,
+              text: await handlerLatency.measureAsync(toolHandler, () =>
+                executeWorkflowsTool(args, host, requestedAt),
               ),
             }
           },
