@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { RuntimeCoordinator } from '../../src/host/runtime/coordinator.ts'
 
 const dirs: string[] = []
@@ -66,6 +66,42 @@ describe('RuntimeCoordinator', () => {
     expect(retry.ok).toBe(true)
     await coordinator.flush()
     expect(coordinator.metrics().persistedEvents).toBe(1)
+    await coordinator.dispose()
+  })
+
+  it('retries a failed durable append without another handler event', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-coordinator-'))
+    dirs.push(dir)
+    const coordinator = new RuntimeCoordinator({
+      areaDir: join(dir, 'runtime'),
+      workspaceId: 'ws',
+      ownerId: 'host-test',
+      hmacKey: Buffer.alloc(32, 9),
+    })
+    const original = coordinator.journal.append.bind(coordinator.journal)
+    let failures = 1
+    vi.spyOn(coordinator.journal, 'append').mockImplementation(async (event) => {
+      if (failures > 0) {
+        failures -= 1
+        throw new Error('journal temporarily busy')
+      }
+      return original(event)
+    })
+    const submitted = coordinator.submitObservation(
+      'owner/milestone',
+      { kind: 'recovery' },
+      { sessionId: 's1' },
+    )
+    expect(submitted.ok).toBe(true)
+    for (
+      let attempt = 0;
+      attempt < 100 && coordinator.metrics().persistedEvents < 1;
+      attempt += 1
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    expect(coordinator.metrics().persistedEvents).toBe(1)
+    expect(coordinator.metrics().failedEvents).toBeGreaterThanOrEqual(1)
     await coordinator.dispose()
   })
 })

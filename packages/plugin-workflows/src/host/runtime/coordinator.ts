@@ -63,6 +63,8 @@ export class RuntimeCoordinator {
   private disposed = false
   private drainChain: Promise<void> = Promise.resolve()
   private drainScheduled = false
+  private retryTimer: ReturnType<typeof setTimeout> | undefined
+  private retryAttempt = 0
   private persistedEvents = 0
   private failedEvents = 0
   private unresolvedEvents = new Set<string>()
@@ -172,7 +174,20 @@ export class RuntimeCoordinator {
       .catch(() => {
         this.drainScheduled = false
         this.failedEvents += 1
+        this.scheduleRetry()
       })
+  }
+
+  /** Retry failed persistence independently of future handler activity. */
+  private scheduleRetry(): void {
+    if (this.disposed || this.retryTimer !== undefined) return
+    const delay = Math.min(30_000, 100 * 2 ** Math.min(this.retryAttempt, 8))
+    this.retryAttempt += 1
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined
+      if (!this.disposed) this.scheduleDrain()
+    }, delay)
+    this.retryTimer.unref?.()
   }
 
   /** Persist queued events in order, then apply/emit deltas. Safe to call in tests. */
@@ -189,14 +204,19 @@ export class RuntimeCoordinator {
         this.failedEvents += 1
         this.unresolvedEvents.add(event.eventId)
         this.projections.poisonEvent(this.workspaceId, event.eventId)
+        this.scheduleRetry()
         continue
       }
       if (appended.status === 'gap') {
         this.failedEvents += 1
         this.unresolvedEvents.add(event.eventId)
         this.projections.poisonEvent(this.workspaceId, event.eventId)
+        this.scheduleRetry()
         continue
       }
+      this.retryAttempt = 0
+      this.unresolvedEvents.delete(event.eventId)
+      this.projections.resolvePoisonEvent(this.workspaceId, event.eventId)
       this.intake.markPersisted(entry.area, event.sequence)
       this.persistedEvents += 1
       count += 1
@@ -229,10 +249,13 @@ export class RuntimeCoordinator {
       await this.onEvent?.(event, queuedAt)
       await this.journal.advanceWatermark(area, 'settled', event.sequence)
       this.intake.markSettled(area, event.sequence)
+      this.unresolvedEvents.delete(event.eventId)
+      this.projections.resolvePoisonEvent(this.workspaceId, event.eventId)
     } catch {
       this.failedEvents += 1
       this.unresolvedEvents.add(event.eventId)
       this.projections.poisonEvent(this.workspaceId, event.eventId)
+      this.scheduleRetry()
     }
   }
 
@@ -275,6 +298,8 @@ export class RuntimeCoordinator {
     if (this.disposed) return
     await this.flush()
     this.disposed = true
+    if (this.retryTimer !== undefined) clearTimeout(this.retryTimer)
+    this.retryTimer = undefined
     await this.scheduler.dispose()
   }
 
