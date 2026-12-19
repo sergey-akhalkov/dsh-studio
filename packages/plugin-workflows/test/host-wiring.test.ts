@@ -1424,7 +1424,10 @@ function fakeHost(
         const addedPendingSteer = steers
           .slice(steerStart)
           .some((message) => JSON.stringify(message).includes('workflows state is being prepared'))
-        if (!reason.includes('workflows state is being prepared') && !addedPendingSteer) {
+        const transient =
+          reason.includes('workflows state is being prepared') ||
+          reason.includes('run history could not be read completely')
+        if (!transient && !addedPendingSteer) {
           return outcome
         }
         for (let index = steers.length - 1; index >= steerStart; index -= 1) {

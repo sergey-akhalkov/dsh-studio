@@ -2647,7 +2647,9 @@ export function apply(
         id: `${label}:${randomUUID()}`,
         priority: PRIORITY.gateOrCancel,
         workspaceId: workspace,
-        heavy: true,
+        // Prepared close/gate/record work is coordinator work, not a CPU-heavy
+        // worker slot; long-lived barriers must not starve unrelated sessions.
+        heavy: false,
         run: work,
       })
       if (submitted.ok) return submitted.promise
