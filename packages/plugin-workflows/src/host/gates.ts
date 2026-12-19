@@ -275,6 +275,14 @@ function evaluateReviewClose(
     const text = `the close is refused: ${String(review.uncovered.length)} due review unit(s) have no live review and the review gate has no refusal budget; only a current PASS ends the review.${failure}${owned} ${shown}${more}`
     return reviewRefusal(input, 'review', text)
   }
+  if (review.live.length === 0 && review.failure !== undefined) {
+    const owned = ownedText === undefined ? '' : ` ${ownedText}`
+    return reviewRefusal(
+      input,
+      'review',
+      `the close is refused: a review start failed and the unit stays due.${owned} ${review.failure}`,
+    )
+  }
   if (review.live.length === 0) {
     if (needsRepair.length > 0 && (ownedText === undefined || completionOnly)) {
       // Repair handoff: the blocking findings stay visible and unapproved, but
@@ -282,7 +290,8 @@ function evaluateReviewClose(
       return {
         kind: 'allow',
         run: input.run,
-        reason: 'repair handoff: current FINDINGS await repair; no approval is granted and no reviewer starts until reviewed inputs change or the owner authorizes an exception',
+        reason:
+          'repair handoff: current FINDINGS await repair; no approval is granted and no reviewer starts until reviewed inputs change or the owner authorizes an exception',
       }
     }
     if (ownedText !== undefined) {

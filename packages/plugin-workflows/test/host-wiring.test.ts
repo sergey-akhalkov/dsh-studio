@@ -6199,7 +6199,7 @@ describe('turn-close lane dispatch', () => {
     runStoreFaults.syncWriteFile = 'simulated run-store write failure'
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     const refusal = steered(host)
-    expect(refusal).toContain('settled on FINDINGS')
+    expect(refusal).toContain('review start failed')
     expect(refusal).toContain('simulated run-store write failure')
     expect(await taskRuns(workspace)).toHaveLength(0)
     // The next close retries the unit once the write fault is gone.
@@ -6278,30 +6278,18 @@ describe('turn-close lane dispatch', () => {
       auth,
     )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    expect(steered(host)).toContain('settled on FINDINGS')
-    // The delivered close refusal names the concentrated class and both next actions.
-    expect(steered(host)).toContain('concentrated classes: path-boundary (2)')
-    expect(steered(host)).toContain('design change')
-    expect(steered(host)).toContain('owner decision')
-    expect(steered(host)).toContain('filed issue')
-    const maximum = definitionsRegistry.installed('spec-review')?.definition.settings.maxBlocks ?? 3
-    const settledSteers = (): number => steered(host).split('settled on FINDINGS').length - 1
-    // A code write makes the verification obligation due; the settled review
-    // keeps the ownership, so verification is evaluated only after the bound.
+    // Whole-scope FINDINGS is a repair handoff: the close is allowed silently,
+    // starts no reviewer, and records no violation.
+    expect(host.steers).toHaveLength(0)
+    expect(steered(host)).not.toContain('settled on FINDINGS')
+    // A code write makes the verification obligation due; the repair handoff
+    // releases only the review obligation, so verification still refuses.
     await gateWrite(host, 'src/app.ts')
-    for (let close = 1; close < maximum; close += 1) {
-      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    }
-    expect(settledSteers()).toBe(maximum)
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    // The settled-verdict refusal obeys the per-turn review delivery bound: the
-    // remaining attempts submit nothing for the verdict, while the verification
-    // obligation still applies its own rule after the bound.
-    expect(settledSteers()).toBe(maximum)
     expect(steered(host)).toContain('Run the configured verification command')
     // The next close starts no round: the record and the step stay unchanged.
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-    expect(settledSteers()).toBe(maximum + 1)
+    expect(steered(host)).not.toContain('settled on FINDINGS')
     const unchanged = JSON.parse(await readFile(join(workspace, recordPath), 'utf8')) as {
       verdict: string
     }
@@ -13717,7 +13705,7 @@ describe('workflows start action selectors', () => {
     if (tool === undefined) throw new Error('the workflows tool is missing')
     const runs = await import('../src/host/runs.ts')
     const { HostAuth } = await import('../src/host/host-auth.ts')
-    const { taskIdOf } = await import('../src/host/tasks.ts')
+    const { sectionRecordId, taskIdOf } = await import('../src/host/tasks.ts')
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
     const start = (args: Record<string, unknown>) => tool.execute(args, { agent: host.agent })
     const started = await start({
@@ -13730,7 +13718,9 @@ describe('workflows start action selectors', () => {
     let stored = await runs.listAuthenticatedRuns(workspace, auth)
     expect(stored.find((run) => run.definition.id === 'task-review')?.context).toMatchObject({
       name: 'auth',
-      taskId: taskIdOf('First task'),
+      taskId: sectionRecordId('1'),
+      section: '1',
+      taskIds: [taskIdOf('First task')],
     })
     await start({
       action: 'start',

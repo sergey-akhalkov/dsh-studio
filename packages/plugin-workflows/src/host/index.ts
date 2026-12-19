@@ -9968,6 +9968,59 @@ export function apply(
         // A direct owner confirmation authorizes exactly one exceptional round
         // for one explicit unit and the exact blocking settlement it was asked
         // about. Consume it here only after revalidating that full binding.
+        const storedRoundIsCurrent = async (settled: SettledReviewRound): Promise<boolean> => {
+          if (settled.verdict === 'PASS' || spec.scope !== 'task') return true
+          const recordScope =
+            typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined
+          if (recordScope !== undefined) {
+            const plan = await readTasksPlan(workspace, change)
+            const owned = reviewOwnedPaths(
+              plan,
+              sectionValue !== undefined
+                ? { sectionKey: sectionValue.key }
+                : task !== undefined
+                  ? { taskId: task.id }
+                  : {},
+            )
+            const scopeTree = await scopedReviewTree(
+              workspace,
+              changeDir,
+              owned,
+              defaultGit,
+              AbortSignal.timeout(30_000),
+            ).catch(() => undefined)
+            if (scopeTree === undefined) return false
+            const digest = preparedReviewDigest(
+              {
+                specDigest,
+                tree: scopeTree,
+                artifactDigest: specDigest,
+                ...(sectionValue === undefined ? {} : { section: sectionValue }),
+              },
+              step,
+            )
+            return digest === recordScope
+          }
+          const tree = await reviewInputTree(
+            workspace,
+            { dir: changeDir },
+            defaultGit,
+            AbortSignal.timeout(30_000),
+          ).catch(() => undefined)
+          const live = await worktreeDigest(
+            workspace,
+            defaultGit,
+            AbortSignal.timeout(30_000),
+          ).catch(() => undefined)
+          const digests = reviewUnitDigests({
+            step,
+            ...(sectionValue === undefined ? {} : { section: sectionValue }),
+            specDigest,
+            ...(tree === undefined ? {} : { tree }),
+            ...(live === undefined ? {} : { live }),
+          })
+          return digests.includes(settled.digest)
+        }
         let ownerOverrideConsumed = false
         let overrideSettlement = storedRound
         if (
@@ -10020,7 +10073,11 @@ export function apply(
           // against its prepared digest/scopeDigest, so non-PASS task verdicts
           // are handed there; PASS reuse and whole-scope verdicts settle here.
           const taskScope = spec.scope === 'task'
-          if ((!taskScope || storedRound.verdict === 'PASS') && !ownerOverrideConsumed) {
+          const current =
+            taskScope && storedRound.verdict !== 'PASS'
+              ? await storedRoundIsCurrent(storedRound)
+              : true
+          if ((!taskScope || storedRound.verdict === 'PASS' || current) && !ownerOverrideConsumed) {
             const settledRun = await settleStoredReviewRound({
               run: reviewRun,
               definition: reviewDefinition,

@@ -534,7 +534,11 @@ export function reviewUnitText(
   const settledNote =
     settled === undefined
       ? undefined
-      : `is settled on ${settled.verdict}${settled.findings === undefined ? '' : ` (${String(settled.findings)} P0/P1)`}${settled.failureClass === undefined ? '' : ` (${settled.failureClass})`} at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath})`
+      : `is settled on ${
+          settled.verdict === 'FINDINGS'
+            ? `FINDINGS${settled.findings === undefined ? '' : ` (${String(settled.findings)} P0/P1)`}`
+            : `${settled.verdict}${settled.failureClass === undefined ? '' : ` (${settled.failureClass})`}`
+        } at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath})`
   const classLine =
     settled?.classes === undefined ? undefined : concentratedClassText(settled.classes)
   const classSuffix = classLine === undefined ? '' : `; ${classLine}`
@@ -586,7 +590,11 @@ export function reviewUnitSummary(
   const settledNote =
     settled === undefined
       ? undefined
-      : `settled on ${settled.verdict}${settled.findings === undefined ? '' : ` (${String(settled.findings)} P0/P1)`} at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath}); ${
+      : `settled on ${
+          settled.verdict === 'FINDINGS'
+            ? `FINDINGS${settled.findings === undefined ? '' : ` (${String(settled.findings)} P0/P1)`}`
+            : `${settled.verdict}${settled.failureClass === undefined ? '' : ` (${settled.failureClass})`}`
+        } at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath}); ${
           settled.verdict === 'FINDINGS'
             ? FINDINGS_REPAIR_GUIDANCE
             : 'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception'
