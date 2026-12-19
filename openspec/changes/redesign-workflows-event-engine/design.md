@@ -21,7 +21,7 @@ change lands the first self-contained slice that removes the freeze path without
 - Update repository instructions so a broken Workflows hotfix cannot be shipped as fixed without
   full-lifecycle evidence and without bypassing validation.
 
-**Non-Goals (full 7.7.0 roadmap):**
+**Non-Goals (follow-up engine migration outside this change):**
 - Replacing file-backed runs with SQLite/transactional state and a separate background worker.
 - Moving review/snapshot/Git/recovery work into a dedicated worker process.
 - Changing public tool APIs, UI or portable approval formats.
@@ -54,8 +54,9 @@ change lands the first self-contained slice that removes the freeze path without
 - [Shadow trigger dedupe state] → Evaluated in memory on the per-session queue as before.
 - [Goal completion ordering] → `pendingObservations` still resolves after fast-lane involvement and
   journal scheduling, with no admission wait.
-- [Full redesign incomplete] → Do not archive/release 7.7.0 or claim the full redesign; keep the
-  change active with remaining tasks tracked.
+- [Transactional migration incomplete] → This change delivers the nonblocking event boundary and
+  handler decoupling; transactional state and the background worker remain a tracked follow-up
+  change and are not claimed by 7.7.0.
 
 ## Migration Plan
 

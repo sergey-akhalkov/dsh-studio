@@ -7822,6 +7822,103 @@ describe('observational event fast lane', () => {
       dispose()
     }
   })
+
+  it('does not read the run store for an unmatched tool result', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    await runs.writeRun(
+      workspace,
+      runs.createRun({
+        definition: 'existing',
+        trigger: 'turn.stopping',
+        session: 'session-other',
+        workspace,
+        context: {},
+        steps: ['one'],
+        id: 'run-existing',
+        now: 1_700_000_000_000,
+      }),
+      auth,
+    )
+    let releaseRead: () => void = () => undefined
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve
+    })
+    let pausedRead = false
+    runStoreFaults.pauseNextRead = readGate
+    runStoreFaults.pauseReadFor = (path) => path.includes('/.dsh/workflows/runs/')
+    runStoreFaults.onReadPaused = () => {
+      pausedRead = true
+    }
+    try {
+      await host.emit(
+        'tools/result',
+        { agent: host.agent, callId: 'fast-result-no-history', name: 'read', arguments: {} },
+        { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      )
+      const file = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+      await withTimeout(
+        waitFor(async () =>
+          (await readFile(file, 'utf8').catch(() => '')).includes('fast-result-no-history'),
+        ),
+        'fast tool result history read',
+      )
+      expect(pausedRead).toBe(false)
+    } finally {
+      runStoreFaults.pauseNextRead = undefined
+      runStoreFaults.pauseReadFor = undefined
+      runStoreFaults.onReadPaused = undefined
+      releaseRead()
+    }
+  })
+
+  it('keeps two sessions advancing through pre-step and tool results while admission is held', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    const second = {
+      ...host.agent,
+      id: 'session-2',
+      session: { id: 'session-2', header: { origin: 'root' } },
+    }
+    try {
+      await withTimeout(
+        Promise.all(
+          [host.agent, second].map(async (agent, index) => {
+            await host.emit(
+              'agent/pre-step',
+              {
+                agent,
+                turn: 1,
+                step: index + 1,
+                messages: [],
+                signal: new AbortController().signal,
+                modelSelection: { provider: 'p', model: 'm' },
+              },
+              async () => ({ kind: 'continue' }),
+            )
+            await host.emit(
+              'tools/result',
+              { agent, callId: `fast-${String(index)}`, name: 'read', arguments: {} },
+              { isError: false, content: [{ type: 'text', text: 'ok' }] },
+            )
+          }),
+        ),
+        'multi-session lifecycle',
+      )
+    } finally {
+      await release()
+    }
+  })
 })
 
 describe('startup event capture', () => {

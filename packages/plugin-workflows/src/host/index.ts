@@ -6186,7 +6186,7 @@ export function apply(
           const activeWorkspace = workspace
           const sessionId = String(session.id)
           // Close the previous step's pairs before this one starts measuring.
-          await flushStepPhases(activeWorkspace, sessionId)
+          flushStepPhases(activeWorkspace, sessionId)
           trace = beginStepPhases(sessionId, payload.turn, payload.step)
           beforeOperation = trace.begin(listenerBeforePhase('agent/pre-step'))
           const previousTurn = turns.get(sessionId)
@@ -6310,27 +6310,29 @@ export function apply(
             }
           }
           const summary = `step ${String(payload.step)}`
-          await trace.measure('recorder', () =>
-            record(
-              activeWorkspace,
-              {
-                at: journal.time(),
-                session: String(session.id),
-                turn: payload.turn,
-                step: payload.step,
-                kind: 'agent/pre-step',
-                subject: origin,
-                summary,
-                bytes: Buffer.byteLength(summary, 'utf8'),
-                truncated: false,
-              },
-              { kind: 'agent.turn-start', subject: origin },
-              () => payload.signal?.aborted === true,
-              false,
-              false,
-              eventRequestedAt,
-            ),
-          )
+          void trace
+            .measure('recorder', () =>
+              record(
+                activeWorkspace,
+                {
+                  at: journal.time(),
+                  session: String(session.id),
+                  turn: payload.turn,
+                  step: payload.step,
+                  kind: 'agent/pre-step',
+                  subject: origin,
+                  summary,
+                  bytes: Buffer.byteLength(summary, 'utf8'),
+                  truncated: false,
+                },
+                { kind: 'agent.turn-start', subject: origin },
+                () => payload.signal?.aborted === true,
+                false,
+                false,
+                eventRequestedAt,
+              ),
+            )
+            .catch((error: unknown) => publishListenerError(activeWorkspace, error))
           if (payload.signal?.aborted === true) {
             if (executionService.enabled) {
               await executionService
@@ -6667,14 +6669,16 @@ export function apply(
           }
           // The owner's first live event after a load adopts each stranded
           // host-ended review once; another session's event never consumes it.
-          await adoptInterruptedReviews(
+          // Adoption runs off the pre-step critical path so a large run store
+          // cannot delay the first model request.
+          void adoptInterruptedReviews(
             activeWorkspace,
             sessionId,
             payload.agent,
             payload.turn,
             eventRequestedAt,
             payload.signal,
-          )
+          ).catch((error: unknown) => publishListenerError(activeWorkspace, error))
         }
       } catch (error) {
         // A phase cut off by a throw is measured work, not an unfinished step:
@@ -6698,7 +6702,7 @@ export function apply(
         turns.set(String(session.id), payload.turn)
         // The turn's last step closes here; a stop leaves its open pair started
         // so the surface reports it as unfinished rather than measured.
-        await flushStepPhases(workspace, String(session.id))
+        flushStepPhases(workspace, String(session.id))
         const summary = `turn ${String(payload.turn)} stop attempt`
         const stopWorkspace = workspace
         const stopSessionId = String(session.id)
@@ -12631,7 +12635,7 @@ export function apply(
               ...(evaluation.detail === undefined ? {} : { detail: evaluation.detail }),
             }),
           )
-          await recordEngineEvaluation(
+          void recordEngineEvaluation(
             workspace,
             sessionId,
             turns.get(sessionId),
