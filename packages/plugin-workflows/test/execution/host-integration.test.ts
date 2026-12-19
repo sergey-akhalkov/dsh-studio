@@ -720,6 +720,13 @@ describe('continuous execution Host integration', () => {
       )) as { kind?: string; reason?: string } | undefined
       return { decision, nextCalled }
     }
+    // The catalog is loaded in the background; until proven ready a tool call
+    // fails closed with a retryable refusal instead of waiting on disk.
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const probe = await decide('call-catalog-load', 'read', { path: 'README.md' })
+      if (probe.decision?.kind === 'continue') break
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
     const unregistered = await decide('call-unregistered', 'write', {
       file_path: 'src/unregistered.ts',
     })

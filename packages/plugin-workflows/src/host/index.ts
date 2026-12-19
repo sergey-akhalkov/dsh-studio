@@ -4132,13 +4132,16 @@ export function apply(
   const pendingOwnerEvents = new Map<string, Set<Promise<unknown>>>()
   /** A write that failed under timeout poisons protected actions until retried. */
   const poisonedOwnerEvents = new Map<string, Set<string>>()
+  const ownerRetryAttempts = new Map<string, number>()
   const trackOwnerEvent = (
     workspace: string,
     session: string,
     eventId: string,
     work: Promise<unknown>,
+    retry?: () => Promise<unknown>,
   ): void => {
     const key = observationKey(workspace, session)
+    const retryKey = `${key}\u0000${eventId}`
     const pending = pendingOwnerEvents.get(key) ?? new Set<Promise<unknown>>()
     pending.add(work)
     pendingOwnerEvents.set(key, pending)
@@ -4148,8 +4151,29 @@ export function apply(
       if (retryable) {
         poisoned.add(eventId)
         poisonedOwnerEvents.set(key, poisoned)
+        if (retry !== undefined) {
+          const attempt = ownerRetryAttempts.get(retryKey) ?? 0
+          ownerRetryAttempts.set(retryKey, attempt + 1)
+          const delay = Math.min(30_000, 100 * 2 ** Math.min(attempt, 8))
+          const timer = setTimeout(() => {
+            if (pluginDisposed) return
+            let next: Promise<unknown>
+            try {
+              next = retry()
+            } catch {
+              next = Promise.resolve({
+                status: 'ignored',
+                reason: 'the owner event retry failed',
+                retryable: true,
+              })
+            }
+            trackOwnerEvent(workspace, session, eventId, next, retry)
+          }, delay)
+          timer.unref?.()
+        }
       } else if (isRecord(result)) {
         poisoned.delete(eventId)
+        ownerRetryAttempts.delete(retryKey)
         if (poisoned.size === 0 && poisonedOwnerEvents.get(key) === poisoned) {
           poisonedOwnerEvents.delete(key)
         }
@@ -6367,23 +6391,26 @@ export function apply(
                   const sequence = typeof event.seq === 'number' ? String(event.seq) : String(index)
                   const eventId = direct ? `user:${sequence}` : `clarification:${sequence}`
                   const text = typeof data.text === 'string' ? data.text : contentText(data.content)
-                  const ownerWrite = executionService
-                    .recordOwnerEvent({
-                      eventId,
-                      sourceKind: direct ? 'direct_owner_event' : 'authenticated_clarification',
-                      rootSessionId: sessionId,
-                      originTurn: payload.turn,
-                      workspaceId: activeWorkspace,
-                      repositoryId: activeWorkspace,
-                      ...(text === undefined ? {} : { text }),
-                      ...(goalEpochValue === undefined ? {} : { goalEpoch: goalEpochValue }),
-                    })
-                    .catch(() => ({
+                  const ownerInput = {
+                    eventId,
+                    sourceKind: direct
+                      ? ('direct_owner_event' as const)
+                      : ('authenticated_clarification' as const),
+                    rootSessionId: sessionId,
+                    originTurn: payload.turn,
+                    workspaceId: activeWorkspace,
+                    repositoryId: activeWorkspace,
+                    ...(text === undefined ? {} : { text }),
+                    ...(goalEpochValue === undefined ? {} : { goalEpoch: goalEpochValue }),
+                  }
+                  const writeOwnerEvent = (): Promise<unknown> =>
+                    executionService.recordOwnerEvent(ownerInput).catch(() => ({
                       status: 'ignored' as const,
                       reason: 'the owner event write failed',
                       retryable: true,
                     }))
-                  trackOwnerEvent(activeWorkspace, sessionId, eventId, ownerWrite)
+                  const ownerWrite = writeOwnerEvent()
+                  trackOwnerEvent(activeWorkspace, sessionId, eventId, ownerWrite, writeOwnerEvent)
                   ownerWrites.push(ownerWrite)
                 }
                 if (
