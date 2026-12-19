@@ -16374,6 +16374,28 @@ export function apply(
     return identity
   }
 
+  /**
+   * The exceptional publication refuses before its first portable approval
+   * write unless the repository's pre-commit staged-approval guard is selected
+   * and verifiable; a fresh clone without the hook gets the install remedy.
+   */
+  const stagedApprovalGuardAvailable = async (workspace: string): Promise<boolean> => {
+    try {
+      const configured = (
+        await defaultGit(['config', '--get', 'core.hooksPath'], workspace)
+      )
+        .toString()
+        .trim()
+      if (configured === '' || isAbsolute(configured)) return false
+      const hooksDir = resolve(workspace, configured)
+      if (!isInside(resolve(workspace), hooksDir)) return false
+      const hook = await readFile(join(hooksDir, 'pre-commit'), 'utf8')
+      return hook.includes('reviews:check --staged')
+    } catch {
+      return false
+    }
+  }
+
   const toolHostFor = (
     agent: Agent,
     workspace: string,
@@ -16654,6 +16676,11 @@ export function apply(
               blocking = undefined
             }
             if (blocking !== undefined && blocking.verdict !== 'PASS') {
+              if (!(await stagedApprovalGuardAvailable(workspace))) {
+                throw new Error(
+                  'workflows: the exceptional unchanged review round is refused before any portable approval write because the repository pre-commit staged-approval guard is not selected and verifiable; run `pnpm hooks:install` in the repository and retry',
+                )
+              }
               if (questions === undefined) {
                 throw new Error(
                   'workflows: the owner question service is unavailable, so no exceptional unchanged review round was authorized; nothing started',
