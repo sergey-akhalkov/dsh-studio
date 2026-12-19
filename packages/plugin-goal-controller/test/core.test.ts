@@ -788,6 +788,8 @@ describe('verified completion', () => {
       previous: pending,
       event: {
         kind: 'verification-result',
+        goalId: 'goal-1',
+        proposalId: pending.verification?.proposalId,
         proposalRevision: 1,
         result: { verified: false, missing: ['all acceptance tests pass'] },
       },
@@ -816,7 +818,13 @@ describe('verified completion', () => {
       const retry = decide({
         goal: goal(),
         previous: pending,
-        event: { kind: 'verification-result', proposalRevision: 1, result },
+        event: {
+          kind: 'verification-result',
+          goalId: 'goal-1',
+          proposalId: pending.verification?.proposalId,
+          proposalRevision: 1,
+          result,
+        },
         options: options(T0 + 2),
       })
       expect(retry.record?.state).toBe('RETRY_WAIT')
@@ -855,6 +863,8 @@ describe('verified completion', () => {
       previous: pending,
       event: {
         kind: 'verification-result',
+        goalId: 'goal-1',
+        proposalId: pending.verification?.proposalId,
         proposalRevision: 1,
         result: {
           verified: true,

@@ -101,10 +101,11 @@ function createHarness(
     verify?: (input: unknown) => unknown
     resolveBlocker?: (input: unknown) => unknown
     config?: Partial<ResolvedConfig>
+    goal?: Partial<GoalView>
   } = {},
 ) {
   const agent = makeAgent()
-  let goal: GoalView | undefined = createGoal()
+  let goal: GoalView | undefined = createGoal(options.goal)
   const calls: Array<{ op: string; request?: unknown }> = []
   const putOrder: string[] = []
   const timers = new Map<number, { at: number; callback: () => void }>()
@@ -1076,7 +1077,9 @@ describe('goal-controller helpers', () => {
         JSON.stringify({ verdict: 'FAIL' }),
         'utf8',
       )
-      const goal: GoalView = createGoal()
+      const goal: GoalView = createGoal({
+        objective: 'Reach verified completion with artifact.txt',
+      })
       const criterion = goal.objective
       expect(
         await verifyMechanicalEvidence({
@@ -1188,14 +1191,14 @@ describe('goal-controller helpers', () => {
     const workspace = mkdtempSync(join(tmpdir(), 'gc-artifact-'))
     try {
       writeFileSync(join(workspace, 'done.txt'), 'objective artifact', 'utf8')
-      const h = createHarness()
+      const h = createHarness({ goal: { objective: 'Reach verified completion with done.txt' } })
       h.agent.session.header.cwd = workspace
       await h.runtime.attach(h.agent as never)
       await h.flush()
       await h.admit(1)
       await h.runtime.submitCompletionProposal(h.agent as never, [
         {
-          criterion: 'Reach verified completion',
+          criterion: 'Reach verified completion with done.txt',
           evidence: 'done.txt written',
           kind: 'file',
           ref: 'done.txt',
@@ -1331,9 +1334,12 @@ describe('goal-controller helpers', () => {
       },
       { type: 'tool/result', data: { message: { toolCallId: 'call-edit', isError: false } } },
     ] as never
-    expect(detectExplicitRoundLimit(raised)).toBe(9)
+    expect(detectExplicitRoundLimit(raised)).toBe(4)
     const defaultCreate = [
-      { type: 'goal/change', data: { operation: 'create', goal: { phase: 'active' } } },
+      {
+        type: 'goal/change',
+        data: { operation: 'create', goal: { phase: 'active', maxGoalRounds: 5 } },
+      },
     ] as never
     expect(detectExplicitRoundLimit(defaultCreate)).toBeUndefined()
   })

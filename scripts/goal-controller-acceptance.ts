@@ -935,9 +935,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         checks,
         'session history and owner objective remained intact',
         /MOCK GOAL_MSG round=1 /.test(second.log) &&
-          /"objective":"Acceptance objective: complete the goal controller flow"/.test(
-            second.log,
-          ) &&
+          /"objective":"Acceptance objective: complete the goal controller flow/.test(second.log) &&
           regexCount(second.log, /MOCK GOAL_MSG round=1 /g) === 1,
       )
       check(

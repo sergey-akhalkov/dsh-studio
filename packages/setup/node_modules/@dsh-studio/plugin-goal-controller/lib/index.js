@@ -327,14 +327,7 @@ export function detectExplicitRoundLimit(events) {
             return;
         const value = call.args?.max_goal_rounds;
         const limit = typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
-        if (call.name === 'update_goal' && call.args?.action === 'edit') {
-            if (limit !== undefined &&
-                (currentGoalId === undefined || call.args?.goal_id === currentGoalId))
-                explicit = limit;
-        }
-        else if (call.name === 'create_goal' &&
-            callId === lastCreateCallId &&
-            currentGoalId !== undefined) {
+        if (call.name === 'create_goal' && callId === lastCreateCallId && currentGoalId !== undefined) {
             explicit = limit;
         }
     };
@@ -372,11 +365,7 @@ export function detectExplicitRoundLimit(events) {
                         Number.isSafeInteger(value) &&
                         value > 0
                         ? value
-                        : typeof data.goal?.maxGoalRounds === 'number' &&
-                            Number.isSafeInteger(data.goal.maxGoalRounds) &&
-                            data.goal.maxGoalRounds > 0
-                            ? data.goal.maxGoalRounds
-                            : undefined;
+                        : undefined;
             }
             else if (data.operation === 'clear' || data.operation === 'complete') {
                 currentGoalId = undefined;
@@ -525,6 +514,12 @@ export async function verifyMechanicalEvidence(input) {
             if (entry.evidence.trim().length < 4)
                 continue;
             if (entry.kind === 'file') {
+                const ref = typeof entry.ref === 'string' ? entry.ref.replaceAll('\\', '/').toLowerCase() : '';
+                const scopeText = `${criterion}\n${input.goal.objective}`
+                    .replaceAll('\\', '/')
+                    .toLowerCase();
+                if (ref.length === 0 || !scopeText.includes(ref))
+                    continue;
                 const path = workspaceFilePath(input.workspace, entry.ref);
                 if (path === undefined)
                     continue;
@@ -1459,6 +1454,13 @@ export class GoalControllerRuntime {
         if (args === undefined)
             return next();
         const action = args.action;
+        if (action === 'edit' &&
+            (args.max_goal_rounds !== undefined || args.maxGoalRounds !== undefined)) {
+            return {
+                kind: 'deny',
+                reason: 'Round limits are owner-controlled; the model cannot change max_goal_rounds. Ask the owner to change the limit with the goal command.',
+            };
+        }
         if (action !== 'complete' && action !== 'blocked')
             return next();
         const agent = exec.agent;

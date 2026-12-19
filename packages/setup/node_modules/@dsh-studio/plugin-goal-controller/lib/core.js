@@ -1097,9 +1097,7 @@ export function decide(input) {
             });
             return { record, changed: true, startAttempt: false, reason: 'verification retry scheduled' };
         }
-        if (result.verified === true &&
-            (result.missing === undefined || result.missing.length === 0) &&
-            (result.scopeChanges === undefined || result.scopeChanges.length === 0)) {
+        if (result.verified === true && (result.missing === undefined || result.missing.length === 0)) {
             // Optional improvements and scope changes never alter the accepted criteria.
             record = withDefined(record, {
                 state: 'COMPLETED',

@@ -19,7 +19,7 @@
 
 ## 3. Continuation policy
 
-- [ ] 3.1 Cover round endings, max-tokens, internal cancellation, queue/prompt rejection, persistence failures, worker errors, and unknown causes with table-driven decision tests.
+- [x] 3.1 Cover round endings, max-tokens, internal cancellation, queue/prompt rejection, persistence failures, worker errors, and unknown causes with table-driven decision tests.
 - [ ] 3.2 Implement bounded backoff with periodic retry at the cap, known quota resets, context recovery, and external waits without unnecessary model calls.
 - [ ] 3.3 Inspect actual progress after repeated failures. Supply objective, criteria, revision, attempt, evidence, failed approach, and concrete next action in each wake.
 - [ ] 3.4 Remove terminal resume, recovery, extension, review, and no-effect budgets. Apply the proven round-ceiling strategy while enforcing owner spending and permission limits.
@@ -36,8 +36,8 @@
 ## 5. Single wake ownership
 
 - [ ] 5.1 Make controller dispatch the sole automatic goal-round start path. Route Workflows, workers, Loop Guard, and checkpoints through evaluation notifications while preserving running-turn interruption and non-goal behavior.
-- [ ] 5.2 Treat checkpoint done and model completion or blocker updates as proposals. Preserve Workflows checks and prevent model mutations from bypassing owner controls.
-- [ ] 5.3 Retire supervisor holds, question assumptions, and mandatory blocker reviews from goal execution. Preserve checkpoint progress evidence and align session guidance.
+- [x] 5.2 Treat checkpoint done and model completion or blocker updates as proposals. Preserve Workflows checks and prevent model mutations from bypassing owner controls.
+- [x] 5.3 Retire supervisor holds, question assumptions, and mandatory blocker reviews from goal execution. Preserve checkpoint progress evidence and align session guidance.
 - [ ] 5.4 Race worker completion, guard reset, timer, and round-end notifications. Assert one automatic starter and rejection of stale notifications.
 
 ## 6. Composition, migration, and rollback

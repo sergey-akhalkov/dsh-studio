@@ -186,8 +186,12 @@ class AcceptanceAdapter extends LlmAdapter {
       }
       this.pending = 'create-goal'
       log('CREATE_GOAL')
+      const objective =
+        scenario === 'side_effect' || scenario === 'complete_side_effect'
+          ? 'Acceptance objective: complete the side-effect flow and write side-effect.txt'
+          : 'Acceptance objective: complete the goal controller flow and write goal-artifact.txt'
       for (const chunk of toolCall(`call-${randomUUID()}`, 'create_goal', {
-        objective: 'Acceptance objective: complete the goal controller flow',
+        objective,
       }))
         yield chunk
       return

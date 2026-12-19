@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "replace-goal-continuity-with-goal-controller",
+  "scope": "task",
+  "taskId": "d56ce0dc52dda603",
+  "digest": "d171b6e66ab12f367c57ed89005f0f8e4bb21c5952dcae3475c0057ac5ec0152",
+  "worktreeDigest": "fdd7186fb8048250fc7bad209b3ba0f78508a7d5e41485f2ac8d0b0e34ba6d0a",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-19T16:03:02.136Z"
+}
