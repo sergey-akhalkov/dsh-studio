@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto'
-import { type Dirent, existsSync } from 'node:fs'
+import { type Dirent, existsSync, type Stats } from 'node:fs'
 import {
   appendFile,
+  chmod,
   cp,
   lstat,
   mkdir,
+  mkdtemp,
   readdir,
   readFile,
   realpath,
@@ -877,19 +879,42 @@ async function writeInputTree(
     await runGit(['ls-files', '-z', '--cached', '--others', '--exclude-standard'], root, signal)
   ).toString('utf8')
   const paths: string[] = []
+  const candidates: string[] = []
   for (const path of listed.split('\0')) {
     if (path === '' || ignoredForDigest(path)) continue
     if (path === relChange || path.startsWith(`${relChange}/`)) continue
     if (ownedPaths !== undefined && !ownedPathMatches(path, ownedPaths)) continue
-    try {
-      await lstat(resolve(root, path))
-    } catch (error) {
-      // A tracked path deleted from the worktree is what a live review sees;
-      // any other read failure leaves the input set incomplete.
-      if (isMissingPathError(error)) continue
-      throw error
+    candidates.push(path)
+  }
+  const included = new Array<boolean>(candidates.length).fill(false)
+  let cursor = 0
+  let failure: unknown
+  const probe = async (): Promise<void> => {
+    for (;;) {
+      if (failure !== undefined) return
+      const index = cursor
+      cursor += 1
+      const path = candidates[index]
+      if (path === undefined) return
+      try {
+        await lstat(resolve(root, path))
+        included[index] = true
+      } catch (error) {
+        // A tracked path deleted from the worktree is what a live review sees;
+        // any other read failure leaves the input set incomplete.
+        if (!isMissingPathError(error) && failure === undefined) failure = error
+        if (failure !== undefined) return
+      }
     }
-    paths.push(path)
+  }
+  const probes = Array.from(
+    { length: Math.min(SNAPSHOT_COPY_CONCURRENCY, Math.max(1, candidates.length)) },
+    () => probe(),
+  )
+  await Promise.all(probes)
+  if (failure !== undefined) throw failure
+  for (let index = 0; index < candidates.length; index += 1) {
+    if (included[index] === true) paths.push(candidates[index] as string)
   }
   await mkdir(dirname(scratch), { recursive: true })
   if (paths.length > 0) {
@@ -1071,22 +1096,189 @@ async function ensureScratchIgnored(
   return ignored()
 }
 
-/**
- * Copy only the change inputs the artifact digest covers. Harness state is
- * excluded by its path relative to the change root, so a workspace under a
- * scratch-named ancestor still freezes its change; a linked entry is skipped so
- * a junction cannot smuggle another unit's provider map into the checkout.
- */
-async function changeCopyFilter(changeDir: string, source: string): Promise<boolean> {
-  const rel = relative(changeDir, source)
-  if (rel === '') return true
-  if (containsHarnessState(rel)) return false
-  try {
-    return !(await lstat(source)).isSymbolicLink()
-  } catch (error) {
-    if (!isMissingPathError(error)) throw error
-    return false
+const SNAPSHOT_COPY_CONCURRENCY = 16
+
+export interface SnapshotCopyStats {
+  /** Files copied into frozen snapshot change directories. */
+  readonly filesCopied: number
+  /** Directories created for frozen change inputs. */
+  readonly directoriesCreated: number
+  readonly bytesCopied: number
+  readonly copies: number
+  readonly lastFilesCopied: number
+  readonly lastDirectoriesCreated: number
+  readonly lastBytesCopied: number
+  readonly lastDurationMs: number
+  readonly concurrency: number
+}
+
+const snapshotCopyCounters = {
+  filesCopied: 0,
+  directoriesCreated: 0,
+  bytesCopied: 0,
+  copies: 0,
+  lastFilesCopied: 0,
+  lastDirectoriesCreated: 0,
+  lastBytesCopied: 0,
+  lastDurationMs: 0,
+}
+
+/** Cumulative manifest copy counters for the frozen snapshot change inputs. */
+export function snapshotCopyStats(): SnapshotCopyStats {
+  return { ...snapshotCopyCounters, concurrency: SNAPSHOT_COPY_CONCURRENCY }
+}
+
+/** Reset cumulative copy counters without touching active snapshots. */
+export function resetSnapshotCopyStats(): void {
+  for (const key of Object.keys(snapshotCopyCounters) as Array<keyof typeof snapshotCopyCounters>) {
+    snapshotCopyCounters[key] = 0
   }
+}
+
+interface ChangeCopyEntry {
+  readonly path: string
+  readonly kind: 'file' | 'directory'
+  readonly mode: number
+  readonly size: number
+}
+
+interface CopyTotals {
+  filesCopied: number
+  directoriesCreated: number
+  bytesCopied: number
+}
+
+/** Resolve one manifest path under a root, rejecting traversal and escapes. */
+function containedCopyPath(root: string, path: string): string {
+  if (
+    path === '' ||
+    path.includes('\0') ||
+    isAbsolute(path) ||
+    /^[A-Za-z]:/u.test(path) ||
+    path.split('/').some((segment) => segment === '' || segment === '.' || segment === '..')
+  ) {
+    throw new Error('the snapshot copy manifest contains an unsafe path')
+  }
+  const resolvedRoot = resolve(root)
+  const target = resolve(resolvedRoot, ...path.split('/'))
+  const rel = relative(resolvedRoot, target)
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error('the snapshot copy manifest path escapes its root')
+  }
+  return target
+}
+
+/**
+ * Build the explicit copy manifest before touching the frozen checkout. Harness
+ * state is excluded relative to the change root, so a workspace under a
+ * scratch-named ancestor still freezes its change; linked entries are skipped
+ * so a junction cannot smuggle another unit's provider map into the checkout.
+ */
+async function collectChangeCopyManifest(
+  changeDir: string,
+  signal: AbortSignal,
+): Promise<ChangeCopyEntry[]> {
+  const root = resolve(changeDir)
+  const entries: ChangeCopyEntry[] = []
+  const visit = async (directory: string, prefix: string): Promise<void> => {
+    throwIfAborted(signal)
+    const children = await readdir(directory, { withFileTypes: true })
+    children.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
+    for (const child of children) {
+      throwIfAborted(signal)
+      const rel = prefix === '' ? child.name : `${prefix}/${child.name}`
+      if (containsHarnessState(rel)) continue
+      const absolute = join(directory, child.name)
+      let info: Stats
+      try {
+        info = await lstat(absolute)
+      } catch (error) {
+        if (isMissingPathError(error)) continue
+        throw error
+      }
+      // Never follow a link into another unit's provider map or outside the tree.
+      if (info.isSymbolicLink()) continue
+      containedCopyPath(root, rel)
+      if (info.isDirectory()) {
+        // Engine-owned portable approvals are not reviewed input (specDigest excludes them).
+        if (prefix === '' && child.name === 'reviews') continue
+        entries.push({ path: rel, kind: 'directory', mode: info.mode & 0o777, size: 0 })
+        await visit(absolute, rel)
+        continue
+      }
+      if (info.isFile()) {
+        entries.push({ path: rel, kind: 'file', mode: info.mode & 0o777, size: info.size })
+      }
+    }
+  }
+  await visit(root, '')
+  return entries
+}
+
+async function copyChangeManifest(
+  sourceRoot: string,
+  targetRoot: string,
+  manifest: readonly ChangeCopyEntry[],
+  signal: AbortSignal,
+): Promise<CopyTotals> {
+  const totals: CopyTotals = { filesCopied: 0, directoriesCreated: 0, bytesCopied: 0 }
+  let cursor = 0
+  let failure: unknown
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      if (failure !== undefined) return
+      let entry: ChangeCopyEntry | undefined
+      try {
+        throwIfAborted(signal)
+        const index = cursor
+        cursor += 1
+        entry = manifest[index]
+        if (entry === undefined) return
+        const source = containedCopyPath(sourceRoot, entry.path)
+        const destination = containedCopyPath(targetRoot, entry.path)
+        if (entry.kind === 'directory') {
+          await mkdir(destination, { recursive: true })
+          totals.directoriesCreated += 1
+          continue
+        }
+        await mkdir(dirname(destination), { recursive: true })
+        await cp(source, destination, { force: true })
+        await chmod(destination, entry.mode)
+        totals.filesCopied += 1
+        totals.bytesCopied += entry.size
+        throwIfAborted(signal)
+      } catch (error) {
+        if (failure === undefined) failure = error
+        return
+      }
+    }
+  }
+  const workers = Array.from(
+    { length: Math.min(SNAPSHOT_COPY_CONCURRENCY, Math.max(1, manifest.length)) },
+    () => worker(),
+  )
+  await Promise.all(workers)
+  if (failure !== undefined) throw failure
+  if (process.platform !== 'win32') {
+    const directories = manifest
+      .filter((entry) => entry.kind === 'directory')
+      .sort((left, right) => right.path.split('/').length - left.path.split('/').length)
+    for (const entry of directories) {
+      await chmod(containedCopyPath(targetRoot, entry.path), entry.mode)
+    }
+  }
+  return totals
+}
+
+function recordSnapshotCopy(totals: CopyTotals, durationMs: number): void {
+  snapshotCopyCounters.filesCopied += totals.filesCopied
+  snapshotCopyCounters.directoriesCreated += totals.directoriesCreated
+  snapshotCopyCounters.bytesCopied += totals.bytesCopied
+  snapshotCopyCounters.copies += 1
+  snapshotCopyCounters.lastFilesCopied = totals.filesCopied
+  snapshotCopyCounters.lastDirectoriesCreated = totals.directoriesCreated
+  snapshotCopyCounters.lastBytesCopied = totals.bytesCopied
+  snapshotCopyCounters.lastDurationMs = durationMs
 }
 
 /**
@@ -1233,12 +1425,18 @@ export async function createReviewSnapshot(
       stage = 'artifact-copy'
       const frozenChange = resolve(worktree, relChange)
       await mkdir(dirname(frozenChange), { recursive: true })
-      await cp(change.dir, frozenChange, {
-        recursive: true,
-        force: true,
-        dereference: true,
-        filter: (source) => changeCopyFilter(change.dir, source),
-      })
+      const copyStarted = Date.now()
+      const manifest = await collectChangeCopyManifest(change.dir, signal)
+      // Copy into a staging sibling and publish with one atomic rename.
+      const staging = await mkdtemp(join(dirname(frozenChange), '.dsh-copy-'))
+      try {
+        const copied = await copyChangeManifest(resolve(change.dir), staging, manifest, signal)
+        throwIfAborted(signal)
+        await rename(staging, frozenChange)
+        recordSnapshotCopy(copied, Date.now() - copyStarted)
+      } finally {
+        await rm(staging, { recursive: true, force: true }).catch(() => undefined)
+      }
       if (afterCopy !== undefined) await afterCopy()
       stage = 'digest'
       const frozenSpec = await specDigest(frozenChange)
