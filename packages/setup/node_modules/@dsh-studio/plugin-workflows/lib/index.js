@@ -3175,6 +3175,26 @@ export function apply(ctx, config = {}, observers) {
             await Promise.allSettled([...pending]);
         }
     };
+    /**
+     * Give an observation write one millisecond-scale window on the handler path;
+     * if its file lock is busy, the write keeps going in the background and the
+     * session never waits seconds for execution bookkeeping.
+     */
+    const awaitBriefly = async (work, budgetMs = 25) => {
+        let timer;
+        try {
+            await Promise.race([
+                work,
+                new Promise((resolve) => {
+                    timer = setTimeout(resolve, budgetMs);
+                }),
+            ]);
+        }
+        finally {
+            if (timer !== undefined)
+                clearTimeout(timer);
+        }
+    };
     const nextObservationSeq = (session) => {
         const next = observationSeq.get(session) ?? 0;
         observationSeq.set(session, next + 1);
@@ -5005,7 +5025,9 @@ export function apply(ctx, config = {}, observers) {
                         const recoveryKey = `${activeWorkspace}\u0000${sessionId}`;
                         if (!executionRecoveryChecked.has(recoveryKey)) {
                             executionRecoveryChecked.add(recoveryKey);
-                            await executionService.recordRecovery(activeWorkspace, sessionId);
+                            await awaitBriefly(executionService
+                                .recordRecovery(activeWorkspace, sessionId)
+                                .catch(() => undefined));
                         }
                         let goalEpochValue;
                         try {
@@ -5052,7 +5074,8 @@ export function apply(ctx, config = {}, observers) {
                                 const sequence = typeof event.seq === 'number' ? String(event.seq) : String(index);
                                 const eventId = direct ? `user:${sequence}` : `clarification:${sequence}`;
                                 const text = typeof data.text === 'string' ? data.text : contentText(data.content);
-                                await executionService.recordOwnerEvent({
+                                await awaitBriefly(executionService
+                                    .recordOwnerEvent({
                                     eventId,
                                     sourceKind: direct ? 'direct_owner_event' : 'authenticated_clarification',
                                     rootSessionId: sessionId,
@@ -5061,12 +5084,15 @@ export function apply(ctx, config = {}, observers) {
                                     repositoryId: activeWorkspace,
                                     ...(text === undefined ? {} : { text }),
                                     ...(goalEpochValue === undefined ? {} : { goalEpoch: goalEpochValue }),
-                                });
+                                })
+                                    .catch(() => undefined));
                             }
                             if (latestGoalChange !== undefined &&
                                 executionGoalMilestoneSeen.get(sessionId) !== latestGoalChange) {
                                 executionGoalMilestoneSeen.set(sessionId, latestGoalChange);
-                                await executionService.recordSessionMilestone(activeWorkspace, sessionId, 'goal_change', undefined, `goal:${latestGoalChange}`);
+                                await awaitBriefly(executionService
+                                    .recordSessionMilestone(activeWorkspace, sessionId, 'goal_change', undefined, `goal:${latestGoalChange}`)
+                                    .catch(() => undefined));
                             }
                         }
                     }
@@ -10434,10 +10460,12 @@ export function apply(ctx, config = {}, observers) {
             if (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name)) {
                 const sequence = pendingCallSeq.get(String(exec.callId));
                 if (sequence !== undefined && isRecord(exec.arguments)) {
-                    await executionService.recordHostObservation(workspace, sessionId, String(exec.callId), sequence, {
+                    await awaitBriefly(executionService
+                        .recordHostObservation(workspace, sessionId, String(exec.callId), sequence, {
                         kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
                         arguments: exec.arguments,
-                    });
+                    })
+                        .catch((error) => publishListenerError(workspace, error)));
                 }
             }
             let auth = storedAuth;
