@@ -643,14 +643,14 @@ On recovery and again before a recovered review can activate a provider, the eng
 authenticated run, the authoritative verdict identity, and current portable coverage at the
 recorded identity:
 
-| Recovered evidence                                    | Decision                                                                        |
-| ----------------------------------------------------- | ------------------------------------------------------------------------------- |
-| Current accepted `PASS` and current required coverage | settle the review and eligible coverage step without another activation         |
-| Current accepted `PASS` with outstanding coverage     | preserve the settled review; keep the coverage obligation open                  |
-| Current `FINDINGS` or terminal `ERROR`                | preserve the blocked verdict and existing fresh-round remedy                    |
-| Start, transport, or discarded-input `ERROR`          | preserve existing retry eligibility                                             |
-| Missing or stale authoritative evidence               | keep existing interrupted-run, portable-recovery, resume, and fresh-round rules |
-| Archived change, cancellation, or user Stop           | no provider activation and no successful advancement                            |
+| Recovered evidence                                    | Decision                                                                                                                                                 |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Current accepted `PASS` and current required coverage | settle the review and eligible coverage step without another activation                                                                                  |
+| Current accepted `PASS` with outstanding coverage     | preserve the settled review; keep the coverage obligation open                                                                                           |
+| Current `FINDINGS` or terminal `ERROR`                | preserve the blocked verdict; `FINDINGS` permits repair handoff, terminal `ERROR` keeps bounded diagnostics, and both suppress ordinary unchanged rounds |
+| Start, transport, or discarded-input `ERROR`          | preserve existing retry eligibility                                                                                                                      |
+| Missing or stale authoritative evidence               | keep existing interrupted-run, portable-recovery, resume, and fresh-round rules                                                                          |
+| Archived change, cancellation, or user Stop           | no provider activation and no successful advancement                                                                                                     |
 
 A record naming a run as publisher prevents verdict-less resume even when the run file was never
 updated, and an unreadable record is never proof of absence. Recovery writes no synthetic record
@@ -727,3 +727,83 @@ and retry; it never reports `ready`.
 - Deterministic completion verifies the originating run's reviewed unit before settling `complete-review`: a section's checked-task set must match its signed reviewed set exactly, and an individual task must still exist and be checked. A replaced, unchecked, or deleted task keeps completion open. The completion step must resolve to effective ownership `own`; a deferred step is never settled automatically. Completion waits for any in-flight approval publication or rollback transaction to finish, so a temporary approval is never coverage. Stop, disposal, session generation, archive state, and run generation are rechecked before both the coverage write and the final settlement write.
 - The approval watcher derives the change name from `openspec/changes/<name>/reviews/<file>` (the filesystem event kind is not a change name). A recovered or waiting run therefore settles without a turn close when the final required approval appears. The regression snapshot workload is separate from the representative completion acceptance: the latter uses at least 20 real Host task-review starts with controlled reviewer `PASS` outcomes and independent final approval publications, failing if any durable settlement is missing.
 - A Git root that cannot be proven is `repo-root`, never `scratch-ignore`; scratch classification applies only after the repository root is established. Multi-step status projects the executing open or blocked review step, and both signed read routes revalidate run id, definition, session, change, unit, unit key, and covered set before exposing diagnostics.
+
+## Review disposition, repair handoff, and exceptional rounds
+
+Every review unit derives one disposition from the authoritative record, its
+current applicable binding and coverage, and authenticated live coverage:
+`approved` (a matching accepted `PASS`, reused with zero activations), `live`
+(authenticated live coverage), `needs_repair` (current `FINDINGS`), `review_error`
+(current terminal `ERROR` such as `invalid-output`), or `due` (no approval, live
+coverage, or applicable blocking settlement). A stored `PASS` rejected by its
+evidence contract (for example a section `PASS` whose covered task lacks a
+committed portable approval) is not a settlement and does not suppress an
+eligible round. Task or section bindings compare `scopeDigest` when recorded,
+otherwise the applicable reviewed digest and checked-task coverage; a changed
+owned source file reopens an unresolved non-`PASS` unit while an unrelated file
+outside the owned scope does not, and an accepted `PASS` remains historical
+after later source writes. An integration verdict also binds the required
+conflict resolution revision. An upgraded single-task section with no section
+record yet consults its current task-scoped `FINDINGS` or terminal `ERROR` at
+its original binding.
+
+An ordinary review dispatch — model, managed, batch, close, trigger, recovery,
+adoption, or an unconsumed explicit retry — starts no reviewer while a current
+`FINDINGS` or terminal `ERROR` binds unchanged inputs. Only changed reviewed
+inputs, coverage, task text, or conflict revision restore eligibility, or a
+direct owner-authorized exceptional round. The guard is evaluated at admission
+and again under the scheduler's admission synchronization immediately before
+provider activation. A start, transport, or discarded-input `ERROR` that
+produced no verdict keeps its bounded retry behavior.
+
+`workflows(action: "start", ..., requestOwnerOverride: true)` is valid only for
+one explicit review unit of one review definition; it is rejected for batch
+starts, other actions, non-review definitions, and task-scoped starts without a
+single explicit task or section selector. When a current non-`PASS` settlement
+would suppress the start, the host asks the owner directly through the question
+service and names the unit, verdict, and unchanged digest. The one-use
+authorization binds workspace, session, change, rule, phase, unit, covered
+task ids, digest, optional scope digest, and the settlement fingerprint; it is
+revalidated before consumption and again before activation. Denial, timeout, an
+unavailable question service, stale binding or settlement, restart loss, stop,
+or replay activates nothing; a matching `PASS` or live review still takes
+precedence and an exception never creates approval or readiness.
+
+An exceptional round that ends without a new verdict (exhausted retries, host
+restart, cancellation after activation, disabled queue, restored inputs,
+discarded input, or malformed output) preserves the prior blocking `FINDINGS` or
+terminal `ERROR` byte-identically, keeps the failure diagnostic on the run,
+publishes no replacement `ERROR` record, and still suppresses the next ordinary
+start until reviewed inputs change or the owner confirms a new attempt. Before
+its first portable approval write the exceptional round persists durable
+rollback data (`.dsh/workflows/pending-publications.json`) for every approval
+it may create or replace; failure to persist it writes no approval and keeps
+the prior verdict. The new local verdict record commit is the commit point. A
+failed or interrupted publication restores prior bytes only for destinations
+still owned by that attempt, preserves newer successor approvals, defers an
+unreadable destination while blocking completion coverage, integration
+readiness, and managed merge, and fails closed on an unreadable or malformed
+journal. The exceptional round also refuses before its first portable write
+unless the repository pre-commit staged-approval guard is selected and
+verifiable; a clone without the hook gets the `pnpm hooks:install` remedy.
+
+A current `FINDINGS` unit is a repair handoff: the close is allowed with no
+message, no `VIOLATION`, and no approval while the findings remain visible and
+the unit stays unapproved. A close with only live or `needs_repair` units
+(and no independent checkpoint, verification, or other obligation) is allowed
+silently; uncovered units and terminal `ERROR` units keep their bounded refusal
+handling. Completion coverage, archive authorization, and managed merge still
+require a current `PASS` for every checked task. Every `FINDINGS` presentation
+names unit, verdict, digest, record, and finding counts, directs the lead to
+repair reproduced P0 blockers and defer P1 observations in local review
+records, and re-reviews only after the reviewed inputs change; it never offers
+an ordinary fresh-round command as an equal alternative, and the owner
+exception remains a separate host-mediated action. A terminal untouched
+`ERROR` names its failure class, digest, and record without offering an
+ordinary retry. The pre-commit staged audit refuses staged portable approvals
+covered by pending exceptional-publication rollback, requires added or modified
+indexed approvals to match the currently accepted on-disk bytes, maps archived
+paths to their change, and fails closed on unreadable evidence. A manual
+archive completes pending rollback for the change before moving its directory;
+a downgrade must complete recovery under this version and verify no pending
+rollback remains before an older bundle reads portable approvals.
