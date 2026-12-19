@@ -644,6 +644,12 @@ lane handoff; one full `pnpm check` covers each integration batch on its pinned 
 authorized release's `pnpm validate` supplies it on the prepared tree: see
 [Verification cadence](#verification-cadence-and-measured-baseline).
 
+Session-handler changes (especially Workflows) also require a full-lifecycle responsiveness check:
+exercise pre-step, tool pre-execute, tool result, next step and turn close across multiple sessions
+with a large run store, a held workspace lock, slow journal/storage and Stop. A narrow hook test or
+an old benchmark is not acceptance evidence. Develop and review Workflows with its live plugin off;
+a plugin-caused session freeze is a P0 requiring architectural review, not another isolated patch.
+
 ## Windows Workflows-view acceptance with Computer use
 
 Windows desktop control is supplied by the independent experimental DSH bundle

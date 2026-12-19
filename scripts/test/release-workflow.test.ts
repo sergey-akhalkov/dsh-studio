@@ -223,6 +223,9 @@ describe('release workflow', () => {
     const unit = jobs.validate?.steps?.find((step) => step.name === 'Unit tests')
     expect(unit?.run).toBe('pnpm test')
     expect(unit?.if).toBeUndefined()
+    expect(jobs.validate?.if).toBeUndefined()
+    expect(readFileSync(join(workflowDir, 'release.yml'), 'utf8')).not.toContain('skip-validate')
+    expect(readFileSync(join(workflowDir, 'release.yml'), 'utf8')).not.toContain('skip-tests')
   })
 
   it('authorizes the recovery gate to read push runs, Releases, and issues', () => {

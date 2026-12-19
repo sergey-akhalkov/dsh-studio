@@ -28,82 +28,91 @@ goal watchdog continues a goal after a longer idle period.
 
 ### Requirement: Pending-interaction signal
 
-The system SHALL raise a waiting signal when a session gains a pending interaction — approval,
-question, or plan review — without the finished debounce, identified by the session and the
-interaction key. A replacement interaction in the same session SHALL keep one actionable notice. The
-notice SHALL close when its interaction is answered or gone from a fresh snapshot.
+For an unviewed root session, the system SHALL signal a new pending approval, question, or plan
+review immediately, keyed by session and interaction. A replacement SHALL close the previous
+tagged notification and leave at most one actionable OS notification for the new interaction.
+Answering the interaction or observing its absence in a fresh snapshot SHALL close its
+notification and clear its waiting trace.
 
 #### Scenario: Approval appears while the owner is away
 
-- **WHEN** a session acquires a pending approval and the client is not focused on it
-- **THEN** a waiting signal is delivered and stays until the approval is answered
+- **WHEN** an unviewed root session acquires a pending approval and OS delivery is available
+- **THEN** the client posts one waiting notification immediately and the title counts the session
+  until the approval is answered or disappears
 
 #### Scenario: One interaction replaces another
 
-- **WHEN** a snapshot replaces approval A with question B without an empty snapshot between
-- **THEN** one notice for B stays actionable and the page title counts the session once
+- **WHEN** a snapshot replaces approval A with question B in an unviewed session without an empty
+  snapshot between them, and OS delivery is available
+- **THEN** the previous notification closes, only B's notification is actionable, and the page
+  title counts the session once
 
 #### Scenario: Interaction answered elsewhere
 
-- **WHEN** a pending interaction of a signalled session disappears in a fresh snapshot because it was
-  answered through another client or another tab
-- **THEN** the waiting notification closes, its title contribution disappears, and no new signal is
-  raised
+- **WHEN** a pending interaction of a signalled session disappears in a fresh snapshot because it
+  was answered through another client or another tab
+- **THEN** any outstanding tagged notification closes, its waiting trace clears, and no new
+  signal is raised
 
 ### Requirement: Suppression while the owner is looking
 
-The client SHALL stay silent when it has focus, its main panel shows the conversation, and it retains
-the affected session. When the client has focus but shows another session, or shows a panel other
-than the conversation, only channels inside the application window MAY be used.
-
-A window whose document reports `visibilityState === 'hidden'` SHALL count as unfocused even when the
-platform still reports focus.
+The client SHALL treat a session as viewed only when the document is visible and focused,
+the main panel shows a conversation, and that conversation belongs to the affected session.
+A new event in that view MUST NOT deliver through any channel. Another chat, another panel,
+an unfocused window, or `visibilityState === 'hidden'` SHALL leave the event eligible for
+OS delivery, subject to preferences, permission, and platform support.
 
 #### Scenario: Answer visible on screen
 
-- **WHEN** a noticed turn finishes in the session a focused client retains while its conversation
-  panel is showing
-- **THEN** no channel delivers a signal
+- **WHEN** a turn finishes in the conversation displayed by the focused, visible client
+- **THEN** no notification or sound is delivered and no finished title count is added
+
+#### Scenario: Question arrives in the conversation being watched
+
+- **WHEN** a new question appears in chat A while the focused, visible Desktop window displays
+  chat A in its main conversation panel
+- **THEN** no toast, card, or sound appears and the question adds no title count
 
 #### Scenario: Settings panel is open
 
-- **WHEN** a session finishes while the focused client retains it but displays the Settings panel
-- **THEN** an in-application notice and the sound are used, and no operating-system notification is
-  raised
+- **WHEN** a session finishes while Settings covers its conversation in the focused window,
+  the session remains unviewed through delivery, and OS delivery is available
+- **THEN** the client posts the finished OS notification even though it still retains that session
 
 ### Requirement: One delivery path per event
 
-The system SHALL deliver each signal through exactly one visible path: the operating-system
-notification when the window is unfocused or hidden, the in-application notice when it is focused,
-and the in-application notice when the operating-system channel cannot deliver. A signal observed
-twice SHALL produce one notification, identified by its tag.
+For an eligible event outside the viewed conversation, each client SHALL post one tagged OS
+notification when the system switch is enabled, permission is granted, and the platform accepts
+the post. Finished events MAY share one burst notification. Reobserving the same signal MUST NOT
+duplicate it. The plugin MUST NOT display an in-app card, including when OS delivery fails.
 
 #### Scenario: Unfocused window
 
-- **WHEN** a completed or waiting signal fires while the window is unfocused
-- **THEN** exactly one operating-system notification is posted and no in-application notice is added
+- **WHEN** a finished or waiting signal fires while the window is unfocused and OS delivery is available
+- **THEN** the client posts exactly one OS notification
 
 #### Scenario: Hidden window
 
-- **WHEN** a signal fires while `document.visibilityState` is `hidden`, even if the platform reports
-  focus
-- **THEN** exactly one operating-system notification is posted and no in-application notice is added
+- **WHEN** a signal fires with OS delivery available while `document.visibilityState` is `hidden`,
+  even if the platform reports focus
+- **THEN** the client posts exactly one OS notification
 
 #### Scenario: Focused window
 
-- **WHEN** a signal fires while the window is focused and the session is not visible
-- **THEN** exactly one in-application notice is added and no operating-system notification is raised
+- **WHEN** Windows Desktop is focused on chat B, chat A requests input, and OS delivery is available
+- **THEN** one native Windows toast appears for chat A while chat B stays selected
 
 #### Scenario: Permission denied
 
-- **WHEN** a signal fires while the window is unfocused and the browser permission is denied or the
-  Notification interface is absent
-- **THEN** the in-application notice carries the signal and no operating-system notification is raised
+- **WHEN** a signal fires while the window is unfocused and notification permission is denied or
+  the Notification interface is absent
+- **THEN** no OS notification or in-app card appears, the title records the signal, and eligible
+  sound may play
 
 #### Scenario: Duplicate observation
 
-- **WHEN** the same queued signal is observed again before it is answered
-- **THEN** no second notification is posted, and the existing one stays
+- **WHEN** the client observes the same previously signalled pending interaction again
+- **THEN** it posts no second notification and does not add another title count
 
 ### Requirement: Multiple clients of one origin
 
@@ -119,60 +128,69 @@ one open client.
 
 ### Requirement: Notification channels
 
-The system SHALL provide four channels, each with one job: an in-application notice, a sound, an
-operating-system notification, and a page-title trace. A waiting signal SHALL persist in the notice
-when the window is focused, and in the title trace in every case, until answered; the notification
-adapter SHALL request persistence where supported, and an owner-dismissed notification MUST NOT clear
-the pending state. When the interaction is answered or disappears from a fresh snapshot, the
-in-application notice and the tagged operating-system notification SHALL close. A finished signal MAY
-expire.
+The plugin SHALL provide exactly three cues: OS notification, sound, and page-title counter.
+It MUST NOT register or render a notification-card overlay. For a signalled waiting interaction,
+it SHALL request OS persistence where supported and retain the title count until resolution.
+Dismissing the toast MUST NOT clear pending state. Resolution SHALL close any outstanding tagged
+toast. A finished OS notification MAY expire.
 
 #### Scenario: Owner dismisses the operating-system notification
 
 - **WHEN** the owner dismisses a waiting notification while the interaction is still pending
-- **THEN** the title trace and the pending state remain, and answering the interaction clears them
+- **THEN** the title trace and pending state remain, and answering the interaction clears them
 
 #### Scenario: Signal expires
 
-- **WHEN** a finished notice has been shown for its display duration and the session stays unviewed
-- **THEN** the notice disappears, the title trace keeps naming that session, and the session state is
-  unchanged
+- **WHEN** a finished OS notification expires while its session stays unviewed
+- **THEN** the title still counts that session and the session state is unchanged
+
+#### Scenario: Plugin registers its client UI
+
+- **WHEN** the notifications plugin starts
+- **THEN** `settings.general.item` contains its settings row and `shell.overlay` contains no
+  `dsh-studio-notifications` occupant
 
 ### Requirement: Finished-signal precedence
 
-A finished signal SHALL leave a page-title trace until viewed, SHALL raise the operating-system
-notification when the window is unfocused or hidden and that channel can deliver, SHALL use the
-in-application notice when the window is focused or that channel cannot deliver, and SHALL play the
-sound only when enabled and unlocked and either the operating-system channel did not deliver or the
-turn ran longer than a short threshold. A turn already running when the client first observed it SHALL
-count as long.
+After the two-second quiet debounce, an eligible finish SHALL leave a title trace until viewed
+and SHALL use the OS channel when available. Subject to the sound rate limit, the client SHALL
+play enabled, available, unlocked sound if the OS post did not succeed or a delivered burst
+member ran longer than 15 seconds. Otherwise it MUST NOT play finished sound. A turn already
+running at first observation SHALL count as long.
 
 #### Scenario: Short turn with the operating-system channel available
 
-- **WHEN** a five-second turn finishes unfocused, the permission is granted, and the window is hidden
-- **THEN** the operating-system notification and the title trace carry it and no sound is played
+- **WHEN** a five-second turn finishes while the window is hidden and the OS post succeeds
+- **THEN** the OS notification and title trace carry the signal and no sound plays
 
 #### Scenario: Short turn without operating-system permission
 
-- **WHEN** a five-second turn finishes unfocused, the permission is unset, and audio is unlocked
-- **THEN** the in-application notice, the sound, and the title trace carry it
+- **WHEN** a five-second turn finishes unfocused, permission is unset, audio is enabled and
+  unlocked, and the sound rate limit permits playback
+- **THEN** the sound plays and the title counts the session
 
 #### Scenario: Turn started before the page loaded
 
-- **WHEN** the client first observes a session that is already running, and it stops two seconds later
-- **THEN** the turn counts as long and the sound may be played
+- **WHEN** the client first observes a session already running and it stops two seconds later
+- **THEN** the turn counts as long for sound eligibility even if its OS post succeeds
+
+#### Scenario: Granted permission but the post fails
+
+- **WHEN** a short unviewed turn finishes, the OS adapter reports a failed post despite granted
+  permission, and enabled, unlocked audio can play within the rate limit
+- **THEN** the client plays one sound and retains the title trace
 
 ### Requirement: A signal is never invisible
 
-A signal SHALL leave a page-title trace and SHALL reach a cue channel when one is enabled and can
-deliver. The trace SHALL survive a host rewrite of the document title: after a rewrite it SHALL be
-reapplied while it remains, and clearing it SHALL preserve the host's latest title.
+Each unsuppressed signal SHALL leave a page-title trace and SHALL use the OS or sound channel
+when its delivery rules permit. When neither can deliver, the title SHALL carry the signal
+alone. The trace SHALL survive a host rewrite of the document title. Clearing the trace SHALL
+preserve the host's latest title.
 
 #### Scenario: Audio locked and permission unset
 
-- **WHEN** a turn finishes unfocused before any user gesture and the operating-system permission is
-  unset
-- **THEN** the title trace carries the finished session and no channel throws
+- **WHEN** a turn finishes unfocused before any user gesture and OS permission is unset
+- **THEN** the title alone carries the finished session and no channel throws
 
 #### Scenario: Host rewrites the title
 
@@ -181,18 +199,19 @@ reapplied while it remains, and clearing it SHALL preserve the host's latest tit
 
 ### Requirement: Trace lifetimes
 
-Viewing a session SHALL clear its unseen finished trace and MUST NOT clear a waiting trace. A waiting
-trace SHALL persist until its interaction is answered or gone from a fresh snapshot.
+Viewing a session SHALL clear its unseen finished trace and MUST NOT clear an existing waiting
+trace. A waiting trace SHALL persist until its interaction is answered or gone from a fresh
+snapshot, including after the owner dismisses the OS notification.
 
 #### Scenario: Approval opened but not answered
 
-- **WHEN** the owner opens a session with a pending approval and does not answer it
-- **THEN** the waiting trace and its notice remain
+- **WHEN** the owner opens a session with a previously signalled approval and does not answer it
+- **THEN** the title continues to count that pending session
 
 #### Scenario: Approval answered after viewing
 
 - **WHEN** the owner answers that approval
-- **THEN** the waiting trace and its notice clear and no new signal is raised
+- **THEN** its waiting trace clears, any outstanding tagged notification closes, and no new signal is raised
 
 ### Requirement: Operating-system notification content
 
@@ -221,24 +240,29 @@ the activation handler.
 
 ### Requirement: Burst coalescing
 
-The system SHALL combine finished signals that occur within a short window into one summary. Waiting
-signals MUST NOT be combined. The burst SHALL play one sound when at least one member qualifies for
-the sound channel and the rate limit permits it, and otherwise no sound.
+The system SHALL group eligible finishes within five seconds into one delivery and summarize
+multiple surviving sessions by count. Waiting signals MUST NOT be combined or delayed by a
+burst. A burst SHALL play one sound if any member qualifies and the rate limit permits it.
+Waiting and finished signals together MUST NOT play sound more than once in five seconds.
 
 #### Scenario: Several short sessions finish together
 
-- **WHEN** three five-second turns finish within the window with the operating-system channel granted
-- **THEN** one summary is delivered and no sound is played
+- **WHEN** three unviewed five-second turns finish within the burst window and OS delivery succeeds
+- **THEN** the client posts one summary with a count of three and plays no sound
 
 #### Scenario: Burst with one long turn
 
-- **WHEN** a burst contains a turn longer than the threshold
-- **THEN** one summary is delivered and one sound is played
+- **WHEN** a multi-session burst includes a turn longer than 15 seconds, OS delivery succeeds,
+  and enabled, unlocked audio can play within the rate limit
+- **THEN** the client posts one summary and plays one sound
 
 #### Scenario: Mixed burst
 
-- **WHEN** one session finishes and two approvals arrive within the same window
-- **THEN** one finished summary and two separate waiting notices are shown, and one sound is played
+- **WHEN** one short unviewed session finishes and two other unviewed sessions request approval
+  within the same five-second window, OS posts succeed, and sound is enabled, unlocked, and
+  initially outside the rate limit
+- **THEN** each approval gets its own immediate waiting notification, the finish gets one
+  notification after grouping, and only one sound plays
 
 ### Requirement: Delivery-time recheck
 
@@ -265,31 +289,30 @@ batch is empty.
 
 ### Requirement: Opening the signalled session
 
-Activating a notice or a notification SHALL call the page's `window.focus()` so the window comes to
-the front when the platform lets the page do so. When the activation names one session and a safe
-session-opening service is available, it SHALL select that session and open no other; without that
-service it SHALL only front the window. Activating a multi-session summary SHALL open no session. On
-the Desktop, a window hidden in the tray is restored by the tray, not by the page, so activation SHALL
-only change what the window shows when it returns.
+Activating an OS notification SHALL call `window.focus()`. For a single session, activation
+SHALL select only that session when a safe opening service is available. Without that service
+it SHALL only request focus. A multi-session summary MUST NOT change the selection. On Desktop,
+restoration of a tray-hidden window SHALL remain with the tray.
 
 #### Scenario: Click on a waiting notification in the browser
 
-- **WHEN** the owner activates the operating-system notification of a waiting session
-- **THEN** the window comes to the front and that session becomes the retained session
+- **WHEN** the owner activates a waiting OS notification and the browser permits focus and session selection
+- **THEN** the window comes to the front and the signalled session becomes the retained session
 
 #### Scenario: Click on a notification while the Desktop window is in the tray
 
-- **WHEN** the owner activates the notification while the native window is hidden
+- **WHEN** the owner activates a single-session notification while the native window is hidden
+  and the session-opening service is available
 - **THEN** the session is selected and the window is restored only by the tray
 
 #### Scenario: Click on a burst summary in the browser
 
-- **WHEN** the owner activates the summary notification of three settled sessions
+- **WHEN** the owner activates the summary notification of three settled sessions and the browser permits focus
 - **THEN** the window comes to the front and no session is opened
 
 #### Scenario: Click on a burst summary while the Desktop window is in the tray
 
-- **WHEN** the owner activates a summary while the native window is hidden
+- **WHEN** the owner activates a summary while the native window is hidden in the tray
 - **THEN** the window stays hidden, no session is opened, and the current selection is unchanged
 
 ### Requirement: Preferences and defaults
@@ -323,38 +346,22 @@ current page.
 
 ### Requirement: Permission and degradation
 
-When the browser has not granted notification permission, the system SHALL keep the notice, sound,
-and title channels and SHALL offer one control that requests the permission. A denied permission SHALL
-disable only the operating-system channel. The sound channel SHALL be released by the first user
-gesture and SHALL stay silent until then. A surface without the Notification interface or without
-audio support SHALL drop only the affected channel.
+Permission `default` or `denied`, a missing Notification interface, or a failed post SHALL
+disable only OS delivery for that event. Settings SHALL offer one permission-request control
+in the `default` state and the corresponding hint in denied or unsupported states. Audio SHALL
+stay silent until unlocked by a user gesture, with the first gesture attempting the unlock.
+Missing audio support MUST NOT prevent OS delivery or title updates.
 
 #### Scenario: Permission not yet asked
 
-- **WHEN** a signal needs the operating-system channel and the browser permission is unset
-- **THEN** the in-application notice, the sound, and the title deliver, and one actionable control
-  requests the permission
+- **WHEN** an eligible event occurs with permission `default`
+- **THEN** the title records it, eligible sound may play, and Settings offers one permission-request button
 
 #### Scenario: Notification interface unavailable
 
-- **WHEN** the page runs without the Notification interface
-- **THEN** the in-application notice, sound, and title channels still deliver and no error is surfaced
-  to the owner
-
-### Requirement: Dismissal
-
-A finished notice SHALL be dismissible and SHALL stay dismissed. A waiting notice SHALL NOT be
-dismissible while its interaction is pending, so an unanswered request cannot lose its only cue.
-
-#### Scenario: Escape on a finished notice
-
-- **WHEN** the owner presses Escape while a finished notice is shown
-- **THEN** the notice closes and does not return for that signal
-
-#### Scenario: Escape on a waiting notice
-
-- **WHEN** the owner presses Escape while a waiting notice is shown
-- **THEN** the notice stays until its interaction is answered or gone
+- **WHEN** an eligible event occurs on a surface without the Notification interface
+- **THEN** the title and eligible sound carry it, Settings shows the unsupported hint, and no
+  delivery error is surfaced to the owner
 
 ### Requirement: Root sessions only
 

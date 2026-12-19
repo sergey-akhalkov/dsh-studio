@@ -129,6 +129,11 @@ replace. Run the gate with `VITEST_MAX_WORKERS` unset so the configured four-wor
 timing failure goes back to the suite that owns it (rerun the file at the same cap with `--retry=0`),
 not to a lower worker cap.
 
+**Validation cannot be skipped for a hotfix or recovery.** No `[skip-validate]`/`[skip-tests]`
+commit markers, conditional `validate` jobs, or manual tag/Release publication. A failed or skipped
+`validate` blocks publication; recovery resumes only a previously validated release SHA. Hotfixes
+follow the same procedure as any release.
+
 1. Start from a clean, up-to-date `main`.
 2. Bump every package at once:
 

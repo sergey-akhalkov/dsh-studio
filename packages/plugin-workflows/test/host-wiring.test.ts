@@ -7075,6 +7075,74 @@ describe('pre-execute trigger gates', () => {
     }
   }
 
+  it('evaluates checkpoint-required applicability before taking the unmatched fast path', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const definition = customGated('acme-intake-applicable', 'acme intake {name}')
+    definition.trigger = {
+      ...(definition.trigger as Record<string, unknown>),
+      applicability: 'checkpoint-required',
+    }
+    const dispose = registerTestDefinition({
+      source: '@acme/plugin',
+      definitions: [definition],
+      triggers: [],
+    })
+    try {
+      const host = fakeHost(workspace)
+      apply(host.ctx as never)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      for (const name of ['read', 'read', 'read', 'read', 'write']) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${name}`,
+            name,
+            arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      const decision = (await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: 'call-applicable-intake',
+          name: 'pwsh',
+          arguments: { command: 'acme intake auth' },
+        },
+        async () => ({ kind: 'continue' }),
+      )) as { kind?: string; reason?: string }
+      expect(decision.kind).toBe('deny')
+      expect(decision.reason).toContain('requirements')
+      await waitFor(async () =>
+        (await journalRows(workspace)).some((entry) =>
+          Array.isArray(entry.triggers)
+            ? (entry.triggers as Array<Record<string, unknown>>).some(
+                (row) =>
+                  row.id === 'definition:acme-intake-applicable' && row.reason === 'run-created',
+              )
+            : false,
+        ),
+      )
+    } finally {
+      dispose()
+    }
+  })
+
   it('runs a differently named gated definition through the public registry service', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
@@ -7539,6 +7607,441 @@ describe('concurrent pre-execute evaluation', () => {
   })
 })
 
+describe('unmatched pre-execute fast path', () => {
+  it('does not wait for the admission lock and still records the evaluation', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    try {
+      let nextCalled = false
+      const outcome = await Promise.race([
+        host.emit(
+          'tools/pre-execute',
+          { agent: host.agent, callId: 'call-unmatched-read', name: 'read', arguments: {} },
+          async () => {
+            nextCalled = true
+            return { kind: 'continue' }
+          },
+        ),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('unmatched pre-execute waited on admission')), 1_500),
+        ),
+      ])
+      expect(outcome).toEqual({ kind: 'continue' })
+      expect(nextCalled).toBe(true)
+      const file = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+      await waitFor(async () => {
+        const raw = await readFile(file, 'utf8').catch(() => '')
+        return raw
+          .trim()
+          .split('\n')
+          .some((line) => {
+            try {
+              const entry = JSON.parse(line) as { kind?: unknown; subject?: unknown }
+              return entry.kind === 'tools/pre-execute' && entry.subject === 'read'
+            } catch {
+              return false
+            }
+          })
+      })
+    } finally {
+      await release()
+    }
+  })
+
+  it('serializes archive authorization behind the workspace admission lock', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    let settled = false
+    const pending = host
+      .emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: 'call-archive-lock',
+          name: 'pwsh',
+          arguments: { command: 'openspec archive auth' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      .then((decision) => {
+        settled = true
+        return decision
+      })
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      expect(settled).toBe(false)
+    } finally {
+      await release()
+    }
+    await expect(pending).resolves.toMatchObject({ kind: 'deny' })
+  })
+})
+
+describe('observational event fast lane', () => {
+  const withTimeout = async <T>(work: Promise<T>, label: string): Promise<T> =>
+    Promise.race([
+      work,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`${label} waited on admission`)), 1_500),
+      ),
+    ])
+
+  it('records an unmatched tool result while the admission lock is held', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    try {
+      await host.emit(
+        'tools/result',
+        { agent: host.agent, callId: 'fast-result', name: 'read', arguments: {} },
+        { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      )
+      const file = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+      await withTimeout(
+        waitFor(async () => {
+          const raw = await readFile(file, 'utf8').catch(() => '')
+          return raw
+            .trim()
+            .split('\n')
+            .some((line) => {
+              try {
+                const entry = JSON.parse(line) as { kind?: unknown; subject?: unknown }
+                return entry.kind === 'tools/result' && entry.subject === 'read'
+              } catch {
+                return false
+              }
+            })
+        }),
+        'unmatched tool result',
+      )
+    } finally {
+      await release()
+    }
+  })
+
+  it('finishes an ordinary pre-step recorder while the admission lock is held', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    try {
+      await withTimeout(
+        host.emit(
+          'agent/pre-step',
+          {
+            agent: host.agent,
+            turn: 1,
+            step: 1,
+            messages: [],
+            signal: new AbortController().signal,
+            modelSelection: { provider: 'p', model: 'm' },
+          },
+          async () => ({ kind: 'continue' }),
+        ),
+        'ordinary pre-step',
+      )
+    } finally {
+      await release()
+    }
+  })
+
+  it('keeps the serialized path for an active tool.result definition', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const definition = {
+      v: 1,
+      id: 'result-watch',
+      name: 'Result watch',
+      version: 1,
+      trigger: { kind: 'tool.result', match: {}, mode: 'active', dedupe: 'callId' },
+      settings: {
+        allowModelStart: false,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+      },
+      steps: [
+        {
+          id: 'observe',
+          title: 'Observe',
+          executor: 'main',
+          prompt: 'Observe.',
+          evidence: { kind: 'file', path: 'out.md' },
+          next: 'end',
+        },
+      ],
+    }
+    const dispose = registerTestDefinition({
+      source: '@acme/plugin',
+      definitions: [definition],
+      triggers: [],
+    })
+    const host = fakeHost(workspace)
+    try {
+      apply(host.ctx as never)
+      const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+      const release = await acquireFileLock(workspace, 'admission', {
+        timeoutMs: 2_000,
+        pollMs: 5,
+      })
+      const file = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+      let recorded = false
+      try {
+        await host.emit(
+          'tools/result',
+          { agent: host.agent, callId: 'active-result', name: 'read', arguments: {} },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        recorded = (await readFile(file, 'utf8').catch(() => '')).includes(
+          'definition:result-watch',
+        )
+        expect(recorded).toBe(false)
+      } finally {
+        await release()
+      }
+      await waitFor(async () =>
+        (await readFile(file, 'utf8').catch(() => '')).includes('definition:result-watch'),
+      )
+    } finally {
+      dispose()
+    }
+  })
+
+  it('keeps a shadow tool.result definition on the fast lane', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const definition = {
+      v: 1,
+      id: 'shadow-result',
+      name: 'Shadow result',
+      version: 1,
+      trigger: {
+        kind: 'tool.result',
+        match: {},
+        mode: 'shadow',
+        dedupe: 'callId',
+        applicability: 'checkpoint-required',
+      },
+      settings: {
+        allowModelStart: false,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+      },
+      steps: [
+        {
+          id: 'observe',
+          title: 'Observe',
+          executor: 'main',
+          prompt: 'Observe.',
+          evidence: { kind: 'file', path: 'out.md' },
+          next: 'end',
+        },
+      ],
+    }
+    const dispose = registerTestDefinition({
+      source: '@acme/plugin',
+      definitions: [definition],
+      triggers: [],
+    })
+    const host = fakeHost(workspace)
+    try {
+      apply(host.ctx as never)
+      const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+      const release = await acquireFileLock(workspace, 'admission', {
+        timeoutMs: 2_000,
+        pollMs: 5,
+      })
+      try {
+        await host.emit(
+          'tools/result',
+          { agent: host.agent, callId: 'shadow-fast-result', name: 'read', arguments: {} },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+        const file = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+        await withTimeout(
+          waitFor(async () =>
+            (await readFile(file, 'utf8').catch(() => '')).includes('shadow-fast-result'),
+          ),
+          'shadow tool result',
+        )
+      } finally {
+        await release()
+      }
+    } finally {
+      dispose()
+    }
+  })
+
+  it('does not read the run store for an unmatched tool result', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    await runs.writeRun(
+      workspace,
+      runs.createRun({
+        definition: 'existing',
+        trigger: 'turn.stopping',
+        session: 'session-other',
+        workspace,
+        context: {},
+        steps: ['one'],
+        id: 'run-existing',
+        now: 1_700_000_000_000,
+      }),
+      auth,
+    )
+    let releaseRead: () => void = () => undefined
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve
+    })
+    let pausedRead = false
+    runStoreFaults.pauseNextRead = readGate
+    runStoreFaults.pauseReadFor = (path) => path.includes('/.dsh/workflows/runs/')
+    runStoreFaults.onReadPaused = () => {
+      pausedRead = true
+    }
+    try {
+      await host.emit(
+        'tools/result',
+        { agent: host.agent, callId: 'fast-result-no-history', name: 'read', arguments: {} },
+        { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      )
+      const file = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+      await withTimeout(
+        waitFor(async () =>
+          (await readFile(file, 'utf8').catch(() => '')).includes('fast-result-no-history'),
+        ),
+        'fast tool result history read',
+      )
+      expect(pausedRead).toBe(false)
+    } finally {
+      runStoreFaults.pauseNextRead = undefined
+      runStoreFaults.pauseReadFor = undefined
+      runStoreFaults.onReadPaused = undefined
+      releaseRead()
+    }
+  })
+
+  it('keeps two sessions advancing through the full tool lifecycle while admission is held', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    const second = {
+      ...host.agent,
+      id: 'session-2',
+      session: { id: 'session-2', header: { origin: 'root' } },
+    }
+    try {
+      await withTimeout(
+        Promise.all(
+          [host.agent, second].map(async (agent, index) => {
+            await host.emit(
+              'agent/pre-step',
+              {
+                agent,
+                turn: 1,
+                step: index + 1,
+                messages: [],
+                signal: new AbortController().signal,
+                modelSelection: { provider: 'p', model: 'm' },
+              },
+              async () => ({ kind: 'continue' }),
+            )
+            await host.emit(
+              'tools/result',
+              { agent, callId: `fast-${String(index)}`, name: 'read', arguments: {} },
+              { isError: false, content: [{ type: 'text', text: 'ok' }] },
+            )
+            const decision = await host.emit(
+              'tools/pre-execute',
+              { agent, callId: `fast-next-${String(index)}`, name: 'read', arguments: {} },
+              async () => ({ kind: 'continue' }),
+            )
+            expect(decision).toEqual({ kind: 'continue' })
+            await host.emit(
+              'agent/pre-step',
+              {
+                agent,
+                turn: 1,
+                step: index + 2,
+                messages: [],
+                signal: new AbortController().signal,
+                modelSelection: { provider: 'p', model: 'm' },
+              },
+              async () => ({ kind: 'continue' }),
+            )
+          }),
+        ),
+        'multi-session lifecycle',
+      )
+    } finally {
+      await release()
+    }
+    await withTimeout(
+      Promise.all(
+        [host.agent, second].map((agent) => host.emit('agent/turn-stopping', { agent, turn: 1 })),
+      ),
+      'multi-session close',
+    )
+  })
+
+  it('denies a stopped unmatched call without waiting for admission', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 2_000, pollMs: 5 })
+    const controller = new AbortController()
+    controller.abort()
+    try {
+      const decision = await withTimeout(
+        host.emit(
+          'tools/pre-execute',
+          {
+            agent: host.agent,
+            callId: 'stopped-fast-read',
+            name: 'read',
+            arguments: {},
+            signal: controller.signal,
+          },
+          async () => ({ kind: 'continue' }),
+        ),
+        'stopped unmatched call',
+      )
+      expect(decision).toMatchObject({ kind: 'deny' })
+    } finally {
+      await release()
+    }
+  })
+})
+
 describe('startup event capture', () => {
   it('evaluates an event received while the definitions are still loading', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -7988,6 +8491,10 @@ describe('intent production path', () => {
     let pending: Promise<unknown> | undefined
     let rivalId = ''
     try {
+      // Queue the rival admission before the pre-step: the intent path must
+      // recheck history after the rival commits and releases the lock.
+      const rivalAcquired = acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      await new Promise((resolve) => setTimeout(resolve, 50))
       pending = host.emit(
         'agent/pre-step',
         {
@@ -8005,10 +8512,9 @@ describe('intent production path', () => {
         },
         async () => ({ kind: 'continue' }),
       )
-      // Let the pre-step record queue behind the held lock, then queue a second
-      // holder behind it so the intent handler waits for admission after preparing.
+      // Let the intent handler prepare while the rival holds its place in the
+      // admission queue, then release the first holder.
       await new Promise((resolve) => setTimeout(resolve, 300))
-      const rivalAcquired = acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
       await first()
       secondRelease = await rivalAcquired
       await new Promise((resolve) => setTimeout(resolve, 400))
