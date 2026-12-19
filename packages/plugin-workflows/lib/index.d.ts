@@ -7,6 +7,7 @@ import { type JournalInput, type JournalRecord, type TriggerEvaluationRecord } f
 import { type SectionReview } from './review.js';
 import { type ReviewSettlementStatus } from './review-scheduler.js';
 import { type WorkflowRun } from './runs.js';
+import { type HandlerSpan } from './runtime/contracts.js';
 import { type DefinitionEvent } from './triggers.js';
 /** Workflows: a read-only Host recorder and the Workflows conversation view. */
 export declare const name = "@dsh-studio/plugin-workflows";
@@ -115,6 +116,8 @@ export interface WorkflowsObservers {
     readonly journalAppended?: (workspace: string, record: JournalRecord, evaluations: readonly TriggerEvaluationRecord[]) => void;
     /** Called after the host's internal review settlement handling. */
     readonly reviewSettled?: (status: ReviewSettlementStatus) => void;
+    /** Called once with each handler's own-work span; an isolated metrics sink. */
+    readonly handlerSpan?: (span: HandlerSpan) => void;
 }
 /** Whether a start may run a reviewer: explicit always, automatic only when enabled. */
 export declare function reviewAutostartAllows(explicit: boolean, autostart: boolean | undefined): boolean;

@@ -34,6 +34,10 @@
     "lib/*.d.ts",
     "lib/execution/*.js",
     "lib/execution/*.d.ts",
+    "lib/runtime/*.js",
+    "lib/runtime/*.d.ts",
+    "lib/review/*.js",
+    "lib/review/*.d.ts",
     "cordis.patch.yml",
     "cordis.fragment.yml"
   ],

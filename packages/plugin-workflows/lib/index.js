@@ -24,9 +24,9 @@ import { createContinuousExecutionManager } from './execution/manager.js';
 import { ExecutionMetrics } from './execution/metrics.js';
 import { resolveContinuousExecutionSettings } from './execution/scope.js';
 import { adaptUserQuestions, OwnedCalls, requestMainStep, } from './executors.js';
-import { isInside, startFsChangeWatcher } from './fs-change.js';
+import { isInside, startFsChangeWatcher, } from './fs-change.js';
 import { authorizationWriteDecision, evaluateIntakeGate, evaluateTurnClose, isSoftSettled, recognizeFileWrite, reviewDeliveryFor, runReplaceable, workspaceRelativePath, } from './gates.js';
-import { defaultGit, implementationFingerprint, resolveCommit, unmergedPaths, worktreeDigest, } from './git.js';
+import { defaultGit, implementationFingerprint, invalidateWorktreeDigest, resolveCommit, unmergedPaths, worktreeDigest, } from './git.js';
 import { WorkflowHealth } from './health.js';
 import { HostAuth } from './host-auth.js';
 import { advanceIntake } from './intake.js';
@@ -52,10 +52,13 @@ import { ReviewScheduler, } from './review-scheduler.js';
 import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, mergeReviewThread, readReviewThreadSequenceStrict, reviewedInputs, reviewInputTree, SNAPSHOT_DIR, scopedReviewTree, signatureHash, specInputs, } from './review-snapshot.js';
 import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, assignmentReviewStatus as reviewStatusAssignmentStatus, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
 import { addViolation, clearReviewOutcomePhases, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, sameWorkspace, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
+import { PRIORITY } from './runtime/contracts.js';
+import { HostRuntimeBridge } from './runtime/host-bridge.js';
+import { HandlerLatencyRecorder, measuredCallback } from './runtime/spans.js';
 import { hostSubagentRunner as buildSubagentRunner, capturedAssignmentIdForChild, isContinuableProvider, } from './subagent-adapter.js';
 import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewedUnitCurrent, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
 import { executeWorkflowsTool, } from './tools.js';
-import { askResultOutcome, checkpointRequired, classifyIntent, evaluateDefinitions, evaluateDefinitionTrigger, evaluateIntents, forgetSettledTriggerKey, intentDedupeKey, obligationDedupeKey, triggerCapture, triggerEventMatches, } from './triggers.js';
+import { askResultOutcome, checkpointRequired, classifyIntent, evaluateDefinitions, evaluateDefinitionTrigger, evaluateIntentDefinition, forgetSettledTriggerKey, intentDedupeKey, obligationDedupeKey, triggerCapture, triggerEventMatches, } from './triggers.js';
 import { attributedChangeNames, shellWritePaths } from './write-attribution.js';
 /** Workflows: a read-only Host recorder and the Workflows conversation view. */
 export const name = '@dsh-studio/plugin-workflows';
@@ -126,6 +129,7 @@ export function definitionEventsOf(input, event, workspace) {
                 ];
         case 'fs.change': {
             const path = event.subject;
+            invalidateWorktreeDigest(workspace, [path]);
             // The path is carried raw; a trigger's `{name}` path segment captures the
             // change name, so the engine keeps no product path regex here.
             const events = [
@@ -1425,6 +1429,41 @@ export function apply(ctx, config = {}, observers) {
         console.error('workflows: required Host services are unavailable; the recorder is inert');
         return;
     }
+    const handlerLatency = new HandlerLatencyRecorder();
+    const handlerSpanObserver = observers?.handlerSpan;
+    if (handlerSpanObserver !== undefined) {
+        handlerLatency.subscribe((span) => handlerSpanObserver({ ...span }));
+    }
+    const handlerEvents = {
+        'agent/pre-step': { handler: 'agent/pre-step', next: true },
+        'tools/pre-execute': { handler: 'tools/pre-execute', next: true },
+        'tools/execute': { handler: 'tools/execute', next: true },
+        'tools/result': { handler: 'tools/result', next: false },
+        'agent/turn-stopping': { handler: 'agent/turn-stopping', next: false },
+        'agent/created': { handler: 'agent/created', next: false },
+        'agent/disposed': { handler: 'agent/disposed', next: false },
+        'subagent/start': { handler: 'subagent/start', next: false },
+        'subagent/end': { handler: 'subagent/end', next: false },
+    };
+    const measuredOnFor = (target) => {
+        return ((name, listener) => {
+            const event = handlerEvents[name];
+            const wrapped = event === undefined
+                ? listener
+                : event.next
+                    ? (...args) => {
+                        const next = args[args.length - 1];
+                        return handlerLatency.measureWithNext(event.handler, next, (tracked) => {
+                            const forwarded = [...args];
+                            forwarded[forwarded.length - 1] = tracked;
+                            return listener(...forwarded);
+                        });
+                    }
+                    : (...args) => handlerLatency.measure(event.handler, () => listener(...args));
+            return Reflect.apply(target.on, target, [name, wrapped]);
+        });
+    };
+    const measuredOn = measuredOnFor(ctx);
     const executionScopeResolver = {
         activeChanges: async (workspace) => [...(await activeChangeNames(workspace))].sort(),
         readChange: async (workspace, change) => {
@@ -1877,6 +1916,100 @@ export function apply(ctx, config = {}, observers) {
     const definitionsByWorkspace = new WorkspaceKeyedMap();
     let storedAuth;
     let authPromise;
+    let runtimeBridge;
+    /** Lazily start the background runtime once the host key is available. */
+    const runtimeFor = () => {
+        if (runtimeBridge !== undefined)
+            return runtimeBridge;
+        if (storedAuth === undefined)
+            return undefined;
+        runtimeBridge = new HostRuntimeBridge({
+            ownerId: `host-${String(process.pid)}`,
+            hmacKey: storedAuth.runtimeJournalKey(),
+            runtimeRoot: (workspace) => join(workspace, '.dsh', 'workflows', 'runtime'),
+        });
+        return runtimeBridge;
+    };
+    const runInBackground = (workspace, label, work) => {
+        const bridge = runtimeFor();
+        if (bridge !== undefined) {
+            const submitted = bridge.enqueue(workspace, {
+                id: `${label}:${randomUUID()}`,
+                priority: PRIORITY.gateOrCancel,
+                workspaceId: workspace,
+                // Prepared close/gate/record work is coordinator work, not a CPU-heavy
+                // worker slot; long-lived barriers must not starve unrelated sessions.
+                heavy: false,
+                run: work,
+            });
+            if (submitted.ok)
+                return submitted.promise;
+        }
+        return new Promise((resolvePromise, rejectPromise) => {
+            const timer = setTimeout(() => {
+                void Promise.resolve().then(work).then(resolvePromise, rejectPromise);
+            }, 0);
+            timer.unref?.();
+        });
+    };
+    const backgroundTask = (workspace, label, work) => {
+        if (pluginDisposed)
+            return;
+        void runInBackground(workspace, label, async () => {
+            if (pluginDisposed)
+                return;
+            try {
+                await work();
+            }
+            catch (error) {
+                publishListenerError(workspace, error);
+            }
+        }).catch(() => undefined);
+    };
+    const submitRuntimeEvent = (workspace, kind, payload, context = {}) => {
+        const bridge = runtimeFor();
+        if (bridge === undefined)
+            return;
+        try {
+            bridge.submit(workspace, { kind, payload, ...context });
+        }
+        catch {
+            // Runtime intake is observational; a rejected compact event never fails a handler.
+        }
+    };
+    /** Monotonic external activity per session; handler events bump it, own dispatches do not. */
+    const externalActivityEpochs = new Map();
+    const bumpExternalActivity = (sessionId) => {
+        externalActivityEpochs.set(sessionId, (externalActivityEpochs.get(sessionId) ?? 0) + 1);
+    };
+    const recordedTurnStopPayloads = new WeakSet();
+    const changeLeadAssignments = new Map();
+    const changeLeadRefreshing = new Set();
+    const changeLeadKey = (workspace, sessionId) => `${workspaceStoreKey(workspace)}\u0000${sessionId}`;
+    const refreshChangeLeadAssignment = (workspace, sessionId) => {
+        if (!executionService.enabled || pluginDisposed)
+            return;
+        const key = changeLeadKey(workspace, sessionId);
+        if (changeLeadRefreshing.has(key))
+            return;
+        const generation = sessionGeneration(sessionId);
+        changeLeadRefreshing.add(key);
+        backgroundTask(workspace, 'change-lead-state', async () => {
+            try {
+                const assignment = await executionService
+                    .resolveChangeLeadBySession(workspace, sessionId)
+                    .catch(() => null);
+                if (assignment === null)
+                    return;
+                if (pluginDisposed || sessionGeneration(sessionId) !== generation)
+                    return;
+                changeLeadAssignments.set(key, { assignment });
+            }
+            finally {
+                changeLeadRefreshing.delete(key);
+            }
+        });
+    };
     /** Load the host key once; a failure is reported and leaves runs unsigned. */
     const ensureAuth = () => {
         authPromise ??= HostAuth.load()
@@ -2019,29 +2152,23 @@ export function apply(ctx, config = {}, observers) {
      * otherwise one short wait for the in-flight load. Undefined means the
      * catalog is not proven ready, so a protected command must fail closed now.
      */
-    const definitionsForBounded = async (workspace, budgetMs = 200) => {
+    const definitionsReady = (workspace) => {
         const loaded = definitionsByWorkspace.get(workspace);
         if (loaded !== undefined &&
             definitionLoadRevisions.get(workspace) === definitionsRegistry.revision &&
             definitionLoadFailed.get(workspace) !== true) {
             return [...loaded];
         }
-        let timer;
-        try {
-            const raced = await Promise.race([
-                definitionsFor(workspace).catch(() => undefined),
-                new Promise((resolve) => {
-                    timer = setTimeout(() => resolve(undefined), budgetMs);
-                }),
-            ]);
-            if (raced === undefined || definitionLoadFailed.get(workspace) === true)
-                return undefined;
-            return raced;
-        }
-        finally {
-            if (timer !== undefined)
-                clearTimeout(timer);
-        }
+        return undefined;
+    };
+    const definitionsForBounded = async (workspace) => {
+        const loaded = definitionsReady(workspace);
+        if (loaded !== undefined)
+            return loaded;
+        backgroundTask(workspace, 'definitions', async () => {
+            await loadDefinitions(workspace);
+        });
+        return undefined;
     };
     /** Start one run for an active trigger; persistence happens before success. */
     const startDefinitionRun = async (workspace, definition, event, blocked = false, extraContext = {}, cancelled) => {
@@ -2747,7 +2874,7 @@ export function apply(ctx, config = {}, observers) {
                                 if (reclaimChange === undefined)
                                     return false;
                                 const names = await activeChangeNames(workspace).catch(() => undefined);
-                                return names !== undefined && names.has(reclaimChange);
+                                return names?.has(reclaimChange) === true;
                             },
                         }).catch(() => undefined);
                         if (finalized !== undefined)
@@ -2960,7 +3087,7 @@ export function apply(ctx, config = {}, observers) {
                     };
                     const checkActive = async () => {
                         const names = await activeChangeNames(workspace).catch(() => undefined);
-                        return names !== undefined && names.has(change);
+                        return names?.has(change) === true;
                     };
                     if (otherFence())
                         return;
@@ -2999,6 +3126,7 @@ export function apply(ctx, config = {}, observers) {
     };
     /** Mark unfinished runs from a previous process interrupted, never completed. */
     const recoveries = new Map();
+    const recoveriesSettled = new Set();
     // Runs whose recovery write failed: a retry pass touches only these ids, so a
     // run that resumed since the failure is never re-interrupted.
     const failedRecoveries = new Map();
@@ -3009,8 +3137,11 @@ export function apply(ctx, config = {}, observers) {
             return existing;
         const promise = (async () => {
             try {
-                if ((await storedRuns(workspace)).length === 0 || pluginDisposed)
+                if ((await storedRuns(workspace)).length === 0 || pluginDisposed) {
+                    if (!pluginDisposed)
+                        recoveriesSettled.add(workspace);
                     return;
+                }
                 const auth = await ensureAuth();
                 if (auth === undefined || pluginDisposed)
                     return;
@@ -3028,6 +3159,7 @@ export function apply(ctx, config = {}, observers) {
                     // The failure also keeps a load-time adoption scan available.
                     failedRecoveries.set(workspace, new Set(result.failed));
                     recoveries.delete(workspace);
+                    recoveriesSettled.delete(workspace);
                     console.error(`workflows: ${String(result.failed.length)} run(s) failed to recover (${result.failed.join(', ')}); the next event retries only them`);
                 }
                 else {
@@ -3058,7 +3190,7 @@ export function apply(ctx, config = {}, observers) {
                                 if (change === undefined)
                                     return false;
                                 const names = await activeChangeNames(workspace).catch(() => undefined);
-                                return names !== undefined && names.has(change);
+                                return names?.has(change) === true;
                             },
                         }).catch(() => undefined);
                     }
@@ -3102,9 +3234,12 @@ export function apply(ctx, config = {}, observers) {
                     // Retention runs at boot, before the next session adds history.
                     await pruneRuns(workspace, { auth });
                     await refreshPromptRuns(workspace);
+                    if (!failedRecoveries.has(workspace))
+                        recoveriesSettled.add(workspace);
                 }
             }
             catch (error) {
+                recoveriesSettled.delete(workspace);
                 console.error(`workflows: run recovery failed (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`);
             }
         })();
@@ -3127,6 +3262,7 @@ export function apply(ctx, config = {}, observers) {
                 watchChanges(workspace);
                 void loadDefinitions(workspace);
                 recoverIfNeeded(workspace);
+                refreshChangeLeadAssignment(workspace, String(session.id));
             }
         }
         catch {
@@ -3135,6 +3271,11 @@ export function apply(ctx, config = {}, observers) {
     };
     ctx.effect(() => () => {
         pluginDisposed = true;
+        if (runtimeBridge !== undefined) {
+            const bridge = runtimeBridge;
+            runtimeBridge = undefined;
+            void bridge.dispose().catch(() => undefined);
+        }
         for (const health of healths.values())
             health.dispose();
         healths.clear();
@@ -3175,6 +3316,7 @@ export function apply(ctx, config = {}, observers) {
             await Promise.allSettled([...pending]);
         }
     };
+    const observationsPending = (workspace, session) => (pendingObservations.get(observationKey(workspace, session))?.size ?? 0) > 0;
     /**
      * Give an observation write one millisecond-scale window on the handler path;
      * if its file lock is busy, the write keeps going in the background and the
@@ -3199,8 +3341,10 @@ export function apply(ctx, config = {}, observers) {
     const pendingOwnerEvents = new Map();
     /** A write that failed under timeout poisons protected actions until retried. */
     const poisonedOwnerEvents = new Map();
-    const trackOwnerEvent = (workspace, session, eventId, work) => {
+    const ownerRetryAttempts = new Map();
+    const trackOwnerEvent = (workspace, session, eventId, work, retry) => {
         const key = observationKey(workspace, session);
+        const retryKey = `${key}\u0000${eventId}`;
         const pending = pendingOwnerEvents.get(key) ?? new Set();
         pending.add(work);
         pendingOwnerEvents.set(key, pending);
@@ -3210,9 +3354,32 @@ export function apply(ctx, config = {}, observers) {
             if (retryable) {
                 poisoned.add(eventId);
                 poisonedOwnerEvents.set(key, poisoned);
+                if (retry !== undefined) {
+                    const attempt = ownerRetryAttempts.get(retryKey) ?? 0;
+                    ownerRetryAttempts.set(retryKey, attempt + 1);
+                    const delay = Math.min(30_000, 100 * 2 ** Math.min(attempt, 8));
+                    const timer = setTimeout(() => {
+                        if (pluginDisposed)
+                            return;
+                        let next;
+                        try {
+                            next = retry();
+                        }
+                        catch {
+                            next = Promise.resolve({
+                                status: 'ignored',
+                                reason: 'the owner event retry failed',
+                                retryable: true,
+                            });
+                        }
+                        trackOwnerEvent(workspace, session, eventId, next, retry);
+                    }, delay);
+                    timer.unref?.();
+                }
             }
             else if (isRecord(result)) {
                 poisoned.delete(eventId);
+                ownerRetryAttempts.delete(retryKey);
                 if (poisoned.size === 0 && poisonedOwnerEvents.get(key) === poisoned) {
                     poisonedOwnerEvents.delete(key);
                 }
@@ -3677,6 +3844,7 @@ export function apply(ctx, config = {}, observers) {
     const intentTurns = new Map();
     /** The turn whose early lane evaluation already ran per session. */
     const laneEarlyTurns = new Map();
+    const laneEarlyRunning = new Set();
     /**
      * The lane-assignment refusal for one change, shared by the turn close and the
      * early pre-step evaluation. It fails open on an uncertified parity report for
@@ -4891,7 +5059,7 @@ export function apply(ctx, config = {}, observers) {
         void startFsChangeWatcher({
             workspace,
             fs: services.fs,
-            onChange: async (event) => {
+            onChange: measuredCallback(handlerLatency, 'fs/change', async (event) => {
                 if (pluginDisposed)
                     return;
                 const eventRequestedAt = journal.time();
@@ -4952,7 +5120,7 @@ export function apply(ctx, config = {}, observers) {
                 // until an owner event supplies one. An idle session has no stop to
                 // miss, so an external edit keeps its ordinary auto-start.
                 liveTurn === undefined && turn === undefined && ownerWasRunning, false, eventRequestedAt);
-            },
+            }),
             onError: (error) => {
                 if (pluginDisposed)
                     return;
@@ -4988,7 +5156,7 @@ export function apply(ctx, config = {}, observers) {
             console.error(`workflows: the change watcher could not start (${error instanceof Error ? error.message : String(error)})`);
         });
     };
-    listen(() => ctx.on('agent/pre-step', async (payload, next) => {
+    listen(() => measuredOn('agent/pre-step', async (payload, next) => {
         const eventRequestedAt = journal.time();
         let workspace;
         let trace;
@@ -5039,16 +5207,25 @@ export function apply(ctx, config = {}, observers) {
                 const activeWorkspace = workspace;
                 const sessionId = String(session.id);
                 // Close the previous step's pairs before this one starts measuring.
-                await flushStepPhases(activeWorkspace, sessionId);
+                flushStepPhases(activeWorkspace, sessionId);
                 trace = beginStepPhases(sessionId, payload.turn, payload.step);
                 beforeOperation = trace.begin(listenerBeforePhase('agent/pre-step'));
                 const previousTurn = turns.get(sessionId);
                 turns.set(sessionId, payload.turn);
+                bumpExternalActivity(sessionId);
                 recoveredTurns.delete(sessionId);
                 recoveredTurns.delete(sessionId);
                 turnSteps.set(sessionId, payload.step);
                 metricsFor(sessionId, payload.turn);
                 const origin = session.header.origin === 'subagent' ? 'subagent' : 'root';
+                void runtimeFor()?.submit(activeWorkspace, {
+                    kind: 'turn/started',
+                    sessionId,
+                    turnId: String(payload.turn),
+                    stepId: String(payload.step),
+                    payload: { origin: origin === 'root' ? 'root' : 'subagent', step: payload.step },
+                });
+                refreshChangeLeadAssignment(activeWorkspace, sessionId);
                 if (origin === 'root' && executionService.enabled) {
                     const observationDeadline = Date.now() + 150;
                     const observe = (work) => awaitBriefly(work, Math.max(0, observationDeadline - Date.now()));
@@ -5057,7 +5234,7 @@ export function apply(ctx, config = {}, observers) {
                         const recoveryKey = `${activeWorkspace}\u0000${sessionId}`;
                         if (!executionRecoveryChecked.has(recoveryKey)) {
                             executionRecoveryChecked.add(recoveryKey);
-                            await observe(executionService
+                            void observe(executionService
                                 .recordRecovery(activeWorkspace, sessionId)
                                 .catch(() => undefined));
                         }
@@ -5107,31 +5284,31 @@ export function apply(ctx, config = {}, observers) {
                                 const sequence = typeof event.seq === 'number' ? String(event.seq) : String(index);
                                 const eventId = direct ? `user:${sequence}` : `clarification:${sequence}`;
                                 const text = typeof data.text === 'string' ? data.text : contentText(data.content);
-                                const ownerWrite = executionService
-                                    .recordOwnerEvent({
+                                const ownerInput = {
                                     eventId,
-                                    sourceKind: direct ? 'direct_owner_event' : 'authenticated_clarification',
+                                    sourceKind: direct
+                                        ? 'direct_owner_event'
+                                        : 'authenticated_clarification',
                                     rootSessionId: sessionId,
                                     originTurn: payload.turn,
                                     workspaceId: activeWorkspace,
                                     repositoryId: activeWorkspace,
                                     ...(text === undefined ? {} : { text }),
                                     ...(goalEpochValue === undefined ? {} : { goalEpoch: goalEpochValue }),
-                                })
-                                    .catch(() => ({
+                                };
+                                const writeOwnerEvent = () => executionService.recordOwnerEvent(ownerInput).catch(() => ({
                                     status: 'ignored',
                                     reason: 'the owner event write failed',
                                     retryable: true,
                                 }));
-                                trackOwnerEvent(activeWorkspace, sessionId, eventId, ownerWrite);
+                                const ownerWrite = writeOwnerEvent();
+                                trackOwnerEvent(activeWorkspace, sessionId, eventId, ownerWrite, writeOwnerEvent);
                                 ownerWrites.push(ownerWrite);
                             }
-                            if (ownerWrites.length > 0)
-                                await awaitBriefly(Promise.all(ownerWrites));
                             if (latestGoalChange !== undefined &&
                                 executionGoalMilestoneSeen.get(sessionId) !== latestGoalChange) {
                                 executionGoalMilestoneSeen.set(sessionId, latestGoalChange);
-                                await observe(executionService
+                                void observe(executionService
                                     .recordSessionMilestone(activeWorkspace, sessionId, 'goal_change', undefined, `goal:${latestGoalChange}`)
                                     .catch(() => undefined));
                             }
@@ -5199,7 +5376,7 @@ export function apply(ctx, config = {}, observers) {
                 void recorder.catch((error) => publishListenerError(activeWorkspace, error));
                 if (payload.signal?.aborted === true) {
                     if (executionService.enabled) {
-                        await executionService
+                        void executionService
                             .stopSession(activeWorkspace, sessionId, 'owner_stop')
                             .catch(() => undefined);
                     }
@@ -5208,32 +5385,35 @@ export function apply(ctx, config = {}, observers) {
                 const text = lastUserText(payload.messages);
                 if (text !== undefined && intentTurns.get(sessionId) !== payload.turn) {
                     intentTurns.set(sessionId, payload.turn);
-                    trace.begin('intent');
-                    const intentAborted = () => payload.signal?.aborted === true;
-                    const classification = classifyIntent(text);
-                    const definitions = await definitionsForBounded(activeWorkspace);
-                    if (definitions === undefined) {
-                        trace.end('intent');
-                        return delegate();
-                    }
-                    if (intentAborted()) {
-                        trace.end('intent');
-                        return delegate();
-                    }
-                    const intentDefinitions = definitions.filter((definition) => definition.trigger.kind === 'intent');
-                    if (classification !== undefined && intentDefinitions.length > 0) {
-                        // Intent admission stays serialized behind the pre-step recording:
-                        // its history recheck must see a rival run admitted in that gap.
+                    const intentTurn = payload.turn;
+                    const intentSignal = payload.signal;
+                    const intentGeneration = sessionGeneration(sessionId);
+                    backgroundTask(activeWorkspace, 'intent', async () => {
+                        const intentAborted = () => pluginDisposed ||
+                            intentGeneration !== sessionGeneration(sessionId) ||
+                            intentSignal?.aborted === true ||
+                            turnCancelled(sessionId, intentTurn);
+                        const classification = classifyIntent(text);
+                        if (classification !== undefined) {
+                            submitRuntimeEvent(activeWorkspace, 'owner/intent', {
+                                intent: classification.intent,
+                                confidence: classification.confidence,
+                                classifier: classification.classifier,
+                            }, { sessionId, turnId: String(intentTurn) });
+                        }
+                        await ensureAuth().catch(() => undefined);
+                        const definitions = await definitionsFor(activeWorkspace);
+                        if (intentAborted())
+                            return;
+                        const intentDefinitions = definitions.filter((definition) => definition.trigger.kind === 'intent');
+                        if (classification === undefined || intentDefinitions.length === 0)
+                            return;
                         await recorder.catch(() => undefined);
-                        if (intentAborted()) {
-                            trace.end('intent');
-                            return delegate();
-                        }
+                        if (intentAborted())
+                            return;
                         await recoverIfNeeded(activeWorkspace);
-                        if (intentAborted()) {
-                            trace.end('intent');
-                            return delegate();
-                        }
+                        if (intentAborted())
+                            return;
                         const intentAuth = storedAuth;
                         const prepareIntentHistory = async () => {
                             if (intentAuth === undefined)
@@ -5246,22 +5426,16 @@ export function apply(ctx, config = {}, observers) {
                             };
                         };
                         let intentHistory = await prepareIntentHistory();
-                        if (intentAborted()) {
-                            trace.end('intent');
-                            return delegate();
-                        }
-                        const intentWait = trace?.begin('shared-wait');
+                        if (intentAborted())
+                            return;
                         let releaseIntentAdmission = await acquireAdmission(activeWorkspace, {
                             session: sessionId,
-                            turn: payload.turn,
-                            ...(payload.signal === undefined ? {} : { signal: payload.signal }),
+                            turn: intentTurn,
+                            ...(intentSignal === undefined ? {} : { signal: intentSignal }),
                         });
-                        if (intentWait !== undefined)
-                            trace?.end(intentWait);
                         if (intentAborted()) {
                             await releaseIntentAdmission();
-                            trace.end('intent');
-                            return delegate();
+                            return;
                         }
                         const intentRevisionIsCurrent = async () => {
                             if (intentAuth === undefined)
@@ -5283,132 +5457,169 @@ export function apply(ctx, config = {}, observers) {
                                 if (await intentRevisionIsCurrent())
                                     break;
                                 await releaseIntentAdmission();
-                                if (intentAborted()) {
-                                    trace.end('intent');
-                                    return delegate();
-                                }
+                                if (intentAborted())
+                                    return;
                                 const revisionBefore = runStoreRevision(activeWorkspace);
                                 intentHistory = await prepareIntentHistory();
                                 const revisionAfter = runStoreRevision(activeWorkspace);
                                 intentComplete = intentHistory.complete && revisionBefore === revisionAfter;
-                                if (intentAborted()) {
-                                    trace.end('intent');
-                                    return delegate();
-                                }
-                                const refreshedWait = trace?.begin('shared-wait');
+                                if (intentAborted())
+                                    return;
                                 releaseIntentAdmission = await acquireAdmission(activeWorkspace, {
                                     session: sessionId,
-                                    turn: payload.turn,
-                                    ...(payload.signal === undefined ? {} : { signal: payload.signal }),
+                                    turn: intentTurn,
+                                    ...(intentSignal === undefined ? {} : { signal: intentSignal }),
                                 });
-                                if (refreshedWait !== undefined)
-                                    trace?.end(refreshedWait);
                                 if (intentAborted()) {
                                     await releaseIntentAdmission();
-                                    trace.end('intent');
-                                    return delegate();
+                                    return;
                                 }
                             }
                             if (intentComplete && !(await intentRevisionIsCurrent()))
                                 intentComplete = false;
                         }
                         const intentRuns = [...intentHistory.runs];
-                        const intentHold = trace?.begin('shared-hold');
                         try {
                             const intentFull = !intentComplete ||
                                 (intentAuth !== undefined && atRunLimit(activeWorkspace, intentRuns));
                             let intentStarted = 0;
                             const sessionSeen = seen.get(sessionId) ?? new Map();
                             seen.set(sessionId, sessionSeen);
-                            const rows = evaluateIntents(intentDefinitions, classification, {
+                            const intentContext = {
                                 allowIntent: engineAllowIntent,
                                 confirmed: true,
                                 enabled: true,
                                 ready: true,
                                 session: sessionId,
                                 workspace: activeWorkspace,
-                                turn: payload.turn,
+                                turn: intentTurn,
                                 isDuplicate: (key) => sessionSeen.has(key),
-                                markKey: (key) => sessionSeen.set(key, journal.time()),
-                                startRun: (definition) => {
-                                    const auth = storedAuth;
-                                    if (auth === undefined) {
-                                        return {
-                                            ok: false,
-                                            reason: 'the host key is unavailable; no run was created',
-                                        };
-                                    }
-                                    if (!isReviewDefinition(definition) &&
-                                        (intentFull || liveSlotCount(intentRuns) + intentStarted >= maxRuns)) {
-                                        return {
-                                            ok: false,
-                                            reason: !intentComplete
-                                                ? 'the run history could not be read completely; no run was created'
-                                                : `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
-                                        };
-                                    }
-                                    if (!intentComplete) {
-                                        return {
-                                            ok: false,
-                                            reason: 'the run history could not be read completely; no run was created',
-                                        };
-                                    }
-                                    reserveStart(activeWorkspace);
-                                    try {
-                                        // The stop wins over starting a workflow intent run.
-                                        if (intentAborted()) {
-                                            return { ok: false, reason: 'the turn was stopped; no run was started' };
-                                        }
-                                        const key = intentDedupeKey(definition, classification, {
-                                            session: sessionId,
-                                            turn: payload.turn,
-                                        });
-                                        const entryGeneration = sessionGeneration(sessionId);
-                                        const run = createRun({
-                                            definition: {
-                                                id: definition.id,
-                                                name: definition.name,
-                                                version: definition.version,
-                                            },
-                                            trigger: 'intent',
-                                            session: sessionId,
-                                            workspace: activeWorkspace,
-                                            context: {
-                                                intent: classification.intent,
-                                                confidence: classification.confidence,
-                                                classifier: classification.classifier,
-                                            },
-                                            steps: definition.steps.map((step) => step.id),
-                                            now: journal.time(),
-                                            ...(key === undefined ? {} : { dedupeKey: key }),
-                                        });
-                                        creationCounter += 1;
-                                        runCreationOrder.set(run.id, creationCounter);
-                                        knownRunsById.set(run.id, run.session);
-                                        const fenced = endedSessionIds.has(sessionId) ||
-                                            entryGeneration !== sessionGeneration(sessionId);
-                                        writeRunSync(activeWorkspace, fenced
-                                            ? setRunStatus(run, 'interrupted', journal.time(), 'the session ended before the run started')
-                                            : run, auth, { cancelled: intentAborted });
-                                        if (intentAborted()) {
-                                            // The stop landed during the write: the unresumed run is
-                                            // left interrupted rather than announced as started.
-                                            writeRunSync(activeWorkspace, setRunStatus(run, 'interrupted', journal.time(), 'the turn was stopped before the run started'), auth);
-                                            return { ok: false, reason: 'the turn was stopped; no run was started' };
-                                        }
-                                        _lifecycleEpoch += 1;
-                                        intentStarted += 1;
-                                        return { ok: true, runId: run.id };
-                                    }
-                                    catch (error) {
-                                        return { ok: false, reason: runFailure(error) };
-                                    }
-                                    finally {
-                                        releaseStart(activeWorkspace);
-                                    }
+                                markKey: (key) => {
+                                    sessionSeen.set(key, journal.time());
                                 },
-                            });
-                            await recordEngineEvaluation(activeWorkspace, sessionId, payload.turn, 'intent', classification.intent, `intent ${classification.intent} (${classification.confidence.toFixed(2)})`, rows.map((row) => ({
+                            };
+                            const startIntentRun = async (definition) => {
+                                const auth = storedAuth;
+                                if (auth === undefined) {
+                                    return {
+                                        ok: false,
+                                        reason: 'the host key is unavailable; no run was created',
+                                    };
+                                }
+                                if (!isReviewDefinition(definition) &&
+                                    (intentFull || liveSlotCount(intentRuns) + intentStarted >= maxRuns)) {
+                                    return {
+                                        ok: false,
+                                        reason: !intentComplete
+                                            ? 'the run history could not be read completely; no run was created'
+                                            : `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
+                                    };
+                                }
+                                if (!intentComplete) {
+                                    return {
+                                        ok: false,
+                                        reason: 'the run history could not be read completely; no run was created',
+                                    };
+                                }
+                                reserveStart(activeWorkspace);
+                                try {
+                                    if (intentAborted()) {
+                                        return { ok: false, reason: 'the turn was stopped; no run was started' };
+                                    }
+                                    const key = intentDedupeKey(definition, classification, {
+                                        session: sessionId,
+                                        turn: intentTurn,
+                                    });
+                                    const entryGeneration = sessionGeneration(sessionId);
+                                    const run = createRun({
+                                        definition: {
+                                            id: definition.id,
+                                            name: definition.name,
+                                            version: definition.version,
+                                        },
+                                        trigger: 'intent',
+                                        session: sessionId,
+                                        workspace: activeWorkspace,
+                                        context: {
+                                            intent: classification.intent,
+                                            confidence: classification.confidence,
+                                            classifier: classification.classifier,
+                                        },
+                                        steps: definition.steps.map((step) => step.id),
+                                        now: journal.time(),
+                                        ...(key === undefined ? {} : { dedupeKey: key }),
+                                    });
+                                    creationCounter += 1;
+                                    runCreationOrder.set(run.id, creationCounter);
+                                    knownRunsById.set(run.id, run.session);
+                                    const fenced = endedSessionIds.has(sessionId) ||
+                                        entryGeneration !== sessionGeneration(sessionId);
+                                    const published = await writeRun(activeWorkspace, fenced
+                                        ? setRunStatus(run, 'interrupted', journal.time(), 'the session ended before the run started')
+                                        : run, auth, { cancelled: intentAborted });
+                                    if (!published || intentAborted()) {
+                                        await writeRun(activeWorkspace, setRunStatus(run, 'interrupted', journal.time(), 'the turn was stopped before the run started'), auth).catch(() => undefined);
+                                        return { ok: false, reason: 'the turn was stopped; no run was started' };
+                                    }
+                                    _lifecycleEpoch += 1;
+                                    intentStarted += 1;
+                                    return { ok: true, runId: run.id };
+                                }
+                                catch (error) {
+                                    return { ok: false, reason: runFailure(error) };
+                                }
+                                finally {
+                                    releaseStart(activeWorkspace);
+                                }
+                            };
+                            const rows = [];
+                            for (const definition of intentDefinitions) {
+                                const row = evaluateIntentDefinition(definition, classification, intentContext);
+                                if (!row.matched) {
+                                    rows.push(row);
+                                    continue;
+                                }
+                                const key = intentDedupeKey(definition, classification, {
+                                    session: sessionId,
+                                    turn: intentTurn,
+                                });
+                                if (definition.trigger.mode !== 'active') {
+                                    if (key !== undefined)
+                                        intentContext.markKey(key);
+                                    rows.push({ ...row, reason: 'would-fire' });
+                                    continue;
+                                }
+                                if (!engineAllowIntent || !definition.settings.allowIntent) {
+                                    const reason = definition.settings.allowIntent
+                                        ? 'active intent stays shadow because allowIntent is false'
+                                        : 'active intent refused because this definition did not opt in with allowIntent';
+                                    rows.push({
+                                        ...row,
+                                        reason: 'would-fire',
+                                        detail: row.detail === undefined ? reason : `${row.detail}; ${reason}`,
+                                    });
+                                    continue;
+                                }
+                                const outcome = await startIntentRun(definition);
+                                if (outcome.ok) {
+                                    if (key !== undefined)
+                                        intentContext.markKey(key);
+                                    rows.push({
+                                        ...row,
+                                        reason: 'run-created',
+                                        ...(outcome.runId === undefined ? {} : { runId: outcome.runId }),
+                                    });
+                                }
+                                else {
+                                    const reason = outcome.reason ?? 'the run was not started';
+                                    rows.push({
+                                        ...row,
+                                        reason: 'run-suppressed',
+                                        detail: row.detail === undefined ? reason : `${row.detail}; ${reason}`,
+                                    });
+                                }
+                            }
+                            await recordEngineEvaluation(activeWorkspace, sessionId, intentTurn, 'intent', classification.intent, `intent ${classification.intent} (${classification.confidence.toFixed(2)})`, rows.map((row) => ({
                                 id: `definition:${row.definition}`,
                                 matched: row.matched,
                                 reason: row.reason,
@@ -5419,95 +5630,108 @@ export function apply(ctx, config = {}, observers) {
                             })));
                         }
                         finally {
-                            if (intentHold !== undefined)
-                                trace?.end(intentHold);
                             await releaseIntentAdmission();
                         }
-                    }
-                    trace.end('intent');
+                    });
                 }
-                // The first retained task tick evaluates the owned lane gate before the
-                // close: the close stays the backstop, and this non-blocking steer
-                // arrives while the turn still runs. One evaluation per turn, and it
-                // never prunes: a note for a completed lane is still close-time
-                // progress evidence.
                 const seededFork = session.header.isSeeded === true;
                 if (!seededFork &&
                     rootSessions.get(sessionId) === true &&
                     laneEarlyTurns.get(sessionId) !== payload.turn) {
                     const metrics = turnMetrics.get(sessionId);
-                    if (metrics !== undefined && metrics.turn === payload.turn && metrics.ticked.size > 0) {
-                        const signal = payload.signal;
-                        // A stopped turn does no git work and sends nothing.
-                        if (signal.aborted)
-                            return delegate();
-                        // A tick outside an active change is not the trigger and must not
-                        // consume the turn's one evaluation.
-                        const active = await activeChangeNames(activeWorkspace);
-                        if (signal.aborted)
-                            return delegate();
-                        const tickedChanges = [...metrics.ticked.keys()].filter((change) => active.has(change));
-                        if (tickedChanges.length > 0) {
-                            laneEarlyTurns.set(sessionId, payload.turn);
-                            const calls = sessionToolCalls.get(sessionId) ?? [];
-                            const baseline = baselineFingerprintOf(sessionId, payload.turn);
-                            const baselineFingerprint = baseline.fingerprint;
-                            let currentFingerprint;
-                            try {
-                                currentFingerprint =
-                                    baseline.uncertain || baselineFingerprint === undefined
-                                        ? undefined
-                                        : await implementationFingerprint(activeWorkspace, defaultGit, signal);
-                            }
-                            catch (error) {
-                                // A user stop cancels the fingerprint instead of failing the step.
-                                if (signal.aborted)
-                                    return delegate();
-                                throw error;
-                            }
-                            if (signal.aborted)
-                                return delegate();
-                            const implementationChanged = baseline.uncertain ||
-                                (currentFingerprint !== undefined && currentFingerprint !== baselineFingerprint);
-                            const codeChanged = implementationChanged ||
-                                codeChangedThisTurn(calls, activeWorkspace, payload.turn) ||
-                                metrics.lastWriteAt !== undefined;
-                            // Share the close's read-only collection: an involved sibling
-                            // change with a shell-only implementation edit is evaluated too.
-                            const changes = (await involvedChangesOf(activeWorkspace, sessionId, payload.turn))
-                                .changes;
-                            for (const change of tickedChanges)
-                                changes.add(change);
-                            const texts = [];
-                            for (const change of [...changes].sort()) {
-                                if (signal.aborted)
-                                    return delegate();
-                                const text = await ownedLaneRefusal(activeWorkspace, sessionId, change, payload.turn, calls, codeChanged, metrics.ticked.get(change), payload.agent);
-                                if (text !== undefined)
-                                    texts.push(text);
-                            }
-                            if (texts.length > 0 && !signal.aborted) {
-                                const message = {
-                                    id: randomUUID(),
-                                    role: 'user',
-                                    content: [{ type: 'text', text: texts.join('\n') }],
-                                    source: { kind: 'workflows-gate' },
-                                };
-                                payload.agent.steer(message);
-                                // The turn may abort before the step claims this message.
-                                const remove = () => {
+                    const signal = payload.signal;
+                    if (metrics !== undefined &&
+                        metrics.turn === payload.turn &&
+                        metrics.ticked.size > 0 &&
+                        signal?.aborted !== true) {
+                        const earlyKey = `${workspaceStoreKey(activeWorkspace)}\u0000${sessionId}\u0000${String(payload.turn)}`;
+                        if (!laneEarlyRunning.has(earlyKey)) {
+                            laneEarlyRunning.add(earlyKey);
+                            const turn = payload.turn;
+                            const agent = payload.agent;
+                            const generation = sessionGeneration(sessionId);
+                            const tickedSnapshot = new Map([...metrics.ticked].map(([change, ids]) => [change, new Set(ids)]));
+                            const calls = [...(sessionToolCalls.get(sessionId) ?? [])];
+                            const baseline = baselineFingerprintOf(sessionId, turn);
+                            const lastWriteAt = metrics.lastWriteAt;
+                            backgroundTask(activeWorkspace, 'lane-early', async () => {
+                                try {
+                                    const stopped = () => pluginDisposed ||
+                                        generation !== sessionGeneration(sessionId) ||
+                                        signal?.aborted === true ||
+                                        turnCancelled(sessionId, turn);
+                                    if (stopped())
+                                        return;
+                                    const active = await activeChangeNames(activeWorkspace).catch(() => undefined);
+                                    if (active === undefined || stopped())
+                                        return;
+                                    const tickedChanges = [...tickedSnapshot.keys()].filter((change) => active.has(change));
+                                    if (tickedChanges.length === 0)
+                                        return;
+                                    laneEarlyTurns.set(sessionId, turn);
+                                    let currentFingerprint;
                                     try {
-                                        payload.agent.inbox.remove(message.id);
+                                        currentFingerprint =
+                                            baseline.uncertain || baseline.fingerprint === undefined
+                                                ? undefined
+                                                : await implementationFingerprint(activeWorkspace, defaultGit, signal);
                                     }
-                                    catch {
-                                        // A disposed agent owns no inbox any more.
+                                    catch (error) {
+                                        if (stopped())
+                                            return;
+                                        throw error;
                                     }
-                                };
-                                if (signal.aborted)
-                                    remove();
-                                else
-                                    signal.addEventListener('abort', remove, { once: true });
-                            }
+                                    if (stopped())
+                                        return;
+                                    const implementationChanged = baseline.uncertain ||
+                                        (currentFingerprint !== undefined &&
+                                            currentFingerprint !== baseline.fingerprint);
+                                    const codeChanged = implementationChanged ||
+                                        codeChangedThisTurn(calls, activeWorkspace, turn) ||
+                                        lastWriteAt !== undefined;
+                                    const changes = (await involvedChangesOf(activeWorkspace, sessionId, turn))
+                                        .changes;
+                                    for (const change of tickedChanges)
+                                        changes.add(change);
+                                    const texts = [];
+                                    for (const change of [...changes].sort()) {
+                                        if (stopped())
+                                            return;
+                                        const text = await ownedLaneRefusal(activeWorkspace, sessionId, change, turn, calls, codeChanged, tickedSnapshot.get(change), agent);
+                                        if (text !== undefined)
+                                            texts.push(text);
+                                    }
+                                    if (texts.length > 0 && !stopped()) {
+                                        const message = {
+                                            id: randomUUID(),
+                                            role: 'user',
+                                            content: [{ type: 'text', text: texts.join('\n') }],
+                                            source: { kind: 'workflows-gate' },
+                                        };
+                                        agent.steer(message);
+                                        const remove = () => {
+                                            try {
+                                                agent.inbox.remove(message.id);
+                                            }
+                                            catch {
+                                                // A disposed agent owns no inbox any more.
+                                            }
+                                        };
+                                        if (stopped())
+                                            remove();
+                                        else
+                                            signal?.addEventListener('abort', remove, { once: true });
+                                    }
+                                    submitRuntimeEvent(activeWorkspace, 'owner/milestone', {
+                                        kind: 'early-lane',
+                                        changes: changes.size,
+                                        refused: texts.length > 0,
+                                    }, { sessionId, turnId: String(turn) });
+                                }
+                                finally {
+                                    laneEarlyRunning.delete(earlyKey);
+                                }
+                            });
                         }
                     }
                 }
@@ -5527,7 +5751,10 @@ export function apply(ctx, config = {}, observers) {
         }
         return delegate();
     }));
-    listen(() => ctx.on('agent/turn-stopping', async (payload) => {
+    listen(() => measuredOn('agent/turn-stopping', async (payload) => {
+        if (recordedTurnStopPayloads.has(payload))
+            return;
+        recordedTurnStopPayloads.add(payload);
         const eventRequestedAt = journal.time();
         let workspace;
         try {
@@ -5538,7 +5765,7 @@ export function apply(ctx, config = {}, observers) {
             turns.set(String(session.id), payload.turn);
             // The turn's last step closes here; a stop leaves its open pair started
             // so the surface reports it as unfinished rather than measured.
-            await flushStepPhases(workspace, String(session.id));
+            flushStepPhases(workspace, String(session.id));
             const summary = `turn ${String(payload.turn)} stop attempt`;
             const stopWorkspace = workspace;
             const stopSessionId = String(session.id);
@@ -5547,7 +5774,7 @@ export function apply(ctx, config = {}, observers) {
             }
             if (payload.signal?.aborted === true) {
                 if (executionService.enabled) {
-                    await executionService
+                    void executionService
                         .stopSession(stopWorkspace, stopSessionId, 'owner_stop')
                         .catch(() => undefined);
                 }
@@ -5601,7 +5828,7 @@ export function apply(ctx, config = {}, observers) {
         }
         return undefined;
     };
-    listen(() => ctx.on('tools/result', (exec, result) => {
+    listen(() => measuredOn('tools/result', (exec, result) => {
         const eventRequestedAt = journal.time();
         let workspace;
         try {
@@ -5612,6 +5839,11 @@ export function apply(ctx, config = {}, observers) {
             workspace = workspaceFor(services, session);
             if (workspace === undefined)
                 return;
+            if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
+                invalidateWorktreeDigest(workspace);
+            }
+            if (!ownedCalls.has(String(exec.callId)))
+                bumpExternalActivity(String(session.id));
             const resultBaseline = implementationBaseline.get(String(session.id));
             if (resultBaseline?.pending !== undefined)
                 resultBaseline.tainted = true;
@@ -5878,6 +6110,7 @@ export function apply(ctx, config = {}, observers) {
             if (observed.length > 100)
                 observed.shift();
             sessionToolCalls.set(sessionId, observed);
+            refreshChangeLeadAssignment(workspace, sessionId);
             pendingCallSeq.delete(String(exec.callId));
             if (observation.ok &&
                 observation.seq !== undefined &&
@@ -6035,9 +6268,10 @@ export function apply(ctx, config = {}, observers) {
     const bindLifecycle = (agent) => {
         if (bindings.has(agent))
             return;
+        const measuredOnAgent = measuredOnFor(agent.ctx);
         const owned = [];
         try {
-            owned.push(agent.ctx.on('subagent/start', (info) => {
+            owned.push(measuredOnAgent('subagent/start', (info) => {
                 try {
                     recordSubagent(agent, 'subagent/start', info);
                     const session = String(agent.session.id);
@@ -6125,7 +6359,7 @@ export function apply(ctx, config = {}, observers) {
                     publishListenerError(workspaceFor(services, agent.session), error);
                 }
             }));
-            owned.push(agent.ctx.on('subagent/end', (info) => {
+            owned.push(measuredOnAgent('subagent/end', (info) => {
                 try {
                     recordSubagent(agent, 'subagent/end', info);
                     {
@@ -6292,7 +6526,7 @@ export function apply(ctx, config = {}, observers) {
             failScopedListener(error);
         }
     };
-    listen(() => ctx.on('agent/created', ({ agent }) => {
+    listen(() => measuredOn('agent/created', ({ agent }) => {
         try {
             // A new agent generation makes the session live again.
             endedSessionIds.delete(String(agent.session.id));
@@ -6348,7 +6582,7 @@ export function apply(ctx, config = {}, observers) {
         }
         await refreshPromptRuns(workspace);
     };
-    listen(() => ctx.on('agent/disposed', ({ agent }) => {
+    listen(() => measuredOn('agent/disposed', ({ agent }) => {
         unbindLifecycle(agent);
         // Fence the session synchronously; the store read below is asynchronous
         // and an in-flight advance must not win the race. The session generation
@@ -6577,6 +6811,9 @@ export function apply(ctx, config = {}, observers) {
         }
     };
     const managedMergeDecisions = new Map();
+    const preparedManagedMerges = new Map();
+    const managedMergePreparing = new Set();
+    const managedMergeCommandKey = (workspace, command) => `${workspaceStoreKey(workspace)}\u0000${command.trim()}`;
     const managedMergeCallKey = (workspace, callId) => callId === undefined || String(callId) === ''
         ? undefined
         : `${workspace}\u0000${String(callId)}`;
@@ -9274,7 +9511,7 @@ export function apply(ctx, config = {}, observers) {
                         guard: stopped,
                         checkActive: async () => {
                             const names = await activeChangeNames(workspace).catch(() => undefined);
-                            return names !== undefined && names.has(change);
+                            return names?.has(change) === true;
                         },
                     }).catch(() => undefined);
                     outcome =
@@ -9826,6 +10063,10 @@ export function apply(ctx, config = {}, observers) {
                     return { kind: 'stopped' };
                 }
                 const admitted = await stampReviewReservation(run);
+                if (stoppedNow()) {
+                    await withdrawFreshRun(admitted);
+                    return { kind: 'stopped' };
+                }
                 return {
                     kind: 'started',
                     run: admitted,
@@ -9895,7 +10136,7 @@ export function apply(ctx, config = {}, observers) {
                         disposalFenced.has(reconciled.id),
                     checkActive: async () => {
                         const names = await activeChangeNames(input.workspace).catch(() => undefined);
-                        return names !== undefined && names.has(change);
+                        return names?.has(change) === true;
                     },
                 }).catch(() => undefined);
                 if (finalized !== undefined)
@@ -10466,8 +10707,7 @@ export function apply(ctx, config = {}, observers) {
         }
         return undefined;
     };
-    // Tools pre-execute: intake, archive, and the authorization write guard.
-    listenEngine(() => ctx.on('tools/pre-execute', async (exec, next) => {
+    const evaluatePreExecuteRules = async (exec, next) => {
         try {
             const agent = exec.agent;
             if (agent === undefined)
@@ -10494,19 +10734,18 @@ export function apply(ctx, config = {}, observers) {
                 return await next();
             const preExecuteBaseline = implementationBaseline.get(sessionId);
             const preExecuteTurn = entryTurn ?? turns.get(sessionId);
-            if (preExecuteBaseline?.pending !== undefined &&
-                preExecuteBaseline.turn === preExecuteTurn) {
+            if (preExecuteBaseline?.pending !== undefined && preExecuteBaseline.turn === preExecuteTurn) {
                 preExecuteBaseline.tainted = true;
             }
             if (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name)) {
                 const sequence = pendingCallSeq.get(String(exec.callId));
                 if (sequence !== undefined && isRecord(exec.arguments)) {
-                    await awaitBriefly(executionService
+                    void executionService
                         .recordHostObservation(workspace, sessionId, String(exec.callId), sequence, {
                         kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
                         arguments: exec.arguments,
                     })
-                        .catch((error) => publishListenerError(workspace, error)));
+                        .catch((error) => publishListenerError(workspace, error));
                 }
             }
             let auth = storedAuth;
@@ -11126,7 +11365,12 @@ export function apply(ctx, config = {}, observers) {
                             reason: 'workflows is still saving the preceding owner event; retry the archive after it settles',
                         };
                     }
-                    await awaitObservations(workspace, sessionId);
+                    if (observationsPending(workspace, sessionId)) {
+                        return {
+                            kind: 'deny',
+                            reason: 'workflows is still applying the preceding tool observation; retry the call',
+                        };
+                    }
                     let archiveAuth = auth;
                     if (archiveAuth === undefined) {
                         try {
@@ -11167,7 +11411,12 @@ export function apply(ctx, config = {}, observers) {
                             reason: 'workflows is still saving the preceding owner event; retry the merge after it settles',
                         };
                     }
-                    await awaitObservations(workspace, sessionId);
+                    if (observationsPending(workspace, sessionId)) {
+                        return {
+                            kind: 'deny',
+                            reason: 'workflows is still applying the preceding tool observation; retry the call',
+                        };
+                    }
                 }
                 const managedMerge = await managedMergeDecision(workspace, command);
                 if (managedMerge.kind === 'deny') {
@@ -11270,6 +11519,344 @@ export function apply(ctx, config = {}, observers) {
                         key: managedMergeDecisionKey(pendingManagedMerge),
                     });
                 }
+                if (command !== undefined) {
+                    preparedManagedMerges.set(managedMergeCommandKey(workspace, command), {
+                        decision: pendingManagedMerge,
+                    });
+                }
+            }
+            return await next();
+        }
+        catch (error) {
+            return {
+                kind: 'deny',
+                reason: `workflows: the pre-execute gate failed internally (${boundedError(error)}); the call was not run`,
+            };
+        }
+    };
+    const preExecutePrepared = new Map();
+    const preExecutePreparing = new Set();
+    const preparedHostStates = new Set();
+    const preparingHostStates = new Set();
+    const hostStateKey = (workspace, sessionId) => `${workspaceStoreKey(workspace)}\u0000${sessionId}`;
+    const preExecuteStateRevision = (workspace, sessionId) => {
+        const calls = sessionToolCalls.get(sessionId) ?? [];
+        const metrics = turnMetrics.get(sessionId);
+        return [
+            sessionGeneration(sessionId),
+            calls.length,
+            calls.at(-1)?.seq ?? 0,
+            metrics?.turn ?? -1,
+            metrics?.toolCalls ?? 0,
+            metrics?.written ?? 0,
+            metrics?.workers ?? 0,
+            metrics?.lastWriteAt ?? 0,
+            metrics?.lastCheckAt ?? 0,
+            definitionLoadRevisions.get(workspace) ?? -1,
+            definitionsRegistry.revision,
+            definitionLoadFailed.get(workspace) === true ? 1 : 0,
+            definitionsReady(workspace) === undefined ? 0 : 1,
+            sessionShellResults.get(sessionId)?.length ?? 0,
+        ].join('|');
+    };
+    const preExecuteOperationKey = (workspace, sessionId, exec, command) => {
+        const operation = command !== undefined
+            ? `${shellWorkdirOf(exec) ?? ''}\u0000${command}`
+            : (() => {
+                try {
+                    return JSON.stringify(exec.arguments ?? null);
+                }
+                catch {
+                    return String(exec.callId ?? exec.name);
+                }
+            })();
+        return `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${exec.name}\u0000${operation}`;
+    };
+    const applyPreExecuteSideEffects = (exec, workspace, sessionId, entryTurn) => {
+        pendingCallSeq.set(String(exec.callId), nextObservationSeq(sessionId));
+        const preExecuteBaseline = implementationBaseline.get(sessionId);
+        const preExecuteTurn = entryTurn ?? turns.get(sessionId);
+        if (preExecuteBaseline?.pending !== undefined && preExecuteBaseline.turn === preExecuteTurn) {
+            preExecuteBaseline.tainted = true;
+        }
+        if (exec.name === 'work_checkpoint' || WORKER_TOOL_NAMES.has(exec.name)) {
+            const sequence = pendingCallSeq.get(String(exec.callId));
+            if (sequence !== undefined && isRecord(exec.arguments)) {
+                void executionService
+                    .recordHostObservation(workspace, sessionId, String(exec.callId), sequence, {
+                    kind: exec.name === 'work_checkpoint' ? 'checkpoint' : 'worker_start',
+                    arguments: exec.arguments,
+                })
+                    .catch((error) => publishListenerError(workspace, error));
+            }
+        }
+        if (exec.name === 'work_checkpoint') {
+            void executionService.recordSessionMilestone(workspace, sessionId, 'checkpoint', undefined, `checkpoint:${String(exec.callId)}`);
+        }
+    };
+    const prepareHostState = (workspace, sessionId) => {
+        const key = hostStateKey(workspace, sessionId);
+        if (preparedHostStates.has(key) || preparingHostStates.has(key) || pluginDisposed)
+            return;
+        preparingHostStates.add(key);
+        backgroundTask(workspace, 'host-state', async () => {
+            try {
+                await ensureAuth().catch(() => undefined);
+                await loadDefinitions(workspace);
+                await recoverIfNeeded(workspace).catch(() => undefined);
+                if (pluginDisposed)
+                    return;
+                await seedTriggerIdentities(workspace, sessionId).catch(() => undefined);
+                const auth = storedAuth;
+                if (auth !== undefined) {
+                    await stableRunsCached(workspace, auth).catch(() => undefined);
+                }
+                if (storedAuth !== undefined &&
+                    definitionsReady(workspace) !== undefined &&
+                    recoveriesSettled.has(workspace)) {
+                    preparedHostStates.add(key);
+                }
+            }
+            finally {
+                preparingHostStates.delete(key);
+            }
+        });
+    };
+    const workflowsMutationActions = new Set([
+        'start',
+        'resume',
+        'cancel',
+        'adopt',
+        'note',
+        'evidence',
+        'execution_begin',
+        'execution_stop',
+        'integration_enqueue',
+        'integration_verify',
+        'integration_integrate',
+    ]);
+    const schedulePreExecuteEvaluation = (exec, workspace, sessionId, operationKey, requestedGeneration) => {
+        if (preExecutePreparing.has(operationKey) || pluginDisposed)
+            return;
+        preExecutePreparing.add(operationKey);
+        backgroundTask(workspace, 'pre-execute', async () => {
+            try {
+                await ensureAuth().catch(() => undefined);
+                await loadDefinitions(workspace);
+                await recoverIfNeeded(workspace).catch(() => undefined);
+                if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration)
+                    return;
+                for (let attempt = 0; attempt < 3000; attempt += 1) {
+                    if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration)
+                        return;
+                    if (!ownerEventsPending(workspace, sessionId) &&
+                        !observationsPending(workspace, sessionId)) {
+                        break;
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                }
+                const result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }));
+                if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration)
+                    return;
+                const decision = isRecord(result) && result.kind === 'deny'
+                    ? {
+                        kind: 'deny',
+                        reason: typeof result.reason === 'string'
+                            ? result.reason
+                            : 'workflows refused the call; retry the call',
+                    }
+                    : { kind: 'continue' };
+                const revision = preExecuteStateRevision(workspace, sessionId);
+                if (preExecutePrepared.size >= 512) {
+                    const oldest = preExecutePrepared.keys().next().value;
+                    if (oldest !== undefined)
+                        preExecutePrepared.delete(oldest);
+                }
+                preExecutePrepared.set(operationKey, { revision, decision });
+                submitRuntimeEvent(workspace, 'gate/requested', { tool: exec.name, verdict: decision.kind === 'continue' ? 'ALLOW' : 'DENY' }, { sessionId });
+            }
+            finally {
+                preExecutePreparing.delete(operationKey);
+            }
+        });
+    };
+    listenEngine(() => measuredOn('tools/pre-execute', async (exec, next) => {
+        try {
+            const agent = exec.agent;
+            if (agent === undefined)
+                return await next();
+            const workspace = workspaceFor(services, agent.session);
+            if (workspace === undefined)
+                return await next();
+            const sessionId = String(agent.session.id);
+            const sessionGenerationAtEntry = sessionGeneration(sessionId);
+            const entryTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
+            const cancelled = () => exec.signal?.aborted === true ||
+                sessionGeneration(sessionId) !== sessionGenerationAtEntry ||
+                turnCancelled(sessionId, entryTurn);
+            if (cancelled())
+                return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
+            const command = shellCommandOf(exec);
+            const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments);
+            const writeDecision = authorizationWriteDecision({
+                workspace,
+                exec: { name: exec.name, arguments: exec.arguments },
+                ownedCallIds: new Set(ownedCalls.list()),
+                callId: String(exec.callId),
+            });
+            if (writeDecision?.kind === 'deny')
+                return { kind: 'deny', reason: writeDecision.reason };
+            if (ownedCalls.has(String(exec.callId))) {
+                // A host-dispatched run step is already authorized by its admitted run;
+                // its own command must not be re-gated as a fresh model trigger.
+                applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn);
+                return await next();
+            }
+            const definitions = definitionsReady(workspace);
+            if (definitions === undefined) {
+                backgroundTask(workspace, 'definitions', async () => {
+                    await loadDefinitions(workspace);
+                });
+                // Any tool can be a configured tool.pre-execute trigger, so a cold
+                // catalog must not silently skip rule evaluation. Fail closed and
+                // prepare the catalog in the background; the caller retries immediately.
+                return {
+                    kind: 'deny',
+                    reason: 'workflows state is being prepared; retry the call',
+                };
+            }
+            const observed = {
+                kind: 'tool.pre-execute',
+                subject: exec.name,
+                tool: exec.name,
+                workspace,
+                session: sessionId,
+                ...(exec.callId === undefined ? {} : { callId: String(exec.callId) }),
+                ...(entryTurn === undefined ? {} : { turn: entryTurn }),
+                ...(command === undefined ? {} : { command }),
+            };
+            const previewMetrics = turnMetrics.get(sessionId);
+            const previews = definitions?.map((definition) => {
+                const applicability = definition.trigger.applicability === 'checkpoint-required'
+                    ? checkpointRequired({
+                        toolCalls: previewMetrics?.toolCalls ?? 0,
+                        ...(previewMetrics?.lastTool === undefined
+                            ? {}
+                            : { lastTool: previewMetrics.lastTool }),
+                        ...(previewMetrics?.lastAskOutcome === undefined
+                            ? {}
+                            : { lastAskOutcome: previewMetrics.lastAskOutcome }),
+                        written: previewMetrics?.written ?? 0,
+                        workers: previewMetrics?.workers ?? 0,
+                    })
+                    : undefined;
+                return {
+                    definition,
+                    evaluation: evaluateDefinitionTrigger(definition, observed, {
+                        ...(applicability === undefined ? {} : { applicability }),
+                        isDuplicate: () => false,
+                    }),
+                };
+            }) ?? [];
+            const couldAct = previews.some(({ evaluation }) => evaluation.matched);
+            const declaredWorkdir = shellWorkdirOf(exec);
+            const resolvedWorkdir = declaredWorkdir === undefined
+                ? normalize(workspace)
+                : normalize(isAbsolute(declaredWorkdir) ? declaredWorkdir : join(workspace, declaredWorkdir));
+            const relativeWorkdir = relative(normalize(workspace), resolvedWorkdir);
+            const inside = relativeWorkdir === '' ||
+                (!isAbsolute(relativeWorkdir) &&
+                    relativeWorkdir !== '..' &&
+                    !relativeWorkdir.startsWith(`..${sep}`) &&
+                    !relativeWorkdir.startsWith('../') &&
+                    !relativeWorkdir.startsWith('..\\'));
+            let archiveProtected = false;
+            let mergeProtected = false;
+            if (command !== undefined) {
+                const archive = parseArchiveCommand(command, workspace, inside ? resolvedWorkdir : undefined);
+                if (archive === undefined && !isNonArchiveOpenSpecCommand(command)) {
+                    if (rawArchiveAction(maskMessageArguments(command)) !== undefined)
+                        archiveProtected = true;
+                }
+                if (archive?.kind === 'archive')
+                    archiveProtected = true;
+                const shape = parseMergeCommand(command, { base: 'main' });
+                if (shape !== undefined && shape.kind !== 'merge-control')
+                    mergeProtected = true;
+            }
+            const goalComplete = exec.name === 'update_goal' &&
+                isRecord(exec.arguments) &&
+                exec.arguments.action === 'complete';
+            const workflowsMutation = exec.name === 'workflows' &&
+                isRecord(exec.arguments) &&
+                typeof exec.arguments.action === 'string' &&
+                workflowsMutationActions.has(exec.arguments.action);
+            const protectedCall = couldAct ||
+                archiveProtected ||
+                mergeProtected ||
+                goalComplete ||
+                workflowsMutation ||
+                (definitions === undefined && command !== undefined);
+            submitRuntimeEvent(workspace, 'tool/requested', { tool: exec.name, protected: protectedCall }, {
+                sessionId,
+                ...(exec.callId === undefined
+                    ? {}
+                    : { stepId: `call:${String(exec.callId).slice(0, 200)}` }),
+            });
+            if (couldAct ||
+                archiveProtected ||
+                mergeProtected ||
+                goalComplete ||
+                (definitions === undefined && command !== undefined)) {
+                const operationKey = preExecuteOperationKey(workspace, sessionId, exec, command);
+                const revision = preExecuteStateRevision(workspace, sessionId);
+                const cached = handlerLatency.measure('gate.lookup', () => preExecutePrepared.get(operationKey));
+                if (cached !== undefined && cached.revision === revision) {
+                    preExecutePrepared.delete(operationKey);
+                    if (cached.decision.kind === 'deny') {
+                        return { kind: 'deny', reason: cached.decision.reason };
+                    }
+                    applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn);
+                    return await next();
+                }
+                schedulePreExecuteEvaluation(exec, workspace, sessionId, operationKey, sessionGenerationAtEntry);
+                return {
+                    kind: 'deny',
+                    reason: 'workflows state is being prepared; retry the call',
+                };
+            }
+            if (workflowsMutation) {
+                const key = hostStateKey(workspace, sessionId);
+                if (!preparedHostStates.has(key) ||
+                    storedAuth === undefined ||
+                    definitionsReady(workspace) === undefined ||
+                    !recoveriesSettled.has(workspace)) {
+                    prepareHostState(workspace, sessionId);
+                    return {
+                        kind: 'deny',
+                        reason: 'workflows state is being prepared; retry the call',
+                    };
+                }
+            }
+            if (!couldAct && !statusRead && definitions !== undefined) {
+                const triggerRows = previews.map(({ definition, evaluation }) => ({
+                    id: `definition:${definition.id}`,
+                    matched: evaluation.matched,
+                    reason: evaluation.reason,
+                    ...(evaluation.path === undefined ? {} : { path: evaluation.path }),
+                    ...(evaluation.filter === undefined ? {} : { filter: evaluation.filter }),
+                    ...(evaluation.detail === undefined ? {} : { detail: evaluation.detail }),
+                }));
+                backgroundTask(workspace, 'pre-execute-record', async () => {
+                    await recordEngineEvaluation(workspace, sessionId, turns.get(sessionId), 'tools/pre-execute', exec.name, `pre-execute ${exec.name}`, triggerRows);
+                });
+            }
+            applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn);
+            if (!statusRead &&
+                (storedAuth === undefined ||
+                    definitionsReady(workspace) === undefined ||
+                    !recoveriesSettled.has(workspace))) {
+                prepareHostState(workspace, sessionId);
             }
             return await next();
         }
@@ -11280,19 +11867,20 @@ export function apply(ctx, config = {}, observers) {
             };
         }
     }));
-    // Managed merge execution: the around-dispatch wrapper performs only the exact
-    // pinned merge the pre-execute gate authorized; every other call passes through.
-    listenEngine(() => ctx.on('tools/execute', async (exec, next) => {
+    const executeManagedMergeNow = async (exec, expectedKey) => {
         try {
             const agent = exec.agent;
-            if (agent === undefined)
-                return await next();
+            if (agent === undefined) {
+                return managedMergeFailure('workflows: the managed merge has no live agent');
+            }
             const workspace = workspaceFor(services, agent.session);
-            if (workspace === undefined)
-                return await next();
+            if (workspace === undefined) {
+                return managedMergeFailure('workflows: the managed merge has no live workspace');
+            }
             const command = shellCommandOf(exec);
-            if (command === undefined)
-                return await next();
+            if (command === undefined) {
+                return managedMergeFailure('workflows: the managed merge has no shell command');
+            }
             const declaredWorkdir = shellWorkdirOf(exec);
             const workdir = declaredWorkdir === undefined
                 ? normalize(workspace)
@@ -11305,6 +11893,9 @@ export function apply(ctx, config = {}, observers) {
                     !relWorkdir.startsWith('../') &&
                     !relWorkdir.startsWith('..\\'));
             const managed = await managedMergeDecision(workspace, command);
+            if (expectedKey !== undefined && managedMergeDecisionKey(managed) !== expectedKey) {
+                return managedMergeFailure('the managed change merge classification changed before execution; no merge was executed');
+            }
             const callKey = managedMergeCallKey(workspace, exec.callId);
             if (callKey !== undefined) {
                 const initial = managedMergeDecisions.get(callKey);
@@ -11318,7 +11909,7 @@ export function apply(ctx, config = {}, observers) {
             if (managed.kind === 'deny')
                 return managedMergeFailure(managed.reason);
             if (managed.kind === 'ignore' || managed.kind === 'lane-assembly') {
-                return await next();
+                return managedMergeFailure('the managed change merge classification is no longer executable; no merge was executed');
             }
             if (!inside) {
                 return managedMergeFailure(`the managed merge runs in "${workdir}", outside the session workspace "${normalize(workspace)}"`);
@@ -11394,28 +11985,96 @@ export function apply(ctx, config = {}, observers) {
         catch (error) {
             return managedMergeFailure(`workflows: the managed merge wrapper failed internally (${boundedError(error)}); no merge was executed`);
         }
-    }));
-    // Direct Change Lead writes are admitted through the shared repository
-    // writing reservation before execution and released when the call settles.
-    listenEngine(() => ctx.on('tools/execute', async (exec, next) => {
+    };
+    listenEngine(() => measuredOn('tools/execute', (exec, next) => {
         try {
             const agent = exec.agent;
             if (agent === undefined)
-                return await next();
+                return next();
             const workspace = workspaceFor(services, agent.session);
             if (workspace === undefined)
-                return await next();
+                return next();
+            const command = shellCommandOf(exec);
+            if (command === undefined)
+                return next();
+            const shape = parseMergeCommand(command, { base: 'main' });
+            if (shape === undefined || shape.kind === 'merge-control')
+                return next();
+            const declaredWorkdir = shellWorkdirOf(exec);
+            const workdir = declaredWorkdir === undefined
+                ? normalize(workspace)
+                : normalize(isAbsolute(declaredWorkdir) ? declaredWorkdir : join(workspace, declaredWorkdir));
+            const relWorkdir = relative(normalize(workspace), workdir);
+            const inside = relWorkdir === '' ||
+                (!isAbsolute(relWorkdir) &&
+                    relWorkdir !== '..' &&
+                    !relWorkdir.startsWith(`..${sep}`) &&
+                    !relWorkdir.startsWith('../') &&
+                    !relWorkdir.startsWith('..\\'));
+            const key = managedMergeCommandKey(workspace, command);
+            const prepared = preparedManagedMerges.get(key);
+            if (prepared === undefined) {
+                if (!managedMergePreparing.has(key)) {
+                    managedMergePreparing.add(key);
+                    backgroundTask(workspace, 'managed-merge-prepare', async () => {
+                        try {
+                            const decision = await managedMergeDecision(workspace, command).catch((error) => ({
+                                kind: 'deny',
+                                reason: `the managed merge cannot be classified: ${boundedError(error)}`,
+                            }));
+                            if (preparedManagedMerges.size >= 128) {
+                                const oldest = preparedManagedMerges.keys().next().value;
+                                if (oldest !== undefined)
+                                    preparedManagedMerges.delete(oldest);
+                            }
+                            preparedManagedMerges.set(key, { decision });
+                        }
+                        finally {
+                            managedMergePreparing.delete(key);
+                        }
+                    });
+                }
+                return Promise.resolve(managedMergeFailure('workflows: the managed merge decision is being prepared; retry the call'));
+            }
+            preparedManagedMerges.delete(key);
+            const managed = prepared.decision;
+            if (managed.kind === 'deny')
+                return Promise.resolve(managedMergeFailure(managed.reason));
+            if (managed.kind === 'ignore' || managed.kind === 'lane-assembly')
+                return next();
+            if (!inside) {
+                return Promise.resolve(managedMergeFailure(`the managed merge runs in "${workdir}", outside the session workspace "${normalize(workspace)}"`));
+            }
+            if (workflowsMergeGateService === undefined) {
+                return Promise.resolve(managedMergeFailure('the managed merge gate service is unavailable; no merge was executed'));
+            }
+            return runInBackground(workspace, 'managed-merge', () => executeManagedMergeNow(exec, managedMergeDecisionKey(managed))).catch((error) => managedMergeFailure(`workflows: the managed merge wrapper failed internally (${boundedError(error)}); no merge was executed`));
+        }
+        catch (error) {
+            return Promise.resolve(managedMergeFailure(`workflows: the managed merge wrapper failed internally (${boundedError(error)}); no merge was executed`));
+        }
+    }));
+    // Direct Change Lead writes are admitted through the shared repository
+    // writing reservation before execution and released when the call settles.
+    listenEngine(() => measuredOn('tools/execute', (exec, next) => {
+        try {
+            const agent = exec.agent;
+            if (agent === undefined)
+                return next();
+            const workspace = workspaceFor(services, agent.session);
+            if (workspace === undefined)
+                return next();
             const sessionId = String(agent.session.id);
             const writePaths = new Set();
             const intent = recognizeFileWrite({ name: exec.name, arguments: exec.arguments });
             if (intent !== undefined) {
                 if (intent.conflict) {
-                    return managedMergeFailure('workflows: the Change Lead write call names conflicting path targets; nothing was written');
+                    return Promise.resolve(managedMergeFailure('workflows: the Change Lead write call names conflicting path targets; nothing was written'));
                 }
                 for (const path of intent.paths) {
                     const relativePath = workspaceRelativePath(workspace, path);
                     if (relativePath === undefined || relativePath === '') {
-                        return managedMergeFailure(`workflows: the Change Lead write target "${path}" escapes its canonical workspace; nothing was written`);
+                        return Promise.resolve(managedMergeFailure(`workflows: the Change Lead write target "${path}" escapes its canonical workspace; nothing was written`));
                     }
                     writePaths.add(relativePath);
                 }
@@ -11427,51 +12086,69 @@ export function apply(ctx, config = {}, observers) {
             for (const path of shell.paths)
                 writePaths.add(path);
             if (writePaths.size === 0 && !shell.escaped)
-                return await next();
-            const assignment = await executionService.resolveChangeLeadBySession(workspace, sessionId);
-            if (assignment === undefined)
-                return await next();
+                return next();
+            if (!executionService.enabled)
+                return next();
+            const key = changeLeadKey(workspace, sessionId);
+            const cached = changeLeadAssignments.get(key);
+            if (cached === undefined) {
+                refreshChangeLeadAssignment(workspace, sessionId);
+                return Promise.resolve(managedMergeFailure('workflows: the Change Lead write guard is being prepared; retry the call'));
+            }
+            const assignment = cached.assignment;
+            if (assignment === undefined) {
+                refreshChangeLeadAssignment(workspace, sessionId);
+                return next();
+            }
             if (shell.escaped) {
-                return managedMergeFailure('workflows: the Change Lead shell write target escapes its canonical workspace; nothing was written');
+                return Promise.resolve(managedMergeFailure('workflows: the Change Lead shell write target escapes its canonical workspace; nothing was written'));
             }
             const fold = (value) => {
                 const normalized = normalize(resolve(value)).replaceAll('\\', '/').replace(/\/+$/u, '');
                 return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
             };
             if (fold(workspace) !== fold(assignment.canonicalWorkspace)) {
-                return managedMergeFailure('workflows: a Change Lead may write only inside its canonical change workspace; nothing was written');
+                return Promise.resolve(managedMergeFailure('workflows: a Change Lead may write only inside its canonical change workspace; nothing was written'));
             }
             const callId = String(exec.callId ?? `${sessionId}:change-lead-write`);
-            const admitted = await executionService.admitChangeLeadWrite(workspace, {
-                change: assignment.change,
-                leadSessionId: sessionId,
-                callId,
-                paths: [...writePaths].sort(),
+            const paths = [...writePaths].sort();
+            return runInBackground(workspace, 'change-lead-write', async () => {
+                try {
+                    const admitted = await executionService.admitChangeLeadWrite(workspace, {
+                        change: assignment.change,
+                        leadSessionId: sessionId,
+                        callId,
+                        paths,
+                    });
+                    if (!admitted.ok)
+                        return managedMergeFailure(admitted.reason);
+                    try {
+                        return await next();
+                    }
+                    finally {
+                        await executionService
+                            .releaseChangeLeadWrite(workspace, {
+                            change: assignment.change,
+                            leadSessionId: sessionId,
+                            callId,
+                        })
+                            .catch(() => undefined);
+                    }
+                }
+                catch (error) {
+                    return managedMergeFailure(`workflows: the Change Lead write admission failed internally (${boundedError(error)}); the call was not run`);
+                }
             });
-            if (!admitted.ok)
-                return managedMergeFailure(admitted.reason);
-            try {
-                return await next();
-            }
-            finally {
-                await executionService
-                    .releaseChangeLeadWrite(workspace, {
-                    change: assignment.change,
-                    leadSessionId: sessionId,
-                    callId,
-                })
-                    .catch(() => undefined);
-            }
         }
         catch (error) {
-            return managedMergeFailure(`workflows: the Change Lead write admission failed internally (${boundedError(error)}); the call was not run`);
+            return Promise.resolve(managedMergeFailure(`workflows: the Change Lead write admission failed internally (${boundedError(error)}); the call was not run`));
         }
     }));
     // The lane write-root guard: a tagged write lane must name its own sibling
     // checkout, and the first pending start reserves that canonical root. The
     // reservation record is the one goal-continuity reads too, so the same call
     // is accepted by both installed guards.
-    listenEngine(() => ctx.on('tools/pre-execute', async (exec, next) => {
+    listenEngine(() => measuredOn('tools/pre-execute', async (exec, next) => {
         try {
             const agent = exec.agent;
             if (agent === undefined)
@@ -11796,10 +12473,12 @@ export function apply(ctx, config = {}, observers) {
         }
         return texts.length === 0 ? undefined : texts.join('\n');
     };
-    // Turn close: steer the first owned open blockTurnClose step, bounded.
-    listenEngine(() => ctx.on('agent/turn-stopping', async (payload) => {
+    const evaluateTurnCloseRules = async (payload, steer, expectedGeneration) => {
         try {
             if (payload.agent.session.header.origin === 'subagent')
+                return;
+            const liveSessionId = String(payload.agent.session.id);
+            if (expectedGeneration !== sessionGeneration(liveSessionId) || pluginDisposed)
                 return;
             // A user stop wins over every gate: nothing is dispatched or submitted
             // after it, and an already submitted message is revoked from the inbox
@@ -11823,7 +12502,10 @@ export function apply(ctx, config = {}, observers) {
                 stopSignal?.addEventListener('abort', markTurnStopped, { once: true });
             // A function, not a narrowed property read: an abort can land during any
             // await of this listener.
-            const stopped = () => stopSignal?.aborted === true;
+            const stopped = () => pluginDisposed ||
+                stopSignal?.aborted === true ||
+                turnCancelled(liveSessionId, payload.turn) ||
+                expectedGeneration !== sessionGeneration(liveSessionId);
             if (stopped()) {
                 if (stopWorkspace !== undefined && executionService.enabled) {
                     await executionService
@@ -11832,43 +12514,17 @@ export function apply(ctx, config = {}, observers) {
                 }
                 return;
             }
-            const gateMessages = new Set();
-            const revokeGateMessages = () => {
-                for (const id of gateMessages) {
-                    try {
-                        payload.agent.inbox.remove(id);
-                    }
-                    catch {
-                        // A disposed agent owns no inbox any more.
-                    }
-                }
-                gateMessages.clear();
-            };
-            stopSignal?.addEventListener('abort', revokeGateMessages, { once: true });
-            const steer = (text) => {
-                if (stopped())
-                    return;
-                const message = {
-                    id: randomUUID(),
-                    role: 'user',
-                    content: [{ type: 'text', text }],
-                    source: { kind: 'workflows-gate' },
-                };
-                payload.agent.steer(message);
-                gateMessages.add(message.id);
-            };
             // Capture the session lifecycle before any await: a disposal and
             // recreation during the queue/auth/store waits must abandon this close.
-            const sessionGenerationAtEntry = sessionGeneration(String(payload.agent.session.id));
+            const sessionGenerationAtEntry = expectedGeneration;
+            if (sessionGenerationAtEntry !== sessionGeneration(String(payload.agent.session.id)))
+                return;
             const turnRequestedAt = journal.time();
             const workspace = workspaceFor(services, payload.agent.session);
             if (workspace === undefined)
                 return;
             // The journal record that creates an observational run is queued before
             // this listener; settle it so a run created by this stop is advanced now.
-            const queuedRecord = recordQueues.get(String(payload.agent.session.id));
-            if (queuedRecord !== undefined)
-                await queuedRecord.catch(() => undefined);
             await ensureAuth();
             const auth = storedAuth;
             if (auth === undefined)
@@ -11898,6 +12554,16 @@ export function apply(ctx, config = {}, observers) {
             const runGenerationsAtRead = snapshot.generations;
             const sessionGenerationAtRead = sessionGenerationAtEntry;
             const sessionId = String(payload.agent.session.id);
+            // The turn-start implementation baseline runs in the background; settle it
+            // here so a shell-only code edit is still visible to the close gates.
+            const pendingBaseline = implementationBaseline.get(sessionId);
+            if (pendingBaseline?.turn === payload.turn && pendingBaseline.pending !== undefined) {
+                await pendingBaseline.pending.catch(() => undefined);
+            }
+            if (stopped()) {
+                await refreshPromptRuns(workspace);
+                return;
+            }
             // A recovered task review whose coverage became complete after startup
             // still owes its completion; the close reclaims it across sessions.
             const reclaimed = await reclaimRecoveredRuns(workspace, sessionId, auth, definitions, runs, stopped);
@@ -12645,9 +13311,7 @@ export function apply(ctx, config = {}, observers) {
                                 continue;
                             }
                             const tasks = numberedTasks(plan.text);
-                            planStates.set(change, tasks.length === 0 || tasks.some((task) => !task.checked)
-                                ? 'reopened'
-                                : 'complete');
+                            planStates.set(change, tasks.length === 0 || tasks.some((task) => !task.checked) ? 'reopened' : 'complete');
                         }
                         // Prune rows for changes that no longer exist by exact active names
                         // from one listing: a case-only rename must retire the old name, and
@@ -12923,9 +13587,7 @@ export function apply(ctx, config = {}, observers) {
                                 // The full matcher runs before the unit is marked handled: a
                                 // newest interrupted run with a stale key or definition version
                                 // must not displace an older eligible explicit retry.
-                                const recordId = typeof explicit.context.taskId === 'string'
-                                    ? explicit.context.taskId
-                                    : undefined;
+                                const recordId = typeof explicit.context.taskId === 'string' ? explicit.context.taskId : undefined;
                                 const publishedRunId = await publishedReviewRunId(workspace, definition, reviewStep, change, recordId);
                                 const matched = resumeCandidateFor({
                                     runs: explicitRuns,
@@ -13217,7 +13879,12 @@ export function apply(ctx, config = {}, observers) {
                         dispatchMarkerDone(run.id);
                         continue;
                     }
-                    const current = await advanceRun(workspace, run, definition, payload.agent, auth, legacy.installed, legacy.enabled, payload.turn, generation, sessionGenerationAtRead, stopSignal);
+                    const runCancelled = () => stopped() ||
+                        runGeneration(run.id) !== generation ||
+                        endedRunIds.has(run.id) ||
+                        disposalFenced.has(run.id) ||
+                        endedSessionIds.has(run.session);
+                    const current = await advanceRun(workspace, run, definition, payload.agent, auth, legacy.installed, legacy.enabled, payload.turn, generation, sessionGenerationAtRead, stopSignal, runCancelled);
                     advanced.set(run.id, current);
                     advancedGenerations.set(run.id, generation);
                     definitionOf.set(run.id, definition);
@@ -13316,8 +13983,7 @@ export function apply(ctx, config = {}, observers) {
                     if (reviewLive(entry))
                         return true;
                     const run = currentRunsById.get(entry.id);
-                    return (run !== undefined &&
-                        reviewLivenessOf(workspace, run, definitions)?.state === 'waiting');
+                    return (run !== undefined && reviewLivenessOf(workspace, run, definitions)?.state === 'waiting');
                 });
                 // A run containing an owned review step is gated by its due units:
                 // while every due unit has a live review the close waits instead of
@@ -13374,8 +14040,8 @@ export function apply(ctx, config = {}, observers) {
                         // The model-startable retry definition is what the refusal names.
                         definition: retryReviewDefinitionId(definition),
                         unit: reviewStep.review?.phase === 'integration' ? 'integration' : 'spec',
-                        title: definitions.find((entry) => entry.id === retryReviewDefinitionId(definition))
-                            ?.name ?? definition.name,
+                        title: definitions.find((entry) => entry.id === retryReviewDefinitionId(definition))?.name ??
+                            definition.name,
                         ...(scopeDigest === undefined ? {} : { digest: scopeDigest }),
                         ...(conflictAt === undefined ? {} : { conflictAt }),
                         command: reviewStartCommand(dueChange, retryReviewDefinitionId(definition)),
@@ -13395,9 +14061,7 @@ export function apply(ctx, config = {}, observers) {
                         ...(reviewStep === undefined
                             ? {}
                             : { settledOf: taskUnitSettlementOf(workspace, definition, reviewStep) }),
-                    }).then((text) => text === undefined
-                        ? undefined
-                        : { ok: false, text: `rule "task-review": ${text}` })
+                    }).then((text) => text === undefined ? undefined : { ok: false, text: `rule "task-review": ${text}` })
                     : undefined;
                 const checkpointIssue = definition.id === 'retro' && typeof current.context.checkpoint === 'string'
                     ? checkpointGateIssue(workspace, current.context.checkpoint, observations, checkpointApplicability.bottleneckAge, await checkpointOptions(payload.turn))
@@ -13512,8 +14176,7 @@ export function apply(ctx, config = {}, observers) {
                                 const liveStep = liveDefinition.steps.find((entry) => entry.executor === 'review');
                                 if (liveStep === undefined)
                                     return false;
-                                return (reviewStoreOf(liveDefinition, liveStep) ===
-                                    reviewStoreOf(definition, settledStep));
+                                return (reviewStoreOf(liveDefinition, liveStep) === reviewStoreOf(definition, settledStep));
                             })();
                         const liveDigest = liveUnit === undefined ? undefined : reviewScheduler?.digestFor(liveUnit.id);
                         const liveScopeDigest = liveUnit === undefined ? undefined : reviewScheduler?.scopeDigestFor(liveUnit.id);
@@ -13721,6 +14384,163 @@ export function apply(ctx, config = {}, observers) {
                 }
             }
             await refreshPromptRuns(workspace);
+        }
+        catch (error) {
+            publishListenerError(workspaceFor(services, payload.agent.session), error);
+        }
+    };
+    const preparedTurnCloses = new Map();
+    const preparingTurnCloses = new Map();
+    const closeRequestGenerations = new Map();
+    const closeExternalRevision = (workspace, sessionId, turn) => {
+        return [
+            sessionGeneration(sessionId),
+            externalActivityEpochs.get(sessionId) ?? 0,
+            turn,
+            turns.get(sessionId) ?? -1,
+            turnSteps.get(sessionId) ?? -1,
+            definitionLoadRevisions.get(workspace) ?? -1,
+            definitionsRegistry.revision,
+        ].join('|');
+    };
+    const deliverTurnCloseSteers = (agent, stopSignal, texts) => {
+        if (texts.length === 0)
+            return;
+        const gateMessages = new Set();
+        const revoke = () => {
+            for (const id of gateMessages) {
+                try {
+                    agent.inbox.remove(id);
+                }
+                catch {
+                    // A disposed agent owns no inbox any more.
+                }
+            }
+            gateMessages.clear();
+        };
+        stopSignal?.addEventListener('abort', revoke, { once: true });
+        for (const text of texts) {
+            if (stopSignal?.aborted === true || pluginDisposed)
+                break;
+            const message = {
+                id: randomUUID(),
+                role: 'user',
+                content: [{ type: 'text', text }],
+                source: { kind: 'workflows-gate' },
+            };
+            agent.steer(message);
+            gateMessages.add(message.id);
+        }
+        if (stopSignal?.aborted === true || pluginDisposed)
+            revoke();
+    };
+    listenEngine(() => measuredOn('agent/turn-stopping', (payload) => {
+        try {
+            if (payload.agent.session.header.origin === 'subagent')
+                return;
+            const stopSignal = payload.signal;
+            const sessionId = String(payload.agent.session.id);
+            const turn = payload.turn;
+            const stopKey = `${sessionId}\u0000${String(turn)}`;
+            const workspace = workspaceFor(services, payload.agent.session);
+            const markTurnStopped = () => {
+                markStopped(stopKey);
+                if (workspace !== undefined)
+                    stopManagedExecution(workspace, sessionId);
+            };
+            if (stopSignal?.aborted === true)
+                markTurnStopped();
+            else {
+                stopSignal?.addEventListener('abort', markTurnStopped, { once: true });
+            }
+            if (stopSignal?.aborted === true) {
+                if (workspace !== undefined) {
+                    const generation = sessionGeneration(sessionId);
+                    const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`;
+                    if (preparingTurnCloses.has(baseKey)) {
+                        return {
+                            reason: 'workflows state is being prepared; retry close',
+                        };
+                    }
+                }
+                return;
+            }
+            if (workspace === undefined)
+                return;
+            const generation = sessionGeneration(sessionId);
+            const requestKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`;
+            const requestGeneration = closeRequestGenerations.get(requestKey);
+            if (requestGeneration !== undefined && requestGeneration !== generation) {
+                // A retried close from an older session lifetime must not prepare or
+                // advance the recreated session's runs.
+                closeRequestGenerations.delete(requestKey);
+                return;
+            }
+            closeRequestGenerations.set(requestKey, generation);
+            if (closeRequestGenerations.size > 1024) {
+                const oldest = closeRequestGenerations.keys().next().value;
+                if (oldest !== undefined)
+                    closeRequestGenerations.delete(oldest);
+            }
+            const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`;
+            const externalRevision = closeExternalRevision(workspace, sessionId, turn);
+            const closeRecord = recordQueues.get(sessionId);
+            submitRuntimeEvent(workspace, 'turn/stopping', { turn, generation }, { sessionId, turnId: String(turn) });
+            const prepared = preparedTurnCloses.get(baseKey);
+            if (prepared !== undefined) {
+                preparedTurnCloses.delete(baseKey);
+                if (prepared.externalRevision === externalRevision &&
+                    !turnCancelled(sessionId, turn) &&
+                    generation === sessionGeneration(sessionId) &&
+                    !pluginDisposed) {
+                    deliverTurnCloseSteers(payload.agent, stopSignal, prepared.steers);
+                    return;
+                }
+            }
+            if (!preparingTurnCloses.has(baseKey)) {
+                preparingTurnCloses.set(baseKey, externalRevision);
+                backgroundTask(workspace, 'turn-close', async () => {
+                    try {
+                        const stopped = () => pluginDisposed ||
+                            stopSignal?.aborted === true ||
+                            turnCancelled(sessionId, turn) ||
+                            generation !== sessionGeneration(sessionId);
+                        if (stopped())
+                            return;
+                        // The observer's close record creates an observational run this
+                        // evaluation advances. Never wait unbounded on its queue: a held
+                        // lock or pending observation must not deadlock the preparation.
+                        if (closeRecord !== undefined) {
+                            await awaitBriefly(closeRecord.catch(() => undefined), 500);
+                            if (stopped())
+                                return;
+                        }
+                        const collected = [];
+                        await evaluateTurnCloseRules(payload, (text) => {
+                            if (!stopped())
+                                collected.push(text);
+                        }, generation);
+                        const finalExternal = closeExternalRevision(workspace, sessionId, turn);
+                        if (stopped() || finalExternal !== externalRevision)
+                            return;
+                        if (preparedTurnCloses.size >= 256) {
+                            const oldest = preparedTurnCloses.keys().next().value;
+                            if (oldest !== undefined)
+                                preparedTurnCloses.delete(oldest);
+                        }
+                        preparedTurnCloses.set(baseKey, {
+                            externalRevision: finalExternal,
+                            steers: collected,
+                        });
+                    }
+                    finally {
+                        preparingTurnCloses.delete(baseKey);
+                    }
+                });
+            }
+            deliverTurnCloseSteers(payload.agent, stopSignal, [
+                'workflows state is being prepared; retry close',
+            ]);
         }
         catch (error) {
             publishListenerError(workspaceFor(services, payload.agent.session), error);
@@ -14293,18 +15113,18 @@ export function apply(ctx, config = {}, observers) {
                     return { run, firstStep: definition.steps[0]?.id ?? 'end', reused };
                 }
                 const admitsReview = reviewStep !== undefined;
-                try {
-                    // A model start executes its first step now: a review dispatch admits
-                    // the reviewer before the tool returns, so the gate waits on a live
-                    // review instead of a run that only starts when the turn closes.
-                    const legacyState = legacySignalState();
-                    const current = await advanceRun(workspace, run, definition, agent, auth, legacyState.installed, legacyState.enabled, startTurn ?? 1, undefined, undefined, entrySignal, cancelled);
-                    return { run: current, firstStep: definition.steps[0]?.id ?? 'end', reused };
-                }
-                finally {
+                // The run is already durably admitted. Review input preparation and
+                // reviewer activation are background work; returning here keeps the
+                // workflows tool and the host event loop independent of snapshot/Git
+                // duration. The run id/first step remain the synchronous contract.
+                const legacyState = legacySignalState();
+                void advanceRun(workspace, run, definition, agent, auth, legacyState.installed, legacyState.enabled, startTurn ?? 1, undefined, undefined, entrySignal, cancelled)
+                    .catch(() => undefined)
+                    .finally(() => {
                     if (admitsReview)
                         reviewStarting.delete(run.id);
-                }
+                });
+                return { run, firstStep: definition.steps[0]?.id ?? 'end', reused };
             },
             resumeRun: async (runId) => {
                 await recoverIfNeeded(workspace);
@@ -14516,8 +15336,18 @@ export function apply(ctx, config = {}, observers) {
                 if (auth === undefined)
                     throw new Error('workflows: the host key is unavailable');
                 const definitions = await definitionsFor(workspace);
+                const action = isRecord(args) && typeof args.action === 'string' ? args.action : undefined;
+                const toolHandler = action === 'status'
+                    ? 'workflows.status'
+                    : action !== undefined && workflowsMutationActions.has(action)
+                        ? 'workflows.mutation'
+                        : undefined;
+                const host = toolHostFor(agent, workspace, auth, definitions, sessionGenerationAtEntry, entryTurn, exec.signal);
+                if (toolHandler === undefined) {
+                    return { text: await executeWorkflowsTool(args, host, requestedAt) };
+                }
                 return {
-                    text: await executeWorkflowsTool(args, toolHostFor(agent, workspace, auth, definitions, sessionGenerationAtEntry, entryTurn, exec.signal), requestedAt),
+                    text: await handlerLatency.measureAsync(toolHandler, () => executeWorkflowsTool(args, host, requestedAt)),
                 };
             },
         }));

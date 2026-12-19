@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 export class GitError extends Error {
     exitCode;
     constructor(message, exitCode) {
@@ -180,51 +180,897 @@ export async function implementationFingerprint(cwd, runGit, signal) {
     parts.push((await committedImplementationState(root, runGit, signal)) ?? '[no-head]');
     return hashParts(parts);
 }
+const DIGEST_CONCURRENCY = 16;
+const DIGEST_MAX_RAW_FILE_BYTES = 1024 * 1024;
+const DIGEST_MAX_ENTRY_RAW_BYTES = 64 * 1024 * 1024;
+const DIGEST_MAX_TOTAL_RAW_BYTES = 96 * 1024 * 1024;
+const DIGEST_MAX_ENTRIES = 16;
+const SHA256_HEX = /^[0-9a-f]{64}$/u;
+const digestMetrics = {
+    filesScanned: 0,
+    bytesHashed: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    fullRecomputes: 0,
+    filesVerified: 0,
+    bytesVerified: 0,
+    statusCalls: 0,
+    singleFlightJoins: 0,
+};
+const digestCache = new Map();
+let digestRawBytes = 0;
+/** Cumulative in-process counters for the incremental worktree digest cache. */
+export function worktreeDigestMetrics() {
+    return {
+        ...digestMetrics,
+        cacheEntries: digestCache.size,
+        cachedContentBytes: digestRawBytes,
+    };
+}
+/** Reset cumulative counters without discarding verified entries. */
+export function resetWorktreeDigestMetrics() {
+    for (const key of Object.keys(digestMetrics)) {
+        digestMetrics[key] = 0;
+    }
+}
+function deleteDigestEntry(key) {
+    const entry = digestCache.get(key);
+    if (entry === undefined)
+        return;
+    digestRawBytes -= entry.rawBytes;
+    digestCache.delete(key);
+}
+/** Drop every verified digest entry, or those under one worktree path. */
+export function clearWorktreeDigestCache(worktree) {
+    if (worktree === undefined) {
+        for (const key of [...digestCache.keys()])
+            deleteDigestEntry(key);
+        return;
+    }
+    const target = resolve(worktree);
+    for (const [key, entry] of [...digestCache.entries()]) {
+        if (entry.root === target || entry.cwd === target)
+            deleteDigestEntry(key);
+    }
+}
+/**
+ * Explicit invalidation hook for tool writes/notifications. With paths, only a
+ * worktree entry that actually covers one of them is dropped; the next digest
+ * still verifies every remaining file and directory on disk.
+ */
+export function invalidateWorktreeDigest(worktree, paths) {
+    if (paths === undefined || paths.length === 0) {
+        clearWorktreeDigestCache(worktree);
+        return;
+    }
+    const target = resolve(worktree);
+    const normalized = paths
+        .map((raw) => {
+        if (isAbsolute(raw)) {
+            return relative(target, resolve(raw)).split(sep).join('/');
+        }
+        return raw.replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, '');
+    })
+        .filter((path) => path !== '');
+    for (const [key, entry] of [...digestCache.entries()]) {
+        if (entry.root !== target && entry.cwd !== target)
+            continue;
+        const matches = normalized.some((path) => {
+            if (path === '.' || path === '*' || path === '..' || path.startsWith('../'))
+                return true;
+            for (const candidate of entry.tracked.keys()) {
+                if (candidate === path || candidate.startsWith(`${path}/`))
+                    return true;
+            }
+            for (const candidate of entry.untracked.keys()) {
+                if (candidate === path || candidate.startsWith(`${path}/`))
+                    return true;
+            }
+            for (const directory of entry.directories.keys()) {
+                const rel = relative(target, directory).split(sep).join('/');
+                if (rel === path || rel.startsWith(`${path}/`))
+                    return true;
+            }
+            return false;
+        });
+        if (matches)
+            deleteDigestEntry(key);
+    }
+}
+function throwIfAbortedSignal(signal) {
+    if (signal?.aborted === true) {
+        if (signal.reason !== undefined)
+            throw signal.reason;
+        throw new DOMException('This operation was aborted', 'AbortError');
+    }
+}
+function isMissingPathError(error) {
+    const code = error?.code;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+}
+function sha256Hex(data) {
+    return createHash('sha256').update(data).digest('hex');
+}
+function cacheKeyOf(root, cwd) {
+    return `${root}\u0000${cwd}`;
+}
+function resolveInside(root, path) {
+    if (path === '' || path.includes('\0') || isAbsolute(path) || /^[A-Za-z]:/u.test(path)) {
+        return undefined;
+    }
+    const absolute = resolve(root, path);
+    const rel = relative(root, absolute);
+    if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel))
+        return undefined;
+    return absolute;
+}
+function preloadedEntryOf(entries, path) {
+    const raw = entries?.get(path);
+    if (raw === undefined)
+        return undefined;
+    if (typeof raw === 'string')
+        return SHA256_HEX.test(raw) ? { sha256: raw } : undefined;
+    if (Buffer.isBuffer(raw.content))
+        return { content: raw.content };
+    if (typeof raw.sha256 === 'string' && SHA256_HEX.test(raw.sha256))
+        return { sha256: raw.sha256 };
+    return undefined;
+}
+function verifyPreloadedContent(preloaded, state) {
+    if (preloaded.sha256 !== undefined) {
+        if (state.sha256 !== undefined)
+            return preloaded.sha256 === state.sha256;
+        if (state.content !== undefined)
+            return sha256Hex(state.content) === preloaded.sha256;
+    }
+    if (preloaded.content !== undefined) {
+        if (state.content !== undefined)
+            return preloaded.content.equals(state.content);
+        if (state.sha256 !== undefined)
+            return sha256Hex(preloaded.content) === state.sha256;
+    }
+    return undefined;
+}
+async function forEachLimited(items, limit, work) {
+    let cursor = 0;
+    let failure;
+    const worker = async () => {
+        for (;;) {
+            if (failure !== undefined)
+                return;
+            const index = cursor;
+            cursor += 1;
+            if (index >= items.length)
+                return;
+            try {
+                await work(items[index]);
+            }
+            catch (error) {
+                if (failure === undefined)
+                    failure = error;
+                return;
+            }
+        }
+    };
+    const workers = Array.from({ length: Math.min(limit, Math.max(1, items.length)) }, () => worker());
+    await Promise.all(workers);
+    if (failure !== undefined)
+        throw failure;
+}
+function makeContentState(buffer, budget, onHashed) {
+    if (buffer.length <= DIGEST_MAX_RAW_FILE_BYTES && budget.remaining >= buffer.length) {
+        budget.remaining -= buffer.length;
+        return { content: buffer, size: buffer.length };
+    }
+    onHashed(buffer.length);
+    return { sha256: sha256Hex(buffer), size: buffer.length };
+}
+function buffersEqual(left, right) {
+    if (left === undefined || right === undefined)
+        return left === right;
+    return left.equals(right);
+}
+async function fileDigestOf(path, signal) {
+    try {
+        const bytes = await readFile(path, signal === undefined ? undefined : { signal });
+        return `sha256:${sha256Hex(bytes)}`;
+    }
+    catch (error) {
+        if (signal?.aborted === true)
+            throw error;
+        return isMissingPathError(error) ? 'missing' : undefined;
+    }
+}
+async function validateDigestEntry(entry, runGit, signal, preloadedEntries) {
+    // shortcut: additions are detected by re-listing directories that hold tracked or visible
+    // entries; global Git config/exclude-file changes need invalidateWorktreeDigest().
+    const { root, cwd } = entry;
+    let headBytes;
+    try {
+        headBytes = await runGit(['rev-parse', 'HEAD'], cwd, signal);
+    }
+    catch (error) {
+        rethrowIfAborted(error, signal);
+        throwIfAbortedSignal(signal);
+        headBytes = undefined;
+    }
+    if (!buffersEqual(headBytes, entry.headBytes))
+        return false;
+    if ((await fileDigestOf(entry.indexPath, signal)) !== entry.indexDigest)
+        return false;
+    if ((await fileDigestOf(entry.excludePath, signal)) !== entry.excludeDigest)
+        return false;
+    let valid = true;
+    await forEachLimited([...entry.directories.entries()], DIGEST_CONCURRENCY, async ([directory, names]) => {
+        if (!valid)
+            return;
+        throwIfAbortedSignal(signal);
+        let current;
+        try {
+            current = (await readdir(directory)).sort();
+        }
+        catch (error) {
+            if (signal.aborted)
+                throw error;
+            valid = false;
+            return;
+        }
+        if (current.length !== names.length || current.some((name, index) => name !== names[index])) {
+            valid = false;
+        }
+    });
+    if (!valid)
+        return false;
+    await forEachLimited([...entry.tracked.entries()], DIGEST_CONCURRENCY, async ([path, state]) => {
+        if (!valid)
+            return;
+        throwIfAbortedSignal(signal);
+        const absolute = resolveInside(root, path);
+        if (absolute === undefined) {
+            valid = false;
+            return;
+        }
+        let info;
+        try {
+            info = await lstat(absolute);
+        }
+        catch (error) {
+            if (signal.aborted)
+                throw error;
+            if (isMissingPathError(error)) {
+                if (state.kind !== 'missing')
+                    valid = false;
+                return;
+            }
+            valid = false;
+            return;
+        }
+        if (state.kind === 'missing') {
+            valid = false;
+            return;
+        }
+        if (info.isSymbolicLink()) {
+            if (state.kind !== 'symlink' || (info.mode & 0o777) !== state.mode) {
+                valid = false;
+                return;
+            }
+            let target;
+            try {
+                target = await readlink(absolute);
+            }
+            catch (error) {
+                if (signal.aborted)
+                    throw error;
+                valid = false;
+                return;
+            }
+            const bytes = Buffer.from(target, 'utf8');
+            digestMetrics.filesVerified += 1;
+            digestMetrics.bytesVerified += bytes.length;
+            if (!bytes.equals(state.content))
+                valid = false;
+            return;
+        }
+        if (!info.isFile() || state.kind !== 'file' || (info.mode & 0o777) !== state.mode) {
+            valid = false;
+            return;
+        }
+        const preloaded = preloadedEntryOf(preloadedEntries, path);
+        if (preloaded !== undefined) {
+            const proven = verifyPreloadedContent(preloaded, state);
+            if (proven !== undefined) {
+                if (!proven)
+                    valid = false;
+                return;
+            }
+        }
+        let buffer;
+        try {
+            buffer = await readFile(absolute, { signal });
+        }
+        catch (error) {
+            if (signal.aborted)
+                throw error;
+            valid = false;
+            return;
+        }
+        digestMetrics.filesVerified += 1;
+        digestMetrics.bytesVerified += buffer.length;
+        if (state.content !== undefined) {
+            if (!buffer.equals(state.content))
+                valid = false;
+            return;
+        }
+        if (state.sha256 === undefined) {
+            valid = false;
+            return;
+        }
+        digestMetrics.bytesHashed += buffer.length;
+        if (sha256Hex(buffer) !== state.sha256)
+            valid = false;
+    });
+    if (!valid)
+        return false;
+    await forEachLimited([...entry.untracked.entries()], DIGEST_CONCURRENCY, async ([path, state]) => {
+        if (!valid)
+            return;
+        throwIfAbortedSignal(signal);
+        const absolute = resolveInside(root, path);
+        if (absolute === undefined) {
+            valid = false;
+            return;
+        }
+        const preloaded = preloadedEntryOf(preloadedEntries, path);
+        if (preloaded !== undefined) {
+            const proven = verifyPreloadedContent(preloaded, state);
+            if (proven !== undefined) {
+                if (!proven)
+                    valid = false;
+                return;
+            }
+        }
+        let buffer;
+        try {
+            buffer = await readFile(absolute, { signal });
+        }
+        catch (error) {
+            if (signal.aborted)
+                throw error;
+            valid = false;
+            return;
+        }
+        digestMetrics.filesVerified += 1;
+        digestMetrics.bytesVerified += buffer.length;
+        if (state.content !== undefined) {
+            if (!buffer.equals(state.content))
+                valid = false;
+            return;
+        }
+        if (state.sha256 === undefined) {
+            valid = false;
+            return;
+        }
+        digestMetrics.bytesHashed += buffer.length;
+        if (sha256Hex(buffer) !== state.sha256)
+            valid = false;
+    });
+    return valid;
+}
+function storeDigestEntry(entry) {
+    deleteDigestEntry(entry.key);
+    while (digestCache.size > 0 &&
+        (digestCache.size >= DIGEST_MAX_ENTRIES ||
+            digestRawBytes + entry.rawBytes > DIGEST_MAX_TOTAL_RAW_BYTES)) {
+        const oldest = digestCache.keys().next().value;
+        if (oldest === undefined)
+            break;
+        deleteDigestEntry(oldest);
+    }
+    digestCache.set(entry.key, entry);
+    digestRawBytes += entry.rawBytes;
+}
+function getDigestEntry(key) {
+    const entry = digestCache.get(key);
+    if (entry === undefined)
+        return undefined;
+    digestCache.delete(key);
+    digestCache.set(key, entry);
+    return entry;
+}
+/**
+ * Directories with no visible tracked/untracked entries still need a listing in
+ * the cache: a file created later inside an empty directory (for example `src`)
+ * must invalidate the digest instead of being invisible to warm validation.
+ */
+async function extraDirectoriesForDigest(root, signal) {
+    const extras = [];
+    let pending = [''];
+    while (pending.length > 0) {
+        const next = [];
+        for (const relativeDir of pending) {
+            if (signal !== undefined)
+                throwIfAbortedSignal(signal);
+            const absoluteDir = relativeDir === '' ? root : resolve(root, relativeDir);
+            let entries;
+            try {
+                entries = await readdir(absoluteDir, { withFileTypes: true, encoding: 'utf8' });
+            }
+            catch (error) {
+                if (signal?.aborted === true)
+                    throw error;
+                continue;
+            }
+            for (const entry of entries) {
+                if (!entry.isDirectory())
+                    continue;
+                const name = entry.name;
+                if (name.startsWith('.') || name === 'node_modules')
+                    continue;
+                const path = relativeDir === '' ? name : `${relativeDir}/${name}`;
+                if (ignoredForDigest(path))
+                    continue;
+                const absolute = resolve(root, path);
+                extras.push(absolute);
+                next.push(path);
+            }
+        }
+        pending = next;
+    }
+    return extras;
+}
+/**
+ * The canonical worktree content digest, computed once per verified input
+ * state. Verified file/dir state is cached per worktree identity and checked on
+ * every call: stat is never trusted as content proof, and the cache entry is
+ * captured before the Git walk so any later change forces a recompute.
+ */
+async function computeWorktreeDigest(root, cwd, runGit, signal, options) {
+    const preloadedEntries = options.preloadedEntries;
+    let headBytes;
+    try {
+        headBytes = await runGit(['rev-parse', 'HEAD'], cwd, signal);
+    }
+    catch (error) {
+        rethrowIfAborted(error, signal);
+        headBytes = undefined;
+    }
+    throwIfAbortedSignal(signal);
+    let cacheable = true;
+    const rawBudget = { remaining: DIGEST_MAX_ENTRY_RAW_BYTES };
+    const trackedStates = new Map();
+    const untrackedStates = new Map();
+    const untrackedBuffers = new Map();
+    let indexPath = '';
+    let indexDigest;
+    let excludePath = '';
+    let excludeDigest;
+    const directories = new Map();
+    try {
+        const indexRawPath = (await runGit(['rev-parse', '--git-path', 'index'], root, signal))
+            .toString('utf8')
+            .trim();
+        const excludeRawPath = (await runGit(['rev-parse', '--git-path', 'info/exclude'], root, signal))
+            .toString('utf8')
+            .trim();
+        if (indexRawPath === '' || excludeRawPath === '')
+            throw new Error('git paths unavailable');
+        indexPath = isAbsolute(indexRawPath) ? indexRawPath : resolve(root, indexRawPath);
+        excludePath = isAbsolute(excludeRawPath) ? excludeRawPath : resolve(root, excludeRawPath);
+        indexDigest = await fileDigestOf(indexPath, signal);
+        excludeDigest = await fileDigestOf(excludePath, signal);
+        if (indexDigest === undefined || excludeDigest === undefined) {
+            throw new Error('git state unreadable');
+        }
+        // A synthetic Git seam or incomplete repository without a real index/exclude
+        // file cannot prove cache freshness: compute the canonical digest fresh.
+        if (indexDigest === 'missing' || excludeDigest === 'missing')
+            cacheable = false;
+        throwIfAbortedSignal(signal);
+        const trackedRaw = (await runGit(['ls-files', '-z', '--cached'], root, signal)).toString('utf8');
+        const otherRaw = (await runGit(['ls-files', '-z', '--others', '--exclude-standard'], root, signal)).toString('utf8');
+        throwIfAbortedSignal(signal);
+        const trackedPaths = [...new Set(trackedRaw.split('\0').filter((path) => path !== ''))];
+        const untrackedCandidatePaths = [
+            ...new Set(otherRaw.split('\0').filter((path) => path !== '' && !ignoredForDigest(path))),
+        ];
+        const directorySet = new Set([root]);
+        for (const path of [...trackedPaths, ...untrackedCandidatePaths]) {
+            const absolute = resolve(root, path);
+            let current = dirname(absolute);
+            for (;;) {
+                if (current === root) {
+                    directorySet.add(root);
+                    break;
+                }
+                const rel = relative(root, current);
+                if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel))
+                    break;
+                directorySet.add(current);
+                const next = dirname(current);
+                if (next === current)
+                    break;
+                current = next;
+            }
+        }
+        const extras = await extraDirectoriesForDigest(root, signal);
+        for (const directory of extras)
+            directorySet.add(directory);
+        await forEachLimited(trackedPaths, DIGEST_CONCURRENCY, async (path) => {
+            throwIfAbortedSignal(signal);
+            if (!cacheable)
+                return;
+            const absolute = resolveInside(root, path);
+            if (absolute === undefined) {
+                cacheable = false;
+                return;
+            }
+            let info;
+            try {
+                info = await lstat(absolute);
+            }
+            catch (error) {
+                if (signal?.aborted === true)
+                    throw error;
+                if (isMissingPathError(error)) {
+                    trackedStates.set(path, { kind: 'missing' });
+                    return;
+                }
+                cacheable = false;
+                return;
+            }
+            if (info.isSymbolicLink()) {
+                let target;
+                try {
+                    target = await readlink(absolute);
+                }
+                catch (error) {
+                    if (signal?.aborted === true)
+                        throw error;
+                    cacheable = false;
+                    return;
+                }
+                const bytes = Buffer.from(target, 'utf8');
+                trackedStates.set(path, {
+                    kind: 'symlink',
+                    mode: info.mode & 0o777,
+                    content: bytes,
+                    size: bytes.length,
+                });
+                digestMetrics.filesScanned += 1;
+                return;
+            }
+            if (!info.isFile()) {
+                cacheable = false;
+                return;
+            }
+            const preloaded = preloadedEntryOf(preloadedEntries, path);
+            if (preloaded?.content !== undefined) {
+                const state = makeContentState(preloaded.content, rawBudget, (bytes) => {
+                    digestMetrics.bytesHashed += bytes;
+                });
+                trackedStates.set(path, { kind: 'file', mode: info.mode & 0o777, ...state });
+                return;
+            }
+            if (preloaded?.sha256 !== undefined) {
+                trackedStates.set(path, {
+                    kind: 'file',
+                    mode: info.mode & 0o777,
+                    sha256: preloaded.sha256,
+                    size: info.size,
+                });
+                return;
+            }
+            let buffer;
+            try {
+                buffer = await readFile(absolute, signal === undefined ? undefined : { signal });
+            }
+            catch (error) {
+                if (signal?.aborted === true)
+                    throw error;
+                cacheable = false;
+                return;
+            }
+            digestMetrics.filesScanned += 1;
+            const state = makeContentState(buffer, rawBudget, (bytes) => {
+                digestMetrics.bytesHashed += bytes;
+            });
+            trackedStates.set(path, { kind: 'file', mode: info.mode & 0o777, ...state });
+        });
+        await forEachLimited(untrackedCandidatePaths, DIGEST_CONCURRENCY, async (path) => {
+            throwIfAbortedSignal(signal);
+            if (!cacheable)
+                return;
+            const absolute = resolveInside(root, path);
+            if (absolute === undefined) {
+                cacheable = false;
+                return;
+            }
+            const preloaded = preloadedEntryOf(preloadedEntries, path);
+            if (preloaded?.content !== undefined) {
+                const state = makeContentState(preloaded.content, rawBudget, (bytes) => {
+                    digestMetrics.bytesHashed += bytes;
+                });
+                untrackedStates.set(path, state);
+                untrackedBuffers.set(path, preloaded.content);
+                return;
+            }
+            if (preloaded?.sha256 !== undefined) {
+                untrackedStates.set(path, { sha256: preloaded.sha256, size: 0 });
+                return;
+            }
+            let buffer;
+            try {
+                buffer = await readFile(absolute, signal === undefined ? undefined : { signal });
+            }
+            catch (error) {
+                if (signal?.aborted === true)
+                    throw error;
+                cacheable = false;
+                return;
+            }
+            digestMetrics.filesScanned += 1;
+            untrackedBuffers.set(path, buffer);
+            const state = makeContentState(buffer, rawBudget, (bytes) => {
+                digestMetrics.bytesHashed += bytes;
+            });
+            untrackedStates.set(path, state);
+        });
+        await forEachLimited([...directorySet], DIGEST_CONCURRENCY, async (directory) => {
+            throwIfAbortedSignal(signal);
+            if (!cacheable)
+                return;
+            try {
+                directories.set(directory, (await readdir(directory)).sort());
+            }
+            catch (error) {
+                if (signal?.aborted === true)
+                    throw error;
+                cacheable = false;
+            }
+        });
+    }
+    catch (error) {
+        if (signal?.aborted === true)
+            throw signal.reason ?? error;
+        cacheable = false;
+    }
+    throwIfAbortedSignal(signal);
+    let status;
+    if (options.preloadedStatus !== undefined) {
+        status = Buffer.isBuffer(options.preloadedStatus)
+            ? options.preloadedStatus
+            : Buffer.from(options.preloadedStatus, 'utf8');
+    }
+    else {
+        digestMetrics.statusCalls += 1;
+        try {
+            status = await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], cwd, signal);
+        }
+        catch (error) {
+            rethrowIfAborted(error, signal);
+            return undefined;
+        }
+    }
+    throwIfAbortedSignal(signal);
+    const entries = parseStatus(status);
+    const visible = entries.filter((entry) => !ignoredForDigest(entry.path));
+    const sorted = [...visible].sort((left, right) => left.path.localeCompare(right.path));
+    const untrackedContent = new Map();
+    const untrackedPaths = [
+        ...new Set(sorted.filter((entry) => entry.code === '??').map((entry) => entry.path)),
+    ];
+    await forEachLimited(untrackedPaths, DIGEST_CONCURRENCY, async (path) => {
+        throwIfAbortedSignal(signal);
+        const state = untrackedStates.get(path);
+        const buffered = untrackedBuffers.get(path);
+        if (buffered !== undefined) {
+            untrackedContent.set(path, buffered);
+            if (state?.sha256 === undefined)
+                digestMetrics.bytesHashed += buffered.length;
+            return;
+        }
+        try {
+            const buffer = await readFile(resolve(root, path), signal === undefined ? undefined : { signal });
+            untrackedContent.set(path, buffer);
+            if (cacheable && state === undefined) {
+                digestMetrics.filesScanned += 1;
+                const captured = makeContentState(buffer, rawBudget, (bytes) => {
+                    digestMetrics.bytesHashed += bytes;
+                });
+                untrackedStates.set(path, captured);
+                if (captured.content !== undefined)
+                    digestMetrics.bytesHashed += buffer.length;
+            }
+        }
+        catch (error) {
+            if (signal?.aborted === true)
+                throw error;
+            untrackedContent.set(path, '[unreadable]');
+            cacheable = false;
+        }
+    });
+    const parts = ['worktree-v1'];
+    for (const entry of sorted) {
+        parts.push(`${entry.code} ${entry.path}`);
+        if (entry.code === '??') {
+            parts.push(untrackedContent.get(entry.path) ?? '[unreadable]');
+        }
+    }
+    if (headBytes !== undefined)
+        parts.push(headBytes);
+    let diff;
+    try {
+        diff = await runGit(['diff', '--binary', 'HEAD'], cwd, signal);
+    }
+    catch (error) {
+        rethrowIfAborted(error, signal);
+        return undefined;
+    }
+    parts.push(diff);
+    const digest = hashParts(parts);
+    if (signal?.aborted !== true &&
+        cacheable &&
+        indexDigest !== undefined &&
+        excludeDigest !== undefined &&
+        indexDigest !== 'missing' &&
+        excludeDigest !== 'missing' &&
+        indexPath !== '' &&
+        excludePath !== '') {
+        storeDigestEntry({
+            key: cacheKeyOf(root, cwd),
+            root,
+            cwd,
+            digest,
+            headBytes,
+            indexPath,
+            indexDigest,
+            excludePath,
+            excludeDigest,
+            tracked: trackedStates,
+            untracked: untrackedStates,
+            directories,
+            rawBytes: DIGEST_MAX_ENTRY_RAW_BYTES - rawBudget.remaining,
+        });
+    }
+    return digest;
+}
+const digestFlights = new Map();
+const digestWalkChains = new Map();
+/** At most one full status/diff walk per worktree at a time. */
+async function withDigestWalk(worktree, work) {
+    const prior = digestWalkChains.get(worktree) ?? Promise.resolve();
+    const run = prior.then(work, work);
+    const tail = run.then(() => undefined, () => undefined);
+    digestWalkChains.set(worktree, tail);
+    try {
+        return await run;
+    }
+    finally {
+        void tail.then(() => {
+            if (digestWalkChains.get(worktree) === tail)
+                digestWalkChains.delete(worktree);
+        });
+    }
+}
+function joinDigestFlight(flight, signal) {
+    flight.active += 1;
+    let released = false;
+    const release = () => {
+        if (released)
+            return;
+        released = true;
+        flight.active -= 1;
+        if (flight.active === 0 && !flight.settled) {
+            flight.controller.abort(signal?.reason ?? new DOMException('The worktree digest was cancelled', 'AbortError'));
+        }
+    };
+    if (signal === undefined) {
+        return flight.promise.then((value) => {
+            release();
+            return value;
+        }, (error) => {
+            release();
+            throw error;
+        });
+    }
+    if (signal.aborted) {
+        release();
+        return Promise.reject(signal.reason ?? new DOMException('This operation was aborted', 'AbortError'));
+    }
+    return new Promise((resolvePromise, rejectPromise) => {
+        const onAbort = () => {
+            release();
+            rejectPromise(signal.reason ?? new DOMException('This operation was aborted', 'AbortError'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        flight.promise.then((value) => {
+            signal.removeEventListener('abort', onAbort);
+            if (released)
+                return;
+            release();
+            resolvePromise(value);
+        }, (error) => {
+            signal.removeEventListener('abort', onAbort);
+            if (released)
+                return;
+            release();
+            rejectPromise(error);
+        });
+    });
+}
 /**
  * The worktree content digest: tracked diffs plus untracked files, ignoring the
  * engine's own `.dsh` and `.tmp` state. Undefined when git cannot read the tree.
+ *
+ * Concurrent callers share one single-flight computation per worktree. Warm
+ * calls re-verify every cached file's content and directory listing instead of
+ * trusting stat data, then reuse the canonical digest without another full
+ * `git status`/`git diff` walk.
  */
-export async function worktreeDigest(cwd, runGit, signal) {
-    const root = await repositoryRoot(cwd, runGit, signal);
-    let status;
-    try {
-        status = await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], cwd, signal);
-    }
-    catch (error) {
-        rethrowIfAborted(error, signal);
-        return undefined;
-    }
-    const entries = parseStatus(status);
-    const visible = entries.filter((entry) => !ignoredForDigest(entry.path));
-    const parts = ['worktree-v1'];
-    for (const entry of visible.sort((left, right) => left.path.localeCompare(right.path))) {
-        parts.push(`${entry.code} ${entry.path}`);
-        if (entry.code === '??') {
-            try {
-                parts.push(await readFile(resolve(root, entry.path)));
-            }
-            catch {
-                parts.push('[unreadable]');
-            }
+export async function worktreeDigest(cwd, runGit, signal, options) {
+    throwIfAbortedSignal(signal);
+    const root = resolve(await repositoryRoot(cwd, runGit, signal));
+    throwIfAbortedSignal(signal);
+    const normalizedCwd = resolve(cwd);
+    const flightKey = cacheKeyOf(root, normalizedCwd);
+    const joinable = options === undefined ||
+        (options.preloadedStatus === undefined &&
+            options.preloadedEntries === undefined &&
+            options.refresh !== true);
+    if (joinable) {
+        const existing = digestFlights.get(flightKey);
+        if (existing !== undefined) {
+            digestMetrics.singleFlightJoins += 1;
+            return joinDigestFlight(existing, signal);
         }
     }
-    try {
-        // Include the committed tree identity: a clean checkout's status is empty,
-        // so two different revisions would otherwise hash identically.
-        parts.push(await runGit(['rev-parse', 'HEAD'], cwd, signal));
-    }
-    catch (error) {
-        rethrowIfAborted(error, signal);
-        // An unborn HEAD has no committed tree; the working status still identifies it.
-    }
-    try {
-        parts.push(await runGit(['diff', '--binary', 'HEAD'], cwd, signal));
-    }
-    catch (error) {
-        rethrowIfAborted(error, signal);
-        return undefined;
-    }
-    return hashParts(parts);
+    const controller = new AbortController();
+    const work = (async () => {
+        throwIfAbortedSignal(controller.signal);
+        const entry = options?.refresh === true ? undefined : getDigestEntry(flightKey);
+        if (entry !== undefined) {
+            let valid = false;
+            try {
+                valid = await validateDigestEntry(entry, runGit, controller.signal, options?.preloadedEntries);
+            }
+            catch (error) {
+                if (controller.signal.aborted)
+                    throw error;
+                valid = false;
+            }
+            if (valid) {
+                digestMetrics.cacheHits += 1;
+                return entry.digest;
+            }
+        }
+        if (options?.refresh === true)
+            deleteDigestEntry(flightKey);
+        digestMetrics.cacheMisses += 1;
+        digestMetrics.fullRecomputes += 1;
+        return withDigestWalk(root, () => computeWorktreeDigest(root, normalizedCwd, runGit, controller.signal, options ?? {}));
+    })();
+    const flight = {
+        promise: work,
+        controller,
+        active: 0,
+        settled: false,
+    };
+    const shared = work.then((value) => {
+        flight.settled = true;
+        if (digestFlights.get(flightKey) === flight)
+            digestFlights.delete(flightKey);
+        return value;
+    }, (error) => {
+        flight.settled = true;
+        if (digestFlights.get(flightKey) === flight)
+            digestFlights.delete(flightKey);
+        throw error;
+    });
+    flight.promise = shared;
+    void shared.catch(() => undefined);
+    if (joinable)
+        digestFlights.set(flightKey, flight);
+    return joinDigestFlight(flight, signal);
 }
 /** A commit id in either the SHA-1 or the SHA-256 object format. */
 export const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;

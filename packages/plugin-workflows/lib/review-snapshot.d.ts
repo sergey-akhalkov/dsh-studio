@@ -116,6 +116,23 @@ export declare function specInputs(changeDir: string): Promise<InputSignature>; 
  * repository's local exclude. A fresh project therefore never fails a review on
  * setup, and the owner can still move the rule into .gitignore.
  */
+export interface SnapshotCopyStats {
+    /** Files copied into frozen snapshot change directories. */
+    readonly filesCopied: number;
+    /** Directories created for frozen change inputs. */
+    readonly directoriesCreated: number;
+    readonly bytesCopied: number;
+    readonly copies: number;
+    readonly lastFilesCopied: number;
+    readonly lastDirectoriesCreated: number;
+    readonly lastBytesCopied: number;
+    readonly lastDurationMs: number;
+    readonly concurrency: number;
+}
+/** Cumulative manifest copy counters for the frozen snapshot change inputs. */
+export declare function snapshotCopyStats(): SnapshotCopyStats;
+/** Reset cumulative copy counters without touching active snapshots. */
+export declare function resetSnapshotCopyStats(): void;
 /**
  * Build the disposable review snapshot from the exact review input set. The
  * checkout lives at the stable path of `key` (the unit key; a run id also
