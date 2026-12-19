@@ -711,24 +711,27 @@ function getDigestEntry(key: string): CachedDigestEntry | undefined {
  * the cache: a file created later inside an empty directory (for example `src`)
  * must invalidate the digest instead of being invisible to warm validation.
  */
-async function extraDirectoriesForDigest(root: string, signal: AbortSignal): Promise<string[]> {
+async function extraDirectoriesForDigest(
+  root: string,
+  signal: AbortSignal | undefined,
+): Promise<string[]> {
   const extras: string[] = []
   let pending: string[] = ['']
   while (pending.length > 0) {
     const next: string[] = []
     for (const relativeDir of pending) {
-      throwIfAbortedSignal(signal)
+      if (signal !== undefined) throwIfAbortedSignal(signal)
       const absoluteDir = relativeDir === '' ? root : resolve(root, relativeDir)
-      let entries: Awaited<ReturnType<typeof readdir>>
+      let entries: Array<{ name: string; isDirectory: () => boolean }>
       try {
-        entries = await readdir(absoluteDir, { withFileTypes: true })
+        entries = await readdir(absoluteDir, { withFileTypes: true, encoding: 'utf8' })
       } catch (error) {
-        if (signal.aborted) throw error
+        if (signal?.aborted === true) throw error
         continue
       }
       for (const entry of entries) {
         if (!entry.isDirectory()) continue
-        const name = String(entry.name)
+        const name = entry.name
         if (name.startsWith('.') || name === 'node_modules') continue
         const path = relativeDir === '' ? name : `${relativeDir}/${name}`
         if (ignoredForDigest(path)) continue

@@ -2687,6 +2687,12 @@ export function apply(
       // Runtime intake is observational; a rejected compact event never fails a handler.
     }
   }
+  /** Monotonic external activity per session; handler events bump it, own dispatches do not. */
+  const externalActivityEpochs = new Map<string, number>()
+  const bumpExternalActivity = (sessionId: string): void => {
+    externalActivityEpochs.set(sessionId, (externalActivityEpochs.get(sessionId) ?? 0) + 1)
+  }
+  const recordedTurnStopPayloads = new WeakSet<object>()
   type ChangeLeadAssignment = Awaited<
     ReturnType<typeof executionService.resolveChangeLeadBySession>
   >
@@ -6418,6 +6424,7 @@ export function apply(
           beforeOperation = trace.begin(listenerBeforePhase('agent/pre-step'))
           const previousTurn = turns.get(sessionId)
           turns.set(sessionId, payload.turn)
+          bumpExternalActivity(sessionId)
           recoveredTurns.delete(sessionId)
           recoveredTurns.delete(sessionId)
           turnSteps.set(sessionId, payload.step)
@@ -7032,6 +7039,8 @@ export function apply(
 
   listen(() =>
     ctx.on('agent/turn-stopping', async (payload) => {
+      if (recordedTurnStopPayloads.has(payload)) return
+      recordedTurnStopPayloads.add(payload)
       const eventRequestedAt = journal.time()
       let workspace: string | undefined
       try {
@@ -7131,6 +7140,7 @@ export function apply(
         const session = agent.session
         workspace = workspaceFor(services, session)
         if (workspace === undefined) return
+        if (!ownedCalls.has(String(exec.callId))) bumpExternalActivity(String(session.id))
         const resultBaseline = implementationBaseline.get(String(session.id))
         if (resultBaseline?.pending !== undefined) resultBaseline.tainted = true
         const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments)
@@ -12185,6 +12195,10 @@ export function apply(
           return { kind: 'stopped' }
         }
         const admitted = await stampReviewReservation(run)
+        if (stoppedNow()) {
+          await withdrawFreshRun(admitted)
+          return { kind: 'stopped' }
+        }
         return {
           kind: 'started',
           run: admitted,
@@ -14013,6 +14027,12 @@ export function apply(
           callId: String(exec.callId),
         })
         if (writeDecision?.kind === 'deny') return { kind: 'deny', reason: writeDecision.reason }
+        if (ownedCalls.has(String(exec.callId))) {
+          // A host-dispatched run step is already authorized by its admitted run;
+          // its own command must not be re-gated as a fresh model trigger.
+          applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn)
+          return await next()
+        }
         const definitions = definitionsReady(workspace)
         if (definitions === undefined) {
           backgroundTask(workspace, 'definitions', async () => {
@@ -14183,9 +14203,10 @@ export function apply(
         }
         applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn)
         if (
-          storedAuth === undefined ||
-          definitionsReady(workspace) === undefined ||
-          !recoveriesSettled.has(workspace)
+          !statusRead &&
+          (storedAuth === undefined ||
+            definitionsReady(workspace) === undefined ||
+            !recoveriesSettled.has(workspace))
         ) {
           prepareHostState(workspace, sessionId)
         }
@@ -16599,6 +16620,12 @@ export function apply(
             dispatchMarkerDone(run.id)
             continue
           }
+          const runCancelled = (): boolean =>
+            stopped() ||
+            runGeneration(run.id) !== generation ||
+            endedRunIds.has(run.id) ||
+            disposalFenced.has(run.id) ||
+            endedSessionIds.has(run.session)
           const current = await advanceRun(
             workspace,
             run,
@@ -16611,6 +16638,7 @@ export function apply(
             generation,
             sessionGenerationAtRead,
             stopSignal,
+            runCancelled,
           )
           advanced.set(run.id, current)
           advancedGenerations.set(run.id, generation)
@@ -17270,36 +17298,12 @@ export function apply(
   }
   const preparedTurnCloses = new Map<string, PreparedTurnClose>()
   const preparingTurnCloses = new Map<string, string>()
+  const closeRequestGenerations = new Map<string, number>()
   const closeExternalRevision = (workspace: string, sessionId: string, turn: number): string => {
-    const calls = sessionToolCalls.get(sessionId) ?? []
-    const metrics = turnMetrics.get(sessionId)
-    const metricTurn = metrics?.turn === turn ? metrics : undefined
-    const ticked =
-      metricTurn === undefined
-        ? ''
-        : [...metricTurn.ticked]
-            .map(([change, ids]) => `${change}:${String(ids.size)}`)
-            .sort()
-            .join(',')
-    const assignments = [...(laneAssignments.get(sessionId) ?? [])]
-      .filter(([, lanes]) => lanes.size > 0)
-      .map(([change, lanes]) => `${change}:${String(lanes.size)}`)
-      .sort()
-      .join(',')
     return [
       sessionGeneration(sessionId),
-      calls.length,
-      calls.at(-1)?.seq ?? 0,
-      metrics?.turn ?? -1,
-      metrics?.toolCalls ?? 0,
-      metrics?.written ?? 0,
-      metrics?.workers ?? 0,
-      metrics?.lastWriteAt ?? 0,
-      metrics?.lastCheckAt ?? 0,
-      metricTurn?.lastAskOutcome ?? '',
-      ticked,
-      assignments,
-      sessionShellResults.get(sessionId)?.length ?? 0,
+      externalActivityEpochs.get(sessionId) ?? 0,
+      turn,
       turns.get(sessionId) ?? -1,
       turnSteps.get(sessionId) ?? -1,
       definitionLoadRevisions.get(workspace) ?? -1,
@@ -17351,10 +17355,36 @@ export function apply(
           if (workspace !== undefined) stopManagedExecution(workspace, sessionId)
         }
         if (stopSignal?.aborted === true) markTurnStopped()
-        else stopSignal?.addEventListener('abort', markTurnStopped, { once: true })
-        if (stopSignal?.aborted === true) return
+        else {
+          stopSignal?.addEventListener('abort', markTurnStopped, { once: true })
+        }
+        if (stopSignal?.aborted === true) {
+          if (workspace !== undefined) {
+            const generation = sessionGeneration(sessionId)
+            const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`
+            if (preparingTurnCloses.has(baseKey)) {
+              return {
+                reason: 'workflows state is being prepared; retry close',
+              } as unknown as undefined
+            }
+          }
+          return
+        }
         if (workspace === undefined) return
         const generation = sessionGeneration(sessionId)
+        const requestKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`
+        const requestGeneration = closeRequestGenerations.get(requestKey)
+        if (requestGeneration !== undefined && requestGeneration !== generation) {
+          // A retried close from an older session lifetime must not prepare or
+          // advance the recreated session's runs.
+          closeRequestGenerations.delete(requestKey)
+          return
+        }
+        closeRequestGenerations.set(requestKey, generation)
+        if (closeRequestGenerations.size > 1024) {
+          const oldest = closeRequestGenerations.keys().next().value
+          if (oldest !== undefined) closeRequestGenerations.delete(oldest)
+        }
         const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`
         const externalRevision = closeExternalRevision(workspace, sessionId, turn)
         const closeRecord = recordQueues.get(sessionId)
