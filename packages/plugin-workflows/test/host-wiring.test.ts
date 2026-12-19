@@ -1018,7 +1018,9 @@ function fakeHost(
     },
     inbox: {
       remove: (id: unknown) => {
-        removed.push(String(id))
+        if (steers.some((message) => (message as { id?: unknown }).id === id)) {
+          removed.push(String(id))
+        }
         return true
       },
     },
@@ -16251,6 +16253,8 @@ describe('engine-owned gates', () => {
           return { kind: 'continue' }
         },
       )
+      // Early-lane evaluation runs in the background after prepared-state cutover.
+      await new Promise((resolve) => setTimeout(resolve, 300))
       return nextCalls
     }
 
