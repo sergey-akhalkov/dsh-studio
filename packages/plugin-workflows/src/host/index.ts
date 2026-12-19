@@ -17484,14 +17484,12 @@ export function apply(
                 turnCancelled(sessionId, turn) ||
                 generation !== sessionGeneration(sessionId)
               if (stopped()) return
-              // The observer's close record creates an observational run this
-              // evaluation advances. Never wait unbounded on its queue: a held
-              // lock or pending observation must not deadlock the preparation.
+              // The observer's close record can create the integration run this
+              // evaluation must advance. This is the background evaluation, never
+              // a handler, so waiting for the preceding record cannot delay DSH;
+              // the record itself never waits for this evaluation.
               if (closeRecord !== undefined) {
-                await awaitBriefly(
-                  closeRecord.catch(() => undefined),
-                  500,
-                )
+                await closeRecord.catch(() => undefined)
                 if (stopped()) return
               }
               const collected: string[] = []
