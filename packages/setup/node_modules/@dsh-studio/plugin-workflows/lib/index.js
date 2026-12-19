@@ -3195,6 +3195,21 @@ export function apply(ctx, config = {}, observers) {
                 clearTimeout(timer);
         }
     };
+    /** Owner-event writes still behind a contended execution lock, per session. */
+    const pendingOwnerEvents = new Map();
+    const trackOwnerEvent = (workspace, session, work) => {
+        const key = observationKey(workspace, session);
+        const pending = pendingOwnerEvents.get(key) ?? new Set();
+        pending.add(work);
+        pendingOwnerEvents.set(key, pending);
+        const clear = () => {
+            pending.delete(work);
+            if (pending.size === 0 && pendingOwnerEvents.get(key) === pending)
+                pendingOwnerEvents.delete(key);
+        };
+        void work.then(clear, clear);
+    };
+    const ownerEventsPending = (workspace, session) => (pendingOwnerEvents.get(observationKey(workspace, session))?.size ?? 0) > 0;
     const nextObservationSeq = (session) => {
         const next = observationSeq.get(session) ?? 0;
         observationSeq.set(session, next + 1);
@@ -5074,7 +5089,7 @@ export function apply(ctx, config = {}, observers) {
                                 const sequence = typeof event.seq === 'number' ? String(event.seq) : String(index);
                                 const eventId = direct ? `user:${sequence}` : `clarification:${sequence}`;
                                 const text = typeof data.text === 'string' ? data.text : contentText(data.content);
-                                await awaitBriefly(executionService
+                                const ownerWrite = executionService
                                     .recordOwnerEvent({
                                     eventId,
                                     sourceKind: direct ? 'direct_owner_event' : 'authenticated_clarification',
@@ -5085,7 +5100,9 @@ export function apply(ctx, config = {}, observers) {
                                     ...(text === undefined ? {} : { text }),
                                     ...(goalEpochValue === undefined ? {} : { goalEpoch: goalEpochValue }),
                                 })
-                                    .catch(() => undefined));
+                                    .catch(() => undefined);
+                                trackOwnerEvent(activeWorkspace, sessionId, ownerWrite);
+                                await awaitBriefly(ownerWrite);
                             }
                             if (latestGoalChange !== undefined &&
                                 executionGoalMilestoneSeen.get(sessionId) !== latestGoalChange) {
@@ -11079,6 +11096,12 @@ export function apply(ctx, config = {}, observers) {
                     }
                     if (!statusRead)
                         await recoverIfNeeded(workspace);
+                    if (ownerEventsPending(workspace, sessionId)) {
+                        return {
+                            kind: 'deny',
+                            reason: 'workflows is still saving the preceding owner event; retry the archive after it settles',
+                        };
+                    }
                     await awaitObservations(workspace, sessionId);
                     let archiveAuth = auth;
                     if (archiveAuth === undefined) {
@@ -11114,6 +11137,12 @@ export function apply(ctx, config = {}, observers) {
                     }
                 }
                 if (parseMergeCommand(command, { base: 'main' }) !== undefined) {
+                    if (ownerEventsPending(workspace, sessionId)) {
+                        return {
+                            kind: 'deny',
+                            reason: 'workflows is still saving the preceding owner event; retry the merge after it settles',
+                        };
+                    }
                     await awaitObservations(workspace, sessionId);
                 }
                 const managedMerge = await managedMergeDecision(workspace, command);
@@ -11164,8 +11193,15 @@ export function apply(ctx, config = {}, observers) {
                 }
                 return undefined;
             })();
-            if (exec.name === 'update_goal')
+            if (exec.name === 'update_goal') {
+                if (ownerEventsPending(workspace, sessionId)) {
+                    return {
+                        kind: 'deny',
+                        reason: 'workflows is still saving the preceding owner event; retry goal completion after it settles',
+                    };
+                }
                 await awaitObservations(workspace, sessionId);
+            }
             const goalRefusal = await goalCompletionRefusal({
                 workspace,
                 definitions,

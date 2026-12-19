@@ -4125,6 +4125,22 @@ export function apply(
       if (timer !== undefined) clearTimeout(timer)
     }
   }
+  /** Owner-event writes still behind a contended execution lock, per session. */
+  const pendingOwnerEvents = new Map<string, Set<Promise<unknown>>>()
+  const trackOwnerEvent = (workspace: string, session: string, work: Promise<unknown>): void => {
+    const key = observationKey(workspace, session)
+    const pending = pendingOwnerEvents.get(key) ?? new Set<Promise<unknown>>()
+    pending.add(work)
+    pendingOwnerEvents.set(key, pending)
+    const clear = (): void => {
+      pending.delete(work)
+      if (pending.size === 0 && pendingOwnerEvents.get(key) === pending)
+        pendingOwnerEvents.delete(key)
+    }
+    void work.then(clear, clear)
+  }
+  const ownerEventsPending = (workspace: string, session: string): boolean =>
+    (pendingOwnerEvents.get(observationKey(workspace, session))?.size ?? 0) > 0
   const nextObservationSeq = (session: string): number => {
     const next = observationSeq.get(session) ?? 0
     observationSeq.set(session, next + 1)
@@ -6318,20 +6334,20 @@ export function apply(
                   const sequence = typeof event.seq === 'number' ? String(event.seq) : String(index)
                   const eventId = direct ? `user:${sequence}` : `clarification:${sequence}`
                   const text = typeof data.text === 'string' ? data.text : contentText(data.content)
-                  await awaitBriefly(
-                    executionService
-                      .recordOwnerEvent({
-                        eventId,
-                        sourceKind: direct ? 'direct_owner_event' : 'authenticated_clarification',
-                        rootSessionId: sessionId,
-                        originTurn: payload.turn,
-                        workspaceId: activeWorkspace,
-                        repositoryId: activeWorkspace,
-                        ...(text === undefined ? {} : { text }),
-                        ...(goalEpochValue === undefined ? {} : { goalEpoch: goalEpochValue }),
-                      })
-                      .catch(() => undefined),
-                  )
+                  const ownerWrite = executionService
+                    .recordOwnerEvent({
+                      eventId,
+                      sourceKind: direct ? 'direct_owner_event' : 'authenticated_clarification',
+                      rootSessionId: sessionId,
+                      originTurn: payload.turn,
+                      workspaceId: activeWorkspace,
+                      repositoryId: activeWorkspace,
+                      ...(text === undefined ? {} : { text }),
+                      ...(goalEpochValue === undefined ? {} : { goalEpoch: goalEpochValue }),
+                    })
+                    .catch(() => undefined)
+                  trackOwnerEvent(activeWorkspace, sessionId, ownerWrite)
+                  await awaitBriefly(ownerWrite)
                 }
                 if (
                   latestGoalChange !== undefined &&
@@ -13390,6 +13406,13 @@ export function apply(
               }
             }
             if (!statusRead) await recoverIfNeeded(workspace)
+            if (ownerEventsPending(workspace, sessionId)) {
+              return {
+                kind: 'deny',
+                reason:
+                  'workflows is still saving the preceding owner event; retry the archive after it settles',
+              }
+            }
             await awaitObservations(workspace, sessionId)
             let archiveAuth = auth
             if (archiveAuth === undefined) {
@@ -13426,6 +13449,13 @@ export function apply(
             }
           }
           if (parseMergeCommand(command, { base: 'main' }) !== undefined) {
+            if (ownerEventsPending(workspace, sessionId)) {
+              return {
+                kind: 'deny',
+                reason:
+                  'workflows is still saving the preceding owner event; retry the merge after it settles',
+              }
+            }
             await awaitObservations(workspace, sessionId)
           }
           const managedMerge = await managedMergeDecision(workspace, command)
@@ -13478,7 +13508,16 @@ export function apply(
           }
           return undefined
         })()
-        if (exec.name === 'update_goal') await awaitObservations(workspace, sessionId)
+        if (exec.name === 'update_goal') {
+          if (ownerEventsPending(workspace, sessionId)) {
+            return {
+              kind: 'deny',
+              reason:
+                'workflows is still saving the preceding owner event; retry goal completion after it settles',
+            }
+          }
+          await awaitObservations(workspace, sessionId)
+        }
         const goalRefusal = await goalCompletionRefusal({
           workspace,
           definitions,
