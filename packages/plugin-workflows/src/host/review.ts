@@ -2091,8 +2091,9 @@ async function settleFromRecord(
   // An ERROR that otherwise matches the step's record contract is provisional
   // turn-close evidence: only a PASS completes the step, so the close stays
   // allowed with the failure visible, approval and completion stay unavailable.
-  // A terminal ERROR has no automatic retry: it names the explicit fresh round.
-  // FINDINGS and a stale or foreign record stay blocked.
+  // A terminal ERROR has no automatic retry and no ordinary fresh-round
+  // remedy: only changed reviewed inputs or a direct owner-authorized exception
+  // makes another round eligible. FINDINGS and a stale or foreign record stay blocked.
   const errorContract =
     samePublication && record.verdict === 'ERROR' ? errorContractOf(declared) : undefined
   const provisional =
@@ -3523,6 +3524,8 @@ export async function publishReviewOutcome(
   }
   if (published.scope === 'task' && published.verdict === 'PASS') {
     // The committed approval is written first; a failed publish publishes no PASS.
+    // In an owner-authorized exceptional round the scheduler rolls partial
+    // approvals back and preserves the prior blocking record instead of ERROR.
     const writePortable =
       input.writePortable ??
       ((workspace: string, record: ReviewRecord) =>
