@@ -3180,7 +3180,7 @@ export function apply(ctx, config = {}, observers) {
      * if its file lock is busy, the write keeps going in the background and the
      * session never waits seconds for execution bookkeeping.
      */
-    const awaitBriefly = async (work, budgetMs = 25) => {
+    const awaitBriefly = async (work, budgetMs = 150) => {
         let timer;
         try {
             await Promise.race([
@@ -3197,19 +3197,27 @@ export function apply(ctx, config = {}, observers) {
     };
     /** Owner-event writes still behind a contended execution lock, per session. */
     const pendingOwnerEvents = new Map();
+    /** A write that failed under timeout poisons protected actions until retried. */
+    const poisonedOwnerEvents = new Set();
     const trackOwnerEvent = (workspace, session, work) => {
         const key = observationKey(workspace, session);
         const pending = pendingOwnerEvents.get(key) ?? new Set();
         pending.add(work);
         pendingOwnerEvents.set(key, pending);
-        const clear = () => {
+        const clear = (result) => {
+            const retryable = isRecord(result) && result.status === 'ignored' && result.retryable === true;
+            if (retryable)
+                poisonedOwnerEvents.add(key);
+            else if (isRecord(result))
+                poisonedOwnerEvents.delete(key);
             pending.delete(work);
             if (pending.size === 0 && pendingOwnerEvents.get(key) === pending)
                 pendingOwnerEvents.delete(key);
         };
-        void work.then(clear, clear);
+        void work.then(clear, () => clear(undefined));
     };
-    const ownerEventsPending = (workspace, session) => (pendingOwnerEvents.get(observationKey(workspace, session))?.size ?? 0) > 0;
+    const ownerEventsPending = (workspace, session) => poisonedOwnerEvents.has(observationKey(workspace, session)) ||
+        (pendingOwnerEvents.get(observationKey(workspace, session))?.size ?? 0) > 0;
     const nextObservationSeq = (session) => {
         const next = observationSeq.get(session) ?? 0;
         observationSeq.set(session, next + 1);
@@ -5100,7 +5108,11 @@ export function apply(ctx, config = {}, observers) {
                                     ...(text === undefined ? {} : { text }),
                                     ...(goalEpochValue === undefined ? {} : { goalEpoch: goalEpochValue }),
                                 })
-                                    .catch(() => undefined);
+                                    .catch(() => ({
+                                    status: 'ignored',
+                                    reason: 'the owner event write failed',
+                                    retryable: true,
+                                }));
                                 trackOwnerEvent(activeWorkspace, sessionId, ownerWrite);
                                 await awaitBriefly(ownerWrite);
                             }

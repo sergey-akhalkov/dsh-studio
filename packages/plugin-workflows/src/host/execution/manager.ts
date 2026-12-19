@@ -1945,7 +1945,7 @@ export class ContinuousExecutionManager implements ExecutionService {
       return result
     } catch (error) {
       if (error instanceof ManagerStateError) {
-        return { status: 'ignored', reason: error.message }
+        return { status: 'ignored', reason: error.message, retryable: true }
       }
       throw error
     }

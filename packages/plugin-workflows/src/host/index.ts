@@ -4112,7 +4112,7 @@ export function apply(
    * if its file lock is busy, the write keeps going in the background and the
    * session never waits seconds for execution bookkeeping.
    */
-  const awaitBriefly = async (work: Promise<unknown>, budgetMs = 25): Promise<void> => {
+  const awaitBriefly = async (work: Promise<unknown>, budgetMs = 150): Promise<void> => {
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       await Promise.race([
@@ -4127,19 +4127,25 @@ export function apply(
   }
   /** Owner-event writes still behind a contended execution lock, per session. */
   const pendingOwnerEvents = new Map<string, Set<Promise<unknown>>>()
+  /** A write that failed under timeout poisons protected actions until retried. */
+  const poisonedOwnerEvents = new Set<string>()
   const trackOwnerEvent = (workspace: string, session: string, work: Promise<unknown>): void => {
     const key = observationKey(workspace, session)
     const pending = pendingOwnerEvents.get(key) ?? new Set<Promise<unknown>>()
     pending.add(work)
     pendingOwnerEvents.set(key, pending)
-    const clear = (): void => {
+    const clear = (result: unknown): void => {
+      const retryable = isRecord(result) && result.status === 'ignored' && result.retryable === true
+      if (retryable) poisonedOwnerEvents.add(key)
+      else if (isRecord(result)) poisonedOwnerEvents.delete(key)
       pending.delete(work)
       if (pending.size === 0 && pendingOwnerEvents.get(key) === pending)
         pendingOwnerEvents.delete(key)
     }
-    void work.then(clear, clear)
+    void work.then(clear, () => clear(undefined))
   }
   const ownerEventsPending = (workspace: string, session: string): boolean =>
+    poisonedOwnerEvents.has(observationKey(workspace, session)) ||
     (pendingOwnerEvents.get(observationKey(workspace, session))?.size ?? 0) > 0
   const nextObservationSeq = (session: string): number => {
     const next = observationSeq.get(session) ?? 0
@@ -6345,7 +6351,11 @@ export function apply(
                       ...(text === undefined ? {} : { text }),
                       ...(goalEpochValue === undefined ? {} : { goalEpoch: goalEpochValue }),
                     })
-                    .catch(() => undefined)
+                    .catch(() => ({
+                      status: 'ignored' as const,
+                      reason: 'the owner event write failed',
+                      retryable: true,
+                    }))
                   trackOwnerEvent(activeWorkspace, sessionId, ownerWrite)
                   await awaitBriefly(ownerWrite)
                 }
