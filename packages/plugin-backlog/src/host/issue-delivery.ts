@@ -765,6 +765,10 @@ export interface SharedDecisionInput {
   readonly event: string
   readonly session: IssueSessionApi
   readonly promptForIssue: (binding: IssueBinding) => string
+  /** Explicit covered issues; without it every issue bound to the change receives it. */
+  readonly issues?: readonly number[]
+  /** The session that already handled the decision, when it must not receive the outcome again. */
+  readonly excludeSessionId?: string
   readonly now?: () => number
   readonly signal?: AbortSignal
 }
@@ -785,13 +789,16 @@ export async function deliverSharedDecision(input: SharedDecisionInput): Promise
   const bindings = (await listIssueBindings(input.root))
     .filter(
       (binding) =>
-        binding.change === input.change &&
+        (input.issues === undefined
+          ? binding.change === input.change
+          : input.issues.includes(binding.issue)) &&
         binding.repository === input.repository &&
-        binding.status !== 'suspended',
+        binding.status !== 'suspended' &&
+        (input.excludeSessionId === undefined || binding.sessionId !== input.excludeSessionId),
     )
     .sort((left, right) => left.issue - right.issue)
   if (bindings.length === 0) {
-    throw new Error(`backlog: no issue bindings participate in shared change "${input.change}"`)
+    return []
   }
   const results: Array<{
     readonly issue: number

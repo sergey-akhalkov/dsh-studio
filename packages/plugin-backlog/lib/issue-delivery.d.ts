@@ -177,6 +177,10 @@ export interface SharedDecisionInput {
     readonly event: string;
     readonly session: IssueSessionApi;
     readonly promptForIssue: (binding: IssueBinding) => string;
+    /** Explicit covered issues; without it every issue bound to the change receives it. */
+    readonly issues?: readonly number[];
+    /** The session that already handled the decision, when it must not receive the outcome again. */
+    readonly excludeSessionId?: string;
     readonly now?: () => number;
     readonly signal?: AbortSignal;
 }

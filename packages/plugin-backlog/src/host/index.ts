@@ -700,6 +700,8 @@ export function apply(ctx: Context): void {
       git: defaultCommandRunner,
       openspec: defaultCommandRunner,
       token,
+      sessions,
+      callerSessionId: callerSessionIdOf,
       reviews: () => {
         try {
           return ctx.get('workflowsReviewStatus') as ReviewStatusApi | undefined
@@ -718,6 +720,8 @@ export function apply(ctx: Context): void {
       reviews,
       mergeGate,
       receipts,
+      sessions,
+      callerSessionId: callerSessionIdOf,
       readConfig,
       now: () => Date.now(),
     }),

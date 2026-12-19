@@ -2833,6 +2833,101 @@ describe('monitor reconciliation and protection', () => {
     expect((await readIssueBinding(current.root, 8))?.coordinator).toBe('session-7')
   })
 
+  it('delivers a confirmed shared-change reply outcome to the other participating session', async () => {
+    const remark = outstandingRemarks(
+      entry({
+        comments: [
+          {
+            id: 911,
+            login: 'owner',
+            createdAt: '2026-01-01T02:00:00.000Z',
+            body: 'shared change remark',
+          },
+        ],
+      }),
+      IDENTITY,
+    )[0]
+    if (remark === undefined) throw new Error('missing remark')
+    const current = await harness({
+      body: 'Refs #7\nRefs #8\n',
+      comments: [
+        {
+          id: 911,
+          user: { login: 'owner' },
+          created_at: '2026-01-01T02:00:00.000Z',
+          body: 'shared change remark',
+        },
+        {
+          id: 912,
+          in_reply_to_id: 911,
+          user: { login: IDENTITY.appLogin },
+          created_at: '2026-01-01T02:05:00.000Z',
+          body: `Adjusted the shared plan.\n\n${replyMarker(remark)}`,
+        },
+      ],
+    })
+    const binding = (issue: number, sessionId: string) => ({
+      version: 1 as const,
+      repository: 'owner/repo',
+      issue,
+      checkout: current.root,
+      taskId: `task-${String(issue)}`,
+      sessionId,
+      status: 'active' as const,
+      change: 'auth',
+      coordinator: 'session-7',
+      participation: 'label-driven',
+      stageHistory: [],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    await writeIssueBinding(current.root, binding(7, 'session-7'))
+    await writeIssueBinding(current.root, binding(8, 'session-8'))
+    const prompts: Array<{ sessionId: string; text: string }> = []
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: current.git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+      sessions: () => ({
+        prompt: (request) => {
+          prompts.push({
+            sessionId: request.sessionId,
+            text: request.content[0]?.text ?? '',
+          })
+          return Promise.resolve({ accepted: true })
+        },
+      }),
+    })
+    await tool.execute({ action: 'scan' }, EXEC)
+    expect(prompts.map((entry) => entry.sessionId)).toEqual(['session-7'])
+    const confirmed = (await tool.execute({ action: 'confirm-reply', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      confirmed: string[]
+    }
+    expect(confirmed).toMatchObject({ ok: true, confirmed: ['comment:911'] })
+    expect(prompts.map((entry) => entry.sessionId)).toEqual(['session-7', 'session-8'])
+    expect(prompts[1]?.text).toContain('Adjusted the shared plan.')
+    expect((await readIssueBinding(current.root, 8))?.deliveries).toHaveLength(1)
+    const replay = (await tool.execute({ action: 'confirm-reply', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      confirmed: string[]
+    }
+    expect(replay).toMatchObject({ ok: true, confirmed: [] })
+    expect(prompts).toHaveLength(2)
+  })
+
   it('leaves readiness labels pending after a failed merge or unconfirmed merged plan on the target', async () => {
     const failed = await harness({
       headRefName: 'automation/change/auth',

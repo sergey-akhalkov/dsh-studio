@@ -568,6 +568,8 @@ export function apply(ctx) {
             git: defaultCommandRunner,
             openspec: defaultCommandRunner,
             token,
+            sessions,
+            callerSessionId: callerSessionIdOf,
             reviews: () => {
                 try {
                     return ctx.get('workflowsReviewStatus');
@@ -587,6 +589,8 @@ export function apply(ctx) {
             reviews,
             mergeGate,
             receipts,
+            sessions,
+            callerSessionId: callerSessionIdOf,
             readConfig,
             now: () => Date.now(),
         }),

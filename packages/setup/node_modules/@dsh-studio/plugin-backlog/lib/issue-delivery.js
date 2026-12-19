@@ -534,12 +534,15 @@ export async function completeExploreRequest(input) {
  */
 export async function deliverSharedDecision(input) {
     const bindings = (await listIssueBindings(input.root))
-        .filter((binding) => binding.change === input.change &&
+        .filter((binding) => (input.issues === undefined
+        ? binding.change === input.change
+        : input.issues.includes(binding.issue)) &&
         binding.repository === input.repository &&
-        binding.status !== 'suspended')
+        binding.status !== 'suspended' &&
+        (input.excludeSessionId === undefined || binding.sessionId !== input.excludeSessionId))
         .sort((left, right) => left.issue - right.issue);
     if (bindings.length === 0) {
-        throw new Error(`backlog: no issue bindings participate in shared change "${input.change}"`);
+        return [];
     }
     const results = [];
     for (const binding of bindings) {

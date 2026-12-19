@@ -6,6 +6,7 @@ import { DEFAULT_CLAIM_TTL_MS, renewClaim } from './claim.js';
 import { commandInvocation } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv, isAppAccount, isAppLogin } from './github.js';
+import { deliverSharedDecision } from './issue-delivery.js';
 import { CLOSING_KEYWORD, githubHttpsUrl, readIssueDiscussion, } from './proposal.js';
 import { attributedIssues, planReleaseWindow } from './release.js';
 import { appendJournalEntry, consumeReviewEvidence, listClaimRecords, listIssueBindings, readApproval, readClaimRecord, readIdentity, readJournal, readMonitorRecord, readPresentation, readTaskBinding, reconcileExpiration, stateDirectory, verifyCheckoutLock, writeJsonFile, writeMonitorRecord, } from './state.js';
@@ -5579,10 +5580,11 @@ export function buildImplementationTool(deps) {
                     ...(deps.now === undefined ? {} : { clock: deps.now }),
                     ...(signal === undefined ? {} : { signal }),
                 });
-                return openImplementationPullRequest({
+                const change = typeof args.change === 'string' ? args.change : '';
+                const opened = await openImplementationPullRequest({
                     root,
                     config,
-                    change: typeof args.change === 'string' ? args.change : '',
+                    change,
                     git: deps.git,
                     gh: deps.gh,
                     token: await token(),
@@ -5594,6 +5596,56 @@ export function buildImplementationTool(deps) {
                     ...(typeof args.body === 'string' ? { body: args.body } : {}),
                     ...(signal === undefined ? {} : { signal }),
                 });
+                const session = deps.sessions?.();
+                if (session === undefined)
+                    return opened;
+                let repository;
+                try {
+                    repository = await expectedRepository({
+                        config,
+                        root,
+                        git: deps.git,
+                        ...(signal === undefined ? {} : { signal }),
+                    });
+                }
+                catch (error) {
+                    return {
+                        ...opened,
+                        deliveryError: error instanceof Error ? error.message : String(error),
+                    };
+                }
+                try {
+                    const caller = deps.callerSessionId?.(exec);
+                    const delivered = await deliverSharedDecision({
+                        root,
+                        repository,
+                        change,
+                        issues: opened.issues,
+                        stage: 'implementation-result',
+                        event: `implementation-pull-request:${String(opened.number)}@${opened.head}`,
+                        session,
+                        promptForIssue: (binding) => `Implementation pull request #${String(opened.number)} (${opened.url}) was published for change "${change}", which covers issue #${String(binding.issue)}. The owner reviews the implementation on the pull request; wait for further requests.`,
+                        ...(caller === undefined ? {} : { excludeSessionId: caller }),
+                        ...(deps.now === undefined ? {} : { now: deps.now }),
+                        ...(signal === undefined ? {} : { signal }),
+                    });
+                    return delivered.length === 0
+                        ? opened
+                        : {
+                            ...opened,
+                            deliveries: delivered.map((entry) => ({
+                                issue: entry.issue,
+                                status: entry.result.status,
+                                repeated: entry.result.repeated,
+                            })),
+                        };
+                }
+                catch (error) {
+                    return {
+                        ...opened,
+                        deliveryError: error instanceof Error ? error.message : String(error),
+                    };
+                }
             }
             if (action === 'release') {
                 return planRelease({

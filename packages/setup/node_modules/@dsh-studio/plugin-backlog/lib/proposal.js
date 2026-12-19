@@ -4,7 +4,7 @@ import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
 import { jobById, readBacklogConfig, trackerBoundaryError } from './config.js';
 import { appTokenEnv, isAppAccount } from './github.js';
-import { assignSharedChange } from './issue-delivery.js';
+import { assignSharedChange, deliverSharedDecision, } from './issue-delivery.js';
 import { transitionIssueLabels } from './publisher.js';
 import { listIssueBindings, readCheckoutLock, readIdentity, readIssueBinding, readProposalRun, readSelection, readTaskBinding, updateIssueBinding, writeProposalRun, writeSelection, } from './state.js';
 /**
@@ -1499,11 +1499,13 @@ export function buildProposalTool(deps) {
             }
             const token = await deps.token(root, signal);
             const reviews = deps.reviews();
-            return openProposal({
+            const issues = stringArray(args.issues);
+            const name = typeof args.name === 'string' ? args.name : '';
+            const opened = await openProposal({
                 root,
                 config,
-                name: typeof args.name === 'string' ? args.name : '',
-                issues: stringArray(args.issues),
+                name,
+                issues,
                 title: typeof args.title === 'string' ? args.title : '',
                 ...(typeof args.body === 'string' ? { body: args.body } : {}),
                 gh: deps.gh,
@@ -1515,6 +1517,45 @@ export function buildProposalTool(deps) {
                 ...(deps.now === undefined ? {} : { now: deps.now }),
                 ...(signal === undefined ? {} : { signal }),
             });
+            const session = deps.sessions?.();
+            if (session === undefined)
+                return opened;
+            const repository = config.repository ?? (await repositoryFromOrigin(root, deps.git, signal));
+            if (repository === undefined)
+                return opened;
+            try {
+                const delivered = await deliverSharedDecision({
+                    root,
+                    repository,
+                    change: name,
+                    issues,
+                    stage: 'proposal-result',
+                    event: `proposal-pull-request:${String(opened.number)}@${opened.head}`,
+                    session,
+                    promptForIssue: (binding) => `Proposal pull request #${String(opened.number)} (${opened.url}) was published for change "${name}", which covers issue #${String(binding.issue)}. The owner reviews the plan on the pull request; wait for further requests.`,
+                    ...(deps.callerSessionId?.(exec) === undefined
+                        ? {}
+                        : { excludeSessionId: deps.callerSessionId?.(exec) }),
+                    ...(deps.now === undefined ? {} : { now: deps.now }),
+                    ...(signal === undefined ? {} : { signal }),
+                });
+                return delivered.length === 0
+                    ? opened
+                    : {
+                        ...opened,
+                        deliveries: delivered.map((entry) => ({
+                            issue: entry.issue,
+                            status: entry.result.status,
+                            repeated: entry.result.repeated,
+                        })),
+                    };
+            }
+            catch (error) {
+                return {
+                    ...opened,
+                    deliveryError: error instanceof Error ? error.message : String(error),
+                };
+            }
         },
     };
 }

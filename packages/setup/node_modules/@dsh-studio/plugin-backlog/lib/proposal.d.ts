@@ -1,6 +1,7 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
+import { type IssueSessionApi } from './issue-delivery.js';
 import { type IdentityRecord } from './state.js';
 /**
  * The proposal job: approved-only issue selection, change artifact creation on
@@ -188,6 +189,10 @@ export interface ProposalToolDeps {
     readonly openspec: CommandRunner;
     readonly token: (root: string, signal?: AbortSignal) => Promise<string>;
     readonly reviews: () => ReviewStatusApi | undefined;
+    /** Delivers the published result to bound persistent issue sessions. */
+    readonly sessions?: () => IssueSessionApi | undefined;
+    /** The calling Host session, so its own issue is not prompted twice. */
+    readonly callerSessionId?: (exec: ToolRunContext) => string | undefined;
     /** Registry reader used by the tool; tests replace it. */
     readonly readConfig?: (root: string) => BacklogConfig;
     readonly now?: () => number;
