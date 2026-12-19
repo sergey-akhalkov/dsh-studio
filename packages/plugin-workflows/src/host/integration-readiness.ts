@@ -21,6 +21,7 @@ import { readMergeState } from './merge-authorization.js'
 import { bindingAcceptsProvider, reviewerBinding, strictPortableApprovalError } from './parity.js'
 import { localRecordError } from './projection.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
+import { isTerminalReviewError } from './review.js'
 import type { ReviewLiveEntry, ReviewSettledEntry } from './review-status.js'
 import { numberedTasks } from './tasks.js'
 
@@ -517,8 +518,10 @@ export async function evaluateIntegrationReadiness(
     return incomplete(
       `the current task review settled ${firstSettled.verdict} for change "${change}"${firstSettled.failureClass === undefined ? '' : ` (${firstSettled.failureClass})`}`,
       firstSettled.verdict === 'FINDINGS'
-        ? `${FINDINGS_REPAIR_GUIDANCE}, then run the task review again before integration review`
-        : `retry the task review after resolving the failure before integration review`,
+        ? `${FINDINGS_REPAIR_GUIDANCE}; re-review the task unit after the reviewed inputs change, then recheck integration readiness`
+        : isTerminalReviewError(firstSettled.failureClass)
+          ? `an unchanged ordinary task review round is suppressed for terminal ${String(firstSettled.failureClass)}; change the reviewed inputs or obtain a direct owner-authorized exception, then recheck integration readiness`
+          : `fix the task review failure and retry under the existing bounded retry policy, then recheck integration readiness`,
     )
   }
   const spec = await specPassDigest(workspace, change)

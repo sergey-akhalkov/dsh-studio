@@ -372,6 +372,7 @@ import {
   reviewOwnedPaths,
   sectionCoverage,
   sectionRecordId,
+  sectionSelectable,
   sectionSelector,
   type TaskSection,
   taskLanes,
@@ -16300,13 +16301,54 @@ export function apply(
       throw new Error(`definition "${definition.id}" is not a review`)
     }
     const context: Record<string, unknown> = { name: change }
+    // Resolve an explicit task selector to its lane unit when the section has
+    // one checked task or already carries an authoritative section verdict;
+    // otherwise a multi-task section without a section verdict keeps the task
+    // as its own scoped unit.
+    const resolveTaskSelection = async (
+      plan: string,
+      task: { readonly id: string },
+    ): Promise<Record<string, unknown>> => {
+      const section = taskSections(plan).find(
+        (entry) =>
+          entry.title !== '' &&
+          sectionSelectable(plan, entry.key) &&
+          entry.tasks.some((candidate) => candidate.id === task.id),
+      )
+      if (section !== undefined) {
+        const soleChecked =
+          section.covered.length === 1 && section.covered[0]?.id === task.id
+        let hasSectionRecord = false
+        if (!soleChecked) {
+          const settled = await readSettledReviewRound({
+            workspace,
+            definition,
+            step,
+            change,
+            recordId: sectionRecordId(section.key),
+            covered: section.covered.map((entry) => entry.id),
+          }).catch(() => undefined)
+          hasSectionRecord = settled !== undefined
+        }
+        if (soleChecked || hasSectionRecord) {
+          const identity = {
+            name: change,
+            taskId: sectionRecordId(section.key),
+            section: section.key,
+            sectionTitle: section.title,
+            taskIds: section.covered.map((entry) => entry.id),
+          }
+          if (reviewContextWithinBound({ ...identity, explicitReview: true })) return identity
+        }
+      }
+      return { name: change, taskId: task.id }
+    }
     if (selection.task === undefined && selection.section === undefined) {
       if (step.review?.scope !== 'task') return context
       // Preserve the legacy next-checked-task selection: the first checked task
       // that still lacks its portable PASS, in plan order.
-      const checked = numberedTasks(await readTasksPlan(workspace, change)).filter(
-        (task) => task.checked,
-      )
+      const plan = await readTasksPlan(workspace, change)
+      const checked = numberedTasks(plan).filter((task) => task.checked)
       if (checked.length === 0) {
         throw new Error(
           `change "${change}" has no checked task; tick the completed task in tasks.md, then start its review`,
@@ -16318,8 +16360,7 @@ export function apply(
           `every checked task of change "${change}" already has a PASS; pass a task or section to re-review, or archive the change`,
         )
       }
-      context.taskId = next.id
-      return context
+      return await resolveTaskSelection(plan, next)
     }
     if (step.review?.scope !== 'task') {
       throw new Error(
@@ -16327,7 +16368,8 @@ export function apply(
       )
     }
     if (selection.task !== undefined) {
-      const tasks = numberedTasks(await readTasksPlan(workspace, change))
+      const plan = await readTasksPlan(workspace, change)
+      const tasks = numberedTasks(plan)
       const checked = tasks.filter((task) => task.checked)
       if (checked.length === 0) {
         throw new Error(
@@ -16351,8 +16393,7 @@ export function apply(
           `task "${task.number} ${task.text}" is not checked in change "${change}"; only checked tasks can be reviewed`,
         )
       }
-      context.taskId = task.id
-      return context
+      return await resolveTaskSelection(plan, task)
     }
     const section = resolveTaskSection(
       await readTasksPlan(workspace, change),
