@@ -5079,6 +5079,7 @@ export function apply(ctx, config = {}, observers) {
                         if (Array.isArray(events)) {
                             let eventTurn = 0;
                             let latestGoalChange;
+                            const ownerWrites = [];
                             for (const [index, event] of events.entries()) {
                                 if (!isRecord(event))
                                     continue;
@@ -5123,8 +5124,10 @@ export function apply(ctx, config = {}, observers) {
                                     retryable: true,
                                 }));
                                 trackOwnerEvent(activeWorkspace, sessionId, eventId, ownerWrite);
-                                await ownerWrite;
+                                ownerWrites.push(ownerWrite);
                             }
+                            if (ownerWrites.length > 0)
+                                await awaitBriefly(Promise.all(ownerWrites));
                             if (latestGoalChange !== undefined &&
                                 executionGoalMilestoneSeen.get(sessionId) !== latestGoalChange) {
                                 executionGoalMilestoneSeen.set(sessionId, latestGoalChange);

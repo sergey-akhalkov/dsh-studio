@@ -2106,7 +2106,7 @@ export class ContinuousExecutionManager {
                     await method.call(inner, id, kind, observedAt, attemptKey);
             }, {
                 afterPersist: (state) => this.assessMilestones(workspace, state, ids, observedAt ?? this.now()),
-            });
+            }, 150);
             this.notifyScheduler(workspace, schedulerEventKind(kind));
         }
         catch {
@@ -2138,7 +2138,7 @@ export class ContinuousExecutionManager {
                     await method.call(inner, id, kind, observedAt, attemptKey);
             }, {
                 afterPersist: (state) => this.assessMilestones(workspace, state, ids, observedAt ?? this.now()),
-            });
+            }, 150);
             this.notifyScheduler(workspace, schedulerEventKind(kind));
         }
         catch {
@@ -2890,7 +2890,7 @@ export class ContinuousExecutionManager {
                     ...(workerStartDeclarations === undefined ? {} : { workerStartDeclarations }),
                 };
                 return { state: next, changed: true, result: undefined };
-            });
+            }, 150);
         }
         catch {
             // Observation bookkeeping is best-effort and never blocks the tool call.

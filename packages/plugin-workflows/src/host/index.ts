@@ -6334,6 +6334,7 @@ export function apply(
               if (Array.isArray(events)) {
                 let eventTurn = 0
                 let latestGoalChange: string | undefined
+                const ownerWrites: Promise<unknown>[] = []
                 for (const [index, event] of events.entries()) {
                   if (!isRecord(event)) continue
                   const data = isRecord(event.data) ? event.data : undefined
@@ -6373,8 +6374,9 @@ export function apply(
                       retryable: true,
                     }))
                   trackOwnerEvent(activeWorkspace, sessionId, eventId, ownerWrite)
-                  await ownerWrite
+                  ownerWrites.push(ownerWrite)
                 }
+                if (ownerWrites.length > 0) await awaitBriefly(Promise.all(ownerWrites))
                 if (
                   latestGoalChange !== undefined &&
                   executionGoalMilestoneSeen.get(sessionId) !== latestGoalChange

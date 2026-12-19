@@ -2691,6 +2691,7 @@ export class ContinuousExecutionManager implements ExecutionService {
           afterPersist: (state) =>
             this.assessMilestones(workspace, state, ids, observedAt ?? this.now()),
         },
+        150,
       )
       this.notifyScheduler(workspace, schedulerEventKind(kind))
     } catch {
@@ -2732,6 +2733,7 @@ export class ContinuousExecutionManager implements ExecutionService {
           afterPersist: (state) =>
             this.assessMilestones(workspace, state, ids, observedAt ?? this.now()),
         },
+        150,
       )
       this.notifyScheduler(workspace, schedulerEventKind(kind))
     } catch {
@@ -3546,46 +3548,50 @@ export class ContinuousExecutionManager implements ExecutionService {
     const loaded = await this.readVerified(workspace)
     if (loaded.status !== 'ok') return
     try {
-      await this.mutateLocked(workspace, async (base) => {
-        const state = base as ManagerRegistryState
-        const key = `${sessionId}\u0000${callId}`
-        const existingSequence = state.observationSequences?.[key]
-        let changed = existingSequence !== sequence
-        const observationSequences = {
-          ...(state.observationSequences ?? {}),
-          [key]: sequence,
-        }
-        let workerStartDeclarations = state.workerStartDeclarations
-        if (input?.kind === 'worker_start' && input.arguments !== undefined) {
-          const tags = startTagsOf(input.arguments)
-          const tag = tags.length === 1 ? tags[0]?.text : undefined
-          const previousDeclaration = state.workerStartDeclarations?.[key]
-          if (
-            previousDeclaration === undefined ||
-            previousDeclaration.sequence !== sequence ||
-            previousDeclaration.tag !== tag
-          ) {
-            workerStartDeclarations = {
-              ...(state.workerStartDeclarations ?? {}),
-              [key]: {
-                sessionId,
-                callId,
-                sequence,
-                ...(tag === undefined ? {} : { tag }),
-                at: this.now(),
-              },
-            }
-            changed = true
+      await this.mutateLocked(
+        workspace,
+        async (base) => {
+          const state = base as ManagerRegistryState
+          const key = `${sessionId}\u0000${callId}`
+          const existingSequence = state.observationSequences?.[key]
+          let changed = existingSequence !== sequence
+          const observationSequences = {
+            ...(state.observationSequences ?? {}),
+            [key]: sequence,
           }
-        }
-        if (!changed) return { state: base, changed: false, result: undefined }
-        const next: ManagerRegistryState = {
-          ...base,
-          observationSequences,
-          ...(workerStartDeclarations === undefined ? {} : { workerStartDeclarations }),
-        }
-        return { state: next, changed: true, result: undefined }
-      })
+          let workerStartDeclarations = state.workerStartDeclarations
+          if (input?.kind === 'worker_start' && input.arguments !== undefined) {
+            const tags = startTagsOf(input.arguments)
+            const tag = tags.length === 1 ? tags[0]?.text : undefined
+            const previousDeclaration = state.workerStartDeclarations?.[key]
+            if (
+              previousDeclaration === undefined ||
+              previousDeclaration.sequence !== sequence ||
+              previousDeclaration.tag !== tag
+            ) {
+              workerStartDeclarations = {
+                ...(state.workerStartDeclarations ?? {}),
+                [key]: {
+                  sessionId,
+                  callId,
+                  sequence,
+                  ...(tag === undefined ? {} : { tag }),
+                  at: this.now(),
+                },
+              }
+              changed = true
+            }
+          }
+          if (!changed) return { state: base, changed: false, result: undefined }
+          const next: ManagerRegistryState = {
+            ...base,
+            observationSequences,
+            ...(workerStartDeclarations === undefined ? {} : { workerStartDeclarations }),
+          }
+          return { state: next, changed: true, result: undefined }
+        },
+        150,
+      )
     } catch {
       // Observation bookkeeping is best-effort and never blocks the tool call.
     }
