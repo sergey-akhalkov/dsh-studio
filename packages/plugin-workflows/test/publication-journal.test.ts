@@ -113,4 +113,25 @@ describe('pending publication journal', () => {
     await writeFile(join(root, PENDING_PUBLICATION_FILE), 'broken', 'utf8')
     expect(pendingRollbackBlocks(root, 'other').ok).toBe(false)
   })
+
+  it('serializes concurrent journal mutations without losing an entry', async () => {
+    const root = await workspace()
+    await Promise.all([
+      beginPendingPublication(root, {
+        change: 'auth',
+        runId: 'run-1',
+        paths: [{ path: activePath }],
+      }),
+      beginPendingPublication(root, {
+        change: 'other',
+        runId: 'run-2',
+        paths: [{ path: 'openspec/changes/other/reviews/0123456789abcdef.json' }],
+      }),
+    ])
+    const read = readPendingPublications(root)
+    expect(read.kind).toBe('ok')
+    if (read.kind === 'ok') {
+      expect(read.publications.map((entry) => entry.change).sort()).toEqual(['auth', 'other'])
+    }
+  })
 })

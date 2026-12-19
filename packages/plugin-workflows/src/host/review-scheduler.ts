@@ -3,12 +3,14 @@ import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   beginPendingPublication,
+  completePendingPublicationPath,
   type PendingPublication,
   priorApprovalBytes,
   readPendingPublications,
+  replacePendingPublications,
   rollbackPendingPublication,
   settlePendingPublication,
-  writePendingPublications,
+  withPendingPublicationJournalLock,
 } from '../shared/publication-journal.js'
 import { writeAtomic } from './approval-store.js'
 import { type Definition, reviewStoreOf } from './definitions.js'
@@ -698,104 +700,110 @@ export class ReviewScheduler {
     if (this.disposed) return
     const held = this.pendingRestores.get(key)
     if (held === undefined) return
-    await this.withApprovalLock(held.workspace, async () => {
-      const pending = this.pendingRestores.get(key)
-      if (pending === undefined || this.disposed) return
-      const target = await containedRecordTarget(pending.workspace, pending.path).catch(
-        () => undefined,
-      )
-      if (target === undefined) {
-        this.forgetPendingRestore(pending)
-        return
-      }
-      let current: string | undefined
-      try {
-        current = await readFile(target, 'utf8')
-      } catch (error) {
-        // Still unreadable is not absent: keep the rollback and its backup.
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-          this.schedulePendingRestore(key)
+    try {
+      await this.withApprovalLock(held.workspace, async () => {
+        const pending = this.pendingRestores.get(key)
+        if (pending === undefined || this.disposed) return
+        const target = await containedRecordTarget(pending.workspace, pending.path).catch(
+          () => undefined,
+        )
+        if (target === undefined) {
+          this.forgetPendingRestore(pending)
           return
         }
-        current = undefined
-      }
-      if (current !== undefined) {
-        let currentTime: string | undefined
+        let current: string | undefined
         try {
-          const parsed = JSON.parse(current) as { time?: unknown }
-          currentTime = typeof parsed.time === 'string' ? parsed.time : undefined
-        } catch {
-          // Unknown state is never ours to overwrite: keep waiting.
-          this.schedulePendingRestore(key)
+          current = await readFile(target, 'utf8')
+        } catch (error) {
+          // Still unreadable is not absent: keep the rollback and its backup.
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            this.schedulePendingRestore(key)
+            return
+          }
+          current = undefined
+        }
+        if (current !== undefined) {
+          let currentTime: string | undefined
+          try {
+            const parsed = JSON.parse(current) as { time?: unknown }
+            currentTime = typeof parsed.time === 'string' ? parsed.time : undefined
+          } catch {
+            // Unknown state is never ours to overwrite: keep waiting.
+            this.schedulePendingRestore(key)
+            return
+          }
+          // A successor's newer approval owns the path; the saved bytes are dead.
+          if (pending.approvalTime !== undefined && currentTime !== pending.approvalTime) {
+            this.forgetPendingRestore(pending)
+            await this.dropStagedRestore(pending)
+            return
+          }
+        }
+        if (pending.remove === true) {
+          // A held deletion retries only while the record still belongs to this
+          // attempt: a published terminal ERROR, a successor's PASS (same unit and
+          // even the same digest), or another run's record is never its to remove.
+          // The run id, not the digest, distinguishes two runs of one unit.
+          if (current !== undefined) {
+            try {
+              const parsed = JSON.parse(current) as {
+                time?: unknown
+                runId?: unknown
+                verdict?: unknown
+              }
+              if (parsed.verdict === 'ERROR') {
+                this.pendingRestores.delete(key)
+                return
+              }
+              if (pending.runId !== undefined && parsed.runId !== pending.runId) {
+                this.pendingRestores.delete(key)
+                return
+              }
+              if (pending.approvalTime !== undefined && parsed.time !== pending.approvalTime) {
+                this.forgetPendingRestore(pending)
+                return
+              }
+            } catch {
+              this.schedulePendingRestore(key)
+              return
+            }
+          }
+          try {
+            await unlink(target)
+            this.forgetPendingRestore(pending)
+          } catch {
+            this.schedulePendingRestore(key)
+          }
           return
         }
-        // A successor's newer approval owns the path; the saved bytes are dead.
-        if (pending.approvalTime !== undefined && currentTime !== pending.approvalTime) {
+        // The saved bytes belong to a fenced run: never resurrect its PASS. The
+        // set is process-local, so a reload keeps only the durable run's own
+        // completed-soft state to suppress the row.
+        const saved = pending.producingRunId ?? savedRunId(pending.content)
+        if (saved !== undefined && this.fencedRuns.has(saved)) {
+          // The failed attempt's approval must not survive its fenced predecessor.
+          if ((await unlink(target).catch(() => false)) === false) {
+            if ((await readFile(target, 'utf8').catch(() => undefined)) !== undefined) {
+              this.schedulePendingRestore(key)
+              return
+            }
+          }
           this.forgetPendingRestore(pending)
           await this.dropStagedRestore(pending)
           return
         }
-      }
-      if (pending.remove === true) {
-        // A held deletion retries only while the record still belongs to this
-        // attempt: a published terminal ERROR, a successor's PASS (same unit and
-        // even the same digest), or another run's record is never its to remove.
-        // The run id, not the digest, distinguishes two runs of one unit.
-        if (current !== undefined) {
-          try {
-            const parsed = JSON.parse(current) as {
-              time?: unknown
-              runId?: unknown
-              verdict?: unknown
-            }
-            if (parsed.verdict === 'ERROR') {
-              this.pendingRestores.delete(key)
-              return
-            }
-            if (pending.runId !== undefined && parsed.runId !== pending.runId) {
-              this.pendingRestores.delete(key)
-              return
-            }
-            if (pending.approvalTime !== undefined && parsed.time !== pending.approvalTime) {
-              this.forgetPendingRestore(pending)
-              return
-            }
-          } catch {
-            this.schedulePendingRestore(key)
-            return
-          }
-        }
-        try {
-          await unlink(target)
+        if (await this.restorePendingBytes(pending, target)) {
           this.forgetPendingRestore(pending)
-        } catch {
-          this.schedulePendingRestore(key)
+          await this.dropStagedRestore(pending)
+          return
         }
-        return
+        this.schedulePendingRestore(key)
+      })
+    } finally {
+      if (!this.disposed && !this.pendingRestores.has(key)) {
+        await completePendingPublicationPath(held.workspace, held.path).catch(() => undefined)
       }
-      // The saved bytes belong to a fenced run: never resurrect its PASS. The
-      // set is process-local, so a reload keeps only the durable run's own
-      // completed-soft state to suppress the row.
-      const saved = pending.producingRunId ?? savedRunId(pending.content)
-      if (saved !== undefined && this.fencedRuns.has(saved)) {
-        // The failed attempt's approval must not survive its fenced predecessor.
-        if ((await unlink(target).catch(() => false)) === false) {
-          if ((await readFile(target, 'utf8').catch(() => undefined)) !== undefined) {
-            this.schedulePendingRestore(key)
-            return
-          }
-        }
-        this.forgetPendingRestore(pending)
-        await this.dropStagedRestore(pending)
-        return
-      }
-      if (await this.restorePendingBytes(pending, target)) {
-        this.forgetPendingRestore(pending)
-        await this.dropStagedRestore(pending)
-        return
-      }
-      this.schedulePendingRestore(key)
-    })
+    }
   }
 
   /** Restore the saved bytes by rename, then by an atomic temp write. */
@@ -973,30 +981,33 @@ export class ReviewScheduler {
    */
   private async recoverPendingPublications(workspace: string): Promise<void> {
     if (this.recoveredPublications.has(workspace) || this.disposed) return
-    const read = readPendingPublications(workspace)
-    if (read.kind === 'none') {
-      this.recoveredPublications.add(workspace)
-      return
-    }
-    if (read.kind === 'malformed') return
-    this.recoveredPublications.add(workspace)
-    if (read.publications.length === 0) return
-    const remaining: PendingPublication[] = []
-    for (const publication of read.publications) {
-      if (publication.recordPath !== undefined) {
-        try {
-          const raw = await readFile(join(workspace, publication.recordPath), 'utf8')
-          const record = JSON.parse(raw) as { runId?: unknown; verdict?: unknown }
-          if (record.runId === publication.runId && record.verdict === 'PASS') continue
-        } catch {
-          // Not committed yet (or unreadable): rollback ownership rules decide.
-        }
+    await withPendingPublicationJournalLock(workspace, async () => {
+      if (this.recoveredPublications.has(workspace) || this.disposed) return
+      const read = readPendingPublications(workspace)
+      if (read.kind === 'none') {
+        this.recoveredPublications.add(workspace)
+        return
       }
-      const done = await rollbackPendingPublication(workspace, publication).catch(() => false)
-      if (!done) remaining.push(publication)
-    }
-    await writePendingPublications(workspace, remaining).catch(() => undefined)
-    if (remaining.length > 0) this.recoveredPublications.delete(workspace)
+      if (read.kind === 'malformed') return
+      this.recoveredPublications.add(workspace)
+      if (read.publications.length === 0) return
+      const remaining: PendingPublication[] = []
+      for (const publication of read.publications) {
+        if (publication.recordPath !== undefined) {
+          try {
+            const raw = await readFile(join(workspace, publication.recordPath), 'utf8')
+            const record = JSON.parse(raw) as { runId?: unknown; verdict?: unknown }
+            if (record.runId === publication.runId && record.verdict === 'PASS') continue
+          } catch {
+            // Not committed yet (or unreadable): rollback ownership rules decide.
+          }
+        }
+        const done = await rollbackPendingPublication(workspace, publication).catch(() => false)
+        if (!done) remaining.push(publication)
+      }
+      await replacePendingPublications(workspace, remaining).catch(() => undefined)
+      if (remaining.length > 0) this.recoveredPublications.delete(workspace)
+    })
   }
 
   private async discardFencedRecordUnlocked(
@@ -1714,13 +1725,10 @@ export class ReviewScheduler {
     // Any other verdict suppresses only while its applicable binding matches:
     // scopeDigest when recorded, otherwise the prepared reviewed digest.
     const matched =
-      recordScope !== undefined
-        ? request.prepared.scopeDigest === recordScope
-          ? effective
-          : undefined
-        : effective.digest === bindingDigest
-          ? effective
-          : undefined
+      (recordScope !== undefined && request.prepared.scopeDigest === recordScope) ||
+      effective.digest === bindingDigest
+        ? effective
+        : undefined
     if (matched === undefined) return undefined
     const disposition = reviewDisposition({ settled: matched })
     if (disposition === 'due') return undefined
@@ -1987,6 +1995,28 @@ export class ReviewScheduler {
   }
 
   /** The request stamped with the transport attempts this settlement used. */
+  /** Preserve the prior verdict when an exceptional attempt ends without one. */
+  private async completeJournalPaths(
+    workspace: string,
+    change: string,
+    runId: string,
+    journalPaths: readonly string[],
+  ): Promise<void> {
+    if (journalPaths.length === 0) {
+      await settlePendingPublication(workspace, change, runId).catch(() => undefined)
+      return
+    }
+    const pendingPaths = new Set(
+      [...this.pendingRestores.values()]
+        .filter((pending) => pending.workspace === workspace)
+        .map((pending) => pending.path),
+    )
+    for (const path of journalPaths) {
+      if (pendingPaths.has(path)) continue
+      await completePendingPublicationPath(workspace, path).catch(() => undefined)
+    }
+  }
+
   /** Preserve the prior verdict when an exceptional attempt ends without one. */
   private async settleExceptionalWithoutVerdict(
     entry: ScheduledEntry,
@@ -2267,6 +2297,7 @@ export class ReviewScheduler {
       finalOutcome.result.verdict === 'PASS' &&
       finalOutcome.record?.scope === 'task'
     let journaled = false
+    let journalPaths: string[] = []
     if (exceptional && finalOutcome.record !== undefined) {
       const record = finalOutcome.record
       const taskIds =
@@ -2275,6 +2306,11 @@ export class ReviewScheduler {
             ? []
             : [record.taskId]
           : (record.taskIds ?? [])
+      journalPaths = taskIds.map((taskId) => portableApprovalPath(entry.change, taskId))
+      const paths = journalPaths.map((path) => {
+        const prior = priorApprovalBytes(entry.workspace, path)
+        return prior === undefined ? { path } : { path, prior }
+      })
       try {
         await beginPendingPublication(entry.workspace, {
           change: entry.change,
@@ -2283,11 +2319,7 @@ export class ReviewScheduler {
           ...(finalOutcome.record.time === undefined
             ? {}
             : { approvalTime: finalOutcome.record.time }),
-          paths: taskIds.map((taskId) => {
-            const path = portableApprovalPath(entry.change, taskId)
-            const prior = priorApprovalBytes(entry.workspace, path)
-            return prior === undefined ? { path } : { path, prior }
-          }),
+          paths,
         })
         journaled = true
       } catch (error) {
@@ -2327,9 +2359,7 @@ export class ReviewScheduler {
           )
         }
         if (journaled) {
-          await settlePendingPublication(entry.workspace, entry.change, entry.run.id).catch(
-            () => undefined,
-          )
+          await this.completeJournalPaths(entry.workspace, entry.change, entry.run.id, journalPaths)
           journaled = false
         }
         if (exceptionalRound) this.host.releaseOwnerOverride?.(entry.run.id)
@@ -2383,9 +2413,7 @@ export class ReviewScheduler {
           result.approvalRestores ?? [],
         )
         if (journaled) {
-          await settlePendingPublication(entry.workspace, entry.change, entry.run.id).catch(
-            () => undefined,
-          )
+          await this.completeJournalPaths(entry.workspace, entry.change, entry.run.id, journalPaths)
           journaled = false
         }
         await this.queue.complete(entry, 'discarded')

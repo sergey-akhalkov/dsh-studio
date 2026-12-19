@@ -237,6 +237,29 @@ async function writeJournal(
   await rename(temporary, target)
 }
 
+const journalLocks = new Map<string, Promise<void>>()
+
+/** Serialize journal read-modify-write mutations for one workspace. */
+export async function withPendingPublicationJournalLock<T>(
+  workspace: string,
+  action: () => Promise<T>,
+): Promise<T> {
+  const previous = journalLocks.get(workspace) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const tail = previous.catch(() => undefined).then(() => gate)
+  journalLocks.set(workspace, tail)
+  await previous.catch(() => undefined)
+  try {
+    return await action()
+  } finally {
+    release()
+    if (journalLocks.get(workspace) === tail) journalLocks.delete(workspace)
+  }
+}
+
 /**
  * Persist durable rollback data for one unfinished exceptional publication
  * before its first portable approval write. A malformed existing journal is
@@ -246,16 +269,18 @@ export async function beginPendingPublication(
   workspace: string,
   publication: PendingPublication,
 ): Promise<void> {
-  const current = readPendingPublications(workspace)
-  if (current.kind === 'malformed') throw new Error(current.error)
-  const existing = current.kind === 'ok' ? current.publications : []
-  const publications = [
-    ...existing.filter(
-      (entry) => !(entry.change === publication.change && entry.runId === publication.runId),
-    ),
-    publication,
-  ]
-  await writeJournal(workspace, publications)
+  await withPendingPublicationJournalLock(workspace, async () => {
+    const current = readPendingPublications(workspace)
+    if (current.kind === 'malformed') throw new Error(current.error)
+    const existing = current.kind === 'ok' ? current.publications : []
+    const publications = [
+      ...existing.filter(
+        (entry) => !(entry.change === publication.change && entry.runId === publication.runId),
+      ),
+      publication,
+    ]
+    await writeJournal(workspace, publications)
+  })
 }
 
 /** Clear one publication's journal entry after its local verdict commit or rollback. */
@@ -264,21 +289,42 @@ export async function settlePendingPublication(
   change: string,
   runId: string,
 ): Promise<void> {
-  const current = readPendingPublications(workspace)
-  if (current.kind !== 'ok') return
-  const publications = current.publications.filter(
-    (entry) => !(entry.change === change && entry.runId === runId),
-  )
-  if (publications.length === current.publications.length) return
-  await writeJournal(workspace, publications)
+  await withPendingPublicationJournalLock(workspace, async () => {
+    const current = readPendingPublications(workspace)
+    if (current.kind !== 'ok') return
+    const publications = current.publications.filter(
+      (entry) => !(entry.change === change && entry.runId === runId),
+    )
+    if (publications.length === current.publications.length) return
+    await writeJournal(workspace, publications)
+  })
 }
 
-/** Replace the workspace journal atomically (removing it when empty). */
-export async function writePendingPublications(
+/** Replace the journal atomically; callers hold the publication journal lock. */
+export async function replacePendingPublications(
   workspace: string,
   publications: readonly PendingPublication[],
 ): Promise<void> {
   await writeJournal(workspace, publications)
+}
+
+/** Drop one approval path from pending rollback data after its rollback settles. */
+export async function completePendingPublicationPath(
+  workspace: string,
+  path: string,
+): Promise<void> {
+  await withPendingPublicationJournalLock(workspace, async () => {
+    const current = readPendingPublications(workspace)
+    if (current.kind !== 'ok') return
+    let changed = false
+    const publications = current.publications.flatMap((publication) => {
+      if (!publication.paths.some((entry) => entry.path === path)) return [publication]
+      changed = true
+      const paths = publication.paths.filter((entry) => entry.path !== path)
+      return paths.length === 0 ? [] : [{ ...publication, paths }]
+    })
+    if (changed) await writeJournal(workspace, publications)
+  })
 }
 
 /**

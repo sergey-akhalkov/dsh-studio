@@ -437,6 +437,47 @@ function archiveGateOf(ctx: Context): ArchiveGateService | undefined {
   }
 }
 
+/**
+ * Pending exceptional-publication rollback data is a workspace-local journal
+ * owned by the workflows plugin. The archive route must fail closed on it even
+ * when the engine service is absent; a missing journal blocks nothing, while
+ * malformed data or an entry for this change refuses the move.
+ */
+function pendingRollbackRefusal(workspace: string, change: string): string | undefined {
+  const journal = join(workspace, '.dsh', 'workflows', 'pending-publications.json')
+  let raw: string
+  try {
+    raw = readFileSync(journal, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    return 'pending exceptional-publication rollback data is unreadable'
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      Array.isArray(parsed) ||
+      (parsed as { v?: unknown }).v !== 1 ||
+      !Array.isArray((parsed as { publications?: unknown }).publications)
+    ) {
+      return 'pending exceptional-publication rollback data is malformed'
+    }
+    const pending = (parsed as { publications: unknown[] }).publications.some(
+      (entry) =>
+        typeof entry === 'object' &&
+        entry !== null &&
+        !Array.isArray(entry) &&
+        (entry as { change?: unknown }).change === change,
+    )
+    return pending
+      ? `an exceptional publication rollback is pending for change "${change}"`
+      : undefined
+  } catch {
+    return 'pending exceptional-publication rollback data is malformed'
+  }
+}
+
 /** The optional engine service that carries the review facts for active rows. */
 interface ReviewStatusService {
   summaries(
@@ -1380,6 +1421,12 @@ function registerRoutes(ctx: Context): void {
             error: boundedReason(
               `The change "${name}" is not complete (${String(change.completedTasks)}/${String(change.totalTasks)} tasks done); every task must be complete before it can be archived.`,
             ),
+          })
+        }
+        const pendingRefusal = pendingRollbackRefusal(workspace, name)
+        if (pendingRefusal !== undefined) {
+          return jsonResponse(409, {
+            error: boundedReason(`The archive of "${name}" is refused: ${pendingRefusal}.`),
           })
         }
         const gate = archiveGateOf(ctx)

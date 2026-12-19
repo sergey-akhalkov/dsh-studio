@@ -8720,7 +8720,13 @@ export function apply(
     // The verdict ends exactly the unit obligations it actually covers: a grown
     // or shrunk section or a moved digest keeps its own due row.
     const retained = dueReviewsByWorkspace.get(workspace) ?? []
-    const next = retained.filter((row) => !settledReviewCovers(entry, row))
+    // Keep a blocking settlement's row so a batch start can report its stored
+    // disposition; a PASS still ends the obligation. Due feeds filter settled
+    // rows through uncoveredDueReviews, so this retention never presents the
+    // unit as newly due.
+    const next = retained.filter(
+      (row) => !settledReviewCovers(entry, row) || entry.verdict !== 'PASS',
+    )
     if (next.length !== retained.length) {
       dueReviewsByWorkspace.set(workspace, next)
       persistDueReviews(workspace)
@@ -8822,6 +8828,7 @@ export function apply(
         grant.recordPath === settled.recordPath &&
         grant.digest === settled.digest &&
         grant.verdict === settled.verdict &&
+        grant.fingerprint === JSON.stringify(settled.record) &&
         grant.taskIds.length === covered.length &&
         grant.taskIds.every((id) => covered.includes(id)) &&
         (grant.taskId === undefined ||
@@ -9037,6 +9044,7 @@ export function apply(
     readonly recordPath: string
     readonly digest: string
     readonly verdict: string
+    readonly fingerprint: string
   }
   const ownerOverrideGrants = new Map<string, OwnerOverrideGrant>()
   /** Authorizations consumed at admission, revalidated before activation. */
@@ -10056,6 +10064,7 @@ export function apply(
               grant.recordPath === overrideSettlement.recordPath &&
               grant.digest === overrideSettlement.digest &&
               grant.verdict === overrideSettlement.verdict &&
+              grant.fingerprint === JSON.stringify(overrideSettlement.record) &&
               grant.taskIds.length === covered.length &&
               grant.taskIds.every((id) => covered.includes(id)) &&
               (grant.taskId === undefined || grant.taskId === recordId)
@@ -16146,6 +16155,7 @@ export function apply(
                 break
               }
               if (settled.verdict === 'PASS') continue
+              if (reviewDisposition({ settled }) === 'needs_repair') continue
               steer(`the close is refused: ${settledWholeScopeText(definition, name, settled)}`)
               delivery.spend()
               refusedThisClose = true
@@ -16230,6 +16240,7 @@ export function apply(
                     // The expanded task carries its own settlement, so its
                     // refusal names the verdict, digest, record, and retry.
                     const settlement = await settledUnitOf(name, taskUnit)
+                    if (settlement?.verdict === 'FINDINGS') continue
                     dueUnit =
                       settlement === undefined ? taskUnit : { ...taskUnit, settled: settlement }
                     break
@@ -16240,6 +16251,7 @@ export function apply(
                 if (entry.settled === undefined && !skippedDueUnits.has(dueUnitKey(name, entry))) {
                   continue
                 }
+                if (entry.settled?.verdict === 'FINDINGS') continue
                 if (liveUnitRuns(name, entry, taskOpenRuns, identity !== undefined).length === 0) {
                   dueUnit = entry
                   break
@@ -16907,6 +16919,7 @@ export function apply(
                 recordPath: blocking.recordPath,
                 digest: blocking.digest,
                 verdict: blocking.verdict,
+                fingerprint: JSON.stringify(blocking.record),
               })
               context = { ...context, ownerOverrideGrant: grantId }
             }

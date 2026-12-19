@@ -2618,6 +2618,20 @@ async function writeErrorRecord(
 ): Promise<ReviewRunResult> {
   const superseded = await supersededOutcome(input, now)
   if (superseded !== undefined) return superseded
+  if (typeof input.run.context.ownerOverrideGrant === 'string') {
+    // An exceptional owner-authorized round never replaces the prior blocking
+    // verdict with an ERROR record: the failure diagnostic stays on the run.
+    const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${error}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`
+    return {
+      run: setRunStatus(
+        settleStep(input.run, input.step.id, 'failed', { at: now, reason, failureClass }),
+        'failed',
+        now,
+        reason,
+      ),
+      error,
+    }
+  }
   const failed: ReviewRecord = {
     ...record,
     settledAt: new Date(now).toISOString(),
