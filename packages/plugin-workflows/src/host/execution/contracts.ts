@@ -66,6 +66,17 @@ export function resolveSessionReviewConfig(
       }
     }
   }
+  for (const field of ['enabled', 'activeIntervalMinutes'] as const) {
+    if (Object.hasOwn(record, field) && record[field] === null) {
+      return {
+        ok: false,
+        issue: {
+          field: `sessionReview.${field}`,
+          message: `workflows sessionReview.${field} must not be null`,
+        },
+      }
+    }
+  }
   const enabled = record.enabled ?? SESSION_REVIEW_DEFAULTS.enabled
   if (typeof enabled !== 'boolean') {
     return {

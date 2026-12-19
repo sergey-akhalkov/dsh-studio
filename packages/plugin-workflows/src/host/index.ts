@@ -97,7 +97,11 @@ import {
 import {
   ASSESSMENT_INTERVAL_LIMITS,
   CONTINUOUS_EXECUTION_DEFAULTS,
+  SESSION_REVIEW_DEFAULTS,
+  SESSION_REVIEW_INTERVAL_LIMITS,
   type ContinuousExecutionConfig,
+  type SessionReviewConfig,
+  resolveSessionReviewConfig,
 } from './execution/contracts.js'
 import { checkpointIdFor } from './execution/dispatch.js'
 import { createContinuousExecutionManager } from './execution/manager.js'
@@ -1853,6 +1857,8 @@ export interface WorkflowsConfig {
   readonly timeouts?: Readonly<Record<string, unknown>>
   /** Continuous execution settings; omitted fields take the documented defaults. */
   readonly continuousExecution?: Readonly<Partial<ContinuousExecutionConfig>>
+  /** Session Execution Review settings; omitted fields take the documented defaults. */
+  readonly sessionReview?: Readonly<Partial<SessionReviewConfig>>
 }
 
 /**
@@ -1957,6 +1963,15 @@ function continuousExecutionIssue(
   return resolved.ok ? undefined : { message: resolved.issue.message, field: resolved.issue.field }
 }
 
+/** Reject an invalid sessionReview block with its full field name. */
+function sessionReviewIssue(
+  raw: unknown,
+): { readonly message: string; readonly field: string } | undefined {
+  if (!isRecord(raw) || !Object.hasOwn(raw, 'sessionReview')) return undefined
+  const resolved = resolveSessionReviewConfig(raw.sessionReview)
+  return resolved.ok ? undefined : { message: resolved.issue.message, field: resolved.issue.field }
+}
+
 /** A schema integer bounded by the range the consumer enforces. */
 function boundedInteger(bounds: readonly [number, number]): ReturnType<typeof z.number> {
   return z.number().min(bounds[0]).max(bounds[1]).step(1)
@@ -2014,6 +2029,13 @@ const configSchema: ReturnType<typeof z.object> = z.object({
       ASSESSMENT_INTERVAL_LIMITS.max,
     ]).default(CONTINUOUS_EXECUTION_DEFAULTS.assessmentIntervalSeconds),
   }),
+  sessionReview: z.object({
+    enabled: z.boolean().default(SESSION_REVIEW_DEFAULTS.enabled),
+    activeIntervalMinutes: boundedInteger([
+      SESSION_REVIEW_INTERVAL_LIMITS.min,
+      SESSION_REVIEW_INTERVAL_LIMITS.max,
+    ]).default(SESSION_REVIEW_DEFAULTS.activeIntervalMinutes),
+  }),
 })
 
 /**
@@ -2031,6 +2053,8 @@ export const Config: ReturnType<typeof z.object> = new Proxy(configSchema, {
     if (issue !== undefined) throw new Error(issue.message)
     const continuous = continuousExecutionIssue(args[0])
     if (continuous !== undefined) throw new Error(continuous.message)
+    const sessionReview = sessionReviewIssue(args[0])
+    if (sessionReview !== undefined) throw new Error(sessionReview.message)
     return Reflect.apply(target, thisArg, args)
   },
   get(target, key, receiver) {
@@ -2045,6 +2069,12 @@ export const Config: ReturnType<typeof z.object> = new Proxy(configSchema, {
           if (continuous !== undefined) {
             return {
               issues: [{ message: continuous.message, path: continuous.field.split('.') }],
+            }
+          }
+          const sessionReview = sessionReviewIssue(value)
+          if (sessionReview !== undefined) {
+            return {
+              issues: [{ message: sessionReview.message, path: sessionReview.field.split('.') }],
             }
           }
           return (
@@ -2076,6 +2106,9 @@ export function apply(
   const resolvedContinuousExecution = resolveContinuousExecutionSettings(config.continuousExecution)
   if (!resolvedContinuousExecution.ok) throw new Error(resolvedContinuousExecution.issue.message)
   const continuousExecutionConfig = resolvedContinuousExecution.config
+  const resolvedSessionReview = resolveSessionReviewConfig(config.sessionReview)
+  if (!resolvedSessionReview.ok) throw new Error(resolvedSessionReview.issue.message)
+  const sessionReviewConfig = resolvedSessionReview.config
   const engineAllowIntent = config.allowIntent === true
   const maxRuns = config.maxRuns ?? DEFAULT_MAX_RUNS
   const checkpointApplicability = resolveCheckpointApplicability(config.checkpointApplicability)
@@ -2147,12 +2180,40 @@ export function apply(
   const executionRuntimeAdapter = {
     runtime: () => optionalService<SubagentRuntime>('subagents'),
     agent: (sessionId: string) => (ctx.get('agents') as AgentsService | undefined)?.get(sessionId),
+    deliverSessionReview: (input: {
+      readonly sessionId: string
+      readonly rootSessionId: string
+      readonly text: string
+      readonly reviewId: string
+      readonly kind: 'agent_steer'
+    }) => {
+      const agent = (ctx.get('agents') as AgentsService | undefined)?.get(input.sessionId)
+      if (agent === undefined) {
+        return { delivered: false, reason: 'the owning session is not active' }
+      }
+      if (agent.status !== 'running') {
+        return {
+          delivered: false,
+          reason: 'the owning session is not running; no steer was queued to wake it',
+        }
+      }
+      const message = {
+        id: randomUUID(),
+        role: 'user' as const,
+        content: [{ type: 'text' as const, text: input.text }],
+        source: { kind: 'workflows-session-review', reviewId: input.reviewId },
+      }
+      agent.steer(message as never)
+      return { delivered: true, messageId: message.id }
+    },
   }
   let leadContinuationAllowed:
     | ((workspace: string, rootSessionId: string) => Promise<boolean> | boolean)
     | undefined
   const executionService = createContinuousExecutionManager({
     config: continuousExecutionConfig,
+    sessionReview: sessionReviewConfig,
+    reviewers,
     resolver: executionScopeResolver,
     auth: () => HostAuth.load().catch(() => undefined),
     runtime: executionRuntimeAdapter,
@@ -6051,6 +6112,88 @@ export function apply(
           turnSteps.set(sessionId, payload.step)
           metricsFor(sessionId, payload.turn)
           const origin = session.header.origin === 'subagent' ? 'subagent' : 'root'
+          if (executionService.sessionReviewEnabled) {
+            try {
+              executionService.registerWorkspace(activeWorkspace)
+              if (origin === 'subagent') {
+                const parentSession =
+                  session.header.parentSession === undefined
+                    ? undefined
+                    : String(session.header.parentSession)
+                await executionService.observeSessionPrompt({
+                  workspaceId: activeWorkspace,
+                  repositoryId: activeWorkspace,
+                  sessionId,
+                  ...(parentSession === undefined
+                    ? {}
+                    : { parentSessionId: parentSession }),
+                  role: 'subagent',
+                  requestEventId: `subagent-step:${sessionId}`,
+                  observedAt: journal.time(),
+                })
+              } else {
+                const events = session.snapshotEvents() as unknown
+                if (Array.isArray(events)) {
+                  let eventTurn = 0
+                  for (const [index, event] of events.entries()) {
+                    if (!isRecord(event)) continue
+                    const data = isRecord(event.data) ? event.data : undefined
+                    if (event.type === 'turn/start') {
+                      if (typeof data?.turn === 'number') eventTurn = data.turn
+                      continue
+                    }
+                    if (event.type !== 'user/message' || data === undefined) continue
+                    const source = isRecord(data.source) ? data.source : undefined
+                    const direct = source?.kind === 'user'
+                    const clarification = source?.kind === 'user-question-reply'
+                    if (!direct && !clarification) continue
+                    const turn = typeof data.turn === 'number' ? data.turn : eventTurn
+                    if (turn !== payload.turn) continue
+                    const text = typeof data.text === 'string' ? data.text : contentText(data.content)
+                    if (text === undefined) continue
+                    let childDelegation: 'allowed' | 'forbidden' | undefined
+                    for (const holder of [
+                      payload.agent.options as unknown,
+                      session.header as unknown,
+                      session as unknown,
+                    ]) {
+                      if (
+                        isRecord(holder) &&
+                        (holder.childDelegation === 'allowed' ||
+                          holder.childDelegation === 'forbidden')
+                      ) {
+                        childDelegation = holder.childDelegation
+                        break
+                      }
+                    }
+                    const sequence = typeof event.seq === 'number' ? String(event.seq) : String(index)
+                    await executionService.observeSessionPrompt({
+                      workspaceId: activeWorkspace,
+                      repositoryId: activeWorkspace,
+                      sessionId,
+                      rootSessionId: sessionId,
+                      role: 'root',
+                      ownerRequest: text,
+                      requestEventId: `${direct ? 'user' : 'clarification'}:${sequence}`,
+                      ...(childDelegation === undefined
+                        ? {}
+                        : { childDelegation, delegationSource: 'session_policy' as const }),
+                      observedAt: journal.time(),
+                    })
+                  }
+                }
+              }
+              await executionService.recordSessionActivity({
+                workspaceId: activeWorkspace,
+                sessionId,
+                kind: 'pre_step',
+                observedAt: journal.time(),
+                progress: false,
+              })
+            } catch {
+              // Universal observation is contained and never breaks the turn.
+            }
+          }
           if (origin === 'root' && executionService.enabled) {
             try {
               executionService.registerWorkspace(activeWorkspace)
@@ -7165,6 +7308,26 @@ export function apply(
                 subagentRuntime === undefined
                   ? undefined
                   : capturedAssignmentIdForChild(subagentRuntime, String(info.id))
+              if (executionService.sessionReviewEnabled) {
+                void executionService
+                  .observeSessionPrompt({
+                    workspaceId: workspace,
+                    repositoryId: workspace,
+                    sessionId: String(info.id),
+                    parentSessionId: parent,
+                    role: 'subagent',
+                    requestEventId: `subagent:${String(info.runId)}`,
+                  })
+                  .then(() =>
+                    executionService.recordSessionActivity({
+                      workspaceId: workspace,
+                      sessionId: String(info.id),
+                      kind: 'subagent_start',
+                      observedAt: journal.time(),
+                    }),
+                  )
+                  .catch(() => undefined)
+              }
               void executionService
                 .observeRuntime(workspace, {
                   ...(assignmentId === undefined ? {} : { assignmentId }),
@@ -7280,6 +7443,11 @@ export function apply(
                     stopReason: describe((info as SubagentRunEndInfo).stopReason),
                   })
                   .then(async () => {
+                    if (executionService.sessionReviewEnabled) {
+                      await executionService
+                        .pauseExitedSubagentSession(endWorkspace, String(info.id))
+                        .catch(() => undefined)
+                    }
                     await executionService.recordSessionMilestone(
                       endWorkspace,
                       endParent,
