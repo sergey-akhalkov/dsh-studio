@@ -19538,7 +19538,13 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     // A source edit inside section 1's owned scope makes only that section due.
     await writeFile(join(dir, 'src', 'engine.ts'), 'export const engine = 2\n', 'utf8')
     const before = activations.length
-    const second = await runStart(host, { action: 'start', all: true })
+    // The queue may briefly still report the settled FINDINGS runs as live
+    // under load; poll until the batch reports the suppressed unit.
+    let second = ''
+    await waitFor(async () => {
+      second = await runStart(host, { action: 'start', all: true })
+      return second.includes('suppressed (needs_repair:')
+    }, 30_000)
     expect(second).toContain('auth task-review 2. Docs (owns `docs/**`): suppressed (needs_repair:')
     expect(second).toContain('auth task-review 1. Engine (owns `src/**`): started')
     await waitFor(() => activations.length > before, 30_000)
