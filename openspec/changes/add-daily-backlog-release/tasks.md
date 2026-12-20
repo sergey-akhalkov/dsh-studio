@@ -77,7 +77,7 @@
 ## 7. Integration verification
 
 - [x] 7.1 Validate the OpenSpec change and confirm the `daily-release` delta contains only added requirements with complete scenarios and no dependency on an unarchived main specification.
-- [ ] 7.2 Verify the integrated plugin against the completed `add-backlog-automation` contracts, including registry compatibility, checkout locking, GitHub App identity, and existing monitor behavior.
+- [x] 7.2 Verify the integrated plugin against the completed `add-backlog-automation` contracts, including registry compatibility, checkout locking, GitHub App identity, and existing monitor behavior.
 - [x] 7.3 Run the repository generation and build checks on the integrated revision and verify committed generated outputs match their sources without unrelated drift.
 - [ ] 7.4 Run one full `pnpm check` on the pinned integration revision with the configured worker pool, followed by `pnpm gen:check`, repository validation, review checks, composition validation, and installer validation. Verify every gate passes.
 - [x] 7.5 Run an isolated end-to-end acceptance using a throwaway Harness home and automation checkout. Verify installation remains inactive, explicit bootstrap creates one release task, and the read-only plan performs no publication.
