@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url'
 import { buildSync } from 'esbuild'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nodeIdOf } from '../src/client/graph.ts'
 
 /**
@@ -653,6 +653,77 @@ describe('Workflows session view interaction', () => {
     expect(runCalls).toBe(2)
     expect(renderText(tree)).toContain('OpenSpec change intake · workflow:run-a')
     expect(tracker.violations).toEqual([])
+  })
+
+  it('auto-refreshes while a workflow run is pending and stops once it settles', async () => {
+    vi.useFakeTimers()
+    try {
+      const runtime = createRuntime()
+      const module = runtime.load() as {
+        WorkflowsView?: (props: Record<string, unknown>) => unknown
+        PENDING_REFRESH_MS?: number
+        hasPendingRuns?: (runs: readonly Record<string, unknown>[]) => boolean
+      }
+      let runCalls = 0
+      let pending = true
+      const tracker = installFetch((url) => {
+        const overview = overviewResponse(url)
+        if (overview !== undefined) return overview
+        if (url.includes('/api/workflows/health')) return json(HEALTH)
+        if (url.includes('definition=')) return json({ runs: [] })
+        runCalls += 1
+        return json({
+          runs: [
+            {
+              ...run('workflow:run-live', NOW - 60_000),
+              status: pending ? 'running' : 'done',
+              endedAt: pending ? undefined : NOW,
+              lifecycle: pending ? 'running' : 'completed',
+            },
+          ],
+        })
+      })
+      const view = module.WorkflowsView
+      if (view === undefined) throw new Error('WorkflowsView is not exported')
+      const render = (): unknown => view({ sessionId: 'session-1', t: (key: string) => key })
+      const settle = async (): Promise<void> => {
+        runtime.commit(render)
+        for (let turn = 0; turn < 8; turn += 1) {
+          await vi.advanceTimersByTimeAsync(0)
+          runtime.commit(render)
+        }
+      }
+      await settle()
+      expect(runCalls).toBe(1)
+      expect(
+        module.hasPendingRuns?.([{ source: 'workflow', status: 'running', lifecycle: 'running' }]),
+      ).toBe(true)
+      expect(
+        module.hasPendingRuns?.([
+          { source: 'workflow', status: 'running', lifecycle: 'interrupted' },
+        ]),
+      ).toBe(false)
+      expect(
+        module.hasPendingRuns?.([
+          { source: 'checkpoint', status: 'running', lifecycle: 'running' },
+        ]),
+      ).toBe(false)
+      const interval = module.PENDING_REFRESH_MS ?? 4000
+      await vi.advanceTimersByTimeAsync(interval)
+      await settle()
+      expect(runCalls).toBe(2)
+      pending = false
+      await vi.advanceTimersByTimeAsync(interval)
+      await settle()
+      expect(runCalls).toBe(3)
+      await vi.advanceTimersByTimeAsync(interval)
+      await settle()
+      expect(runCalls).toBe(3)
+      expect(tracker.violations).toEqual([])
+    } finally {
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
   })
 
   it('keeps a run selected when a refresh pushes it out of the window, and returns to its row', async () => {

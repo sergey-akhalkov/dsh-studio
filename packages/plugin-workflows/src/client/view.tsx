@@ -39,6 +39,23 @@ import {
 import { MissingRunPage, RunDetailPage, RunLookupPage } from './run-detail.tsx'
 import { RunList, StatusLine } from './run-history.tsx'
 
+/** How often a pending Workflows view refreshes its status while visible. */
+export const PENDING_REFRESH_MS = 4000
+
+/**
+ * Whether any durable workflow or execution run is still in progress. Settled,
+ * interrupted, cancelled and checkpoint-only runs never trigger polling.
+ */
+export function hasPendingRuns(runs: readonly RunView[]): boolean {
+  return runs.some((run) => {
+    if (run.source !== 'workflow' && run.source !== 'execution') return false
+    if (run.lifecycle !== undefined) {
+      return run.lifecycle === 'running' || run.lifecycle === 'blocked'
+    }
+    return run.status === 'running'
+  })
+}
+
 /** Layout only; every colour and spacing value is a shipped token. */
 export const VIEW_CSS = `
 .dsh-wf { display: flex; flex-direction: column; gap: 12px; box-sizing: border-box; height: 100%; min-height: 0; padding: 12px; overflow: hidden; color: var(--dsw-alias-label-primary); }
@@ -418,6 +435,7 @@ export function WorkflowsLoaded(props: WorkflowsLoadedProps): ReactNode {
           run={selectedRun}
           t={t}
           {...(props.sessionId === undefined ? {} : { session: props.sessionId })}
+          {...(props.now === undefined ? {} : { now: props.now })}
           onBack={props.onBack ?? empty}
         />
       )
@@ -830,6 +848,23 @@ export function WorkflowsView(props: {
     document.addEventListener('visibilitychange', onVisible)
     return () => document.removeEventListener('visibilitychange', onVisible)
   }, [])
+
+  useEffect(() => {
+    if (state.phase !== 'ready' || state.refreshing === true || state.refreshError !== undefined) {
+      return
+    }
+    const runs = [
+      ...(state.loaded?.runs.items ?? []),
+      ...(definitionId === undefined ? [] : (workflow.runs?.items ?? [])),
+    ]
+    if (!hasPendingRuns(runs)) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    const timer = setTimeout(() => {
+      if (workflowRefreshing.current !== 0) return
+      loadRef.current('background')
+    }, PENDING_REFRESH_MS)
+    return () => clearTimeout(timer)
+  }, [state, workflow, definitionId])
 
   useLayoutEffect(() => {
     const target = detailReturn.current
