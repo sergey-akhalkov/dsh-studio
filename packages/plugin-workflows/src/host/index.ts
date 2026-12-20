@@ -13,7 +13,7 @@ import type {
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
 import { AdmissionLockError, acquireFileLock } from './admission-lock.js'
-import { adoptChange } from './adoption.js'
+import { adoptChange, verifyAdoptionEvidence } from './adoption.js'
 import { registerWorkflowRoutes } from './api.js'
 import { installDefinition, loadApprovedDefinitions } from './approval-store.js'
 import {
@@ -226,7 +226,7 @@ import {
   withVerifySettings,
 } from './parity.js'
 import { listenerAfterPhase, listenerBeforePhase, PhaseTrace } from './phases.js'
-import { registerActiveRunsContext } from './prompt.js'
+import { registerActiveRunsContext, renderActiveRunsContext } from './prompt.js'
 import { issueCompletionReceipt, listReceipts } from './receipts.js'
 import { definitionsRegistry, type WorkflowsDefinitionsService } from './registry.js'
 import {
@@ -1487,6 +1487,27 @@ async function workerVerifyEvidenceFor(
     },
     { workspace: context.workspace },
   )) as Awaited<ReturnType<typeof verifyEvidence>>
+}
+
+/** Adoption evidence verification on the heavy worker; only an unavailable worker falls back. */
+async function workerVerifyAdoptionFor(
+  heavy: HostHeavyTasks,
+  workspace: string,
+  change: string,
+): Promise<
+  { readonly ok: true; readonly digest: string } | { readonly ok: false; readonly reason: string }
+> {
+  try {
+    return (await heavy.run('adoption/verify', { workspace, change }, { workspace })) as
+      | {
+          readonly ok: true
+          readonly digest: string
+        }
+      | { readonly ok: false; readonly reason: string }
+  } catch (error) {
+    if (isHeavyFenceError(error)) throw error
+    return verifyAdoptionEvidence(workspace, change)
+  }
 }
 
 /** Fence/stop errors must propagate; only an unavailable worker falls back locally. */
@@ -3862,23 +3883,87 @@ export function apply(
   }
   /** The prompt's active runs per workspace, refreshed after every transition. */
   const promptRunsByWorkspace = new WorkspaceKeyedMap<WorkflowRun[]>()
+  /** Worker-rendered prompt text per workspace and session ('' is workspace-wide). */
+  const promptTextByWorkspace = new WorkspaceKeyedMap<Map<string, string>>()
+  const promptRenderGenerations = new Map<string, number>()
   const sessionWorkspaces = new Map<string, string>()
   let promptWorkspace: string | undefined
+  /** Prompt run listing through the worker index when available, else the direct reader. */
+  const loadPromptRuns = async (
+    workspace: string,
+    auth: HostAuth,
+  ): Promise<WorkflowRun[] | undefined> => {
+    try {
+      const result = await heavyTasks.run(
+        'verified-history/load',
+        { workspace, hmacKeyHex: auth.runtimeJournalKey().toString('hex') },
+        { workspace },
+      )
+      return result.runs as unknown as WorkflowRun[]
+    } catch (error) {
+      if (isHeavyFenceError(error)) return undefined
+      const listing = await listAuthenticatedRunsReporting(workspace, auth)
+      return listing.complete ? listing.runs : undefined
+    }
+  }
+  /** Render one listing's bounded prompt lines through the worker, per session and workspace-wide. */
+  const renderPromptTexts = async (
+    workspace: string,
+    runs: readonly WorkflowRun[],
+  ): Promise<Map<string, string>> => {
+    const sessions = new Set<string>([''])
+    for (const run of runs) {
+      if (typeof run.session === 'string' && run.session !== '') sessions.add(run.session)
+    }
+    const texts = new Map<string, string>()
+    for (const session of sessions) {
+      const selected = session === '' ? runs : runs.filter((run) => run.session === session)
+      const summaries = selected.map((run) => ({
+        id: run.id,
+        status: run.status,
+        definition: { id: run.definition.id },
+        steps: run.steps.map((step) => ({ id: step.id, state: step.state })),
+        ...(run.branchPath === undefined ? {} : { branchPath: run.branchPath }),
+        ...(run.nextStep === undefined ? {} : { nextStep: run.nextStep }),
+      }))
+      try {
+        const result = await heavyTasks.run(
+          'prompt/active-runs',
+          { runs: summaries },
+          { workspace },
+        )
+        texts.set(session, result.text)
+      } catch (error) {
+        if (isHeavyFenceError(error)) throw error
+        texts.set(session, renderActiveRunsContext(selected))
+      }
+    }
+    return texts
+  }
   const refreshPromptRuns = async (workspace: string): Promise<void> => {
     const auth = storedAuth
     if (auth === undefined) return
     try {
-      const listing = await listAuthenticatedRunsReporting(workspace, auth)
-      if (!listing.complete) return
-      const runs = listing.runs
-      promptRunsByWorkspace.set(
-        workspace,
-        runs.filter(
-          (run) =>
-            run.status === 'running' || run.status === 'blocked' || run.status === 'interrupted',
-        ),
+      const runs = await loadPromptRuns(workspace, auth)
+      if (runs === undefined) return
+      const active = runs.filter(
+        (run) =>
+          run.status === 'running' || run.status === 'blocked' || run.status === 'interrupted',
       )
+      promptRunsByWorkspace.set(workspace, active)
       promptWorkspace = workspace
+      const key = workspaceStoreKey(workspace)
+      const generation = (promptRenderGenerations.get(key) ?? 0) + 1
+      promptRenderGenerations.set(key, generation)
+      void runInBackground(workspace, 'prompt-render', async () => {
+        try {
+          const texts = await renderPromptTexts(workspace, active)
+          if (pluginDisposed || promptRenderGenerations.get(key) !== generation) return
+          promptTextByWorkspace.set(workspace, texts)
+        } catch (error) {
+          if (!isHeavyFenceError(error)) publishListenerError(workspace, error)
+        }
+      }).catch(() => undefined)
     } catch {
       // Keep the last good prompt when a refresh cannot read the store.
     }
@@ -3903,6 +3988,14 @@ export function apply(
     // Another session's run is viewable in the UI but is not this session's
     // obligation; an unknown scope keeps the workspace-scoped list.
     return session === undefined ? runs : runs.filter((run) => run.session === session)
+  }
+  /** Precomputed worker-rendered prompt text; undefined keeps the synchronous fallback. */
+  const preparedPromptText = (context?: { readonly scope?: unknown }): string | undefined => {
+    const session = scopeSession(context?.scope)
+    const workspace =
+      session === undefined ? promptWorkspace : (sessionWorkspaces.get(session) ?? promptWorkspace)
+    if (workspace === undefined) return undefined
+    return promptTextByWorkspace.get(workspace)?.get(session ?? '')
   }
   /**
    * A task-review record the crash never wrote: when publication was interrupted
@@ -21199,6 +21292,8 @@ export function apply(
                     auth,
                     ...(questions === undefined ? {} : { questions }),
                     now: journal.time(),
+                    verify: (targetWorkspace, change) =>
+                      workerVerifyAdoptionFor(heavyTasks, targetWorkspace, change),
                   })
                   return adopted.ok ? { ok: true } : { ok: false, reason: adopted.reason }
                 },
@@ -21261,7 +21356,7 @@ export function apply(
   }
 
   // The bounded active-run system-prompt context.
-  registerActiveRunsContext(ctx as never, activePromptRuns)
+  registerActiveRunsContext(ctx as never, activePromptRuns, preparedPromptText)
 
   // The read-only API is optional at runtime but present on the Web host that
   // also carries the Client view; a host without Fetch keeps recording only.
