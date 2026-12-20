@@ -625,8 +625,10 @@ describe('owner intake durability across disabled execution and cross-process lo
 
   it('clears stale local pending only after signed processedOwnerEvents confirmation', async () => {
     const workspace = await gitWorkspace()
-    const firstEventId = 'evt-local-processed-one'
-    const secondEventId = 'evt-local-processed-two'
+    const firstShortId = 'user:101'
+    const secondShortId = 'user:102'
+    const firstEventId = `session-1\u0000${firstShortId}`
+    const secondEventId = `session-1\u0000${secondShortId}`
     await seedRecords(
       workspace,
       [
@@ -646,8 +648,8 @@ describe('owner intake durability across disabled execution and cross-process lo
         },
       ],
       {
-        [firstEventId]: ownerInput(workspace, firstEventId),
-        [secondEventId]: ownerInput(workspace, secondEventId),
+        [firstEventId]: ownerInput(workspace, firstShortId),
+        [secondEventId]: ownerInput(workspace, secondShortId),
       },
     )
     const originalLoad = OwnerIntakeFileStorage.prototype.load
@@ -714,12 +716,14 @@ describe('owner intake durability across disabled execution and cross-process lo
       snapshotState(workspace: string): Promise<Record<string, unknown>>
     }
     const processed = await execution.recordOwnerEvent({
-      ...ownerInput(workspace, firstEventId),
+      ...ownerInput(workspace, firstShortId),
       scope: { kind: 'changes', changes: ['auth'] },
     })
     expect(processed).toMatchObject({ status: 'authorized' })
     const state = await execution.snapshotState(workspace)
-    expect(JSON.stringify(state.processedOwnerEvents)).toContain(firstEventId)
+    expect(Object.keys(state.processedOwnerEvents as Record<string, unknown>)).toContain(
+      firstEventId,
+    )
     let remainsPendingReason = ''
     const firstConfirmationDeadline = Date.now() + 5_000
     let firstCleared = false
@@ -741,7 +745,7 @@ describe('owner intake durability across disabled execution and cross-process lo
     }
     expect(firstCleared, remainsPendingReason).toBe(true)
     const secondProcessed = await execution.recordOwnerEvent({
-      ...ownerInput(workspace, secondEventId),
+      ...ownerInput(workspace, secondShortId),
       scope: { kind: 'changes', changes: ['auth'] },
     })
     expect(secondProcessed).toMatchObject({ status: 'authorized' })

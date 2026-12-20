@@ -3684,6 +3684,7 @@ export function apply(
     ]
     const localScopeById = new Map(localBlocked.map((record) => [record.eventId, record.scopeId]))
     const isConfirmedProcessed = (eventId: string): boolean => {
+      if (confirmedProcessed?.has(eventId) === true) return true
       const scopes = new Set([sessionId])
       const recordScope = localScopeById.get(eventId)
       if (recordScope !== undefined) scopes.add(recordScope)
@@ -16586,13 +16587,9 @@ export function apply(
             cwd: string,
             _signal?: AbortSignal,
           ): Promise<Buffer> => defaultGit(args, cwd, cleanupSignal)
-          let mergeError: unknown
-          try {
-            await defaultGit(['merge', '--no-ff', '--no-edit', pinnedBranch], workdir, exec.signal)
-          } catch (error) {
-            mergeError = error
-          }
-          const readPendingMergeHead = async (): Promise<string | undefined> => {
+          const readPendingMergeHead = async (): Promise<
+            { readonly readable: true; readonly head?: string } | { readonly readable: false }
+          > => {
             try {
               const raw = (
                 await defaultGit(
@@ -16603,13 +16600,36 @@ export function apply(
               )
                 .toString('utf8')
                 .trim()
-              return raw === '' ? undefined : raw
-            } catch {
-              return undefined
+              return raw === '' ? { readable: true } : { readable: true, head: raw }
+            } catch (error) {
+              const exitCode = (error as { readonly exitCode?: unknown }).exitCode
+              return exitCode === 1 ? { readable: true } : { readable: false }
             }
           }
-          if (mergeError !== undefined && (await readPendingMergeHead()) !== undefined) {
-            await defaultGit(['merge', '--abort'], workdir, cleanupSignal).catch(() => undefined)
+          const pendingBefore = await readPendingMergeHead()
+          if (!pendingBefore.readable) {
+            throw new Error(
+              'the target worktree merge state could not be read; no merge was executed',
+            )
+          }
+          if (pendingBefore.head !== undefined) {
+            throw new Error(
+              'the target worktree already has an unfinished merge; the pre-existing merge was left untouched',
+            )
+          }
+          let mergeError: unknown
+          try {
+            await defaultGit(['merge', '--no-ff', '--no-edit', pinnedBranch], workdir, exec.signal)
+          } catch (error) {
+            mergeError = error
+          }
+          if (mergeError !== undefined) {
+            const pendingOnError = await readPendingMergeHead()
+            // Never abort a foreign or unreadable merge state; only the merge
+            // this operation started (MERGE_HEAD === pinnedBranch) is ours.
+            if (pendingOnError.readable && pendingOnError.head === pinnedBranch) {
+              await defaultGit(['merge', '--abort'], workdir, cleanupSignal).catch(() => undefined)
+            }
           }
           const pendingAfter = await readPendingMergeHead()
           const headAfter = await resolveCommit(workdir, 'HEAD', cleanupGit).catch(() => undefined)
@@ -16635,11 +16655,23 @@ export function apply(
             headAfter !== pinnedBase &&
             symbolicAfter === targetRef &&
             branchAfter === pinnedBranch &&
-            baseAfter === pinnedBase &&
-            pendingAfter === undefined &&
-            parentsAfter?.includes(pinnedBranch) === true &&
-            parentsAfter?.includes(pinnedBase) === true
+            baseAfter === headAfter &&
+            pendingAfter.readable &&
+            pendingAfter.head === undefined &&
+            parentsAfter?.[0] === headAfter &&
+            parentsAfter?.[1] === pinnedBase &&
+            parentsAfter?.includes(pinnedBranch) === true
           if (!confirmedMerged) {
+            if (!pendingAfter.readable) {
+              throw new Error(
+                'the target worktree merge state could not be verified; no foreign merge state was aborted',
+              )
+            }
+            if (pendingAfter.head !== undefined && pendingAfter.head !== pinnedBranch) {
+              throw new Error(
+                'the target worktree has a foreign unfinished merge; it was left untouched',
+              )
+            }
             if (mergeError !== undefined) throw mergeError
             if (mergeStopped()) {
               throw new Error('the call was stopped before execution; the merge did not commit')

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -149,6 +149,42 @@ describe('live protected action wiring', () => {
 
   function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
+  }
+
+  async function changeMergeFixture(): Promise<{
+    readonly target: string
+    readonly source: string
+    readonly initial: string
+    readonly sourceHead: string
+    readonly git: (cwd: string, ...args: string[]) => string
+  }> {
+    const baseDir = await tempWorkspace()
+    const target = join(baseDir, 'target')
+    const source = join(baseDir, 'source')
+    await mkdir(target, { recursive: true })
+    const git = (cwd: string, ...args: string[]): string =>
+      execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(target, 'init', '-b', 'main')
+    git(target, 'config', 'user.email', 'test@example.com')
+    git(target, 'config', 'user.name', 'Test')
+    await writeFile(join(target, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(join(target, 'README.md'), 'target\n', 'utf8')
+    git(target, 'add', '-A')
+    git(target, 'commit', '-m', 'init')
+    const initial = git(target, 'rev-parse', 'HEAD')
+    git(target, 'worktree', 'add', '-b', 'lane/auth', source, 'main')
+    await mkdir(join(source, 'openspec', 'changes', 'auth'), { recursive: true })
+    await mkdir(join(source, 'src'), { recursive: true })
+    await writeFile(
+      join(source, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '# Tasks\n\n- [ ] 1.1 Task\n',
+      'utf8',
+    )
+    await writeFile(join(source, 'src', 'app.ts'), 'export const app = 1\n', 'utf8')
+    git(source, 'add', '-A')
+    git(source, 'commit', '-m', 'change')
+    const sourceHead = git(source, 'rev-parse', 'HEAD')
+    return { target, source, initial, sourceHead, git }
   }
 
   it('fails closed at tools/execute when update_goal or archive has no prepared one-time authorization', async () => {
@@ -664,5 +700,83 @@ describe('live protected action wiring', () => {
     expect(nextCalls).toBe(0)
     expect(result).toMatchObject({ isError: true })
     expect(JSON.stringify(result)).toMatch(/still pending|evt-late-owner|owner observation/u)
+  })
+
+  it('accepts a successful protected managed merge with the pinned base as first parent', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { target, initial, sourceHead, git } = await changeMergeFixture()
+    const host = fakeHost(target)
+    apply(host.ctx as never)
+    const gate = host.provided.get('workflowsMergeGate') as {
+      authorize(input: unknown): Promise<{ ok: boolean; reason?: string }>
+    }
+    const original = gate.authorize
+    gate.authorize = async () => ({ ok: true })
+    try {
+      const command = 'git merge lane/auth'
+      await allowPreExecute(host, 'call-merge-ok-prepare', 'pwsh', { command })
+      let ordinary = false
+      const result = await host.emit(
+        'tools/execute',
+        {
+          agent: host.agent,
+          callId: 'call-merge-ok-execute',
+          name: 'pwsh',
+          arguments: { command },
+          signal: new AbortController().signal,
+        },
+        async () => {
+          ordinary = true
+          return { isError: false }
+        },
+      )
+      expect(ordinary).toBe(false)
+      expect(result).toMatchObject({ isError: false })
+      const merged = git(target, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ')
+      expect(merged[1]).toBe(initial)
+      expect(merged[2]).toBe(sourceHead)
+      expect(git(target, 'rev-parse', 'refs/heads/main')).toBe(merged[0])
+    } finally {
+      gate.authorize = original
+    }
+  })
+
+  it('refuses a managed merge with a foreign MERGE_HEAD and leaves that merge state untouched', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { target, initial, git } = await changeMergeFixture()
+    const host = fakeHost(target)
+    apply(host.ctx as never)
+    const gate = host.provided.get('workflowsMergeGate') as {
+      authorize(input: unknown): Promise<{ ok: boolean; reason?: string }>
+    }
+    const original = gate.authorize
+    gate.authorize = async () => ({ ok: true })
+    try {
+      const command = 'git merge lane/auth'
+      await allowPreExecute(host, 'call-foreign-prepare', 'pwsh', { command })
+      const mergeHead = join(target, '.git', 'MERGE_HEAD')
+      await writeFile(mergeHead, `${initial}\n`, 'utf8')
+      let ordinary = false
+      const result = await host.emit(
+        'tools/execute',
+        {
+          agent: host.agent,
+          callId: 'call-foreign-execute',
+          name: 'pwsh',
+          arguments: { command },
+          signal: new AbortController().signal,
+        },
+        async () => {
+          ordinary = true
+          return { isError: false }
+        },
+      )
+      expect(ordinary).toBe(false)
+      expect(result).toMatchObject({ isError: true })
+      expect(await readFile(mergeHead, 'utf8')).toBe(`${initial}\n`)
+      expect(git(target, 'rev-parse', 'refs/heads/main')).toBe(initial)
+    } finally {
+      gate.authorize = original
+    }
   })
 })
