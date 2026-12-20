@@ -13054,12 +13054,18 @@ export function apply(ctx, config = {}, observers) {
         };
         backgroundTask(workspace, 'pre-execute', async () => {
             try {
+                if (pluginDisposed ||
+                    sessionGeneration(sessionId) !== requestedGeneration ||
+                    (turns.get(sessionId) ?? recoveredTurns.get(sessionId)) !== scheduledTurn) {
+                    return;
+                }
                 if (boundTurn === undefined) {
                     const observedTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
                     const journalTurn = await journalTurnOf(workspace, sessionId);
                     if (pluginDisposed ||
                         sessionGeneration(sessionId) !== requestedGeneration ||
-                        (turns.get(sessionId) ?? recoveredTurns.get(sessionId)) !== observedTurn) {
+                        observedTurn !== scheduledTurn ||
+                        (turns.get(sessionId) ?? recoveredTurns.get(sessionId)) !== scheduledTurn) {
                         return;
                     }
                     boundTurn = journalTurn;
