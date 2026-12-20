@@ -625,19 +625,30 @@ describe('owner intake durability across disabled execution and cross-process lo
 
   it('clears stale local pending only after signed processedOwnerEvents confirmation', async () => {
     const workspace = await gitWorkspace()
-    const eventId = 'evt-local-processed'
+    const firstEventId = 'evt-local-processed-one'
+    const secondEventId = 'evt-local-processed-two'
     await seedRecords(
       workspace,
       [
         {
-          eventId,
+          eventId: firstEventId,
+          scopeId: 'session-1',
+          status: 'pending',
+          attempts: 0,
+          nextAttemptAt: Date.now() + 600_000,
+        },
+        {
+          eventId: secondEventId,
           scopeId: 'session-1',
           status: 'pending',
           attempts: 0,
           nextAttemptAt: Date.now() + 600_000,
         },
       ],
-      { [eventId]: ownerInput(workspace, eventId) },
+      {
+        [firstEventId]: ownerInput(workspace, firstEventId),
+        [secondEventId]: ownerInput(workspace, secondEventId),
+      },
     )
     const originalLoad = OwnerIntakeFileStorage.prototype.load
     let captured: OwnerIntakeFileStorage | undefined
@@ -657,7 +668,12 @@ describe('owner intake durability across disabled execution and cross-process lo
         action: 'complete',
       })
       const reason = denialReason(goal.result)
-      return !goal.nextCalled && reason.includes('still pending') && reason.includes(eventId)
+      return (
+        !goal.nextCalled &&
+        reason.includes('still pending') &&
+        reason.includes(firstEventId) &&
+        reason.includes(secondEventId)
+      )
     }, 5_000)
     expect(captured).toBeDefined()
     const ownerDir = `${ownerIntakeStateFile(workspace)}.owner`
@@ -685,7 +701,12 @@ describe('owner intake durability across disabled execution and cross-process lo
         allowedEarly = true
         return true
       }
-      return denialReason(stillBlocked.result).includes('still pending')
+      const stillReason = denialReason(stillBlocked.result)
+      return (
+        stillReason.includes('still pending') &&
+        stillReason.includes(firstEventId) &&
+        stillReason.includes(secondEventId)
+      )
     }, 5_000)
     expect(allowedEarly).toBe(false)
     const execution = (host.ctx.get as (name: string) => unknown)('workflowsExecution') as {
@@ -693,12 +714,37 @@ describe('owner intake durability across disabled execution and cross-process lo
       snapshotState(workspace: string): Promise<Record<string, unknown>>
     }
     const processed = await execution.recordOwnerEvent({
-      ...ownerInput(workspace, eventId),
+      ...ownerInput(workspace, firstEventId),
       scope: { kind: 'changes', changes: ['auth'] },
     })
     expect(processed).toMatchObject({ status: 'authorized' })
     const state = await execution.snapshotState(workspace)
-    expect(JSON.stringify(state.processedOwnerEvents)).toContain(eventId)
+    expect(JSON.stringify(state.processedOwnerEvents)).toContain(firstEventId)
+    let remainsPendingReason = ''
+    const firstConfirmationDeadline = Date.now() + 5_000
+    let firstCleared = false
+    while (Date.now() < firstConfirmationDeadline) {
+      const goal = await host.preExecute(host.agent, 'goal-local-after-first', 'update_goal', {
+        action: 'complete',
+      })
+      if (goal.nextCalled) break
+      remainsPendingReason = denialReason(goal.result)
+      if (
+        remainsPendingReason.includes('still pending') &&
+        remainsPendingReason.includes(secondEventId) &&
+        !remainsPendingReason.includes(firstEventId)
+      ) {
+        firstCleared = true
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    expect(firstCleared, remainsPendingReason).toBe(true)
+    const secondProcessed = await execution.recordOwnerEvent({
+      ...ownerInput(workspace, secondEventId),
+      scope: { kind: 'changes', changes: ['auth'] },
+    })
+    expect(secondProcessed).toMatchObject({ status: 'authorized' })
     let lastProcessedReason = ''
     const processedDeadline = Date.now() + 5_000
     let clearedAfterProcessing = false
@@ -709,7 +755,8 @@ describe('owner intake durability across disabled execution and cross-process lo
       lastProcessedReason = denialReason(goal.result)
       if (
         !lastProcessedReason.includes('still pending') &&
-        !lastProcessedReason.includes(eventId) &&
+        !lastProcessedReason.includes(firstEventId) &&
+        !lastProcessedReason.includes(secondEventId) &&
         lastProcessedReason.includes('managed completion refused')
       ) {
         clearedAfterProcessing = true

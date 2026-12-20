@@ -3587,8 +3587,7 @@ export function apply(
             if (isRecord(processed)) {
               const ids = new Set<string>()
               for (const eventKey of Object.keys(processed)) {
-                const separator = eventKey.indexOf('\u0000')
-                if (separator >= 0) ids.add(eventKey.slice(separator + 1))
+                if (eventKey.includes('\u0000')) ids.add(eventKey)
               }
               processedOwnerEvents = ids
               const confirmed = ownerIntakeProcessedEvents.get(key) ?? new Set<string>()
@@ -3668,19 +3667,6 @@ export function apply(
         (record) =>
           record.scopeId === sessionId || record.conflictScopes?.includes(sessionId) === true,
       )
-    const blockOf = (
-      records: readonly (typeof localBlocked)[number][],
-    ): Extract<OwnerIntakeGateDecision, { allowed: false }> | undefined =>
-      records.length === 0
-        ? undefined
-        : Object.freeze({
-            allowed: false,
-            reason: records.some((record) => record.status === 'unresolved')
-              ? 'owner_intake_unresolved'
-              : 'owner_intake_pending',
-            eventIds: Object.freeze(records.map((record) => record.eventId)),
-            retryable: !records.some((record) => record.status === 'unresolved'),
-          })
     const key = ownerIntakeKey(workspace)
     const snapshot = ownerIntakeReadOnlyStates.get(key)
     const fresh = snapshot !== undefined && Date.now() - snapshot.readAt <= 1_000
@@ -3690,12 +3676,38 @@ export function apply(
     // Clear a local pending block only when the signed execution state proves
     // this exact event was processed; an empty remote queue alone is not proof.
     const confirmedProcessed = ownerIntakeProcessedEvents.get(key)
-    const unconfirmedLocal = localBlocked.filter(
-      (record) => confirmedProcessed?.has(record.eventId) !== true,
-    )
-    const localBlock = blockOf(unconfirmedLocal)
+    const localEventIds = [
+      ...new Set([
+        ...(local.allowed ? [] : local.eventIds),
+        ...localBlocked.map((record) => record.eventId),
+      ]),
+    ]
+    const localScopeById = new Map(localBlocked.map((record) => [record.eventId, record.scopeId]))
+    const isConfirmedProcessed = (eventId: string): boolean => {
+      const scopes = new Set([sessionId])
+      const recordScope = localScopeById.get(eventId)
+      if (recordScope !== undefined) scopes.add(recordScope)
+      for (const scope of scopes) {
+        if (confirmedProcessed?.has(`${scope}\u0000${eventId}`) === true) return true
+      }
+      return false
+    }
+    const unconfirmedLocalIds = localEventIds.filter((eventId) => !isConfirmedProcessed(eventId))
+    const localBlock: Extract<OwnerIntakeGateDecision, { allowed: false }> | undefined =
+      unconfirmedLocalIds.length > 0
+        ? Object.freeze({
+            allowed: false,
+            reason:
+              !local.allowed && local.reason === 'owner_intake_unresolved'
+                ? 'owner_intake_unresolved'
+                : 'owner_intake_pending',
+            eventIds: Object.freeze(unconfirmedLocalIds),
+            retryable: local.allowed || local.reason !== 'owner_intake_unresolved',
+          })
+        : undefined
     if (localBlock !== undefined) return localBlock
     if (local.reason !== 'owner_intake_unavailable') {
+      if (localEventIds.length === 0) return local
       // Every local blocker has signed processedOwnerEvents proof; verify the
       // remaining signed queues immediately before allowing.
       const auth = storedAuth
@@ -16417,6 +16429,8 @@ export function apply(
                 'the checkout moved before the managed base update; no merge was executed',
               )
             }
+            const lateIntake = ownerIntakeCheck(workspace, actorSession, 'merge')
+            if (lateIntake !== undefined) throw new Error(lateIntake)
             if (mergeStopped()) throw new Error('the call was stopped before execution')
             return await mergeGate.baseUpdate({
               workspace,
@@ -16563,8 +16577,75 @@ export function apply(
               'the source branch, target branch or checkout head moved before the protected merge; no merge was executed',
             )
           }
+          const lateIntake = ownerIntakeCheck(workspace, mergeActorSession, 'merge')
+          if (lateIntake !== undefined) throw new Error(lateIntake)
           if (mergeStopped()) throw new Error('the call was stopped before execution')
-          await defaultGit(['merge', '--no-ff', '--no-edit', pinnedBranch], workdir, exec.signal)
+          const cleanupSignal = new AbortController().signal
+          const cleanupGit = (
+            args: readonly string[],
+            cwd: string,
+            _signal?: AbortSignal,
+          ): Promise<Buffer> => defaultGit(args, cwd, cleanupSignal)
+          let mergeError: unknown
+          try {
+            await defaultGit(['merge', '--no-ff', '--no-edit', pinnedBranch], workdir, exec.signal)
+          } catch (error) {
+            mergeError = error
+          }
+          const readPendingMergeHead = async (): Promise<string | undefined> => {
+            try {
+              const raw = (
+                await defaultGit(
+                  ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'],
+                  workdir,
+                  cleanupSignal,
+                )
+              )
+                .toString('utf8')
+                .trim()
+              return raw === '' ? undefined : raw
+            } catch {
+              return undefined
+            }
+          }
+          if (mergeError !== undefined && (await readPendingMergeHead()) !== undefined) {
+            await defaultGit(['merge', '--abort'], workdir, cleanupSignal).catch(() => undefined)
+          }
+          const pendingAfter = await readPendingMergeHead()
+          const headAfter = await resolveCommit(workdir, 'HEAD', cleanupGit).catch(() => undefined)
+          const symbolicAfter = await symbolicHeadRef(workdir)
+          const branchAfter = await resolveCommit(workspace, managed.branch, cleanupGit).catch(
+            () => undefined,
+          )
+          const baseAfter = await resolveCommit(workdir, managed.base, cleanupGit).catch(
+            () => undefined,
+          )
+          const parentsAfter =
+            headAfter === undefined
+              ? undefined
+              : await defaultGit(
+                  ['rev-list', '--parents', '-n', '1', headAfter],
+                  workdir,
+                  cleanupSignal,
+                )
+                  .then((raw) => raw.toString('utf8').trim().split(/\s+/u))
+                  .catch(() => undefined)
+          const confirmedMerged =
+            headAfter !== undefined &&
+            headAfter !== pinnedBase &&
+            symbolicAfter === targetRef &&
+            branchAfter === pinnedBranch &&
+            baseAfter === pinnedBase &&
+            pendingAfter === undefined &&
+            parentsAfter?.includes(pinnedBranch) === true &&
+            parentsAfter?.includes(pinnedBase) === true
+          if (!confirmedMerged) {
+            if (mergeError !== undefined) throw mergeError
+            if (mergeStopped()) {
+              throw new Error('the call was stopped before execution; the merge did not commit')
+            }
+            throw new Error('the managed merge outcome could not be verified after completion')
+          }
         },
       })
       if (!protectedMerge.ok) {

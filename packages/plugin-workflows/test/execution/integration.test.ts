@@ -1455,6 +1455,42 @@ describe('root integration queue and frozen batches', () => {
     expect(() => git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
     expect(git(root, 'rev-parse', 'main')).toBe(base)
 
+    // If recovery itself cannot confirm the original HEAD / MERGE_HEAD absence,
+    // report RESULT_UNVERIFIED instead of guessing CANCELLED.
+    const unreadableRecovery = new AbortController()
+    const unverifiedStop = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch: authBatch,
+      dependenciesSatisfied: true,
+      signal: unreadableRecovery.signal,
+      authorize: async () => ({ ok: true }),
+      runGit: async (args, cwd, signal) => {
+        if (
+          args[0] === 'merge' &&
+          args[1] === '--no-ff' &&
+          args[2] === '--no-edit' &&
+          args[3] !== undefined
+        ) {
+          unreadableRecovery.abort()
+          throw new Error('stopped before commit')
+        }
+        if (
+          args[0] === 'rev-parse' &&
+          args.includes('MERGE_HEAD') &&
+          unreadableRecovery.signal.aborted
+        ) {
+          throw new Error('recovery read failed')
+        }
+        return await defaultGit(args, cwd, signal)
+      },
+    })
+    expect(unverifiedStop).toMatchObject({ ok: false, code: 'RESULT_UNVERIFIED' })
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+
     // Advance the target in a way that conflicts with auth but not with gamma.
     await write(root, 'src/shared.ts', 'export const shared = 3\n')
     const advancedBase = await commit(root, 'advance target')

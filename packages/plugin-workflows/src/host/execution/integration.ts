@@ -1778,6 +1778,22 @@ export async function integrateRootCandidate(input: {
               cleanupSignal,
             ).catch(() => 'the authorized merge commit could not be verified')
       if (mergeInvalid !== undefined || mergedHead === undefined) {
+        const finalPending = await readMergeHead(cleanupSignal).catch(() => ({
+          readable: false as const,
+        }))
+        const confirmedNotCommitted =
+          finalPending.readable &&
+          finalPending.head === undefined &&
+          mergedHead === baseHead &&
+          mergedSymbolic === expectedTargetRef
+        if (!confirmedNotCommitted) {
+          return fail(
+            'RESULT_UNVERIFIED',
+            `the merge outcome could not be verified after stop/error (original HEAD and MERGE_HEAD could not be confirmed): ${mergeInvalid ?? 'missing merged head'}`,
+            true,
+            { failedChange: input.change },
+          )
+        }
         if (aborted()) {
           return fail(
             'CANCELLED',
