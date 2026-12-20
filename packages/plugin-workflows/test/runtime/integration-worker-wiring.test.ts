@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -293,8 +293,9 @@ describe('host heavy worker wiring', () => {
       expect(tasks).toContain('evidence/spec-digest')
       expect(tasks).toContain('review/input-signature')
       const specCallIndex = tasks.indexOf('evidence/spec-digest')
+      const expectedChangeDir = await realpath(join(workspace, 'openspec', 'changes', 'auth'))
       expect(runSpy.mock.calls[specCallIndex]?.[1]).toEqual({
-        changeDir: join(workspace, 'openspec', 'changes', 'auth'),
+        changeDir: expectedChangeDir,
       })
       expect(runSpy.mock.calls[specCallIndex]?.[2]).toMatchObject({ workspace })
       const instance = runSpy.mock.instances[0] as unknown as HostHeavyTasks

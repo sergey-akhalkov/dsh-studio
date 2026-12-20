@@ -8,6 +8,7 @@ import {
   readdir,
   readFile,
   readlink,
+  realpath,
   rm,
   stat,
   symlink,
@@ -1834,6 +1835,7 @@ describe('indexed review snapshot input trees', () => {
     expect(reviewSnapshotCacheStats(dir).builds).toBe(statsBeforeWarm.builds)
 
     await writeFile(join(dir, 'src', 'clean-0.ts'), 'export const c0 = 2\n')
+    const canonicalDir = await realpath(dir)
     recorder.calls.length = 0
     fsReads.paths.length = 0
     const statsBeforeChanged = reviewSnapshotCacheStats(dir)
@@ -1872,8 +1874,8 @@ describe('indexed review snapshot input trees', () => {
     expect(addCalls).toHaveLength(1)
     const added = (addCalls[0]?.stdin ?? '').split('\0').filter(Boolean).sort()
     expect(added).toEqual(['src/clean-0.ts', 'src/dirty.ts', 'untracked.txt'])
-    expect(fsReads.paths.filter((path) => path.startsWith(join(dir, 'src')))).toEqual([
-      join(dir, 'src', 'clean-0.ts'),
+    expect(fsReads.paths.filter((path) => path.startsWith(join(canonicalDir, 'src')))).toEqual([
+      join(canonicalDir, 'src', 'clean-0.ts'),
     ])
     const statsAfterChanged = reviewSnapshotCacheStats(dir)
     expect(statsAfterChanged.builds - statsBeforeChanged.builds).toBe(1)

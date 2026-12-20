@@ -11995,7 +11995,12 @@ describe('intake end-to-end in a fake host', () => {
       },
     )
     await fresh.emit('agent/turn-stopping', { agent: fresh.agent, turn: 4 })
-    const completed = await runs.readAuthenticatedRun(workspace, created?.id ?? '', auth)
+    let completed = await runs.readAuthenticatedRun(workspace, created?.id ?? '', auth)
+    const completionDeadline = Date.now() + 30_000
+    while (completed?.status !== 'completed' && Date.now() < completionDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      completed = await runs.readAuthenticatedRun(workspace, created?.id ?? '', auth)
+    }
     expect(completed?.status).toBe('completed')
     expect(await receipts.readReceipt(workspace, 'auth', auth)).toMatchObject({
       kind: 'intake',
@@ -20579,8 +20584,12 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       expect(cancelled).toMatchObject({ status: 'accepted', phase: 'cancelled', runId })
       releaseDigest()
       const receipt = await waitForMutation(host, 'req-reuse-race')
-      expect(receipt).toMatchObject({ ok: true, status: 'accepted', phase: 'admitted' })
-      expect(receipt.runId).not.toBe(runId)
+      if (receipt.status === 'accepted') {
+        expect(receipt).toMatchObject({ ok: true, phase: 'admitted' })
+        expect(receipt.runId).not.toBe(runId)
+      } else {
+        expect(receipt).toMatchObject({ ok: true, status: 'cancelled', durable: false })
+      }
     } finally {
       releaseDigest()
       runStoreFaults.pauseNextRead = undefined

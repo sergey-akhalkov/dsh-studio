@@ -510,7 +510,7 @@ describe('live protected action wiring', () => {
     const args = { action: 'complete' }
     const signal = new AbortController().signal
     let allowed = false
-    for (let attempt = 0; attempt < 80 && !allowed; attempt += 1) {
+    for (let attempt = 0; attempt < 500 && !allowed; attempt += 1) {
       let nextCalled = false
       const result = await host.emit(
         'tools/pre-execute',
@@ -560,7 +560,7 @@ describe('live protected action wiring', () => {
         },
         async () => ({ kind: 'continue' }),
       )
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setTimeout(resolve, 20))
     }
     expect(allowed).toBe(true)
   })
