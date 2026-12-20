@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import { mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_TEXT_LENGTH, validateWorkflowEvent, } from './contracts.js';
+import { eventArea } from './event-intake.js';
 /** Directories owned below one runtime area directory. */
 export const RUNTIME_DIRECTORIES = [
     'inbox',
@@ -276,6 +277,33 @@ export class RuntimeJournal {
             throw new RangeError('watermark cannot move backwards');
         if (sequence === current[key])
             return { ...current };
+        const previousStage = stage === 'persisted'
+            ? 'observed'
+            : stage === 'applied'
+                ? 'persisted'
+                : stage === 'settled'
+                    ? 'applied'
+                    : undefined;
+        if (previousStage !== undefined && sequence > current[STAGES[previousStage]]) {
+            throw new RangeError(`watermark ${stage} cannot pass ${previousStage}`);
+        }
+        let nextPersisted;
+        for (const { record } of this.eventIndex.values()) {
+            const event = record.event;
+            if (eventArea(event) !== area || event.sequence <= current[key])
+                continue;
+            if (nextPersisted === undefined || event.sequence < nextPersisted) {
+                nextPersisted = event.sequence;
+            }
+        }
+        if (nextPersisted !== undefined) {
+            if (sequence !== nextPersisted) {
+                throw new RangeError('watermark cannot skip a persisted event');
+            }
+        }
+        else if (sequence > current[key] + 1) {
+            throw new RangeError('watermark sequence gap');
+        }
         const next = { ...current, [key]: sequence };
         this.watermarkState.set(area, next);
         try {

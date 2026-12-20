@@ -26,7 +26,7 @@ export interface CoordinatorOptions {
         readonly now?: () => number;
     };
     /** Runs in the scheduler after durable persistence; rules/decisions live here. */
-    readonly onEvent?: (event: WorkflowEvent, queuedAt: number) => void | Promise<void>;
+    readonly onEvent: (event: WorkflowEvent, queuedAt: number) => void | Promise<void>;
 }
 export interface CoordinatorMetrics {
     readonly queued: number;
@@ -52,18 +52,24 @@ export declare class RuntimeCoordinator {
     private startPromise;
     private disposed;
     private drainChain;
+    private drainTail;
     private drainScheduled;
     private retryTimer;
     private retryAttempt;
     private persistedEvents;
     private failedEvents;
     private unresolvedEvents;
-    private pendingApply;
-    private readonly onEvent?;
+    private readonly applyQueues;
+    private readonly applyQueued;
+    private readonly appliedEvents;
+    private readonly applyActive;
+    private readonly retryBlocked;
+    private applyJobSequence;
+    private readonly onEvent;
     private readonly startedAt;
     constructor(options: CoordinatorOptions);
     start(): Promise<void>;
-    /** Reconcile durable journal records that have no applied watermark yet. */
+    /** Reconcile durable journal records that are not settled yet, in order per producer/area. */
     private reconcilePersisted;
     submit(input: EventInput): EventSubmitResult;
     /** Queue arbitrary background work; the caller never awaits it from a handler. */
@@ -74,6 +80,11 @@ export declare class RuntimeCoordinator {
     private scheduleRetry;
     /** Persist queued events in order, then apply/emit deltas. Safe to call in tests. */
     drainIntake(): Promise<number>;
+    private serializeDrain;
+    private enqueueApply;
+    private requestApply;
+    private drainApplyQueue;
+    private ensurePersistedMarks;
     private applyPersisted;
     publishDelta(delta: PreparedProjectionDelta): boolean;
     acquireLease(expectedEpoch?: number): Promise<RuntimeLease | undefined>;

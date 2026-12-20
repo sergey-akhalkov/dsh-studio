@@ -7,7 +7,7 @@ import { type JournalInput, type JournalRecord, type TriggerEvaluationRecord } f
 import { type SectionReview } from './review.js';
 import { type ReviewSettlementStatus } from './review-scheduler.js';
 import { type WorkflowRun } from './runs.js';
-import { type HandlerSpan } from './runtime/contracts.js';
+import type { HandlerSpan } from './runtime/contracts.js';
 import { type DefinitionEvent } from './triggers.js';
 /** Workflows: a read-only Host recorder and the Workflows conversation view. */
 export declare const name = "@dsh-studio/plugin-workflows";

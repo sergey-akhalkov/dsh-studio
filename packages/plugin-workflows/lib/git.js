@@ -199,6 +199,23 @@ const digestMetrics = {
 };
 const digestCache = new Map();
 let digestRawBytes = 0;
+const digestGenerations = new Map();
+let digestGlobalGeneration = 0;
+const digestRunnerIds = new WeakMap();
+let nextDigestRunnerId = 1;
+function digestRunnerId(runGit) {
+    if (runGit === defaultGit)
+        return 'default';
+    let id = digestRunnerIds.get(runGit);
+    if (id === undefined) {
+        id = nextDigestRunnerId++;
+        digestRunnerIds.set(runGit, id);
+    }
+    return `runner-${String(id)}`;
+}
+function bumpDigestGeneration(root) {
+    digestGenerations.set(root, (digestGenerations.get(root) ?? 0) + 1);
+}
 /** Cumulative in-process counters for the incremental worktree digest cache. */
 export function worktreeDigestMetrics() {
     return {
@@ -223,14 +240,26 @@ function deleteDigestEntry(key) {
 /** Drop every verified digest entry, or those under one worktree path. */
 export function clearWorktreeDigestCache(worktree) {
     if (worktree === undefined) {
+        digestGlobalGeneration += 1;
         for (const key of [...digestCache.keys()])
             deleteDigestEntry(key);
+        for (const [key, flight] of [...digestFlights.entries()]) {
+            digestFlights.delete(key);
+            flight.controller.abort(new DOMException('worktree digest invalidated', 'AbortError'));
+        }
         return;
     }
     const target = resolve(worktree);
+    bumpDigestGeneration(target);
     for (const [key, entry] of [...digestCache.entries()]) {
         if (entry.root === target || entry.cwd === target)
             deleteDigestEntry(key);
+    }
+    for (const [key, flight] of [...digestFlights.entries()]) {
+        if (flight.root !== target && flight.cwd !== target)
+            continue;
+        digestFlights.delete(key);
+        flight.controller.abort(new DOMException('worktree digest invalidated', 'AbortError'));
     }
 }
 /**
@@ -239,11 +268,21 @@ export function clearWorktreeDigestCache(worktree) {
  * still verifies every remaining file and directory on disk.
  */
 export function invalidateWorktreeDigest(worktree, paths) {
+    const target = resolve(worktree);
+    bumpDigestGeneration(target);
+    for (const [key, flight] of [...digestFlights.entries()]) {
+        if (flight.root !== target && flight.cwd !== target)
+            continue;
+        digestFlights.delete(key);
+        flight.controller.abort(new DOMException('worktree digest invalidated', 'AbortError'));
+    }
     if (paths === undefined || paths.length === 0) {
-        clearWorktreeDigestCache(worktree);
+        for (const [key, entry] of [...digestCache.entries()]) {
+            if (entry.root === target || entry.cwd === target)
+                deleteDigestEntry(key);
+        }
         return;
     }
-    const target = resolve(worktree);
     const normalized = paths
         .map((raw) => {
         if (isAbsolute(raw)) {
@@ -291,8 +330,13 @@ function isMissingPathError(error) {
 function sha256Hex(data) {
     return createHash('sha256').update(data).digest('hex');
 }
-function cacheKeyOf(root, cwd) {
-    return `${root}\u0000${cwd}`;
+function cacheKeyOf(root, cwd, runGit) {
+    const runner = digestRunnerId(runGit);
+    return `${root}\u0000${cwd}\u0000${runner}`;
+}
+function flightKeyOf(root, cwd, runGit) {
+    const generation = digestGenerations.get(root) ?? 0;
+    return `${cacheKeyOf(root, cwd, runGit)}\u0000${String(digestGlobalGeneration)}\u0000${String(generation)}`;
 }
 function resolveInside(root, path) {
     if (path === '' || path.includes('\0') || isAbsolute(path) || /^[A-Za-z]:/u.test(path)) {
@@ -604,8 +648,17 @@ async function extraDirectoriesForDigest(root, signal) {
                 if (!entry.isDirectory())
                     continue;
                 const name = entry.name;
-                if (name.startsWith('.') || name === 'node_modules')
+                if (name === '.git' ||
+                    name === '.agents' ||
+                    name === '.dsh' ||
+                    name === '.tmp' ||
+                    name === '.tmp-workspace' ||
+                    name === '.vitest' ||
+                    name === '.local' ||
+                    name === '.serena' ||
+                    name === 'node_modules') {
                     continue;
+                }
                 const path = relativeDir === '' ? name : `${relativeDir}/${name}`;
                 if (ignoredForDigest(path))
                     continue;
@@ -917,7 +970,7 @@ async function computeWorktreeDigest(root, cwd, runGit, signal, options) {
         indexPath !== '' &&
         excludePath !== '') {
         storeDigestEntry({
-            key: cacheKeyOf(root, cwd),
+            key: cacheKeyOf(root, cwd, runGit),
             root,
             cwd,
             digest,
@@ -1012,7 +1065,8 @@ export async function worktreeDigest(cwd, runGit, signal, options) {
     const root = resolve(await repositoryRoot(cwd, runGit, signal));
     throwIfAbortedSignal(signal);
     const normalizedCwd = resolve(cwd);
-    const flightKey = cacheKeyOf(root, normalizedCwd);
+    const flightKey = flightKeyOf(root, normalizedCwd, runGit);
+    const cacheKey = cacheKeyOf(root, normalizedCwd, runGit);
     const joinable = options === undefined ||
         (options.preloadedStatus === undefined &&
             options.preloadedEntries === undefined &&
@@ -1027,7 +1081,7 @@ export async function worktreeDigest(cwd, runGit, signal, options) {
     const controller = new AbortController();
     const work = (async () => {
         throwIfAbortedSignal(controller.signal);
-        const entry = options?.refresh === true ? undefined : getDigestEntry(flightKey);
+        const entry = options?.refresh === true ? undefined : getDigestEntry(cacheKey);
         if (entry !== undefined) {
             let valid = false;
             try {
@@ -1044,7 +1098,7 @@ export async function worktreeDigest(cwd, runGit, signal, options) {
             }
         }
         if (options?.refresh === true)
-            deleteDigestEntry(flightKey);
+            deleteDigestEntry(cacheKey);
         digestMetrics.cacheMisses += 1;
         digestMetrics.fullRecomputes += 1;
         return withDigestWalk(root, () => computeWorktreeDigest(root, normalizedCwd, runGit, controller.signal, options ?? {}));
@@ -1052,6 +1106,8 @@ export async function worktreeDigest(cwd, runGit, signal, options) {
     const flight = {
         promise: work,
         controller,
+        root,
+        cwd: normalizedCwd,
         active: 0,
         settled: false,
     };

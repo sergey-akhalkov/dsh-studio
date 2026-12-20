@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { PRIORITY, RUNTIME_CONTRACT_VERSION, } from './contracts.js';
-import { EventIntake } from './event-intake.js';
+import { EventIntake, eventArea } from './event-intake.js';
 import { RuntimeJournal } from './journal.js';
 import { LeaseManager } from './leases.js';
 import { ProjectionStore, } from './projections.js';
@@ -20,19 +20,25 @@ export class RuntimeCoordinator {
     startPromise;
     disposed = false;
     drainChain = Promise.resolve();
+    drainTail = Promise.resolve();
     drainScheduled = false;
     retryTimer;
     retryAttempt = 0;
     persistedEvents = 0;
     failedEvents = 0;
     unresolvedEvents = new Set();
-    pendingApply = new Map();
+    applyQueues = new Map();
+    applyQueued = new Set();
+    appliedEvents = new Set();
+    applyActive = new Set();
+    retryBlocked = new Set();
+    applyJobSequence = 0;
     onEvent;
     startedAt;
     constructor(options) {
         this.workspaceId = options.workspaceId;
         this.areaDir = options.areaDir;
-        this.onEvent = options.onEvent;
+        this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : undefined;
         this.startedAt = options.scheduler?.now?.() ?? options.intake?.now?.() ?? Date.now();
         this.projections = new ProjectionStore(options.projections);
         this.scheduler = new RuntimeScheduler(options.scheduler);
@@ -71,30 +77,23 @@ export class RuntimeCoordinator {
         })();
         return this.startPromise;
     }
-    /** Reconcile durable journal records that have no applied watermark yet. */
+    /** Reconcile durable journal records that are not settled yet, in order per producer/area. */
     async reconcilePersisted() {
         try {
             const records = await this.journal.records();
-            const watermarks = await this.journal.watermarks();
+            const watermarks = this.journal.watermarks();
+            const keys = new Set();
             for (const record of records) {
-                const area = record.event.sessionId
-                    ? `${record.event.workspaceId}::${record.event.sessionId}`
-                    : record.event.workspaceId;
-                if (record.event.sequence <= (watermarks[area]?.appliedSequence ?? 0))
+                const event = record.event;
+                const area = eventArea(event);
+                if (event.sequence <= (watermarks[area]?.settledSequence ?? 0))
                     continue;
-                const jobId = `replay:${record.event.eventId}`;
-                const submitted = this.scheduler.submit({
-                    id: jobId,
-                    priority: PRIORITY.gateOrCancel,
-                    workspaceId: record.event.workspaceId,
-                    heavy: false,
-                    run: async () => {
-                        await this.applyPersisted(record.event, area, record.persistedAt);
-                    },
-                });
-                if (submitted.ok)
-                    await submitted.promise;
+                const key = this.enqueueApply({ event, area, queuedAt: record.persistedAt }, false);
+                keys.add(key);
             }
+            for (const key of keys)
+                this.requestApply(key);
+            await this.scheduler.drain();
         }
         catch {
             // Corrupt journal requires explicit reconciliation; fail closed for protected operations.
@@ -146,11 +145,9 @@ export class RuntimeCoordinator {
             this.retryTimer = undefined;
             if (this.disposed)
                 return;
-            const pending = [...this.pendingApply.values()];
-            this.pendingApply.clear();
-            for (const entry of pending) {
-                void this.applyPersisted(entry.event, entry.area, entry.queuedAt);
-            }
+            this.retryBlocked.clear();
+            for (const key of this.applyQueues.keys())
+                this.requestApply(key);
             this.scheduleDrain();
         }, delay);
         this.retryTimer.unref?.();
@@ -160,67 +157,170 @@ export class RuntimeCoordinator {
         if (this.disposed)
             return 0;
         await this.start();
-        let count = 0;
-        for (const entry of this.intake.pendingForPersistence()) {
-            const event = entry.event;
-            let appended;
-            try {
-                appended = await this.journal.append(event);
+        return this.serializeDrain(async () => {
+            if (this.disposed)
+                return 0;
+            let count = 0;
+            for (const entry of this.intake.pendingForPersistence()) {
+                const event = entry.event;
+                let appended;
+                try {
+                    appended = await this.journal.append(event);
+                }
+                catch {
+                    this.failedEvents += 1;
+                    this.unresolvedEvents.add(event.eventId);
+                    this.projections.poisonEvent(this.workspaceId, event.eventId);
+                    this.scheduleRetry();
+                    continue;
+                }
+                if (appended.status === 'gap') {
+                    this.failedEvents += 1;
+                    this.unresolvedEvents.add(event.eventId);
+                    this.projections.poisonEvent(this.workspaceId, event.eventId);
+                    this.scheduleRetry();
+                    continue;
+                }
+                this.retryAttempt = 0;
+                this.unresolvedEvents.delete(event.eventId);
+                this.projections.resolvePoisonEvent(this.workspaceId, event.eventId);
+                this.intake.markPersisted(entry.area, event.sequence);
+                this.persistedEvents += 1;
+                count += 1;
+                const key = this.enqueueApply({ event, area: entry.area, queuedAt: entry.receivedAt }, false);
+                try {
+                    await this.ensurePersistedMarks(entry.area, event.sequence);
+                }
+                catch {
+                    this.failedEvents += 1;
+                    this.unresolvedEvents.add(event.eventId);
+                    this.projections.poisonEvent(this.workspaceId, event.eventId);
+                    this.retryBlocked.add(key);
+                    this.scheduleRetry();
+                    continue;
+                }
+                this.requestApply(key);
             }
-            catch {
+            await this.scheduler.drain();
+            return count;
+        });
+    }
+    serializeDrain(work) {
+        const result = this.drainTail.then(work);
+        this.drainTail = result.then(() => undefined, () => undefined);
+        return result;
+    }
+    enqueueApply(entry, request) {
+        const key = `${entry.event.producerId}\u0000${entry.area}`;
+        if (!this.applyQueued.has(entry.event.eventId)) {
+            let queue = this.applyQueues.get(key);
+            if (queue === undefined) {
+                queue = [];
+                this.applyQueues.set(key, queue);
+            }
+            queue.push(entry);
+            this.applyQueued.add(entry.event.eventId);
+        }
+        if (request)
+            this.requestApply(key);
+        return key;
+    }
+    requestApply(key) {
+        if (this.disposed || this.applyActive.has(key) || this.retryBlocked.has(key))
+            return;
+        const queue = this.applyQueues.get(key);
+        if (queue === undefined || queue.length === 0)
+            return;
+        this.applyActive.add(key);
+        const submitted = this.scheduler.submit({
+            id: `apply:${++this.applyJobSequence}`,
+            priority: PRIORITY.gateOrCancel,
+            workspaceId: this.workspaceId,
+            heavy: false,
+            run: async () => {
+                await this.drainApplyQueue(key);
+            },
+        });
+        if (!submitted.ok) {
+            this.applyActive.delete(key);
+            const head = queue[0];
+            if (head !== undefined) {
                 this.failedEvents += 1;
-                this.unresolvedEvents.add(event.eventId);
-                this.projections.poisonEvent(this.workspaceId, event.eventId);
+                this.unresolvedEvents.add(head.event.eventId);
+                this.projections.poisonEvent(this.workspaceId, head.event.eventId);
+                this.retryBlocked.add(key);
                 this.scheduleRetry();
-                continue;
             }
-            if (appended.status === 'gap') {
-                this.failedEvents += 1;
-                this.unresolvedEvents.add(event.eventId);
-                this.projections.poisonEvent(this.workspaceId, event.eventId);
-                this.scheduleRetry();
-                continue;
-            }
-            this.retryAttempt = 0;
-            this.unresolvedEvents.delete(event.eventId);
-            this.projections.resolvePoisonEvent(this.workspaceId, event.eventId);
-            this.intake.markPersisted(entry.area, event.sequence);
-            this.persistedEvents += 1;
-            count += 1;
-            const job = this.scheduler.submit({
-                id: `apply:${event.eventId}`,
-                priority: PRIORITY.gateOrCancel,
-                workspaceId: event.workspaceId,
-                heavy: false,
-                run: async () => {
-                    await this.applyPersisted(event, entry.area, entry.receivedAt);
-                },
-            });
-            if (!job.ok) {
-                this.failedEvents += 1;
-                this.projections.poisonEvent(this.workspaceId, event.eventId);
+            return;
+        }
+        void submitted.promise.catch(() => {
+            this.applyActive.delete(key);
+            this.retryBlocked.add(key);
+            this.scheduleRetry();
+        });
+    }
+    async drainApplyQueue(key) {
+        try {
+            while (!this.disposed) {
+                const queue = this.applyQueues.get(key);
+                const entry = queue?.[0];
+                if (queue === undefined || entry === undefined) {
+                    this.applyQueues.delete(key);
+                    return;
+                }
+                const ok = await this.applyPersisted(key, entry);
+                if (!ok)
+                    return;
+                queue.shift();
+                this.applyQueued.delete(entry.event.eventId);
+                if (queue.length === 0)
+                    this.applyQueues.delete(key);
             }
         }
-        await this.scheduler.drain();
-        return count;
+        finally {
+            this.applyActive.delete(key);
+        }
     }
-    async applyPersisted(event, area, queuedAt) {
+    async ensurePersistedMarks(area, sequence) {
+        const marks = this.journal.watermarks()[area];
+        if ((marks?.observedSequence ?? 0) < sequence) {
+            await this.journal.advanceWatermark(area, 'observed', sequence);
+        }
+        if ((marks?.persistedSequence ?? 0) < sequence) {
+            await this.journal.advanceWatermark(area, 'persisted', sequence);
+        }
+    }
+    async applyPersisted(key, entry) {
+        const { event, area, queuedAt } = entry;
         try {
-            await this.onEvent?.(event, queuedAt);
-            await this.journal.advanceWatermark(area, 'applied', event.sequence);
-            this.intake.markApplied(area, event.sequence);
-            await this.journal.advanceWatermark(area, 'settled', event.sequence);
-            this.intake.markSettled(area, event.sequence);
+            await this.ensurePersistedMarks(area, event.sequence);
+            if (!this.appliedEvents.has(event.eventId)) {
+                if (this.onEvent === undefined) {
+                    throw new Error('runtime coordinator has no event reducer');
+                }
+                await this.onEvent(event, queuedAt);
+                await this.journal.advanceWatermark(area, 'applied', event.sequence);
+                this.intake.markApplied(area, event.sequence);
+                this.appliedEvents.add(event.eventId);
+            }
+            const applied = this.journal.watermarks()[area];
+            if (event.sequence > (applied?.settledSequence ?? 0)) {
+                await this.journal.advanceWatermark(area, 'settled', event.sequence);
+                this.intake.markSettled(area, event.sequence);
+            }
             this.unresolvedEvents.delete(event.eventId);
             this.projections.resolvePoisonEvent(this.workspaceId, event.eventId);
-            this.pendingApply.delete(event.eventId);
+            this.retryBlocked.delete(key);
+            this.retryAttempt = 0;
+            return true;
         }
         catch {
             this.failedEvents += 1;
             this.unresolvedEvents.add(event.eventId);
-            this.pendingApply.set(event.eventId, { event, area, queuedAt });
             this.projections.poisonEvent(this.workspaceId, event.eventId);
+            this.retryBlocked.add(key);
             this.scheduleRetry();
+            return false;
         }
     }
     publishDelta(delta) {
