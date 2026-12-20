@@ -45,6 +45,8 @@ export const DEFAULT_REPLAY_MAX_OUTBOX_ITEMS = 4096
 const MAX_DRAFTS_PER_SESSION_EVENT = 32
 const MAX_FINGERPRINT_LENGTH = 1024
 const MAX_ERROR_LENGTH = 512
+const MAX_WATERMARK_KEY_LENGTH = MAX_EVENT_TEXT_LENGTH + 64
+const PRODUCER_WATERMARK_PREFIX = 'producer:'
 const CHECKPOINT_DOMAIN = 'workflows/runtime/dsh-replay/v1/checkpoint'
 const HEX_SIGNATURE = /^[a-f0-9]{64}$/u
 const WORKFLOW_EVENT_KIND_SET: ReadonlySet<string> = new Set(WORKFLOW_EVENT_KINDS)
@@ -345,6 +347,17 @@ export function replayScopeId(sessionId: string): string {
   return `session:${sessionId}`
 }
 
+/**
+ * Watermark key for per-producer/epoch sequence state. Aggregate area watermarks cannot prove
+ * which producer advanced them when two producers/epochs share a session area. Host integration
+ * records progress under this key through the injected journal's watermark API; when the key is
+ * absent, area watermarks are trusted only when no competing producer/epoch event could have
+ * advanced them.
+ */
+export function producerWatermarkKey(producerId: string, producerEpoch: number): string {
+  return `${PRODUCER_WATERMARK_PREFIX}${JSON.stringify([producerId, producerEpoch])}`
+}
+
 class ReplayIntegrityError extends Error {
   override readonly name = 'ReplayIntegrityError'
 }
@@ -352,6 +365,8 @@ class ReplayIntegrityError extends Error {
 interface JournalSnapshot {
   readonly records: readonly JournalRecord[]
   readonly watermarks: Readonly<Record<string, AreaWatermarks>>
+  readonly producerWatermarks: Readonly<Record<string, AreaWatermarks>>
+  readonly producerMaxSequence: ReadonlyMap<string, number>
   readonly outbox: readonly OutboxEntry[]
   readonly journalPosition: number
   readonly eventById: ReadonlyMap<string, WorkflowEvent>
@@ -659,7 +674,30 @@ export class DshSessionReplay {
     }
 
     const outboxOutcome = await this.replayOutbox(snapshot)
-    const frontierWatermarks = this.currentWatermarks(snapshot)
+    const liveProducerMaxSequence = new Map<string, number>()
+    const areaProducerMinSequence = new Map<string, Map<string, number>>()
+    for (const event of live.byId.values()) {
+      const area = eventArea(event)
+      const producerKey = producerWatermarkKey(event.producerId, event.producerEpoch)
+      liveProducerMaxSequence.set(
+        producerKey,
+        Math.max(liveProducerMaxSequence.get(producerKey) ?? 0, event.sequence),
+      )
+      let producers = areaProducerMinSequence.get(area)
+      if (producers === undefined) {
+        producers = new Map()
+        areaProducerMinSequence.set(area, producers)
+      }
+      const known = producers.get(producerKey)
+      if (known === undefined || event.sequence < known) {
+        producers.set(producerKey, event.sequence)
+      }
+    }
+    const currentMarks = this.currentWatermarks(snapshot, liveProducerMaxSequence)
+    const frontierWatermarks: Readonly<Record<string, AreaWatermarks>> = {
+      ...currentMarks.area,
+      ...currentMarks.producer,
+    }
     const unsettledMandatory = new Map<
       string,
       {
@@ -673,10 +711,25 @@ export class DshSessionReplay {
     for (const event of live.byId.values()) {
       if (event.mandatory !== true) continue
       const area = eventArea(event)
-      const marks = frontierWatermarks[area] ?? snapshot.watermarks[area]
-      const applied = marks?.appliedSequence ?? 0
-      const settled = marks?.settledSequence ?? 0
-      if (applied >= event.sequence && settled >= event.sequence) continue
+      const producerKey = producerWatermarkKey(event.producerId, event.producerEpoch)
+      const producerMarks = currentMarks.producer[producerKey]
+      const areaMarks = currentMarks.area[area] ?? snapshot.watermarks[area]
+      let applied = 0
+      let settled = 0
+      let confirmed = false
+      if (producerMarks !== undefined) {
+        applied = producerMarks.appliedSequence
+        settled = producerMarks.settledSequence
+        confirmed = applied >= event.sequence && settled >= event.sequence
+      } else if (areaMarks !== undefined) {
+        applied = areaMarks.appliedSequence
+        settled = areaMarks.settledSequence
+        confirmed =
+          applied >= event.sequence &&
+          settled >= event.sequence &&
+          aggregateAreaConfirms(areaProducerMinSequence.get(area), producerKey, settled)
+      }
+      if (confirmed) continue
       const scopeId = scopeIdFromArea(area, this.workspaceId)
       const existing = unsettledMandatory.get(scopeId)
       if (existing === undefined || event.sequence > existing.sequence) {
@@ -693,7 +746,7 @@ export class DshSessionReplay {
       this.addIssue({
         scopeId,
         code: 'replay_unsettled_mandatory',
-        reason: `mandatory event ${pending.eventId} (${pending.area}#${pending.sequence}) is not applied and settled (applied ${pending.applied}, settled ${pending.settled})`,
+        reason: `mandatory event ${pending.eventId} (${pending.area}#${pending.sequence}) is not applied and settled for its producer/epoch (applied ${pending.applied}, settled ${pending.settled})`,
         retryable: true,
         clearableByReconciliation: false,
       })
@@ -917,6 +970,8 @@ export class DshSessionReplay {
           break
         }
         let handled = true
+        const eventStartPersistedSequence = persistedSequence
+        const eventStartLastEventId = lastEventId
         for (const draftRaw of draftsRaw) {
           const draft = normalizeDraft(draftRaw)
           if (draft === undefined) {
@@ -1025,7 +1080,14 @@ export class DshSessionReplay {
           handled = false
           break
         }
-        if (!handled) break
+        if (!handled) {
+          // Drafts of one DSH event share a single cursor advance: a partial draft must never
+          // leave a saved cursor ahead of retry, which would rebuild the first draft at a new
+          // sequence and collide permanently with the already durable one.
+          persistedSequence = eventStartPersistedSequence
+          lastEventId = eventStartLastEventId
+          break
+        }
         nextSessionSeq = dshEvent.seq + 1
         expected += 1
       }
@@ -1256,6 +1318,66 @@ export class DshSessionReplay {
         }
       }
     }
+    if (newTriggers.length > this.maxTriggerSeeds) {
+      return {
+        report: {
+          ...base,
+          complete,
+          frontier: effectiveFrontier,
+          error: `trigger seeds exceed the ${this.maxTriggerSeeds} entry limit`,
+        },
+        proven: false,
+      }
+    }
+    if (!complete && this.triggers.size + newTriggers.length > this.maxTriggerSeeds) {
+      return {
+        report: {
+          ...base,
+          complete,
+          frontier: effectiveFrontier,
+          error: 'incomplete reconciliation cannot evict existing trigger obligations',
+        },
+        proven: false,
+      }
+    }
+    // Bound the persisted trigger cache before apply/persist so it always round-trips. Newly
+    // planned seeds are all kept; the oldest existing entries are evicted deterministically.
+    const keepExistingTriggers = Math.max(0, this.maxTriggerSeeds - newTriggers.length)
+    const keptExistingTriggers = [...this.triggers.values()]
+      .sort(
+        (left, right) =>
+          left.seededAt - right.seededAt ||
+          (left.key < right.key ? -1 : left.key > right.key ? 1 : 0),
+      )
+      .slice(Math.max(0, this.triggers.size - keepExistingTriggers))
+    const finalTriggerKeys = new Set(keptExistingTriggers.map((trigger) => trigger.key))
+    for (const seed of newTriggers) finalTriggerKeys.add(seed.key)
+    if (finalTriggerKeys.size > this.maxTriggerSeeds) {
+      return {
+        report: {
+          ...base,
+          complete,
+          frontier: effectiveFrontier,
+          error: `trigger seeds exceed the ${this.maxTriggerSeeds} entry limit`,
+        },
+        proven: false,
+      }
+    }
+    const finalDueKeys = new Set(
+      [...this.due.keys()].filter((key) => !dueRemovedKeys.includes(key)),
+    )
+    for (const row of dueUpserts) finalDueKeys.add(row.key)
+    if (finalDueKeys.size > this.maxDueRows) {
+      return {
+        report: {
+          ...base,
+          complete,
+          frontier: effectiveFrontier,
+          error: `due obligations exceed the ${this.maxDueRows} row limit`,
+        },
+        proven: false,
+      }
+    }
     const promptRefresh =
       fact.promptRefresh === true && this.promptRefreshedFrontier !== effectiveFrontier
     const plan: WorkspaceReconciliationPlan = {
@@ -1290,6 +1412,9 @@ export class DshSessionReplay {
       }
       for (const row of dueUpserts) this.due.set(row.key, row)
       for (const key of dueRemovedKeys) this.due.delete(key)
+      for (const key of [...this.triggers.keys()]) {
+        if (!finalTriggerKeys.has(key)) this.triggers.delete(key)
+      }
       for (const seed of newTriggers) {
         this.triggers.set(seed.key, {
           key: seed.key,
@@ -1320,21 +1445,39 @@ export class DshSessionReplay {
     }
   }
 
-  private currentWatermarks(snapshot: JournalSnapshot): Readonly<Record<string, AreaWatermarks>> {
+  private currentWatermarks(
+    snapshot: JournalSnapshot,
+    liveProducerMaxSequence?: ReadonlyMap<string, number>,
+  ): {
+    readonly area: Readonly<Record<string, AreaWatermarks>>
+    readonly producer: Readonly<Record<string, AreaWatermarks>>
+  } {
+    const area: Record<string, AreaWatermarks> = { ...snapshot.watermarks }
+    const producer: Record<string, AreaWatermarks> = { ...snapshot.producerWatermarks }
     let raw: unknown
     try {
       raw = this.journal.watermarks()
     } catch {
-      return snapshot.watermarks
+      return { area, producer }
     }
-    if (!isRecord(raw)) return snapshot.watermarks
-    const merged: Record<string, AreaWatermarks> = { ...snapshot.watermarks }
-    for (const [area, marks] of Object.entries(raw)) {
-      if (!isBoundedText(area) || !isRecord(marks)) continue
+    if (!isRecord(raw)) return { area, producer }
+    for (const [key, marks] of Object.entries(raw)) {
+      if (!isRecord(marks)) continue
       const valid = validateAreaWatermarks(marks)
-      if (valid !== undefined) merged[area] = valid
+      if (valid === undefined) continue
+      if (key.startsWith(PRODUCER_WATERMARK_PREFIX)) {
+        if (parseProducerWatermarkKey(key) === undefined) continue
+        const maxSequence = Math.max(
+          snapshot.producerMaxSequence.get(key) ?? 0,
+          liveProducerMaxSequence?.get(key) ?? 0,
+        )
+        if (valid.persistedSequence > maxSequence) continue
+        producer[key] = valid
+      } else if (isBoundedText(key)) {
+        area[key] = valid
+      }
     }
-    return merged
+    return { area, producer }
   }
 
   private computeFrontier(
@@ -1386,6 +1529,7 @@ export class DshSessionReplay {
     const eventByProducerSequence = new Map<string, WorkflowEvent>()
     const producerState = new Map<string, { readonly epoch: number; readonly sequence: number }>()
     const maxProducerEpoch = new Map<string, number>()
+    const producerMaxSequence = new Map<string, number>()
     const areaMaxSequence = new Map<string, number>()
     let journalPosition = 0
     for (let index = 0; index < rawRecords.length; index += 1) {
@@ -1438,14 +1582,42 @@ export class DshSessionReplay {
       )
       eventById.set(event.eventId, event)
       eventByProducerSequence.set(producerSequenceKey(event), event)
+      const producerKey = producerWatermarkKey(event.producerId, event.producerEpoch)
+      producerMaxSequence.set(
+        producerKey,
+        Math.max(producerMaxSequence.get(producerKey) ?? 0, event.sequence),
+      )
       const area = eventArea(event)
       areaMaxSequence.set(area, Math.max(areaMaxSequence.get(area) ?? 0, event.sequence))
       journalPosition = record.position
     }
 
     const watermarks: Record<string, AreaWatermarks> = {}
+    const producerWatermarks: Record<string, AreaWatermarks> = {}
     for (const [area, rawMarks] of Object.entries(rawWatermarks)) {
-      if (!isBoundedText(area) || !isRecord(rawMarks)) {
+      if (!isRecord(rawMarks)) {
+        throw new ReplayIntegrityError('journal watermark area is invalid')
+      }
+      if (area.startsWith(PRODUCER_WATERMARK_PREFIX)) {
+        if (
+          area.length > MAX_WATERMARK_KEY_LENGTH ||
+          parseProducerWatermarkKey(area) === undefined
+        ) {
+          throw new ReplayIntegrityError('journal producer watermark key is invalid')
+        }
+        const marks = validateAreaWatermarks(rawMarks)
+        if (marks === undefined) {
+          throw new ReplayIntegrityError(`journal watermarks for ${area} are invalid`)
+        }
+        if (marks.persistedSequence > (producerMaxSequence.get(area) ?? 0)) {
+          throw new ReplayIntegrityError(
+            `journal producer watermarks for ${area} are ahead of records`,
+          )
+        }
+        producerWatermarks[area] = marks
+        continue
+      }
+      if (!isBoundedText(area)) {
         throw new ReplayIntegrityError('journal watermark area is invalid')
       }
       const marks = validateAreaWatermarks(rawMarks)
@@ -1477,6 +1649,8 @@ export class DshSessionReplay {
     return {
       records: rawRecords as JournalRecord[],
       watermarks: Object.freeze(watermarks),
+      producerWatermarks: Object.freeze(producerWatermarks),
+      producerMaxSequence,
       outbox,
       journalPosition,
       eventById,
@@ -2316,6 +2490,40 @@ function sameCursor(left: ReplaySessionCursor, right: ReplaySessionCursor): bool
 
 function producerSequenceKey(event: WorkflowEvent): string {
   return `${event.producerId}\u0000${event.producerEpoch}\u0000${event.sequence}`
+}
+
+function parseProducerWatermarkKey(
+  key: string,
+): { readonly producerId: string; readonly producerEpoch: number } | undefined {
+  if (!key.startsWith(PRODUCER_WATERMARK_PREFIX)) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(key.slice(PRODUCER_WATERMARK_PREFIX.length))
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 2) return undefined
+  const producerId: unknown = parsed[0]
+  const producerEpoch: unknown = parsed[1]
+  if (!isBoundedText(producerId) || !isNonNegativeInteger(producerEpoch)) return undefined
+  return { producerId, producerEpoch }
+}
+
+/**
+ * Area watermarks only confirm a mandatory event when no other producer/epoch has an event at
+ * or below the settled frontier in that area, so one producer cannot settle another's sequence.
+ */
+function aggregateAreaConfirms(
+  producers: ReadonlyMap<string, number> | undefined,
+  ownProducerKey: string,
+  settledSequence: number,
+): boolean {
+  if (producers === undefined) return false
+  for (const [producerKey, minSequence] of producers) {
+    if (producerKey === ownProducerKey) continue
+    if (minSequence <= settledSequence) return false
+  }
+  return true
 }
 
 function canonicalJson(value: unknown): string {

@@ -12,6 +12,7 @@ import {
   type DshSessionReplayOptions,
   type DshSessionSnapshotReader,
   type OutboxDeliveryResult,
+  producerWatermarkKey,
   type ReplayApplyResult,
   type ReplayCheckpointState,
   type ReplayCheckpointStore,
@@ -674,6 +675,140 @@ describe('DSH session-event replay', () => {
     ])
     expect(reconstruct.checkProtected('session:s2').allowed).toBe(false)
   })
+
+  it('does not let one producer settle another producer mandatory event in the same session', async () => {
+    const { journal } = await openJournal()
+    const completed: WorkflowEvent = {
+      v: 1,
+      eventId: 'evt-a-1',
+      producerId: 'producer-a',
+      producerEpoch: 1,
+      sequence: 1,
+      workspaceId: WORKSPACE,
+      sessionId: 's1',
+      kind: 'tool/completed',
+      observedAt: 100,
+      payload: { ok: true },
+    }
+    const mandatory: WorkflowEvent = {
+      v: 1,
+      eventId: 'evt-b-1',
+      producerId: 'producer-b',
+      producerEpoch: 1,
+      sequence: 1,
+      workspaceId: WORKSPACE,
+      sessionId: 's1',
+      kind: 'record/submitted',
+      observedAt: 101,
+      payload: { change: 'alpha' },
+      mandatory: true,
+    }
+    expect((await journal.append(completed)).status).toBe('accepted')
+    expect((await journal.append(mandatory)).status).toBe('accepted')
+    const area = `${WORKSPACE}::s1`
+    for (const stage of ['observed', 'persisted', 'applied', 'settled'] as const) {
+      await journal.advanceWatermark(area, stage, 1)
+    }
+    const reconciliation = new FakeReconciliation()
+    const blocked = createReplay(journal, { reconciliation })
+    const report = await blocked.start()
+    expect(report.issues).toMatchObject([
+      {
+        scopeId: 'session:s1',
+        code: 'replay_unsettled_mandatory',
+        retryable: true,
+        clearableByReconciliation: false,
+      },
+    ])
+    expect(report.reconciliation.proven).toBe(true)
+    expect(blocked.checkProtected('session:s1')).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      code: 'replay_unsettled_mandatory',
+    })
+    expect(blocked.checkProtected('change:unrelated').allowed).toBe(true)
+
+    const producerKey = producerWatermarkKey('producer-b', 1)
+    for (const stage of ['observed', 'persisted', 'applied', 'settled'] as const) {
+      await journal.advanceWatermark(producerKey, stage, 1)
+    }
+    const settled = createReplay(journal, { reconciliation })
+    const settledReport = await settled.start()
+    expect(settledReport.issues).toEqual([])
+    expect(settled.checkProtected('session:s1')).toEqual({
+      allowed: true,
+      verdict: 'ALLOW',
+    })
+  })
+
+  it('rolls back cursor progress when only some drafts of a DSH event persist', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    snapshots.setSession('s1', [dshEvent(0)])
+    const store = new MemoryCheckpointStore()
+    const project: DshSessionEventProjector = (dsh, context) => [
+      {
+        eventId: `pair:${context.sessionId}:${String(dsh.seq)}:a`,
+        kind: 'tool/requested',
+        payload: { part: 'a', seq: dsh.seq },
+      },
+      {
+        eventId: `pair:${context.sessionId}:${String(dsh.seq)}:b`,
+        kind: 'tool/requested',
+        payload: { part: 'b', seq: dsh.seq },
+      },
+    ]
+    const flaky = journalSink(journal, { failOnCalls: [2] })
+    const first = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: flaky.sink,
+      project,
+    })
+    const firstReport = await first.start([{ sessionId: 's1' }])
+    expect(firstReport.issues).toMatchObject([
+      { scopeId: 'session:s1', code: 'replay_apply_retry', retryable: true },
+    ])
+    expect(store.snapshot().cursors[0]).toMatchObject({
+      nextSessionSeq: 0,
+      persistedSequence: 0,
+    })
+    expect(store.snapshot().cursors[0]?.lastEventId).toBeUndefined()
+    expect((await journalEvents(journal)).map((event) => event.eventId)).toEqual(['pair:s1:0:a'])
+    expect(first.checkProtected(replayScopeId('s1')).allowed).toBe(false)
+
+    const secondSink = journalSink(journal)
+    const second = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: secondSink.sink,
+      project,
+    })
+    const secondReport = await second.start([{ sessionId: 's1' }])
+    expect(secondReport.issues).toEqual([])
+    expect(secondReport.duplicateEvents).toBe(1)
+    expect(secondReport.reconstructedEventIds).toEqual(['pair:s1:0:b'])
+    const events = await journalEvents(journal)
+    expect(events.map((event) => event.eventId)).toEqual(['pair:s1:0:a', 'pair:s1:0:b'])
+    expect(events.map((event) => event.sequence)).toEqual([1, 2])
+    expect(store.snapshot().cursors[0]).toMatchObject({
+      nextSessionSeq: 1,
+      persistedSequence: 2,
+      lastEventId: 'pair:s1:0:b',
+    })
+    expect(second.checkProtected(replayScopeId('s1')).allowed).toBe(true)
+
+    const thirdSink = journalSink(journal)
+    const third = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: thirdSink.sink,
+      project,
+    })
+    const thirdReport = await third.start([{ sessionId: 's1' }])
+    expect(thirdReport.issues).toEqual([])
+    expect(await journal.records()).toHaveLength(2)
+  })
 })
 
 describe('startup workspace reconciliation', () => {
@@ -1087,6 +1222,89 @@ describe('startup workspace reconciliation', () => {
     expect(reconciliation.applied[2]?.dueRemovedKeys).toEqual(['task-b'])
     expect(store.snapshot().due.map((row) => row.key)).toEqual(['task-a'])
     expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['trigger:a', 'trigger:b'])
+  })
+
+  it('compacts trigger seeds deterministically so the bounded checkpoint round-trips', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    const store = new MemoryCheckpointStore()
+    const reconciliation = new FakeReconciliation()
+    reconciliation.facts = {
+      complete: true,
+      due: [],
+      triggerSeeds: [
+        { key: 't-a', fingerprint: 'a' },
+        { key: 't-b', fingerprint: 'b' },
+        { key: 't-c', fingerprint: 'c' },
+      ],
+      promptRefresh: false,
+    }
+    const first = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 3,
+    })
+    const firstReport = await first.start()
+    expect(firstReport.reconciliation).toMatchObject({
+      complete: true,
+      applied: true,
+      newTriggers: 3,
+      proven: true,
+    })
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['t-a', 't-b', 't-c'])
+
+    reconciliation.facts = {
+      complete: true,
+      due: [],
+      triggerSeeds: [
+        { key: 't-a', fingerprint: 'a' },
+        { key: 't-b', fingerprint: 'b' },
+        { key: 't-d', fingerprint: 'd' },
+      ],
+      promptRefresh: false,
+    }
+    const second = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 3,
+    })
+    const secondReport = await second.start()
+    expect(secondReport.reconciliation).toMatchObject({
+      complete: true,
+      applied: true,
+      newTriggers: 1,
+      proven: true,
+    })
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['t-b', 't-c', 't-d'])
+
+    reconciliation.facts = {
+      complete: true,
+      due: [],
+      triggerSeeds: [
+        { key: 't-b', fingerprint: 'b' },
+        { key: 't-c', fingerprint: 'c' },
+        { key: 't-d', fingerprint: 'd' },
+      ],
+      promptRefresh: false,
+    }
+    const restarted = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 3,
+    })
+    const restartedReport = await restarted.start()
+    expect(restartedReport.integrity).toBe('ok')
+    expect(restartedReport.issues).toEqual([])
+    expect(restartedReport.reconciliation).toMatchObject({
+      complete: true,
+      applied: false,
+      newTriggers: 0,
+      proven: true,
+    })
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['t-b', 't-c', 't-d'])
   })
 })
 
