@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { RuntimeLease } from '../../src/host/runtime/contracts.ts'
-import { LeaseFenceError, LeaseManager } from '../../src/host/runtime/leases.ts'
+import { LeaseBusyError, LeaseFenceError, LeaseManager } from '../../src/host/runtime/leases.ts'
 
 const directories: string[] = []
 
@@ -64,6 +65,7 @@ describe('RuntimeLease manager', () => {
 
     clock = 1020
     revision = 'rev-2'
+    expect(await owner.isCurrent(lease)).toBe(false)
     expect(await owner.verifyFence(lease)).toBe(false)
     let mutated = false
     await expect(
@@ -84,6 +86,9 @@ describe('RuntimeLease manager', () => {
     expect(await owner.isCurrent(renewed)).toBe(true)
     expect(await owner.verifyFence(renewed)).toBe(true)
     expect(await owner.withFence(renewed, (current) => current.epoch)).toBe(1)
+    expect(await owner.renew(lease)).toBeUndefined()
+    expect(await owner.release(lease)).toBe(false)
+    await expect(owner.withFence(lease, () => 'stale handle')).rejects.toThrow(LeaseFenceError)
     expect(await owner.release(renewed)).toBe(true)
     expect(await owner.read()).toBeUndefined()
     expect(await owner.release(renewed)).toBe(false)
@@ -258,5 +263,64 @@ describe('RuntimeLease manager', () => {
     await rm(leasePath)
     expect(await manager.read()).toBeUndefined()
     await expect(manager.withFence(lease, () => 'nope')).rejects.toThrow(LeaseFenceError)
+  })
+
+  it('fences a lease file that lags behind the epoch counter', async () => {
+    const clock = 1000
+    const directory = await tempDir()
+    const owner = new LeaseManager(directory, 'owner-a', { ttlMs: 100, now: () => clock })
+    const other = new LeaseManager(directory, 'owner-b', { ttlMs: 100, now: () => clock })
+    const lease = await mustAcquire(owner)
+    const newerEpoch = {
+      v: 1,
+      epoch: lease.epoch + 1,
+      checksum: createHash('sha256')
+        .update(`epoch:${String(lease.epoch + 1)}`)
+        .digest('hex'),
+    }
+    await writeFile(join(directory, 'epoch.json'), JSON.stringify(newerEpoch))
+
+    expect(await owner.isCurrent(lease)).toBe(false)
+    expect(await owner.verifyFence(lease)).toBe(false)
+    expect(await owner.renew(lease)).toBeUndefined()
+    expect(await owner.release(lease)).toBe(false)
+    await expect(owner.withFence(lease, () => 'stale')).rejects.toThrow(LeaseFenceError)
+
+    const taken = await mustAcquire(owner)
+    expect(taken.epoch).toBe(lease.epoch + 2)
+    expect(await owner.verifyFence(taken)).toBe(true)
+    expect(await other.acquire()).toBeUndefined()
+    expect(await owner.release(taken)).toBe(true)
+  })
+
+  it('reports a busy internal lock as retryable and succeeds on retry', async () => {
+    const directory = await tempDir()
+    expect(() => new LeaseManager(directory, 'owner-a', { ttlMs: 1000, lockWaitMs: -1 })).toThrow(
+      'lockWaitMs must be non-negative',
+    )
+    const holder = new LeaseManager(directory, 'owner-a', {
+      ttlMs: 1000,
+      now: () => 1000,
+      lockWaitMs: 15,
+    })
+    const contender = new LeaseManager(directory, 'owner-a', {
+      ttlMs: 1000,
+      now: () => 1000,
+      lockWaitMs: 15,
+    })
+    const lease = await mustAcquire(holder)
+    const outcome = await holder.withFence(lease, async () => {
+      const failure = await contender
+        .withFence(lease, () => 'too early')
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        )
+      expect(failure).toBeInstanceOf(LeaseBusyError)
+      expect((failure as LeaseBusyError).retryable).toBe(true)
+      return 'holder-committed'
+    })
+    expect(outcome).toBe('holder-committed')
+    expect(await contender.withFence(lease, (current) => current.ownerId)).toBe('owner-a')
   })
 })

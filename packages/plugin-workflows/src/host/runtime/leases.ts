@@ -16,7 +16,13 @@ import { dirname, join } from 'node:path'
 import type { RuntimeLease } from './contracts.js'
 
 export class LeaseFenceError extends Error {
-  override readonly name = 'LeaseFenceError'
+  override readonly name: string = 'LeaseFenceError'
+}
+
+/** The internal lease lock is held elsewhere; retry outside the host handler path. */
+export class LeaseBusyError extends LeaseFenceError {
+  override readonly name = 'LeaseBusyError'
+  readonly retryable = true
 }
 
 export interface LeaseManagerOptions {
@@ -24,6 +30,8 @@ export interface LeaseManagerOptions {
   readonly now?: () => number
   /** Supplies the store revision bound into the lease; a moved revision fails the fence. */
   readonly fence?: () => string | Promise<string>
+  /** Wait for the internal lease lock on renew/release/verify/withFence; lower it for off-host retries. */
+  readonly lockWaitMs?: number
 }
 
 const DEFAULT_TTL_MS = 30_000
@@ -270,17 +278,23 @@ export class LeaseManager {
   private readonly ttlMs: number
   private readonly now: () => number
   private readonly fence: (() => string | Promise<string>) | undefined
+  private readonly lockWaitMs: number
 
   constructor(leaseDir: string, ownerId: string, options: LeaseManagerOptions = {}) {
     if (leaseDir.length === 0) throw new Error('leaseDir is required')
     if (ownerId.length === 0) throw new Error('ownerId is required')
     const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS
     if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new Error('ttlMs must be positive')
+    const lockWaitMs = options.lockWaitMs ?? LOCK_WAIT_MS
+    if (!Number.isFinite(lockWaitMs) || lockWaitMs < 0) {
+      throw new Error('lockWaitMs must be non-negative')
+    }
     this.leaseDir = leaseDir
     this.ownerId = ownerId
     this.ttlMs = ttlMs
     this.now = options.now ?? Date.now
     this.fence = options.fence
+    this.lockWaitMs = lockWaitMs
   }
 
   private get leasePath(): string {
@@ -374,6 +388,8 @@ export class LeaseManager {
     const current = await this.readLeaseFile()
     if (current === undefined || !sameLease(current, candidate)) return false
     if (current.expiresAt <= at || current.ownerId !== this.ownerId) return false
+    // An epoch counter ahead of the lease file means the lease was superseded or rolled back.
+    if ((await this.readEpochFile()) !== current.epoch) return false
     if (this.fence === undefined) return true
     try {
       return (await this.fence()) === current.storeRevision
@@ -397,7 +413,9 @@ export class LeaseManager {
       // shortcut: losing both epoch.json and lease.json resets the epoch to 1; upgrade to an append-only epoch log if that matters.
       const currentEpoch = Math.max(counter ?? 0, existing?.epoch ?? 0)
       if (expectedEpoch !== undefined && expectedEpoch !== currentEpoch) return undefined
-      if (existing !== undefined && existing.expiresAt > at) {
+      const leaseFileCurrent =
+        existing !== undefined && counter !== undefined && counter === existing.epoch
+      if (existing !== undefined && existing.expiresAt > at && leaseFileCurrent) {
         return existing.ownerId === this.ownerId ? existing : undefined
       }
       const storeRevision = await this.readRevision()
@@ -419,16 +437,19 @@ export class LeaseManager {
   async renew(lease: RuntimeLease): Promise<RuntimeLease | undefined> {
     const candidate = this.owns(lease)
     if (candidate === undefined) return undefined
-    const lock = await acquireLock(this.leaseDir, LOCK_WAIT_MS)
+    const lock = await acquireLock(this.leaseDir, this.lockWaitMs)
     if (lock === undefined) return undefined
     try {
       const at = this.now()
       const current = await this.readLeaseFile()
+      const counter = await this.readEpochFile()
       if (
         current === undefined ||
+        !sameLease(current, candidate) ||
         current.ownerId !== this.ownerId ||
         current.epoch !== candidate.epoch ||
-        current.expiresAt <= at
+        current.expiresAt <= at ||
+        counter !== current.epoch
       ) {
         return undefined
       }
@@ -450,14 +471,17 @@ export class LeaseManager {
   async release(lease: RuntimeLease): Promise<boolean> {
     const candidate = this.owns(lease)
     if (candidate === undefined) return false
-    const lock = await acquireLock(this.leaseDir, LOCK_WAIT_MS)
+    const lock = await acquireLock(this.leaseDir, this.lockWaitMs)
     if (lock === undefined) return false
     try {
       const current = await this.readLeaseFile()
+      const counter = await this.readEpochFile()
       if (
         current === undefined ||
+        !sameLease(current, candidate) ||
         current.ownerId !== candidate.ownerId ||
-        current.epoch !== candidate.epoch
+        current.epoch !== candidate.epoch ||
+        counter !== current.epoch
       ) {
         return false
       }
@@ -480,13 +504,26 @@ export class LeaseManager {
     const at = this.now()
     if (candidate.expiresAt <= at) return false
     const current = await this.readLeaseFile()
-    return current !== undefined && current.expiresAt > at && sameLease(current, candidate)
+    if (
+      current === undefined ||
+      current.expiresAt <= at ||
+      !sameLease(current, candidate) ||
+      (await this.readEpochFile()) !== current.epoch
+    ) {
+      return false
+    }
+    if (this.fence === undefined) return true
+    try {
+      return (await this.fence()) === current.storeRevision
+    } catch {
+      return false
+    }
   }
 
   async verifyFence(lease: RuntimeLease): Promise<boolean> {
     const candidate = this.owns(lease)
     if (candidate === undefined) return false
-    const lock = await acquireLock(this.leaseDir, LOCK_WAIT_MS)
+    const lock = await acquireLock(this.leaseDir, this.lockWaitMs)
     if (lock === undefined) return false
     try {
       return await this.checkFenceLocked(candidate)
@@ -499,8 +536,8 @@ export class LeaseManager {
   async withFence<T>(lease: RuntimeLease, fn: (lease: RuntimeLease) => T | Promise<T>): Promise<T> {
     const candidate = this.owns(lease)
     if (candidate === undefined) throw new LeaseFenceError('lease is not owned by this manager')
-    const lock = await acquireLock(this.leaseDir, LOCK_WAIT_MS)
-    if (lock === undefined) throw new LeaseFenceError('lease lock is busy')
+    const lock = await acquireLock(this.leaseDir, this.lockWaitMs)
+    if (lock === undefined) throw new LeaseBusyError('lease lock is busy')
     try {
       if (!(await this.checkFenceLocked(candidate))) {
         throw new LeaseFenceError('lease is stale or fenced')
