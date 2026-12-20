@@ -234,6 +234,12 @@ import {
   retiredRootOfChild,
 } from './retired-roots.js'
 import {
+  HostReviewPreparation,
+  type HostReviewPreparationInput,
+  invalidateHostReviewPreparation,
+  registerHostPreparationInvalidator,
+} from './review/host-preparation.js'
+import {
   concentratedClassSuffix,
   concentratedClassText,
   concentratedFindingClasses,
@@ -429,6 +435,12 @@ export const name = '@dsh-studio/plugin-workflows'
  */
 export const inject = ['agents', 'workingDirectory', 'fs', 'connection', 'systemPrompt']
 
+interface PreparedReview {
+  readonly prepared: ReviewRunInput['prepared']
+  readonly digest: string
+  readonly liveDigest: string
+}
+
 /**
  * The tools whose presence means a legacy activation plugin is installed. The
  * row itself is not readable from a plugin, so its registered tools are the
@@ -502,6 +514,7 @@ export function definitionEventsOf(
     case 'fs.change': {
       const path = event.subject
       invalidatePreparedReviewInputs(workspace, [path])
+      invalidateHostReviewPreparation(workspace, [path])
       // The path is carried raw; a trigger's `{name}` path segment captures the
       // change name, so the engine keeps no product path regex here.
       const events: DefinitionEvent[] = [
@@ -2623,6 +2636,11 @@ export function apply(
   /** One health writer per workspace, created on its first event. */
   const healths = new Map<string, WorkflowHealth>()
   let pluginDisposed = false
+  /** Shared dependency-graph review preparation: strict consumers verify inputs; prewarm never authorizes. */
+  const hostPreparation = new HostReviewPreparation<PreparedReview>()
+  const prewarmPreparation = new HostReviewPreparation<{ readonly changeDigest: string }>()
+  const releaseHostPreparation = registerHostPreparationInvalidator(hostPreparation)
+  const releasePrewarmPreparation = registerHostPreparationInvalidator(prewarmPreparation)
   /** The session most recently observed in each workspace. */
   const activeSession = new WorkspaceKeyedMap<string>()
   /**
@@ -4424,6 +4442,10 @@ export function apply(
   }
   ctx.effect(() => () => {
     pluginDisposed = true
+    releaseHostPreparation()
+    releasePrewarmPreparation()
+    hostPreparation.dispose()
+    prewarmPreparation.dispose()
     for (const health of healths.values()) health.dispose()
     healths.clear()
     for (const watcher of watchers.values()) void watcher.dispose()
@@ -5109,6 +5131,61 @@ export function apply(
     // The store kept moving across every attempt: report the read as unstable
     // so no caller gates on evidence a concurrent change may have superseded.
     return { ...(await stableRuns(workspace, auth, stopped)), stable: false }
+  }
+  /**
+   * Conservative predictive preparation after a checked task is observed: only
+   * the shared worktree index/digest and verified run history are warmed at P4.
+   * No snapshot, lease, record or reviewer is created, and the next consumer
+   * always verifies its own captured inputs.
+   */
+  const prewarmEffects = new Map<string, Promise<void>>()
+  const prewarmReviewInputs = (workspace: string, change: string): void => {
+    if (pluginDisposed || !CHANGE_NAME.test(change)) return
+    const key = `${workspaceStoreKey(workspace)}\u0000${change}`
+    if (prewarmEffects.has(key)) return
+    const work = (async (): Promise<void> => {
+      const auth = storedAuth
+      if (auth === undefined) return
+      const changeDigest = await currentSpecDigest(workspace, change).catch(() => undefined)
+      if (changeDigest === undefined || pluginDisposed) return
+      await prewarmPreparation.prewarm({
+        workspace,
+        scopeId: `prewarm:${change}`,
+        inputDigest: changeDigest,
+        reviewScope: `change:${change}`,
+        changeDigest,
+        worktree: workspace,
+        runGit: defaultGit,
+        verifyHistory: async () => {
+          try {
+            const snapshot = await stableRunsCached(workspace, auth, () => pluginDisposed)
+            if (pluginDisposed || !snapshot.stable || snapshot.revision === undefined) {
+              return { verified: false, revision: snapshot.revision ?? '' }
+            }
+            const proof = await readRunStoreProof(workspace, () => pluginDisposed).catch(
+              () => undefined,
+            )
+            return {
+              verified: proof?.complete === true && proof.revision === snapshot.revision,
+              revision: snapshot.revision,
+            }
+          } catch {
+            return { verified: false, revision: '' }
+          }
+        },
+        prepareSnapshotInputs: () => ({ changeDigest }),
+        verifyFreshness: async () =>
+          !pluginDisposed &&
+          (await currentSpecDigest(workspace, change).catch(() => undefined)) === changeDigest,
+      })
+    })()
+    let tracked: Promise<void>
+    tracked = work
+      .catch(() => undefined)
+      .finally(() => {
+        if (prewarmEffects.get(key) === tracked) prewarmEffects.delete(key)
+      })
+    prewarmEffects.set(key, tracked)
   }
   /** The last turn whose user message was classified, one classification per turn. */
   const intentTurns = new Map<string, number>()
@@ -7420,6 +7497,7 @@ export function apply(
         if (workspace === undefined) return
         if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
           invalidatePreparedReviewInputs(workspace)
+          invalidateHostReviewPreparation(workspace)
         }
         if (!ownedCalls.has(String(exec.callId))) {
           bumpExternalActivity(workspace, String(session.id))
@@ -7738,6 +7816,7 @@ export function apply(
             metrics.ticked.set(ticks.change, retained)
           }
           for (const taskId of ticks.taskIds) retained.add(taskId)
+          prewarmReviewInputs(workspace, ticks.change)
         }
         if (observed.length > 100) observed.shift()
         sessionToolCalls.set(sessionId, observed)
@@ -11035,11 +11114,6 @@ export function apply(
               void tree
               return undefined
             }
-          interface PreparedReview {
-            readonly prepared: ReviewRunInput['prepared']
-            readonly digest: string
-            readonly liveDigest: string
-          }
           // A transient durable-map fault leaves the settlement baseline
           // unprovable: the live fallback still runs with an unknown baseline
           // and skips its durable merge instead of recording a false zero.
@@ -11052,7 +11126,9 @@ export function apply(
           // The decisive fallback stage of this preparation attempt: reset when
           // a preparation starts and set only by a snapshot that could not be built.
           let fallbackCategory: SnapshotFallbackCategory | undefined
-          const prepareInputs = async (signature: InputSignature): Promise<PreparedReview> => {
+          const prepareInputsDirect = async (
+            signature: InputSignature,
+          ): Promise<PreparedReview> => {
             fallbackCategory = undefined
             let integrationEvidence: Pick<
               ReviewRunInput['prepared'],
@@ -11428,6 +11504,91 @@ export function apply(
                 liveTree === undefined
                   ? reviewDigest({ scope: 'task', specDigest })
                   : reviewDigest({ scope: 'task', specDigest, tree: liveTree }),
+            }
+          }
+          const prepareInputs = async (signature: InputSignature): Promise<PreparedReview> => {
+            let preparedDirect: PreparedReview | undefined
+            let directFailure: unknown
+            let directPromise: Promise<PreparedReview> | undefined
+            const prepareScope = `${reviewDefinition.id}:${spec.scope}:${spec.phase ?? 'default'}:${change}:${unitKey}`
+            const request: HostReviewPreparationInput<PreparedReview> = {
+              workspace,
+              scopeId: `review:${prepareScope}`,
+              inputDigest: `${signatureHash(signature)}:${specDigest}`,
+              reviewScope: prepareScope,
+              changeDigest: specDigest,
+              blocks:
+                spec.phase === 'integration'
+                  ? 'integration'
+                  : explicitReview
+                    ? 'next-step'
+                    : 'close',
+              worktree: workspace,
+              runGit: defaultGit,
+              verifyHistory: async () => {
+                try {
+                  const snapshot = await stableRunsCached(workspace, auth, aborted)
+                  if (aborted() || !snapshot.stable || snapshot.revision === undefined) {
+                    return { verified: false, revision: snapshot.revision ?? '' }
+                  }
+                  const proof = await readRunStoreProof(workspace, aborted).catch(() => undefined)
+                  return {
+                    verified: proof?.complete === true && proof.revision === snapshot.revision,
+                    revision: snapshot.revision,
+                  }
+                } catch {
+                  return { verified: false, revision: '' }
+                }
+              },
+              prepareSnapshotInputs: async (context) => {
+                fallbackCategory = undefined
+                const attempt = prepareInputsDirect(signature)
+                directPromise = attempt
+                try {
+                  const prepared = await attempt
+                  if (context.signal.aborted) {
+                    if (prepared.prepared.reviewCwd !== undefined) {
+                      await discardReviewSnapshot(workspace, unitKey, defaultGit).catch(
+                        () => undefined,
+                      )
+                    }
+                    context.signal.throwIfAborted()
+                  }
+                  preparedDirect = prepared
+                  return prepared
+                } catch (error) {
+                  if (!context.signal.aborted) directFailure = error
+                  throw error
+                }
+              },
+              verifyFreshness: async (_captured, prepared) => {
+                if ((mutationEpochs.get(workspace) ?? 0) !== startEpoch) return false
+                if (prepared.snapshot.prepared.specDigest !== specDigest) return false
+                const currentDigest = await currentSpecDigest(workspace, change).catch(
+                  () => undefined,
+                )
+                return currentDigest === specDigest
+              },
+            }
+            try {
+              const shared = await hostPreparation.prepare(request, stop)
+              return shared.snapshot
+            } catch (error) {
+              if (aborted()) throw error
+              if (preparedDirect !== undefined) return preparedDirect
+              if (directFailure !== undefined) throw directFailure
+              if (directPromise !== undefined) {
+                // A failed sibling stage aborts the snapshot stage; wait for its
+                // cleanup before retrying the existing preparation path once.
+                try {
+                  await directPromise
+                } catch {
+                  if (directFailure !== undefined) throw directFailure
+                }
+                if (preparedDirect !== undefined) return preparedDirect
+                if (aborted()) throw error
+              }
+              return prepareInputsDirect(signature)
             }
           }
           const selectedModeOf = (prepared: ReviewRunInput['prepared']): ReviewMode =>
