@@ -1,0 +1,582 @@
+import { MAX_EVENT_TEXT_LENGTH } from './contracts.js'
+import type { ProjectionStore } from './projections.js'
+
+export const DEFAULT_OWNER_INTAKE_MAX_ENTRIES = 1024
+export const DEFAULT_OWNER_INTAKE_BASE_DELAY_MS = 100
+export const DEFAULT_OWNER_INTAKE_MAX_DELAY_MS = 30_000
+
+const MAX_LAST_ERROR_LENGTH = 512
+const MAX_GATE_POISON_IDS = 100_000
+const OWNER_INTAKE_UNAVAILABLE_EVENT_ID = 'owner-intake-unavailable'
+
+export interface OwnerIntakeObservation {
+  readonly eventId: string
+  readonly scopeId: string
+}
+
+export type OwnerIntakeStatus = 'pending' | 'applying' | 'applied' | 'unresolved'
+
+export interface OwnerIntakeRecord {
+  readonly eventId: string
+  readonly scopeId: string
+  readonly status: OwnerIntakeStatus
+  readonly attempts: number
+  readonly nextAttemptAt: number
+  readonly lastError?: string
+}
+
+/** Durable retry metadata; the observation payload is resolved by the caller from its journal. */
+export interface StoredOwnerIntakeRecord {
+  readonly eventId: string
+  readonly scopeId: string
+  readonly status: 'pending' | 'unresolved'
+  readonly attempts: number
+  readonly nextAttemptAt: number
+  readonly lastError?: string
+}
+
+export interface OwnerIntakeStorage {
+  load(): Promise<readonly StoredOwnerIntakeRecord[]> | readonly StoredOwnerIntakeRecord[]
+  save(records: readonly StoredOwnerIntakeRecord[]): Promise<void> | void
+}
+
+export type OwnerIntakeAttempt =
+  | { readonly status: 'applied' }
+  | { readonly status: 'retry'; readonly reason?: string }
+  | { readonly status: 'unresolved'; readonly reason: string }
+
+export type OwnerIntakeApply = (
+  observation: OwnerIntakeObservation,
+) => OwnerIntakeAttempt | Promise<OwnerIntakeAttempt>
+
+export interface OwnerIntakeTimers {
+  setTimeout(callback: () => void, delayMs: number): unknown
+  clearTimeout(handle: unknown): void
+}
+
+export type OwnerIntakeSubmitResult =
+  | {
+      readonly ok: true
+      readonly duplicate: boolean
+      readonly status: OwnerIntakeStatus
+      readonly durable: boolean
+    }
+  | {
+      readonly ok: false
+      readonly reason: 'invalid_observation' | 'retry_queue_full' | 'owner_intake_unavailable'
+      readonly retryable: boolean
+    }
+
+export type OwnerIntakeBlockReason =
+  | 'owner_intake_pending'
+  | 'owner_intake_unresolved'
+  | 'owner_intake_unavailable'
+
+export type OwnerIntakeGateDecision =
+  | { readonly allowed: true }
+  | {
+      readonly allowed: false
+      readonly reason: OwnerIntakeBlockReason
+      readonly eventIds: readonly string[]
+      readonly retryable: boolean
+    }
+
+export interface OwnerIntakeOptions {
+  readonly workspaceId: string
+  readonly projections: ProjectionStore
+  readonly apply: OwnerIntakeApply
+  readonly storage?: OwnerIntakeStorage
+  readonly now?: () => number
+  readonly random?: () => number
+  readonly timers?: OwnerIntakeTimers
+  readonly baseDelayMs?: number
+  readonly maxDelayMs?: number
+  readonly maxEntries?: number
+}
+
+interface Entry {
+  readonly eventId: string
+  readonly scopeId: string
+  status: 'pending' | 'applying' | 'unresolved'
+  attempts: number
+  nextAttemptAt: number
+  lastError?: string
+}
+
+const DEFAULT_TIMERS: OwnerIntakeTimers = {
+  setTimeout(callback, delayMs) {
+    const handle = setTimeout(callback, delayMs)
+    handle.unref?.()
+    return handle
+  },
+  clearTimeout(handle) {
+    clearTimeout(handle as ReturnType<typeof setTimeout>)
+  },
+}
+
+/**
+ * Per-workspace owner-intake retry queue. It never blocks a handler: state changes are
+ * synchronous, attempts run on injected timers, and durable retry metadata goes through
+ * injected storage. Poisoned/unresolved events block only their own scope in projections.
+ */
+export class OwnerIntakeRetry {
+  private readonly workspaceId: string
+  private readonly projections: ProjectionStore
+  private readonly apply: OwnerIntakeApply
+  private readonly storage: OwnerIntakeStorage | undefined
+  private readonly now: () => number
+  private readonly random: () => number
+  private readonly timers: OwnerIntakeTimers
+  private readonly baseDelayMs: number
+  private readonly maxDelayMs: number
+  private readonly maxEntries: number
+  private readonly entries = new Map<string, Entry>()
+  private readonly settled = new Set<string>()
+  private startPromise: Promise<void> | undefined
+  private unavailable = false
+  private disposed = false
+  private attemptTimer: unknown
+  private timerDueAt: number | undefined
+  private persistRetryTimer: unknown
+  private persistRetryAttempt = 0
+  private persistDirty = false
+  private persistChain: Promise<void> = Promise.resolve()
+
+  constructor(options: OwnerIntakeOptions) {
+    if (!isBoundedText(options.workspaceId)) {
+      throw new RangeError('workspaceId must be a non-empty bounded string')
+    }
+    this.workspaceId = options.workspaceId
+    this.projections = options.projections
+    this.apply = options.apply
+    this.storage = options.storage
+    this.baseDelayMs = options.baseDelayMs ?? DEFAULT_OWNER_INTAKE_BASE_DELAY_MS
+    this.maxDelayMs = options.maxDelayMs ?? DEFAULT_OWNER_INTAKE_MAX_DELAY_MS
+    this.maxEntries = options.maxEntries ?? DEFAULT_OWNER_INTAKE_MAX_ENTRIES
+    if (!positiveInteger(this.baseDelayMs)) {
+      throw new RangeError('baseDelayMs must be a positive integer')
+    }
+    if (!positiveInteger(this.maxDelayMs) || this.maxDelayMs < this.baseDelayMs) {
+      throw new RangeError('maxDelayMs must be a positive integer at least baseDelayMs')
+    }
+    if (!positiveInteger(this.maxEntries)) {
+      throw new RangeError('maxEntries must be a positive integer')
+    }
+    this.now = options.now ?? (() => Date.now())
+    this.random = options.random ?? (() => Math.random())
+    this.timers = options.timers ?? DEFAULT_TIMERS
+  }
+
+  /** Loads durable retry metadata, re-poisons its events, and arms due retries without a host event. */
+  start(): Promise<void> {
+    if (this.startPromise === undefined) this.startPromise = this.loadState()
+    return this.startPromise
+  }
+
+  /** Registers one owner observation; duplicate ids never reset attempts or reapply settled work. */
+  async submit(observation: OwnerIntakeObservation): Promise<OwnerIntakeSubmitResult> {
+    if (!isValidObservation(observation)) {
+      return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
+    }
+    const { eventId, scopeId } = observation
+    await this.start()
+    if (this.unavailable || this.disposed) {
+      return Object.freeze({ ok: false, reason: 'owner_intake_unavailable', retryable: true })
+    }
+    const existing = this.entries.get(eventId)
+    if (existing !== undefined) {
+      if (existing.scopeId !== scopeId) {
+        return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
+      }
+      return Object.freeze({
+        ok: true,
+        duplicate: true,
+        status: existing.status,
+        durable: true,
+      })
+    }
+    if (this.settled.has(eventId)) {
+      return Object.freeze({ ok: true, duplicate: true, status: 'applied', durable: true })
+    }
+    if (this.entries.size >= this.maxEntries) {
+      // Unknown poison ids fail closed globally until this event is accepted and settles.
+      this.projections.poisonEvent(this.workspaceId, eventId)
+      return Object.freeze({ ok: false, reason: 'retry_queue_full', retryable: true })
+    }
+    const now = this.now()
+    this.entries.set(eventId, {
+      eventId,
+      scopeId,
+      status: 'pending',
+      attempts: 0,
+      nextAttemptAt: now,
+    })
+    this.projections.poisonEvent(this.workspaceId, eventId)
+    let durable = true
+    try {
+      await this.persist()
+    } catch {
+      durable = false
+    }
+    if (durable) this.armTimer()
+    return Object.freeze({ ok: true, duplicate: false, status: 'pending', durable })
+  }
+
+  /**
+   * Fail-closed projection gate for protected operations (archive, merge, update_goal, close).
+   * Pending/unresolved entries refuse only their own scope; unknown/overflow poisoning refuses all.
+   */
+  checkProtected(scopeId: string): OwnerIntakeGateDecision {
+    if (this.unavailable) return blocked('owner_intake_unavailable', [], true)
+    if (!isBoundedText(scopeId)) return blocked('owner_intake_unavailable', [], false)
+    // Snapshot limits are resolved internally; only the poisoned event list is needed here.
+    const snapshot = this.projections.snapshot(this.workspaceId, {
+      decisions: 1,
+      poisonedEventIds: MAX_GATE_POISON_IDS,
+      leases: 1,
+      invalidatedScopes: 1,
+      workspaces: 1,
+    })
+    if (snapshot.unresolvedOverflow || snapshot.poisonedEventIds.length >= MAX_GATE_POISON_IDS) {
+      return blocked('owner_intake_unavailable', [], true)
+    }
+    const matched: string[] = []
+    for (const eventId of snapshot.poisonedEventIds) {
+      const entry = this.entries.get(eventId)
+      if (entry === undefined) return blocked('owner_intake_unavailable', [eventId], true)
+      if (entry.scopeId !== scopeId || matched.includes(eventId)) continue
+      matched.push(eventId)
+    }
+    for (const entry of this.entries.values()) {
+      if (entry.scopeId === scopeId && !matched.includes(entry.eventId)) matched.push(entry.eventId)
+    }
+    if (matched.length === 0) return Object.freeze({ allowed: true })
+    const unresolved = matched.some((eventId) => this.entries.get(eventId)?.status === 'unresolved')
+    return blocked(
+      unresolved ? 'owner_intake_unresolved' : 'owner_intake_pending',
+      matched,
+      !unresolved,
+    )
+  }
+
+  records(): readonly OwnerIntakeRecord[] {
+    return Object.freeze([...this.entries.values()].map((entry) => Object.freeze({ ...entry })))
+  }
+
+  inspect(eventId: string): OwnerIntakeRecord | undefined {
+    const entry = this.entries.get(eventId)
+    return entry === undefined ? undefined : Object.freeze({ ...entry })
+  }
+
+  flush(): Promise<void> {
+    return this.persistChain
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    if (this.attemptTimer !== undefined) {
+      this.timers.clearTimeout(this.attemptTimer)
+      this.attemptTimer = undefined
+      this.timerDueAt = undefined
+    }
+    if (this.persistRetryTimer !== undefined) {
+      this.timers.clearTimeout(this.persistRetryTimer)
+      this.persistRetryTimer = undefined
+    }
+    if (this.persistDirty) await this.persist().catch(() => undefined)
+    await this.persistChain
+  }
+
+  private async loadState(): Promise<void> {
+    const storage = this.storage
+    if (storage === undefined) {
+      this.armTimer()
+      return
+    }
+    let raw: unknown
+    try {
+      raw = await storage.load()
+    } catch {
+      this.markUnavailable()
+      return
+    }
+    const records = parseStoredRecords(raw, this.maxEntries)
+    if (records === undefined) {
+      this.markUnavailable()
+      return
+    }
+    for (const record of records) {
+      this.entries.set(record.eventId, {
+        eventId: record.eventId,
+        scopeId: record.scopeId,
+        status: record.status,
+        attempts: record.attempts,
+        nextAttemptAt: record.nextAttemptAt,
+        ...(record.lastError === undefined ? {} : { lastError: record.lastError }),
+      })
+      this.projections.poisonEvent(this.workspaceId, record.eventId)
+    }
+    this.armTimer()
+  }
+
+  private markUnavailable(): void {
+    this.unavailable = true
+    this.projections.poisonEvent(this.workspaceId, OWNER_INTAKE_UNAVAILABLE_EVENT_ID)
+  }
+
+  private armTimer(): void {
+    if (this.disposed || this.unavailable) return
+    let dueAt: number | undefined
+    for (const entry of this.entries.values()) {
+      if (entry.status !== 'pending') continue
+      if (dueAt === undefined || entry.nextAttemptAt < dueAt) dueAt = entry.nextAttemptAt
+    }
+    if (dueAt === undefined) {
+      if (this.attemptTimer !== undefined) {
+        this.timers.clearTimeout(this.attemptTimer)
+        this.attemptTimer = undefined
+        this.timerDueAt = undefined
+      }
+      return
+    }
+    if (
+      this.attemptTimer !== undefined &&
+      this.timerDueAt !== undefined &&
+      this.timerDueAt <= dueAt
+    ) {
+      return
+    }
+    if (this.attemptTimer !== undefined) this.timers.clearTimeout(this.attemptTimer)
+    this.timerDueAt = dueAt
+    this.attemptTimer = this.timers.setTimeout(
+      () => {
+        this.attemptTimer = undefined
+        this.timerDueAt = undefined
+        if (!this.disposed) this.runDue()
+      },
+      Math.max(0, dueAt - this.now()),
+    )
+  }
+
+  private runDue(): void {
+    const now = this.now()
+    const due: Entry[] = []
+    for (const entry of this.entries.values()) {
+      if (entry.status === 'pending' && entry.nextAttemptAt <= now) due.push(entry)
+    }
+    for (const entry of due) {
+      entry.status = 'applying'
+      void this.runAttempt(entry)
+    }
+    this.armTimer()
+  }
+
+  private async runAttempt(entry: Entry): Promise<void> {
+    let outcome: OwnerIntakeAttempt
+    try {
+      outcome = normalizeAttempt(
+        await this.apply({ eventId: entry.eventId, scopeId: entry.scopeId }),
+      )
+    } catch (error) {
+      outcome = { status: 'retry', reason: errorText(error) }
+    }
+    if (this.disposed || this.entries.get(entry.eventId) !== entry) return
+    if (outcome.status === 'applied') {
+      this.entries.delete(entry.eventId)
+      this.projections.resolvePoisonEvent(this.workspaceId, entry.eventId)
+      this.markSettled(entry.eventId)
+    } else if (outcome.status === 'unresolved') {
+      entry.status = 'unresolved'
+      entry.lastError = boundedError(outcome.reason)
+      this.projections.poisonEvent(this.workspaceId, entry.eventId)
+    } else {
+      entry.status = 'pending'
+      entry.attempts += 1
+      entry.lastError = boundedError(outcome.reason ?? 'owner intake attempt failed')
+      entry.nextAttemptAt = this.now() + this.delayFor(entry.attempts)
+      this.projections.poisonEvent(this.workspaceId, entry.eventId)
+    }
+    this.armTimer()
+    void this.persist().catch(() => undefined)
+  }
+
+  private markSettled(eventId: string): void {
+    this.settled.delete(eventId)
+    this.settled.add(eventId)
+    while (this.settled.size > this.maxEntries) {
+      const oldest = this.settled.values().next().value
+      if (oldest === undefined) break
+      this.settled.delete(oldest)
+    }
+  }
+
+  private delayFor(attempt: number): number {
+    const exponent = Math.max(0, Math.min(attempt - 1, 30))
+    const ceiling = Math.min(this.maxDelayMs, this.baseDelayMs * 2 ** exponent)
+    const noise = clamp01(this.random())
+    return Math.max(0, Math.floor(ceiling * (0.5 + 0.5 * noise)))
+  }
+
+  private storedRecords(): StoredOwnerIntakeRecord[] {
+    const records: StoredOwnerIntakeRecord[] = []
+    for (const entry of this.entries.values()) {
+      records.push(
+        Object.freeze({
+          eventId: entry.eventId,
+          scopeId: entry.scopeId,
+          status: entry.status === 'unresolved' ? 'unresolved' : 'pending',
+          attempts: entry.attempts,
+          nextAttemptAt: entry.nextAttemptAt,
+          ...(entry.lastError === undefined ? {} : { lastError: entry.lastError }),
+        }),
+      )
+    }
+    records.sort((left, right) =>
+      left.eventId < right.eventId ? -1 : left.eventId > right.eventId ? 1 : 0,
+    )
+    return records
+  }
+
+  private persist(): Promise<void> {
+    const storage = this.storage
+    if (storage === undefined) return Promise.resolve()
+    this.persistDirty = true
+    const run = this.persistChain.then(async () => {
+      if (!this.persistDirty) return
+      this.persistDirty = false
+      const records = this.storedRecords()
+      try {
+        await storage.save(records)
+        this.persistRetryAttempt = 0
+        if (this.persistRetryTimer !== undefined) {
+          this.timers.clearTimeout(this.persistRetryTimer)
+          this.persistRetryTimer = undefined
+        }
+        this.armTimer()
+      } catch (error) {
+        this.persistDirty = true
+        this.schedulePersistRetry()
+        throw error
+      }
+    })
+    this.persistChain = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
+  private schedulePersistRetry(): void {
+    if (this.disposed || this.storage === undefined || this.persistRetryTimer !== undefined) return
+    this.persistRetryAttempt += 1
+    const delay = this.delayFor(this.persistRetryAttempt)
+    this.persistRetryTimer = this.timers.setTimeout(() => {
+      this.persistRetryTimer = undefined
+      if (this.disposed) return
+      void this.persist().catch(() => undefined)
+    }, delay)
+  }
+}
+
+function blocked(
+  reason: OwnerIntakeBlockReason,
+  eventIds: readonly string[],
+  retryable: boolean,
+): OwnerIntakeGateDecision {
+  return Object.freeze({
+    allowed: false,
+    reason,
+    eventIds: Object.freeze([...eventIds]),
+    retryable,
+  })
+}
+
+function normalizeAttempt(value: unknown): OwnerIntakeAttempt {
+  if (isRecord(value)) {
+    if (value.status === 'applied') return { status: 'applied' }
+    if (value.status === 'unresolved') {
+      const reason =
+        typeof value.reason === 'string' && value.reason.length > 0
+          ? value.reason
+          : 'owner intake unresolved'
+      return { status: 'unresolved', reason: boundedError(reason) }
+    }
+    if (value.status === 'retry') {
+      const reason =
+        typeof value.reason === 'string' && value.reason.length > 0
+          ? value.reason
+          : 'owner intake attempt failed'
+      return { status: 'retry', reason: boundedError(reason) }
+    }
+  }
+  return { status: 'retry', reason: 'invalid owner-intake attempt result' }
+}
+
+function parseStoredRecords(
+  value: unknown,
+  maxEntries: number,
+): StoredOwnerIntakeRecord[] | undefined {
+  if (!Array.isArray(value) || value.length > maxEntries) return undefined
+  const seen = new Set<string>()
+  const records: StoredOwnerIntakeRecord[] = []
+  for (const raw of value) {
+    if (!isRecord(raw)) return undefined
+    const { eventId, scopeId, status, attempts, nextAttemptAt, lastError } = raw
+    if (!isBoundedText(eventId) || !isBoundedText(scopeId)) return undefined
+    if (status !== 'pending' && status !== 'unresolved') return undefined
+    if (typeof attempts !== 'number' || !Number.isSafeInteger(attempts) || attempts < 0) {
+      return undefined
+    }
+    if (typeof nextAttemptAt !== 'number' || !Number.isFinite(nextAttemptAt)) return undefined
+    if (lastError !== undefined && !isBoundedText(lastError)) return undefined
+    if (seen.has(eventId)) return undefined
+    seen.add(eventId)
+    records.push(
+      Object.freeze({
+        eventId,
+        scopeId,
+        status,
+        attempts,
+        nextAttemptAt,
+        ...(lastError === undefined ? {} : { lastError }),
+      }),
+    )
+  }
+  return records
+}
+
+function isValidObservation(value: unknown): value is OwnerIntakeObservation {
+  return isRecord(value) && isBoundedText(value.eventId) && isBoundedText(value.scopeId)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isBoundedText(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_EVENT_TEXT_LENGTH
+}
+
+function positiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.min(1, Math.max(0, value))
+}
+
+function errorText(error: unknown): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : 'owner-intake attempt failed'
+  return boundedError(raw.length === 0 ? 'owner-intake attempt failed' : raw)
+}
+
+function boundedError(value: string): string {
+  return value.length <= MAX_LAST_ERROR_LENGTH ? value : value.slice(0, MAX_LAST_ERROR_LENGTH)
+}
