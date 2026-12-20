@@ -404,6 +404,13 @@ import {
   type OwnerIntakeGateDecision,
   UNSUPPORTED_OWNER_TEXT_MESSAGE,
 } from './runtime/owner-intake.js'
+import {
+  ownerIntakeIncomingDecisionSync,
+  ownerIntakeIncomingFile,
+  ownerIntakeIncomingReadOnlyDecision,
+  type ReadOnlyOwnerIntakeIncomingState,
+  readOwnerIntakeIncomingStateReadOnlySync,
+} from './runtime/owner-intake-incoming.js'
 import { ownerIntakeStateFile } from './runtime/owner-intake-storage.js'
 import { ProjectionStore } from './runtime/projections.js'
 import { HandlerLatencyRecorder, type MeasuredHandler, measuredCallback } from './runtime/spans.js'
@@ -2401,31 +2408,15 @@ export const Config: ReturnType<typeof z.object> = new Proxy(configSchema, {
   },
 }) as ReturnType<typeof z.object>
 
-/** Whether a tool result is only this plugin's own retryable PENDING refusal. */
-function isOwnPreparedRefusalResult(result: unknown): boolean {
-  let text = ''
-  try {
-    text = boundedToolResultText(result as ToolExecutionResult, 8_000).text
-  } catch {
-    text = ''
-  }
-  const record =
-    typeof result === 'object' && result !== null
-      ? (result as { readonly error?: unknown })
-      : undefined
-  const errorMessage =
-    typeof record?.error === 'object' &&
-    record.error !== null &&
-    typeof (record.error as { readonly message?: unknown }).message === 'string'
-      ? String((record.error as { readonly message: unknown }).message)
-      : ''
-  const message = `${text}\n${errorMessage}`
+/** Whether a refusal reason is this plugin's own retryable PENDING refusal. */
+function isOwnPreparedRefusalText(text: string): boolean {
   return (
-    message.includes('workflows state is being prepared') ||
-    message.includes('is being prepared; retry the call') ||
-    message.includes('managed merge decision is being prepared') ||
-    message.includes('PENDING defer-unavailable') ||
-    message.includes('is refused: PENDING ')
+    text.includes('workflows state is being prepared') ||
+    text.includes('is being prepared; retry the call') ||
+    text.includes('managed merge decision is being prepared') ||
+    text.includes('PENDING defer-unavailable') ||
+    text.includes('is refused: PENDING ') ||
+    text.includes('is being prepared; retry')
   )
 }
 
@@ -3347,6 +3338,20 @@ export function apply(
   const ownPendingRetryTurns = new Set<string>()
   const ownPendingRetryKey = (sessionId: string, turn: number | undefined): string =>
     `${sessionId}\u0000${String(turn ?? -1)}`
+  /** Calls whose latest handler return was our own retryable PENDING refusal. */
+  const ownPendingRefusalCalls = new Set<string>()
+  const ownPendingRefusalKey = (sessionId: string, callId: unknown): string =>
+    `${sessionId}\u0000${String(callId ?? '')}`
+  const rememberOwnPendingRefusal = (sessionId: string, callId: unknown, reason: string): void => {
+    if (callId === undefined || String(callId) === '' || !isOwnPreparedRefusalText(reason)) {
+      return
+    }
+    if (ownPendingRefusalCalls.size >= 512) {
+      const oldest = ownPendingRefusalCalls.values().next().value
+      if (oldest !== undefined) ownPendingRefusalCalls.delete(oldest)
+    }
+    ownPendingRefusalCalls.add(ownPendingRefusalKey(sessionId, callId))
+  }
   const PENDING_CLOSE_STEER = 'workflows state is being prepared; retry close'
   const bumpWorkspaceExternalActivity = (workspace: string): void => {
     const workspaceKey = workspaceStoreKey(workspace)
@@ -3540,7 +3545,11 @@ export function apply(
   }
   const ownerIntakeReadOnlyStates = new Map<
     string,
-    { readonly state: ReadOnlyOwnerIntakeState; readonly readAt: number }
+    {
+      readonly state: ReadOnlyOwnerIntakeState
+      readonly incoming: ReadOnlyOwnerIntakeIncomingState
+      readonly readAt: number
+    }
   >()
   const ownerIntakeReadOnlyRefreshes = new Map<string, Promise<void>>()
   /** Refresh the cross-process read-only queue view without taking ownership. */
@@ -3550,21 +3559,59 @@ export function apply(
     if (inFlight !== undefined) return inFlight
     const run = (async () => {
       let state: ReadOnlyOwnerIntakeState
+      let incoming: ReadOnlyOwnerIntakeIncomingState
       try {
         const auth = await ensureAuth()
-        state =
-          auth === undefined
-            ? { kind: 'invalid' }
-            : await readOwnerIntakeStateReadOnly(workspace, auth.runtimeJournalKey())
+        if (auth === undefined) {
+          state = { kind: 'invalid' }
+          incoming = { kind: 'invalid' }
+        } else {
+          const key = auth.runtimeJournalKey()
+          state = await readOwnerIntakeStateReadOnly(workspace, key)
+          incoming = readOwnerIntakeIncomingStateReadOnlySync(
+            ownerIntakeIncomingFile(workspace),
+            ownerIntakeKey(workspace),
+            key,
+          )
+        }
       } catch {
         state = { kind: 'invalid' }
+        incoming = { kind: 'invalid' }
       }
-      ownerIntakeReadOnlyStates.set(key, { state, readAt: Date.now() })
+      ownerIntakeReadOnlyStates.set(key, { state, incoming, readAt: Date.now() })
     })().finally(() => {
       ownerIntakeReadOnlyRefreshes.delete(key)
     })
     ownerIntakeReadOnlyRefreshes.set(key, run)
     return run
+  }
+  const combineOwnerIntakeDecisions = (
+    decisions: readonly OwnerIntakeGateDecision[],
+  ): OwnerIntakeGateDecision => {
+    if (
+      decisions.some(
+        (decision) => !decision.allowed && decision.reason === 'owner_intake_unavailable',
+      )
+    ) {
+      return Object.freeze({
+        allowed: false,
+        reason: 'owner_intake_unavailable' as const,
+        eventIds: Object.freeze([]),
+        retryable: false,
+      })
+    }
+    const blocked = decisions.filter(
+      (decision): decision is Extract<OwnerIntakeGateDecision, { allowed: false }> =>
+        !decision.allowed,
+    )
+    if (blocked.length === 0) return Object.freeze({ allowed: true })
+    const unresolved = blocked.some((decision) => decision.reason === 'owner_intake_unresolved')
+    return Object.freeze({
+      allowed: false,
+      reason: unresolved ? ('owner_intake_unresolved' as const) : ('owner_intake_pending' as const),
+      eventIds: Object.freeze([...new Set(blocked.flatMap((decision) => decision.eventIds))]),
+      retryable: !unresolved && blocked.every((decision) => decision.retryable),
+    })
   }
   const ownerIntakeDecisionFor = (
     workspace: string,
@@ -3572,7 +3619,20 @@ export function apply(
     sessionId: string,
   ): OwnerIntakeGateDecision => {
     const local = handle.intake.checkProtected(sessionId)
-    if (local.allowed || local.reason !== 'owner_intake_unavailable') return local
+    if (local.allowed) {
+      const auth = storedAuth
+      if (auth === undefined) return local
+      return combineOwnerIntakeDecisions([
+        local,
+        ownerIntakeIncomingDecisionSync(
+          ownerIntakeIncomingFile(workspace),
+          ownerIntakeKey(workspace),
+          auth.runtimeJournalKey(),
+          sessionId,
+        ),
+      ])
+    }
+    if (local.reason !== 'owner_intake_unavailable') return local
     const localBlocked = handle.intake
       .records()
       .filter(
@@ -3599,7 +3659,12 @@ export function apply(
       void refreshOwnerIntakeReadOnly(workspace).catch(() => undefined)
     }
     const remote =
-      snapshot === undefined ? undefined : ownerIntakeReadOnlyDecision(snapshot.state, sessionId)
+      snapshot === undefined
+        ? undefined
+        : combineOwnerIntakeDecisions([
+            ownerIntakeReadOnlyDecision(snapshot.state, sessionId),
+            ownerIntakeIncomingReadOnlyDecision(snapshot.incoming, sessionId),
+          ])
     const remoteBlock =
       remote !== undefined && !remote.allowed && remote.reason !== 'owner_intake_unavailable'
         ? remote
@@ -3627,10 +3692,18 @@ export function apply(
     // cached async snapshot may predate a newly saved remote observation.
     const auth = storedAuth
     if (auth === undefined) return local
-    const authoritative = ownerIntakeReadOnlyDecision(
-      readOwnerIntakeStateReadOnlySync(workspace, auth.runtimeJournalKey()),
-      sessionId,
-    )
+    const authoritative = combineOwnerIntakeDecisions([
+      ownerIntakeReadOnlyDecision(
+        readOwnerIntakeStateReadOnlySync(workspace, auth.runtimeJournalKey()),
+        sessionId,
+      ),
+      ownerIntakeIncomingDecisionSync(
+        ownerIntakeIncomingFile(workspace),
+        ownerIntakeKey(workspace),
+        auth.runtimeJournalKey(),
+        sessionId,
+      ),
+    ])
     return authoritative
   }
   const ownerIntakeRefusal = (
@@ -8277,7 +8350,10 @@ export function apply(
         workspace = workspaceFor(services, session)
         if (workspace === undefined) return
         const activeWorkspace = workspace
-        if (isOwnPreparedRefusalResult(result)) {
+        const ownPendingRefusal =
+          result.isError === true &&
+          ownPendingRefusalCalls.delete(ownPendingRefusalKey(String(session.id), exec.callId))
+        if (ownPendingRefusal) {
           pendingCallSeq.delete(String(exec.callId))
           const retryKey = ownPendingRetryKey(
             String(session.id),
@@ -15406,24 +15482,48 @@ export function apply(
     }
     return { state: 'loading', revision }
   }
+  const protectedCombinedInputDigest = async (
+    workspace: string,
+    auxiliaryWorkspaces: readonly string[] = [],
+  ): Promise<string | undefined> => {
+    const fingerprint = await protectedInputFingerprint(workspace).catch(() => undefined)
+    if (fingerprint === undefined) return undefined
+    const auxiliary = [
+      ...new Set(auxiliaryWorkspaces.filter((entry) => entry !== '' && entry !== workspace)),
+    ].sort()
+    if (auxiliary.length === 0) return fingerprint
+    const entries: Array<[string, string]> = [[workspaceStoreKey(workspace), fingerprint]]
+    for (const auxiliaryWorkspace of auxiliary) {
+      const auxiliaryDigest = await protectedInputFingerprint(auxiliaryWorkspace).catch(
+        () => undefined,
+      )
+      if (auxiliaryDigest === undefined) return undefined
+      entries.push([workspaceStoreKey(auxiliaryWorkspace), auxiliaryDigest])
+    }
+    entries.sort(([left], [right]) => left.localeCompare(right))
+    return `multi:${createHash('sha256')
+      .update(entries.map(([key, digest]) => `${key}\u0000${digest}`).join('\n'))
+      .digest('hex')}`
+  }
   const protectedObservationFor = async (
     workspace: string,
+    auxiliaryWorkspaces: readonly string[] = [],
   ): Promise<ProtectedObservation | undefined> => {
     try {
-      const fingerprint = await protectedInputFingerprint(workspace)
-      if (fingerprint === undefined) return undefined
+      const inputDigest = await protectedCombinedInputDigest(workspace, auxiliaryWorkspaces)
+      if (inputDigest === undefined) return undefined
       const head =
         (await resolveCommit(workspace, 'HEAD', defaultGit).catch(() => undefined)) ??
         `nogit:${workspaceStoreKey(workspace)}`
       const refs: Record<string, string> = { HEAD: head }
       return {
         storeRevision: protectedStoreRevision(workspace),
-        changeRevision: fingerprint,
-        evidenceRevision: fingerprint,
+        changeRevision: inputDigest,
+        evidenceRevision: inputDigest,
         ownerFrontier: 0,
         evaluatedThrough: 0,
         head,
-        inputDigest: fingerprint,
+        inputDigest,
         refs,
       }
     } catch {
@@ -15815,6 +15915,10 @@ export function apply(
         const sessionId = String(agent.session.id)
         const sessionGenerationAtEntry = sessionGeneration(sessionId)
         const entryTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId)
+        const pendingDeny = (reason: string): { kind: 'deny'; reason: string } => {
+          rememberOwnPendingRefusal(sessionId, exec.callId, reason)
+          return { kind: 'deny', reason }
+        }
         const cancelled = (): boolean =>
           exec.signal?.aborted === true ||
           sessionGeneration(sessionId) !== sessionGenerationAtEntry ||
@@ -15848,10 +15952,7 @@ export function apply(
           // Any tool can be a configured tool.pre-execute trigger, so a cold
           // catalog must not silently skip rule evaluation. Fail closed and
           // prepare the catalog in the background; the caller retries immediately.
-          return {
-            kind: 'deny',
-            reason: 'workflows state is being prepared; retry the call',
-          }
+          return pendingDeny('workflows state is being prepared; retry the call')
         }
         const observed: DefinitionEvent = {
           kind: 'tool.pre-execute',
@@ -15968,7 +16069,7 @@ export function apply(
           if (cached !== undefined) {
             if (cached.decision.kind === 'deny') {
               preExecutePrepared.delete(operationKey)
-              return { kind: 'deny', reason: cached.decision.reason }
+              return pendingDeny(cached.decision.reason)
             }
             if (protectedInputs && cached.confirmed !== true) {
               scheduleProtectedConfirmation(
@@ -15983,10 +16084,7 @@ export function apply(
                   ...(cached.inputDigest === undefined ? {} : { inputDigest: cached.inputDigest }),
                 },
               )
-              return {
-                kind: 'deny',
-                reason: 'workflows state is being prepared; retry the call',
-              }
+              return pendingDeny('workflows state is being prepared; retry the call')
             }
             preExecutePrepared.delete(operationKey)
             applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn)
@@ -16001,10 +16099,7 @@ export function apply(
             sessionGenerationAtEntry,
             protectedInputs,
           )
-          return {
-            kind: 'deny',
-            reason: 'workflows state is being prepared; retry the call',
-          }
+          return pendingDeny('workflows state is being prepared; retry the call')
         }
         if (workflowsMutation) {
           const key = hostStateKey(workspace, sessionId)
@@ -16015,10 +16110,7 @@ export function apply(
             !recoveriesSettled.has(workspace)
           ) {
             prepareHostState(workspace, sessionId)
-            return {
-              kind: 'deny',
-              reason: 'workflows state is being prepared; retry the call',
-            }
+            return pendingDeny('workflows state is being prepared; retry the call')
           }
         }
         if (!couldAct && !statusRead && definitions !== undefined) {
@@ -16088,6 +16180,8 @@ export function apply(
         return managedMergeFailure('workflows: the managed merge has no shell command')
       }
       const mergeSessionId = String(agent.session.id)
+      const rememberMergePending = (reason: string): void =>
+        rememberOwnPendingRefusal(mergeSessionId, exec.callId, reason)
       const mergeGeneration = sessionGeneration(mergeSessionId)
       const mergeTurn = turns.get(mergeSessionId) ?? recoveredTurns.get(mergeSessionId)
       const mergeStopped = (): boolean =>
@@ -16269,6 +16363,11 @@ export function apply(
           },
         })
         if (!protectedBase.ok) {
+          if (protectedBase.status === 'PENDING') {
+            rememberMergePending(
+              `${protectedBase.status} ${protectedBase.code}: ${protectedBase.reason}`,
+            )
+          }
           return managedMergeFailure(
             `the managed base update is refused: ${protectedBase.status} ${protectedBase.code}: ${protectedBase.reason}`,
           )
@@ -16308,7 +16407,13 @@ export function apply(
           'the target checkout head does not match the checked base pair; recheck the live pair and retry',
         )
       }
-      const mergeInputDigest = await protectedInputFingerprint(workspace).catch(() => undefined)
+      const mergeAuxiliaryWorkspaces = sameWorkspace(managed.changeWorkspace, workspace)
+        ? []
+        : [managed.changeWorkspace]
+      const mergeInputDigest = await protectedCombinedInputDigest(
+        workspace,
+        mergeAuxiliaryWorkspaces,
+      )
       if (mergeInputDigest === undefined) {
         return managedMergeFailure(
           'the protected inputs could not be read; no managed merge was executed',
@@ -16339,6 +16444,7 @@ export function apply(
         generation: sessionGeneration(mergeActorSession),
         callId: `merge:${String(exec.callId ?? managed.change)}`,
         operationFingerprint: protectedExecFingerprint(workspace, exec, command),
+        auxiliaryWorkspaces: mergeAuxiliaryWorkspaces,
         expectedInputDigest: mergeInputDigest,
         definitions: protectedDefinitionsState(workspace),
         recovery: async () => {
@@ -16360,7 +16466,7 @@ export function apply(
           }
           const intakeRefusal = ownerIntakeCheck(workspace, mergeActorSession, 'merge')
           if (intakeRefusal !== undefined) return { allow: false, reason: intakeRefusal }
-          const liveDigest = await protectedInputFingerprint(workspace).catch(() => undefined)
+          const liveDigest = await protectedCombinedInputDigest(workspace, mergeAuxiliaryWorkspaces)
           if (liveDigest === undefined || liveDigest !== mergeInputDigest) {
             return {
               allow: false,
@@ -16395,6 +16501,11 @@ export function apply(
         },
       })
       if (!protectedMerge.ok) {
+        if (protectedMerge.status === 'PENDING') {
+          rememberMergePending(
+            `${protectedMerge.status} ${protectedMerge.code}: ${protectedMerge.reason}`,
+          )
+        }
         return managedMergeFailure(
           `the managed merge is refused: ${protectedMerge.status} ${protectedMerge.code}: ${protectedMerge.reason}`,
         )
@@ -16471,6 +16582,11 @@ export function apply(
           const prepared = preparedProtectedByCall.get(protectedKey)
           preparedProtectedByCall.delete(protectedKey)
           if (prepared === undefined) {
+            rememberOwnPendingRefusal(
+              protectedSessionId,
+              exec.callId,
+              'workflows state is being prepared; retry the call (PENDING defer-unavailable)',
+            )
             return Promise.resolve(
               managedMergeFailure(
                 'workflows state is being prepared; retry the call (PENDING defer-unavailable)',
@@ -16492,6 +16608,11 @@ export function apply(
               await protectedActions
                 .abandonPrepared(prepared, 'the protected authorization is stale')
                 .catch(() => undefined)
+              rememberOwnPendingRefusal(
+                protectedSessionId,
+                exec.callId,
+                'workflows state is being prepared; retry the call (PENDING defer-unavailable)',
+              )
               return managedMergeFailure(
                 'workflows state is being prepared; retry the call (PENDING defer-unavailable)',
               )
@@ -16607,6 +16728,13 @@ export function apply(
                 },
               })
               if (!rebound.ok) {
+                if (rebound.status === 'PENDING') {
+                  rememberOwnPendingRefusal(
+                    protectedSessionId,
+                    exec.callId,
+                    `${rebound.status} ${rebound.code}: ${rebound.reason}`,
+                  )
+                }
                 return managedMergeFailure(
                   `the ${label} is refused: ${rebound.status} ${rebound.code}: ${rebound.reason}`,
                 )
@@ -16618,6 +16746,11 @@ export function apply(
                     'the protected inputs changed after confirmation',
                   )
                   .catch(() => undefined)
+                rememberOwnPendingRefusal(
+                  protectedSessionId,
+                  exec.callId,
+                  'PENDING input-changed: the protected inputs changed after confirmation; retry the call',
+                )
                 return managedMergeFailure(
                   `the ${label} is refused: PENDING input-changed: the protected inputs changed after confirmation; retry the call`,
                 )
@@ -16637,6 +16770,13 @@ export function apply(
               return next()
             })
             if (!outcome.ok) {
+              if (outcome.status === 'PENDING') {
+                rememberOwnPendingRefusal(
+                  protectedSessionId,
+                  exec.callId,
+                  `${outcome.status} ${outcome.code}: ${outcome.reason}`,
+                )
+              }
               return managedMergeFailure(
                 `the ${label} is refused: ${outcome.status} ${outcome.code}${outcome.retryable ? ' (retryable)' : ''}: ${outcome.reason}`,
               )
@@ -16679,6 +16819,11 @@ export function apply(
               }
             })
           }
+          rememberOwnPendingRefusal(
+            sessionId,
+            exec.callId,
+            'workflows: the managed merge decision is being prepared; retry the call',
+          )
           return Promise.resolve(
             managedMergeFailure(
               'workflows: the managed merge decision is being prepared; retry the call',
@@ -16762,6 +16907,11 @@ export function apply(
         const proof = changeLeadProofs.get(proofKey)
         if (proof === undefined) {
           prepareChangeLeadProof(workspace, sessionId, generation, proofKey)
+          rememberOwnPendingRefusal(
+            sessionId,
+            exec.callId,
+            'workflows: the Change Lead write guard is being prepared; retry the call',
+          )
           return Promise.resolve(
             managedMergeFailure(
               'workflows: the Change Lead write guard is being prepared; retry the call',
@@ -17345,13 +17495,15 @@ export function apply(
         const retryEffectiveReal = await canonicalLanePath(effectiveCwd)
         const retryTargetReal = await canonicalLanePath(resolve(effectiveCwd, cwd))
         if (pluginDisposed || sessionGeneration(session) !== requestedGeneration) return
+        const pending = (pendingLaneStarts.get(session) ?? []).find(
+          (entry) => entry.callId === callId || entry.operationKey === key,
+        )
         if (
           retryEffectiveReal !== undefined &&
           retryEffectiveReal === prepared.effectiveCwdReal &&
           retryTargetReal !== undefined &&
           retryTargetReal === prepared.verifiedRoot
         ) {
-          const pending = pendingLaneStartFor(session, callId, key)
           if (
             pending !== undefined &&
             pending.root === prepared.verifiedRoot &&
@@ -17367,14 +17519,16 @@ export function apply(
             return
           }
         }
-        forgetPendingLaneStart(session, callId)
+        workerLaneGuards.delete(key)
+        const reservationCallId = pending?.callId ?? callId
+        forgetPendingLaneStart(session, reservationCallId)
         prepareWorkerLaneRoot(
           workspace,
           session,
           requestedGeneration,
           key,
           target,
-          callId,
+          reservationCallId,
           effectiveCwd,
           cwd,
           identityKey,
@@ -17424,6 +17578,11 @@ export function apply(
             return await next()
           }
           prepareSendMessageLaneGuard(exec, agent, activeWorkspace, sessionId, generation, key)
+          rememberOwnPendingRefusal(
+            sessionId,
+            exec.callId,
+            'workflows state is being prepared; retry the call',
+          )
           return {
             kind: 'deny' as const,
             reason: 'workflows state is being prepared; retry the call',
@@ -17466,6 +17625,11 @@ export function apply(
             callId,
             effectiveCwd,
           )
+          rememberOwnPendingRefusal(
+            session,
+            exec.callId,
+            'workflows state is being prepared; retry the call',
+          )
           return {
             kind: 'deny' as const,
             reason: 'workflows state is being prepared; retry the call',
@@ -17490,60 +17654,68 @@ export function apply(
         const identityKey = workerLaneGuardIdentityKey(effectiveCwd, target.cwd, target)
         const pendingForCall = pendingLaneStartFor(session, callId, key)
         const prepared = workerLaneGuards.get(key)
-        if (prepared !== undefined) {
-          workerLaneGuards.delete(key)
-          if (prepared.identityKey === identityKey) {
-            if (prepared.kind === 'deny') {
-              return {
-                kind: 'deny' as const,
-                reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
-              }
-            }
-            if (prepared.revalidated === true) {
-              const pending = pendingForCall ?? pendingLaneStartFor(session, callId, key)
-              if (
-                pending !== undefined &&
-                pending.root === prepared.verifiedRoot &&
-                pending.store === prepared.verifiedStore &&
-                pending.laneKey === target.laneKey &&
-                pending.fingerprint === target.fingerprint &&
-                pending.mode === target.mode &&
-                pending.change === target.change &&
-                pending.planTag === target.planTag &&
-                pending.cwd === target.cwd
-              ) {
-                return await next()
-              }
-            } else if (
-              prepared.verifiedRoot !== undefined &&
-              prepared.effectiveCwdReal !== undefined
-            ) {
-              // Re-resolve the canonical paths in the background at retry: a
-              // junction/symlink retarget leaves the argument string unchanged
-              // while the actual checkout moves, so only the canonical root
-              // may authorize launch.
-              revalidateWorkerLaneGuard(
-                workspace,
-                session,
-                generation,
-                key,
-                target,
-                callId,
-                effectiveCwd,
-                target.cwd,
-                identityKey,
-                prepared,
-              )
-              return {
-                kind: 'deny' as const,
-                reason: 'workflows state is being prepared; retry the call',
-              }
+        if (prepared !== undefined && prepared.identityKey === identityKey) {
+          if (prepared.kind === 'deny') {
+            workerLaneGuards.delete(key)
+            return {
+              kind: 'deny' as const,
+              reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
             }
           }
+          if (prepared.revalidated === true) {
+            const pending = pendingForCall ?? pendingLaneStartFor(session, callId, key)
+            if (
+              pending !== undefined &&
+              pending.root === prepared.verifiedRoot &&
+              pending.store === prepared.verifiedStore &&
+              pending.laneKey === target.laneKey &&
+              pending.fingerprint === target.fingerprint &&
+              pending.mode === target.mode &&
+              pending.change === target.change &&
+              pending.planTag === target.planTag &&
+              pending.cwd === target.cwd
+            ) {
+              workerLaneGuards.delete(key)
+              return await next()
+            }
+          } else if (
+            prepared.verifiedRoot !== undefined &&
+            prepared.effectiveCwdReal !== undefined
+          ) {
+            // Re-resolve the canonical paths in the background at retry: a
+            // junction/symlink retarget leaves the argument string unchanged
+            // while the actual checkout moves, so only the canonical root
+            // may authorize launch. Keep the prepared guard while the recheck
+            // runs so another retry never re-reserves the occupied root.
+            revalidateWorkerLaneGuard(
+              workspace,
+              session,
+              generation,
+              key,
+              target,
+              callId,
+              effectiveCwd,
+              target.cwd,
+              identityKey,
+              prepared,
+            )
+            rememberOwnPendingRefusal(
+              session,
+              exec.callId,
+              'workflows state is being prepared; retry the call',
+            )
+            return {
+              kind: 'deny' as const,
+              reason: 'workflows state is being prepared; retry the call',
+            }
+          }
+        }
+        if (prepared !== undefined) {
           // The prepared allow is bound to a verified root and exact destination:
           // a replay with another cwd/lane identity or a retargeted canonical root
           // is discarded, never allowed; a missing verified root fails closed too.
-          forgetPendingLaneStart(session, callId)
+          workerLaneGuards.delete(key)
+          forgetPendingLaneStart(session, pendingForCall?.reservationCallId ?? callId)
         }
         prepareWorkerLaneRoot(
           workspace,
@@ -17555,6 +17727,11 @@ export function apply(
           effectiveCwd,
           target.cwd,
           identityKey,
+        )
+        rememberOwnPendingRefusal(
+          session,
+          exec.callId,
+          'workflows state is being prepared; retry the call',
         )
         return {
           kind: 'deny' as const,

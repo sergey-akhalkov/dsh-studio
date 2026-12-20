@@ -140,6 +140,37 @@ class BusyLoadStorage extends MemoryStorage {
   }
 }
 
+class DelayedIncomingStorage extends MemoryStorage {
+  readonly enqueueCalls: string[] = []
+  private readonly waiters: Array<() => void> = []
+
+  enqueueIncoming(
+    observation: { readonly eventId: string; readonly scopeId: string },
+    payload: unknown,
+  ): Promise<{
+    readonly eventId: string
+    readonly scopeId: string
+    readonly payload: unknown
+    readonly enqueuedAt: number
+  }> {
+    this.enqueueCalls.push(observation.eventId)
+    return new Promise((resolve) => {
+      this.waiters.push(() => {
+        resolve({
+          eventId: observation.eventId,
+          scopeId: observation.scopeId,
+          payload,
+          enqueuedAt: 0,
+        })
+      })
+    })
+  }
+
+  releaseIncoming(): void {
+    for (const release of this.waiters.splice(0)) release()
+  }
+}
+
 function createIntake(options: {
   readonly timers: FakeTimers
   readonly projections?: ProjectionStore
@@ -1271,5 +1302,84 @@ describe('OwnerIntakeRetry', () => {
       },
     ])
     await intake.dispose()
+  })
+
+  it('reserves capacity and blocks the scope synchronously during a delayed incoming write, then restarts with bounded state', async () => {
+    const timers = new FakeTimers()
+    const storage = new DelayedIncomingStorage()
+    const projections = new ProjectionStore()
+    const applied: string[] = []
+    const { intake } = createIntake({
+      timers,
+      projections,
+      storage,
+      maxEntries: 2,
+      apply: (observation) => {
+        applied.push(observation.eventId)
+        return { status: 'applied' }
+      },
+    })
+    await intake.start()
+    const first = intake.submit({ eventId: 'evt-1', scopeId: 'scope-a' })
+    const second = intake.submit({ eventId: 'evt-2', scopeId: 'scope-b' })
+    await settle()
+    expect(storage.enqueueCalls).toEqual(['evt-1', 'evt-2'])
+    expect(intake.checkProtected('scope-a')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-1'],
+      retryable: true,
+    })
+    expect(intake.checkProtected('scope-b')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-2'],
+      retryable: true,
+    })
+    const overflow = intake.submit({ eventId: 'evt-3', scopeId: 'scope-c' })
+    expect(await overflow).toEqual({
+      ok: false,
+      reason: 'retry_queue_full',
+      retryable: true,
+    })
+    expect(projections.isPoisoned('ws', 'evt-3')).toBe(true)
+    storage.releaseIncoming()
+    expect(await first).toEqual({
+      ok: true,
+      duplicate: false,
+      status: 'pending',
+      durable: true,
+    })
+    expect(await second).toEqual({
+      ok: true,
+      duplicate: false,
+      status: 'pending',
+      durable: true,
+    })
+    expect(intake.records().map((record) => record.eventId)).toEqual(['evt-1', 'evt-2'])
+    expect(storage.records).toHaveLength(2)
+    expect(applied).toEqual([])
+    await intake.dispose()
+
+    const restarted = createIntake({
+      timers: new FakeTimers(),
+      projections: new ProjectionStore(),
+      storage: new MemoryStorage(storage.records),
+      maxEntries: 2,
+      apply: () => ({ status: 'applied' }),
+    })
+    await restarted.intake.start()
+    expect(
+      restarted.intake
+        .records()
+        .map((record) => record.eventId)
+        .sort(),
+    ).toEqual(['evt-1', 'evt-2'])
+    expect(restarted.intake.checkProtected('scope-a')).toMatchObject({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-1'],
+    })
+    await restarted.intake.dispose()
   })
 })

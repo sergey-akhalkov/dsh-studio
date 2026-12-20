@@ -1667,7 +1667,9 @@ export async function integrateRootCandidate(input: {
           false,
         )
       }
-      const readMergeHead = async (): Promise<
+      const readMergeHead = async (
+        signal: AbortSignal | undefined = input.signal,
+      ): Promise<
         { readonly readable: true; readonly head?: string } | { readonly readable: false }
       > => {
         try {
@@ -1675,14 +1677,14 @@ export async function integrateRootCandidate(input: {
             await runGit(
               ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'],
               input.targetWorkspace,
-              input.signal,
+              signal,
             )
           )
             .toString('utf8')
             .trim()
           return raw === '' ? { readable: true } : { readable: true, head: raw }
         } catch (error) {
-          if (input.signal?.aborted === true) throw error
+          if (signal?.aborted === true) throw error
           const exitCode = (error as { readonly exitCode?: number }).exitCode
           return exitCode === 1 ? { readable: true } : { readable: false }
         }
@@ -1717,11 +1719,17 @@ export async function integrateRootCandidate(input: {
           input.signal,
         )
       } catch {
-        const pendingAfter = await readMergeHead()
+        // Recovery checks and abort must never reuse the aborted execution
+        // signal: an aborted signal would skip reading MERGE_HEAD and leave
+        // the incomplete merge behind.
+        const cleanupSignal = new AbortController().signal
+        const pendingAfter = await readMergeHead(cleanupSignal).catch(() => ({
+          readable: false as const,
+        }))
         // Abort only the merge this attempt started; a pre-existing merge state
         // must never be destroyed by a failed integration.
         if (pendingAfter.readable && pendingAfter.head === branchHead) {
-          await runGit(['merge', '--abort'], input.targetWorkspace, input.signal).catch(
+          await runGit(['merge', '--abort'], input.targetWorkspace, cleanupSignal).catch(
             () => undefined,
           )
         }

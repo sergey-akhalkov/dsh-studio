@@ -522,4 +522,105 @@ describe('live protected action wiring', () => {
     }
     expect(allowed).toBe(true)
   })
+
+  it('still records operations for a successful result whose text mentions prepared state', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const execution = host.provided.get('workflowsExecution') as {
+      recordHostObservation: (...args: unknown[]) => Promise<unknown>
+    }
+    const spy = vi.spyOn(execution, 'recordHostObservation').mockResolvedValue(undefined)
+    await host.emit(
+      'tools/result',
+      {
+        agent: host.agent,
+        callId: 'call-success-with-pending-text',
+        name: 'subagent_fork',
+        arguments: {},
+      },
+      {
+        isError: false,
+        content: [{ type: 'text', text: 'workflows state is being prepared; retry the call' }],
+      },
+    )
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(spy.mock.calls.some((args) => args[2] === 'call-success-with-pending-text')).toBe(true)
+  })
+
+  it('binds a managed merge to both target and change-worktree input digests', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const baseDir = await tempWorkspace()
+    const target = join(baseDir, 'target')
+    const source = join(baseDir, 'source')
+    await mkdir(target, { recursive: true })
+    const git = (cwd: string, ...args: string[]): string =>
+      execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(target, 'init', '-b', 'main')
+    git(target, 'config', 'user.email', 'test@example.com')
+    git(target, 'config', 'user.name', 'Test')
+    await writeFile(join(target, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(join(target, 'README.md'), 'target\n', 'utf8')
+    git(target, 'add', '-A')
+    git(target, 'commit', '-m', 'init')
+    const initial = git(target, 'rev-parse', 'HEAD')
+    git(target, 'worktree', 'add', '-b', 'lane/auth', source, 'main')
+    await mkdir(join(source, 'openspec', 'changes', 'auth'), { recursive: true })
+    await mkdir(join(source, 'src'), { recursive: true })
+    await writeFile(
+      join(source, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '# Tasks\n\n- [ ] 1.1 Task\n',
+      'utf8',
+    )
+    await writeFile(join(source, 'src', 'app.ts'), 'export const app = 1\n', 'utf8')
+    git(source, 'add', '-A')
+    git(source, 'commit', '-m', 'change')
+    const host = fakeHost(target)
+    apply(host.ctx as never)
+    const gate = host.provided.get('workflowsMergeGate') as {
+      authorize(input: unknown): Promise<{ ok: boolean; reason?: string }>
+    }
+    const original = gate.authorize
+    let authorizeCalls = 0
+    gate.authorize = async () => {
+      authorizeCalls += 1
+      if (authorizeCalls === 2) {
+        await writeFile(
+          join(source, 'openspec', 'changes', 'auth', 'tasks.md'),
+          '# Tasks\n\n- [ ] 1.1 Changed evidence\n',
+          'utf8',
+        )
+      }
+      return { ok: true }
+    }
+    try {
+      const command = 'git merge lane/auth'
+      await allowPreExecute(host, 'call-dual-prepare', 'pwsh', { command })
+      let ordinary = false
+      const result = await host.emit(
+        'tools/execute',
+        {
+          agent: host.agent,
+          callId: 'call-dual-execute',
+          name: 'pwsh',
+          arguments: { command },
+          signal: new AbortController().signal,
+        },
+        async () => {
+          ordinary = true
+          return { isError: false }
+        },
+      )
+      expect(authorizeCalls).toBe(2)
+      expect(ordinary).toBe(false)
+      expect(result).toMatchObject({ isError: true })
+      expect(JSON.stringify(result)).toMatch(
+        /input-changed|revision-changed|managed merge is refused/u,
+      )
+      expect(git(target, 'rev-parse', 'refs/heads/main')).toBe(initial)
+    } finally {
+      gate.authorize = original
+    }
+  })
 })

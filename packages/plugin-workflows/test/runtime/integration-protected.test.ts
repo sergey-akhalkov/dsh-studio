@@ -415,4 +415,53 @@ describe('protected action coordinator', () => {
     expect(outcome).toMatchObject({ ok: false, status: 'DENY', code: 'disposed' })
     expect(existsSync(join(workspace, '.dsh'))).toBe(false)
   })
+
+  it('binds auxiliary workspace input digests and revalidates them under the lease lock', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'workflows-protected-aux-'))
+    const auxiliary = await mkdtemp(join(tmpdir(), 'workflows-protected-aux-evidence-'))
+    directories.push(workspace, auxiliary)
+    const primaryDigest = 'primary-1'
+    let auxiliaryDigest = 'evidence-1'
+    const coordinator = new ProtectedActionCoordinator({
+      observe: async (observedWorkspace, auxiliaries = []) => {
+        const digest =
+          observedWorkspace === workspace
+            ? [primaryDigest, ...auxiliaries.map(() => auxiliaryDigest)].join('|')
+            : auxiliaryDigest
+        return {
+          storeRevision: 'store-1',
+          changeRevision: digest,
+          evidenceRevision: digest,
+          ownerFrontier: 0,
+          evaluatedThrough: 0,
+          head: SHA_A,
+          inputDigest: digest,
+        }
+      },
+      storeRevision: () => 'store-1',
+      auth: async () => AUTH,
+      leaseDirectory: () => join(workspace, '.dsh', 'workflows', 'runtime', 'lease'),
+    })
+    coordinators.push(coordinator)
+    const prepared = await coordinator.prepareProtected({
+      workspace,
+      operation: 'managed-merge',
+      session: 'session-1',
+      turn: '1',
+      callId: 'call-merge',
+      operationFingerprint: 'merge:dual',
+      auxiliaryWorkspaces: [auxiliary],
+      definitions: { state: 'ready', revision: 'defs-1' },
+      gate: () => ({ allow: true }),
+    })
+    expect(prepared.ok).toBe(true)
+    if (!prepared.ok) return
+    expect(prepared.prepared.binding.inputDigest).toBe('primary-1|evidence-1')
+    auxiliaryDigest = 'evidence-2'
+    const run = vi.fn(async () => 'never')
+    const outcome = await coordinator.executeProtected(prepared.prepared, run)
+    expect(outcome).toMatchObject({ ok: false, status: 'DENY' })
+    expect(['input-changed', 'revision-changed']).toContain((outcome as { code?: string }).code)
+    expect(run).not.toHaveBeenCalled()
+  })
 })

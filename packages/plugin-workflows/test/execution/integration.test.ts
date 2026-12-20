@@ -1424,6 +1424,37 @@ describe('root integration queue and frozen batches', () => {
     expect(git(root, 'rev-parse', 'main')).toBe(base)
     expect(git(root, 'status', '--porcelain')).toBe('')
 
+    // A Stop after Git started the merge still cleans up MERGE_HEAD through an
+    // independent non-aborted cleanup signal.
+    const mergeStop = new AbortController()
+    const stoppedDuringMerge = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch: authBatch,
+      dependenciesSatisfied: true,
+      signal: mergeStop.signal,
+      authorize: async () => ({ ok: true }),
+      runGit: async (args, cwd, signal) => {
+        if (
+          args[0] === 'merge' &&
+          args[1] === '--no-ff' &&
+          args[2] === '--no-edit' &&
+          args[3] !== undefined
+        ) {
+          await defaultGit([...args, '--no-commit'], cwd, new AbortController().signal)
+          mergeStop.abort()
+          throw new Error('stopped during git merge')
+        }
+        return await defaultGit(args, cwd, signal)
+      },
+    })
+    expect(stoppedDuringMerge).toMatchObject({ ok: false, code: 'CANCELLED' })
+    expect(() => git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+
     // Advance the target in a way that conflicts with auth but not with gamma.
     await write(root, 'src/shared.ts', 'export const shared = 3\n')
     const advancedBase = await commit(root, 'advance target')

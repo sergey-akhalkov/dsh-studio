@@ -8,6 +8,7 @@ import { apply as applyHost } from '../../src/host/index.ts'
 import { workspaceStoreKey } from '../../src/host/runs.ts'
 import { ObservedOwnerIntakeRetry } from '../../src/host/runtime/integration-owner-intake.ts'
 import type { StoredOwnerIntakeRecord } from '../../src/host/runtime/owner-intake.ts'
+import { ownerIntakeIncomingFile } from '../../src/host/runtime/owner-intake-incoming.ts'
 import {
   OwnerIntakeFileStorage,
   ownerIntakeStateFile,
@@ -580,6 +581,45 @@ describe('owner intake durability across disabled execution and cross-process lo
       })
       const reason = denialReason(goal.result)
       return !goal.nextCalled && reason.includes('still pending') && reason.includes(eventId)
+    }, 5_000)
+  })
+
+  it('combines the signed incoming journal with the read-only state and fails closed on pending or corrupt incoming data', async () => {
+    const workspace = await gitWorkspace()
+    await seedRecords(workspace, [])
+    const liveOwner = storageFor(workspace)
+    await liveOwner.load()
+    cleanups.push(() => liveOwner.release())
+    await liveOwner.enqueueIncoming(
+      { eventId: 'evt-incoming-pending', scopeId: 'session-1' },
+      ownerInput(workspace, 'evt-incoming-pending'),
+    )
+    const host = createHost(workspace)
+    apply(host)
+    await waitUntil(async () => {
+      const goal = await host.preExecute(host.agent, 'goal-incoming-pending', 'update_goal', {
+        action: 'complete',
+      })
+      const reason = denialReason(goal.result)
+      return (
+        !goal.nextCalled &&
+        reason.includes('still pending') &&
+        reason.includes('evt-incoming-pending')
+      )
+    }, 5_000)
+
+    await writeFile(ownerIntakeIncomingFile(workspace), '{"v":1,"broken":true}', 'utf8')
+    const corruptHost = createHost(workspace)
+    apply(corruptHost)
+    await waitUntil(async () => {
+      const goal = await corruptHost.preExecute(
+        corruptHost.agent,
+        'goal-incoming-corrupt',
+        'update_goal',
+        { action: 'complete' },
+      )
+      const reason = denialReason(goal.result)
+      return !goal.nextCalled && reason.includes('not ready or is unreadable')
     }, 5_000)
   })
 

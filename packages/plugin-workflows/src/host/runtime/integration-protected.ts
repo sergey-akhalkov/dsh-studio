@@ -53,6 +53,8 @@ export interface ProtectedActionGate {
   readonly generation?: number
   readonly scopeId?: string
   readonly operationFingerprint: string
+  /** Extra worktrees whose input digests must be bound and revalidated together. */
+  readonly auxiliaryWorkspaces?: readonly string[]
   /** When set, prepare refuses PENDING if the freshly observed input digest differs. */
   readonly expectedInputDigest?: string
   readonly definitions?: DefinitionsState
@@ -75,6 +77,7 @@ export type ProtectedActionRunRequest<T> = ProtectedActionGate & {
 
 export interface PreparedProtectedAction {
   readonly workspace: string
+  readonly contextKey: string
   readonly authorizationId: string
   readonly binding: ProtectedBinding
   readonly authority: ProtectedAuthority
@@ -92,7 +95,10 @@ export type ProtectedActionOutcome<T> =
   | ProtectedHostRefusal
 
 export interface ProtectedActionCoordinatorOptions {
-  readonly observe: (workspace: string) => Promise<ProtectedObservation | undefined>
+  readonly observe: (
+    workspace: string,
+    auxiliaryWorkspaces?: readonly string[],
+  ) => Promise<ProtectedObservation | undefined>
   readonly storeRevision: (workspace: string) => string | Promise<string>
   readonly auth: () => Promise<ProtectedHostAuth | undefined>
   readonly workerHealth?: () => 'ready' | 'degraded'
@@ -131,6 +137,18 @@ function errorText(error: unknown): string {
   return bounded(error instanceof Error ? error.message : String(error))
 }
 
+function normalizeAuxiliaryWorkspaces(
+  workspace: string,
+  auxiliary: readonly string[] | undefined,
+): readonly string[] {
+  if (auxiliary === undefined) return []
+  return [...new Set(auxiliary.filter((entry) => entry !== '' && entry !== workspace))].sort()
+}
+
+function coordinatorContextKey(workspace: string, auxiliary: readonly string[]): string {
+  return [workspace, ...auxiliary].join('\u0000')
+}
+
 /**
  * Live two-phase guard for protected Workflows side effects.
  *
@@ -143,6 +161,7 @@ function errorText(error: unknown): string {
 export class ProtectedActionCoordinator {
   private readonly options: ProtectedActionCoordinatorOptions
   private readonly contexts = new Map<string, WorkspaceContext>()
+  private readonly managers = new Map<string, LeaseManager>()
   private readonly ownerId: string
   private readonly now: () => number
   private disposed = false
@@ -161,6 +180,7 @@ export class ProtectedActionCoordinator {
     this.disposed = true
     for (const context of this.contexts.values()) context.host.dispose(reason)
     this.contexts.clear()
+    this.managers.clear()
   }
 
   async prepareProtected(request: ProtectedActionGate): Promise<ProtectedPrepareOutcome> {
@@ -178,7 +198,7 @@ export class ProtectedActionCoordinator {
     run: (binding: ProtectedBinding) => T | Promise<T>,
     refTransition?: ProtectedRefTransition,
   ): Promise<ProtectedActionOutcome<T>> {
-    const context = this.contexts.get(prepared.workspace)
+    const context = this.contexts.get(prepared.contextKey)
     if (context === undefined || this.disposed) {
       return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
     }
@@ -219,7 +239,7 @@ export class ProtectedActionCoordinator {
     prepared: PreparedProtectedAction,
     reason = 'protected authorization abandoned',
   ): Promise<void> {
-    const context = this.contexts.get(prepared.workspace)
+    const context = this.contexts.get(prepared.contextKey)
     if (context === undefined) return
     context.host.revoke(
       {
@@ -310,7 +330,9 @@ export class ProtectedActionCoordinator {
     }
     if (this.disposed)
       return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
-    const context = this.contextFor(workspace, auth)
+    const auxiliaryWorkspaces = normalizeAuxiliaryWorkspaces(workspace, request.auxiliaryWorkspaces)
+    const contextKey = coordinatorContextKey(workspace, auxiliaryWorkspaces)
+    const context = this.contextFor(workspace, auth, auxiliaryWorkspaces)
     if (context === undefined) {
       return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
     }
@@ -328,12 +350,12 @@ export class ProtectedActionCoordinator {
         return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
       }
       if (candidate === undefined) {
-        const probe = await this.observeSafe(workspace)
+        const probe = await this.observeSafe(workspace, auxiliaryWorkspaces)
         return probe === undefined
           ? pending('store-unreadable', 'the protected store could not be read; retry later')
           : pending('lease-busy', 'the protected lease lock is busy; retry later')
       }
-      const observed = await this.observeSafe(workspace)
+      const observed = await this.observeSafe(workspace, auxiliaryWorkspaces)
       if (this.disposed) {
         await context.leases.release(candidate).catch(() => false)
         return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
@@ -473,6 +495,7 @@ export class ProtectedActionCoordinator {
       ok: true,
       prepared: {
         workspace,
+        contextKey,
         authorizationId: result.authorizationId,
         binding,
         authority,
@@ -483,17 +506,30 @@ export class ProtectedActionCoordinator {
     }
   }
 
-  private contextFor(workspace: string, auth: ProtectedHostAuth): WorkspaceContext | undefined {
-    if (this.disposed) return undefined
-    const existing = this.contexts.get(workspace)
+  private managerFor(workspace: string): LeaseManager {
+    const existing = this.managers.get(workspace)
     if (existing !== undefined) return existing
-    const projections = new ProjectionStore()
     const leaseDirectory = this.options.leaseDirectory
       ? this.options.leaseDirectory(workspace)
       : join(workspace, '.dsh', 'workflows', 'runtime', 'lease')
     const leases = new LeaseManager(leaseDirectory, this.ownerId, {
       fence: () => this.options.storeRevision(workspace),
     })
+    this.managers.set(workspace, leases)
+    return leases
+  }
+
+  private contextFor(
+    workspace: string,
+    auth: ProtectedHostAuth,
+    auxiliaryWorkspaces: readonly string[],
+  ): WorkspaceContext | undefined {
+    if (this.disposed) return undefined
+    const contextKey = coordinatorContextKey(workspace, auxiliaryWorkspaces)
+    const existing = this.contexts.get(contextKey)
+    if (existing !== undefined) return existing
+    const projections = new ProjectionStore()
+    const leases = this.managerFor(workspace)
     const host = new ProtectedExecutionHost({
       projections,
       leases,
@@ -501,7 +537,7 @@ export class ProtectedActionCoordinator {
       workerHealth: () => (this.workerReady() ? 'ready' : 'degraded'),
       now: this.now,
       readStore: async () => {
-        const observation = await this.observeSafe(workspace)
+        const observation = await this.observeSafe(workspace, auxiliaryWorkspaces)
         if (observation === undefined) return undefined
         const body: ProtectedStoreBody = {
           workspace,
@@ -525,13 +561,16 @@ export class ProtectedActionCoordinator {
       },
     })
     const context: WorkspaceContext = { projections, leases, host }
-    this.contexts.set(workspace, context)
+    this.contexts.set(contextKey, context)
     return context
   }
 
-  private async observeSafe(workspace: string): Promise<ProtectedObservation | undefined> {
+  private async observeSafe(
+    workspace: string,
+    auxiliaryWorkspaces: readonly string[] = [],
+  ): Promise<ProtectedObservation | undefined> {
     try {
-      const observation = await this.options.observe(workspace)
+      const observation = await this.options.observe(workspace, auxiliaryWorkspaces)
       if (observation === undefined) return undefined
       if (
         typeof observation.storeRevision !== 'string' ||

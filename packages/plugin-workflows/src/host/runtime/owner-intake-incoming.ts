@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import {
   mkdir,
   open,
@@ -12,7 +13,7 @@ import {
 } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { MAX_EVENT_TEXT_LENGTH } from './contracts.js'
-import { ownerIntakeWorkspaceKey } from './owner-intake.js'
+import { type OwnerIntakeGateDecision, ownerIntakeWorkspaceKey } from './owner-intake.js'
 
 const DOMAIN = 'workflows/runtime/owner-intake/incoming/v1'
 const VERSION = 1
@@ -192,70 +193,7 @@ export class OwnerIntakeIncomingJournal {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return Object.freeze([])
       throw error
     }
-    if (Buffer.byteLength(content, 'utf8') > this.maxBytes) {
-      throw new OwnerIntakeIncomingCorruptionError('owner-intake incoming journal is oversized')
-    }
-    let raw: unknown
-    try {
-      raw = JSON.parse(content)
-    } catch (error) {
-      throw new OwnerIntakeIncomingCorruptionError(
-        `owner-intake incoming journal is not valid JSON: ${String(error)}`,
-      )
-    }
-    if (
-      !isPlainRecord(raw) ||
-      !hasExactKeys(raw, ['v', 'workspaceId', 'entries', 'hmac']) ||
-      raw.v !== VERSION ||
-      typeof raw.workspaceId !== 'string' ||
-      ownerIntakeWorkspaceKey(raw.workspaceId) !== this.workspaceId ||
-      !Array.isArray(raw.entries) ||
-      typeof raw.hmac !== 'string' ||
-      !HEX_SIGNATURE.test(raw.hmac) ||
-      !this.verify(key, raw)
-    ) {
-      throw new OwnerIntakeIncomingCorruptionError(
-        'owner-intake incoming journal failed integrity validation',
-      )
-    }
-    if (raw.entries.length > this.maxEntries) {
-      throw new OwnerIntakeIncomingCorruptionError('owner-intake incoming journal exceeds bounds')
-    }
-    const entries: OwnerIntakeIncomingEntry[] = []
-    const seen = new Set<string>()
-    for (const candidate of raw.entries) {
-      if (
-        !isPlainRecord(candidate) ||
-        !hasExactKeys(candidate, ['eventId', 'scopeId', 'payload', 'enqueuedAt'])
-      ) {
-        throw new OwnerIntakeIncomingCorruptionError(
-          'owner-intake incoming journal entry is invalid',
-        )
-      }
-      const { eventId, scopeId, payload, enqueuedAt } = candidate
-      if (
-        !boundedText(eventId) ||
-        !boundedText(scopeId) ||
-        typeof enqueuedAt !== 'number' ||
-        !Number.isSafeInteger(enqueuedAt) ||
-        enqueuedAt < 0 ||
-        seen.has(eventId)
-      ) {
-        throw new OwnerIntakeIncomingCorruptionError(
-          'owner-intake incoming journal entry is invalid',
-        )
-      }
-      seen.add(eventId)
-      entries.push(
-        Object.freeze({
-          eventId,
-          scopeId,
-          payload,
-          enqueuedAt,
-        }),
-      )
-    }
-    return Object.freeze(entries)
+    return parseIncomingEntries(content, this.workspaceId, key, this.maxEntries, this.maxBytes)
   }
 
   private async writeDocument(
@@ -466,20 +404,176 @@ export class OwnerIntakeIncomingJournal {
     }
     return key
   }
+}
 
-  private verify(key: Buffer, document: Record<string, unknown>): boolean {
-    if (typeof document.hmac !== 'string' || !HEX_SIGNATURE.test(document.hmac)) return false
-    const signed = {
-      v: document.v,
-      workspaceId: document.workspaceId,
-      entries: document.entries,
-    }
-    const expected = createHmac('sha256', key)
-      .update(`${DOMAIN}\n${canonicalJson(signed)}`)
-      .digest()
-    const actual = Buffer.from(document.hmac, 'hex')
-    return expected.length === actual.length && timingSafeEqual(expected, actual)
+function parseIncomingEntries(
+  content: string,
+  workspaceId: string,
+  key: Buffer,
+  maxEntries: number,
+  maxBytes: number,
+): readonly OwnerIntakeIncomingEntry[] {
+  if (Buffer.byteLength(content, 'utf8') > maxBytes) {
+    throw new OwnerIntakeIncomingCorruptionError('owner-intake incoming journal is oversized')
   }
+  let raw: unknown
+  try {
+    raw = JSON.parse(content)
+  } catch (error) {
+    throw new OwnerIntakeIncomingCorruptionError(
+      `owner-intake incoming journal is not valid JSON: ${String(error)}`,
+    )
+  }
+  if (
+    !isPlainRecord(raw) ||
+    !hasExactKeys(raw, ['v', 'workspaceId', 'entries', 'hmac']) ||
+    raw.v !== VERSION ||
+    typeof raw.workspaceId !== 'string' ||
+    ownerIntakeWorkspaceKey(raw.workspaceId) !== workspaceId ||
+    !Array.isArray(raw.entries) ||
+    typeof raw.hmac !== 'string' ||
+    !HEX_SIGNATURE.test(raw.hmac) ||
+    !verifyIncomingSignature(key, raw)
+  ) {
+    throw new OwnerIntakeIncomingCorruptionError(
+      'owner-intake incoming journal failed integrity validation',
+    )
+  }
+  if (raw.entries.length > maxEntries) {
+    throw new OwnerIntakeIncomingCorruptionError('owner-intake incoming journal exceeds bounds')
+  }
+  const entries: OwnerIntakeIncomingEntry[] = []
+  const seen = new Set<string>()
+  for (const candidate of raw.entries) {
+    if (
+      !isPlainRecord(candidate) ||
+      !hasExactKeys(candidate, ['eventId', 'scopeId', 'payload', 'enqueuedAt'])
+    ) {
+      throw new OwnerIntakeIncomingCorruptionError('owner-intake incoming journal entry is invalid')
+    }
+    const { eventId, scopeId, payload, enqueuedAt } = candidate
+    if (
+      !boundedText(eventId) ||
+      !boundedText(scopeId) ||
+      typeof enqueuedAt !== 'number' ||
+      !Number.isSafeInteger(enqueuedAt) ||
+      enqueuedAt < 0 ||
+      seen.has(eventId)
+    ) {
+      throw new OwnerIntakeIncomingCorruptionError('owner-intake incoming journal entry is invalid')
+    }
+    seen.add(eventId)
+    entries.push(
+      Object.freeze({
+        eventId,
+        scopeId,
+        payload,
+        enqueuedAt,
+      }),
+    )
+  }
+  return Object.freeze(entries)
+}
+
+function verifyIncomingSignature(key: Buffer, document: Record<string, unknown>): boolean {
+  if (typeof document.hmac !== 'string' || !HEX_SIGNATURE.test(document.hmac)) return false
+  const signed = {
+    v: document.v,
+    workspaceId: document.workspaceId,
+    entries: document.entries,
+  }
+  const expected = createHmac('sha256', key)
+    .update(`${DOMAIN}\n${canonicalJson(signed)}`)
+    .digest()
+  const actual = Buffer.from(document.hmac, 'hex')
+  return expected.length === actual.length && timingSafeEqual(expected, actual)
+}
+
+export type ReadOnlyOwnerIntakeIncomingState =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'invalid' }
+  | { readonly kind: 'ok'; readonly entries: readonly OwnerIntakeIncomingEntry[] }
+
+/** Sync cross-process read of the signed incoming journal without taking queue or journal locks. */
+export function readOwnerIntakeIncomingStateReadOnlySync(
+  file: string,
+  workspaceId: string,
+  key: Buffer,
+  options: { readonly maxEntries?: number; readonly maxBytes?: number } = {},
+): ReadOnlyOwnerIntakeIncomingState {
+  if (!boundedText(workspaceId) || !Buffer.isBuffer(key) || key.length < 32) {
+    return { kind: 'invalid' }
+  }
+  const maxEntries = options.maxEntries ?? DEFAULT_OWNER_INTAKE_INCOMING_MAX_ENTRIES
+  const maxBytes = options.maxBytes ?? DEFAULT_OWNER_INTAKE_INCOMING_MAX_BYTES
+  if (!positiveInteger(maxEntries) || !positiveInteger(maxBytes)) return { kind: 'invalid' }
+  let content: string
+  try {
+    content = readFileSync(file, 'utf8')
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    return code === 'ENOENT' ? { kind: 'missing' } : { kind: 'invalid' }
+  }
+  try {
+    return {
+      kind: 'ok',
+      entries: parseIncomingEntries(
+        content,
+        ownerIntakeWorkspaceKey(workspaceId),
+        key,
+        maxEntries,
+        maxBytes,
+      ),
+    }
+  } catch {
+    return { kind: 'invalid' }
+  }
+}
+
+/** Fail-closed gate decision for pending incoming observations of one scope. */
+export function ownerIntakeIncomingReadOnlyDecision(
+  state: ReadOnlyOwnerIntakeIncomingState,
+  scopeId: string,
+): OwnerIntakeGateDecision {
+  if (state.kind === 'invalid') {
+    return Object.freeze({
+      allowed: false,
+      reason: 'owner_intake_unavailable' as const,
+      eventIds: Object.freeze([]),
+      retryable: false,
+    })
+  }
+  if (state.kind === 'missing') return Object.freeze({ allowed: true })
+  if (!boundedText(scopeId)) {
+    return Object.freeze({
+      allowed: false,
+      reason: 'owner_intake_unavailable' as const,
+      eventIds: Object.freeze([]),
+      retryable: false,
+    })
+  }
+  const matched = state.entries.filter((entry) => entry.scopeId === scopeId)
+  if (matched.length === 0) return Object.freeze({ allowed: true })
+  return Object.freeze({
+    allowed: false,
+    reason: 'owner_intake_pending' as const,
+    eventIds: Object.freeze(matched.map((entry) => entry.eventId)),
+    retryable: true,
+  })
+}
+
+/** One-call sync read + decision helper for cross-process protected gates. */
+export function ownerIntakeIncomingDecisionSync(
+  file: string,
+  workspaceId: string,
+  key: Buffer,
+  scopeId: string,
+  options: { readonly maxEntries?: number; readonly maxBytes?: number } = {},
+): OwnerIntakeGateDecision {
+  return ownerIntakeIncomingReadOnlyDecision(
+    readOwnerIntakeIncomingStateReadOnlySync(file, workspaceId, key, options),
+    scopeId,
+  )
 }
 
 interface LockInspection {

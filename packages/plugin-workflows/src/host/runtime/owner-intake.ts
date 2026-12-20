@@ -177,6 +177,14 @@ export class OwnerIntakeRetry {
     string,
     { readonly observation: OwnerIntakeObservation; readonly payload: unknown }
   >()
+  private readonly reservations = new Map<
+    string,
+    {
+      readonly scopeId: string
+      readonly promise: Promise<void>
+      readonly release: () => void
+    }
+  >()
   private loadInFlight: Promise<void> | undefined
   private loadRetryTimer: unknown
   private loadRetryAttempt = 0
@@ -260,7 +268,15 @@ export class OwnerIntakeRetry {
     if (this.settled.has(eventId)) {
       return Object.freeze({ ok: true, duplicate: true, status: 'applied', durable: true })
     }
-    if (this.entries.size >= this.maxEntries) {
+    const inFlight = this.reservations.get(eventId)
+    if (inFlight !== undefined) {
+      await inFlight.promise
+      if (this.unavailable || this.disposed) {
+        return Object.freeze({ ok: false, reason: 'owner_intake_unavailable', retryable: true })
+      }
+      return this.submit(observation)
+    }
+    if (this.entries.size + this.reservations.size >= this.maxEntries) {
       // Unknown poison ids fail closed globally until this event is accepted and settles.
       // Publish the prohibition synchronously before the returned promise settles:
       // protected gates gate on this field and must never see a stale allow.
@@ -268,59 +284,111 @@ export class OwnerIntakeRetry {
       this.projections.poisonEvent(this.workspaceId, eventId)
       return Object.freeze({ ok: false, reason: 'retry_queue_full', retryable: true })
     }
-    if (this.storage?.enqueueIncoming !== undefined && !this.journaled.has(eventId)) {
-      const payload = this.storage.payloadOf?.(eventId)
-      try {
-        await this.storage.enqueueIncoming(observation, payload)
-        this.journaled.add(eventId)
-        this.pendingIncoming.delete(eventId)
-      } catch (error) {
-        if (isIncomingFullError(error)) {
-          this.overflowBlocked = true
-          this.projections.poisonEvent(this.workspaceId, eventId)
-          return Object.freeze({ ok: false, reason: 'retry_queue_full', retryable: true })
-        }
-        if (isIncomingConflictError(error)) {
-          return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
-        }
-        if (error instanceof TypeError) {
-          return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
-        }
-        if (isRetryableStorageError(error)) {
-          this.pendingIncoming.set(eventId, { observation, payload })
-          this.scheduleIncomingRetry()
-        } else {
-          this.markUnavailable()
-          return Object.freeze({ ok: false, reason: 'owner_intake_unavailable', retryable: true })
-        }
-      }
-    }
-    const now = this.now()
-    const entry: Entry = {
-      eventId,
-      scopeId,
-      status: 'pending',
-      attempts: 0,
-      nextAttemptAt: now,
-      durable: this.storage === undefined,
-      revision: 1,
-    }
-    this.entries.set(eventId, entry)
-    this.projections.poisonEvent(this.workspaceId, eventId)
-    if (this.storage !== undefined && this.loaded) {
-      try {
-        await this.persist()
-      } catch {
-        // Persistence retry is already scheduled; the receipt reports the actual durable flag.
-      }
-    }
-    if (!this.disposed && entry.durable) this.armTimer()
-    return Object.freeze({
-      ok: true,
-      duplicate: false,
-      status: entry.status,
-      durable: entry.durable || this.journaled.has(eventId),
+    let resolveReservation: (() => void) | undefined
+    const reservationPromise = new Promise<void>((resolve) => {
+      resolveReservation = resolve
     })
+    let held = true
+    const releaseReservation = (): void => {
+      if (!held) return
+      held = false
+      this.reservations.delete(eventId)
+      resolveReservation?.()
+    }
+    this.reservations.set(eventId, {
+      scopeId,
+      promise: reservationPromise,
+      release: releaseReservation,
+    })
+    this.projections.poisonEvent(this.workspaceId, eventId)
+    try {
+      if (this.storage?.enqueueIncoming !== undefined && !this.journaled.has(eventId)) {
+        const payload = this.storage.payloadOf?.(eventId)
+        try {
+          await this.storage.enqueueIncoming(observation, payload)
+          this.journaled.add(eventId)
+          this.pendingIncoming.delete(eventId)
+        } catch (error) {
+          if (isIncomingFullError(error)) {
+            this.overflowBlocked = true
+            this.projections.poisonEvent(this.workspaceId, eventId)
+            return Object.freeze({ ok: false, reason: 'retry_queue_full', retryable: true })
+          }
+          if (isIncomingConflictError(error) || error instanceof TypeError) {
+            if (error instanceof TypeError) {
+              this.projections.resolvePoisonEvent(this.workspaceId, eventId)
+            }
+            return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
+          }
+          if (isRetryableStorageError(error)) {
+            this.pendingIncoming.set(eventId, { observation, payload })
+            this.scheduleIncomingRetry()
+          } else {
+            this.markUnavailable()
+            return Object.freeze({ ok: false, reason: 'owner_intake_unavailable', retryable: true })
+          }
+        }
+      }
+      if (this.unavailable || this.disposed) {
+        return Object.freeze({ ok: false, reason: 'owner_intake_unavailable', retryable: true })
+      }
+      const loadedExisting = this.entries.get(eventId)
+      if (loadedExisting !== undefined) {
+        if (!entryBlocksScope(loadedExisting, scopeId)) {
+          return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
+        }
+        if (!loadedExisting.durable && !this.disposed && this.loaded) {
+          try {
+            await this.persist()
+          } catch {
+            // Persistence retry is already scheduled; the receipt reports the actual state.
+          }
+        }
+        return Object.freeze({
+          ok: true,
+          duplicate: true,
+          status: loadedExisting.status,
+          durable: loadedExisting.durable || this.journaled.has(eventId),
+        })
+      }
+      if (this.settled.has(eventId)) {
+        return Object.freeze({ ok: true, duplicate: true, status: 'applied', durable: true })
+      }
+      if (this.entries.size + this.reservations.size - 1 >= this.maxEntries) {
+        this.overflowBlocked = true
+        this.projections.poisonEvent(this.workspaceId, eventId)
+        return Object.freeze({ ok: false, reason: 'retry_queue_full', retryable: true })
+      }
+      releaseReservation()
+      const now = this.now()
+      const entry: Entry = {
+        eventId,
+        scopeId,
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: now,
+        durable: this.storage === undefined,
+        revision: 1,
+      }
+      this.entries.set(eventId, entry)
+      this.projections.poisonEvent(this.workspaceId, eventId)
+      if (this.storage !== undefined && this.loaded) {
+        try {
+          await this.persist()
+        } catch {
+          // Persistence retry is already scheduled; the receipt reports the actual durable flag.
+        }
+      }
+      if (!this.disposed && entry.durable) this.armTimer()
+      return Object.freeze({
+        ok: true,
+        duplicate: false,
+        status: entry.status,
+        durable: entry.durable || this.journaled.has(eventId),
+      })
+    } finally {
+      releaseReservation()
+    }
   }
 
   /** Remembers an owner input and durably journals it before queue admission. */
@@ -340,8 +408,14 @@ export class OwnerIntakeRetry {
    * Pending/unresolved entries refuse only their own scope; unknown/overflow poisoning refuses all.
    */
   checkProtected(scopeId: string): OwnerIntakeGateDecision {
-    if (!this.loaded || this.unavailable) return blocked('owner_intake_unavailable', [], true)
+    if (this.unavailable) return blocked('owner_intake_unavailable', [], true)
     if (!isBoundedText(scopeId)) return blocked('owner_intake_unavailable', [], false)
+    if (!this.loaded) {
+      const reserved = this.reservedEventIds(scopeId)
+      return reserved.length === 0
+        ? blocked('owner_intake_unavailable', [], true)
+        : blocked('owner_intake_pending', reserved, true)
+    }
     // Snapshot limits are resolved internally; only the poisoned event list is needed here.
     const snapshot = this.projections.snapshot(this.workspaceId, {
       decisions: 1,
@@ -356,7 +430,10 @@ export class OwnerIntakeRetry {
     const matched: string[] = []
     for (const eventId of snapshot.poisonedEventIds) {
       const entry = this.entries.get(eventId)
-      if (entry === undefined) return blocked('owner_intake_unavailable', [eventId], true)
+      if (entry === undefined) {
+        if (this.reservations.has(eventId)) continue
+        return blocked('owner_intake_unavailable', [eventId], true)
+      }
       if (!entryBlocksScope(entry, scopeId) || matched.includes(eventId)) continue
       matched.push(eventId)
     }
@@ -367,6 +444,9 @@ export class OwnerIntakeRetry {
         matched.push(entry.eventId)
       }
     }
+    for (const eventId of this.reservedEventIds(scopeId)) {
+      if (!matched.includes(eventId)) matched.push(eventId)
+    }
     if (matched.length === 0) return Object.freeze({ allowed: true })
     const unresolved = matched.some((eventId) => this.entries.get(eventId)?.status === 'unresolved')
     return blocked(
@@ -374,6 +454,14 @@ export class OwnerIntakeRetry {
       matched,
       !unresolved,
     )
+  }
+
+  private reservedEventIds(scopeId: string): string[] {
+    const ids: string[] = []
+    for (const [eventId, reservation] of this.reservations) {
+      if (reservation.scopeId === scopeId) ids.push(eventId)
+    }
+    return ids
   }
 
   records(): readonly OwnerIntakeRecord[] {

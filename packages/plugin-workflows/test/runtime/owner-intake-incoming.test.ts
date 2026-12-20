@@ -1,4 +1,4 @@
-import { access, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -8,7 +8,10 @@ import {
   OwnerIntakeIncomingCorruptionError,
   OwnerIntakeIncomingFullError,
   OwnerIntakeIncomingJournal,
+  ownerIntakeIncomingDecisionSync,
   ownerIntakeIncomingFile,
+  ownerIntakeIncomingReadOnlyDecision,
+  readOwnerIntakeIncomingStateReadOnlySync,
 } from '../../src/host/runtime/owner-intake-incoming.ts'
 import {
   OwnerIntakeFileStorage,
@@ -301,5 +304,112 @@ describe('OwnerIntakeIncomingJournal', () => {
     await submitter.dispose()
     await owner.dispose()
     expect(await journalFor(workspace).pending()).toEqual([])
+  })
+
+  it('blocks a scope synchronously while the incoming journal lock delays the durable write', async () => {
+    const workspace = await tempDirectory()
+    const stateFile = ownerIntakeStateFile(workspace)
+    const workspaceId = ownerIntakeWorkspaceKey(workspace)
+    const storage = new OwnerIntakeFileStorage({
+      workspaceId,
+      file: stateFile,
+      key: () => KEY,
+    })
+    const intake = new OwnerIntakeRetry({
+      workspaceId,
+      projections: new ProjectionStore(),
+      storage,
+      baseDelayMs: 60_000,
+      maxDelayMs: 60_000,
+      random: () => 0,
+      apply: () => ({ status: 'retry', reason: 'hold pending' }),
+    })
+    await intake.start()
+    const lockDir = `${ownerIntakeIncomingFile(workspace)}.lock`
+    await mkdir(lockDir, { recursive: true })
+    await writeFile(
+      join(lockDir, 'owner.lock-hold.json'),
+      `${JSON.stringify({ token: 'lock-hold', pid: process.pid, at: Date.now() })}\n`,
+      'utf8',
+    )
+    const submission = intake.rememberAndSubmit(
+      { eventId: 'evt-blocked', scopeId: 'scope-blocked' },
+      payload('evt-blocked'),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(intake.checkProtected('scope-blocked')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-blocked'],
+      retryable: true,
+    })
+    expect(intake.checkProtected('scope-other')).toEqual({ allowed: true })
+    await rm(lockDir, { recursive: true, force: true })
+    expect(await submission).toEqual({
+      ok: true,
+      duplicate: false,
+      status: 'pending',
+      durable: true,
+    })
+    expect(intake.checkProtected('scope-blocked')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-blocked'],
+      retryable: true,
+    })
+    await intake.dispose()
+  })
+
+  it('exposes a sync fail-closed read-only incoming decision for cross-process gates', async () => {
+    const workspace = await tempDirectory()
+    const file = ownerIntakeIncomingFile(workspace)
+    const workspaceId = ownerIntakeWorkspaceKey(workspace)
+    const missing = readOwnerIntakeIncomingStateReadOnlySync(file, workspaceId, KEY)
+    expect(missing).toEqual({ kind: 'missing' })
+    expect(ownerIntakeIncomingReadOnlyDecision(missing, 'scope-a')).toEqual({ allowed: true })
+    expect(ownerIntakeIncomingDecisionSync(file, workspaceId, KEY, 'scope-a')).toEqual({
+      allowed: true,
+    })
+
+    await journalFor(workspace).enqueue({ eventId: 'evt-a', scopeId: 'scope-a' }, payload('evt-a'))
+    const pending = readOwnerIntakeIncomingStateReadOnlySync(file, workspaceId, KEY)
+    expect(pending.kind).toBe('ok')
+    expect(ownerIntakeIncomingReadOnlyDecision(pending, 'scope-a')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-a'],
+      retryable: true,
+    })
+    expect(ownerIntakeIncomingDecisionSync(file, workspaceId, KEY, 'scope-a')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-a'],
+      retryable: true,
+    })
+    expect(ownerIntakeIncomingDecisionSync(file, workspaceId, KEY, 'scope-b')).toEqual({
+      allowed: true,
+    })
+
+    const document = JSON.parse(await readFile(file, 'utf8')) as {
+      entries: Array<{ payload: { nested: { label: string } } }>
+    }
+    const entry = document.entries[0]
+    if (entry === undefined) throw new Error('seed entry missing')
+    entry.payload.nested.label = 'tampered'
+    await writeFile(file, `${JSON.stringify(document)}\n`, 'utf8')
+    const invalid = readOwnerIntakeIncomingStateReadOnlySync(file, workspaceId, KEY)
+    expect(invalid).toEqual({ kind: 'invalid' })
+    expect(ownerIntakeIncomingReadOnlyDecision(invalid, 'scope-a')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_unavailable',
+      eventIds: [],
+      retryable: false,
+    })
+    expect(ownerIntakeIncomingDecisionSync(file, workspaceId, KEY, 'scope-a')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_unavailable',
+      eventIds: [],
+      retryable: false,
+    })
   })
 })
