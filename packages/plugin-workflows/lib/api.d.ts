@@ -2,6 +2,7 @@ import { type Definition } from './definitions.js';
 import { type ExecutionProjection } from './execution/projection.js';
 import type { WorkflowHealth } from './health.js';
 import type { Journal } from './journal.js';
+import type { WorkflowsMutationReceipt, WorkflowsMutationScope } from './mutation-receipts.js';
 import { type PhaseSpan } from './phases.js';
 import { type AuthenticatedRunLookup } from './projection.js';
 import type { WorkflowReceipt } from './receipts.js';
@@ -23,6 +24,7 @@ export declare const EVIDENCE_ROUTE = "/api/workflows/evidence";
 export declare const DEFINITIONS_ROUTE = "/api/workflows/definitions";
 export declare const TEMPLATES_ROUTE = "/api/workflows/templates";
 export declare const RECEIPTS_ROUTE = "/api/workflows/receipts";
+export declare const MUTATION_RECEIPTS_ROUTE = "/api/workflows/mutation-receipts";
 export declare const LIVE_REVIEWS_ROUTE = "/api/workflows/reviews/live";
 /** POST a live run id to stop that review; the workspace's run is fenced. */
 export declare const REVIEW_CANCEL_ROUTE = "/api/workflows/reviews/cancel";
@@ -87,6 +89,8 @@ export interface WorkflowApiServices {
     } | undefined>;
     /** The authenticated receipts of one workspace. */
     readonly receiptsFor?: (workspace: string) => Promise<readonly WorkflowReceipt[]>;
+    /** Latest in-memory receipt of one live workspace/session mutation request. */
+    readonly mutationReceiptFor?: (scope: WorkflowsMutationScope, requestId: string) => WorkflowsMutationReceipt | undefined;
     /** Host-owned read-only authenticated run lookup; the key never leaves the Host. */
     readonly readAuthenticatedRun?: AuthenticatedRunLookup;
     /** The live/waiting reviews and the settled tail of one workspace. */

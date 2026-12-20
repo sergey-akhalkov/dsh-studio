@@ -16060,6 +16060,7 @@ export function apply(ctx, config = {}, observers) {
             const auth = storedAuth;
             return auth === undefined ? [] : listReceipts(workspace, auth);
         },
+        mutationReceiptFor: (scope, requestId) => mutationQueue.receipt(scope, requestId),
         readAuthenticatedRun: authenticatedRunLookup,
         executionStatusFor: (workspace) => executionService.projection(workspace),
         reviewFeedFor: (workspace, sessions, authenticatedRun) => liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup, {
