@@ -7,7 +7,7 @@ import {
   parseMutationReceipt,
   projectMutationStatus,
   type WorkflowsMutationReceiptView,
-} from '../src/shared/mutation-status.ts'
+} from '../src/host/mutation-status.ts'
 import { call, elements, loadClientModules, text } from './client-harness.ts'
 
 afterEach(() => {

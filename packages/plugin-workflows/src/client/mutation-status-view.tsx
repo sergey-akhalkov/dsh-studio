@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import type { MutationStatusProjection } from '../shared/mutation-status.ts'
+import type { MutationStatusProjection } from '../host/mutation-status.ts'
 import type { Translate } from './panel.tsx'
 
 const CANCEL_KEYS: Readonly<Record<MutationStatusProjection['cancelAvailability'], string>> = {

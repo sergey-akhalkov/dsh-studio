@@ -1,6 +1,6 @@
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { join, relative } from 'node:path'
-import { parseMutationReceipt } from '../shared/mutation-status.js'
+import { parseMutationReceipt } from './mutation-status.js'
 import { type Definition, loadShippedDefinitions } from './definitions.js'
 import { MAX_REVIEW_RECORD_BYTES } from './evidence.js'
 import { type ExecutionProjection, unavailableExecutionProjection } from './execution/projection.js'

@@ -5,7 +5,7 @@ import {
   projectMutationStatus,
   WORKFLOWS_MUTATION_PHASES,
   type WorkflowsMutationReceiptView,
-} from '../src/shared/mutation-status.ts'
+} from '../src/host/mutation-status.ts'
 
 function receipt(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
