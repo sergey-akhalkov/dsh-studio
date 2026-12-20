@@ -34,6 +34,7 @@ export class OwnerIntakeRetry {
     entries = new Map();
     settled = new Set();
     startPromise;
+    loaded = false;
     unavailable = false;
     disposed = false;
     attemptTimer;
@@ -87,11 +88,19 @@ export class OwnerIntakeRetry {
             if (existing.scopeId !== scopeId) {
                 return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false });
             }
+            if (!existing.durable && !this.disposed) {
+                try {
+                    await this.persist();
+                }
+                catch {
+                    // Persistence retry is already scheduled; the receipt below reports the actual state.
+                }
+            }
             return Object.freeze({
                 ok: true,
                 duplicate: true,
                 status: existing.status,
-                durable: true,
+                durable: existing.durable,
             });
         }
         if (this.settled.has(eventId)) {
@@ -109,6 +118,8 @@ export class OwnerIntakeRetry {
             status: 'pending',
             attempts: 0,
             nextAttemptAt: now,
+            durable: this.storage === undefined,
+            revision: 1,
         });
         this.projections.poisonEvent(this.workspaceId, eventId);
         let durable = true;
@@ -127,7 +138,7 @@ export class OwnerIntakeRetry {
      * Pending/unresolved entries refuse only their own scope; unknown/overflow poisoning refuses all.
      */
     checkProtected(scopeId) {
-        if (this.unavailable)
+        if (!this.loaded || this.unavailable)
             return blocked('owner_intake_unavailable', [], true);
         if (!isBoundedText(scopeId))
             return blocked('owner_intake_unavailable', [], false);
@@ -161,11 +172,11 @@ export class OwnerIntakeRetry {
         return blocked(unresolved ? 'owner_intake_unresolved' : 'owner_intake_pending', matched, !unresolved);
     }
     records() {
-        return Object.freeze([...this.entries.values()].map((entry) => Object.freeze({ ...entry })));
+        return Object.freeze([...this.entries.values()].map((entry) => this.publicRecord(entry)));
     }
     inspect(eventId) {
         const entry = this.entries.get(eventId);
-        return entry === undefined ? undefined : Object.freeze({ ...entry });
+        return entry === undefined ? undefined : this.publicRecord(entry);
     }
     flush() {
         return this.persistChain;
@@ -190,6 +201,7 @@ export class OwnerIntakeRetry {
     async loadState() {
         const storage = this.storage;
         if (storage === undefined) {
+            this.loaded = true;
             this.armTimer();
             return;
         }
@@ -213,10 +225,13 @@ export class OwnerIntakeRetry {
                 status: record.status,
                 attempts: record.attempts,
                 nextAttemptAt: record.nextAttemptAt,
+                durable: true,
+                revision: 0,
                 ...(record.lastError === undefined ? {} : { lastError: record.lastError }),
             });
             this.projections.poisonEvent(this.workspaceId, record.eventId);
         }
+        this.loaded = true;
         this.armTimer();
     }
     markUnavailable() {
@@ -287,6 +302,7 @@ export class OwnerIntakeRetry {
         else if (outcome.status === 'unresolved') {
             entry.status = 'unresolved';
             entry.lastError = boundedError(outcome.reason);
+            this.touch(entry);
             this.projections.poisonEvent(this.workspaceId, entry.eventId);
         }
         else {
@@ -294,6 +310,7 @@ export class OwnerIntakeRetry {
             entry.attempts += 1;
             entry.lastError = boundedError(outcome.reason ?? 'owner intake attempt failed');
             entry.nextAttemptAt = this.now() + this.delayFor(entry.attempts);
+            this.touch(entry);
             this.projections.poisonEvent(this.workspaceId, entry.eventId);
         }
         this.armTimer();
@@ -315,20 +332,33 @@ export class OwnerIntakeRetry {
         const noise = clamp01(this.random());
         return Math.max(0, Math.floor(ceiling * (0.5 + 0.5 * noise)));
     }
-    storedRecords() {
-        const records = [];
-        for (const entry of this.entries.values()) {
-            records.push(Object.freeze({
-                eventId: entry.eventId,
-                scopeId: entry.scopeId,
-                status: entry.status === 'unresolved' ? 'unresolved' : 'pending',
-                attempts: entry.attempts,
-                nextAttemptAt: entry.nextAttemptAt,
-                ...(entry.lastError === undefined ? {} : { lastError: entry.lastError }),
-            }));
-        }
-        records.sort((left, right) => left.eventId < right.eventId ? -1 : left.eventId > right.eventId ? 1 : 0);
-        return records;
+    touch(entry) {
+        entry.revision += 1;
+        entry.durable = this.storage === undefined;
+    }
+    publicRecord(entry) {
+        return Object.freeze({
+            eventId: entry.eventId,
+            scopeId: entry.scopeId,
+            status: entry.status,
+            attempts: entry.attempts,
+            nextAttemptAt: entry.nextAttemptAt,
+            durable: entry.durable,
+            ...(entry.lastError === undefined ? {} : { lastError: entry.lastError }),
+        });
+    }
+    storedSnapshot() {
+        const sorted = [...this.entries.values()].sort((left, right) => left.eventId < right.eventId ? -1 : left.eventId > right.eventId ? 1 : 0);
+        const captured = sorted.map((entry) => ({ entry, revision: entry.revision }));
+        const records = sorted.map((entry) => Object.freeze({
+            eventId: entry.eventId,
+            scopeId: entry.scopeId,
+            status: entry.status === 'unresolved' ? 'unresolved' : 'pending',
+            attempts: entry.attempts,
+            nextAttemptAt: entry.nextAttemptAt,
+            ...(entry.lastError === undefined ? {} : { lastError: entry.lastError }),
+        }));
+        return { records, captured };
     }
     persist() {
         const storage = this.storage;
@@ -339,9 +369,15 @@ export class OwnerIntakeRetry {
             if (!this.persistDirty)
                 return;
             this.persistDirty = false;
-            const records = this.storedRecords();
+            const snapshot = this.storedSnapshot();
             try {
-                await storage.save(records);
+                await storage.save(snapshot.records);
+                for (const item of snapshot.captured) {
+                    if (this.entries.get(item.entry.eventId) === item.entry &&
+                        item.entry.revision === item.revision) {
+                        item.entry.durable = true;
+                    }
+                }
                 this.persistRetryAttempt = 0;
                 if (this.persistRetryTimer !== undefined) {
                     this.timers.clearTimeout(this.persistRetryTimer);

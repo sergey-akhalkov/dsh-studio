@@ -502,11 +502,19 @@ function throwIfAborted(signal) {
     if (signal?.aborted === true)
         throw new Error(abortReason(signal));
 }
+function throwIfStopped(host, signal) {
+    throwIfAborted(signal);
+    if (host.mutationStopped?.() === true)
+        throw new Error('the workflow mutation was stopped');
+}
 /** Queue one mutation through the host capability and serialize its immediate receipt. */
 function queueMutation(host, operation, request, admit) {
     const enqueue = host.enqueueWorkflowsMutation;
     if (enqueue === undefined)
         fail('this host cannot queue workflow mutations');
+    if (host.mutationStopped?.() === true) {
+        fail('the workflow mutation was stopped before it was queued');
+    }
     // Admission starts on a later timer, after this synchronous assignment.
     let requestId = '';
     const result = enqueue({
@@ -523,22 +531,22 @@ function queueMutation(host, operation, request, admit) {
 }
 /** The admission half of a start: bounded run-limit check, user confirmation, durable start. */
 async function admitStartRun(host, definition, at, selection, signal, requestId) {
-    throwIfAborted(signal);
+    throwIfStopped(host, signal);
     const maxRuns = host.maxRuns ?? 20;
     // A review start is bounded by the plan, not by the run history, so it
     // reads no store listing for the generic limit.
     if (definition.settings.gate !== 'review') {
         const runs = await host.listRuns();
-        throwIfAborted(signal);
+        throwIfStopped(host, signal);
         if (liveSlotCount(runs) >= maxRuns) {
             fail(`the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`);
         }
     }
-    throwIfAborted(signal);
+    throwIfStopped(host, signal);
     if (definition.settings.risk === 'high' && !(await confirmHighRisk(host, definition.name))) {
         fail(`the high-risk start of "${definition.id}" needs a direct user yes; nothing started`);
     }
-    throwIfAborted(signal);
+    throwIfStopped(host, signal);
     if (signal === undefined && requestId === undefined) {
         return await host.startRun(definition, at, selection);
     }
@@ -632,9 +640,9 @@ export async function executeWorkflowsTool(value, host, requestedAt) {
             const runId = request.runId;
             if (host.enqueueWorkflowsMutation !== undefined) {
                 return queueMutation(host, 'resume', request, async (signal, requestId) => {
-                    throwIfAborted(signal);
+                    throwIfStopped(host, signal);
                     await sessionRun(host, runId);
-                    throwIfAborted(signal);
+                    throwIfStopped(host, signal);
                     const resumed = await host.resumeRun(runId, at, { signal, requestId });
                     if (resumed.run.status === 'failed') {
                         return {
@@ -814,9 +822,9 @@ export async function executeWorkflowsTool(value, host, requestedAt) {
             const runId = request.runId;
             if (host.enqueueWorkflowsMutation !== undefined) {
                 return queueMutation(host, 'cancel', request, async (signal, requestId) => {
-                    throwIfAborted(signal);
+                    throwIfStopped(host, signal);
                     await sessionRun(host, runId, { allowDeadOwner: true });
-                    throwIfAborted(signal);
+                    throwIfStopped(host, signal);
                     const cancelledRun = await host.cancelRun(runId, at, { signal, requestId });
                     if (cancelledRun.status === 'failed') {
                         return {

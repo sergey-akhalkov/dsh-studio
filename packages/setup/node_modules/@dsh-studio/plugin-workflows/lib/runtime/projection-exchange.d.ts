@@ -15,6 +15,8 @@ export interface ProjectionExchangeBody {
     readonly publisherEpoch: number;
     readonly generation: number;
     readonly publishedAt: number;
+    /** Full snapshot: replaces local decisions even when the delta generation skips one or more. */
+    readonly fullSync: boolean;
     readonly frontiers: readonly ProducerFrontier[];
     readonly delta: PreparedProjectionDelta;
 }
@@ -48,6 +50,8 @@ export interface PublishProjectionInput {
     readonly frontiers: readonly ProducerFrontier[];
     readonly delta: PreparedProjectionDelta;
     readonly publishedAt?: number;
+    /** Publisher declares this projection a complete state replacing all earlier local decisions. */
+    readonly fullSync?: boolean;
 }
 export interface AcceptProjectionOptions {
     readonly projections: ProjectionStore;
@@ -66,8 +70,9 @@ export declare function signProjection(body: ProjectionExchangeBody, hmacKey: Bu
 export declare function verifySignedProjection(value: unknown, hmacKey: Buffer): ProjectionExchangeBody;
 /**
  * File-backed signed projection exchange. Followers accept only verified projections whose
- * publisher epoch/generation advances and whose required producer frontiers are confirmed;
- * every rejection invalidates local protected authority for the workspace.
+ * publisher epoch advances with a full sync, generation advances contiguously (or skips with a
+ * full sync that clears prior decisions), and required producer frontiers are confirmed; every
+ * rejection invalidates local protected authority for the workspace.
  */
 export declare class ProjectionExchange {
     readonly directory: string;

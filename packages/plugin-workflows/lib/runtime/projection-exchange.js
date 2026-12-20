@@ -96,6 +96,7 @@ export function verifySignedProjection(value, hmacKey) {
         publisherEpoch: value.publisherEpoch,
         generation: value.generation,
         publishedAt: value.publishedAt,
+        fullSync: value.fullSync,
         frontiers: value.frontiers,
         delta: value.delta,
     });
@@ -108,8 +109,9 @@ export function verifySignedProjection(value, hmacKey) {
 }
 /**
  * File-backed signed projection exchange. Followers accept only verified projections whose
- * publisher epoch/generation advances and whose required producer frontiers are confirmed;
- * every rejection invalidates local protected authority for the workspace.
+ * publisher epoch advances with a full sync, generation advances contiguously (or skips with a
+ * full sync that clears prior decisions), and required producer frontiers are confirmed; every
+ * rejection invalidates local protected authority for the workspace.
  */
 export class ProjectionExchange {
     directory;
@@ -166,6 +168,7 @@ export class ProjectionExchange {
             publisherEpoch: input.publisherEpoch,
             generation: input.generation,
             publishedAt: input.publishedAt ?? Date.now(),
+            fullSync: input.fullSync ?? false,
             frontiers: input.frontiers,
             delta: input.delta,
         };
@@ -203,6 +206,12 @@ export class ProjectionExchange {
                     if (document.generation <= last.generation) {
                         throw new ProjectionStaleError('projection generation is stale or replayed');
                     }
+                    if (!document.fullSync && document.generation !== last.generation + 1) {
+                        throw new ProjectionStaleError('projection generation gap requires full synchronization');
+                    }
+                }
+                else if (!document.fullSync) {
+                    throw new ProjectionStaleError('new publisher epoch requires full synchronization');
                 }
             }
             const validation = validateProducerFrontiers(document.frontiers, options.requiredFrontiers ?? [], this.lastFrontiers);
@@ -212,6 +221,9 @@ export class ProjectionExchange {
             for (const frontier of document.frontiers) {
                 nextFrontiers.set(frontier.producerId, frontier);
             }
+            // A full snapshot makes omitted decisions disappear; clear them before applying its delta.
+            if (document.fullSync)
+                options.projections.invalidateScope(this.workspaceId, '*');
             if (!options.projections.applyDelta(document.delta)) {
                 throw new ProjectionStaleError('projection delta is stale for the local store');
             }
@@ -236,6 +248,7 @@ const BODY_KEYS = [
     'publisherEpoch',
     'generation',
     'publishedAt',
+    'fullSync',
     'frontiers',
     'delta',
 ];
@@ -286,7 +299,8 @@ function normalizeBody(raw) {
     if (!isSafeIntegerAtLeast(raw.publisherEpoch, 1) ||
         !isSafeIntegerAtLeast(raw.generation, 0) ||
         typeof raw.publishedAt !== 'number' ||
-        !Number.isFinite(raw.publishedAt)) {
+        !Number.isFinite(raw.publishedAt) ||
+        typeof raw.fullSync !== 'boolean') {
         throw new ProjectionIntegrityError('projection counters or timestamp are invalid');
     }
     if (!Array.isArray(raw.frontiers) || raw.frontiers.length > MAX_FRONTIERS) {
@@ -318,6 +332,7 @@ function normalizeBody(raw) {
         publisherEpoch: raw.publisherEpoch,
         generation: raw.generation,
         publishedAt: raw.publishedAt,
+        fullSync: raw.fullSync,
         frontiers,
         delta: raw.delta,
     };

@@ -13,6 +13,7 @@ export interface OwnerIntakeRecord {
     readonly status: OwnerIntakeStatus;
     readonly attempts: number;
     readonly nextAttemptAt: number;
+    readonly durable: boolean;
     readonly lastError?: string;
 }
 /** Durable retry metadata; the observation payload is resolved by the caller from its journal. */
@@ -92,6 +93,7 @@ export declare class OwnerIntakeRetry {
     private readonly entries;
     private readonly settled;
     private startPromise;
+    private loaded;
     private unavailable;
     private disposed;
     private attemptTimer;
@@ -121,7 +123,9 @@ export declare class OwnerIntakeRetry {
     private runAttempt;
     private markSettled;
     private delayFor;
-    private storedRecords;
+    private touch;
+    private publicRecord;
+    private storedSnapshot;
     private persist;
     private schedulePersistRetry;
 }

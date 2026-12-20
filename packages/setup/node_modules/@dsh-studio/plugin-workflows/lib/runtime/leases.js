@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdir, open, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile, } from 'node:fs/promises';
+import { access, mkdir, open, readdir, readFile, rename, rm, rmdir, unlink, writeFile, } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 export class LeaseFenceError extends Error {
     name = 'LeaseFenceError';
@@ -12,7 +12,6 @@ export class LeaseBusyError extends LeaseFenceError {
 const DEFAULT_TTL_MS = 30_000;
 const LOCK_RETRY_MS = 5;
 const LOCK_WAIT_MS = 200;
-const LOCK_STALE_MS = 120_000;
 const LEASE_FILE = 'lease.json';
 const EPOCH_FILE = 'epoch.json';
 const LOCK_DIR = 'lease.lock';
@@ -121,7 +120,7 @@ async function markerExists(marker) {
         return false;
     }
 }
-/** Remove only the exact dead owner file; a successor's owner file is never touched. */
+/** Reclaim only a confirmed-dead or explicitly released owner; a live owner's lock is never aged out. */
 async function reclaimLock(lockDir) {
     let entries;
     try {
@@ -160,16 +159,6 @@ async function reclaimLock(lockDir) {
         }
         catch (error) {
             dead = errno(error) === 'ESRCH';
-        }
-    }
-    if (!dead) {
-        try {
-            const info = await stat(join(lockDir, entry));
-            if (Date.now() - info.mtimeMs >= LOCK_STALE_MS)
-                dead = true;
-        }
-        catch {
-            return false;
         }
     }
     if (!dead)

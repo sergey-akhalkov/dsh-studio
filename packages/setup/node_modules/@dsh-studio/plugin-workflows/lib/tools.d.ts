@@ -140,6 +140,8 @@ export interface WorkflowsToolHost {
      * synchronous admission.
      */
     enqueueWorkflowsMutation?(mutation: WorkflowsQueuedMutation): WorkflowsMutationEnqueueResult;
+    /** Whether the originating turn/session was stopped before this call mutates. */
+    mutationStopped?(): boolean;
     /** Every authenticated run in the workspace. */
     listRuns(): Promise<readonly WorkflowRun[]>;
     /** One authenticated run in the workspace, or undefined. */

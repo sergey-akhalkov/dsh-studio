@@ -100,7 +100,9 @@ export class WorkflowMutationQueue {
         if (this.queue.length + this.running.size >= this.maxPending) {
             return rejected('queue_full', true, `the workflows mutation queue is full (${String(this.maxPending)}); retry shortly`);
         }
-        this.reserveReceiptSlot();
+        if (!this.reserveReceiptSlot()) {
+            return rejected('queue_full', true, `the workflows mutation queue is full (${String(this.maxReceipts)} receipts); retry shortly`);
+        }
         const receipt = submittedFor(requestId, operation);
         const entry = {
             key,
@@ -240,13 +242,14 @@ export class WorkflowMutationQueue {
     }
     reserveReceiptSlot() {
         if (this.entries.size < this.maxReceipts)
-            return;
+            return true;
         for (const [id, entry] of this.entries) {
-            if (entry.state !== 'settled')
+            if (!terminalReceipt(entry.receipt))
                 continue;
             this.entries.delete(id);
-            return;
+            return true;
         }
+        return false;
     }
     schedule() {
         if (this.stopped)
@@ -443,6 +446,11 @@ function failedFor(requestId, operation, reason) {
 }
 function rejected(reason, retryable, message) {
     return Object.freeze({ ok: false, reason, retryable, message });
+}
+function terminalReceipt(receipt) {
+    if (receipt.status === 'cancelled' || receipt.status === 'failed')
+        return true;
+    return receipt.status === 'accepted' && TERMINAL_PHASES.has(receipt.phase);
 }
 function reasonText(value, fallback) {
     const text = typeof value === 'string' && value.trim() !== '' ? value : fallback;
