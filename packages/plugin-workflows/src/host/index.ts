@@ -5296,6 +5296,8 @@ export function apply(
     readonly root?: string
   }
   const pendingLaneStarts = new Map<string, PendingLaneStart[]>()
+  /** Failed calls whose in-flight root preparation must not publish a reservation. */
+  const cancelledLaneStarts = new Set<string>()
   /** Started children whose tagged call has not been joined to them yet. */
   const observedLaneChildren = new Map<
     string,
@@ -5351,6 +5353,7 @@ export function apply(
     handle: string,
     workspace: string,
   ): void => {
+    cancelledLaneStarts.delete(`${session}\u0000${pending.callId}`)
     const queue = pendingLaneStarts.get(session) ?? []
     const left = queue.filter((entry) => entry.callId !== pending.callId)
     if (left.length === 0) pendingLaneStarts.delete(session)
@@ -8197,6 +8200,11 @@ export function apply(
         if (result.isError) {
           const sessionId = String(session.id)
           const callId = String(exec.callId)
+          cancelledLaneStarts.add(`${sessionId}\u0000${callId}`)
+          if (cancelledLaneStarts.size > 512) {
+            const oldest = cancelledLaneStarts.values().next().value
+            if (oldest !== undefined) cancelledLaneStarts.delete(oldest)
+          }
           const queue = pendingLaneStarts.get(sessionId) ?? []
           const failedPending = queue.find((entry) => entry.callId === callId)
           let affected = failedPending !== undefined
@@ -8267,6 +8275,7 @@ export function apply(
             const retiredHere = retiredLaneTokens(sessionId)
             const retiredRunsHere = retiredLaneRunTokens(sessionId)
             if ([...tokens].some((token) => retiredHere.has(token) || retiredRunsHere.has(token))) {
+              cancelledLaneStarts.add(`${sessionId}\u0000${callId}`)
               const queue = pendingLaneStarts.get(sessionId) ?? []
               const left = queue.filter((entry) => entry.callId !== callId)
               if (left.length === 0) pendingLaneStarts.delete(sessionId)
@@ -8986,6 +8995,7 @@ export function apply(
                 // release could remove the reservation a resume just reacquired.
                 if (!saved) return
                 if (reserved !== undefined) {
+                  cancelledLaneStarts.add(`${reserved.session}\u0000${reserved.callId}`)
                   await releaseLaneRoot(
                     workspace,
                     reserved.callId,
@@ -8993,6 +9003,9 @@ export function apply(
                     reserved.store,
                   )
                 } else {
+                  if (durable?.callId !== undefined) {
+                    cancelledLaneStarts.add(`${ownerSession}\u0000${durable.callId}`)
+                  }
                   await releaseLaneRootByChild(workspace, handle, session)
                 }
               })().catch(() => undefined)
@@ -16946,36 +16959,60 @@ export function apply(
               }
             } else {
               try {
-                // Reserve in the verified worker checkout's repository store: a nested
-                // repository's worktree must not be reserved in the lead's store.
-                const reserved = await reserveLaneRoot(
-                  workspace,
-                  {
-                    root: checked.root,
-                    callId,
-                    laneKey: target.laneKey,
-                    session,
-                    ...(target.change === '' ? {} : { change: target.change }),
-                    lane: target.planTag ?? target.laneKey,
-                  },
-                  { store: checked.root },
-                )
-                if (!reserved.ok) {
-                  forgetPendingLaneStart(session, callId)
+                if (cancelledLaneStarts.has(`${session}\u0000${callId}`)) {
                   outcome = {
                     identityKey,
                     kind: 'deny',
                     verifiedRoot: checked.root,
-                    reason: `lane root guard: lane "${target.laneKey}" cannot start in that root: ${reserved.reason}. Nothing was started.`,
+                    reason:
+                      'lane root guard: the lane start was cancelled before dispatch. Nothing was started.',
                   }
                 } else {
-                  rememberPendingLaneStart(session, callId, target, checked.root, reserved.store)
-                  outcome = {
-                    identityKey,
-                    kind: 'continue',
-                    effectiveCwdReal,
-                    verifiedRoot: checked.root,
-                    verifiedStore: reserved.store,
+                  // Reserve in the verified worker checkout's repository store: a nested
+                  // repository's worktree must not be reserved in the lead's store.
+                  const reserved = await reserveLaneRoot(
+                    workspace,
+                    {
+                      root: checked.root,
+                      callId,
+                      laneKey: target.laneKey,
+                      session,
+                      ...(target.change === '' ? {} : { change: target.change }),
+                      lane: target.planTag ?? target.laneKey,
+                    },
+                    { store: checked.root },
+                  )
+                  if (cancelledLaneStarts.has(`${session}\u0000${callId}`)) {
+                    if (reserved.ok) {
+                      await releaseLaneRoot(workspace, callId, session, reserved.store).catch(
+                        () => undefined,
+                      )
+                    }
+                    forgetPendingLaneStart(session, callId)
+                    outcome = {
+                      identityKey,
+                      kind: 'deny',
+                      verifiedRoot: checked.root,
+                      reason:
+                        'lane root guard: the lane start was cancelled before dispatch. Nothing was started.',
+                    }
+                  } else if (!reserved.ok) {
+                    forgetPendingLaneStart(session, callId)
+                    outcome = {
+                      identityKey,
+                      kind: 'deny',
+                      verifiedRoot: checked.root,
+                      reason: `lane root guard: lane "${target.laneKey}" cannot start in that root: ${reserved.reason}. Nothing was started.`,
+                    }
+                  } else {
+                    rememberPendingLaneStart(session, callId, target, checked.root, reserved.store)
+                    outcome = {
+                      identityKey,
+                      kind: 'continue',
+                      effectiveCwdReal,
+                      verifiedRoot: checked.root,
+                      verifiedStore: reserved.store,
+                    }
                   }
                 }
               } catch (error) {

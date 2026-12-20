@@ -31,6 +31,8 @@
     "lib/index.d.ts",
     "lib/client.js",
     "lib/*.js",
+    "lib/handlers/*.js",
+    "lib/handlers/*.d.ts",
     "lib/*.d.ts",
     "lib/execution/*.js",
     "lib/execution/*.d.ts",

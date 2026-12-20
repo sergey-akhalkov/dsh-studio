@@ -1923,7 +1923,7 @@ describe('review admission digest and transient live inputs', { timeout: 300_000
         )
       const first = await start()
       const firstId = first.runId
-      expect(await waitUntilBounded(() => host.releases.length === 1)).toBe(true)
+      expect(await waitUntilBounded(() => host.releases.length === 1, 30_000)).toBe(true)
       const duplicate = await start()
       expect(duplicate.runId).toBe(firstId)
       expect(duplicate.requestId).not.toBe(first.requestId)

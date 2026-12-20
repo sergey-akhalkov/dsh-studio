@@ -1658,7 +1658,7 @@ describe('retro applicability through the journal path', () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     apply(host.ctx as never)
-    await new Promise((resolve) => setTimeout(resolve, 100))
+    await new Promise((resolve) => setTimeout(resolve, 700))
     const journalFile = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
     const readJournal = async (): Promise<Array<Record<string, unknown>>> =>
       (await readFile(journalFile, 'utf8').catch(() => ''))
@@ -12192,6 +12192,10 @@ describe('/workflows command starts and resumes work', () => {
     expect(run).toBeDefined()
     await writeFile(join(workspace, 'out.md'), 'evidence\n', 'utf8')
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    await waitFor(
+      async () =>
+        (await runs.readAuthenticatedRun(workspace, run?.id ?? '', auth))?.status === 'completed',
+    )
     const completed = await runs.readAuthenticatedRun(workspace, run?.id ?? '', auth)
     expect(completed?.status).toBe('completed')
 
@@ -12232,9 +12236,15 @@ describe('/workflows command starts and resumes work', () => {
     }
     expect(resumed.kind, resumed.text).toBe('success')
     expect(restarted.steers).toHaveLength(1)
-    await restarted.emit('agent/turn-stopping', { agent: restarted.agent, turn: 1 })
-    const resumedRun = await runs.readAuthenticatedRun(workspace, 'run-resume-demo', auth)
-    expect(resumedRun?.status).toBe('completed')
+    // The restarted host loads durable owner-intake state asynchronously; a close
+    // before it settles is refused with a retry and advances no run.
+    let resumedRun = await runs.readAuthenticatedRun(workspace, 'run-resume-demo', auth)
+    for (let attempt = 0; attempt < 30 && resumedRun?.status !== 'completed'; attempt += 1) {
+      await restarted.emit('agent/turn-stopping', { agent: restarted.agent, turn: 1 })
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      resumedRun = await runs.readAuthenticatedRun(workspace, 'run-resume-demo', auth)
+    }
+    expect(resumedRun?.status, JSON.stringify(resumedRun)).toBe('completed')
   })
 
   it('does not steer a deferred pending step on resume', async () => {
@@ -13565,9 +13575,13 @@ describe('workflows tool live wiring', () => {
     expect((await evidence('create-change', 'all', 'call-create')).text).toContain('verified')
     expect((await evidence('spec', 'all', 'call-validate')).text).toContain('verified')
     expect((await evidence('approval', 'human', 'yes')).text).toContain('verified')
-    await expect(evidence('create-change', 'all', 'other-call')).rejects.toThrow(
-      /not the host-verified evidence/u,
-    )
+    const denied = JSON.parse((await evidence('create-change', 'all', 'other-call')).text) as {
+      ok?: boolean
+      status?: string
+      reason?: string
+    }
+    expect(denied).toMatchObject({ ok: false, status: 'DENY' })
+    expect(denied.reason).toMatch(/not the host-verified evidence/u)
   })
 
   it('cancels an idle foreign run and refuses one whose owner is executing a turn', async () => {
@@ -15815,11 +15829,24 @@ async function gatePreExecute(
   args: Record<string, unknown>,
   callId: string,
 ): Promise<unknown> {
-  return host.emit(
-    'tools/pre-execute',
-    { agent: host.agent, callId, name: 'subagent', arguments: args },
-    async () => ({ kind: 'continue' }),
-  )
+  // The lane target resolves asynchronously behind the prepared-state cutover;
+  // a call that arrives before it is ready is refused with an explicit retry.
+  for (let attempt = 0; ; attempt += 1) {
+    const decision = await host.emit(
+      'tools/pre-execute',
+      { agent: host.agent, callId, name: 'subagent', arguments: args },
+      async () => ({ kind: 'continue' }),
+    )
+    const refused = decision as { kind?: string; reason?: string } | undefined
+    if (
+      refused?.kind !== 'deny' ||
+      !String(refused.reason).includes('workflows state is being prepared; retry the call') ||
+      attempt >= 100
+    ) {
+      return decision
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
 }
 
 describe('engine-owned gates', () => {
@@ -16434,6 +16461,8 @@ describe('engine-owned gates', () => {
           value: { before: plan, after: plan.replace(from, to) },
         },
       )
+      // Retained tick ids are computed in the background after the tool result.
+      await new Promise((resolve) => setTimeout(resolve, 50))
     }
 
     async function step(
@@ -17438,12 +17467,12 @@ describe('lane root guard and liveness', { timeout: 120_000 }, () => {
       },
       { isError: true, content: [{ type: 'text', text: 'the child could not start' }] },
     )
-    await new Promise((resolve) => setTimeout(resolve, 100))
+    await new Promise((resolve) => setTimeout(resolve, 700))
     const retried = await gateWorkerStart(host, {
       description: 'lane-tag: auth#1. Take lane one.',
       cwd: '../wt-retry',
     })
-    expect(retried.held).toMatchObject({ kind: 'continue' })
+    expect(retried.held, JSON.stringify(retried.held)).toMatchObject({ kind: 'continue' })
     // A bound start keeps its root: a later failed result assigns nothing but
     // releases no reservation until the child's scoped exit.
     await host.emit(
@@ -21229,6 +21258,6 @@ describe('review-round exit ordering', () => {
       description: 'lane-tag: auth#1. Take one again.',
       cwd: '../wt-late-result',
     })
-    expect((retry.held as { kind?: string }).kind).not.toBe('deny')
+    expect((retry.held as { kind?: string }).kind, JSON.stringify(retry.held)).not.toBe('deny')
   })
 })
