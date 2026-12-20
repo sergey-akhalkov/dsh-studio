@@ -11513,6 +11513,7 @@ export function apply(
               const currentDigest = await currentSpecDigest(workspace, change).catch(
                 () => undefined,
               )
+              if ((mutationEpochs.get(workspace) ?? 0) !== startEpoch) return false
               return currentDigest === specDigest
             }
             const prepareScope = `${reviewDefinition.id}:${spec.scope}:${spec.phase ?? 'default'}:${change}:${unitKey}`
