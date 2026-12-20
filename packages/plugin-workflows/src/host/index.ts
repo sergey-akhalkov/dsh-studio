@@ -15982,11 +15982,23 @@ export function apply(
     readonly identityKey: string
     readonly kind: 'continue' | 'deny'
     readonly reason?: string
+    readonly effectiveCwdReal?: string
     readonly verifiedRoot?: string
     readonly verifiedStore?: string
   }
   const workerLaneGuards = new Map<string, PreparedWorkerLaneGuard>()
   const workerLaneGuardPreparing = new Set<string>()
+  const canonicalLaneRoot = (value: string): string => {
+    const unified = resolve(value).replaceAll('\\', '/').replace(/\/+$/u, '')
+    return process.platform === 'win32' ? unified.toLowerCase() : unified
+  }
+  const canonicalLanePath = async (value: string): Promise<string | undefined> => {
+    try {
+      return canonicalLaneRoot(await realpath(value))
+    } catch {
+      return undefined
+    }
+  }
   const workerLaneGuardIdentityKey = (
     effectiveCwd: string,
     cwd: string,
@@ -16051,54 +16063,64 @@ export function apply(
       try {
         let outcome: PreparedWorkerLaneGuard
         try {
-          const checked = await linkedWorktreeRoot(effectiveCwd, cwd)
-          if ('reason' in checked) {
+          const effectiveCwdReal = await canonicalLanePath(effectiveCwd)
+          if (effectiveCwdReal === undefined) {
             outcome = {
               identityKey,
               kind: 'deny',
-              reason: `lane root guard: lane "${target.laneKey}" runs in write mode but ${checked.reason}; a write lane needs its own linked worktree of this repository. Nothing was started.`,
+              reason: `lane root guard: lane "${target.laneKey}" runs in write mode but the lead session checkout could not be resolved; the write start was not launched.`,
             }
           } else {
-            try {
-              // Reserve in the verified worker checkout's repository store: a nested
-              // repository's worktree must not be reserved in the lead's store.
-              const reserved = await reserveLaneRoot(
-                workspace,
-                {
-                  root: checked.root,
-                  callId,
-                  laneKey: target.laneKey,
-                  session,
-                  ...(target.change === '' ? {} : { change: target.change }),
-                  lane: target.planTag ?? target.laneKey,
-                },
-                { store: checked.root },
-              )
-              if (!reserved.ok) {
+            const checked = await linkedWorktreeRoot(effectiveCwd, cwd)
+            if ('reason' in checked) {
+              outcome = {
+                identityKey,
+                kind: 'deny',
+                reason: `lane root guard: lane "${target.laneKey}" runs in write mode but ${checked.reason}; a write lane needs its own linked worktree of this repository. Nothing was started.`,
+              }
+            } else {
+              try {
+                // Reserve in the verified worker checkout's repository store: a nested
+                // repository's worktree must not be reserved in the lead's store.
+                const reserved = await reserveLaneRoot(
+                  workspace,
+                  {
+                    root: checked.root,
+                    callId,
+                    laneKey: target.laneKey,
+                    session,
+                    ...(target.change === '' ? {} : { change: target.change }),
+                    lane: target.planTag ?? target.laneKey,
+                  },
+                  { store: checked.root },
+                )
+                if (!reserved.ok) {
+                  forgetPendingLaneStart(session, callId)
+                  outcome = {
+                    identityKey,
+                    kind: 'deny',
+                    verifiedRoot: checked.root,
+                    reason: `lane root guard: lane "${target.laneKey}" cannot start in that root: ${reserved.reason}. Nothing was started.`,
+                  }
+                } else {
+                  rememberPendingLaneStart(session, callId, target, checked.root, reserved.store)
+                  outcome = {
+                    identityKey,
+                    kind: 'continue',
+                    effectiveCwdReal,
+                    verifiedRoot: checked.root,
+                    verifiedStore: reserved.store,
+                  }
+                }
+              } catch (error) {
                 forgetPendingLaneStart(session, callId)
+                const detail = error instanceof LaneRootStoreError ? error.message : String(error)
                 outcome = {
                   identityKey,
                   kind: 'deny',
                   verifiedRoot: checked.root,
-                  reason: `lane root guard: lane "${target.laneKey}" cannot start in that root: ${reserved.reason}. Nothing was started.`,
+                  reason: `lane root guard: the root reservation could not be verified or committed (${detail}); the write start was not launched.`,
                 }
-              } else {
-                rememberPendingLaneStart(session, callId, target, checked.root, reserved.store)
-                outcome = {
-                  identityKey,
-                  kind: 'continue',
-                  verifiedRoot: checked.root,
-                  verifiedStore: reserved.store,
-                }
-              }
-            } catch (error) {
-              forgetPendingLaneStart(session, callId)
-              const detail = error instanceof LaneRootStoreError ? error.message : String(error)
-              outcome = {
-                identityKey,
-                kind: 'deny',
-                verifiedRoot: checked.root,
-                reason: `lane root guard: the root reservation could not be verified or committed (${detail}); the write start was not launched.`,
               }
             }
           }
@@ -16110,7 +16132,11 @@ export function apply(
                   kind: 'deny',
                   reason: `lane root guard: the root reservation could not be verified or committed (${error.message}); the write start was not launched.`,
                 }
-              : { identityKey, kind: 'continue' }
+              : {
+                  identityKey,
+                  kind: 'deny',
+                  reason: `lane root guard: the write lane checkout could not be verified (${error instanceof Error ? error.message : String(error)}); the write start was not launched.`,
+                }
         }
         if (pluginDisposed || sessionGeneration(session) !== requestedGeneration) return
         if (workerLaneGuards.size >= 512) {
@@ -16216,26 +16242,38 @@ export function apply(
                 reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
               }
             }
-            if (prepared.verifiedRoot === undefined) return await next()
-            const pending = (pendingLaneStarts.get(session) ?? []).find(
-              (entry) => entry.callId === callId,
-            )
-            if (
-              pending !== undefined &&
-              pending.root === prepared.verifiedRoot &&
-              pending.store === prepared.verifiedStore &&
-              pending.laneKey === target.laneKey &&
-              pending.fingerprint === target.fingerprint &&
-              pending.mode === target.mode &&
-              pending.change === target.change &&
-              pending.planTag === target.planTag &&
-              pending.cwd === target.cwd
-            ) {
-              return await next()
+            if (prepared.verifiedRoot !== undefined && prepared.effectiveCwdReal !== undefined) {
+              // Re-resolve the canonical paths at retry: a junction/symlink
+              // retarget leaves the argument string unchanged while the actual
+              // checkout moves, so only the canonical root may authorize launch.
+              const retryEffectiveReal = await canonicalLanePath(effectiveCwd)
+              const retryTargetReal = await canonicalLanePath(resolve(effectiveCwd, target.cwd))
+              if (
+                retryEffectiveReal === prepared.effectiveCwdReal &&
+                retryTargetReal === prepared.verifiedRoot
+              ) {
+                const pending = (pendingLaneStarts.get(session) ?? []).find(
+                  (entry) => entry.callId === callId,
+                )
+                if (
+                  pending !== undefined &&
+                  pending.root === prepared.verifiedRoot &&
+                  pending.store === prepared.verifiedStore &&
+                  pending.laneKey === target.laneKey &&
+                  pending.fingerprint === target.fingerprint &&
+                  pending.mode === target.mode &&
+                  pending.change === target.change &&
+                  pending.planTag === target.planTag &&
+                  pending.cwd === target.cwd
+                ) {
+                  return await next()
+                }
+              }
             }
           }
           // The prepared allow is bound to a verified root and exact destination:
-          // a replay with another cwd/lane identity is discarded, never allowed.
+          // a replay with another cwd/lane identity or a retargeted canonical root
+          // is discarded, never allowed; a missing verified root fails closed too.
           forgetPendingLaneStart(session, callId)
         }
         prepareWorkerLaneRoot(

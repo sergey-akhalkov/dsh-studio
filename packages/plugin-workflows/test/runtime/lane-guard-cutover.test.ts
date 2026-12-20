@@ -1,8 +1,18 @@
 import { execFileSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  rmdir,
+  symlink,
+  unlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { apply as applyHost } from '../../src/host/index.ts'
 
@@ -123,6 +133,30 @@ async function waitForContinuation(
   return last
 }
 
+async function waitUntil(check: () => boolean | Promise<boolean>, ms = 10_000): Promise<void> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (await check()) return
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error('condition did not settle in time')
+}
+
+async function removeDirectoryLink(path: string): Promise<void> {
+  try {
+    await unlink(path)
+    return
+  } catch {
+    // A Windows junction is removed by rmdir rather than unlink.
+  }
+  try {
+    await rmdir(path)
+    return
+  } catch {
+    await rm(path, { force: true })
+  }
+}
+
 async function warmDefinitions(host: ReturnType<typeof fakeHost>): Promise<void> {
   for (let attempt = 0; attempt < 400; attempt += 1) {
     const probe = await host.emit(
@@ -225,5 +259,71 @@ describe('worker-tag lane guard cutover', () => {
     const final = last as { readonly kind?: string; readonly reason?: string }
     expect(final.kind).toBe('deny')
     expect(final.reason).toContain('lead root')
+  })
+
+  it('rejects a retargeted junction between preparation and retry', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { repo, sibling } = await worktreeFixture()
+    const parent = dirname(repo)
+    execFileSync('git', ['worktree', 'add', '../wt-lane-cutover-b', '-b', 'wt-lane-cutover-b'], {
+      cwd: repo,
+      stdio: 'ignore',
+    })
+    const second = join(parent, 'wt-lane-cutover-b')
+    const targetA = await realpath(sibling)
+    const targetB = await realpath(second)
+    const linkPath = join(parent, 'lane-link')
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    await symlink(targetA, linkPath, linkType)
+    const host = fakeHost(repo)
+    applyHost(host.ctx as never, {})
+    await warmDefinitions(host)
+    const payload = {
+      agent: host.agent,
+      callId: 'call-junction',
+      name: 'subagent',
+      arguments: {
+        description: 'lane-tag: demo#1. Take the write lane.',
+        cwd: '../lane-link',
+      },
+    }
+    const first = await host.emit('tools/pre-execute', payload, async () => ({
+      kind: 'continue',
+    }))
+    expect(first).toMatchObject({ kind: 'deny' })
+    expect((first as { readonly reason?: string }).reason).toContain(
+      'workflows state is being prepared',
+    )
+    // Wait for background preparation to reserve the canonical sibling root
+    // without consuming the prepared decision.
+    const common = realpathSync(join(repo, '.git'))
+    const reservationFile = join(common, '.dsh', 'lane-roots.json')
+    await waitUntil(async () => {
+      try {
+        const parsed = JSON.parse(await readFile(reservationFile, 'utf8')) as {
+          readonly reservations?: ReadonlyArray<{ readonly callId?: string }>
+        }
+        return parsed.reservations?.some((entry) => entry.callId === 'call-junction') === true
+      } catch {
+        return false
+      }
+    })
+    // Retarget the junction to another worktree while the cwd string stays the same.
+    await removeDirectoryLink(linkPath)
+    await symlink(targetB, linkPath, linkType)
+    let last: unknown
+    const deadline = Date.now() + 10_000
+    while (Date.now() < deadline) {
+      last = await host.emit('tools/pre-execute', payload, async () => ({
+        kind: 'continue',
+      }))
+      const result = last as { readonly kind?: string; readonly reason?: string }
+      expect(result.kind, JSON.stringify(result)).not.toBe('continue')
+      if (result.reason?.includes('already holds a reservation') === true) break
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    const final = last as { readonly kind?: string; readonly reason?: string }
+    expect(final.kind).toBe('deny')
+    expect(final.reason).toContain('already holds a reservation')
   })
 })
