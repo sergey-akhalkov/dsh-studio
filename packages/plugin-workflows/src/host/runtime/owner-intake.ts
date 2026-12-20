@@ -294,7 +294,12 @@ export class OwnerIntakeRetry {
       if (deferredScope !== scopeId) {
         return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
       }
-      return Object.freeze({ ok: true, duplicate: true, status: 'pending', durable: true })
+      return Object.freeze({
+        ok: true,
+        duplicate: true,
+        status: 'pending',
+        durable: this.journaled.has(eventId),
+      })
     }
     const inFlight = this.reservations.get(eventId)
     if (inFlight !== undefined) {

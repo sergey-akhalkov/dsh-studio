@@ -171,6 +171,52 @@ class DelayedIncomingStorage extends MemoryStorage {
   }
 }
 
+interface TestOutboxEntry {
+  readonly eventId: string
+  readonly scopeId: string
+  readonly payload: unknown
+  readonly enqueuedAt: number
+}
+
+class RetryThenOutboxStorage extends BusyLoadStorage {
+  readonly outbox: TestOutboxEntry[] = []
+  private enqueueFailures = 1
+
+  enqueueIncoming(
+    observation: { readonly eventId: string; readonly scopeId: string },
+    payload: unknown,
+  ): Promise<TestOutboxEntry> {
+    if (this.enqueueFailures > 0) {
+      this.enqueueFailures -= 1
+      return Promise.reject(
+        Object.assign(new Error('incoming journal is busy'), {
+          code: 'owner_intake_incoming_busy',
+          retryable: true,
+        }),
+      )
+    }
+    const entry: TestOutboxEntry = {
+      eventId: observation.eventId,
+      scopeId: observation.scopeId,
+      payload,
+      enqueuedAt: 0,
+    }
+    this.outbox.push(entry)
+    return Promise.resolve(entry)
+  }
+
+  pendingIncoming(): Promise<readonly TestOutboxEntry[]> {
+    return Promise.resolve(
+      this.outbox.map((entry) => ({
+        eventId: entry.eventId,
+        scopeId: entry.scopeId,
+        payload: entry.payload,
+        enqueuedAt: entry.enqueuedAt,
+      })),
+    )
+  }
+}
+
 function createIntake(options: {
   readonly timers: FakeTimers
   readonly projections?: ProjectionStore
@@ -1380,5 +1426,70 @@ describe('OwnerIntakeRetry', () => {
       eventIds: ['evt-1'],
     })
     await restarted.intake.dispose()
+  })
+
+  it('reports a deferred evicted event durable only after its outbox write is confirmed', async () => {
+    const timers = new FakeTimers()
+    const storage = new RetryThenOutboxStorage()
+    storage.records = [
+      {
+        eventId: 'evt-disk-1',
+        scopeId: 'scope-disk-1',
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: 100_000,
+      },
+      {
+        eventId: 'evt-disk-2',
+        scopeId: 'scope-disk-2',
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: 100_000,
+      },
+    ]
+    const randoms = [0.5, 1]
+    const { intake, projections } = createIntake({
+      timers,
+      storage,
+      maxEntries: 2,
+      random: () => randoms.shift() ?? 0,
+      apply: () => ({ status: 'retry', reason: 'hold' }),
+    })
+    await intake.start()
+    expect(await intake.submit({ eventId: 'evt-local', scopeId: 'scope-local' })).toEqual({
+      ok: true,
+      duplicate: false,
+      status: 'pending',
+      durable: false,
+    })
+    expect(timers.pendingDelays()).toEqual([75, 100])
+    storage.available = true
+    await timers.advance(75)
+    expect(intake.records().map((record) => record.eventId)).toEqual(['evt-disk-1', 'evt-disk-2'])
+    expect(intake.inspect('evt-local')).toBeUndefined()
+    expect(projections.isPoisoned('ws', 'evt-local')).toBe(true)
+    expect(intake.checkProtected('scope-local')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-local'],
+      retryable: true,
+    })
+    expect(await intake.submit({ eventId: 'evt-local', scopeId: 'scope-local' })).toEqual({
+      ok: true,
+      duplicate: true,
+      status: 'pending',
+      durable: false,
+    })
+    expect(storage.outbox).toEqual([])
+
+    await timers.advance(25)
+    expect(storage.outbox.map((entry) => entry.eventId)).toEqual(['evt-local'])
+    expect(await intake.submit({ eventId: 'evt-local', scopeId: 'scope-local' })).toEqual({
+      ok: true,
+      duplicate: true,
+      status: 'pending',
+      durable: true,
+    })
+    await intake.dispose()
   })
 })
