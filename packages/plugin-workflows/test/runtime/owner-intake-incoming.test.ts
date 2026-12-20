@@ -412,4 +412,176 @@ describe('OwnerIntakeIncomingJournal', () => {
       retryable: false,
     })
   })
+
+  it('bounds a full durable queue over local outbox events, restarts cleanly, and replays excess after capacity frees', async () => {
+    const workspace = await tempDirectory()
+    const stateFile = ownerIntakeStateFile(workspace)
+    const workspaceId = ownerIntakeWorkspaceKey(workspace)
+    const holder = new OwnerIntakeFileStorage({
+      workspaceId,
+      file: stateFile,
+      key: () => KEY,
+    })
+    await holder.load()
+    holder.remember('evt-disk-1', { eventId: 'evt-disk-1' })
+    holder.remember('evt-disk-2', { eventId: 'evt-disk-2' })
+    await holder.save([
+      {
+        eventId: 'evt-disk-1',
+        scopeId: 'scope-disk-1',
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: 0,
+      },
+      {
+        eventId: 'evt-disk-2',
+        scopeId: 'scope-disk-2',
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: 0,
+      },
+    ])
+    const storage1 = new OwnerIntakeFileStorage({
+      workspaceId,
+      file: stateFile,
+      key: () => KEY,
+    })
+    const applied1: string[] = []
+    const intake1 = new OwnerIntakeRetry({
+      workspaceId,
+      projections: new ProjectionStore(),
+      storage: storage1,
+      maxEntries: 2,
+      baseDelayMs: 10,
+      maxDelayMs: 20,
+      random: () => 0,
+      apply: (observation) => {
+        if (observation.eventId.startsWith('evt-disk-')) {
+          return { status: 'retry', reason: 'hold capacity' }
+        }
+        applied1.push(observation.eventId)
+        return { status: 'applied' }
+      },
+    })
+    await intake1.start()
+    expect(
+      await intake1.rememberAndSubmit(
+        { eventId: 'evt-local-1', scopeId: 'scope-local-1' },
+        payload('evt-local-1'),
+      ),
+    ).toEqual({ ok: true, duplicate: false, status: 'pending', durable: true })
+    expect(
+      await intake1.rememberAndSubmit(
+        { eventId: 'evt-local-2', scopeId: 'scope-local-2' },
+        payload('evt-local-2'),
+      ),
+    ).toEqual({ ok: true, duplicate: false, status: 'pending', durable: true })
+
+    await holder.release()
+    await waitUntil(() => {
+      const records = intake1.records()
+      const localGate = intake1.checkProtected('scope-local-1')
+      return (
+        records.length === 2 &&
+        records.every((record) => record.eventId.startsWith('evt-disk-')) &&
+        !localGate.allowed &&
+        localGate.eventIds.includes('evt-local-1')
+      )
+    })
+    expect(intake1.records().map((record) => record.eventId)).toEqual(['evt-disk-1', 'evt-disk-2'])
+    expect(intake1.inspect('evt-local-1')).toBeUndefined()
+    expect(intake1.checkProtected('scope-local-1')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-local-1'],
+      retryable: true,
+    })
+    expect(intake1.checkProtected('scope-local-2')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-local-2'],
+      retryable: true,
+    })
+    expect(applied1).toEqual([])
+    expect((await journalFor(workspace).pending()).map((entry) => entry.eventId)).toEqual([
+      'evt-local-1',
+      'evt-local-2',
+    ])
+    const savedAfterMerge = JSON.parse(await readFile(stateFile, 'utf8')) as {
+      readonly records: readonly unknown[]
+    }
+    expect(savedAfterMerge.records).toHaveLength(2)
+    await intake1.dispose()
+
+    const storage2 = new OwnerIntakeFileStorage({
+      workspaceId,
+      file: stateFile,
+      key: () => KEY,
+    })
+    const applied2: string[] = []
+    const payloads = new Map<string, unknown>()
+    let free = false
+    const intake2 = new OwnerIntakeRetry({
+      workspaceId,
+      projections: new ProjectionStore(),
+      storage: storage2,
+      maxEntries: 2,
+      baseDelayMs: 10,
+      maxDelayMs: 20,
+      random: () => 0,
+      apply: (observation) => {
+        if (!free && observation.eventId.startsWith('evt-disk-')) {
+          return { status: 'retry', reason: 'hold capacity' }
+        }
+        applied2.push(observation.eventId)
+        payloads.set(observation.eventId, storage2.payloadOf(observation.eventId))
+        return { status: 'applied' }
+      },
+    })
+    await intake2.start()
+    expect(intake2.records().map((record) => record.eventId)).toEqual(['evt-disk-1', 'evt-disk-2'])
+    expect(intake2.checkProtected('scope-local-1')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-local-1'],
+      retryable: true,
+    })
+    expect(intake2.checkProtected('scope-local-2')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-local-2'],
+      retryable: true,
+    })
+    expect((await journalFor(workspace).pending()).map((entry) => entry.eventId)).toEqual([
+      'evt-local-1',
+      'evt-local-2',
+    ])
+    const savedAfterRestart = JSON.parse(await readFile(stateFile, 'utf8')) as {
+      readonly records: readonly unknown[]
+    }
+    expect(savedAfterRestart.records).toHaveLength(2)
+
+    free = true
+    await waitUntil(
+      () => applied2.includes('evt-local-1') && applied2.includes('evt-local-2'),
+      5_000,
+    )
+    expect([...applied2].sort()).toEqual(['evt-disk-1', 'evt-disk-2', 'evt-local-1', 'evt-local-2'])
+    expect(payloads.get('evt-local-1')).toEqual(payload('evt-local-1'))
+    expect(payloads.get('evt-local-2')).toEqual(payload('evt-local-2'))
+    await waitUntil(async () => (await journalFor(workspace).pending()).length === 0)
+    expect(intake2.records()).toEqual([])
+    await intake2.dispose()
+
+    const restarted = new OwnerIntakeRetry({
+      workspaceId,
+      projections: new ProjectionStore(),
+      storage: new OwnerIntakeFileStorage({ workspaceId, file: stateFile, key: () => KEY }),
+      maxEntries: 2,
+      apply: () => ({ status: 'applied' }),
+    })
+    await restarted.start()
+    expect(restarted.records()).toEqual([])
+    await restarted.dispose()
+  })
 })

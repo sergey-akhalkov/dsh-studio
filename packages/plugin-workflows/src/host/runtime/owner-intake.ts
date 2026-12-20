@@ -185,6 +185,7 @@ export class OwnerIntakeRetry {
       readonly release: () => void
     }
   >()
+  private readonly deferredIncoming = new Map<string, string>()
   private loadInFlight: Promise<void> | undefined
   private loadRetryTimer: unknown
   private loadRetryAttempt = 0
@@ -237,15 +238,35 @@ export class OwnerIntakeRetry {
   }
 
   /** Registers one owner observation; duplicate ids never reset attempts or reapply settled work. */
-  async submit(observation: OwnerIntakeObservation): Promise<OwnerIntakeSubmitResult> {
+  submit(observation: OwnerIntakeObservation): Promise<OwnerIntakeSubmitResult> {
     if (!isValidObservation(observation)) {
-      return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
+      return Promise.resolve(
+        Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false }),
+      )
     }
-    const { eventId, scopeId } = observation
+    if (this.unavailable || this.disposed) {
+      return Promise.resolve(
+        Object.freeze({ ok: false, reason: 'owner_intake_unavailable', retryable: true }),
+      )
+    }
+    if (this.loaded) return this.admitObservation(observation)
+    return this.submitAfterLoad(observation)
+  }
+
+  private async submitAfterLoad(
+    observation: OwnerIntakeObservation,
+  ): Promise<OwnerIntakeSubmitResult> {
     await this.start()
     if (this.unavailable || this.disposed) {
       return Object.freeze({ ok: false, reason: 'owner_intake_unavailable', retryable: true })
     }
+    return this.admitObservation(observation)
+  }
+
+  private async admitObservation(
+    observation: OwnerIntakeObservation,
+  ): Promise<OwnerIntakeSubmitResult> {
+    const { eventId, scopeId } = observation
     const existing = this.entries.get(eventId)
     if (existing !== undefined) {
       if (!entryBlocksScope(existing, scopeId)) {
@@ -267,6 +288,13 @@ export class OwnerIntakeRetry {
     }
     if (this.settled.has(eventId)) {
       return Object.freeze({ ok: true, duplicate: true, status: 'applied', durable: true })
+    }
+    const deferredScope = this.deferredIncoming.get(eventId)
+    if (deferredScope !== undefined) {
+      if (deferredScope !== scopeId) {
+        return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
+      }
+      return Object.freeze({ ok: true, duplicate: true, status: 'pending', durable: true })
     }
     const inFlight = this.reservations.get(eventId)
     if (inFlight !== undefined) {
@@ -411,7 +439,7 @@ export class OwnerIntakeRetry {
     if (this.unavailable) return blocked('owner_intake_unavailable', [], true)
     if (!isBoundedText(scopeId)) return blocked('owner_intake_unavailable', [], false)
     if (!this.loaded) {
-      const reserved = this.reservedEventIds(scopeId)
+      const reserved = this.pendingScopeEventIds(scopeId)
       return reserved.length === 0
         ? blocked('owner_intake_unavailable', [], true)
         : blocked('owner_intake_pending', reserved, true)
@@ -431,7 +459,7 @@ export class OwnerIntakeRetry {
     for (const eventId of snapshot.poisonedEventIds) {
       const entry = this.entries.get(eventId)
       if (entry === undefined) {
-        if (this.reservations.has(eventId)) continue
+        if (this.reservations.has(eventId) || this.deferredIncoming.has(eventId)) continue
         return blocked('owner_intake_unavailable', [eventId], true)
       }
       if (!entryBlocksScope(entry, scopeId) || matched.includes(eventId)) continue
@@ -444,7 +472,7 @@ export class OwnerIntakeRetry {
         matched.push(entry.eventId)
       }
     }
-    for (const eventId of this.reservedEventIds(scopeId)) {
+    for (const eventId of this.pendingScopeEventIds(scopeId)) {
       if (!matched.includes(eventId)) matched.push(eventId)
     }
     if (matched.length === 0) return Object.freeze({ allowed: true })
@@ -456,10 +484,13 @@ export class OwnerIntakeRetry {
     )
   }
 
-  private reservedEventIds(scopeId: string): string[] {
+  private pendingScopeEventIds(scopeId: string): string[] {
     const ids: string[] = []
     for (const [eventId, reservation] of this.reservations) {
       if (reservation.scopeId === scopeId) ids.push(eventId)
+    }
+    for (const [eventId, deferredScope] of this.deferredIncoming) {
+      if (deferredScope === scopeId && !ids.includes(eventId)) ids.push(eventId)
     }
     return ids
   }
@@ -555,6 +586,23 @@ export class OwnerIntakeRetry {
       return
     }
     this.mainEventIds.clear()
+    const diskRecordIds = new Set<string>()
+    for (const record of records) {
+      if (record.status === 'unresolved' && record.lastError === UNSUPPORTED_OWNER_TEXT_MESSAGE) {
+        continue
+      }
+      diskRecordIds.add(record.eventId)
+    }
+    const localOnly = [...this.entries.values()].filter(
+      (entry) => !diskRecordIds.has(entry.eventId),
+    )
+    const localSlots = Math.max(0, this.maxEntries - diskRecordIds.size)
+    for (let index = localSlots; index < localOnly.length; index += 1) {
+      const evicted = localOnly[index]
+      if (evicted === undefined) continue
+      this.entries.delete(evicted.eventId)
+      this.deferEvictedEntry(evicted)
+    }
     let droppedLegacy = false
     for (const record of records) {
       if (record.status === 'unresolved' && record.lastError === UNSUPPORTED_OWNER_TEXT_MESSAGE) {
@@ -589,6 +637,7 @@ export class OwnerIntakeRetry {
       this.projections.poisonEvent(this.workspaceId, record.eventId)
     }
     let incomingEntries: readonly OwnerIntakeIncomingRecord[] = []
+    let incomingChanged = false
     if (storage.pendingIncoming !== undefined) {
       try {
         incomingEntries = await storage.pendingIncoming()
@@ -602,7 +651,13 @@ export class OwnerIntakeRetry {
         return
       }
       if (this.disposed || this.unavailable) return
-      for (const incoming of incomingEntries) this.ingestIncoming(incoming)
+      for (const incoming of incomingEntries) {
+        if (this.ingestIncoming(incoming)) incomingChanged = true
+      }
+    }
+    if (this.entries.size > this.maxEntries) {
+      this.markUnavailable()
+      return
     }
     this.loaded = true
     this.overflowBlocked = false
@@ -612,7 +667,7 @@ export class OwnerIntakeRetry {
       this.loadRetryTimer = undefined
     }
     const queuedLocally = [...this.entries.values()].some((entry) => !entry.durable)
-    if (droppedLegacy || queuedLocally || incomingEntries.length > 0) {
+    if (droppedLegacy || queuedLocally || incomingChanged) {
       try {
         await this.persist()
       } catch {
@@ -624,28 +679,33 @@ export class OwnerIntakeRetry {
     this.armIncomingPoll()
   }
 
-  private ingestIncoming(incoming: OwnerIntakeIncomingRecord): void {
-    if (this.disposed || this.unavailable) return
+  private ingestIncoming(incoming: OwnerIntakeIncomingRecord): boolean {
+    if (this.disposed || this.unavailable) return false
     if (!isBoundedText(incoming.eventId) || !isBoundedText(incoming.scopeId)) {
       this.markUnavailable()
-      return
+      return false
     }
     this.journaled.add(incoming.eventId)
     const existing = this.entries.get(incoming.eventId)
     if (existing !== undefined) {
+      this.deferredIncoming.delete(incoming.eventId)
       const mainDurable = this.mainEventIds.has(incoming.eventId)
       const merged = mergeIncomingDuplicate(existing, incoming)
       this.entries.set(incoming.eventId, merged)
       if (!mainDurable) this.rememberIncomingPayload(incoming)
       this.projections.poisonEvent(this.workspaceId, incoming.eventId)
-      return
+      return true
     }
-    if (this.settled.has(incoming.eventId)) return
+    if (this.settled.has(incoming.eventId)) {
+      this.deferredIncoming.delete(incoming.eventId)
+      return true
+    }
     if (this.entries.size >= this.maxEntries) {
-      this.overflowBlocked = true
+      this.deferredIncoming.set(incoming.eventId, incoming.scopeId)
       this.projections.poisonEvent(this.workspaceId, incoming.eventId)
-      return
+      return false
     }
+    this.deferredIncoming.delete(incoming.eventId)
     this.rememberIncomingPayload(incoming)
     this.entries.set(incoming.eventId, {
       eventId: incoming.eventId,
@@ -657,6 +717,19 @@ export class OwnerIntakeRetry {
       revision: 1,
     })
     this.projections.poisonEvent(this.workspaceId, incoming.eventId)
+    return true
+  }
+
+  private deferEvictedEntry(entry: Entry): void {
+    this.deferredIncoming.set(entry.eventId, entry.scopeId)
+    this.projections.poisonEvent(this.workspaceId, entry.eventId)
+    if (this.journaled.has(entry.eventId) || this.pendingIncoming.has(entry.eventId)) return
+    if (this.storage?.enqueueIncoming === undefined) return
+    this.pendingIncoming.set(entry.eventId, {
+      observation: { eventId: entry.eventId, scopeId: entry.scopeId },
+      payload: this.storage.payloadOf?.(entry.eventId),
+    })
+    this.scheduleIncomingRetry()
   }
 
   private rememberIncomingPayload(incoming: OwnerIntakeIncomingRecord): void {
@@ -719,8 +792,11 @@ export class OwnerIntakeRetry {
       return
     }
     if (this.disposed || this.unavailable || incoming.length === 0) return
-    for (const entry of incoming) this.ingestIncoming(entry)
-    if (this.disposed || this.unavailable) return
+    let changed = false
+    for (const entry of incoming) {
+      if (this.ingestIncoming(entry)) changed = true
+    }
+    if (this.disposed || this.unavailable || !changed) return
     try {
       await this.persist()
     } catch {
@@ -783,6 +859,9 @@ export class OwnerIntakeRetry {
         await this.persist()
       } catch {
         // Persistence retry covers both main state and outbox acknowledgement.
+      }
+      if (this.deferredIncoming.size > 0) {
+        void this.refreshIncoming().catch(() => undefined)
       }
     }
   }
@@ -894,6 +973,9 @@ export class OwnerIntakeRetry {
     }
     this.armTimer()
     void this.persist().catch(() => undefined)
+    if (this.deferredIncoming.size > 0) {
+      void this.refreshIncoming().catch(() => undefined)
+    }
   }
 
   private forgetPayload(eventId: string): void {
@@ -970,6 +1052,10 @@ export class OwnerIntakeRetry {
       if (!this.persistDirty) return
       this.persistDirty = false
       const snapshot = this.storedSnapshot()
+      if (snapshot.records.length > this.maxEntries) {
+        this.markUnavailable()
+        throw new Error('owner-intake queue state exceeds maxEntries')
+      }
       try {
         await storage.save(snapshot.records)
         for (const item of snapshot.captured) {

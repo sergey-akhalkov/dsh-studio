@@ -1322,7 +1322,6 @@ describe('OwnerIntakeRetry', () => {
     await intake.start()
     const first = intake.submit({ eventId: 'evt-1', scopeId: 'scope-a' })
     const second = intake.submit({ eventId: 'evt-2', scopeId: 'scope-b' })
-    await settle()
     expect(storage.enqueueCalls).toEqual(['evt-1', 'evt-2'])
     expect(intake.checkProtected('scope-a')).toEqual({
       allowed: false,
