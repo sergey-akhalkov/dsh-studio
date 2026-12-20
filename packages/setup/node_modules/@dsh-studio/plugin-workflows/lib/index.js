@@ -9513,6 +9513,14 @@ export function apply(ctx, config = {}, observers) {
                         let preparedDirect;
                         let directFailure;
                         let directPromise;
+                        const fallbackIsFresh = async (prepared) => {
+                            if ((mutationEpochs.get(workspace) ?? 0) !== startEpoch)
+                                return false;
+                            if (prepared.prepared.specDigest !== specDigest)
+                                return false;
+                            const currentDigest = await currentSpecDigest(workspace, change).catch(() => undefined);
+                            return currentDigest === specDigest;
+                        };
                         const prepareScope = `${reviewDefinition.id}:${spec.scope}:${spec.phase ?? 'default'}:${change}:${unitKey}`;
                         const request = {
                             workspace,
@@ -9545,23 +9553,26 @@ export function apply(ctx, config = {}, observers) {
                             prepareSnapshotInputs: async (context) => {
                                 fallbackCategory = undefined;
                                 const attempt = prepareInputsDirect(signature);
-                                directPromise = attempt;
-                                try {
-                                    const prepared = await attempt;
-                                    if (context.signal.aborted) {
-                                        if (prepared.prepared.reviewCwd !== undefined) {
-                                            await discardReviewSnapshot(workspace, unitKey, defaultGit).catch(() => undefined);
+                                const stage = (async () => {
+                                    try {
+                                        const prepared = await attempt;
+                                        if (context.signal.aborted) {
+                                            if (prepared.prepared.reviewCwd !== undefined) {
+                                                await discardReviewSnapshot(workspace, unitKey, defaultGit).catch(() => undefined);
+                                            }
+                                            context.signal.throwIfAborted();
                                         }
-                                        context.signal.throwIfAborted();
+                                        preparedDirect = prepared;
+                                        return prepared;
                                     }
-                                    preparedDirect = prepared;
-                                    return prepared;
-                                }
-                                catch (error) {
-                                    if (!context.signal.aborted)
-                                        directFailure = error;
-                                    throw error;
-                                }
+                                    catch (error) {
+                                        if (!context.signal.aborted)
+                                            directFailure = error;
+                                        throw error;
+                                    }
+                                })();
+                                directPromise = stage;
+                                return stage;
                             },
                             verifyFreshness: async (_captured, prepared) => {
                                 if ((mutationEpochs.get(workspace) ?? 0) !== startEpoch)
@@ -9579,8 +9590,11 @@ export function apply(ctx, config = {}, observers) {
                         catch (error) {
                             if (aborted())
                                 throw error;
-                            if (preparedDirect !== undefined)
-                                return preparedDirect;
+                            if (preparedDirect !== undefined) {
+                                if (await fallbackIsFresh(preparedDirect))
+                                    return preparedDirect;
+                                throw error;
+                            }
                             if (directFailure !== undefined)
                                 throw directFailure;
                             if (directPromise !== undefined) {
@@ -9593,8 +9607,11 @@ export function apply(ctx, config = {}, observers) {
                                     if (directFailure !== undefined)
                                         throw directFailure;
                                 }
-                                if (preparedDirect !== undefined)
-                                    return preparedDirect;
+                                if (preparedDirect !== undefined) {
+                                    if (await fallbackIsFresh(preparedDirect))
+                                        return preparedDirect;
+                                    throw error;
+                                }
                                 if (aborted())
                                     throw error;
                             }
