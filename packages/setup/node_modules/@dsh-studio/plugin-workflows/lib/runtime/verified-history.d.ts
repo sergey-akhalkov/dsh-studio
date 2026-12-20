@@ -184,7 +184,7 @@ export interface VerifiedHistoryLoaderStats {
 export declare function normalizeVerifiedWorkspace(value: string): string;
 /** Same revision formula as the existing run store's listingRevision. */
 export declare function verifiedListingRevision(entries: readonly VerifiedRunFile[]): string;
-/** Stable operation keys from design D7: scoped by the factors that can change each result. */
+/** Stable operation keys: scoped by workspace and every factor that can change each result. */
 export declare function verifiedHistoryOperationKey(request: VerifiedHistoryOperationRequest): string;
 export declare function createNodeVerifiedHistoryReader(): VerifiedHistoryReader;
 export declare class VerifiedHistoryLoader {

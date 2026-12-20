@@ -691,6 +691,7 @@ function ownedPathMatches(path, owned) {
     });
 }
 const indexFlagCache = new Map();
+const excludePathCache = new Map();
 const indexExcludeRevisions = new WeakMap();
 const inputTreeCache = new WeakMap();
 /**
@@ -811,9 +812,40 @@ async function indexAllowsIdentityFastPath(gitDir, signal) {
         return false;
     }
 }
-async function gitExcludeDigest(gitDir, signal) {
+async function gitExcludePath(gitDir, root, runGit, signal) {
+    const cached = excludePathCache.get(gitDir);
+    if (cached !== undefined)
+        return cached;
     try {
-        const bytes = await readFile(join(gitDir, 'info', 'exclude'));
+        const raw = (await runGit(['rev-parse', '--git-path', 'info/exclude'], root, signal))
+            .toString('utf8')
+            .trim();
+        if (raw !== '') {
+            const resolved = isAbsolute(raw) ? resolve(raw) : resolve(root, raw);
+            excludePathCache.set(gitDir, resolved);
+            return resolved;
+        }
+    }
+    catch (error) {
+        throwIfAborted(signal, error);
+    }
+    try {
+        const pointer = (await readFile(join(gitDir, 'commondir'), 'utf8')).trim();
+        if (pointer !== '') {
+            const common = isAbsolute(pointer) ? resolve(pointer) : resolve(gitDir, pointer);
+            const resolved = join(common, 'info', 'exclude');
+            excludePathCache.set(gitDir, resolved);
+            return resolved;
+        }
+    }
+    catch (error) {
+        throwIfAborted(signal, error);
+    }
+    return join(gitDir, 'info', 'exclude');
+}
+async function gitExcludeDigest(excludePath, signal) {
+    try {
+        const bytes = await readFile(excludePath);
         return createHash('sha256').update(bytes).digest('hex');
     }
     catch (error) {
@@ -834,7 +866,8 @@ async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, o
         return undefined;
     if (!(await indexAllowsIdentityFastPath(gitDir, signal)))
         return undefined;
-    const excludeBefore = await gitExcludeDigest(gitDir, signal);
+    const excludePath = await gitExcludePath(gitDir, root, runGit, signal);
+    const excludeBefore = await gitExcludeDigest(excludePath, signal);
     if (excludeBefore === undefined)
         return undefined;
     const index = worktreeIndexFor(root, runGit);
@@ -848,7 +881,7 @@ async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, o
     }
     if (!index.completeness || index.headOid === undefined)
         return undefined;
-    const excludeDigest = await gitExcludeDigest(gitDir, signal);
+    const excludeDigest = await gitExcludeDigest(excludePath, signal);
     if (excludeDigest === undefined)
         return undefined;
     if (excludeDigest !== excludeBefore) {
@@ -978,7 +1011,7 @@ async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, o
         throwIfAborted(signal, error);
         throw error;
     }
-    const excludeAfter = await gitExcludeDigest(gitDir, signal);
+    const excludeAfter = await gitExcludeDigest(excludePath, signal);
     if (excludeAfter !== captured.excludeDigest ||
         !index.completeness ||
         index.headOid !== captured.headOid ||

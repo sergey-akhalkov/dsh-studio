@@ -201,10 +201,25 @@ function normalizeAuthority(value) {
             return undefined;
         requiredFrontiers = parsed;
     }
+    let approvedRefs;
+    if (value.approvedRefs !== undefined) {
+        if (!Array.isArray(value.approvedRefs) || value.approvedRefs.length > 64)
+            return undefined;
+        const seen = new Set();
+        const refs = [];
+        for (const ref of value.approvedRefs) {
+            if (!validRefName(ref) || seen.has(ref))
+                return undefined;
+            seen.add(ref);
+            refs.push(ref);
+        }
+        approvedRefs = Object.freeze(refs);
+    }
     return Object.freeze({
         scopeId: value.scopeId,
         boundaries,
         ...(requiredFrontiers === undefined ? {} : { requiredFrontiers }),
+        ...(approvedRefs === undefined ? {} : { approvedRefs }),
     });
 }
 function validRefName(value) {
@@ -238,6 +253,33 @@ function normalizeRefUpdates(value) {
         }));
     }
     return Object.freeze(updates);
+}
+function sameRefUpdates(left, right) {
+    if (left.length !== right.length)
+        return false;
+    return left.every((update, index) => {
+        const other = right[index];
+        return (other !== undefined &&
+            update.ref === other.ref &&
+            update.expectedOldSha === other.expectedOldSha &&
+            update.newSha === other.newSha);
+    });
+}
+function refUpdateApproval(operation, authority, updates) {
+    if (updates.length === 0)
+        return undefined;
+    if (operation !== 'managed-merge') {
+        return deny('ref-unauthorized', `the protected ${operation} authorization cannot transition Git refs`);
+    }
+    for (const update of updates) {
+        if (!update.ref.startsWith('refs/heads/')) {
+            return deny('ref-unauthorized', `the protected ${operation} target ${update.ref} is not an approved branch ref`);
+        }
+        if (authority.approvedRefs?.includes(update.ref) !== true) {
+            return deny('ref-unauthorized', `the protected ${operation} authorization is not approved to update ${update.ref}`);
+        }
+    }
+    return undefined;
 }
 function parseStoreBody(value) {
     if (!isRecord(value))
@@ -369,6 +411,17 @@ export class ProtectedExecutionHost {
         }
         if (!canDefer)
             return PREPARED_RETRY_FALLBACK;
+        let refUpdates = Object.freeze([]);
+        if (input.refUpdates !== undefined) {
+            const normalized = normalizeRefUpdates(input.refUpdates);
+            if (normalized === undefined) {
+                return deny('invalid-request', 'the protected ref updates are invalid');
+            }
+            refUpdates = normalized;
+        }
+        const approvalIssue = refUpdateApproval(binding.operation, authority, refUpdates);
+        if (approvalIssue !== undefined)
+            return approvalIssue;
         if (input.lease.ownerId !== binding.owner || this.leases.ownerId !== binding.owner) {
             return deny('lease-invalid', 'the protected lease is not owned by the bound owner');
         }
@@ -403,6 +456,7 @@ export class ProtectedExecutionHost {
         this.prepared.set(grant.authorizationId, {
             binding,
             authority,
+            refUpdates,
             leaseOwner: input.lease.ownerId,
             leaseEpoch: input.lease.epoch,
             authorizationExpiresAt: grant.expiresAt,
@@ -444,6 +498,12 @@ export class ProtectedExecutionHost {
             await this.burnAuthorization(authorizationId, context.binding, shapeError.reason);
             return shapeError;
         }
+        const requestedUpdates = normalizeRefUpdates(input.refUpdates ?? []) ?? [];
+        if (!sameRefUpdates(requestedUpdates, context.refUpdates)) {
+            const issue = deny('ref-unauthorized', 'the protected ref updates do not match the prepared authorization');
+            await this.burnAuthorization(authorizationId, context.binding, issue.reason);
+            return issue;
+        }
         const binding = copyBinding(input.binding);
         const lease = copyLease(input.lease);
         if (lease.ownerId !== context.leaseOwner ||
@@ -454,7 +514,7 @@ export class ProtectedExecutionHost {
             await this.burnAuthorization(authorizationId, context.binding, issue.reason);
             return issue;
         }
-        const updates = normalizeRefUpdates(input.refUpdates ?? []) ?? [];
+        const updates = context.refUpdates;
         let captured;
         let verified;
         const fail = (issue) => {
@@ -528,6 +588,28 @@ export class ProtectedExecutionHost {
                             if (refIssue !== undefined)
                                 return fail(refIssue);
                             verified = { decision: fresh.decision, lease: copyLease(fencedLease) };
+                            if (updates.length > 0) {
+                                const transition = input.refTransition;
+                                if (transition === undefined) {
+                                    return fail(deny('invalid-request', 'the protected ref transition callback is missing'));
+                                }
+                                const liveBefore = this.liveCommitGuard(verified, currentBinding, context, fencedLease);
+                                if (liveBefore !== undefined)
+                                    return fail(liveBefore);
+                                let transitionOutcome;
+                                try {
+                                    transitionOutcome = await transition(updates, copyBinding(currentBinding));
+                                }
+                                catch (error) {
+                                    return fail(deny('ref-transition-failed', `protected ref transition failed: ${errorText(error)}`));
+                                }
+                                const transitionIssue = mapRefTransitionOutcome(transitionOutcome);
+                                if (transitionIssue !== undefined)
+                                    return fail(transitionIssue);
+                                const liveAfter = this.liveCommitGuard(verified, currentBinding, context, fencedLease);
+                                if (liveAfter !== undefined)
+                                    return fail(liveAfter);
+                            }
                             return { ok: true, binding: copyBinding(currentBinding) };
                         }
                         catch (error) {
@@ -535,29 +617,9 @@ export class ProtectedExecutionHost {
                         }
                     },
                     operation: async (currentBinding) => {
-                        const ensureLive = () => {
-                            const issue = this.liveCommitGuard(verified, currentBinding, context, fencedLease);
-                            if (issue !== undefined)
-                                throw new ProtectedCommitAbort(issue);
-                        };
-                        ensureLive();
-                        if (updates.length > 0) {
-                            const transition = input.refTransition;
-                            if (transition === undefined) {
-                                throw new ProtectedCommitAbort(deny('invalid-request', 'the protected ref transition callback is missing'));
-                            }
-                            let transitionOutcome;
-                            try {
-                                transitionOutcome = await transition(updates, copyBinding(currentBinding));
-                            }
-                            catch (error) {
-                                throw new ProtectedCommitAbort(deny('ref-transition-failed', `protected ref transition failed: ${errorText(error)}`));
-                            }
-                            const transitionIssue = mapRefTransitionOutcome(transitionOutcome);
-                            if (transitionIssue !== undefined)
-                                throw new ProtectedCommitAbort(transitionIssue);
-                            ensureLive();
-                        }
+                        const issue = this.liveCommitGuard(verified, currentBinding, context, fencedLease);
+                        if (issue !== undefined)
+                            throw new ProtectedCommitAbort(issue);
                         try {
                             return await input.operation(copyBinding(currentBinding));
                         }
@@ -856,6 +918,8 @@ export class ProtectedExecutionHost {
         if (/missing|revoked, or already consumed|already in progress|already consumed/u.test(reason)) {
             return deny('authorization-invalid', reason);
         }
+        if (/disposed|unloaded/u.test(reason))
+            return deny('disposed', reason);
         if (/stop|revok|cancel|dispose|unload/iu.test(reason)) {
             return deny('authorization-revoked', reason);
         }

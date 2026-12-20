@@ -16,7 +16,7 @@ export declare const PREPARED_RETRY_FALLBACK: Readonly<{
     reason: "workflows state is being prepared; retry the call";
     fallback: "prepared-retry";
 }>;
-export type ProtectedHostRefusalCode = 'invalid-request' | 'defer-unavailable' | 'definitions-pending' | 'definitions-failed' | 'unresolved-authority' | 'decision-unavailable' | 'decision-pending' | 'decision-denied' | 'decision-expired' | 'decision-stale' | 'revision-changed' | 'frontier-changed' | 'lease-invalid' | 'lease-busy' | 'lease-fenced' | 'lease-expired' | 'authorization-invalid' | 'authorization-expired' | 'authorization-revoked' | 'binding-changed' | 'head-changed' | 'input-changed' | 'store-unreadable' | 'integrity-failed' | 'worker-degraded' | 'frontier-unconfirmed' | 'stale-sha' | 'ref-transition-failed' | 'operation-failed' | 'revalidation-failed' | 'disposed';
+export type ProtectedHostRefusalCode = 'invalid-request' | 'defer-unavailable' | 'definitions-pending' | 'definitions-failed' | 'unresolved-authority' | 'decision-unavailable' | 'decision-pending' | 'decision-denied' | 'decision-expired' | 'decision-stale' | 'revision-changed' | 'frontier-changed' | 'lease-invalid' | 'lease-busy' | 'lease-fenced' | 'lease-expired' | 'authorization-invalid' | 'authorization-expired' | 'authorization-revoked' | 'binding-changed' | 'head-changed' | 'input-changed' | 'store-unreadable' | 'integrity-failed' | 'worker-degraded' | 'frontier-unconfirmed' | 'ref-unauthorized' | 'stale-sha' | 'ref-transition-failed' | 'operation-failed' | 'revalidation-failed' | 'disposed';
 export interface ProtectedHostRefusal {
     readonly ok: false;
     readonly status: 'PENDING' | 'DENY';
@@ -56,11 +56,14 @@ export interface ProtectedAuthority {
     readonly scopeId: string;
     readonly boundaries: DecisionBoundaries;
     readonly requiredFrontiers?: readonly RequiredProducerFrontier[];
+    /** Exact branch refs this prepared operation is allowed to transition. */
+    readonly approvedRefs?: readonly string[];
 }
 export interface ProtectedPrepareInput {
     readonly binding: ProtectedBinding;
     readonly lease: RuntimeLease;
     readonly authority: ProtectedAuthority;
+    readonly refUpdates?: readonly ProtectedRefUpdate[];
     readonly expiresAt?: number;
     readonly canDefer?: boolean;
 }

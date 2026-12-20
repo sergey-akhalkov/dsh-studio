@@ -80,7 +80,7 @@ export function verifiedListingRevision(entries) {
         .join('\n');
     return createHash('sha256').update(text).digest('hex');
 }
-/** Stable operation keys from design D7: scoped by the factors that can change each result. */
+/** Stable operation keys: scoped by workspace and every factor that can change each result. */
 export function verifiedHistoryOperationKey(request) {
     if (!isPlainRecord(request)) {
         throw new VerifiedHistoryError('invalid-request', 'operation request must be an object');
@@ -114,12 +114,14 @@ export function verifiedHistoryOperationKey(request) {
         case 'recovery':
             return JSON.stringify([
                 'recovery',
+                workspace(),
                 requireNonEmpty(raw.scope, 'scope'),
                 requireNonNegativeInteger(raw.runtimeEpoch, 'runtimeEpoch'),
             ]);
         case 'trigger-seeds':
             return JSON.stringify([
                 'trigger-seeds',
+                workspace(),
                 requireNonEmpty(raw.scope, 'scope'),
                 requireNonEmpty(raw.definitionsRevision, 'definitionsRevision'),
                 requireNonEmpty(raw.historyRevision, 'historyRevision'),
@@ -127,6 +129,7 @@ export function verifiedHistoryOperationKey(request) {
         case 'due':
             return JSON.stringify([
                 'due',
+                workspace(),
                 requireNonEmpty(raw.scope, 'scope'),
                 requireNonEmpty(raw.stateRevision, 'stateRevision'),
             ]);
@@ -137,7 +140,11 @@ export function verifiedHistoryOperationKey(request) {
                 requireNonNegativeInteger(raw.generation, 'generation'),
             ]);
         case 'snapshot':
-            return JSON.stringify(['snapshot', requireNonEmpty(raw.snapshotKey, 'snapshotKey')]);
+            return JSON.stringify([
+                'snapshot',
+                workspace(),
+                requireNonEmpty(raw.snapshotKey, 'snapshotKey'),
+            ]);
         case 'retention':
             return JSON.stringify([
                 'retention',

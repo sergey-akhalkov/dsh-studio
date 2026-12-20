@@ -2345,14 +2345,48 @@ export function apply(ctx, config = {}, observers) {
         const local = handle.intake.checkProtected(sessionId);
         if (local.allowed || local.reason !== 'owner_intake_unavailable')
             return local;
+        const localBlocked = handle.intake
+            .records()
+            .filter((record) => record.scopeId === sessionId || record.conflictScopes?.includes(sessionId) === true);
+        const localBlock = localBlocked.length === 0
+            ? undefined
+            : Object.freeze({
+                allowed: false,
+                reason: localBlocked.some((record) => record.status === 'unresolved')
+                    ? 'owner_intake_unresolved'
+                    : 'owner_intake_pending',
+                eventIds: Object.freeze(localBlocked.map((record) => record.eventId)),
+                retryable: !localBlocked.some((record) => record.status === 'unresolved'),
+            });
         if (!handle.storage.ownershipBusy)
-            return local;
+            return localBlock ?? local;
         const key = ownerIntakeKey(workspace);
         const snapshot = ownerIntakeReadOnlyStates.get(key);
-        if (snapshot === undefined || Date.now() - snapshot.readAt > 1_000) {
+        const fresh = snapshot !== undefined && Date.now() - snapshot.readAt <= 1_000;
+        if (!fresh) {
             void refreshOwnerIntakeReadOnly(workspace).catch(() => undefined);
         }
-        return snapshot === undefined ? local : ownerIntakeReadOnlyDecision(snapshot.state, sessionId);
+        const remote = snapshot === undefined ? undefined : ownerIntakeReadOnlyDecision(snapshot.state, sessionId);
+        const remoteBlock = remote !== undefined && !remote.allowed && remote.reason !== 'owner_intake_unavailable'
+            ? remote
+            : undefined;
+        if (localBlock !== undefined || remoteBlock !== undefined) {
+            const blocks = [localBlock, remoteBlock].filter((entry) => entry !== undefined);
+            const unresolved = blocks.some((entry) => entry.reason === 'owner_intake_unresolved');
+            return Object.freeze({
+                allowed: false,
+                reason: unresolved ? 'owner_intake_unresolved' : 'owner_intake_pending',
+                eventIds: Object.freeze([...new Set(blocks.flatMap((entry) => entry.eventIds))]),
+                retryable: !unresolved,
+            });
+        }
+        // A stale or missing read-only view can never authorize protected work.
+        if (!fresh || remote === undefined || !remote.allowed) {
+            return remote !== undefined && !remote.allowed && remote.reason === 'owner_intake_unavailable'
+                ? remote
+                : local;
+        }
+        return remote;
     };
     const ownerIntakeRefusal = (decision, operation) => {
         const listed = decision.eventIds.slice(0, 5).join(', ');
@@ -4033,6 +4067,8 @@ export function apply(ctx, config = {}, observers) {
     const mainStepOwners = new Map();
     /** The session's per-turn review-refusal delivery count; a new turn resets it. */
     const reviewRefusals = new Map();
+    /** Separate per-turn owner-intake close refusal bound; other obligations keep their budget. */
+    const ownerIntakeCloseRefusals = new Map();
     /** Runs whose session ended; a later stale advance must not revive them. */
     const endedRunIds = new Set();
     /** Sessions whose agent was disposed; fenced synchronously before any store read. */
@@ -13332,15 +13368,15 @@ export function apply(ctx, config = {}, observers) {
                 return;
             const intakeRefusal = ownerIntakeCheck(workspace, liveSessionId, 'close');
             if (intakeRefusal !== undefined) {
-                // Bound repeated owner-intake close messages per turn like every other
-                // close refusal; the protected gates stay fail-closed meanwhile.
+                // Suppress repeated owner-intake close messages per turn without
+                // spending the review budget or skipping other close obligations.
                 const bound = definitionsRegistry.installed('task-review')?.definition.settings.maxBlocks ?? 3;
-                const delivery = reviewDeliveryFor(reviewRefusals, liveSessionId, payload.turn, bound);
+                const delivery = reviewDeliveryFor(ownerIntakeCloseRefusals, liveSessionId, payload.turn, bound);
                 if (delivery.remaining() > 0) {
                     steer(intakeRefusal);
                     delivery.spend();
+                    return;
                 }
-                return;
             }
             if (auth === undefined) {
                 steer('the close is refused: the workflows host key is unavailable, so owner intake cannot be verified; retry the close after the host key is available');
