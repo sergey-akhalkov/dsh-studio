@@ -187,12 +187,12 @@ evidence. What each executes and what is still missing is recorded in
 
 The runtime contract — handler own-work budgets, the stale/PENDING/DENY matrix, mutation receipts,
 protected two-phase execution and the full-lifecycle acceptance scenario — lives in
-[workflows.md](workflows.md#zero-latency-runtime-contract). The change is in progress at HEAD: 26 of
-48 tasks are checked, with 22 open: 1.1, 1.4, 1.5, 2.3, 2.5, 2.6, 2.7, 3.2–3.8, 4.2, 4.3, 4.6, 5.1,
-5.2, 5.4, 6.2, 6.3. The full `pnpm check` is green on the known-good source revision
-`61d595cbb7737f3cd7a073ecf4c54216f2f771a1` (425 test files, 8,949 tests), and a Codex static review
-returned PASS on `61d595c`; the source at HEAD matches that revision, and the only other changes
-are `tasks.md` checkboxes and documentation. No portable task, spec or integration review records
+[workflows.md](workflows.md#zero-latency-runtime-contract). The change is in progress at HEAD: 27 of
+48 tasks are checked, with 21 open: 1.1, 1.4, 1.5, 2.3, 2.5, 2.6, 2.7, 3.2–3.8, 4.2, 4.3, 5.1,
+5.2, 5.4, 6.2, 6.3. All 425 test files and 8,957 tests passed on receipt UI revision
+`ad84b7106a7ca3182eaf4f5347af9b8922a49b9a`, and a Codex static review returned PASS on receipt
+UI/API `a6011dd`/`ad84b71`; repeated full-gate runs exited nonzero only on unrelated Windows
+temp-file flakes. No portable task, spec or integration review records
 are committed yet, no tasks were ticked by this documentation pass, and archive/release are not
 done. The modules under
 `packages/plugin-workflows/src/host/runtime/` and the host-side helper modules are tested in
@@ -200,8 +200,8 @@ isolation (including multiprocess lease and projection-exchange tests). Handler 
 prepared review-input invalidation, the host review-preparation orchestrator with fallback freshness
 and low-priority prewarm, and the queued submitted receipt path for `workflows start/resume/cancel`
 are wired into the plugin; the host provides `enqueueWorkflowsMutation` and admits on a background
-timer. The mutation receipt API route and client helpers/view projection exist, but the UI view is
-not mounted. The host rule reducer is not wired: `submitRuntimeEvent` in
+timer. The scoped mutation receipt API route and mounted `MutationReceiptsSection` render phases,
+waiting reasons, elapsed and cancel availability while pending. The host rule reducer is not wired: `submitRuntimeEvent` in
 `packages/plugin-workflows/src/host/index.ts` is a no-op and `HostRuntimeBridge` is imported only as
 a type. The shadow observer, protected executor and owner-intake retry queue have no live host call
 sites: live owner-intake protected-gate wiring was attempted and reverted after P0 review findings,
