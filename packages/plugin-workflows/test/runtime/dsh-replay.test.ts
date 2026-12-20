@@ -956,6 +956,51 @@ describe('DSH session-event replay', () => {
     })
     expect(producerGapReplay.checkProtected('change:beta').allowed).toBe(true)
   })
+
+  it('blocks cursors matching a producer gap even when they have no saved events', async () => {
+    const { journal } = await openJournal()
+    const event: WorkflowEvent = {
+      v: 1,
+      eventId: 'evt-x-1',
+      producerId: 'producer-x',
+      producerEpoch: 1,
+      sequence: 1,
+      workspaceId: WORKSPACE,
+      sessionId: 's2',
+      kind: 'tool/completed',
+      observedAt: 100,
+      payload: { ok: true },
+    }
+    expect((await journal.append(event)).status).toBe('accepted')
+    const producerKey = producerWatermarkKey('producer-x', 1)
+    await journal.advanceWatermark(producerKey, 'observed', 1)
+    const snapshots = new FakeSnapshots()
+    const store = new MemoryCheckpointStore()
+    const replay = createReplay(journal, { snapshots, storage: store })
+    const report = await replay.start([
+      {
+        sessionId: 's1',
+        producerId: 'producer-x',
+        producerEpoch: 1,
+        scopeId: 'change:alpha',
+      },
+    ])
+    expect(report.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ scopeId: 'session:s1', code: 'replay_watermark_gap' }),
+        expect.objectContaining({ scopeId: 'change:alpha', code: 'replay_watermark_gap' }),
+        expect.objectContaining({ scopeId: 'session:s2', code: 'replay_watermark_gap' }),
+      ]),
+    )
+    expect(replay.checkProtected('change:alpha')).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      code: 'replay_watermark_gap',
+    })
+    expect(replay.checkProtected('session:s1').allowed).toBe(false)
+    expect(replay.checkProtected('session:s2').allowed).toBe(false)
+    expect(replay.checkProtected('change:beta').allowed).toBe(true)
+  })
 })
 
 describe('startup workspace reconciliation', () => {
@@ -1652,7 +1697,8 @@ describe('startup workspace reconciliation', () => {
       code: 'replay_capacity_exceeded',
     })
     expect(reconciliation.applied).toHaveLength(0)
-    expect(store.saves).toBe(0)
+    expect(store.saves).toBe(1)
+    expect(store.snapshot().capacityBlock).toContain('due rows exceed')
 
     reconciliation.facts = {
       complete: true,
@@ -1664,6 +1710,7 @@ describe('startup workspace reconciliation', () => {
     expect(recoveredReport.issues).toEqual([])
     expect(replay.checkProtected('session:any').allowed).toBe(true)
     expect(store.snapshot().due.map((row) => row.key)).toEqual(['d-a'])
+    expect(store.snapshot().capacityBlock).toBeUndefined()
 
     reconciliation.facts = {
       complete: true,
@@ -1786,6 +1833,98 @@ describe('startup workspace reconciliation', () => {
     expect(recoveredReport.reconciliation.proven).toBe(true)
     expect(replay.checkProtected('session:any').allowed).toBe(true)
     expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['t-b', 't-c'])
+  })
+
+  it('persists the capacity block across restart until a complete reconciliation save clears it', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    const store = new MemoryCheckpointStore()
+    const reconciliation = new FakeReconciliation()
+    reconciliation.facts = {
+      complete: true,
+      due: [],
+      triggerSeeds: [
+        { key: 't-a', fingerprint: 'a' },
+        { key: 't-b', fingerprint: 'b' },
+      ],
+      promptRefresh: false,
+    }
+    const seed = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 2,
+    })
+    await seed.start()
+    reconciliation.facts = {
+      complete: false,
+      due: [],
+      triggerSeeds: [
+        { key: 't-a', fingerprint: 'a' },
+        { key: 't-c', fingerprint: 'c' },
+      ],
+      promptRefresh: false,
+    }
+    const overflow = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 2,
+    })
+    const overflowReport = await overflow.start()
+    expect(overflowReport.issues).toMatchObject([
+      { scopeId: '*', code: 'replay_capacity_exceeded' },
+    ])
+    expect(store.snapshot().capacityBlock).toContain('incomplete reconciliation cannot evict')
+
+    reconciliation.failScan = true
+    const restartedFailed = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 2,
+    })
+    const failedReport = await restartedFailed.start()
+    expect(failedReport.reconciliation).toMatchObject({ proven: false })
+    expect(failedReport.issues).toMatchObject([{ scopeId: '*', code: 'replay_capacity_exceeded' }])
+    expect(restartedFailed.checkProtected('session:any')).toMatchObject({
+      allowed: false,
+      verdict: 'DENY',
+      code: 'replay_capacity_exceeded',
+    })
+    expect(store.snapshot().capacityBlock).toBeDefined()
+
+    reconciliation.failScan = false
+    reconciliation.facts = {
+      complete: true,
+      due: [],
+      triggerSeeds: [
+        { key: 't-b', fingerprint: 'b' },
+        { key: 't-c', fingerprint: 'c' },
+      ],
+      promptRefresh: false,
+    }
+    const restartedRecovered = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 2,
+    })
+    const recoveredReport = await restartedRecovered.start()
+    expect(recoveredReport.issues).toEqual([])
+    expect(restartedRecovered.checkProtected('session:any').allowed).toBe(true)
+    expect(store.snapshot().capacityBlock).toBeUndefined()
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['t-b', 't-c'])
+
+    const restartedAfter = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 2,
+    })
+    const afterReport = await restartedAfter.start()
+    expect(afterReport.issues).toEqual([])
+    expect(restartedAfter.checkProtected('session:any').allowed).toBe(true)
   })
 })
 

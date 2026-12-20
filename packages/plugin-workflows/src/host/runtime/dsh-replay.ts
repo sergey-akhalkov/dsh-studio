@@ -175,6 +175,8 @@ export interface ReplayCheckpointState {
   readonly triggers: readonly StoredTriggerSeed[]
   readonly promptRefreshedFrontier?: string
   readonly promptRefreshedAt?: number
+  /** Persisted capacity/overflow block; cleared only by a complete successful reconciliation save. */
+  readonly capacityBlock?: string
   readonly hmac?: string
 }
 
@@ -547,11 +549,24 @@ export class DshSessionReplay {
       this.loaded = true
     }
 
+    const cursorsBeforeHints = new Map(this.cursors)
     this.mergeHints(hints)
     if (this.cursors.size > this.maxScopes) {
       this.markCapacityBlocked(`replay scopes exceed the ${this.maxScopes} limit`)
+      // Persist the block with a round-trippable cursor set; the oversized hints stay in memory.
+      const overflowedCursors = new Map(this.cursors)
+      this.cursors.clear()
+      for (const [sessionId, cursor] of cursorsBeforeHints) this.cursors.set(sessionId, cursor)
+      const saved = await this.saveState()
+      const saveError = this.lastSaveError
+      this.cursors.clear()
+      for (const [sessionId, cursor] of overflowedCursors) this.cursors.set(sessionId, cursor)
+      this.dirty = true
       this.started = true
-      return this.baseReport(startedAt, 'ok', 0, {})
+      return this.baseReport(startedAt, 'ok', 0, {
+        saved,
+        ...(saveError === undefined ? {} : { error: saveError }),
+      })
     }
 
     let snapshot: JournalSnapshot
@@ -572,8 +587,13 @@ export class DshSessionReplay {
     }
     if (snapshot.outboxOverflow) {
       this.markCapacityBlocked(`pending outbox exceeds the ${this.maxOutboxItems} item limit`)
+      const saved = await this.saveState()
+      const saveError = this.lastSaveError
       this.started = true
-      return this.baseReport(startedAt, 'ok', snapshot.journalPosition, {})
+      return this.baseReport(startedAt, 'ok', snapshot.journalPosition, {
+        saved,
+        ...(saveError === undefined ? {} : { error: saveError }),
+      })
     }
 
     const live: LiveEventIndex = {
@@ -675,6 +695,18 @@ export class DshSessionReplay {
         for (const scopeId of cursorScopesBySession.get(sessionId) ?? []) scopes.add(scopeId)
       }
       return [...scopes]
+    }
+    for (const cursor of this.cursors.values()) {
+      const producerKey = producerWatermarkKey(cursor.producerId, cursor.producerEpoch)
+      let scopes = producerScopes.get(producerKey)
+      if (scopes === undefined) {
+        scopes = new Set()
+        producerScopes.set(producerKey, scopes)
+      }
+      for (const scopeId of scopesForArea(`${this.workspaceId}::${cursor.sessionId}`)) {
+        scopes.add(scopeId)
+      }
+      scopes.add(cursor.scopeId)
     }
     for (const event of live.byId.values()) {
       const area = eventArea(event)
@@ -822,6 +854,16 @@ export class DshSessionReplay {
       reconciliationProven = result.proven
     }
 
+    const previousCapacityBlock = this.capacityBlock
+    const recoveryCandidate =
+      previousCapacityBlock !== undefined &&
+      reconciliationProven &&
+      reconciliation.complete === true
+    if (recoveryCandidate) {
+      // Clear in memory for the durable write; restore if the write fails.
+      this.capacityBlock = undefined
+      this.dirty = true
+    }
     let saved = true
     if (this.dirty) {
       saved = await this.saveState()
@@ -829,12 +871,15 @@ export class DshSessionReplay {
     }
     const saveError = this.lastSaveError
     if (!saved) reconciliation = { ...reconciliation, proven: false }
-    const capacityRecovered = reconciliationProven && reconciliation.complete === true && saved
-    if (capacityRecovered) {
-      this.capacityBlock = undefined
-      this.globalIssues = this.globalIssues.filter(
-        (issue) => issue.code !== 'replay_capacity_exceeded',
-      )
+    if (recoveryCandidate) {
+      if (saved) {
+        this.globalIssues = this.globalIssues.filter(
+          (issue) => issue.code !== 'replay_capacity_exceeded',
+        )
+      } else {
+        this.capacityBlock = previousCapacityBlock
+        this.dirty = true
+      }
     }
     if (reconciliationProven) this.clearClearableIssues()
     this.started = true
@@ -1760,6 +1805,16 @@ export class DshSessionReplay {
     for (const trigger of parsed.triggers) this.triggers.set(trigger.key, trigger)
     this.promptRefreshedFrontier = parsed.promptRefreshedFrontier
     this.promptRefreshedAt = parsed.promptRefreshedAt
+    if (parsed.capacityBlock !== undefined) {
+      this.capacityBlock = Object.freeze({
+        scopeId: '*',
+        code: 'replay_capacity_exceeded',
+        reason: parsed.capacityBlock,
+        retryable: false,
+        clearableByReconciliation: false,
+      })
+      this.addGlobalIssue(this.capacityBlock)
+    }
     return { ok: true }
   }
 
@@ -1780,6 +1835,7 @@ export class DshSessionReplay {
       ...(this.promptRefreshedAt === undefined
         ? {}
         : { promptRefreshedAt: this.promptRefreshedAt }),
+      ...(this.capacityBlock === undefined ? {} : { capacityBlock: this.capacityBlock.reason }),
     }
     if (this.checkpointKey === undefined) return unsigned
     const hmac = createHmac('sha256', this.checkpointKey)
@@ -1888,6 +1944,7 @@ export class DshSessionReplay {
       clearableByReconciliation: false,
     })
     this.addGlobalIssue(this.capacityBlock)
+    this.dirty = true
   }
 
   private clearClearableIssues(): void {
@@ -2389,6 +2446,7 @@ function parseCheckpointState(
       'triggers',
       'promptRefreshedFrontier',
       'promptRefreshedAt',
+      'capacityBlock',
       'hmac',
     ])
   ) {
@@ -2451,6 +2509,9 @@ function parseCheckpointState(
   if (raw.promptRefreshedAt !== undefined && !isFiniteNumber(raw.promptRefreshedAt)) {
     return undefined
   }
+  if (raw.capacityBlock !== undefined && !isBoundedText(raw.capacityBlock)) {
+    return undefined
+  }
   return {
     v: DSH_REPLAY_VERSION,
     workspaceId,
@@ -2461,6 +2522,7 @@ function parseCheckpointState(
       ? {}
       : { promptRefreshedFrontier: raw.promptRefreshedFrontier }),
     ...(raw.promptRefreshedAt === undefined ? {} : { promptRefreshedAt: raw.promptRefreshedAt }),
+    ...(raw.capacityBlock === undefined ? {} : { capacityBlock: raw.capacityBlock }),
   }
 }
 
