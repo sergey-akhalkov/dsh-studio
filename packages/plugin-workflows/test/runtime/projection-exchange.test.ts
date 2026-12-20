@@ -493,6 +493,108 @@ describe('signed projection exchange', () => {
     expect(store.snapshot(workspaceId).decisions).toHaveLength(0)
   })
 
+  it('requires full sync for a fresh exchange over an existing store and compensates cleared generation', async () => {
+    const directory = await tempDir()
+    const exchange = new ProjectionExchange({ directory, workspaceId, hmacKey: key })
+    const store = new ProjectionStore()
+    await exchange.publish({
+      publisherId: 'owner-a',
+      publisherEpoch: 1,
+      generation: 1,
+      publishedAt: 1000,
+      frontiers: [frontier('host-a', 3)],
+      delta: delta({ generation: 1 }),
+    })
+    await exchange.accept({ projections: store })
+    expect(allowed(store)).toBe(true)
+
+    // A new exchange instance has no confirmed position for the existing non-empty store.
+    const fresh = new ProjectionExchange({ directory, workspaceId, hmacKey: key })
+    await exchange.publish({
+      publisherId: 'owner-a',
+      publisherEpoch: 1,
+      generation: 2,
+      publishedAt: 2000,
+      frontiers: [frontier('host-a', 4)],
+      delta: delta({ generation: 2, evaluatedThrough: 6, decisions: [] }),
+    })
+    const rejected = await fresh.accept({ projections: store }).then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    expect(rejected).toBeInstanceOf(ProjectionStaleError)
+    expect(rejected instanceof Error ? rejected.message : '').toContain('full synchronization')
+    expect(allowed(store)).toBe(false)
+    expect(store.snapshot(workspaceId).decisions).toHaveLength(0)
+
+    // A full sync after the rejection still applies at the expected store generation.
+    await exchange.publish({
+      publisherId: 'owner-a',
+      publisherEpoch: 1,
+      generation: 3,
+      publishedAt: 3000,
+      frontiers: [frontier('host-a', 5)],
+      delta: delta({ generation: 2, evaluatedThrough: 6, decisions: [] }),
+      fullSync: true,
+    })
+    await fresh.accept({ projections: store })
+    expect(fresh.accepted?.generation).toBe(3)
+    expect(allowed(store)).toBe(false)
+    expect(store.snapshot(workspaceId).decisions).toHaveLength(0)
+
+    // Direct full sync over a non-empty store accepts the same generation the store had.
+    const seedDirectory = await tempDir()
+    const seed = new ProjectionExchange({
+      directory: seedDirectory,
+      workspaceId,
+      hmacKey: key,
+    })
+    const store2 = new ProjectionStore()
+    await seed.publish({
+      publisherId: 'owner-a',
+      publisherEpoch: 1,
+      generation: 1,
+      publishedAt: 1000,
+      frontiers: [frontier('host-a', 3)],
+      delta: delta({ generation: 1 }),
+    })
+    await seed.accept({ projections: store2 })
+    expect(allowed(store2)).toBe(true)
+    const replacement: PreparedDecision = {
+      ...decision,
+      scopeId: 'scope-2',
+      operationFingerprint: 'op-2',
+    }
+    const replacementRequest: GateRequest = {
+      ...request,
+      scopeId: 'scope-2',
+      operationFingerprint: 'op-2',
+    }
+    await seed.publish({
+      publisherId: 'owner-a',
+      publisherEpoch: 1,
+      generation: 2,
+      publishedAt: 4000,
+      frontiers: [frontier('host-a', 4)],
+      delta: delta({ generation: 1, evaluatedThrough: 5, decisions: [replacement] }),
+      fullSync: true,
+    })
+    const direct = new ProjectionExchange({
+      directory: seedDirectory,
+      workspaceId,
+      hmacKey: key,
+    })
+    await direct.accept({ projections: store2 })
+    expect(allowed(store2)).toBe(false)
+    expect(
+      preparedDecisionAllows(
+        store2.lookupDecision(workspaceId, replacementRequest),
+        replacementRequest,
+      ),
+    ).toBe(true)
+    expect(store2.snapshot(workspaceId).decisions).toHaveLength(1)
+  })
+
   it('validates required producer frontiers conservatively', () => {
     const frontiers = [frontier('host-a', 5), frontier('host-b', 2)]
     expect(

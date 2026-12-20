@@ -270,7 +270,11 @@ export class ProjectionExchange {
       ) {
         throw new ProjectionStaleError('projection publisher does not match the current owner')
       }
+      const existingGeneration = options.projections.snapshot(this.workspaceId).generation
       const last = this.lastAccepted
+      if (last === undefined && existingGeneration > 0 && !document.fullSync) {
+        throw new ProjectionStaleError('existing projection store requires full synchronization')
+      }
       if (last !== undefined) {
         if (document.publisherEpoch < last.publisherEpoch) {
           throw new ProjectionStaleError('projection publisher epoch regressed')
@@ -302,15 +306,30 @@ export class ProjectionExchange {
         nextFrontiers.set(frontier.producerId, frontier)
       }
       // A full snapshot makes omitted decisions disappear; clear them before applying its delta.
-      if (document.fullSync) options.projections.invalidateScope(this.workspaceId, '*')
-      if (!options.projections.applyDelta(document.delta)) {
+      let effectiveDelta = document.delta
+      if (document.fullSync && existingGeneration > 0) {
+        options.projections.invalidateScope(this.workspaceId, '*')
+        const clearedGeneration =
+          options.projections.snapshot(this.workspaceId).generation - existingGeneration
+        if (clearedGeneration !== 0 && effectiveDelta.generation !== undefined) {
+          // Compensate the local generation bump from clearing decisions so a correct full
+          // snapshot delta keeps the same monotonicity result it would have had beforehand.
+          effectiveDelta = {
+            ...effectiveDelta,
+            generation: effectiveDelta.generation + clearedGeneration,
+          }
+        }
+      }
+      if (!options.projections.applyDelta(effectiveDelta)) {
         throw new ProjectionStaleError('projection delta is stale for the local store')
       }
       this.lastAccepted = document
       this.lastFrontiers = nextFrontiers
       return document
     } catch (error) {
-      options.projections.invalidateScope(this.workspaceId, '*')
+      if (options.projections.snapshot(this.workspaceId).generation > 0) {
+        options.projections.invalidateScope(this.workspaceId, '*')
+      }
       throw error
     }
   }
