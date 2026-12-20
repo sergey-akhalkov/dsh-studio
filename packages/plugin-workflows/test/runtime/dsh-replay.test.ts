@@ -114,6 +114,7 @@ class FakeSnapshots implements DshSessionSnapshotReader {
   readonly requests: DshSessionRangeRequest[] = []
   transform: RangeTransform | undefined
   failWith: Error | undefined
+  gate: Promise<void> | undefined
   private calls = 0
 
   setSession(sessionId: string, events: readonly DshSessionEvent[]): void {
@@ -123,6 +124,7 @@ class FakeSnapshots implements DshSessionSnapshotReader {
   async readRange(request: DshSessionRangeRequest): Promise<DshSessionRange> {
     this.calls += 1
     this.requests.push(request)
+    if (this.gate !== undefined) await this.gate
     if (this.failWith !== undefined) throw this.failWith
     const all = this.sessions.get(request.sessionId) ?? []
     const events = all.filter(
@@ -206,6 +208,18 @@ function createReplay(
     now: () => FIXED_NOW,
     ...overrides,
   })
+}
+
+function deferred<T>(): { readonly promise: Promise<T>; readonly resolve: (value: T) => void } {
+  let resolve: (value: T) => void = () => undefined
+  const promise = new Promise<T>((fulfill) => {
+    resolve = fulfill
+  })
+  return { promise, resolve }
+}
+
+function tick(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve))
 }
 
 function journalEvents(journal: RuntimeJournal): Promise<WorkflowEvent[]> {
@@ -496,6 +510,169 @@ describe('DSH session-event replay', () => {
     expect(secondReport.reconstructedEventIds).toHaveLength(2)
     expect(second.checkProtected(replayScopeId('s1')).allowed).toBe(true)
     expect(await journal.records()).toHaveLength(2)
+  })
+
+  it('serializes concurrent starts and blocks protected authority while loading', async () => {
+    let recordsCalls = 0
+    let activeRecords = 0
+    let maxActiveRecords = 0
+    const gates: Array<{ readonly promise: Promise<void>; readonly release: () => void }> = []
+    const journal: ReplayJournalReader = {
+      records: async () => {
+        recordsCalls += 1
+        activeRecords += 1
+        maxActiveRecords = Math.max(maxActiveRecords, activeRecords)
+        if (recordsCalls <= 2) {
+          const gate = deferred<void>()
+          gates.push({ promise: gate.promise, release: () => gate.resolve(undefined) })
+          await gate.promise
+        }
+        activeRecords -= 1
+        return []
+      },
+      watermarks: () => ({}),
+    }
+    const replay = createReplay(journal, { snapshots: new FakeSnapshots() })
+    const first = replay.start([{ sessionId: 's1' }])
+    await tick()
+    expect(recordsCalls).toBe(1)
+    expect(replay.checkProtected(replayScopeId('s1'))).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      code: 'replay_not_ready',
+    })
+
+    const second = replay.start([{ sessionId: 's1' }])
+    await tick()
+    expect(recordsCalls).toBe(1)
+    expect(replay.checkProtected(replayScopeId('s1')).allowed).toBe(false)
+    gates[0]?.release()
+    await tick()
+    expect(recordsCalls).toBe(2)
+    expect(replay.checkProtected(replayScopeId('s1')).allowed).toBe(false)
+    gates[1]?.release()
+    const [firstReport, secondReport] = await Promise.all([first, second])
+    expect(firstReport.issues).toEqual([])
+    expect(secondReport.issues).toEqual([])
+    expect(recordsCalls).toBe(2)
+    expect(maxActiveRecords).toBe(1)
+    expect(replay.checkProtected(replayScopeId('s1'))).toEqual({
+      allowed: true,
+      verdict: 'ALLOW',
+    })
+  })
+
+  it('revokes an earlier ALLOW during a repeated start while a session range is in flight', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    snapshots.setSession('s1', sessionEvents(1))
+    const store = new MemoryCheckpointStore()
+    const sink = journalSink(journal)
+    const replay = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: sink.sink,
+    })
+    await replay.start([{ sessionId: 's1' }])
+    expect(replay.checkProtected(replayScopeId('s1')).allowed).toBe(true)
+
+    const gate = deferred<void>()
+    snapshots.gate = gate.promise
+    const repeated = replay.start([{ sessionId: 's1' }])
+    await tick()
+    expect(replay.checkProtected(replayScopeId('s1'))).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      code: 'replay_not_ready',
+    })
+    gate.resolve(undefined)
+    const report = await repeated
+    expect(report.issues).toEqual([])
+    expect(replay.checkProtected(replayScopeId('s1')).allowed).toBe(true)
+  })
+
+  it('blocks the scope until a mandatory event is applied and settled', async () => {
+    const { journal } = await openJournal()
+    const mandatoryEvent: WorkflowEvent = {
+      v: 1,
+      eventId: 'mandatory-1',
+      producerId: 'host',
+      producerEpoch: 1,
+      sequence: 1,
+      workspaceId: WORKSPACE,
+      sessionId: 's1',
+      kind: 'record/submitted',
+      observedAt: 500,
+      payload: { change: 'alpha' },
+      mandatory: true,
+    }
+    expect((await journal.append(mandatoryEvent)).status).toBe('accepted')
+    const area = `${WORKSPACE}::s1`
+    await journal.advanceWatermark(area, 'observed', 1)
+    await journal.advanceWatermark(area, 'persisted', 1)
+    const store = new MemoryCheckpointStore()
+    const reconciliation = new FakeReconciliation()
+    const replay = createReplay(journal, { storage: store, reconciliation })
+
+    const pendingReport = await replay.start()
+    expect(pendingReport.issues).toMatchObject([
+      {
+        scopeId: 'session:s1',
+        code: 'replay_unsettled_mandatory',
+        retryable: true,
+        clearableByReconciliation: false,
+      },
+    ])
+    expect(pendingReport.reconciliation.proven).toBe(true)
+    expect(replay.checkProtected('session:s1')).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      code: 'replay_unsettled_mandatory',
+    })
+    expect(replay.checkProtected('change:unrelated').allowed).toBe(true)
+    expect(replay.checkProtected('*').allowed).toBe(false)
+
+    await journal.advanceWatermark(area, 'applied', 1)
+    const appliedReplay = createReplay(journal, { storage: store, reconciliation })
+    const appliedReport = await appliedReplay.start()
+    expect(appliedReport.issues).toMatchObject([{ code: 'replay_unsettled_mandatory' }])
+    expect(appliedReplay.checkProtected('session:s1').allowed).toBe(false)
+
+    await journal.advanceWatermark(area, 'settled', 1)
+    const settledReplay = createReplay(journal, { storage: store, reconciliation })
+    const settledReport = await settledReplay.start()
+    expect(settledReport.issues).toEqual([])
+    expect(settledReplay.checkProtected('session:s1')).toEqual({
+      allowed: true,
+      verdict: 'ALLOW',
+    })
+    expect(settledReplay.checkProtected('*').allowed).toBe(true)
+
+    const snapshots = new FakeSnapshots()
+    snapshots.setSession('s2', [dshEvent(0)])
+    const sink = journalSink(journal)
+    const reconstruct = createReplay(journal, {
+      snapshots,
+      applyEvent: sink.sink,
+      project: (dsh, context) => [
+        {
+          eventId: `dsh:${context.sessionId}:${String(dsh.seq)}:mandatory`,
+          kind: 'record/submitted',
+          payload: { seq: dsh.seq },
+          mandatory: true,
+        },
+      ],
+    })
+    const reconstructReport = await reconstruct.start([{ sessionId: 's2' }])
+    expect(reconstructReport.reconstructedEventIds).toHaveLength(1)
+    expect(reconstructReport.issues).toMatchObject([
+      {
+        scopeId: 'session:s2',
+        code: 'replay_unsettled_mandatory',
+        clearableByReconciliation: false,
+      },
+    ])
+    expect(reconstruct.checkProtected('session:s2').allowed).toBe(false)
   })
 })
 
@@ -825,6 +1002,91 @@ describe('startup workspace reconciliation', () => {
     const thirdReport = await third.start()
     expect(thirdReport.outbox).toEqual([])
     expect(deliveries).toHaveLength(4)
+  })
+
+  it('preserves saved due and trigger obligations during an incomplete scan', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    const store = new MemoryCheckpointStore()
+    const reconciliation = new FakeReconciliation()
+    reconciliation.facts = {
+      complete: true,
+      due: [
+        { key: 'task-a', fingerprint: 'f-a', sessionId: 's1' },
+        { key: 'task-b', fingerprint: 'f-b', sessionId: 's1' },
+      ],
+      triggerSeeds: [
+        { key: 'trigger:a', fingerprint: 'g-a' },
+        { key: 'trigger:b', fingerprint: 'g-b' },
+      ],
+      promptRefresh: false,
+    }
+    const first = createReplay(journal, { snapshots, storage: store, reconciliation })
+    const firstReport = await first.start()
+    expect(firstReport.reconciliation).toMatchObject({
+      complete: true,
+      applied: true,
+      dueUpserts: 2,
+      newTriggers: 2,
+      proven: true,
+    })
+    expect(store.snapshot().due.map((row) => row.key)).toEqual(['task-a', 'task-b'])
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['trigger:a', 'trigger:b'])
+
+    reconciliation.facts = { complete: false, due: [], triggerSeeds: [], promptRefresh: false }
+    const partial = createReplay(journal, { snapshots, storage: store, reconciliation })
+    const partialReport = await partial.start()
+    expect(partialReport.reconciliation).toMatchObject({
+      scanned: true,
+      complete: false,
+      applied: false,
+      dueRemoved: 0,
+      proven: false,
+    })
+    expect(reconciliation.applied).toHaveLength(1)
+    expect(store.snapshot().due.map((row) => row.key)).toEqual(['task-a', 'task-b'])
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['trigger:a', 'trigger:b'])
+
+    reconciliation.facts = {
+      complete: false,
+      due: [{ key: 'task-a', fingerprint: 'f-a', sessionId: 's2' }],
+      triggerSeeds: [{ key: 'trigger:a', fingerprint: 'g-a' }],
+      promptRefresh: false,
+    }
+    const partialUpdate = createReplay(journal, { snapshots, storage: store, reconciliation })
+    const partialUpdateReport = await partialUpdate.start()
+    expect(partialUpdateReport.reconciliation).toMatchObject({
+      complete: false,
+      applied: true,
+      dueUpserts: 1,
+      dueRemoved: 0,
+      newTriggers: 0,
+      proven: false,
+    })
+    expect(reconciliation.applied).toHaveLength(2)
+    expect(reconciliation.applied[1]?.dueRemovedKeys).toEqual([])
+    expect(store.snapshot().due.map((row) => row.key)).toEqual(['task-a', 'task-b'])
+    expect(store.snapshot().due.find((row) => row.key === 'task-a')?.sessions).toEqual(['s1', 's2'])
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['trigger:a', 'trigger:b'])
+
+    reconciliation.facts = {
+      complete: true,
+      due: [{ key: 'task-a', fingerprint: 'f-a' }],
+      triggerSeeds: [{ key: 'trigger:a', fingerprint: 'g-a' }],
+      promptRefresh: false,
+    }
+    const complete = createReplay(journal, { snapshots, storage: store, reconciliation })
+    const completeReport = await complete.start()
+    expect(completeReport.reconciliation).toMatchObject({
+      complete: true,
+      applied: true,
+      dueRemoved: 1,
+      proven: true,
+    })
+    expect(reconciliation.applied).toHaveLength(3)
+    expect(reconciliation.applied[2]?.dueRemovedKeys).toEqual(['task-b'])
+    expect(store.snapshot().due.map((row) => row.key)).toEqual(['task-a'])
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['trigger:a', 'trigger:b'])
   })
 })
 
