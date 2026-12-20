@@ -1,0 +1,13 @@
+{
+  "rule": "task-review",
+  "change": "redesign-workflows-event-engine",
+  "scope": "task",
+  "taskId": "ffbb7083dd5bdc74",
+  "digest": "025ad007eb2954033c8a4c32fbac3b2de04f40cf4cc277ebcd5c45f605d36aa7",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "codex-subagent"
+  },
+  "time": "2026-12-19T11:30:00.000Z"
+}

@@ -248,7 +248,22 @@ async function writeReservations(workspace, reservations) {
     await mkdir(dirname(path), { recursive: true });
     const temporary = `${path}.${String(process.pid)}.${String(Date.now())}.tmp`;
     await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-    await rename(temporary, path);
+    // Windows refuses to replace a file another handle is reading (the exit wait
+    // polls this store); retry transient contention before failing the write.
+    for (let attempt = 0;; attempt += 1) {
+        try {
+            await rename(temporary, path);
+            return;
+        }
+        catch (error) {
+            const code = error.code;
+            if ((code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') || attempt >= 20) {
+                await rm(temporary, { force: true }).catch(() => undefined);
+                throw error;
+            }
+            await sleep(25);
+        }
+    }
 }
 /** The directory shared by every checkout of this repository that can target a root. */
 async function storeRoot(workspace) {

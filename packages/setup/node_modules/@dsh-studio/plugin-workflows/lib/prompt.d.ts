@@ -28,4 +28,6 @@ export interface ActiveRunsPromptTarget {
 /** Register the dynamic context when the host's system-prompt service exists. */
 export declare function registerActiveRunsContext(ctx: ActiveRunsPromptTarget, activeRuns: (context?: {
     readonly scope?: unknown;
-}) => readonly WorkflowRun[]): boolean;
+}) => readonly WorkflowRun[], preparedText?: (context?: {
+    readonly scope?: unknown;
+}) => string | undefined): boolean;

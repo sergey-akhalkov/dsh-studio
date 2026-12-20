@@ -14,6 +14,8 @@ export declare class HostAuth {
     private constructor();
     /** Build a signer from an explicit key; tests use this seam. */
     static fromKey(key: string | Buffer): HostAuth;
+    /** Derived key for the host-local durable runtime journal (never the raw host key). */
+    runtimeJournalKey(): Buffer;
     /** Load the host key, creating one atomically when it does not exist. */
     static load(options?: {
         keyFile?: string;

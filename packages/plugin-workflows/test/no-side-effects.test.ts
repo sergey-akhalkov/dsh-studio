@@ -239,11 +239,20 @@ describe('read-only safety', () => {
       local: true,
       stopReason: 'completed',
     })
-    await host.emit('agent/turn-stopping', {
-      agent: host.agent,
-      turn: 1,
-      signal: new AbortController().signal,
-    })
+    for (let attempt = 0; attempt < 1000; attempt += 1) {
+      const before = host.steers.length
+      await host.emit('agent/turn-stopping', {
+        agent: host.agent,
+        turn: 1,
+        signal: new AbortController().signal,
+      })
+      const preparing = host.steers
+        .slice(before)
+        .some((message) => JSON.stringify(message).includes('workflows state is being prepared'))
+      if (!preparing) break
+      host.steers.splice(before)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
 
     await waitFor(async () => (await walk(workspace)).some((path) => path.endsWith('.jsonl')))
     await new Promise((resolve) => setTimeout(resolve, 50))

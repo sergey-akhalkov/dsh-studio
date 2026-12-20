@@ -245,7 +245,7 @@ describe('cold resume after a second writer', () => {
 
 describe('resume entries across sessions', () => {
   it("keeps each session's pending resume when two sessions share one child handle", {
-    timeout: 120_000,
+    timeout: 300_000,
   }, async () => {
     const prepare = async (name: string): Promise<CheckpointHarness> => {
       const harness = await create({

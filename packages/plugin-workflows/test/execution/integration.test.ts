@@ -1402,6 +1402,139 @@ describe('root integration queue and frozen batches', () => {
     expect(dependencyBlocked).toMatchObject({ ok: false, code: 'DEPENDENCY_UNSATISFIED' })
     expect(git(root, 'rev-parse', 'main')).toBe(base)
 
+    // A Stop during authorization propagates the signal into the merge gate and
+    // executes no merge or ref transition for the exact candidate.
+    const stopDuringAuthorization = new AbortController()
+    const stopped = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch: authBatch,
+      dependenciesSatisfied: true,
+      signal: stopDuringAuthorization.signal,
+      authorize: async (request) => {
+        expect(request.signal).toBe(stopDuringAuthorization.signal)
+        stopDuringAuthorization.abort()
+        return { ok: true }
+      },
+    })
+    expect(stopped).toMatchObject({ ok: false, code: 'CANCELLED' })
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+    expect(git(root, 'status', '--porcelain')).toBe('')
+
+    // A Stop after Git started the merge still cleans up MERGE_HEAD through an
+    // independent non-aborted cleanup signal.
+    const mergeStop = new AbortController()
+    const stoppedDuringMerge = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch: authBatch,
+      dependenciesSatisfied: true,
+      signal: mergeStop.signal,
+      authorize: async () => ({ ok: true }),
+      runGit: async (args, cwd, signal) => {
+        if (
+          args[0] === 'merge' &&
+          args[1] === '--no-ff' &&
+          args[2] === '--no-edit' &&
+          args[3] !== undefined
+        ) {
+          await defaultGit([...args, '--no-commit'], cwd, new AbortController().signal)
+          mergeStop.abort()
+          throw new Error('stopped during git merge')
+        }
+        return await defaultGit(args, cwd, signal)
+      },
+    })
+    expect(stoppedDuringMerge).toMatchObject({ ok: false, code: 'CANCELLED' })
+    expect(() => git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+
+    // If recovery itself cannot confirm the original HEAD / MERGE_HEAD absence,
+    // report RESULT_UNVERIFIED instead of guessing CANCELLED.
+    const unreadableRecovery = new AbortController()
+    const unverifiedStop = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch: authBatch,
+      dependenciesSatisfied: true,
+      signal: unreadableRecovery.signal,
+      authorize: async () => ({ ok: true }),
+      runGit: async (args, cwd, signal) => {
+        if (
+          args[0] === 'merge' &&
+          args[1] === '--no-ff' &&
+          args[2] === '--no-edit' &&
+          args[3] !== undefined
+        ) {
+          unreadableRecovery.abort()
+          throw new Error('stopped before commit')
+        }
+        if (
+          args[0] === 'rev-parse' &&
+          args.includes('MERGE_HEAD') &&
+          unreadableRecovery.signal.aborted
+        ) {
+          throw new Error('recovery read failed')
+        }
+        return await defaultGit(args, cwd, signal)
+      },
+    })
+    expect(unverifiedStop).toMatchObject({ ok: false, code: 'RESULT_UNVERIFIED' })
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+
+    // A failing cleanup abort must surface RESULT_UNVERIFIED and leave the
+    // unfinished merge state for explicit recovery instead of guessing.
+    const abortFailure = new AbortController()
+    const failedAbort = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch: authBatch,
+      dependenciesSatisfied: true,
+      signal: abortFailure.signal,
+      authorize: async () => ({ ok: true }),
+      runGit: async (args, cwd, signal) => {
+        if (
+          args[0] === 'merge' &&
+          args[1] === '--no-ff' &&
+          args[2] === '--no-edit' &&
+          args[3] !== undefined
+        ) {
+          await defaultGit([...args, '--no-commit'], cwd, new AbortController().signal)
+          abortFailure.abort()
+          throw new Error('stopped during merge')
+        }
+        if (args[0] === 'merge' && args[1] === '--abort') {
+          throw new Error('abort failed')
+        }
+        return await defaultGit(args, cwd, signal)
+      },
+    })
+    expect(failedAbort).toMatchObject({ ok: false, code: 'RESULT_UNVERIFIED' })
+    const pendingAfterFailedAbort = (
+      await defaultGit(
+        ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'],
+        root,
+        new AbortController().signal,
+      )
+    )
+      .toString('utf8')
+      .trim()
+    expect(pendingAfterFailedAbort).not.toBe('')
+    await defaultGit(['merge', '--abort'], root, new AbortController().signal)
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+
     // Advance the target in a way that conflicts with auth but not with gamma.
     await write(root, 'src/shared.ts', 'export const shared = 3\n')
     const advancedBase = await commit(root, 'advance target')
@@ -1479,6 +1612,107 @@ describe('root integration queue and frozen batches', () => {
       expect(edited.returnedToLead).toBe(true)
     }
     expect(git(root, 'rev-parse', 'main')).toBe(integrated.mergedHead)
+  }, 120_000)
+
+  it('returns the completed merge result when Stop arrives after Git created the merge commit', async () => {
+    const { root, container } = await repository()
+    await write(root, 'README.md', 'base\n')
+    const base = await commit(root, 'base')
+    const auth = await archivedCandidate(root, container, 'auth', {
+      'src/auth.ts': 'export const auth = 1\n',
+    })
+    const batch = await passedBatchFor(root, base, [
+      { change: 'auth', workspace: auth.worktree, branch: 'change/auth', head: auth.head },
+    ])
+    const controller = new AbortController()
+    const result = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch,
+      dependenciesSatisfied: true,
+      signal: controller.signal,
+      authorize: async () => ({ ok: true }),
+      runGit: async (args, cwd, signal) => {
+        if (
+          args[0] === 'merge' &&
+          args[1] === '--no-ff' &&
+          args[2] === '--no-edit' &&
+          args[3] !== undefined
+        ) {
+          await defaultGit(args, cwd, new AbortController().signal)
+          controller.abort()
+          throw new Error('git reported abort after the merge commit was created')
+        }
+        return await defaultGit(args, cwd, signal)
+      },
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.mergedHead).not.toBe(base)
+    expect(git(root, 'rev-parse', 'main')).toBe(result.mergedHead)
+    expect(controller.signal.aborted).toBe(true)
+    expect(() => git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
+  }, 120_000)
+
+  it('returns RESULT_UNVERIFIED when HEAD was merged but abort failed or MERGE_HEAD remains', async () => {
+    const setup = async () => {
+      const { root, container } = await repository()
+      await write(root, 'README.md', 'base\n')
+      const base = await commit(root, 'base')
+      const auth = await archivedCandidate(root, container, 'auth', {
+        'src/auth.ts': 'export const auth = 1\n',
+      })
+      const batch = await passedBatchFor(root, base, [
+        { change: 'auth', workspace: auth.worktree, branch: 'change/auth', head: auth.head },
+      ])
+      return { root, base, auth, batch }
+    }
+    const run = async (
+      probe: Awaited<ReturnType<typeof setup>>,
+      mode: 'abort-error' | 'merge-head',
+    ) => {
+      const controller = new AbortController()
+      return await integrateRootCandidate({
+        workspace: probe.auth.worktree,
+        targetWorkspace: probe.root,
+        change: 'auth',
+        branch: 'change/auth',
+        base: 'main',
+        batch: probe.batch,
+        dependenciesSatisfied: true,
+        signal: controller.signal,
+        authorize: async () => ({ ok: true }),
+        runGit: async (args, cwd, signal) => {
+          if (
+            args[0] === 'merge' &&
+            args[1] === '--no-ff' &&
+            args[2] === '--no-edit' &&
+            args[3] !== undefined
+          ) {
+            await defaultGit(args, cwd, new AbortController().signal)
+            await writeFile(join(probe.root, '.git', 'MERGE_HEAD'), `${args[3]}\n`, 'utf8')
+            controller.abort()
+            throw new Error('stopped after the merge commit was created')
+          }
+          if (args[0] === 'merge' && args[1] === '--abort') {
+            if (mode === 'abort-error') throw new Error('abort failed')
+            return Buffer.alloc(0)
+          }
+          return await defaultGit(args, cwd, signal)
+        },
+      })
+    }
+    const first = await setup()
+    const abortFailed = await run(first, 'abort-error')
+    expect(abortFailed).toMatchObject({ ok: false, code: 'RESULT_UNVERIFIED' })
+    expect(git(first.root, 'rev-parse', 'HEAD')).not.toBe(first.base)
+    const second = await setup()
+    const pendingRemaining = await run(second, 'merge-head')
+    expect(pendingRemaining).toMatchObject({ ok: false, code: 'RESULT_UNVERIFIED' })
+    expect(git(second.root, 'rev-parse', 'HEAD')).not.toBe(second.base)
   }, 120_000)
 
   it('confirms administrative transitions from Git and refuses a wrong target branch or foreign merge state', async () => {

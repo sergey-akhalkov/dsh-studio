@@ -345,16 +345,21 @@ describe('continuous execution Host integration', () => {
       scope: { kind: 'changes', changes: ['alpha'] },
     })
     expect(intake.status).toBe('authorized')
-    const decision = (await host.emit(
-      'tools/pre-execute',
-      {
-        agent: host.agent,
-        callId: 'call-complete',
-        name: 'update_goal',
-        arguments: { action: 'complete' },
-      },
-      async () => ({ kind: 'continue' }),
-    )) as { kind?: string; reason?: string } | undefined
+    let decision: { kind?: string; reason?: string } | undefined
+    for (let attempt = 0; attempt < 1200; attempt += 1) {
+      decision = (await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: 'call-complete',
+          name: 'update_goal',
+          arguments: { action: 'complete' },
+        },
+        async () => ({ kind: 'continue' }),
+      )) as { kind?: string; reason?: string } | undefined
+      if (decision?.reason?.includes('managed completion refused') === true) break
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
     expect(decision?.kind).toBe('deny')
     expect(decision?.reason).toContain('managed completion refused')
   })
@@ -511,16 +516,21 @@ describe('continuous execution Host integration', () => {
     expect(refusal).toContain('managed completion refused')
     expect(refusal).toContain('add-beta')
     expect(refusal).toContain('add-gamma')
-    const decision = (await host.emit(
-      'tools/pre-execute',
-      {
-        agent: host.agent,
-        callId: 'call-goal',
-        name: 'update_goal',
-        arguments: { action: 'complete' },
-      },
-      async () => ({ kind: 'continue' }),
-    )) as { kind?: string; reason?: string } | undefined
+    let decision: { kind?: string; reason?: string } | undefined
+    for (let attempt = 0; attempt < 500; attempt += 1) {
+      decision = (await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: 'call-goal',
+          name: 'update_goal',
+          arguments: { action: 'complete' },
+        },
+        async () => ({ kind: 'continue' }),
+      )) as { kind?: string; reason?: string } | undefined
+      if (decision?.reason?.includes('managed completion refused') === true) break
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
     expect(decision?.kind).toBe('deny')
     expect(decision?.reason).toContain('managed completion refused')
     expect(decision?.reason).toContain('add-beta')
@@ -720,6 +730,13 @@ describe('continuous execution Host integration', () => {
       )) as { kind?: string; reason?: string } | undefined
       return { decision, nextCalled }
     }
+    // The catalog is loaded in the background; until proven ready a tool call
+    // fails closed with a retryable refusal instead of waiting on disk.
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const probe = await decide('call-catalog-load', 'read', { path: 'README.md' })
+      if (probe.decision?.kind === 'continue') break
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
     const unregistered = await decide('call-unregistered', 'write', {
       file_path: 'src/unregistered.ts',
     })
@@ -905,6 +922,10 @@ describe('continuous execution Host integration', () => {
     })
     expect(first.status).toBe('unresolved')
     if (first.status === 'unresolved') expect(first.code).toBe('OWNER_DECISION_REQUIRED')
+    // The live owner-intake queue has one writer per workspace; hand the queue
+    // to the second host as a restart would, rather than running two owners.
+    firstHost.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 100))
     const secondHost = fakeHost(workspace)
     enableHost(secondHost)
     const refusal = await executionOf(secondHost).completionRefusal({
@@ -937,12 +958,25 @@ describe('continuous execution Host integration', () => {
       },
       async () => ({ kind: 'continue' }),
     )
-    const envelope = await signedState(workspace)
-    const state = envelope.state as {
+    type IntegrationState = {
       pendingIntakes?: Record<string, unknown>
       executions: Record<string, { outcomes: Array<{ id: string }> }>
       authorizations: Record<string, { scopeKind: string; allowedPaths: Record<string, string[]> }>
     }
+    let state: IntegrationState | undefined
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      try {
+        const candidate = (await signedState(workspace)).state as IntegrationState
+        if (Object.keys(candidate.authorizations).length > 0) {
+          state = candidate
+          break
+        }
+      } catch {
+        // The background owner observation is still persisting its first state.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    if (state === undefined) throw new Error('owner observation state did not become available')
     expect(state.pendingIntakes ?? {}).toEqual({})
     const authorization = Object.values(state.authorizations)[0]
     expect(authorization?.scopeKind).toBe('changes')
@@ -1107,10 +1141,18 @@ describe('continuous execution Host integration', () => {
       turn: 1,
       signal: controller.signal,
     })
-    const stoppedStatus = await service.status(
+    let stoppedStatus = await service.status(
       { sessionId: 'session-1', workspace, repositoryId: workspace },
       { executionId },
     )
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (stoppedStatus.ok && (stoppedStatus as { state?: string }).state === 'stopped') break
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      stoppedStatus = await service.status(
+        { sessionId: 'session-1', workspace, repositoryId: workspace },
+        { executionId },
+      )
+    }
     expect(stoppedStatus.ok).toBe(true)
     if (stoppedStatus.ok) expect(stoppedStatus.state).toBe('stopped')
     await service.reconcileNow(workspace)

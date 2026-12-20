@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -1060,6 +1060,37 @@ describe('review summaries', () => {
     await currentChange(workspace)
     expect(await summaries(workspace, [CHANGE, 'ghost-change', 'Not A Name'])).toEqual({
       [CHANGE]: expect.objectContaining({ tasks: expect.objectContaining({ checked: 2 }) }),
+    })
+  })
+
+  it('summarizes an archived change from its archive directory and original records', async () => {
+    const workspace = await tempWorkspace()
+    const digest = await completePlan(workspace)
+    await writeApproval(workspace, 'First task')
+    await writeJson(
+      workspace,
+      `.dsh/workflows/records/spec-review/${CHANGE}/spec.json`,
+      recordValue(digest),
+    )
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), { scopeDigest: 'b'.repeat(64) }),
+    )
+    const archivedName = `2026-11-18-${CHANGE}`
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive'), { recursive: true })
+    await rename(
+      join(workspace, 'openspec', 'changes', CHANGE),
+      join(workspace, 'openspec', 'changes', 'archive', archivedName),
+    )
+    const summary = await summaries(workspace, [archivedName, 'ghost-change'], {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(Object.keys(summary)).toEqual([archivedName])
+    expect(summary[archivedName]).toMatchObject({
+      spec: { verdict: 'PASS', current: true },
+      tasks: { checked: 1, passed: 1, missing: [] },
+      integration: { verdict: 'PASS', current: true },
     })
   })
 

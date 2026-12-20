@@ -41,6 +41,7 @@ import {
   readActiveWorkspaceRows,
   readWorkspaceChangeRows,
   scanArchiveProducers,
+  type WorkspaceChange,
   type WorkspaceChangeList,
   type WorkspaceChangeRow,
 } from './change-list.js'
@@ -456,9 +457,9 @@ function reviewStatusOf(ctx: Context): ReviewStatusService | undefined {
 }
 
 /**
- * Attach the engine's static review facts to the active rows. A host without
- * the workflows plugin, a failed summary, or an unknown row leaves the list
- * exactly as it was; archived rows never carry the field.
+ * Attach the engine's static review facts to the active and archived rows. A
+ * host without the workflows plugin, a failed summary, or an unknown row
+ * leaves the list exactly as it was.
  */
 function startReviewFacts(
   workspace: string,
@@ -475,27 +476,40 @@ function startReviewFacts(
   }
 }
 
-async function attachReviewFacts(
-  list: WorkspaceChangeList,
-  status: ReviewStatusService | undefined,
-  facts: Promise<Readonly<Record<string, unknown>> | undefined> | undefined,
-): Promise<WorkspaceChangeList> {
-  if (status === undefined || facts === undefined) return list
-  const summaries = await facts
-  return {
-    ...list,
-    reviewAvailable: true,
-    changes: list.changes.map((row) =>
-      summaries?.[row.name] === undefined ? row : { ...row, review: summaries[row.name] },
-    ),
+type ReviewableChangeList = Omit<WorkspaceChangeList, 'changes' | 'archived' | 'counts'> & {
+  readonly changes: readonly WorkspaceChange[]
+  readonly archived: readonly WorkspaceChange[]
+  readonly counts: {
+    readonly active: number
+    readonly archived: number
+    readonly capabilities?: number
   }
 }
 
-async function withReviewFacts(
-  list: WorkspaceChangeList,
+async function attachReviewFacts<L extends ReviewableChangeList>(
+  list: L,
+  status: ReviewStatusService | undefined,
+  facts: Promise<Readonly<Record<string, unknown>> | undefined> | undefined,
+): Promise<L> {
+  if (status === undefined || facts === undefined) return list
+  const summaries = await facts
+  const withReviews = (rows: readonly WorkspaceChange[]): WorkspaceChange[] =>
+    rows.map((row) =>
+      summaries?.[row.name] === undefined ? row : { ...row, review: summaries[row.name] },
+    )
+  return {
+    ...list,
+    reviewAvailable: true,
+    changes: withReviews(list.changes),
+    archived: withReviews(list.archived),
+  } as L
+}
+
+async function withReviewFacts<L extends ReviewableChangeList>(
+  list: L,
   workspace: string,
   status: ReviewStatusService | undefined,
-): Promise<WorkspaceChangeList> {
+): Promise<L> {
   if (status === undefined) return list
   return attachReviewFacts(
     list,
@@ -503,7 +517,7 @@ async function withReviewFacts(
     startReviewFacts(
       workspace,
       status,
-      list.changes.map((row) => row.name),
+      [...list.changes, ...list.archived].map((row) => row.name),
     ),
   )
 }
@@ -806,7 +820,7 @@ function registerRoutes(ctx: Context): void {
                 )
                 return {
                   row: listed.changes[0] ?? null,
-                  ...(listed.reviewAvailable === true ? { reviewAvailable: true } : {}),
+                  ...(status === undefined ? {} : { reviewAvailable: true }),
                 }
               },
               // One active row's files changed; the archive tree and accepted
@@ -889,7 +903,7 @@ function registerRoutes(ctx: Context): void {
                   workspace,
                   'capabilities',
                 )
-                return {
+                const list = {
                   changes: [],
                   archived: await enrichArchivedChanges(workspace, all.value.archived, 3),
                   counts: {
@@ -900,6 +914,9 @@ function registerRoutes(ctx: Context): void {
                       : { capabilities: capabilitiesKnown.value.length }),
                   },
                   pending: [],
+                }
+                return {
+                  ...(await withReviewFacts(list, workspace, reviewStatusOf(ctx))),
                   preview: true,
                 }
               }
@@ -908,16 +925,20 @@ function registerRoutes(ctx: Context): void {
                   workspaceMembership(reads, workspace, fresh),
                   workspaceCapabilities(reads, workspace, fresh),
                 ])
-                return {
-                  changes: [],
-                  archived: await enrichArchivedChanges(workspace, rows.value.archived),
-                  counts: {
-                    active: rows.value.changes.length,
-                    archived: rows.value.archived.length,
-                    capabilities: capabilities.value.length,
+                return withReviewFacts(
+                  {
+                    changes: [],
+                    archived: await enrichArchivedChanges(workspace, rows.value.archived),
+                    counts: {
+                      active: rows.value.changes.length,
+                      archived: rows.value.archived.length,
+                      capabilities: capabilities.value.length,
+                    },
+                    pending: [],
                   },
-                  pending: [],
-                }
+                  workspace,
+                  reviewStatusOf(ctx),
+                )
               }
               // Active paint: one active CLI list and active-row file facts. A
               // known total is used as is; an unknown one is reported as pending

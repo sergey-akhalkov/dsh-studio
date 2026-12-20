@@ -1344,6 +1344,7 @@ export interface RootIntegrationAuthorizeInput {
   readonly change: string
   readonly branch: string
   readonly base: string
+  readonly signal?: AbortSignal
 }
 
 export type RootIntegrationResult =
@@ -1394,6 +1395,7 @@ export async function integrateRootCandidate(input: {
   readonly signal?: AbortSignal
 }): Promise<RootIntegrationResult> {
   const runGit = input.runGit ?? defaultGit
+  const aborted = (): boolean => input.signal?.aborted === true
   const fail = (
     code: string,
     reason: string,
@@ -1589,13 +1591,15 @@ export async function integrateRootCandidate(input: {
         )
       }
       const expectedTargetRef = `refs/heads/${input.base.replace(/^refs\/heads\//u, '')}`
-      const readTargetSymbolic = async (): Promise<string | undefined> => {
+      const readTargetSymbolic = async (
+        signal: AbortSignal | undefined = input.signal,
+      ): Promise<string | undefined> => {
         try {
-          return (await runGit(['symbolic-ref', '-q', 'HEAD'], input.targetWorkspace, input.signal))
+          return (await runGit(['symbolic-ref', '-q', 'HEAD'], input.targetWorkspace, signal))
             .toString('utf8')
             .trim()
         } catch (error) {
-          if (input.signal?.aborted === true) throw error
+          if (signal?.aborted === true) throw error
           return undefined
         }
       }
@@ -1608,12 +1612,29 @@ export async function integrateRootCandidate(input: {
           false,
         )
       }
+      if (aborted()) {
+        return fail(
+          'CANCELLED',
+          'the integration merge was stopped before authorization; no merge was executed',
+          false,
+          { failedChange: input.change },
+        )
+      }
       const authorized = await input.authorize({
         workspace: input.workspace,
         change: input.change,
         branch: input.branch,
         base: input.base,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
       })
+      if (aborted()) {
+        return fail(
+          'CANCELLED',
+          'the integration merge was stopped during authorization; no merge was executed',
+          false,
+          { failedChange: input.change },
+        )
+      }
       if (!authorized.ok) {
         return fail(
           'MERGE_AUTHORIZATION_DENIED',
@@ -1648,7 +1669,9 @@ export async function integrateRootCandidate(input: {
           false,
         )
       }
-      const readMergeHead = async (): Promise<
+      const readMergeHead = async (
+        signal: AbortSignal | undefined = input.signal,
+      ): Promise<
         { readonly readable: true; readonly head?: string } | { readonly readable: false }
       > => {
         try {
@@ -1656,14 +1679,14 @@ export async function integrateRootCandidate(input: {
             await runGit(
               ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'],
               input.targetWorkspace,
-              input.signal,
+              signal,
             )
           )
             .toString('utf8')
             .trim()
           return raw === '' ? { readable: true } : { readable: true, head: raw }
         } catch (error) {
-          if (input.signal?.aborted === true) throw error
+          if (signal?.aborted === true) throw error
           const exitCode = (error as { readonly exitCode?: number }).exitCode
           return exitCode === 1 ? { readable: true } : { readable: false }
         }
@@ -1683,60 +1706,134 @@ export async function integrateRootCandidate(input: {
           false,
         )
       }
+      if (aborted()) {
+        return fail(
+          'CANCELLED',
+          'the integration merge was stopped before the merge; no merge was executed',
+          false,
+          { failedChange: input.change },
+        )
+      }
+      // Recovery/inspection after Stop must never reuse the aborted execution
+      // signal, and must inspect the actual Git outcome instead of assuming an
+      // aborted command did not commit.
+      const cleanupSignal = new AbortController().signal
+      let mergeError: unknown
+      let abortError: unknown
       try {
         await runGit(
           ['merge', '--no-ff', '--no-edit', branchHead],
           input.targetWorkspace,
           input.signal,
         )
-      } catch {
-        const pendingAfter = await readMergeHead()
+      } catch (error) {
+        mergeError = error
+      }
+      if (mergeError !== undefined) {
+        const pendingAfter = await readMergeHead(cleanupSignal).catch(() => ({
+          readable: false as const,
+        }))
         // Abort only the merge this attempt started; a pre-existing merge state
         // must never be destroyed by a failed integration.
         if (pendingAfter.readable && pendingAfter.head === branchHead) {
-          await runGit(['merge', '--abort'], input.targetWorkspace, input.signal).catch(
-            () => undefined,
+          try {
+            await runGit(['merge', '--abort'], input.targetWorkspace, cleanupSignal)
+          } catch (error) {
+            abortError = error
+          }
+        }
+      }
+      const mergedSymbolic = await readTargetSymbolic(cleanupSignal).catch(() => undefined)
+      const mergedHead = await resolveCommit(
+        input.targetWorkspace,
+        'HEAD',
+        runGit,
+        cleanupSignal,
+      ).catch(() => undefined)
+      const mergedContains =
+        mergedHead === undefined || mergedHead === baseHead
+          ? false
+          : (await isAncestor(
+              input.targetWorkspace,
+              branchHead,
+              mergedHead,
+              runGit,
+              cleanupSignal,
+            ).catch(() => undefined)) === true &&
+            (await isAncestor(
+              input.targetWorkspace,
+              baseHead,
+              mergedHead,
+              runGit,
+              cleanupSignal,
+            ).catch(() => undefined)) === true
+      const mergeInvalid =
+        mergedSymbolic !== expectedTargetRef || !mergedContains || mergedHead === undefined
+          ? 'the target update does not contain both the base and the candidate on the expected branch'
+          : await verifyMergeCommit(
+              {
+                workspace: input.targetWorkspace,
+                previousHead: baseHead,
+                baseHead: branchHead,
+                commit: mergedHead,
+              },
+              runGit,
+              cleanupSignal,
+            ).catch(() => 'the authorized merge commit could not be verified')
+      const finalPending = await readMergeHead(cleanupSignal).catch(() => ({
+        readable: false as const,
+      }))
+      if (abortError !== undefined) {
+        return fail(
+          'RESULT_UNVERIFIED',
+          `the managed merge abort failed: ${abortError instanceof Error ? abortError.message : String(abortError)}`,
+          true,
+          { failedChange: input.change },
+        )
+      }
+      if (!finalPending.readable || finalPending.head !== undefined) {
+        return fail(
+          'RESULT_UNVERIFIED',
+          finalPending.readable
+            ? 'an unfinished merge remains in the target worktree; the merge outcome is not verified'
+            : 'the target worktree MERGE_HEAD state is unreadable; the merge outcome is not verified',
+          true,
+          { failedChange: input.change },
+        )
+      }
+      if (mergeInvalid !== undefined || mergedHead === undefined) {
+        const confirmedNotCommitted =
+          finalPending.readable &&
+          finalPending.head === undefined &&
+          mergedHead === baseHead &&
+          mergedSymbolic === expectedTargetRef
+        if (!confirmedNotCommitted) {
+          return fail(
+            'RESULT_UNVERIFIED',
+            `the merge outcome could not be verified after stop/error (original HEAD and MERGE_HEAD could not be confirmed): ${mergeInvalid ?? 'missing merged head'}`,
+            true,
+            { failedChange: input.change },
+          )
+        }
+        if (aborted()) {
+          return fail(
+            'CANCELLED',
+            'the integration merge was stopped; the merge did not commit',
+            false,
+            { failedChange: input.change },
+          )
+        }
+        if (mergeError !== undefined) {
+          return fail(
+            'MERGE_CONFLICT',
+            `integrating change "${input.change}" conflicted with the target base; the conflict is returned to its Change Lead for resolution and fresh covering review`,
+            true,
+            { failedChange: input.change },
           )
         }
         return fail(
-          'MERGE_CONFLICT',
-          `integrating change "${input.change}" conflicted with the target base; the conflict is returned to its Change Lead for resolution and fresh covering review`,
-          true,
-          { failedChange: input.change },
-        )
-      }
-      const mergedSymbolic = await readTargetSymbolic()
-      const mergedHead = await resolveCommit(input.targetWorkspace, 'HEAD', runGit, input.signal)
-      if (
-        mergedHead === undefined ||
-        mergedHead === baseHead ||
-        mergedSymbolic !== expectedTargetRef ||
-        (await isAncestor(input.targetWorkspace, branchHead, mergedHead, runGit, input.signal)) !==
-          true ||
-        (await isAncestor(input.targetWorkspace, baseHead, mergedHead, runGit, input.signal)) !==
-          true
-      ) {
-        return fail(
           'RESULT_UNVERIFIED',
-          'the target update could not be verified as containing both the base and the candidate',
-          true,
-          { failedChange: input.change },
-        )
-      }
-      const mergeInvalid = await verifyMergeCommit(
-        {
-          workspace: input.targetWorkspace,
-          previousHead: baseHead,
-          baseHead: branchHead,
-          commit: mergedHead,
-        },
-        runGit,
-        input.signal,
-      )
-      if (mergeInvalid !== undefined) {
-        return fail(
-          'RESULT_UNVERIFIED',
-          `the target update could not be verified as the authorized merge commit: ${mergeInvalid}`,
+          `the target update could not be verified as the authorized merge commit: ${mergeInvalid ?? 'missing merged head'}`,
           true,
           { failedChange: input.change },
         )
