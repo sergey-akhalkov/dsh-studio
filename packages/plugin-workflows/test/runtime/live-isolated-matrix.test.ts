@@ -58,7 +58,11 @@ import { LeaseBusyError, LeaseFenceError, LeaseManager } from '../../src/host/ru
 import { RuntimeScheduler } from '../../src/host/runtime/scheduler.ts'
 import { SingleFlight } from '../../src/host/runtime/singleflight.ts'
 import { type HostAction, WorkerRuntime } from '../../src/host/runtime/worker-runtime.ts'
-import { createIncidentWorkload, isIsolatedTempWorkspace } from './performance-harness.ts'
+import {
+  createIncidentWorkload,
+  isIsolatedTempWorkspace,
+  LOAD_SESSIONS,
+} from './performance-harness.ts'
 
 /**
  * Isolated live-matrix acceptance for tasks 1.4/1.5/5.2. Workflows' live plugin
@@ -696,7 +700,7 @@ describe('live isolated acceptance with Workflows plugin off', () => {
     expect(process.env.DSH_HOME).toBe(home)
   })
 
-  it('covers 0/12/64 real signed runs, incident metadata for large counts, and single-flight verification across 1/8/32 sessions', async () => {
+  it('covers 0/12/64 real signed runs, incident metadata for large counts, and single-flight verification across 1/4/8/16/32 sessions', async () => {
     const { root } = await isolatedFixture()
     const auth = await HostAuth.load({ env: process.env })
     const definitions = ['task-review', 'lane-review', 'spec-review', 'integration', 'verify']
@@ -798,7 +802,7 @@ describe('live isolated acceptance with Workflows plugin off', () => {
     const sharedTarget = join(root, 'sessions-shared')
     await mkdir(sharedTarget, { recursive: true })
     for (let index = 0; index < 12; index += 1) await createSignedRun(sharedTarget, index)
-    for (const [shapeIndex, sessions] of ([1, 8, 32] as const).entries()) {
+    for (const [shapeIndex, sessions] of LOAD_SESSIONS.entries()) {
       const target = sharedTarget
       await rm(verifiedSnapshotPath(target), { force: true })
       const expectedCount = 12 + shapeIndex

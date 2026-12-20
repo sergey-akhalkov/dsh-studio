@@ -38,6 +38,7 @@ import {
   LOAD_PROCESSES,
   LOAD_SESSIONS,
   RUN_FIXTURE_SIZES,
+  summarizeHandlerSpans,
 } from './performance-harness.ts'
 
 /**
@@ -995,6 +996,29 @@ describe('real Workflows lifecycle benchmark', () => {
         expect(Number.isFinite(span.ownWorkMs)).toBe(true)
         expect(span.ownWorkMs).toBeGreaterThanOrEqual(0)
         expect(span.exceeded).toBe(span.ownWorkMs > span.budgetMs)
+      }
+      const handlerSummary = summarizeHandlerSpans(lifecycleSpans)
+      expect(handlerSummary.map((entry) => entry.handler)).toEqual(
+        expect.arrayContaining([
+          'agent/created',
+          'agent/pre-step',
+          'tools/pre-execute',
+          'tools/execute',
+          'tools/result',
+          'agent/turn-stopping',
+          'workflows.mutation',
+        ]),
+      )
+      for (const entry of handlerSummary) {
+        expect(entry.count).toBeGreaterThan(0)
+        expect(entry.budgetMs).toBeGreaterThan(0)
+        expect(Number.isFinite(entry.ownWorkMs.median)).toBe(true)
+        expect(entry.ownWorkMs.median).toBeLessThanOrEqual(entry.ownWorkMs.p95)
+        expect(entry.ownWorkMs.p95).toBeLessThanOrEqual(entry.ownWorkMs.p99)
+        expect(entry.ownWorkMs.p99).toBeLessThanOrEqual(entry.ownWorkMs.max)
+        expect(entry.ownWorkMs.max).toBeGreaterThanOrEqual(0)
+        expect(entry.exceeded).toBeGreaterThanOrEqual(0)
+        expect(entry.exceeded).toBeLessThanOrEqual(entry.count)
       }
       expect(Math.max(...timings.map((entry) => entry.ms))).toBeLessThan(2_000)
       expect(Math.max(...mutationTimings.map((entry) => entry.ms))).toBeLessThan(1_000)

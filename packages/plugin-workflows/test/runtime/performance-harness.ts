@@ -11,6 +11,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
+import type { HandlerSpan } from '../../src/host/runtime/contracts.ts'
 import {
   type CacheMetricsSummary,
   comparePerformanceReports,
@@ -44,7 +45,7 @@ export const RUN_FIXTURE_SIZES = [0, 12, 2_149, 10_000] as const
 export const LOAD_SESSIONS = [1, 4, 8, 16, 32] as const
 export const LOAD_PROCESSES = [2, 3, 4] as const
 export const LOAD_ACCEPTANCE_RUN_SIZES = [0, 1_000, 10_000, 100_000] as const
-export const LOAD_ACCEPTANCE_SESSIONS = [1, 8, 32] as const
+export const LOAD_ACCEPTANCE_SESSIONS = [1, 4, 8, 16, 32] as const
 export const LOAD_ACCEPTANCE_PROCESSES = [2, 3, 4] as const
 export const LOAD_ACCEPTANCE_EVENT_BYTES = 52_000_000
 export const LOAD_ACCEPTANCE_EVENT_MEGABYTES = 52
@@ -58,6 +59,7 @@ export const LOAD_ACCEPTANCE_LOCK_KINDS = [
 ] as const
 export const LOAD_ACCEPTANCE_LOCK_DURATIONS_MS = [5_000, 60_000, 600_000] as const
 export const ACCEPTANCE_SNAPSHOT_STATES = ['cold', 'valid', 'stale', 'corrupt'] as const
+export const ACCEPTANCE_DELAYED_ADAPTERS = ['git', 'digest', 'snapshot', 'journal'] as const
 export const ACCEPTANCE_CRASH_BOUNDARIES = [
   'observed-submitted',
   'journal-persisted',
@@ -75,6 +77,7 @@ export const DEFAULT_GENERATED_AT = '1970-01-01T00:00:00.000Z'
 export type IncidentTreeKind = 'large' | 'one-file'
 export type AcceptanceSnapshotState = (typeof ACCEPTANCE_SNAPSHOT_STATES)[number]
 export type AcceptanceLockKind = (typeof LOAD_ACCEPTANCE_LOCK_KINDS)[number]
+export type AcceptanceDelayedAdapter = (typeof ACCEPTANCE_DELAYED_ADAPTERS)[number]
 export type AcceptanceCrashBoundary = (typeof ACCEPTANCE_CRASH_BOUNDARIES)[number]
 
 export interface IncidentTreeFixture {
@@ -833,6 +836,45 @@ function toReportInterval(summary: PercentileSummary): ReportIntervalSummary {
   }
 }
 
+export interface HandlerSpanSummary {
+  readonly handler: string
+  readonly count: number
+  readonly budgetMs: number
+  readonly ownWorkMs: ReportIntervalSummary
+  readonly excludedNextMs: ReportIntervalSummary
+  readonly exceeded: number
+}
+
+/** Per-handler p50/p95/p99/max summary over real recorded handler spans. */
+export function summarizeHandlerSpans(
+  spans: readonly Pick<
+    HandlerSpan,
+    'handler' | 'ownWorkMs' | 'excludedNextMs' | 'budgetMs' | 'exceeded'
+  >[],
+): readonly HandlerSpanSummary[] {
+  const grouped = new Map<
+    string,
+    Array<Pick<HandlerSpan, 'handler' | 'ownWorkMs' | 'excludedNextMs' | 'budgetMs' | 'exceeded'>>
+  >()
+  for (const span of spans) {
+    const entries = grouped.get(span.handler) ?? []
+    entries.push(span)
+    grouped.set(span.handler, entries)
+  }
+  return [...grouped.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([handler, entries]) => ({
+      handler,
+      count: entries.length,
+      budgetMs: entries[0]?.budgetMs ?? 0,
+      ownWorkMs: toReportInterval(percentileSummary(entries.map((entry) => entry.ownWorkMs))),
+      excludedNextMs: toReportInterval(
+        percentileSummary(entries.map((entry) => entry.excludedNextMs)),
+      ),
+      exceeded: entries.filter((entry) => entry.exceeded).length,
+    }))
+}
+
 function buildScenarioIntervals(report: ExecutionMetricsReport): ScenarioIntervals {
   const entries: Record<string, ReportIntervalSummary | number> = {
     runs: report.completedRuns,
@@ -1005,6 +1047,34 @@ export const ACCEPTANCE_INJECTED_DELAYS_MS = {
   journalMs: 45,
 } as const
 
+export interface AcceptanceLockHoldProbe {
+  readonly kind: AcceptanceLockKind
+  readonly heldMs: number
+  readonly startedAtMs: number
+  readonly releasedAtMs: number
+  readonly leaseWaitMs: number
+}
+
+/** Advances only the fake clock for every lock kind/duration; never sleeps in real time. */
+export function probeFakeClockLockHolds(): readonly AcceptanceLockHoldProbe[] {
+  const probes: AcceptanceLockHoldProbe[] = []
+  for (const kind of LOAD_ACCEPTANCE_LOCK_KINDS) {
+    for (const heldMs of LOAD_ACCEPTANCE_LOCK_DURATIONS_MS) {
+      const clock = new SyntheticClock(1_000)
+      const startedAtMs = clock.currentMs
+      clock.advance(heldMs)
+      probes.push({
+        kind,
+        heldMs,
+        startedAtMs,
+        releasedAtMs: clock.currentMs,
+        leaseWaitMs: clock.currentMs - startedAtMs,
+      })
+    }
+  }
+  return probes
+}
+
 const ACCEPTANCE_HANDLER_SAMPLES_MS = [0.3, 0.24, 0.36, 0.28, 0.42, 0.34] as const
 const ACCEPTANCE_MUTATION_SAMPLES_MS = [0.42, 0.38, 0.5] as const
 const ACCEPTANCE_STATUS_SAMPLES_MS = [0.22, 0.18, 0.26] as const
@@ -1067,6 +1137,7 @@ export interface LoadAcceptanceSummary {
   readonly maxQueueDepth: number
   readonly maxDurableEventAgeMs: number
   readonly maxRecoveryMs: number
+  readonly maxLeaseWaitMs: number
   readonly totalFullVerifications: number
   readonly totalHandlerRunReads: number
   readonly totalSnapshotBytes: number
@@ -1092,6 +1163,12 @@ export interface LoadAcceptanceReport {
     readonly snapshots: readonly AcceptanceSnapshotState[]
     readonly lockKinds: readonly AcceptanceLockKind[]
     readonly lockDurationsMs: readonly number[]
+    readonly lockClock: 'fake'
+    readonly delayedAdapters: readonly AcceptanceDelayedAdapter[]
+    readonly injectedDelaysMs: typeof ACCEPTANCE_INJECTED_DELAYS_MS
+    /** Declared dimension: the real fixture tests inject concurrent external writes. */
+    readonly concurrentExternalWrites: true
+    /** Declared dimension: crash-boundary.test.ts injects a fault at each boundary. */
     readonly crashBoundaries: readonly AcceptanceCrashBoundary[]
   }
   readonly rows: readonly LoadAcceptanceMatrixRow[]
@@ -1317,6 +1394,7 @@ export function runLoadAcceptanceMatrix(
     maxQueueDepth: Math.max(...rows.map((row) => row.queueDepth)),
     maxDurableEventAgeMs: Math.max(...rows.map((row) => row.durableEventAgeMs)),
     maxRecoveryMs: Math.max(...rows.map((row) => row.recoveryMs)),
+    maxLeaseWaitMs: Math.max(...rows.map((row) => row.leaseWaitMs)),
     totalFullVerifications: rows.reduce((total, row) => total + row.fullVerifications, 0),
     totalHandlerRunReads: rows.reduce((total, row) => total + row.runReads, 0),
     totalSnapshotBytes: rows.reduce((total, row) => total + row.snapshotBytes, 0),
@@ -1362,6 +1440,18 @@ export function runLoadAcceptanceMatrix(
     if (row.fullVerifications > 1) failures.push(`${row.id}: repeated full verification`)
     if (row.runReads > 0) failures.push(`${row.id}: handler performed run reads`)
     if (
+      row.lock !== undefined &&
+      (row.lock.simulated !== true || row.leaseWaitMs !== row.lock.heldMs)
+    ) {
+      failures.push(`${row.id}: held lock is not recorded as a simulated wait`)
+    }
+    if (row.lock === undefined && row.leaseWaitMs !== 0) {
+      failures.push(`${row.id}: unlocked row recorded a lease wait`)
+    }
+    if (row.durableEventAgeMs < row.injectedDelaysMs.journalMs) {
+      failures.push(`${row.id}: durable event age is below the injected journal delay`)
+    }
+    if (
       (row.snapshot === 'stale' || row.snapshot === 'corrupt') &&
       (row.snapshotBytes > 0 || row.snapshotCacheHit)
     ) {
@@ -1385,6 +1475,10 @@ export function runLoadAcceptanceMatrix(
       snapshots: [...ACCEPTANCE_SNAPSHOT_STATES],
       lockKinds: [...LOAD_ACCEPTANCE_LOCK_KINDS],
       lockDurationsMs: [...LOAD_ACCEPTANCE_LOCK_DURATIONS_MS],
+      lockClock: 'fake',
+      delayedAdapters: [...ACCEPTANCE_DELAYED_ADAPTERS],
+      injectedDelaysMs: { ...ACCEPTANCE_INJECTED_DELAYS_MS },
+      concurrentExternalWrites: true,
       crashBoundaries: [...ACCEPTANCE_CRASH_BOUNDARIES],
     },
     rows,
