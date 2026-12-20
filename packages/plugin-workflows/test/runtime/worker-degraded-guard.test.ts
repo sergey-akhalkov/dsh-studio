@@ -26,10 +26,12 @@ function fakeHost(workspace: string): {
   ctx: Record<string, unknown>
   agent: Record<string, unknown>
   tools: Map<string, Record<string, unknown>>
+  provided: Map<string, unknown>
   emit(name: string, ...args: unknown[]): Promise<unknown>
 } {
   const listeners = new Map<string, Listener[]>()
   const tools = new Map<string, Record<string, unknown>>()
+  const provided = new Map<string, unknown>()
   const agent = {
     id: 'session-1',
     status: 'idle',
@@ -64,7 +66,9 @@ function fakeHost(workspace: string): {
       }
       return undefined
     },
-    provide: () => {},
+    provide(name: string, value: unknown): void {
+      provided.set(name, value)
+    },
     on(name: string, listener: Listener): () => void {
       const list = listeners.get(name) ?? []
       list.push(listener)
@@ -91,7 +95,7 @@ function fakeHost(workspace: string): {
     for (const listener of listeners.get(name) ?? []) result = await listener(...args)
     return result
   }
-  return { ctx, agent, tools, emit }
+  return { ctx, agent, tools, provided, emit }
 }
 
 async function gitWorkspace(): Promise<string> {
@@ -226,5 +230,41 @@ describe('degraded worker protected-action guard', () => {
       code: 'WORKER_DEGRADED',
       retryable: true,
     })
+    const archiveGate = host.provided.get('workflowsArchiveGate') as {
+      authorizeAndCheck(
+        workspace: string,
+        change: string,
+      ): Promise<{ readonly ok: boolean; readonly reason?: string }>
+    }
+    const archiveServiceResult = await archiveGate.authorizeAndCheck(workspace, 'demo')
+    expect(archiveServiceResult).toMatchObject({ ok: false })
+    expect(archiveServiceResult.reason).toContain('WORKER_DEGRADED')
+    expect(archiveServiceResult.reason).toContain('archive')
+    const mergeGate = host.provided.get('workflowsMergeGate') as {
+      authorize(input: Record<string, unknown>): Promise<{
+        readonly ok: boolean
+        readonly reason?: string
+      }>
+      baseUpdate(input: Record<string, unknown>): Promise<{
+        readonly ok: boolean
+        readonly reason?: string
+      }>
+    }
+    const mergeAuthorize = await mergeGate.authorize({
+      workspace,
+      change: 'demo',
+      branch: 'automation/impl/demo',
+      base: 'main',
+    })
+    expect(mergeAuthorize).toMatchObject({ ok: false })
+    expect(mergeAuthorize.reason).toContain('WORKER_DEGRADED')
+    const baseUpdate = await mergeGate.baseUpdate({
+      workspace,
+      change: 'demo',
+      branch: 'automation/impl/demo',
+      base: 'main',
+    })
+    expect(baseUpdate).toMatchObject({ ok: false })
+    expect(baseUpdate.reason).toContain('WORKER_DEGRADED')
   })
 })

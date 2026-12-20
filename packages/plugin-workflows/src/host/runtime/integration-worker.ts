@@ -89,6 +89,8 @@ export class HostHeavyTasks {
   private readonly maxWorkspaceQueueItems: number | undefined
   private readonly entryAvailable: boolean
   private adapter: HostWorkerAdapter | undefined
+  private readonly workspaceGenerations = new Map<string, number>()
+  private globalGeneration = 1
   private disposed = false
   private degraded: boolean
 
@@ -106,11 +108,20 @@ export class HostHeavyTasks {
     return this.disposed || this.degraded ? 'degraded' : 'ready'
   }
 
+  /** Whether the configured heavy worker entry resolves to an existing file. */
+  workerEntryAvailable(): boolean {
+    return this.entryAvailable && !this.disposed
+  }
+
   /** Cancel in-flight jobs for one workspace (or all) by advancing its generation. */
   fence(workspace?: string): void {
-    if (this.adapter === undefined) return
-    if (workspace === undefined) this.adapter.fence()
-    else this.adapter.fence(workspace)
+    if (workspace === undefined) {
+      this.globalGeneration = this.maxGeneration() + 1
+      this.adapter?.fence()
+    } else {
+      this.workspaceGenerations.set(workspace, this.currentGeneration(workspace) + 1)
+      this.adapter?.fence(workspace)
+    }
   }
 
   async run<K extends HeavyTaskName>(
@@ -123,6 +134,8 @@ export class HostHeavyTasks {
     if (signal?.aborted === true) {
       throw new RuntimeWorkerError('cancelled', 'heavy task was cancelled')
     }
+    const workspace = options.workspace ?? ''
+    const generation = this.currentGeneration(workspace)
     const fallback = options.fallback ?? this.defaultFallback
     if (!isSerializable(payload)) {
       if (fallback === 'none') {
@@ -131,15 +144,28 @@ export class HostHeavyTasks {
           'heavy task payload is not structured-cloneable',
         )
       }
-      return (await this.executeInline(task, payload, signal)) as HeavyTaskResult<K>
+      return (await this.runInlineFenced(
+        task,
+        payload,
+        signal,
+        workspace,
+        generation,
+      )) as HeavyTaskResult<K>
     }
     const adapter = this.workerAdapter()
     if (adapter === undefined) {
-      return (await this.runFallback(task, payload, signal, fallback)) as HeavyTaskResult<K>
+      return (await this.runFallback(
+        task,
+        payload,
+        signal,
+        fallback,
+        workspace,
+        generation,
+      )) as HeavyTaskResult<K>
     }
     const before = adapter.stats()
     const submitted = adapter.submitTaskAs<HeavyTaskResult<K>>(task, payload, {
-      workspaceId: options.workspace ?? '',
+      workspaceId: workspace,
       ...(options.generation === undefined ? {} : { generation: options.generation }),
       ...(signal === undefined ? {} : { signal }),
       fallback,
@@ -147,7 +173,13 @@ export class HostHeavyTasks {
     if (!submitted.ok) {
       if (submitted.reason === 'queue-items-overflow' && fallback === 'inline') {
         this.degraded = true
-        return (await this.executeInline(task, payload, signal)) as HeavyTaskResult<K>
+        return (await this.runInlineFenced(
+          task,
+          payload,
+          signal,
+          workspace,
+          generation,
+        )) as HeavyTaskResult<K>
       }
       const message =
         submitted.reason === 'disposed'
@@ -168,7 +200,13 @@ export class HostHeavyTasks {
         !this.disposed
       ) {
         this.degraded = true
-        return (await this.executeInline(task, payload, signal)) as HeavyTaskResult<K>
+        return (await this.runInlineFenced(
+          task,
+          payload,
+          signal,
+          workspace,
+          generation,
+        )) as HeavyTaskResult<K>
       }
       if (error instanceof RuntimeWorkerError && error.code === 'worker-exit') {
         this.degraded = true
@@ -204,12 +242,55 @@ export class HostHeavyTasks {
     payload: unknown,
     signal: AbortSignal | undefined,
     fallback: HostTaskFallback,
+    workspace: string,
+    generation: number,
   ): Promise<unknown> {
     if (fallback === 'none') {
       this.degraded = true
       throw new RuntimeWorkerError('worker-exit', 'the heavy worker is unavailable')
     }
-    return await this.executeInline(task, payload, signal)
+    return await this.runInlineFenced(task, payload, signal, workspace, generation)
+  }
+
+  private async runInlineFenced(
+    task: string,
+    payload: unknown,
+    signal: AbortSignal | undefined,
+    workspace: string,
+    generation: number,
+  ): Promise<unknown> {
+    try {
+      const value = await this.executeInline(task, payload, signal)
+      this.assertGenerationCurrent(workspace, generation)
+      return value
+    } catch (error) {
+      this.assertGenerationCurrent(workspace, generation)
+      throw error
+    }
+  }
+
+  private currentGeneration(workspace: string): number {
+    return Math.max(this.globalGeneration, this.workspaceGenerations.get(workspace) ?? 0)
+  }
+
+  private maxGeneration(): number {
+    let max = this.globalGeneration
+    for (const generation of this.workspaceGenerations.values()) {
+      if (generation > max) max = generation
+    }
+    return max
+  }
+
+  private assertGenerationCurrent(workspace: string, generation: number): void {
+    if (this.disposed) {
+      throw new RuntimeWorkerError('disposed', 'host heavy tasks are disposed')
+    }
+    if (this.currentGeneration(workspace) !== generation) {
+      throw new RuntimeWorkerError(
+        'stale-generation',
+        'job generation was fenced before completion',
+      )
+    }
   }
 
   private async executeInline(

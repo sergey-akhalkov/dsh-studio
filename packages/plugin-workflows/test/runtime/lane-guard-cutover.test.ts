@@ -123,22 +123,30 @@ async function waitForContinuation(
   return last
 }
 
+async function warmDefinitions(host: ReturnType<typeof fakeHost>): Promise<void> {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    const probe = await host.emit(
+      'tools/pre-execute',
+      {
+        agent: host.agent,
+        callId: `warmup-${String(attempt)}`,
+        name: 'read',
+        arguments: {},
+      },
+      async () => ({ kind: 'continue' }),
+    )
+    if ((probe as { kind?: string } | undefined)?.kind === 'continue') return
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
 describe('worker-tag lane guard cutover', () => {
   it('does not await the write-lane root reservation inside tools/pre-execute', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const { repo } = await worktreeFixture()
     const host = fakeHost(repo)
     applyHost(host.ctx as never, {})
-    const ordinary = { agent: host.agent, callId: 'warmup', name: 'read', arguments: {} }
-    for (let attempt = 0; attempt < 200; attempt += 1) {
-      const probe = await host.emit(
-        'tools/pre-execute',
-        { ...ordinary, callId: `warmup-${String(attempt)}` },
-        async () => ({ kind: 'continue' }),
-      )
-      if ((probe as { kind?: string } | undefined)?.kind === 'continue') break
-      await new Promise((resolve) => setTimeout(resolve, 5))
-    }
+    await warmDefinitions(host)
     // Hold the shared lane-root lock so a handler that awaited reservation would block.
     const common = realpathSync(join(repo, '.git'))
     const lock = join(common, '.dsh', 'lane-roots.lock')
@@ -175,5 +183,47 @@ describe('worker-tag lane guard cutover', () => {
         expect.objectContaining({ callId: 'call-lane-held', status: 'pending' }),
       ]),
     )
+  })
+
+  it('discards a prepared write-lane allow when the same callId replays another cwd', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { repo } = await worktreeFixture()
+    const host = fakeHost(repo)
+    applyHost(host.ctx as never, {})
+    await warmDefinitions(host)
+    const payload = {
+      agent: host.agent,
+      callId: 'call-replay',
+      name: 'subagent',
+      arguments: {
+        description: 'lane-tag: demo#1. Take the write lane.',
+        cwd: '../wt-lane-cutover',
+      },
+    }
+    expect(await waitForContinuation(host, payload)).toEqual({ kind: 'continue' })
+    // Replaying the consumed callId with a new destination must never reuse the
+    // prepared allow bound to the sibling worktree root.
+    const replay = {
+      ...payload,
+      arguments: { ...payload.arguments, cwd: '.' },
+    }
+    const firstReplay = await host.emit('tools/pre-execute', replay, async () => ({
+      kind: 'continue',
+    }))
+    expect(firstReplay).toMatchObject({ kind: 'deny' })
+    let last = firstReplay
+    const deadline = Date.now() + 10_000
+    while (Date.now() < deadline) {
+      last = await host.emit('tools/pre-execute', replay, async () => ({
+        kind: 'continue',
+      }))
+      const result = last as { readonly kind?: string; readonly reason?: string }
+      expect(result.kind, JSON.stringify(result)).not.toBe('continue')
+      if (result.reason?.includes('lead root') === true) break
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    const final = last as { readonly kind?: string; readonly reason?: string }
+    expect(final.kind).toBe('deny')
+    expect(final.reason).toContain('lead root')
   })
 })
