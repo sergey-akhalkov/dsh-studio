@@ -6,11 +6,13 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { HostAuth } from '../../src/host/host-auth.ts'
 import { apply as applyHost } from '../../src/host/index.ts'
 import { workspaceStoreKey } from '../../src/host/runs.ts'
+import { ObservedOwnerIntakeRetry } from '../../src/host/runtime/integration-owner-intake.ts'
 import type { StoredOwnerIntakeRecord } from '../../src/host/runtime/owner-intake.ts'
 import {
   OwnerIntakeFileStorage,
   ownerIntakeStateFile,
 } from '../../src/host/runtime/owner-intake-storage.ts'
+import { ProjectionStore } from '../../src/host/runtime/projections.ts'
 
 const KEY = 'a'.repeat(64)
 const OWNER_INTAKE_KEY = HostAuth.fromKey(Buffer.from(KEY, 'hex')).runtimeJournalKey()
@@ -640,6 +642,10 @@ describe('owner intake durability across disabled execution and cross-process lo
       'overflow-event',
     )
     await new Promise((resolve) => setTimeout(resolve, 100))
+    const immediate = await host.preExecute(host.agent, 'goal-overflow-immediate', 'update_goal', {
+      action: 'complete',
+    })
+    expect(immediate.nextCalled).toBe(false)
     // Session-1 has no local record (overflowed) and the remote snapshot is clean.
     await waitUntil(async () => {
       const goal = await host.preExecute(host.agent, 'goal-after-overflow', 'update_goal', {
@@ -649,6 +655,35 @@ describe('owner intake durability across disabled execution and cross-process lo
       const reason = denialReason(goal.result)
       return reason.includes('owner-intake state is not ready')
     }, 5_000)
+  })
+
+  it('publishes the overflow prohibition synchronously before the submit promise resumes', async () => {
+    const projections = new ProjectionStore()
+    const intake = new ObservedOwnerIntakeRetry({
+      workspaceId: 'ws-overflow-race',
+      projections,
+      apply: async () => ({ status: 'applied' }),
+      timers: { setTimeout: () => 0, clearTimeout: () => {} },
+    })
+    try {
+      for (let index = 0; index < 1024; index += 1) {
+        await intake.submit({ eventId: `other-${String(index)}`, scopeId: 'other-scope' })
+      }
+      const overflow = intake.submit({ eventId: 'overflow-event', scopeId: 'session-1' })
+      // Runs after the base overflow branch but before the async override resumes.
+      const between = Promise.resolve().then(() => ({
+        overflowed: intake.overflowed,
+        blocked: intake.hasGlobalLocalBlock,
+        decision: intake.checkProtected('session-1'),
+      }))
+      const [result, observed] = await Promise.all([overflow, between])
+      expect(result).toMatchObject({ ok: false, reason: 'retry_queue_full' })
+      expect(observed.overflowed).toBe(true)
+      expect(observed.blocked).toBe(true)
+      expect(observed.decision.allowed).toBe(false)
+    } finally {
+      await intake.dispose()
+    }
   })
 
   it('bounds keyless close steering and retries the host key load', async () => {

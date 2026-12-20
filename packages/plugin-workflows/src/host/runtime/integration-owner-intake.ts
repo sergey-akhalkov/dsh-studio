@@ -37,20 +37,15 @@ export class OwnershipTrackingOwnerIntakeFileStorage extends OwnerIntakeFileStor
 
 /** Retry queue that remembers local overflow/unavailable poison outside records(). */
 export class ObservedOwnerIntakeRetry extends OwnerIntakeRetry {
-  private globalLocalBlock = false
+  private submitUnavailable = false
 
   get hasGlobalLocalBlock(): boolean {
-    return this.globalLocalBlock
+    return this.overflowed || this.submitUnavailable
   }
 
   override async submit(observation: OwnerIntakeObservation): Promise<OwnerIntakeSubmitResult> {
     const result = await super.submit(observation)
-    if (
-      !result.ok &&
-      (result.reason === 'retry_queue_full' || result.reason === 'owner_intake_unavailable')
-    ) {
-      this.globalLocalBlock = true
-    }
+    if (!result.ok && result.reason === 'owner_intake_unavailable') this.submitUnavailable = true
     return result
   }
 }
