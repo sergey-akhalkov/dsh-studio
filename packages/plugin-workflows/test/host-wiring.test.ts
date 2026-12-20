@@ -412,12 +412,15 @@ describe('managed merge host services', () => {
       `# Tasks\n\n## 1. Lane (lane 1, owns \`src/**\`)\n\n- [ ] 1.1 ${taskText}\n`,
       'utf8',
     )
-    await expect(
-      tool.execute(
-        { action: 'resume', runId: created.id },
-        { agent: host.agent, signal: new AbortController().signal },
+    expect(
+      await failedMutation(
+        host,
+        tool.execute(
+          { action: 'resume', runId: created.id },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       ),
-    ).rejects.toThrow(/not ready/u)
+    ).toMatch(/not ready/u)
     expect((await runs.readAuthenticatedRun(workspace, created.id, auth))?.status).toBe(
       'interrupted',
     )
@@ -425,12 +428,15 @@ describe('managed merge host services', () => {
     // Ready, but the stored run names conflict A while the workspace moved to B.
     const conflictB = { baseHead, branchHead: currentHead }
     await writeConflict(conflictB)
-    await expect(
-      tool.execute(
-        { action: 'resume', runId: created.id },
-        { agent: host.agent, signal: new AbortController().signal },
+    expect(
+      await failedMutation(
+        host,
+        tool.execute(
+          { action: 'resume', runId: created.id },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       ),
-    ).rejects.toThrow(/another conflict resolution/u)
+    ).toMatch(/another conflict resolution/u)
     expect((await runs.readAuthenticatedRun(workspace, created.id, auth))?.status).toBe(
       'interrupted',
     )
@@ -477,12 +483,15 @@ describe('managed merge host services', () => {
         context: { agent: unknown; signal?: AbortSignal },
       ) => Promise<{ text?: string }>
     }
-    await expect(
-      tool.execute(
-        { action: 'resume', runId: created.id },
-        { agent: host.agent, signal: new AbortController().signal },
+    expect(
+      await failedMutation(
+        host,
+        tool.execute(
+          { action: 'resume', runId: created.id },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       ),
-    ).rejects.toThrow(/not ready/u)
+    ).toMatch(/not ready/u)
     expect((await runs.readAuthenticatedRun(workspace, created.id, auth))?.status).toBe(
       'interrupted',
     )
@@ -654,6 +663,73 @@ function apply(
       HOST_SIGNALS.get(ctx as unknown as object)?.observers ??
       FALLBACK_SIGNALS.observers,
   )
+}
+
+interface MutationReceipt {
+  readonly ok: boolean
+  readonly requestId: string
+  readonly operation: 'start' | 'resume' | 'cancel'
+  readonly status: 'submitted' | 'accepted' | 'cancelled' | 'failed'
+  readonly durable: boolean
+  readonly phase: string
+  readonly runId?: string
+  readonly stepId?: string
+  readonly reason?: string
+}
+
+interface MutationReceiptsService {
+  receipt(requestId: string): MutationReceipt | undefined
+  subscribe(listener: (receipt: MutationReceipt) => void): () => void
+}
+
+function receiptsServiceOf(host: {
+  readonly ctx: Record<string, unknown>
+}): MutationReceiptsService {
+  const service = (host.ctx as { get?: (name: string) => unknown }).get?.(
+    'workflowsMutationReceipts',
+  )
+  if (service === undefined) throw new Error('the workflows mutation receipt service is missing')
+  return service as MutationReceiptsService
+}
+
+function submittedReceiptOf(text: string): MutationReceipt {
+  const receipt = JSON.parse(text) as MutationReceipt
+  expect(receipt).toMatchObject({ ok: true, status: 'submitted', durable: false, phase: 'queued' })
+  return receipt
+}
+
+async function waitForMutation(
+  host: { readonly ctx: Record<string, unknown> },
+  requestId: string,
+  predicate: (receipt: MutationReceipt) => boolean = (receipt) => receipt.status !== 'submitted',
+): Promise<MutationReceipt> {
+  const service = receiptsServiceOf(host)
+  let receipt: MutationReceipt | undefined
+  await waitFor(() => {
+    receipt = service.receipt(requestId)
+    return receipt !== undefined && predicate(receipt)
+  })
+  return receipt as MutationReceipt
+}
+
+/** Parse the immediate submitted receipt, then wait for its background admission to settle. */
+async function settleMutation(
+  host: { readonly ctx: Record<string, unknown> },
+  call: Promise<{ text?: string }>,
+): Promise<MutationReceipt> {
+  const submitted = submittedReceiptOf(String((await call).text ?? ''))
+  return await waitForMutation(host, submitted.requestId)
+}
+
+/** Settle one mutation and return its concrete failure reason. */
+async function failedMutation(
+  host: { readonly ctx: Record<string, unknown> },
+  call: Promise<{ text?: string }>,
+): Promise<string> {
+  const receipt = await settleMutation(host, call)
+  expect(receipt.ok).toBe(false)
+  expect(receipt.status).toBe('failed')
+  return receipt.reason ?? ''
 }
 
 // The real profile installs the OpenSpec plugin beside the engine; these host
@@ -4714,8 +4790,18 @@ describe('task-review runtime from a tasks.md change', { timeout: 120_000 }, () 
         }
       | undefined
     expect(tool).toBeDefined()
-    const resumed = await tool?.execute({ action: 'resume', runId: run.id }, { agent: host.agent })
-    expect(resumed?.text).toContain('resumed')
+    if (tool === undefined) throw new Error('the workflows tool is missing')
+    const resumed = await settleMutation(
+      host,
+      tool.execute({ action: 'resume', runId: run.id }, { agent: host.agent }),
+    )
+    expect(resumed).toMatchObject({
+      ok: true,
+      status: 'accepted',
+      durable: true,
+      operation: 'resume',
+      runId: run.id,
+    })
     const afterResume = await runs.readAuthenticatedRun(workspace, run.id, auth)
     const reopened = afterResume?.steps.find((entry) => entry.id === 'review')
     expect(reopened?.state).toBe('open')
@@ -4978,7 +5064,12 @@ describe('task-review runtime from a tasks.md change', { timeout: 120_000 }, () 
           }
         | undefined
       expect(tool).toBeDefined()
-      await tool?.execute({ action: 'resume', runId: run.id }, { agent: host.agent })
+      if (tool === undefined) throw new Error('the workflows tool is missing')
+      const resumed = await settleMutation(
+        host,
+        tool.execute({ action: 'resume', runId: run.id }, { agent: host.agent }),
+      )
+      expect(resumed).toMatchObject({ ok: true, status: 'accepted', durable: true, runId: run.id })
       release()
       await closing
       // The resumed state survives the in-flight advance's stale persistence.
@@ -5027,18 +5118,26 @@ describe('task-review runtime from a tasks.md change', { timeout: 120_000 }, () 
           }
         | undefined
       expect(tool).toBeDefined()
+      if (tool === undefined) throw new Error('the workflows tool is missing')
       let resumed = false
       for (let attempt = 0; attempt < 20 && !resumed; attempt += 1) {
-        try {
-          await tool?.execute({ action: 'resume', runId: runA.id }, { agent: host.agent })
+        const receipt = await settleMutation(
+          host,
+          tool.execute({ action: 'resume', runId: runA.id }, { agent: host.agent }),
+        )
+        if (receipt.status === 'accepted') {
           resumed = true
-        } catch (error) {
-          // The tool refuses a resume whose generation moved and tells the
-          // caller to retry; the concurrent dispatch in this case does that.
-          if (!(error instanceof Error) || !error.message.includes('could not be resumed'))
-            throw error
-          await new Promise((resolve) => setTimeout(resolve, 50))
+          break
         }
+        // A resume whose generation moved fails with "retry"; the concurrent
+        // dispatch in this case makes the next request succeed.
+        if (
+          receipt.status !== 'failed' ||
+          !(receipt.reason ?? '').includes('could not be resumed')
+        ) {
+          throw new Error(receipt.reason ?? `the workflow resume ${receipt.status}`)
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50))
       }
       expect(resumed).toBe(true)
       release()
@@ -5090,15 +5189,15 @@ describe('task-review runtime from a tasks.md change', { timeout: 120_000 }, () 
           }
         | undefined
       expect(tool).toBeDefined()
+      if (tool === undefined) throw new Error('the workflows tool is missing')
       // The resume is fenced until the disposed session's cleanup lands; the
       // tool promises "retry" rather than committing into a stale generation.
       await waitFor(async () => {
-        try {
-          await tool?.execute({ action: 'resume', runId: runB.id }, { agent: host.agent })
-          return true
-        } catch {
-          return false
-        }
+        const receipt = await settleMutation(
+          host,
+          tool.execute({ action: 'resume', runId: runB.id }, { agent: host.agent }),
+        )
+        return receipt.status === 'accepted'
       })
       release()
       await closing
@@ -5158,7 +5257,12 @@ describe('task-review runtime from a tasks.md change', { timeout: 120_000 }, () 
         }
       | undefined
     expect(tool).toBeDefined()
-    await tool?.execute({ action: 'resume', runId: runB.id }, { agent: host.agent })
+    if (tool === undefined) throw new Error('the workflows tool is missing')
+    const resumed = await settleMutation(
+      host,
+      tool.execute({ action: 'resume', runId: runB.id }, { agent: host.agent }),
+    )
+    expect(resumed).toMatchObject({ ok: true, status: 'accepted', durable: true, runId: runB.id })
     release()
     // The delayed disposal batch must not overwrite the resumed run; the
     // disposal's own interruption is covered by the session-disposal test.
@@ -12448,7 +12552,19 @@ describe('active-runs prompt context', () => {
         }
       | undefined
     expect(tool).toBeDefined()
-    await tool?.execute({ action: 'cancel', runId: second?.id }, { agent: host.agent })
+    if (tool === undefined) throw new Error('the workflows tool is missing')
+    const cancelled = await settleMutation(
+      host,
+      tool.execute({ action: 'cancel', runId: second?.id }, { agent: host.agent }),
+    )
+    expect(cancelled).toMatchObject({
+      ok: true,
+      status: 'accepted',
+      durable: true,
+      operation: 'cancel',
+      runId: second?.id,
+      phase: 'cancelled',
+    })
     await waitFor(() => contribution.text() === '')
 
     // Another workspace must render no section, even while this one has a run.
@@ -12897,8 +13013,18 @@ describe('session disposal', { timeout: 120_000 }, () => {
         }
       | undefined
     expect(tool).toBeDefined()
-    const resumed = await tool?.execute({ action: 'resume', runId }, { agent: host.agent })
-    expect(resumed?.text).toContain('resumed')
+    if (tool === undefined) throw new Error('the workflows tool is missing')
+    const resumed = await settleMutation(
+      host,
+      tool.execute({ action: 'resume', runId }, { agent: host.agent }),
+    )
+    expect(resumed).toMatchObject({
+      ok: true,
+      status: 'accepted',
+      durable: true,
+      operation: 'resume',
+      runId,
+    })
     await writeFile(join(workspace, 'out.md'), 'evidence\n', 'utf8')
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     await waitFor(
@@ -13032,9 +13158,20 @@ describe('session disposal', { timeout: 120_000 }, () => {
         }
       | undefined
     expect(tool).toBeDefined()
-    const cancelling = tool?.execute({ action: 'cancel', runId: run.id }, { agent: host.agent })
+    if (tool === undefined) throw new Error('the workflows tool is missing')
+    const cancelling = settleMutation(
+      host,
+      tool.execute({ action: 'cancel', runId: run.id }, { agent: host.agent }),
+    )
     release()
-    await cancelling
+    expect(await cancelling).toMatchObject({
+      ok: true,
+      status: 'accepted',
+      durable: true,
+      operation: 'cancel',
+      runId: run.id,
+      phase: 'cancelled',
+    })
     const settled = await runs.readAuthenticatedRun(workspace, run.id, auth)
     expect(settled?.status).toBe('cancelled')
   }, 90000)
@@ -13178,19 +13315,25 @@ describe('session disposal', { timeout: 120_000 }, () => {
         }
       | undefined
     expect(tool).toBeDefined()
-    const resuming = tool?.execute({ action: 'resume', runId: run.id }, { agent: host.agent }).then(
-      () => 'ok',
+    if (tool === undefined) throw new Error('the workflows tool is missing')
+    const resuming = settleMutation(
+      host,
+      tool.execute({ action: 'resume', runId: run.id }, { agent: host.agent }),
+    ).then(
+      (receipt) =>
+        receipt.status === 'accepted'
+          ? 'ok'
+          : new Error(receipt.reason ?? `the workflow resume ${receipt.status}`),
       (error: unknown) => error,
     )
     await waitFor(() => runStoreFaults.pauseNextWrite === undefined)
     await host.emit('agent/disposed', { agent: host.agent })
     release()
     expect(await resuming).toBeInstanceOf(Error)
-    // The disposal interrupts the run asynchronously; wait for the terminal
-    // status instead of racing the write that publishes it.
-    await waitFor(
-      async () =>
-        (await runs.readAuthenticatedRun(workspace, run.id, auth))?.status === 'interrupted',
+    // The cancelled receipt settles before the fenced admission finishes its
+    // compensating write; wait for the durable interrupted publication.
+    await host.signals.waitForRun(
+      (event) => event.run.id === run.id && event.run.status === 'interrupted',
     )
     const settled = await runs.readAuthenticatedRun(workspace, run.id, auth)
     expect(settled?.status).toBe('interrupted')
@@ -13431,8 +13574,18 @@ describe('workflows tool live wiring', () => {
     await runs.writeRun(workspace, foreign, auth)
     // The fake host's agent has no status: an idle owner, so the cancel clears it.
     expect(
-      (await tool.execute({ action: 'cancel', runId: foreign.id }, { agent: host.agent })).text,
-    ).toContain('cancelled')
+      await settleMutation(
+        host,
+        tool.execute({ action: 'cancel', runId: foreign.id }, { agent: host.agent }),
+      ),
+    ).toMatchObject({
+      ok: true,
+      status: 'accepted',
+      durable: true,
+      operation: 'cancel',
+      runId: foreign.id,
+      phase: 'cancelled',
+    })
     // The same shape is refused while its owner executes a turn.
     const executing = runs.createRun({
       definition: 'task-review',
@@ -13445,9 +13598,12 @@ describe('workflows tool live wiring', () => {
     })
     await runs.writeRun(workspace, executing, auth)
     host.agent.status = 'running'
-    await expect(
-      tool.execute({ action: 'cancel', runId: executing.id }, { agent: host.agent }),
-    ).rejects.toThrow(/another session/u)
+    expect(
+      await failedMutation(
+        host,
+        tool.execute({ action: 'cancel', runId: executing.id }, { agent: host.agent }),
+      ),
+    ).toMatch(/another session/u)
   })
 
   it('prints live, waiting, and orphaned review liveness tokens', async () => {
@@ -14329,7 +14485,14 @@ describe('workflows start action selectors', () => {
       change: 'auth',
       task: 'First task',
     })
-    expect(started.text).toContain('started')
+    const firstReceipt = await settleMutation(host, Promise.resolve(started))
+    expect(firstReceipt).toMatchObject({
+      ok: true,
+      status: 'accepted',
+      durable: true,
+      operation: 'start',
+      stepId: 'review',
+    })
     let stored = await runs.listAuthenticatedRuns(workspace, auth)
     expect(stored.find((run) => run.definition.id === 'task-review')?.context).toMatchObject({
       name: 'auth',
@@ -14337,22 +14500,38 @@ describe('workflows start action selectors', () => {
     })
     // Review activation runs in the background now; let it settle before the next start.
     await new Promise((resolve) => setTimeout(resolve, 500))
-    await start({
-      action: 'start',
-      definitionId: 'task-review',
-      change: 'auth',
-      section: '1',
-    })
+    expect(
+      await settleMutation(
+        host,
+        start({
+          action: 'start',
+          definitionId: 'task-review',
+          change: 'auth',
+          section: '1',
+        }),
+      ),
+    ).toMatchObject({ ok: true, status: 'accepted', durable: true, operation: 'start' })
     stored = await runs.listAuthenticatedRuns(workspace, auth)
     const sectionRun = stored.filter((run) => run.definition.id === 'task-review').at(-1)
     expect(sectionRun?.context).toMatchObject({ name: 'auth', section: '1' })
     expect(sectionRun?.context.taskIds).toContain(taskIdOf('First task'))
-    await expect(
-      start({ action: 'start', definitionId: 'task-review', change: 'auth', task: 'Missing' }),
-    ).rejects.toThrow(/was not found/u)
-    await expect(
-      start({ action: 'start', definitionId: 'task-review', change: 'auth', task: 'Second task' }),
-    ).rejects.toThrow(/not checked/u)
+    expect(
+      await failedMutation(
+        host,
+        start({ action: 'start', definitionId: 'task-review', change: 'auth', task: 'Missing' }),
+      ),
+    ).toMatch(/was not found/u)
+    expect(
+      await failedMutation(
+        host,
+        start({
+          action: 'start',
+          definitionId: 'task-review',
+          change: 'auth',
+          task: 'Second task',
+        }),
+      ),
+    ).toMatch(/not checked/u)
     await expect(
       start({ action: 'start', definitionId: 'task-review', task: 'First task' }),
     ).rejects.toThrow(/needs the change/u)
@@ -17592,7 +17771,12 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       | undefined
     if (tool === undefined) throw new Error('the workflows tool is missing')
     const started = await tool.execute(args, { agent: host.agent })
-    return started.text
+    if (args.all === true) return started.text
+    const receipt = await settleMutation(host, Promise.resolve(started))
+    if (receipt.status !== 'accepted') {
+      throw new Error(receipt.reason ?? `the workflow start ${receipt.status} before acceptance`)
+    }
+    return JSON.stringify(receipt)
   }
 
   async function start(
@@ -17616,7 +17800,13 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     const host = fakeHost(dir, { subagents: stub.runtime })
     apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
     const text = await start(host, 'task-review', taskId)
-    expect(text).toContain('started at step "review"')
+    expect(JSON.parse(text)).toMatchObject({
+      ok: true,
+      status: 'accepted',
+      durable: true,
+      operation: 'start',
+      stepId: 'review',
+    })
     await waitFor(() => stub.releases.length > 0)
     stub.releases.shift()?.()
     const record = await approvalFor(dir, taskId)
@@ -17679,7 +17869,13 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       const host = fakeHost(dir, { subagents: stub.runtime })
       apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
       const text = await start(host, 'focused-rereview', taskId)
-      expect(text).toContain('started at step "review"')
+      expect(JSON.parse(text)).toMatchObject({
+        ok: true,
+        status: 'accepted',
+        durable: true,
+        operation: 'start',
+        stepId: 'review',
+      })
       await waitFor(() => stub.releases.length > 0)
       stub.releases.shift()?.()
       const record = await approvalFor(dir, taskId)
@@ -17735,7 +17931,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       change: 'auth',
       section: '1',
     })
-    const firstId = /run (\S+) started/u.exec(first)?.[1] ?? ''
+    const firstId = (JSON.parse(first) as MutationReceipt).runId ?? ''
     expect(second).toContain(firstId)
     expect(stub.releases.length).toBe(1)
     stub.releases.shift()?.()
@@ -17754,7 +17950,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       task: 'Task',
     })
     await waitFor(() => stub.releases.length > 0)
-    const firstId = /run (\S+) started/u.exec(first)?.[1] ?? ''
+    const firstId = (JSON.parse(first) as MutationReceipt).runId ?? ''
     // The refusal must name the live covering run, not just any run.
     const refusal = await runStart(host, {
       action: 'start',
@@ -17826,7 +18022,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
         task: 'Task',
       })
       await waitFor(() => stub.releases.length > 0)
-      const firstId = /run (\S+) started/u.exec(first)?.[1] ?? ''
+      const firstId = (JSON.parse(first) as MutationReceipt).runId ?? ''
       // The other definition's live review covers one checked task of the
       // requested section; admission must refuse and name it before persisting
       // a section run the advance would only skip.
@@ -17897,7 +18093,11 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       spy.mockRestore()
     }
     expect(String(failure)).toContain('stopped')
-    const stored = await runs.listAuthenticatedRuns(dir, auth)
+    let stored = await runs.listAuthenticatedRuns(dir, auth)
+    await waitFor(async () => {
+      stored = await runs.listAuthenticatedRuns(dir, auth)
+      return stored.find((entry) => entry.definition.id === 'spec-review')?.status === 'cancelled'
+    })
     const fresh = stored.find((entry) => entry.definition.id === 'spec-review')
     expect(fresh?.status).toBe('cancelled')
     expect(fresh?.reason).toContain('stopped')
@@ -17943,7 +18143,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       change: 'auth',
       section: '1',
     })
-    const startedId = /run (\S+) started/u.exec(started)?.[1] ?? ''
+    const startedId = (JSON.parse(started) as MutationReceipt).runId ?? ''
     expect(startedId).not.toBe('')
     expect(startedId).not.toBe(stale.id)
     await waitFor(() => stub.releases.length > 0)
@@ -17982,8 +18182,8 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       section: '1',
     })
     const first = await pendingFirst
-    const firstId = /run (\S+) started/u.exec(first)?.[1] ?? ''
-    const secondId = /run (\S+) started/u.exec(second)?.[1] ?? ''
+    const firstId = (JSON.parse(first) as MutationReceipt).runId ?? ''
+    const secondId = (JSON.parse(second) as MutationReceipt).runId ?? ''
     expect(firstId).not.toBe('')
     expect(secondId).toBe(firstId)
     await waitFor(() => stub.releases.length > 0)
@@ -19656,10 +19856,14 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
         change: 'auth',
         section: '1',
       }
-      const first = tool.execute(args, { agent: host.agent, testSignalless: true })
+      const firstSubmitted = submittedReceiptOf(
+        (await tool.execute(args, { agent: host.agent, testSignalless: true })).text,
+      )
       await waitFor(() => runStoreFaults.pauseNextWrite === undefined)
       // The second signal-less start waits for the lock and must see the stop.
-      const second = tool.execute(args, { agent: host.agent, testSignalless: true })
+      const secondSubmitted = submittedReceiptOf(
+        (await tool.execute(args, { agent: host.agent, testSignalless: true })).text,
+      )
       const controller = new AbortController()
       controller.abort()
       // The pre-step's stop mark lands synchronously; its queued evaluation
@@ -19678,10 +19882,13 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       )
       await new Promise((resolve) => setTimeout(resolve, 50))
       releaseWrite()
-      const settled = await Promise.allSettled([first, second])
+      const settled = await Promise.all([
+        waitForMutation(host, firstSubmitted.requestId),
+        waitForMutation(host, secondSubmitted.requestId),
+      ])
       await stopping
-      expect(settled.every((entry) => entry.status === 'rejected')).toBe(true)
-      expect(String((settled[0] as PromiseRejectedResult).reason)).toContain('stopped')
+      expect(settled.every((receipt) => receipt.status !== 'accepted')).toBe(true)
+      expect(String(settled[0]?.reason)).toContain('stopped')
       expect(stub.prompts).toHaveLength(0)
       const kept = await runs.readAuthenticatedRun(dir, seeded.id, auth)
       expect(kept?.status).toBe('interrupted')
@@ -19728,16 +19935,22 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     try {
       // The start captures its session generation at tool entry, then pauses on its
       // own authenticated run read; a disposal during that wait must refuse it.
-      const pending = tool.execute(
-        { action: 'start', definitionId: 'task-review', change: 'auth', section: '1' },
-        { agent: host.agent },
+      const submitted = submittedReceiptOf(
+        (
+          await tool.execute(
+            { action: 'start', definitionId: 'task-review', change: 'auth', section: '1' },
+            { agent: host.agent },
+          )
+        ).text,
       )
       await waitFor(() => paused)
       await new Promise((resolve) => setTimeout(resolve, 100))
       await host.emit('agent/disposed', { agent: host.agent })
       await host.emit('agent/created', { agent: host.agent })
       releaseRead()
-      await expect(pending).rejects.toThrow(/stopped/u)
+      const receipt = await waitForMutation(host, submitted.requestId)
+      expect(receipt.status === 'cancelled' || receipt.status === 'failed').toBe(true)
+      expect(receipt.reason ?? '').toMatch(/disposed|stopped/u)
       expect(stub.prompts).toHaveLength(0)
       const kept = await runs.readAuthenticatedRun(dir, seeded.id, auth)
       expect(kept?.status).toBe('interrupted')
@@ -19854,7 +20067,13 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       change: 'auth',
       section: '1',
     })
-    expect(text).toContain('started at step "review"')
+    expect(JSON.parse(text)).toMatchObject({
+      ok: true,
+      status: 'accepted',
+      durable: true,
+      operation: 'start',
+      stepId: 'review',
+    })
     await waitFor(() => stub.releases.length > 0)
     // One store walk for the verified revision; the pre-fix duplicate check
     // walked every run file a second time under the same lock.
@@ -20045,6 +20264,67 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     )?.parameters
     expect(schema?.properties?.all).toMatchObject({ type: 'boolean' })
     expect(schema?.required ?? []).not.toContain('all')
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
+
+  it('returns an immediate submitted receipt and publishes accepted and preparing phases asynchronously', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const dir = await sectionWorkspace('- [x] 1.1 Task\n')
+    const stub = reviewerStub()
+    const host = fakeHost(dir, { subagents: stub.runtime })
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    const service = receiptsServiceOf(host)
+    const observed: MutationReceipt[] = []
+    service.subscribe((receipt) => {
+      if (receipt.requestId === 'req-progress') observed.push(receipt)
+    })
+    const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+      parameters?: { properties?: Record<string, unknown>; required?: readonly string[] }
+      execute: (args: unknown, exec: { agent: unknown }) => Promise<{ text: string }>
+    }
+    expect(tool.parameters?.properties?.requestId).toMatchObject({ type: 'string' })
+    expect(tool.parameters?.required ?? []).not.toContain('requestId')
+    const args = {
+      action: 'start',
+      definitionId: 'task-review',
+      change: 'auth',
+      section: '1',
+      requestId: 'req-progress',
+    }
+    const first = await tool.execute(args, { agent: host.agent })
+    expect(submittedReceiptOf(first.text)).toMatchObject({
+      requestId: 'req-progress',
+      operation: 'start',
+      status: 'submitted',
+      durable: false,
+      phase: 'queued',
+    })
+    // The same request identity joins the submitted request instead of starting another.
+    const retry = await tool.execute(args, { agent: host.agent })
+    expect(submittedReceiptOf(retry.text)).toMatchObject({
+      requestId: 'req-progress',
+      status: 'submitted',
+    })
+    const accepted = await waitForMutation(host, 'req-progress')
+    expect(accepted).toMatchObject({
+      ok: true,
+      status: 'accepted',
+      durable: true,
+      requestId: 'req-progress',
+      operation: 'start',
+      stepId: 'review',
+    })
+    expect(accepted.runId).toBeDefined()
+    await waitFor(() => stub.releases.length > 0)
+    for (const release of stub.releases.splice(0)) release()
+    await waitFor(
+      () =>
+        observed.some((receipt) => receipt.phase === 'preparing-inputs') &&
+        observed.some((receipt) => receipt.phase === 'activating'),
+    )
+    const phases = observed.map((receipt) => receipt.phase)
+    expect(phases.indexOf('preparing-inputs')).toBeLessThan(phases.indexOf('snapshot-ready'))
+    expect(phases.indexOf('snapshot-ready')).toBeLessThan(phases.indexOf('activating'))
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
 })

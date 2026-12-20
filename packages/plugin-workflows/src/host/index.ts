@@ -189,6 +189,11 @@ import {
   verifyIntegrationCoverage,
   type WorkflowsMergeGateService,
 } from './merge-authorization.js'
+import {
+  WorkflowMutationQueue,
+  type WorkflowsMutationReceipt,
+  type WorkflowsQueuedMutation,
+} from './mutation-receipts.js'
 import { type NoteInput, type WrittenNote, writeProgressNote } from './notes.js'
 import {
   bindingAcceptsProvider,
@@ -362,7 +367,7 @@ import {
   writeRun,
   writeRunSync,
 } from './runs.js'
-import type { HandlerSpan } from './runtime/contracts.js'
+import type { HandlerSpan, RunPhase } from './runtime/contracts.js'
 import type { HostRuntimeBridge } from './runtime/host-bridge.js'
 import { HandlerLatencyRecorder, type MeasuredHandler, measuredCallback } from './runtime/spans.js'
 import {
@@ -1885,6 +1890,12 @@ export interface WorkflowsObservers {
   readonly handlerSpan?: (span: HandlerSpan) => void
 }
 
+/** The host's live mutation receipts: latest by request identity and a receipt feed. */
+export interface WorkflowsMutationReceiptsService {
+  receipt(requestId: string): WorkflowsMutationReceipt | undefined
+  subscribe(listener: (receipt: WorkflowsMutationReceipt) => void): () => void
+}
+
 function notifyObserver(notify: (() => void) | undefined): void {
   if (notify === undefined) return
   try {
@@ -2130,6 +2141,112 @@ export function apply(
   if (handlerSpanObserver !== undefined) {
     handlerLatency.subscribe((span) => handlerSpanObserver({ ...span }))
   }
+  const mutationQueue = new WorkflowMutationQueue()
+  const pendingMutationsBySession = new Map<string, Set<string>>()
+  const mutationTargets = new Map<string, string>()
+  const mutationCancelRequests = new Set<string>()
+  const mutationRunRequests = new Map<string, Set<string>>()
+  const mutationRequestRuns = new Map<string, string>()
+  const mutationRequestSessions = new Map<string, string>()
+  const forgetSubmittedMutation = (requestId: string): void => {
+    const session = mutationRequestSessions.get(requestId)
+    if (session !== undefined) {
+      const pending = pendingMutationsBySession.get(session)
+      pending?.delete(requestId)
+      if (pending !== undefined && pending.size === 0) pendingMutationsBySession.delete(session)
+      mutationRequestSessions.delete(requestId)
+    }
+    mutationTargets.delete(requestId)
+    mutationCancelRequests.delete(requestId)
+  }
+  mutationQueue.subscribe((receipt) => {
+    if (receipt.status === 'submitted') return
+    forgetSubmittedMutation(receipt.requestId)
+    if (receipt.status !== 'accepted' || receipt.runId === undefined) return
+    if (
+      receipt.phase === 'completed' ||
+      receipt.phase === 'failed' ||
+      receipt.phase === 'cancelled'
+    ) {
+      return
+    }
+    const previous = mutationRequestRuns.get(receipt.requestId)
+    if (previous !== undefined && previous !== receipt.runId) {
+      const stale = mutationRunRequests.get(previous)
+      stale?.delete(receipt.requestId)
+      if (stale?.size === 0) mutationRunRequests.delete(previous)
+    }
+    const requests = mutationRunRequests.get(receipt.runId) ?? new Set<string>()
+    requests.add(receipt.requestId)
+    mutationRunRequests.set(receipt.runId, requests)
+    mutationRequestRuns.set(receipt.requestId, receipt.runId)
+  })
+  const progressRunMutation = (runId: string, phase: RunPhase): void => {
+    const requests = mutationRunRequests.get(runId)
+    if (requests === undefined) return
+    for (const requestId of [...requests]) {
+      if (!mutationQueue.progress(requestId, phase)) continue
+      if (phase === 'completed' || phase === 'failed' || phase === 'cancelled') {
+        requests.delete(requestId)
+        mutationRequestRuns.delete(requestId)
+      }
+    }
+    if (requests.size === 0) mutationRunRequests.delete(runId)
+  }
+  const cancelSessionMutations = (sessionId: string, reason: string): void => {
+    const pending = pendingMutationsBySession.get(sessionId)
+    if (pending === undefined) return
+    for (const requestId of [...pending]) mutationQueue.cancelRequest(requestId, reason)
+  }
+  const cancelRunMutations = (runId: string, reason: string): void => {
+    for (const [requestId, target] of [...mutationTargets]) {
+      if (target === runId && !mutationCancelRequests.has(requestId)) {
+        mutationQueue.cancelRequest(requestId, reason)
+      }
+    }
+  }
+  const enqueueWorkflowsMutation = (
+    sessionId: string,
+    mutation: WorkflowsQueuedMutation,
+  ): ReturnType<WorkflowMutationQueue['enqueue']> => {
+    const result = mutationQueue.enqueue(mutation)
+    if (!result.ok || result.receipt.status !== 'submitted') return result
+    const requestId = result.receipt.requestId
+    if (mutationRequestSessions.has(requestId)) return result
+    mutationRequestSessions.set(requestId, sessionId)
+    const pending = pendingMutationsBySession.get(sessionId) ?? new Set<string>()
+    pending.add(requestId)
+    pendingMutationsBySession.set(sessionId, pending)
+    if (mutation.operation === 'start') return result
+    try {
+      // The tool fingerprint is [operation, definitionId, runId, change, task, section].
+      const fingerprint: unknown = JSON.parse(mutation.fingerprint)
+      if (Array.isArray(fingerprint) && typeof fingerprint[2] === 'string') {
+        mutationTargets.set(requestId, fingerprint[2])
+        if (mutation.operation === 'cancel') mutationCancelRequests.add(requestId)
+      }
+    } catch {
+      // A malformed fingerprint is refused by admission; no target to cancel.
+    }
+    return result
+  }
+  try {
+    const receiptsService: WorkflowsMutationReceiptsService = {
+      receipt: (requestId) => mutationQueue.receipt(requestId),
+      subscribe: (listener) => mutationQueue.subscribe(listener),
+    }
+    ctx.provide('workflowsMutationReceipts', receiptsService)
+  } catch (error) {
+    console.error(
+      `workflows: the mutation receipt service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`,
+    )
+  }
+  ctx.effect(() => () => {
+    for (const sessionId of [...pendingMutationsBySession.keys()]) {
+      cancelSessionMutations(sessionId, 'the workflows host was disposed')
+    }
+    mutationQueue.stop('the workflows host was disposed')
+  })
   const handlerEvents: Readonly<
     Record<string, { readonly handler: MeasuredHandler; readonly next: boolean }>
   > = {
@@ -6160,6 +6277,11 @@ export function apply(
   /** Mark one turn stopped and wake every wait that turn still holds. */
   const markStopped = (stopKey: string): void => {
     stoppedTurnKeys.add(stopKey)
+    const separator = stopKey.indexOf('\u0000')
+    cancelSessionMutations(
+      separator < 0 ? stopKey : stopKey.slice(0, separator),
+      'the user stopped the turn',
+    )
     const waiters = stopWaiters.get(stopKey)
     if (waiters === undefined) return
     stopWaiters.delete(stopKey)
@@ -8108,6 +8230,7 @@ export function apply(
       // keeps the invalidation after a recreated agent clears the fence.
       endedSessionIds.add(String(agent.session.id))
       bumpSessionGeneration(String(agent.session.id))
+      cancelSessionMutations(String(agent.session.id), 'the session was disposed')
       const expectedGenerations = new Map(runGenerations)
       // Runs created after this event belong to the replacement agent.
       const disposalSeq = creationCounter
@@ -8901,6 +9024,9 @@ export function apply(
     )
     _lifecycleEpoch += 1
     if (published) {
+      if (run.status === 'completed') progressRunMutation(run.id, 'completed')
+      else if (run.status === 'failed') progressRunMutation(run.id, 'failed')
+      else if (run.status === 'cancelled') progressRunMutation(run.id, 'cancelled')
       const observer = observers?.runPersisted
       notifyObserver(
         observer === undefined ? undefined : () => observer(workspace, structuredClone(run)),
@@ -9148,7 +9274,13 @@ export function apply(
         const before = stored.steps.find((step) => step.id === stepId)?.phases
         const after = stamped.steps.find((step) => step.id === stepId)?.phases
         if (JSON.stringify(before) === JSON.stringify(after)) return
-        await writeCommit(workspace, stamped, auth).catch(() => false)
+        const written = await writeCommit(workspace, stamped, auth).catch(() => false)
+        if (written) {
+          if (phases.snapshotPreparedAt !== undefined) {
+            progressRunMutation(runId, 'snapshot-ready')
+          }
+          if (phases.activationAt !== undefined) progressRunMutation(runId, 'running')
+        }
       })
     } catch {
       // A boundary is a diagnostic; a failed write never fails the review.
@@ -10764,6 +10896,7 @@ export function apply(
         reviewStarting.set(reviewRun.id, reviewRun)
         // The admission now carries the run's liveness; the resume hint is spent.
         resumedReviewUnits.delete(`${workspace}\u0000${reviewRun.definition.id}\u0000${unitKey}`)
+        progressRunMutation(reviewRun.id, 'preparing-inputs')
         try {
           // Capture the complete reviewed input set before preparing it: a stat
           // signature survives an edit-read-restore that a content digest hides.
@@ -11394,6 +11527,7 @@ export function apply(
             }
             return undefined
           }
+          progressRunMutation(reviewRun.id, 'activating')
           const admission = await reviewScheduler.enqueue({
             workspace,
             run: settlementRun,
@@ -17841,6 +17975,8 @@ export function apply(
       definitions,
       auth,
       maxRuns,
+      enqueueWorkflowsMutation: (mutation) =>
+        enqueueWorkflowsMutation(String(agent.session.id), mutation),
       execution: executionService,
       executionCaller: {
         sessionId: String(agent.session.id),
@@ -18418,6 +18554,7 @@ export function apply(
           }
         })
         if (committed === undefined) throw new Error('the run could not be cancelled; retry')
+        cancelRunMutations(runId, 'the run was cancelled')
         void refreshPromptRuns(workspace)
         return committed
       },
@@ -18462,6 +18599,11 @@ export function apply(
                   'integration_integrate',
                 ],
                 description: 'The bounded action to run.',
+              },
+              requestId: {
+                type: 'string',
+                description:
+                  'The start, resume, and cancel actions only: idempotency identity for a retry; omitted allocates a fresh one.',
               },
               all: {
                 type: 'boolean',
