@@ -1782,3 +1782,17 @@ were committed with the archive. The unrelated
 `packages/plugin-workflows/test/review-host.test.ts` lifecycle flake observed during the gate is
 filed as issue #74. The 7.6.0 release commit (`chore(release): 7.6.0`) bumps all packages
 together.
+
+## zero-latency-workflows-runtime (archived)
+
+The `zero-latency-workflows-runtime` change is complete and archived at
+`openspec/changes/archive/2026-12-20-zero-latency-workflows-runtime`: all 48 tasks are checked and
+the 19 added requirements were synced into `openspec/specs/workflows/spec.md`. The change covers
+the runtime foundations (contracts, durable journal, projections, scheduler, leases/fencing,
+worker threads, replay, single-flight verified history), prepared handler cuts and two-phase
+protected execution, durable owner-intake with multi-process recovery, incremental worktree
+index/digest and immutable snapshot pipelines, run-acceleration/reviewer-efficiency work,
+shadow parity, the failing-first v7.8.1 baseline and isolated load/crash acceptance harness, and
+the mutation-receipt API/UI with live host wiring. Verification: `pnpm build`, `pnpm gen`,
+`pnpm gen:check` and `pnpm validate:repo` pass on the merged tree; affected-suite/targeted tests
+pass and CI validate → gate → publish runs without skip markers.

@@ -973,6 +973,7 @@ export function validateBatchCoverage(input) {
  */
 export async function integrateRootCandidate(input) {
     const runGit = input.runGit ?? defaultGit;
+    const aborted = () => input.signal?.aborted === true;
     const fail = (code, reason, returnedToLead, extra = {}) => ({
         ok: false,
         code,
@@ -1101,14 +1102,14 @@ export async function integrateRootCandidate(input) {
             return fail('STALE_HEADS', 'the candidate branch or target base moved before authorization; re-evaluate the new exact heads', false);
         }
         const expectedTargetRef = `refs/heads/${input.base.replace(/^refs\/heads\//u, '')}`;
-        const readTargetSymbolic = async () => {
+        const readTargetSymbolic = async (signal = input.signal) => {
             try {
-                return (await runGit(['symbolic-ref', '-q', 'HEAD'], input.targetWorkspace, input.signal))
+                return (await runGit(['symbolic-ref', '-q', 'HEAD'], input.targetWorkspace, signal))
                     .toString('utf8')
                     .trim();
             }
             catch (error) {
-                if (input.signal?.aborted === true)
+                if (signal?.aborted === true)
                     throw error;
                 return undefined;
             }
@@ -1118,12 +1119,19 @@ export async function integrateRootCandidate(input) {
         if (targetHead !== baseHead || targetSymbolic !== expectedTargetRef) {
             return fail('TARGET_CHECKOUT_MISMATCH', `the target checkout is not on branch "${input.base}" at the authorized base head; no merge was executed`, false);
         }
+        if (aborted()) {
+            return fail('CANCELLED', 'the integration merge was stopped before authorization; no merge was executed', false, { failedChange: input.change });
+        }
         const authorized = await input.authorize({
             workspace: input.workspace,
             change: input.change,
             branch: input.branch,
             base: input.base,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
+        if (aborted()) {
+            return fail('CANCELLED', 'the integration merge was stopped during authorization; no merge was executed', false, { failedChange: input.change });
+        }
         if (!authorized.ok) {
             return fail('MERGE_AUTHORIZATION_DENIED', authorized.reason ??
                 'the Workflows merge gate refused the exact change workspace, branch and base', true, { failedChange: input.change });
@@ -1140,15 +1148,15 @@ export async function integrateRootCandidate(input) {
         if (finalSymbolic !== expectedTargetRef || finalTargetHead !== baseHead) {
             return fail('TARGET_CHECKOUT_MISMATCH', 'the target checkout branch or head changed during authorization; no merge was executed', false);
         }
-        const readMergeHead = async () => {
+        const readMergeHead = async (signal = input.signal) => {
             try {
-                const raw = (await runGit(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], input.targetWorkspace, input.signal))
+                const raw = (await runGit(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], input.targetWorkspace, signal))
                     .toString('utf8')
                     .trim();
                 return raw === '' ? { readable: true } : { readable: true, head: raw };
             }
             catch (error) {
-                if (input.signal?.aborted === true)
+                if (signal?.aborted === true)
                     throw error;
                 const exitCode = error.exitCode;
                 return exitCode === 1 ? { readable: true } : { readable: false };
@@ -1161,37 +1169,76 @@ export async function integrateRootCandidate(input) {
         if (pendingBefore.head !== undefined) {
             return fail('MERGE_IN_PROGRESS', 'the target worktree already has an unfinished merge; the pre-existing merge was left untouched', false);
         }
+        if (aborted()) {
+            return fail('CANCELLED', 'the integration merge was stopped before the merge; no merge was executed', false, { failedChange: input.change });
+        }
+        // Recovery/inspection after Stop must never reuse the aborted execution
+        // signal, and must inspect the actual Git outcome instead of assuming an
+        // aborted command did not commit.
+        const cleanupSignal = new AbortController().signal;
+        let mergeError;
+        let abortError;
         try {
             await runGit(['merge', '--no-ff', '--no-edit', branchHead], input.targetWorkspace, input.signal);
         }
-        catch {
-            const pendingAfter = await readMergeHead();
+        catch (error) {
+            mergeError = error;
+        }
+        if (mergeError !== undefined) {
+            const pendingAfter = await readMergeHead(cleanupSignal).catch(() => ({
+                readable: false,
+            }));
             // Abort only the merge this attempt started; a pre-existing merge state
             // must never be destroyed by a failed integration.
             if (pendingAfter.readable && pendingAfter.head === branchHead) {
-                await runGit(['merge', '--abort'], input.targetWorkspace, input.signal).catch(() => undefined);
+                try {
+                    await runGit(['merge', '--abort'], input.targetWorkspace, cleanupSignal);
+                }
+                catch (error) {
+                    abortError = error;
+                }
             }
-            return fail('MERGE_CONFLICT', `integrating change "${input.change}" conflicted with the target base; the conflict is returned to its Change Lead for resolution and fresh covering review`, true, { failedChange: input.change });
         }
-        const mergedSymbolic = await readTargetSymbolic();
-        const mergedHead = await resolveCommit(input.targetWorkspace, 'HEAD', runGit, input.signal);
-        if (mergedHead === undefined ||
-            mergedHead === baseHead ||
-            mergedSymbolic !== expectedTargetRef ||
-            (await isAncestor(input.targetWorkspace, branchHead, mergedHead, runGit, input.signal)) !==
-                true ||
-            (await isAncestor(input.targetWorkspace, baseHead, mergedHead, runGit, input.signal)) !==
-                true) {
-            return fail('RESULT_UNVERIFIED', 'the target update could not be verified as containing both the base and the candidate', true, { failedChange: input.change });
+        const mergedSymbolic = await readTargetSymbolic(cleanupSignal).catch(() => undefined);
+        const mergedHead = await resolveCommit(input.targetWorkspace, 'HEAD', runGit, cleanupSignal).catch(() => undefined);
+        const mergedContains = mergedHead === undefined || mergedHead === baseHead
+            ? false
+            : (await isAncestor(input.targetWorkspace, branchHead, mergedHead, runGit, cleanupSignal).catch(() => undefined)) === true &&
+                (await isAncestor(input.targetWorkspace, baseHead, mergedHead, runGit, cleanupSignal).catch(() => undefined)) === true;
+        const mergeInvalid = mergedSymbolic !== expectedTargetRef || !mergedContains || mergedHead === undefined
+            ? 'the target update does not contain both the base and the candidate on the expected branch'
+            : await verifyMergeCommit({
+                workspace: input.targetWorkspace,
+                previousHead: baseHead,
+                baseHead: branchHead,
+                commit: mergedHead,
+            }, runGit, cleanupSignal).catch(() => 'the authorized merge commit could not be verified');
+        const finalPending = await readMergeHead(cleanupSignal).catch(() => ({
+            readable: false,
+        }));
+        if (abortError !== undefined) {
+            return fail('RESULT_UNVERIFIED', `the managed merge abort failed: ${abortError instanceof Error ? abortError.message : String(abortError)}`, true, { failedChange: input.change });
         }
-        const mergeInvalid = await verifyMergeCommit({
-            workspace: input.targetWorkspace,
-            previousHead: baseHead,
-            baseHead: branchHead,
-            commit: mergedHead,
-        }, runGit, input.signal);
-        if (mergeInvalid !== undefined) {
-            return fail('RESULT_UNVERIFIED', `the target update could not be verified as the authorized merge commit: ${mergeInvalid}`, true, { failedChange: input.change });
+        if (!finalPending.readable || finalPending.head !== undefined) {
+            return fail('RESULT_UNVERIFIED', finalPending.readable
+                ? 'an unfinished merge remains in the target worktree; the merge outcome is not verified'
+                : 'the target worktree MERGE_HEAD state is unreadable; the merge outcome is not verified', true, { failedChange: input.change });
+        }
+        if (mergeInvalid !== undefined || mergedHead === undefined) {
+            const confirmedNotCommitted = finalPending.readable &&
+                finalPending.head === undefined &&
+                mergedHead === baseHead &&
+                mergedSymbolic === expectedTargetRef;
+            if (!confirmedNotCommitted) {
+                return fail('RESULT_UNVERIFIED', `the merge outcome could not be verified after stop/error (original HEAD and MERGE_HEAD could not be confirmed): ${mergeInvalid ?? 'missing merged head'}`, true, { failedChange: input.change });
+            }
+            if (aborted()) {
+                return fail('CANCELLED', 'the integration merge was stopped; the merge did not commit', false, { failedChange: input.change });
+            }
+            if (mergeError !== undefined) {
+                return fail('MERGE_CONFLICT', `integrating change "${input.change}" conflicted with the target base; the conflict is returned to its Change Lead for resolution and fresh covering review`, true, { failedChange: input.change });
+            }
+            return fail('RESULT_UNVERIFIED', `the target update could not be verified as the authorized merge commit: ${mergeInvalid ?? 'missing merged head'}`, true, { failedChange: input.change });
         }
         return {
             ok: true,

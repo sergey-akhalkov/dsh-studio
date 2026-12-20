@@ -36,7 +36,7 @@ export function renderActiveRunsContext(runs) {
     return lines.join('\n');
 }
 /** Register the dynamic context when the host's system-prompt service exists. */
-export function registerActiveRunsContext(ctx, activeRuns) {
+export function registerActiveRunsContext(ctx, activeRuns, preparedText) {
     const target = ctx.systemPrompt;
     const register = target?.context;
     if (target === undefined || typeof register !== 'function')
@@ -46,7 +46,7 @@ export function registerActiveRunsContext(ctx, activeRuns) {
         order: 500,
         required: false,
         interpolate: false,
-        text: (context) => renderActiveRunsContext(activeRuns(context)),
+        text: (context) => preparedText?.(context) ?? renderActiveRunsContext(activeRuns(context)),
     };
     // Keep the service receiver: the real method reads its private layer state.
     const add = () => register.call(target, contribution);

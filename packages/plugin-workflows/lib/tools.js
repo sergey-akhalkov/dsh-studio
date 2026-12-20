@@ -43,6 +43,7 @@ export function parseWorkflowsToolArgs(value) {
     const args = objectArgs(value);
     const allowed = new Set([
         'action',
+        'requestId',
         'all',
         'definitionId',
         'runId',
@@ -103,6 +104,7 @@ export function parseWorkflowsToolArgs(value) {
         status = args.status;
     }
     const definitionId = text('definitionId');
+    const requestId = text('requestId');
     const runId = text('runId');
     const stepId = text('stepId');
     const change = text('change');
@@ -112,6 +114,14 @@ export function parseWorkflowsToolArgs(value) {
     const executionId = text('executionId');
     const base = text('base');
     const batchId = text('batchId');
+    if (requestId !== undefined) {
+        if (requestId.length > 200 || !/^[A-Za-z0-9][A-Za-z0-9_.:-]*$/u.test(requestId)) {
+            fail('requestId must be a bounded plain identity');
+        }
+        if (action !== 'start' && action !== 'resume' && action !== 'cancel') {
+            fail('requestId is available only to start, resume, and cancel');
+        }
+    }
     if (base !== undefined && (/\s/u.test(base) || base.length > 200)) {
         fail('base must be a single Git ref or commit id');
     }
@@ -213,6 +223,8 @@ export function parseWorkflowsToolArgs(value) {
     if (all === true) {
         if (action !== 'start')
             fail('all is available only to the start action');
+        if (requestId !== undefined)
+            fail('requestId is not available to the batch start form');
         if (definitionId !== undefined ||
             change !== undefined ||
             task !== undefined ||
@@ -271,6 +283,7 @@ export function parseWorkflowsToolArgs(value) {
     }
     return {
         action: action,
+        ...(requestId === undefined ? {} : { requestId }),
         ...(all === undefined ? {} : { all }),
         ...(definitionId === undefined ? {} : { definitionId }),
         ...(runId === undefined ? {} : { runId }),
@@ -466,6 +479,82 @@ async function sessionRun(host, runId, options = {}) {
     }
     return run;
 }
+/** Stable identity of one requested mutation; the same requestId must not describe another. */
+function mutationFingerprint(operation, request) {
+    return JSON.stringify([
+        operation,
+        request.definitionId ?? null,
+        request.runId ?? null,
+        request.change ?? null,
+        request.task ?? null,
+        request.section ?? null,
+    ]);
+}
+function abortReason(signal) {
+    const reason = signal.reason;
+    if (typeof reason === 'string' && reason.trim() !== '')
+        return reason;
+    if (reason instanceof Error && reason.message.trim() !== '')
+        return reason.message;
+    return 'the workflow mutation was cancelled';
+}
+function throwIfAborted(signal) {
+    if (signal?.aborted === true)
+        throw new Error(abortReason(signal));
+}
+function throwIfStopped(host, signal) {
+    throwIfAborted(signal);
+    if (host.mutationStopped?.() === true)
+        throw new Error('the workflow mutation was stopped');
+}
+/** Queue one mutation through the host capability and serialize its immediate receipt. */
+function queueMutation(host, operation, request, admit) {
+    const enqueue = host.enqueueWorkflowsMutation;
+    if (enqueue === undefined)
+        fail('this host cannot queue workflow mutations');
+    if (host.mutationStopped?.() === true) {
+        fail('the workflow mutation was stopped before it was queued');
+    }
+    // Admission starts on a later timer, after this synchronous assignment.
+    let requestId = '';
+    const result = enqueue({
+        scope: { workspace: host.workspace, session: host.session },
+        ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
+        operation,
+        fingerprint: mutationFingerprint(operation, request),
+        admit: async (signal) => await admit(signal, requestId),
+    });
+    if (!result.ok)
+        fail(result.message);
+    requestId = result.receipt.requestId;
+    return JSON.stringify(result.receipt);
+}
+/** The admission half of a start: bounded run-limit check, user confirmation, durable start. */
+async function admitStartRun(host, definition, at, selection, signal, requestId) {
+    throwIfStopped(host, signal);
+    const maxRuns = host.maxRuns ?? 20;
+    // A review start is bounded by the plan, not by the run history, so it
+    // reads no store listing for the generic limit.
+    if (definition.settings.gate !== 'review') {
+        const runs = await host.listRuns();
+        throwIfStopped(host, signal);
+        if (liveSlotCount(runs) >= maxRuns) {
+            fail(`the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`);
+        }
+    }
+    throwIfStopped(host, signal);
+    if (definition.settings.risk === 'high' && !(await confirmHighRisk(host, definition.name))) {
+        fail(`the high-risk start of "${definition.id}" needs a direct user yes; nothing started`);
+    }
+    throwIfStopped(host, signal);
+    if (signal === undefined && requestId === undefined) {
+        return await host.startRun(definition, at, selection);
+    }
+    return await host.startRun(definition, at, selection, {
+        ...(signal === undefined ? {} : { signal }),
+        ...(requestId === undefined ? {} : { requestId }),
+    });
+}
 /** Execute one tool action. */
 export async function executeWorkflowsTool(value, host, requestedAt) {
     let request;
@@ -501,18 +590,6 @@ export async function executeWorkflowsTool(value, host, requestedAt) {
             if (!definition.settings.allowModelStart) {
                 fail(`definition "${definition.id}" refuses a model start; the user must run /workflows run ${definition.id}`);
             }
-            const maxRuns = host.maxRuns ?? 20;
-            // A review start is bounded by the plan, not by the run history, so it
-            // reads no store listing for the generic limit.
-            if (definition.settings.gate !== 'review') {
-                const runs = await host.listRuns();
-                if (liveSlotCount(runs) >= maxRuns) {
-                    fail(`the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`);
-                }
-            }
-            if (definition.settings.risk === 'high' && !(await confirmHighRisk(host, definition.name))) {
-                fail(`the high-risk start of "${definition.id}" needs a direct user yes; nothing started`);
-            }
             const selection = request.change === undefined && request.task === undefined && request.section === undefined
                 ? undefined
                 : {
@@ -520,15 +597,75 @@ export async function executeWorkflowsTool(value, host, requestedAt) {
                     ...(request.task === undefined ? {} : { task: request.task }),
                     ...(request.section === undefined ? {} : { section: request.section }),
                 };
-            const started = await host.startRun(definition, at, selection);
+            if (host.enqueueWorkflowsMutation !== undefined) {
+                return queueMutation(host, 'start', request, async (signal, requestId) => {
+                    const started = await admitStartRun(host, definition, at, selection, signal, requestId);
+                    const failedStep = started.run.steps.find((step) => step.state === 'failed');
+                    if (failedStep !== undefined || started.run.status === 'failed') {
+                        return {
+                            status: 'failed',
+                            reason: failedStep?.reason ??
+                                started.run.reason ??
+                                `run ${started.run.id} failed before its reviewer started`,
+                        };
+                    }
+                    if (started.run.status === 'cancelled') {
+                        return {
+                            status: 'cancelled',
+                            reason: started.run.reason ??
+                                `run ${started.run.id} was cancelled before its receipt was published`,
+                        };
+                    }
+                    if (started.run.status === 'interrupted') {
+                        return {
+                            status: 'failed',
+                            reason: started.run.reason ??
+                                `run ${started.run.id} was interrupted before its receipt was published`,
+                        };
+                    }
+                    return {
+                        status: 'accepted',
+                        runId: started.run.id,
+                        stepId: started.firstStep,
+                        phase: 'admitted',
+                    };
+                });
+            }
+            const started = await admitStartRun(host, definition, at, selection);
             return `run ${started.run.id} started at step "${started.firstStep}"`;
         }
         case 'resume': {
             if (request.runId === undefined)
                 fail('resume needs a runId');
-            await sessionRun(host, request.runId);
-            const resumed = await host.resumeRun(request.runId, at);
-            return `run ${request.runId} resumed at step "${resumed.stepId}"`;
+            const runId = request.runId;
+            if (host.enqueueWorkflowsMutation !== undefined) {
+                return queueMutation(host, 'resume', request, async (signal, requestId) => {
+                    throwIfStopped(host, signal);
+                    await sessionRun(host, runId);
+                    throwIfStopped(host, signal);
+                    const resumed = await host.resumeRun(runId, at, { signal, requestId });
+                    if (resumed.run.status === 'failed') {
+                        return {
+                            status: 'failed',
+                            reason: resumed.run.steps.find((step) => step.state === 'failed')?.reason ??
+                                resumed.run.reason ??
+                                `run ${runId} failed before its resume was admitted`,
+                        };
+                    }
+                    if (resumed.run.status === 'cancelled') {
+                        return {
+                            status: 'cancelled',
+                            reason: resumed.run.steps.find((step) => step.state === 'failed')?.reason ??
+                                resumed.run.reason ??
+                                `run ${runId} was cancelled before its resume was admitted`,
+                        };
+                    }
+                    return { status: 'accepted', runId, stepId: resumed.stepId, phase: 'admitted' };
+                });
+            }
+            await sessionRun(host, runId);
+            const resumed = await host.resumeRun(runId, at);
+            return `run ${runId} resumed at step "${resumed.stepId}"`;
         }
         case 'status': {
             if (request.runId === undefined)
@@ -682,9 +819,27 @@ export async function executeWorkflowsTool(value, host, requestedAt) {
         case 'cancel': {
             if (request.runId === undefined)
                 fail('cancel needs a runId');
-            await sessionRun(host, request.runId, { allowDeadOwner: true });
-            await host.cancelRun(request.runId, at);
-            return `run ${request.runId} cancelled`;
+            const runId = request.runId;
+            if (host.enqueueWorkflowsMutation !== undefined) {
+                return queueMutation(host, 'cancel', request, async (signal, requestId) => {
+                    throwIfStopped(host, signal);
+                    await sessionRun(host, runId, { allowDeadOwner: true });
+                    throwIfStopped(host, signal);
+                    const cancelledRun = await host.cancelRun(runId, at, { signal, requestId });
+                    if (cancelledRun.status === 'failed') {
+                        return {
+                            status: 'failed',
+                            reason: cancelledRun.steps.find((step) => step.state === 'failed')?.reason ??
+                                cancelledRun.reason ??
+                                `run ${runId} could not be cancelled`,
+                        };
+                    }
+                    return { status: 'accepted', runId: cancelledRun.id, phase: 'cancelled' };
+                });
+            }
+            await sessionRun(host, runId, { allowDeadOwner: true });
+            await host.cancelRun(runId, at);
+            return `run ${runId} cancelled`;
         }
         case 'execution_begin':
         case 'execution_status':

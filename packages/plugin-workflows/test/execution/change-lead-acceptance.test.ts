@@ -449,18 +449,39 @@ function fakeHost(workspace: string) {
   }
   const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
     const list = [...(listeners.get(name) ?? [])].reverse()
-    if (name === 'tools/pre-execute' || name === 'tools/execute') {
-      const [payload, finalNext] = args
-      let next: () => unknown = () => (finalNext as () => unknown)()
-      for (const listener of list) {
-        const following = next
-        next = () => listener(payload, following)
+    const dispatch = async (): Promise<unknown> => {
+      if (name === 'tools/pre-execute' || name === 'tools/execute') {
+        const [payload, finalNext] = args
+        let next: () => unknown = () => (finalNext as () => unknown)()
+        for (const listener of list) {
+          const following = next
+          next = () => listener(payload, following)
+        }
+        return await next()
       }
-      return await next()
+      let result: unknown
+      for (const listener of list) result = await listener(...args)
+      return result
     }
-    let result: unknown
-    for (const listener of list) result = await listener(...args)
-    return result
+    let outcome: unknown
+    for (let attempt = 0; attempt < 1000; attempt += 1) {
+      outcome = await dispatch()
+      const reason =
+        typeof outcome === 'object' && outcome !== null && 'reason' in outcome
+          ? String((outcome as { reason?: unknown }).reason ?? '')
+          : typeof outcome === 'string'
+            ? outcome
+            : JSON.stringify(outcome ?? '')
+      if (
+        !reason.includes('workflows state is being prepared') &&
+        !reason.includes('run history could not be read completely') &&
+        !reason.includes('being prepared; retry the call')
+      ) {
+        return outcome
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    return outcome
   }
   const shellNext = async () => {
     toolCalls.push({ name: 'executed' })

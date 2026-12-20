@@ -29,11 +29,60 @@ export declare function repositoryRootStrict(cwd: string, runGit: GitRunner, sig
  * observations.
  */
 export declare function implementationFingerprint(cwd: string, runGit: GitRunner, signal?: AbortSignal): Promise<string | undefined>;
+/** Verified content entries a caller already indexed, keyed by repository-relative path. */
+export type WorktreeDigestPreloadedValue = string | {
+    /** SHA-256 hex of the current bytes. */
+    readonly sha256?: string;
+    /** Current bytes, when the caller already holds them. */
+    readonly content?: Buffer;
+};
+export interface WorktreeDigestOptions {
+    /** Preloaded `git status --porcelain=v1 -z --untracked-files=all` output. */
+    readonly preloadedStatus?: Buffer | string;
+    /** Verified content entries from an indexed manifest; avoids re-reading those paths. */
+    readonly preloadedEntries?: ReadonlyMap<string, WorktreeDigestPreloadedValue>;
+    /** Bypass a warm cache entry and recompute the canonical digest. */
+    readonly refresh?: boolean;
+}
+export interface WorktreeDigestMetrics {
+    /** Files read or hashed by a full scan/recompute. */
+    readonly filesScanned: number;
+    /** Bytes passed through SHA-256 for content digests/canonical hashing. */
+    readonly bytesHashed: number;
+    /** Warm cache entries validated and reused. */
+    readonly cacheHits: number;
+    readonly cacheMisses: number;
+    readonly fullRecomputes: number;
+    /** Files whose content was re-read to verify a warm cache entry. */
+    readonly filesVerified: number;
+    readonly bytesVerified: number;
+    readonly statusCalls: number;
+    readonly singleFlightJoins: number;
+    readonly cacheEntries: number;
+    readonly cachedContentBytes: number;
+}
+/** Cumulative in-process counters for the incremental worktree digest cache. */
+export declare function worktreeDigestMetrics(): WorktreeDigestMetrics;
+/** Reset cumulative counters without discarding verified entries. */
+export declare function resetWorktreeDigestMetrics(): void;
+/** Drop every verified digest entry, or those under one worktree path. */
+export declare function clearWorktreeDigestCache(worktree?: string): void;
+/**
+ * Explicit invalidation hook for tool writes/notifications. With paths, only a
+ * worktree entry that actually covers one of them is dropped; the next digest
+ * still verifies every remaining file and directory on disk.
+ */
+export declare function invalidateWorktreeDigest(worktree: string, paths?: readonly string[]): void;
 /**
  * The worktree content digest: tracked diffs plus untracked files, ignoring the
  * engine's own `.dsh` and `.tmp` state. Undefined when git cannot read the tree.
+ *
+ * Concurrent callers share one single-flight computation per worktree. Warm
+ * calls re-verify every cached file's content and directory listing instead of
+ * trusting stat data, then reuse the canonical digest without another full
+ * `git status`/`git diff` walk.
  */
-export declare function worktreeDigest(cwd: string, runGit: GitRunner, signal?: AbortSignal): Promise<string | undefined>;
+export declare function worktreeDigest(cwd: string, runGit: GitRunner, signal?: AbortSignal, options?: WorktreeDigestOptions): Promise<string | undefined>;
 /** A commit id in either the SHA-1 or the SHA-256 object format. */
 export declare const COMMIT_ID: RegExp;
 /** One commit's identity: its parent ids and its tree id. */
