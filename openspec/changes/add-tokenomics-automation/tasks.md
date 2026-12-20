@@ -280,7 +280,7 @@ owns shared Host registration, package delivery, and generated output.
       and `VITEST_MAX_WORKERS` unset. Verify typecheck, lint, build, and the complete test suite pass.
       Recheck generated output against the pinned revision and return any timing regression to its
       affected suite.
-- [ ] 5.13 Compare the complete `backlog-automation` delta with the parent change and any intervening
+- [x] 5.13 Compare the complete `backlog-automation` delta with the parent change and any intervening
       accepted registry, discovery, and publisher requirements. Reconcile performance tuning,
       dependency automation, and other overlapping changes without losing existing scenarios. Verify
       that synchronization remains ordered after the parent capability and that no release request,
