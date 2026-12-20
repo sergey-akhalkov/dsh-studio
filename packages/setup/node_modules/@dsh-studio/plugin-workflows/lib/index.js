@@ -11965,7 +11965,7 @@ export function apply(ctx, config = {}, observers) {
             },
         });
     };
-    const evaluatePreExecuteRules = async (exec, next) => {
+    const evaluatePreExecuteRules = async (exec, next, scheduledTurn) => {
         try {
             const agent = exec.agent;
             if (agent === undefined)
@@ -11978,7 +11978,7 @@ export function apply(ctx, config = {}, observers) {
             // Capture the originating turn before any await: a later turn's
             // cancellation state must not decide this start. A reload clears the
             // maps, so a signal-less call binds the journaled open turn below.
-            let entryTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
+            let entryTurn = scheduledTurn ?? turns.get(sessionId) ?? recoveredTurns.get(sessionId);
             const cancelled = () => exec.signal?.aborted === true ||
                 sessionGeneration(sessionId) !== sessionGenerationAtEntry ||
                 turnCancelled(sessionId, entryTurn);
@@ -13042,6 +13042,12 @@ export function apply(ctx, config = {}, observers) {
         if (preExecutePreparing.has(operationKey) || pluginDisposed)
             return;
         preExecutePreparing.add(operationKey);
+        const scheduledTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
+        const callStillLive = () => !pluginDisposed &&
+            sessionGeneration(sessionId) === requestedGeneration &&
+            (scheduledTurn === undefined ||
+                (turns.get(sessionId) ?? recoveredTurns.get(sessionId)) === scheduledTurn) &&
+            !turnCancelled(sessionId, scheduledTurn);
         backgroundTask(workspace, 'pre-execute', async () => {
             try {
                 await ensureAuth().catch(() => undefined);
@@ -13050,10 +13056,10 @@ export function apply(ctx, config = {}, observers) {
                     .catch(() => undefined);
                 await loadDefinitions(workspace);
                 await recoverIfNeeded(workspace).catch(() => undefined);
-                if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration)
+                if (!callStillLive())
                     return;
                 for (let attempt = 0; attempt < 3000; attempt += 1) {
-                    if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration)
+                    if (!callStillLive())
                         return;
                     if (!observationsPending(workspace, sessionId)) {
                         break;
@@ -13070,7 +13076,9 @@ export function apply(ctx, config = {}, observers) {
                     if (protectedInputs && inputDigest === undefined)
                         return;
                     for (let retry = 0; retry < 20; retry += 1) {
-                        result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }));
+                        if (!callStillLive())
+                            return;
+                        result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }), scheduledTurn);
                         const deniedReason = isRecord(result) && result.kind === 'deny' && typeof result.reason === 'string'
                             ? result.reason
                             : '';
@@ -13078,11 +13086,11 @@ export function apply(ctx, config = {}, observers) {
                             deniedReason.includes('run history changed while it was being verified');
                         if (!transientHistory)
                             break;
-                        if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration)
+                        if (!callStillLive())
                             return;
                         await new Promise((resolve) => setTimeout(resolve, 25));
                     }
-                    if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration)
+                    if (!callStillLive())
                         return;
                     if (preExecuteStateRevision(workspace, sessionId) !== revision)
                         return;
