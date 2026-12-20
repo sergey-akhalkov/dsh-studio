@@ -1,11 +1,13 @@
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { join, relative } from 'node:path'
+import { parseMutationReceipt } from '../shared/mutation-status.js'
 import { type Definition, loadShippedDefinitions } from './definitions.js'
 import { MAX_REVIEW_RECORD_BYTES } from './evidence.js'
 import { type ExecutionProjection, unavailableExecutionProjection } from './execution/projection.js'
 import { isInside } from './fs-change.js'
 import type { WorkflowHealth } from './health.js'
 import type { Journal, TriggerEvaluationRecord } from './journal.js'
+import type { WorkflowsMutationReceipt, WorkflowsMutationScope } from './mutation-receipts.js'
 import { type PhaseSpan, sanitizePhaseSpans } from './phases.js'
 import { type AuthenticatedRunLookup, type RunView, sessionRuns } from './projection.js'
 import type { WorkflowReceipt } from './receipts.js'
@@ -37,6 +39,7 @@ export const EVIDENCE_ROUTE = '/api/workflows/evidence'
 export const DEFINITIONS_ROUTE = '/api/workflows/definitions'
 export const TEMPLATES_ROUTE = '/api/workflows/templates'
 export const RECEIPTS_ROUTE = '/api/workflows/receipts'
+export const MUTATION_RECEIPTS_ROUTE = '/api/workflows/mutation-receipts'
 export const LIVE_REVIEWS_ROUTE = '/api/workflows/reviews/live'
 /** POST a live run id to stop that review; the workspace's run is fenced. */
 export const REVIEW_CANCEL_ROUTE = '/api/workflows/reviews/cancel'
@@ -50,6 +53,9 @@ export const MAX_LIMIT = 200
 export const MAX_PHASE_STEPS = 5
 /** Most session ids one live-reviews request may name. */
 export const MAX_LIVE_SESSIONS = 100
+/** Longest mutation request identity the receipt queue accepts. */
+const MAX_MUTATION_REQUEST_ID_LENGTH = 200
+const MUTATION_REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/u
 /** Every method the carrier must dispatch so a non-GET reaches the 405 guard. */
 export const ROUTE_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const
 
@@ -103,6 +109,11 @@ export interface WorkflowApiServices {
   >
   /** The authenticated receipts of one workspace. */
   readonly receiptsFor?: (workspace: string) => Promise<readonly WorkflowReceipt[]>
+  /** Latest in-memory receipt of one live workspace/session mutation request. */
+  readonly mutationReceiptFor?: (
+    scope: WorkflowsMutationScope,
+    requestId: string,
+  ) => WorkflowsMutationReceipt | undefined
   /** Host-owned read-only authenticated run lookup; the key never leaves the Host. */
   readonly readAuthenticatedRun?: AuthenticatedRunLookup
   /** The live/waiting reviews and the settled tail of one workspace. */
@@ -687,6 +698,40 @@ export function createWorkflowRoutes(services: WorkflowApiServices): FetchRoute[
           issuedAt: receipt.issuedAt,
         })),
       })
+    }),
+    route(MUTATION_RECEIPTS_ROUTE, async (request) => {
+      const resolved = resolveSession(services, request)
+      if ('response' in resolved) return resolved.response
+      const url = new URL(request.url)
+      const workspace = url.searchParams.get('workspace')
+      // The workspace always comes from the live session; a supplied value may
+      // only confirm it, never select another workspace.
+      if (workspace !== null && workspace !== '' && workspace !== resolved.workspace) {
+        return json(400, { error: 'the workspace does not match the session workspace' })
+      }
+      const requestId = url.searchParams.get('requestId')
+      if (
+        requestId === null ||
+        requestId.length === 0 ||
+        requestId.length > MAX_MUTATION_REQUEST_ID_LENGTH ||
+        !MUTATION_REQUEST_ID_PATTERN.test(requestId)
+      ) {
+        return json(400, { error: 'a bounded requestId is required' })
+      }
+      const receipt = services.mutationReceiptFor?.(
+        { workspace: resolved.workspace, session: resolved.session },
+        requestId,
+      )
+      if (receipt === undefined) {
+        return json(404, { error: 'the mutation receipt is not known in this session' })
+      }
+      // The route is the trust boundary: only truthful, consistent receipt fields
+      // leave the host, redacted and bounded at the boundary.
+      const safe = parseMutationReceipt(redactValue(receipt))
+      if (safe === undefined) {
+        return json(500, { error: 'the mutation receipt is malformed' })
+      }
+      return json(200, { session: resolved.session, receipt: safe })
     }),
     route(PHASES_ROUTE, async (request) => {
       const resolved = resolveSession(services, request)

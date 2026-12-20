@@ -19299,6 +19299,7 @@ export function apply(
       const auth = storedAuth
       return auth === undefined ? [] : listReceipts(workspace, auth)
     },
+    mutationReceiptFor: (scope, requestId) => mutationQueue.receipt(scope, requestId),
     readAuthenticatedRun: authenticatedRunLookup,
     executionStatusFor: (workspace) => executionService.projection(workspace),
     reviewFeedFor: (workspace, sessions, authenticatedRun) =>
