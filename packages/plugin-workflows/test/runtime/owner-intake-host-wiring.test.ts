@@ -517,7 +517,7 @@ describe('owner-intake host wiring', () => {
       { [eventId]: ownerInput(workspace) },
     )
     const host = createHost(workspace)
-    apply(host)
+    apply(host, { continuousExecution: { enabled: true } })
     const execution = (host.ctx.get as (name: string) => unknown)('workflowsExecution') as {
       recordOwnerEvent: (input: unknown) => Promise<unknown>
     }

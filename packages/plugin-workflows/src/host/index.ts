@@ -388,11 +388,17 @@ import {
 import type { HandlerSpan } from './runtime/contracts.js'
 import type { HostRuntimeBridge } from './runtime/host-bridge.js'
 import {
+  OwnershipTrackingOwnerIntakeFileStorage,
+  ownerIntakeReadOnlyDecision,
+  type ReadOnlyOwnerIntakeState,
+  readOwnerIntakeStateReadOnly,
+} from './runtime/integration-owner-intake.js'
+import {
   type OwnerIntakeGateDecision,
   OwnerIntakeRetry,
   UNSUPPORTED_OWNER_TEXT_MESSAGE,
 } from './runtime/owner-intake.js'
-import { OwnerIntakeFileStorage, ownerIntakeStateFile } from './runtime/owner-intake-storage.js'
+import { ownerIntakeStateFile } from './runtime/owner-intake-storage.js'
 import { ProjectionStore } from './runtime/projections.js'
 import { HandlerLatencyRecorder, type MeasuredHandler, measuredCallback } from './runtime/spans.js'
 import {
@@ -3048,7 +3054,7 @@ export function apply(
   type OwnerEventInput = Parameters<typeof executionService.recordOwnerEvent>[0]
   interface OwnerIntakeHandle {
     readonly intake: OwnerIntakeRetry
-    readonly storage: OwnerIntakeFileStorage
+    readonly storage: OwnershipTrackingOwnerIntakeFileStorage
   }
   /** One durable owner-intake queue per canonical workspace, created on first observation. */
   const ownerIntakes = new Map<string, OwnerIntakeHandle>()
@@ -3073,7 +3079,7 @@ export function apply(
     const key = ownerIntakeKey(workspace)
     const existing = ownerIntakes.get(key)
     if (existing !== undefined) return existing
-    const storage = new OwnerIntakeFileStorage({
+    const storage = new OwnershipTrackingOwnerIntakeFileStorage({
       workspaceId: key,
       file: ownerIntakeStateFile(workspace),
       key: async () => {
@@ -3095,9 +3101,21 @@ export function apply(
           }
         }
         try {
+          // A disabled or disposed execution service ignores the event without
+          // applying it; settling would forget the owner obligation, so keep the
+          // durable entry pending until a later attempt can actually handle it.
+          if (!executionService.enabled) {
+            return { status: 'retry', reason: 'continuous execution is disabled' }
+          }
           const result: unknown = await executionService.recordOwnerEvent(input)
+          if (pluginDisposed) {
+            return { status: 'retry', reason: 'the execution service is disposed' }
+          }
           if (isRecord(result)) {
-            if (result.status === 'ignored' && result.retryable === true) {
+            if (
+              result.status === 'ignored' &&
+              (result.retryable === true || !executionService.enabled)
+            ) {
               return {
                 status: 'retry',
                 reason:
@@ -3136,6 +3154,49 @@ export function apply(
     void intake.start().catch(() => undefined)
     return handle
   }
+  const ownerIntakeReadOnlyStates = new Map<
+    string,
+    { readonly state: ReadOnlyOwnerIntakeState; readonly readAt: number }
+  >()
+  const ownerIntakeReadOnlyRefreshes = new Map<string, Promise<void>>()
+  /** Refresh the cross-process read-only queue view without taking ownership. */
+  const refreshOwnerIntakeReadOnly = (workspace: string): Promise<void> => {
+    const key = ownerIntakeKey(workspace)
+    const inFlight = ownerIntakeReadOnlyRefreshes.get(key)
+    if (inFlight !== undefined) return inFlight
+    const run = (async () => {
+      let state: ReadOnlyOwnerIntakeState
+      try {
+        const auth = await ensureAuth()
+        state =
+          auth === undefined
+            ? { kind: 'invalid' }
+            : await readOwnerIntakeStateReadOnly(workspace, auth.runtimeJournalKey())
+      } catch {
+        state = { kind: 'invalid' }
+      }
+      ownerIntakeReadOnlyStates.set(key, { state, readAt: Date.now() })
+    })().finally(() => {
+      ownerIntakeReadOnlyRefreshes.delete(key)
+    })
+    ownerIntakeReadOnlyRefreshes.set(key, run)
+    return run
+  }
+  const ownerIntakeDecisionFor = (
+    workspace: string,
+    handle: OwnerIntakeHandle,
+    sessionId: string,
+  ): OwnerIntakeGateDecision => {
+    const local = handle.intake.checkProtected(sessionId)
+    if (local.allowed || local.reason !== 'owner_intake_unavailable') return local
+    if (!handle.storage.ownershipBusy) return local
+    const key = ownerIntakeKey(workspace)
+    const snapshot = ownerIntakeReadOnlyStates.get(key)
+    if (snapshot === undefined || Date.now() - snapshot.readAt > 1_000) {
+      void refreshOwnerIntakeReadOnly(workspace).catch(() => undefined)
+    }
+    return snapshot === undefined ? local : ownerIntakeReadOnlyDecision(snapshot.state, sessionId)
+  }
   const ownerIntakeRefusal = (
     decision: Extract<OwnerIntakeGateDecision, { allowed: false }>,
     operation: string,
@@ -3162,7 +3223,7 @@ export function apply(
         readonly reason: string
       }
     | undefined => {
-    const decision = ownerIntakeFor(workspace).intake.checkProtected(sessionId)
+    const decision = ownerIntakeDecisionFor(workspace, ownerIntakeFor(workspace), sessionId)
     return decision.allowed
       ? undefined
       : { decision, reason: ownerIntakeRefusal(decision, operation) }
@@ -3175,7 +3236,7 @@ export function apply(
   const ownerIntakeRevision = (workspace: string, sessionId: string): string => {
     const handle = ownerIntakes.get(ownerIntakeKey(workspace))
     if (handle === undefined) return 'absent'
-    const decision = handle.intake.checkProtected(sessionId)
+    const decision = ownerIntakeDecisionFor(workspace, handle, sessionId)
     if (decision.allowed) return 'allow'
     const digest = createHash('sha256')
       .update(decision.eventIds.join('\u0000'))
@@ -15987,13 +16048,23 @@ export function apply(
       // this listener; settle it so a run created by this stop is advanced now.
       await ensureAuth()
       const auth = storedAuth
-      void ownerIntakeFor(workspace)
-        .intake.start()
-        .catch(() => undefined)
+      const ownerIntakeHandle = ownerIntakeFor(workspace)
+      void ownerIntakeHandle.intake.start().catch(() => undefined)
+      if (ownerIntakeHandle.storage.ownershipBusy) {
+        void refreshOwnerIntakeReadOnly(workspace).catch(() => undefined)
+      }
       if (stopped()) return
       const intakeRefusal = ownerIntakeCheck(workspace, liveSessionId, 'close')
       if (intakeRefusal !== undefined) {
-        steer(intakeRefusal)
+        // Bound repeated owner-intake close messages per turn like every other
+        // close refusal; the protected gates stay fail-closed meanwhile.
+        const bound =
+          definitionsRegistry.installed('task-review')?.definition.settings.maxBlocks ?? 3
+        const delivery = reviewDeliveryFor(reviewRefusals, liveSessionId, payload.turn, bound)
+        if (delivery.remaining() > 0) {
+          steer(intakeRefusal)
+          delivery.spend()
+        }
         return
       }
       if (auth === undefined) {

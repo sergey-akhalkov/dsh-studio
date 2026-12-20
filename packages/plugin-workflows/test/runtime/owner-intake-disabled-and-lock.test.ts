@@ -1,0 +1,438 @@
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { HostAuth } from '../../src/host/host-auth.ts'
+import { apply as applyHost } from '../../src/host/index.ts'
+import { workspaceStoreKey } from '../../src/host/runs.ts'
+import type { StoredOwnerIntakeRecord } from '../../src/host/runtime/owner-intake.ts'
+import {
+  OwnerIntakeFileStorage,
+  ownerIntakeStateFile,
+} from '../../src/host/runtime/owner-intake-storage.ts'
+
+const KEY = 'a'.repeat(64)
+const OWNER_INTAKE_KEY = HostAuth.fromKey(Buffer.from(KEY, 'hex')).runtimeJournalKey()
+const cleanups: Array<() => void | Promise<void>> = []
+const tempDirectories: string[] = []
+
+afterEach(async () => {
+  delete process.env.DSH_WORKFLOWS_HOST_KEY
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  for (const directory of tempDirectories.splice(0)) {
+    await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }).catch(
+      () => undefined,
+    )
+  }
+})
+
+async function tempDirectory(): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), 'workflows-owner-intake-lock-'))
+  tempDirectories.push(directory)
+  return directory
+}
+
+async function gitWorkspace(): Promise<string> {
+  const workspace = await tempDirectory()
+  const git = (...args: string[]): void => {
+    execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
+  }
+  git('init', '-b', 'main')
+  git('config', 'core.autocrlf', 'false')
+  git('config', 'user.name', 'owner-intake-test')
+  git('config', 'user.email', 'owner-intake@example.test')
+  await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+  await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+  await writeFile(
+    join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+    '- [ ] 1.1 Task\n',
+    'utf8',
+  )
+  git('add', '-A')
+  git('commit', '-m', 'init')
+  return workspace
+}
+
+function storageFor(workspace: string): OwnerIntakeFileStorage {
+  return new OwnerIntakeFileStorage({
+    workspaceId: workspaceStoreKey(workspace),
+    file: ownerIntakeStateFile(workspace),
+    key: () => OWNER_INTAKE_KEY,
+  })
+}
+
+async function seedRecords(
+  workspace: string,
+  records: readonly StoredOwnerIntakeRecord[],
+  payloads: Readonly<Record<string, unknown>> = {},
+): Promise<void> {
+  const storage = storageFor(workspace)
+  for (const [eventId, payload] of Object.entries(payloads)) storage.remember(eventId, payload)
+  await storage.save(records)
+  await storage.release()
+}
+
+function ownerInput(workspace: string, eventId = 'user:7'): Record<string, unknown> {
+  return {
+    eventId,
+    sourceKind: 'direct_owner_event',
+    rootSessionId: 'session-1',
+    originTurn: 1,
+    workspaceId: workspace,
+    repositoryId: workspace,
+    text: 'Finish the authorized change.',
+  }
+}
+
+async function waitUntil(
+  check: () => boolean | Promise<boolean>,
+  timeoutMs = 10_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await check()) return
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  throw new Error('condition did not settle in time')
+}
+
+type Listener = (...args: unknown[]) => unknown
+
+interface TestAgent {
+  readonly id: string
+  readonly session: Record<string, unknown>
+  readonly ctx: { readonly on: () => () => void }
+  readonly steer: (message: unknown) => void
+  readonly inbox: { readonly remove: (id: unknown) => boolean }
+  readonly inject: () => void
+}
+
+interface TestHost {
+  readonly ctx: Record<string, unknown>
+  readonly agent: TestAgent
+  readonly other: TestAgent
+  readonly steers: Array<{ readonly agentId: string; readonly text: string }>
+  emit(name: string, ...args: unknown[]): Promise<unknown>
+  preExecute(
+    agent: TestAgent,
+    callId: string,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<{ readonly result: unknown; readonly nextCalled: boolean }>
+  close(agent: TestAgent, turn: number): Promise<void>
+}
+
+function createHost(workspace: string): TestHost {
+  const listeners = new Map<string, Listener[]>()
+  const provided = new Map<string, unknown>()
+  const disposers: Array<() => unknown> = []
+  const steers: Array<{ readonly agentId: string; readonly text: string }> = []
+  const makeAgent = (id: string): TestAgent => ({
+    id,
+    session: { id, header: { origin: 'root' as const, cwd: workspace } },
+    ctx: { on: () => () => {} },
+    steer: (message: unknown) => {
+      const content = (message as { readonly content?: Array<{ readonly text?: string }> }).content
+      steers.push({
+        agentId: id,
+        text: content?.map((block) => block.text ?? '').join('') ?? '',
+      })
+    },
+    inbox: { remove: () => true },
+    inject: () => {},
+  })
+  const agent = makeAgent('session-1')
+  const other = makeAgent('session-2')
+  const agentById = new Map<string, TestAgent>([
+    [agent.id, agent],
+    [other.id, other],
+  ])
+  const ctx: Record<string, unknown> = {
+    get(name: string): unknown {
+      if (name === 'agents') {
+        return {
+          get: (id: string) => agentById.get(String(id)),
+          list: () => [agent, other],
+        }
+      }
+      if (name === 'workingDirectory') return { get: () => workspace }
+      if (name === 'fs') {
+        return {
+          resolve: async (path: string) => ({ targetKey: path }),
+          watch: async () => async () => {},
+        }
+      }
+      if (name === 'connection') return { fetch: { register: () => () => {} } }
+      if (name === 'tools') return { get: () => undefined, register: () => () => {} }
+      if (name === 'systemPrompt') return { context: () => () => {} }
+      if (name === 'commands') return { register: () => () => {} }
+      if (provided.has(name)) return provided.get(name)
+      return undefined
+    },
+    provide(name: string, value: unknown): void {
+      provided.set(name, value)
+    },
+    on(name: string, listener: Listener): () => void {
+      const list = listeners.get(name) ?? []
+      list.push(listener)
+      listeners.set(name, list)
+      return () => {}
+    },
+    effect(callback: () => () => void): () => void {
+      const cleanup = callback()
+      if (typeof cleanup === 'function') disposers.push(cleanup)
+      return () => {}
+    },
+  }
+  cleanups.push(() => {
+    for (const cleanup of disposers.splice(0).reverse()) {
+      try {
+        cleanup()
+      } catch {
+        // Cleanup failures must not mask the test result.
+      }
+    }
+  })
+  const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
+    const registered = [...(listeners.get(name) ?? [])]
+    if (name === 'tools/pre-execute' || name === 'tools/execute') {
+      const payload = args[0]
+      let next = args[1] as () => unknown
+      for (const listener of [...registered].reverse()) {
+        const following = next
+        next = () => listener(payload, following)
+      }
+      return await next()
+    }
+    let result: unknown
+    for (const listener of registered) result = await listener(...args)
+    return result
+  }
+  return {
+    ctx,
+    agent,
+    other,
+    steers,
+    emit,
+    async preExecute(agent, callId, name, args) {
+      let nextCalled = false
+      const result = await emit(
+        'tools/pre-execute',
+        { agent, callId, name, arguments: args },
+        async () => {
+          nextCalled = true
+          return { kind: 'continue' }
+        },
+      )
+      return { result, nextCalled }
+    },
+    async close(agent, turn) {
+      let last: string[] = []
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const before = steers.length
+        await emit('agent/turn-stopping', { agent, turn, signal: new AbortController().signal })
+        const added = steers.slice(before)
+        last = added.map((entry) => entry.text)
+        const pendingIndex = added.findIndex((entry) =>
+          entry.text.includes('workflows state is being prepared'),
+        )
+        if (pendingIndex === -1) return
+        const target = added[pendingIndex]
+        if (target !== undefined) {
+          const index = steers.lastIndexOf(target)
+          if (index !== -1) steers.splice(index, 1)
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      throw new Error(`close did not settle into a decision: ${JSON.stringify(last)}`)
+    },
+  }
+}
+
+function apply(host: TestHost, config: Record<string, unknown> = {}): void {
+  process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+  applyHost(host.ctx as never, config)
+}
+
+function denialReason(result: unknown): string {
+  if (typeof result !== 'object' || result === null) return ''
+  return String((result as { readonly reason?: unknown }).reason ?? '')
+}
+
+describe('owner intake durability across disabled execution and cross-process locks', () => {
+  it('keeps a saved owner event pending while continuous execution is disabled and applies it after re-enable', async () => {
+    const workspace = await gitWorkspace()
+    const eventId = 'session-1\u0000user:7'
+    await seedRecords(
+      workspace,
+      [
+        {
+          eventId,
+          scopeId: 'session-1',
+          status: 'pending',
+          attempts: 0,
+          nextAttemptAt: 0,
+        },
+      ],
+      { [eventId]: ownerInput(workspace, 'user:7') },
+    )
+    const disabled = createHost(workspace)
+    apply(disabled, {})
+    await waitUntil(async () => {
+      const goal = await disabled.preExecute(disabled.agent, 'goal-disabled', 'update_goal', {
+        action: 'complete',
+      })
+      if (goal.nextCalled) return false
+      const reason = denialReason(goal.result)
+      return reason.includes('still pending') && reason.includes(eventId)
+    })
+    // Wait for at least one settled retry without losing the durable record.
+    let persistedWhileDisabled:
+      | {
+          readonly records: ReadonlyArray<{ readonly eventId: string; readonly attempts: number }>
+          readonly payloads: Record<string, unknown>
+        }
+      | undefined
+    await waitUntil(async () => {
+      const raw = await readFile(ownerIntakeStateFile(workspace), 'utf8').catch(() => '')
+      if (raw === '') return false
+      const parsed = JSON.parse(raw) as {
+        readonly records?: ReadonlyArray<{ readonly eventId?: string; readonly attempts?: number }>
+        readonly payloads?: Record<string, unknown>
+      }
+      const record = parsed.records?.find((entry) => entry.eventId === eventId)
+      if (record === undefined || (record.attempts ?? 0) < 1) return false
+      persistedWhileDisabled = {
+        records: parsed.records as ReadonlyArray<{
+          readonly eventId: string
+          readonly attempts: number
+        }>,
+        payloads: parsed.payloads ?? {},
+      }
+      return true
+    })
+    const raw = await readFile(ownerIntakeStateFile(workspace), 'utf8')
+    const checked = JSON.parse(raw) as {
+      readonly records: ReadonlyArray<{ readonly eventId: string }>
+      readonly payloads: Record<string, unknown>
+    }
+    expect(checked.records.some((record) => record.eventId === eventId)).toBe(true)
+    expect(checked.payloads[eventId]).toBeDefined()
+    expect(persistedWhileDisabled).toBeDefined()
+    // Dispose the disabled host promptly so the retry backoff stays short for reload.
+    for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const persisted = JSON.parse(await readFile(ownerIntakeStateFile(workspace), 'utf8')) as {
+      readonly records: ReadonlyArray<{ readonly eventId: string }>
+      readonly payloads: Record<string, unknown>
+    }
+    expect(persisted.records.some((record) => record.eventId === eventId)).toBe(true)
+    expect(persisted.payloads[eventId]).toBeDefined()
+
+    const enabled = createHost(workspace)
+    apply(enabled, {
+      continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+    })
+    await waitUntil(async () => {
+      const goal = await enabled.preExecute(enabled.agent, 'goal-enabled', 'update_goal', {
+        action: 'complete',
+      })
+      return goal.nextCalled && denialReason(goal.result) === ''
+    })
+    await waitUntil(async () => {
+      const raw = await readFile(ownerIntakeStateFile(workspace), 'utf8').catch(() => '')
+      if (raw === '') return false
+      try {
+        const state = JSON.parse(raw) as {
+          readonly records: readonly unknown[]
+          readonly payloads: Record<string, unknown>
+        }
+        return state.records.length === 0 && Object.keys(state.payloads).length === 0
+      } catch {
+        return false
+      }
+    })
+  })
+
+  it('reflects persisted pending and unresolved records while another live host owns the queue', {
+    timeout: 20_000,
+  }, async () => {
+    const workspace = await gitWorkspace()
+    await seedRecords(workspace, [
+      {
+        eventId: 'evt-pending',
+        scopeId: 'session-1',
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: Date.now() + 600_000,
+      },
+      {
+        eventId: 'evt-unresolved',
+        scopeId: 'session-3',
+        status: 'unresolved',
+        attempts: 1,
+        nextAttemptAt: 0,
+        lastError: 'invalid owner evidence',
+      },
+    ])
+    const liveOwner = storageFor(workspace)
+    await liveOwner.load()
+    cleanups.push(() => liveOwner.release())
+
+    const host = createHost(workspace)
+    apply(host)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    await waitUntil(async () => {
+      const other = await host.preExecute(host.other, 'goal-other', 'update_goal', {
+        action: 'complete',
+      })
+      return other.nextCalled
+    }, 10_000)
+    await waitUntil(async () => {
+      const goal = await host.preExecute(host.agent, 'goal-pending', 'update_goal', {
+        action: 'complete',
+      })
+      const reason = denialReason(goal.result)
+      return !goal.nextCalled && reason.includes('still pending') && reason.includes('evt-pending')
+    }, 3_000)
+    for (let close = 0; close < 6; close += 1) await host.close(host.agent, 1)
+    const closeTexts = host.steers
+      .filter((entry) => entry.agentId === 'session-1')
+      .map((entry) => entry.text)
+    const closeRefusals = closeTexts.filter((text) => text.includes('still pending'))
+    expect(closeRefusals.length).toBeGreaterThan(0)
+    expect(closeRefusals.length).toBeLessThanOrEqual(3)
+    // The protected gate remains fail-closed after the close steering bound.
+    await waitUntil(async () => {
+      const stillBlocked = await host.preExecute(host.agent, 'goal-after-bound', 'update_goal', {
+        action: 'complete',
+      })
+      return !stillBlocked.nextCalled && denialReason(stillBlocked.result).includes('still pending')
+    })
+  })
+
+  it('allows a clean second host to proceed when the live owner queue has no blocking records', async () => {
+    const workspace = await gitWorkspace()
+    await seedRecords(workspace, [])
+    const liveOwner = storageFor(workspace)
+    await liveOwner.load()
+    cleanups.push(() => liveOwner.release())
+    const host = createHost(workspace)
+    apply(host)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    await waitUntil(async () => {
+      const goal = await host.preExecute(host.agent, 'goal-clean', 'update_goal', {
+        action: 'complete',
+      })
+      return goal.nextCalled
+    })
+    await host.close(host.agent, 1)
+    const closeTexts = host.steers
+      .filter((entry) => entry.agentId === 'session-1')
+      .map((entry) => entry.text)
+      .join('\n')
+    expect(closeTexts).not.toContain('owner-intake state is not ready')
+    expect(closeTexts).not.toContain('still pending')
+  })
+})
