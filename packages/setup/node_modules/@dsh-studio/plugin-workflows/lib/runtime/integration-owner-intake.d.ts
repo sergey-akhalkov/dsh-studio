@@ -1,10 +1,15 @@
-import type { OwnerIntakeGateDecision } from './owner-intake.js';
-import { type StoredOwnerIntakeRecord } from './owner-intake.js';
+import { type OwnerIntakeGateDecision, type OwnerIntakeObservation, OwnerIntakeRetry, type OwnerIntakeSubmitResult, type StoredOwnerIntakeRecord } from './owner-intake.js';
 import { OwnerIntakeFileStorage } from './owner-intake-storage.js';
 /** Storage wrapper that remembers whether the queue is owned by another live host. */
 export declare class OwnershipTrackingOwnerIntakeFileStorage extends OwnerIntakeFileStorage {
     ownershipBusy: boolean;
     load(): Promise<readonly StoredOwnerIntakeRecord[]>;
+}
+/** Retry queue that remembers local overflow/unavailable poison outside records(). */
+export declare class ObservedOwnerIntakeRetry extends OwnerIntakeRetry {
+    private globalLocalBlock;
+    get hasGlobalLocalBlock(): boolean;
+    submit(observation: OwnerIntakeObservation): Promise<OwnerIntakeSubmitResult>;
 }
 export type ReadOnlyOwnerIntakeState = {
     readonly kind: 'missing';
@@ -20,5 +25,7 @@ export type ReadOnlyOwnerIntakeState = {
  * that owner persisted so another host can fail closed on the same obligations.
  */
 export declare function readOwnerIntakeStateReadOnly(workspace: string, key: Buffer): Promise<ReadOnlyOwnerIntakeState>;
+/** Immediate authenticated probe used before allowing a protected decision. */
+export declare function readOwnerIntakeStateReadOnlySync(workspace: string, key: Buffer): ReadOnlyOwnerIntakeState;
 /** Gate decision for one session scope from a verified read-only queue snapshot. */
 export declare function ownerIntakeReadOnlyDecision(state: ReadOnlyOwnerIntakeState, scopeId: string): OwnerIntakeGateDecision;

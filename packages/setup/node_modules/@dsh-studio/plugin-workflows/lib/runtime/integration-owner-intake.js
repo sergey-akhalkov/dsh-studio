@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { ownerIntakeWorkspaceKey } from './owner-intake.js';
+import { OwnerIntakeRetry, ownerIntakeWorkspaceKey, } from './owner-intake.js';
 import { OwnerIntakeFileStorage, OwnerIntakeOwnershipBusyError, ownerIntakeStateFile, } from './owner-intake-storage.js';
 const DOMAIN = 'workflows/runtime/owner-intake/v1';
 const VERSION = 1;
@@ -21,6 +22,21 @@ export class OwnershipTrackingOwnerIntakeFileStorage extends OwnerIntakeFileStor
         }
     }
 }
+/** Retry queue that remembers local overflow/unavailable poison outside records(). */
+export class ObservedOwnerIntakeRetry extends OwnerIntakeRetry {
+    globalLocalBlock = false;
+    get hasGlobalLocalBlock() {
+        return this.globalLocalBlock;
+    }
+    async submit(observation) {
+        const result = await super.submit(observation);
+        if (!result.ok &&
+            (result.reason === 'retry_queue_full' || result.reason === 'owner_intake_unavailable')) {
+            this.globalLocalBlock = true;
+        }
+        return result;
+    }
+}
 /**
  * Read and authenticate the durable owner-intake queue without taking queue
  * ownership. A concurrent live owner keeps its lock; this only observes what
@@ -37,6 +53,23 @@ export async function readOwnerIntakeStateReadOnly(workspace, key) {
         const code = error.code;
         return code === 'ENOENT' ? { kind: 'missing' } : { kind: 'invalid' };
     }
+    return parseOwnerIntakeState(content, workspace, key);
+}
+/** Immediate authenticated probe used before allowing a protected decision. */
+export function readOwnerIntakeStateReadOnlySync(workspace, key) {
+    if (!Buffer.isBuffer(key) || key.length < 32)
+        return { kind: 'invalid' };
+    let content;
+    try {
+        content = readFileSync(ownerIntakeStateFile(workspace), 'utf8');
+    }
+    catch (error) {
+        const code = error.code;
+        return code === 'ENOENT' ? { kind: 'missing' } : { kind: 'invalid' };
+    }
+    return parseOwnerIntakeState(content, workspace, key);
+}
+function parseOwnerIntakeState(content, workspace, key) {
     let raw;
     try {
         raw = JSON.parse(content);

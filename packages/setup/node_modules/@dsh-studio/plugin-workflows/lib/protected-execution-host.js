@@ -87,6 +87,30 @@ function copyBinding(binding) {
         operationFingerprint: binding.operationFingerprint,
     });
 }
+function matchesRevocation(binding, match) {
+    if (match === undefined)
+        return true;
+    if (!isRecord(match))
+        return true;
+    for (const field of [
+        'workspace',
+        'session',
+        'turn',
+        'callId',
+        'owner',
+        'head',
+        'inputDigest',
+        'operation',
+        'operationFingerprint',
+    ]) {
+        const expected = match[field];
+        if (expected !== undefined && binding[field] !== expected)
+            return false;
+    }
+    if (match.generation !== undefined && binding.generation !== match.generation)
+        return false;
+    return true;
+}
 function validBinding(value) {
     if (!isRecord(value))
         return false;
@@ -361,6 +385,9 @@ export class ProtectedExecutionHost {
     workerHealth;
     canDefer;
     prepared = new Map();
+    active = new Map();
+    disposed = false;
+    disposedReason = 'protected execution host disposed';
     constructor(options) {
         if (!isRecord(options) ||
             typeof options.readStore !== 'function' ||
@@ -517,10 +544,15 @@ export class ProtectedExecutionHost {
         const updates = context.refUpdates;
         let captured;
         let verified;
+        const active = {
+            binding: context.binding,
+            revokedReason: undefined,
+        };
         const fail = (issue) => {
             captured = issue;
             return { ok: false, status: issue.status, reason: issue.reason };
         };
+        this.active.set(authorizationId, active);
         try {
             return await this.leases.withFence(lease, async (fencedLease) => {
                 const outcome = await this.executor.execute({
@@ -528,23 +560,8 @@ export class ProtectedExecutionHost {
                     binding,
                     revalidate: async (currentBinding) => {
                         try {
-                            const beforeRead = this.safeNow();
-                            if (beforeRead === undefined) {
-                                return fail(deny('revalidation-failed', 'the protected clock is unavailable'));
-                            }
-                            if (fencedLease.ownerId !== currentBinding.owner ||
-                                fencedLease.ownerId !== this.leases.ownerId ||
-                                fencedLease.epoch !== context.leaseEpoch) {
-                                return fail(deny('lease-fenced', 'the protected lease owner or epoch changed'));
-                            }
-                            if (fencedLease.expiresAt <= beforeRead) {
-                                return fail(deny('lease-fenced', 'the protected lease is stale or expired before commit'));
-                            }
-                            if (!this.workerReady()) {
-                                return fail(pending('worker-degraded', 'the workflows worker is degraded; retry after recovery'));
-                            }
-                            const initial = this.checkStateAndDecision(currentBinding, context.authority, beforeRead, 'execute');
-                            if (!initial.ok)
+                            const initial = this.liveCommitGuard(active, undefined, currentBinding, context, fencedLease);
+                            if (initial !== undefined)
                                 return fail(initial);
                             let signed;
                             try {
@@ -593,7 +610,7 @@ export class ProtectedExecutionHost {
                                 if (transition === undefined) {
                                     return fail(deny('invalid-request', 'the protected ref transition callback is missing'));
                                 }
-                                const liveBefore = this.liveCommitGuard(verified, currentBinding, context, fencedLease);
+                                const liveBefore = this.liveCommitGuard(active, verified, currentBinding, context, fencedLease);
                                 if (liveBefore !== undefined)
                                     return fail(liveBefore);
                                 let transitionOutcome;
@@ -606,7 +623,7 @@ export class ProtectedExecutionHost {
                                 const transitionIssue = mapRefTransitionOutcome(transitionOutcome);
                                 if (transitionIssue !== undefined)
                                     return fail(transitionIssue);
-                                const liveAfter = this.liveCommitGuard(verified, currentBinding, context, fencedLease);
+                                const liveAfter = this.liveCommitGuard(active, verified, currentBinding, context, fencedLease);
                                 if (liveAfter !== undefined)
                                     return fail(liveAfter);
                             }
@@ -617,7 +634,7 @@ export class ProtectedExecutionHost {
                         }
                     },
                     operation: async (currentBinding) => {
-                        const issue = this.liveCommitGuard(verified, currentBinding, context, fencedLease);
+                        const issue = this.liveCommitGuard(active, verified, currentBinding, context, fencedLease);
                         if (issue !== undefined)
                             throw new ProtectedCommitAbort(issue);
                         try {
@@ -647,15 +664,38 @@ export class ProtectedExecutionHost {
             await this.burnAuthorization(authorizationId, context.binding, issue.reason);
             return issue;
         }
+        finally {
+            this.active.delete(authorizationId);
+        }
     }
     /** Revoke pending or in-flight authorizations, for example on Stop, cancel or external write. */
     revoke(match, reason = 'protected authorization revoked') {
-        if (match === undefined)
+        if (match === undefined) {
             this.prepared.clear();
+        }
+        else {
+            for (const [id, context] of this.prepared) {
+                if (matchesRevocation(context.binding, match))
+                    this.prepared.delete(id);
+            }
+        }
+        for (const record of this.active.values()) {
+            if (matchesRevocation(record.binding, match) && record.revokedReason === undefined) {
+                record.revokedReason = reason;
+            }
+        }
         return this.executor.revoke(match, reason);
     }
     dispose(reason = 'protected execution host disposed') {
+        if (!this.disposed) {
+            this.disposed = true;
+            this.disposedReason = reason;
+        }
         this.prepared.clear();
+        for (const record of this.active.values()) {
+            if (record.revokedReason === undefined)
+                record.revokedReason = reason;
+        }
         this.executor.dispose(reason);
     }
     safeNow() {
@@ -835,12 +875,18 @@ export class ProtectedExecutionHost {
         }
         return undefined;
     }
-    liveCommitGuard(verified, binding, context, lease) {
+    liveCommitGuard(active, verified, binding, context, lease) {
+        if (this.disposed)
+            return deny('disposed', this.disposedReason);
+        if (active.revokedReason !== undefined) {
+            return deny('authorization-revoked', active.revokedReason);
+        }
         const now = this.safeNow();
         if (now === undefined) {
             return deny('revalidation-failed', 'the protected clock is unavailable');
         }
         if (lease.ownerId !== binding.owner ||
+            lease.ownerId !== this.leases.ownerId ||
             lease.epoch !== context.leaseEpoch ||
             this.leases.ownerId !== binding.owner) {
             return deny('lease-fenced', 'the protected lease owner or epoch changed before commit');
@@ -859,6 +905,9 @@ export class ProtectedExecutionHost {
             return state;
         if (verified !== undefined && !sameDecision(state.decision, verified.decision)) {
             return deny('decision-stale', 'the protected prepared decision changed before commit');
+        }
+        if (lease.storeRevision !== state.decision.boundaries.storeRevision) {
+            return deny('lease-fenced', 'the protected lease store revision changed before commit');
         }
         return undefined;
     }

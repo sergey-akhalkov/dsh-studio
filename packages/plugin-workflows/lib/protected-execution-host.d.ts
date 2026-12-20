@@ -132,6 +132,9 @@ export declare class ProtectedExecutionHost {
     private readonly workerHealth;
     private readonly canDefer;
     private readonly prepared;
+    private readonly active;
+    private disposed;
+    private disposedReason;
     constructor(options: ProtectedExecutionHostOptions);
     /** Phase 1: issue one exact authorization without waiting for a lock, store read or Git. */
     prepare(input: ProtectedPrepareInput): ProtectedPrepareResult;
