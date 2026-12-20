@@ -1,7 +1,14 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import type { OwnerIntakeGateDecision } from './owner-intake.js'
-import { ownerIntakeWorkspaceKey, type StoredOwnerIntakeRecord } from './owner-intake.js'
+import {
+  type OwnerIntakeGateDecision,
+  type OwnerIntakeObservation,
+  OwnerIntakeRetry,
+  type OwnerIntakeSubmitResult,
+  ownerIntakeWorkspaceKey,
+  type StoredOwnerIntakeRecord,
+} from './owner-intake.js'
 import {
   OwnerIntakeFileStorage,
   OwnerIntakeOwnershipBusyError,
@@ -28,6 +35,26 @@ export class OwnershipTrackingOwnerIntakeFileStorage extends OwnerIntakeFileStor
   }
 }
 
+/** Retry queue that remembers local overflow/unavailable poison outside records(). */
+export class ObservedOwnerIntakeRetry extends OwnerIntakeRetry {
+  private globalLocalBlock = false
+
+  get hasGlobalLocalBlock(): boolean {
+    return this.globalLocalBlock
+  }
+
+  override async submit(observation: OwnerIntakeObservation): Promise<OwnerIntakeSubmitResult> {
+    const result = await super.submit(observation)
+    if (
+      !result.ok &&
+      (result.reason === 'retry_queue_full' || result.reason === 'owner_intake_unavailable')
+    ) {
+      this.globalLocalBlock = true
+    }
+    return result
+  }
+}
+
 export type ReadOnlyOwnerIntakeState =
   | { readonly kind: 'missing' }
   | { readonly kind: 'invalid' }
@@ -50,6 +77,30 @@ export async function readOwnerIntakeStateReadOnly(
     const code = (error as NodeJS.ErrnoException).code
     return code === 'ENOENT' ? { kind: 'missing' } : { kind: 'invalid' }
   }
+  return parseOwnerIntakeState(content, workspace, key)
+}
+
+/** Immediate authenticated probe used before allowing a protected decision. */
+export function readOwnerIntakeStateReadOnlySync(
+  workspace: string,
+  key: Buffer,
+): ReadOnlyOwnerIntakeState {
+  if (!Buffer.isBuffer(key) || key.length < 32) return { kind: 'invalid' }
+  let content: string
+  try {
+    content = readFileSync(ownerIntakeStateFile(workspace), 'utf8')
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    return code === 'ENOENT' ? { kind: 'missing' } : { kind: 'invalid' }
+  }
+  return parseOwnerIntakeState(content, workspace, key)
+}
+
+function parseOwnerIntakeState(
+  content: string,
+  workspace: string,
+  key: Buffer,
+): ReadOnlyOwnerIntakeState {
   let raw: unknown
   try {
     raw = JSON.parse(content)

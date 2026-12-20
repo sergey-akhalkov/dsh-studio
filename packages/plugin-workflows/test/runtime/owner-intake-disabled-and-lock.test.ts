@@ -539,4 +539,147 @@ describe('owner intake durability across disabled execution and cross-process lo
     expect(ownerRefusals.length).toBeLessThanOrEqual(3)
     expect(texts.join('\n')).toContain('Run the configured verification command')
   })
+
+  it('probes the authoritative signed queue before allowing a protected decision', async () => {
+    const workspace = await gitWorkspace()
+    await seedRecords(workspace, [])
+    const liveOwner = storageFor(workspace)
+    await liveOwner.load()
+    cleanups.push(() => liveOwner.release())
+    const host = createHost(workspace)
+    apply(host)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    await waitUntil(async () => {
+      const goal = await host.preExecute(host.agent, 'goal-before-save', 'update_goal', {
+        action: 'complete',
+      })
+      return goal.nextCalled
+    }, 10_000)
+    // The cached read-only snapshot is empty; the live owner now saves a pending event.
+    const eventId = 'evt-late-pending'
+    liveOwner.remember(eventId, ownerInput(workspace, 'user:late'))
+    await liveOwner.save([
+      {
+        eventId,
+        scopeId: 'session-1',
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: Date.now() + 600_000,
+      },
+    ])
+    // Within the 1s snapshot TTL the protected gate must not allow from the stale empty cache.
+    const immediate = await host.preExecute(host.agent, 'goal-after-save', 'update_goal', {
+      action: 'complete',
+    })
+    expect(immediate.nextCalled).toBe(false)
+    await waitUntil(async () => {
+      const goal = await host.preExecute(host.agent, 'goal-after-save-retry', 'update_goal', {
+        action: 'complete',
+      })
+      const reason = denialReason(goal.result)
+      return !goal.nextCalled && reason.includes('still pending') && reason.includes(eventId)
+    }, 5_000)
+  })
+
+  it('keeps the local overflow prohibition even when the remote read-only snapshot is clean', async () => {
+    const workspace = await gitWorkspace()
+    await seedRecords(workspace, [])
+    const liveOwner = storageFor(workspace)
+    await liveOwner.load()
+    cleanups.push(() => liveOwner.release())
+    const host = createHost(workspace)
+    apply(host, {
+      continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    await waitUntil(async () => {
+      const goal = await host.preExecute(host.agent, 'goal-clean-before-overflow', 'update_goal', {
+        action: 'complete',
+      })
+      return goal.nextCalled
+    }, 10_000)
+    const preStep = async (
+      agent: TestAgent,
+      events: readonly unknown[],
+      callId: string,
+    ): Promise<void> => {
+      ;(agent.session as { snapshotEvents?: () => unknown }).snapshotEvents = () => events
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent,
+          turn: 1,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+          callId,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+    }
+    const events: unknown[] = [{ type: 'turn/start', data: { turn: 1 } }]
+    for (let seq = 1; seq <= 1024; seq += 1) {
+      events.push({
+        type: 'user/message',
+        seq,
+        data: { source: { kind: 'user' }, turn: 1, text: 'Please inspect the workspace.' },
+      })
+    }
+    await preStep(host.other, events, 'fill-queue')
+    await preStep(
+      host.agent,
+      [
+        { type: 'turn/start', data: { turn: 1 } },
+        {
+          type: 'user/message',
+          seq: 1,
+          data: { source: { kind: 'user' }, turn: 1, text: 'Overflow event.' },
+        },
+      ],
+      'overflow-event',
+    )
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    // Session-1 has no local record (overflowed) and the remote snapshot is clean.
+    await waitUntil(async () => {
+      const goal = await host.preExecute(host.agent, 'goal-after-overflow', 'update_goal', {
+        action: 'complete',
+      })
+      if (goal.nextCalled) return false
+      const reason = denialReason(goal.result)
+      return reason.includes('owner-intake state is not ready')
+    }, 5_000)
+  })
+
+  it('bounds keyless close steering and retries the host key load', async () => {
+    const workspace = await gitWorkspace()
+    process.env.DSH_WORKFLOWS_HOST_KEY = 'not-a-valid-host-key'
+    const host = createHost(workspace)
+    applyHost(host.ctx as never, {})
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    for (let close = 0; close < 6; close += 1) await host.close(host.agent, 1)
+    const closeTexts = host.steers
+      .filter((entry) => entry.agentId === 'session-1')
+      .map((entry) => entry.text)
+      .filter((text) => text.startsWith('the close is refused:'))
+    expect(closeTexts.length).toBeGreaterThan(0)
+    expect(closeTexts.length).toBeLessThanOrEqual(3)
+    const archive = await host.preExecute(host.agent, 'archive-keyless', 'pwsh', {
+      command: 'openspec archive auth',
+    })
+    expect(archive.nextCalled).toBe(false)
+
+    const gate = (host.ctx.get as (name: string) => unknown)('workflowsArchiveGate') as {
+      authorizeAndCheck(
+        workspace: string,
+        change: string,
+      ): Promise<{ readonly ok: boolean; readonly reason?: string }>
+    }
+    const failed = await gate.authorizeAndCheck(workspace, 'auth')
+    expect(failed.ok).toBe(false)
+    expect(failed.reason ?? '').toContain('host key is unavailable')
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const retried = await gate.authorizeAndCheck(workspace, 'auth')
+    expect(retried.reason ?? '').not.toContain('host key is unavailable')
+  })
 })

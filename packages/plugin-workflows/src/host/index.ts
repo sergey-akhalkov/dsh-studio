@@ -388,14 +388,15 @@ import {
 import type { HandlerSpan } from './runtime/contracts.js'
 import type { HostRuntimeBridge } from './runtime/host-bridge.js'
 import {
+  ObservedOwnerIntakeRetry,
   OwnershipTrackingOwnerIntakeFileStorage,
   ownerIntakeReadOnlyDecision,
   type ReadOnlyOwnerIntakeState,
   readOwnerIntakeStateReadOnly,
+  readOwnerIntakeStateReadOnlySync,
 } from './runtime/integration-owner-intake.js'
 import {
   type OwnerIntakeGateDecision,
-  OwnerIntakeRetry,
   UNSUPPORTED_OWNER_TEXT_MESSAGE,
 } from './runtime/owner-intake.js'
 import { ownerIntakeStateFile } from './runtime/owner-intake-storage.js'
@@ -3036,9 +3037,11 @@ export function apply(
       }
     })
   }
-  /** Load the host key once; a failure is reported and leaves runs unsigned. */
+  /** Load the host key; a failed load is reported and retried on the next call. */
   const ensureAuth = (): Promise<HostAuth | undefined> => {
-    authPromise ??= HostAuth.load()
+    if (authPromise !== undefined) return authPromise
+    let pending: Promise<HostAuth | undefined>
+    pending = HostAuth.load()
       .then((auth) => {
         storedAuth = auth
         return auth
@@ -3047,13 +3050,15 @@ export function apply(
         console.error(
           `workflows: the host key could not be loaded (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`,
         )
+        if (authPromise === pending) authPromise = undefined
         return undefined
       })
-    return authPromise
+    authPromise = pending
+    return pending
   }
   type OwnerEventInput = Parameters<typeof executionService.recordOwnerEvent>[0]
   interface OwnerIntakeHandle {
-    readonly intake: OwnerIntakeRetry
+    readonly intake: ObservedOwnerIntakeRetry
     readonly storage: OwnershipTrackingOwnerIntakeFileStorage
   }
   /** One durable owner-intake queue per canonical workspace, created on first observation. */
@@ -3088,7 +3093,7 @@ export function apply(
         return auth.runtimeJournalKey()
       },
     })
-    const intake = new OwnerIntakeRetry({
+    const intake = new ObservedOwnerIntakeRetry({
       workspaceId: key,
       projections: new ProjectionStore(),
       storage,
@@ -3207,6 +3212,7 @@ export function apply(
             retryable: !localBlocked.some((record) => record.status === 'unresolved'),
           })
     if (!handle.storage.ownershipBusy) return localBlock ?? local
+    if (handle.intake.hasGlobalLocalBlock) return localBlock ?? local
     const key = ownerIntakeKey(workspace)
     const snapshot = ownerIntakeReadOnlyStates.get(key)
     const fresh = snapshot !== undefined && Date.now() - snapshot.readAt <= 1_000
@@ -3238,7 +3244,15 @@ export function apply(
         ? remote
         : local
     }
-    return remote
+    // Verify the authoritative signed queue immediately before allowing: the
+    // cached async snapshot may predate a newly saved remote observation.
+    const auth = storedAuth
+    if (auth === undefined) return local
+    const authoritative = ownerIntakeReadOnlyDecision(
+      readOwnerIntakeStateReadOnlySync(workspace, auth.runtimeJournalKey()),
+      sessionId,
+    )
+    return authoritative
   }
   const ownerIntakeRefusal = (
     decision: Extract<OwnerIntakeGateDecision, { allowed: false }>,
@@ -16118,9 +16132,20 @@ export function apply(
         }
       }
       if (auth === undefined) {
-        steer(
-          'the close is refused: the workflows host key is unavailable, so owner intake cannot be verified; retry the close after the host key is available',
+        const bound =
+          definitionsRegistry.installed('task-review')?.definition.settings.maxBlocks ?? 3
+        const delivery = reviewDeliveryFor(
+          ownerIntakeCloseRefusals,
+          liveSessionId,
+          payload.turn,
+          bound,
         )
+        if (delivery.remaining() > 0) {
+          steer(
+            'the close is refused: the workflows host key is unavailable, so owner intake cannot be verified; retry the close after the host key is available',
+          )
+          delivery.spend()
+        }
         return
       }
       const definitions = await definitionsFor(workspace)
