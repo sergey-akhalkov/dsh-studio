@@ -4,7 +4,13 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ReactNode, RefObject } from 'react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import {
+  projectMutationStatus,
+  type WorkflowsMutationReceiptView,
+} from '../host/mutation-status.ts'
 import { ExecutionPanel } from './execution.tsx'
+import { fetchMutationReceipts } from './mutation-client.ts'
+import { MutationReceiptsSection } from './mutation-receipts.tsx'
 import {
   definitionEvaluationId,
   StepPreparation,
@@ -41,6 +47,9 @@ import { RunList, StatusLine } from './run-history.tsx'
 
 /** How often a pending Workflows view refreshes its status while visible. */
 export const PENDING_REFRESH_MS = 4000
+
+/** How often pending mutation elapsed time ticks while visible. */
+export const MUTATION_CLOCK_MS = 1000
 
 /**
  * Whether any durable workflow or execution run is still in progress. Settled,
@@ -95,6 +104,7 @@ export const VIEW_CSS = `
 .dsh-wf-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); color: var(--dsw-alias-label-secondary); font: var(--dsw-font-xxs-12); white-space: nowrap; }
 .dsh-wf-evidence-kind { color: var(--dsw-alias-label-tertiary); font: var(--dsw-font-xxs-12); }
 .dsh-wf-muted { margin: 0; color: var(--dsw-alias-label-tertiary); font: var(--dsw-font-xxs-12); }
+.dsh-wf-mutation { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--dsw-font-xs-13); }
 .dsh-wf-empty-title { margin: 0; font: var(--dsw-font-s-strong-14); }
 .dsh-wf-error { margin: 0; color: var(--dsw-alias-state-error-primary); font: var(--dsw-font-xs-13); }
 .dsh-wf-error-block { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
@@ -376,6 +386,10 @@ export interface WorkflowsLoadedProps {
   readonly missing?: boolean
   readonly detailError?: string
   readonly now?: number
+  /** The session's bounded mutation receipts and first pending observation. */
+  readonly mutationReceipts?: readonly WorkflowsMutationReceiptView[]
+  readonly mutationStartedAt?: Readonly<Record<string, number>>
+  readonly mutationNow?: number
   readonly pageStates?: PageStates
   readonly refreshing?: boolean
   /** A background refresh failed; the shown rows stay on screen. */
@@ -516,6 +530,12 @@ export function WorkflowsLoaded(props: WorkflowsLoadedProps): ReactNode {
         {...(props.refreshing === undefined ? {} : { refreshing: props.refreshing })}
         {...(props.onRefresh === undefined ? {} : { onRefresh: props.onRefresh })}
       />
+      <MutationReceiptsSection
+        receipts={props.mutationReceipts ?? []}
+        {...(props.mutationStartedAt === undefined ? {} : { startedAt: props.mutationStartedAt })}
+        {...(props.mutationNow === undefined ? {} : { now: props.mutationNow })}
+        t={t}
+      />
       {props.refreshError === undefined ? null : (
         <ErrorLine message={props.refreshError} t={t} onRetry={props.onRetryRefresh ?? empty} />
       )}
@@ -577,6 +597,11 @@ export function WorkflowsView(props: {
   const [missing, setMissing] = useState(false)
   const [detailError, setDetailError] = useState<string>()
   const [pageStates, setPageStates] = useState<PageStates>(emptyPageStates())
+  const [mutationReceipts, setMutationReceipts] = useState<readonly WorkflowsMutationReceiptView[]>(
+    [],
+  )
+  const [mutationStartedAt, setMutationStartedAt] = useState<Readonly<Record<string, number>>>({})
+  const [mutationNow, setMutationNow] = useState(() => Date.now())
   const loadId = useRef(0)
   const lookupId = useRef(0)
   const workflowToken = useRef(0)
@@ -604,9 +629,49 @@ export function WorkflowsView(props: {
   stateRef.current = state
   const workflowRef = useRef<WorkflowPageState>(workflow)
   workflowRef.current = workflow
+  /** First pending observation per request; a receipt carries no start time. */
+  const mutationObservedAt = useRef<Readonly<Record<string, number>>>({})
+  const mutationToken = useRef(0)
 
   const messageOf = (error: unknown): string =>
     error instanceof Error ? error.message : String(error)
+
+  /**
+   * Re-read the session's bounded mutation receipts while the view is visible.
+   * A failed read hides the section instead of surfacing a stale or guessed
+   * phase; pending elapsed time counts from the first observed receipt.
+   */
+  const refreshMutationReceipts = (): void => {
+    if (sessionId === undefined) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    const token = ++mutationToken.current
+    const generation = loadId.current
+    void fetchMutationReceipts(sessionId).then(
+      (receipts) => {
+        if (token !== mutationToken.current) return
+        if (isStaleGeneration(generation, loadId.current)) return
+        const now = Date.now()
+        const observed: Record<string, number> = {}
+        for (const receipt of receipts) {
+          if (!projectMutationStatus(receipt).pending) continue
+          observed[receipt.requestId] = mutationObservedAt.current[receipt.requestId] ?? now
+        }
+        mutationObservedAt.current = observed
+        setMutationStartedAt(observed)
+        setMutationNow(now)
+        setMutationReceipts(receipts)
+      },
+      () => {
+        if (token !== mutationToken.current) return
+        if (isStaleGeneration(generation, loadId.current)) return
+        mutationObservedAt.current = {}
+        setMutationStartedAt({})
+        setMutationReceipts([])
+      },
+    )
+  }
+  const refreshMutationReceiptsRef = useRef(refreshMutationReceipts)
+  refreshMutationReceiptsRef.current = refreshMutationReceipts
 
   /**
    * Resolve one selected run by id. A response applies only while its lookup
@@ -710,6 +775,7 @@ export function WorkflowsView(props: {
   const load = (mode: 'initial' | 'background'): void => {
     if (sessionId === undefined) return
     const generation = ++loadId.current
+    refreshMutationReceiptsRef.current()
     // A new load supersedes every pending selected-run lookup and page.
     lookupId.current += 1
     pendingPages.current.clear()
@@ -827,10 +893,15 @@ export function WorkflowsView(props: {
     historyPages.current = 1
     workflowRefreshing.current = 0
     knownRun.current = undefined
+    mutationToken.current += 1
+    mutationObservedAt.current = {}
+    setMutationReceipts([])
+    setMutationStartedAt({})
     load('initial')
     return () => {
       loadId.current += 1
       workflowToken.current += 1
+      mutationToken.current += 1
     }
     // The session id identifies the view; a background reload re-reads it.
   }, [sessionId])
@@ -857,14 +928,24 @@ export function WorkflowsView(props: {
       ...(state.loaded?.runs.items ?? []),
       ...(definitionId === undefined ? [] : (workflow.runs?.items ?? [])),
     ]
-    if (!hasPendingRuns(runs)) return
+    const pendingMutations = mutationReceipts.some(
+      (receipt) => projectMutationStatus(receipt).pending,
+    )
+    if (!hasPendingRuns(runs) && !pendingMutations) return
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     const timer = setTimeout(() => {
       if (workflowRefreshing.current !== 0) return
       loadRef.current('background')
     }, PENDING_REFRESH_MS)
     return () => clearTimeout(timer)
-  }, [state, workflow, definitionId])
+  }, [state, workflow, definitionId, mutationReceipts])
+
+  useEffect(() => {
+    if (!mutationReceipts.some((receipt) => projectMutationStatus(receipt).pending)) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    const timer = setInterval(() => setMutationNow(Date.now()), MUTATION_CLOCK_MS)
+    return () => clearInterval(timer)
+  }, [mutationReceipts])
 
   useLayoutEffect(() => {
     const target = detailReturn.current
@@ -1166,6 +1247,9 @@ export function WorkflowsView(props: {
         {...(detailError === undefined ? {} : { detailError })}
         {...(state.refreshing === true ? { refreshing: true } : {})}
         {...(state.refreshError === undefined ? {} : { refreshError: state.refreshError })}
+        mutationReceipts={mutationReceipts}
+        mutationStartedAt={mutationStartedAt}
+        mutationNow={mutationNow}
         pageStates={pageStates}
         scrollRef={scrollRef}
         onSegment={setSegment}

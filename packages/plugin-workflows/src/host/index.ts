@@ -1908,6 +1908,7 @@ export interface WorkflowsObservers {
 /** The host's live mutation receipts: latest by scoped request identity and a receipt feed. */
 export interface WorkflowsMutationReceiptsService {
   receipt(scope: WorkflowsMutationScope, requestId: string): WorkflowsMutationReceipt | undefined
+  list(scope: WorkflowsMutationScope): readonly WorkflowsMutationReceipt[]
   subscribe(
     listener: (receipt: WorkflowsMutationReceipt, scope: WorkflowsMutationScope) => void,
   ): () => void
@@ -2333,6 +2334,7 @@ export function apply(
   try {
     const receiptsService: WorkflowsMutationReceiptsService = {
       receipt: (scope, requestId) => mutationQueue.receipt(scope, requestId),
+      list: (scope) => mutationQueue.list(scope),
       subscribe: (listener) => mutationQueue.subscribe(listener),
     }
     ctx.provide('workflowsMutationReceipts', receiptsService)
@@ -19475,6 +19477,7 @@ export function apply(
       return auth === undefined ? [] : listReceipts(workspace, auth)
     },
     mutationReceiptFor: (scope, requestId) => mutationQueue.receipt(scope, requestId),
+    mutationReceiptsFor: (scope) => mutationQueue.list(scope),
     readAuthenticatedRun: authenticatedRunLookup,
     executionStatusFor: (workspace) => executionService.projection(workspace),
     reviewFeedFor: (workspace, sessions, authenticatedRun) =>

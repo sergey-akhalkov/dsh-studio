@@ -138,6 +138,7 @@ export const EN: Record<string, string> = {
   'definitions.source': 'Source',
   'receipts.heading': 'Receipts',
   'receipts.empty': 'No authenticated receipt exists yet.',
+  'mutation.heading': 'Mutation receipts',
   'mutation.phase.queued': 'submitted — queued for admission',
   'mutation.phase.accepted': 'accepted',
   'mutation.phase.admitted': 'admitted — waiting for preparation',

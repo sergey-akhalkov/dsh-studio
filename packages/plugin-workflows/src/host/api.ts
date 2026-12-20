@@ -7,7 +7,7 @@ import { isInside } from './fs-change.js'
 import type { WorkflowHealth } from './health.js'
 import type { Journal, TriggerEvaluationRecord } from './journal.js'
 import type { WorkflowsMutationReceipt, WorkflowsMutationScope } from './mutation-receipts.js'
-import { parseMutationReceipt } from './mutation-status.js'
+import { parseMutationReceipt, type WorkflowsMutationReceiptView } from './mutation-status.js'
 import { type PhaseSpan, sanitizePhaseSpans } from './phases.js'
 import { type AuthenticatedRunLookup, type RunView, sessionRuns } from './projection.js'
 import type { WorkflowReceipt } from './receipts.js'
@@ -114,6 +114,10 @@ export interface WorkflowApiServices {
     scope: WorkflowsMutationScope,
     requestId: string,
   ) => WorkflowsMutationReceipt | undefined
+  /** Bounded in-memory receipts of one live workspace/session mutation scope. */
+  readonly mutationReceiptsFor?: (
+    scope: WorkflowsMutationScope,
+  ) => readonly WorkflowsMutationReceipt[]
   /** Host-owned read-only authenticated run lookup; the key never leaves the Host. */
   readonly readAuthenticatedRun?: AuthenticatedRunLookup
   /** The live/waiting reviews and the settled tail of one workspace. */
@@ -710,8 +714,25 @@ export function createWorkflowRoutes(services: WorkflowApiServices): FetchRoute[
         return json(400, { error: 'the workspace does not match the session workspace' })
       }
       const requestId = url.searchParams.get('requestId')
+      // Absent requestId returns the session's bounded receipt list; a supplied
+      // one keeps the single-receipt lookup and its validation unchanged.
+      if (requestId === null) {
+        const receipts =
+          services.mutationReceiptsFor?.({
+            workspace: resolved.workspace,
+            session: resolved.session,
+          }) ?? []
+        const safe: WorkflowsMutationReceiptView[] = []
+        for (const entry of receipts) {
+          const parsed = parseMutationReceipt(redactValue(entry))
+          if (parsed === undefined) {
+            return json(500, { error: 'the mutation receipts are malformed' })
+          }
+          safe.push(parsed)
+        }
+        return json(200, { session: resolved.session, receipts: safe })
+      }
       if (
-        requestId === null ||
         requestId.length === 0 ||
         requestId.length > MAX_MUTATION_REQUEST_ID_LENGTH ||
         !MUTATION_REQUEST_ID_PATTERN.test(requestId)

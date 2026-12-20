@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { EN } from '../src/client/locale.ts'
-import { fetchMutationReceipt, mutationReceiptUrl } from '../src/client/mutation-client.ts'
+import {
+  fetchMutationReceipt,
+  fetchMutationReceipts,
+  mutationReceiptsUrl,
+  mutationReceiptUrl,
+} from '../src/client/mutation-client.ts'
 import { createWorkflowRoutes, MUTATION_RECEIPTS_ROUTE } from '../src/host/api.ts'
 import { WorkflowMutationQueue } from '../src/host/mutation-receipts.ts'
 import {
@@ -45,6 +50,9 @@ describe('mutation receipt client API', () => {
   it('builds the session-scoped lookup URL with an encoded request identity', () => {
     expect(mutationReceiptUrl('session 1', 'req:1')).toBe(
       '/api/workflows/mutation-receipts?session=session+1&requestId=req%3A1',
+    )
+    expect(mutationReceiptsUrl('session 1')).toBe(
+      '/api/workflows/mutation-receipts?session=session+1',
     )
   })
 
@@ -121,6 +129,54 @@ describe('mutation receipt client API', () => {
     )
   })
 
+  it('fetches and parses the session receipt list with explicit empty and error results', async () => {
+    const fetchMock = stubFetch(
+      Response.json({
+        session: 's1',
+        receipts: [
+          receipt(),
+          receipt({
+            requestId: 'req-2',
+            status: 'accepted',
+            durable: true,
+            phase: 'running',
+            runId: 'run-2',
+          }),
+        ],
+      }),
+    )
+    const listed = await fetchMutationReceipts('s1')
+    expect(fetchMock).toHaveBeenCalledWith('/api/workflows/mutation-receipts?session=s1', {
+      headers: { accept: 'application/json' },
+    })
+    expect(listed.map((entry) => entry.requestId)).toEqual(['req-1', 'req-2'])
+    expect(listed[1]).toMatchObject({
+      status: 'accepted',
+      durable: true,
+      phase: 'running',
+      runId: 'run-2',
+    })
+
+    stubFetch(Response.json({ session: 's1', receipts: [] }))
+    await expect(fetchMutationReceipts('s1')).resolves.toEqual([])
+
+    stubFetch(Response.json({ error: 'the receipt list failed' }, { status: 500 }))
+    await expect(fetchMutationReceipts('s1')).rejects.toThrow('the receipt list failed')
+
+    stubFetch(new Response('not json', { status: 502 }))
+    await expect(fetchMutationReceipts('s1')).rejects.toThrow('the request failed (502)')
+
+    stubFetch(Response.json({ session: 's1' }))
+    await expect(fetchMutationReceipts('s1')).rejects.toThrow(
+      'the host returned an invalid mutation receipt list',
+    )
+
+    stubFetch(Response.json({ session: 's1', receipts: [receipt({ durable: true })] }))
+    await expect(fetchMutationReceipts('s1')).rejects.toThrow(
+      'the host returned an invalid mutation receipt',
+    )
+  })
+
   it('round-trips the host route through the typed client and shared projection', async () => {
     const queue = new WorkflowMutationQueue()
     try {
@@ -145,6 +201,7 @@ describe('mutation receipt client API', () => {
         healthFor: () => ({}) as never,
         triggers: [],
         mutationReceiptFor: (lookupScope, requestId) => queue.receipt(lookupScope, requestId),
+        mutationReceiptsFor: (lookupScope) => queue.list(lookupScope),
       }).find((candidate) => candidate.path === MUTATION_RECEIPTS_ROUTE)
       if (route === undefined) throw new Error('the mutation receipts route is missing')
       vi.stubGlobal('fetch', async (input: string | URL | Request) => {
@@ -179,6 +236,19 @@ describe('mutation receipt client API', () => {
         elapsedMs: 1_500,
       })
       await expect(fetchMutationReceipt('s1', 'req-missing')).resolves.toBeUndefined()
+      const listed = await fetchMutationReceipts('s1')
+      expect(listed).toMatchObject([
+        {
+          ok: true,
+          requestId: 'req-round-trip',
+          operation: 'start',
+          status: 'accepted',
+          durable: true,
+          phase: 'preparing-inputs',
+          runId: 'run-round-trip',
+          stepId: 'review',
+        },
+      ])
     } finally {
       queue.stop('test complete')
     }

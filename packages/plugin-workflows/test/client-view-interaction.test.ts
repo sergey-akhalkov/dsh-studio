@@ -414,6 +414,9 @@ const HISTORY = {
 
 /** The initial read of the overview's own endpoints. */
 function overviewResponse(url: string): Response | undefined {
+  if (url.includes('/api/workflows/mutation-receipts')) {
+    return json({ session: 'session-1', receipts: [] })
+  }
   if (url.includes('/api/workflows/phases')) return json({ session: 'session-1', steps: [] })
   if (url.includes('/api/workflows/definitions')) {
     return url.includes('id=')
@@ -724,6 +727,309 @@ describe('Workflows session view interaction', () => {
       vi.clearAllTimers()
       vi.useRealTimers()
     }
+  })
+
+  it('shows mutation receipts with live elapsed and refreshes only while pending and visible', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(NOW)
+    try {
+      const runtime = createRuntime()
+      const module = runtime.load() as {
+        WorkflowsView?: (props: Record<string, unknown>) => unknown
+        PENDING_REFRESH_MS?: number
+        MUTATION_CLOCK_MS?: number
+      }
+      const root = globalThis as { document?: unknown }
+      const previousDocument = root.document
+      const handlers: Array<() => void> = []
+      const document = {
+        visibilityState: 'visible',
+        addEventListener: (type: string, handler: () => void) => {
+          if (type === 'visibilitychange') handlers.push(handler)
+        },
+        removeEventListener: () => {},
+      }
+      root.document = document
+      TEMP.push(() => {
+        if (previousDocument === undefined) delete root.document
+        else root.document = previousDocument
+      })
+      let mutationCalls = 0
+      let receipts: readonly Record<string, unknown>[] = [
+        {
+          ok: true,
+          requestId: 'req-live',
+          operation: 'start',
+          status: 'submitted',
+          durable: false,
+          phase: 'queued',
+        },
+      ]
+      const tracker = installFetch((url) => {
+        if (url.includes('/api/workflows/mutation-receipts')) {
+          mutationCalls += 1
+          return json({ session: 'session-1', receipts })
+        }
+        const overview = overviewResponse(url)
+        if (overview !== undefined) return overview
+        if (url.includes('/api/workflows/health')) return json(HEALTH)
+        if (url.includes('definition=')) return json({ runs: [] })
+        return json({ runs: [] })
+      })
+      const view = module.WorkflowsView
+      if (view === undefined) throw new Error('WorkflowsView is not exported')
+      const render = (): unknown => view({ sessionId: 'session-1', t: (key: string) => key })
+      const settle = async (): Promise<unknown> => {
+        let current = runtime.commit(render)
+        for (let turn = 0; turn < 8; turn += 1) {
+          await vi.advanceTimersByTimeAsync(0)
+          current = runtime.commit(render)
+        }
+        return current
+      }
+      let tree = await settle()
+      expect(mutationCalls).toBe(1)
+      expect(
+        renderElements(tree).find((element) => element.props['data-section'] === 'mutations'),
+      ).toBeDefined()
+      const liveMutation = (): Element | undefined =>
+        renderElements(tree).find((element) => element.props['data-mutation'] === 'req-live')
+      const elapsedOf = (): unknown =>
+        renderElements(tree).find((element) => element.props['data-elapsed'] !== undefined)?.props[
+          'data-elapsed'
+        ]
+      expect(liveMutation()?.props).toMatchObject({
+        'data-status': 'submitted',
+        'data-phase': 'queued',
+        'data-durable': 'false',
+        'data-pending': 'true',
+        'data-cancel': 'request',
+      })
+      const body = renderText(tree)
+      expect(body).toContain('mutation.phase.queued')
+      expect(body).toContain('mutation.waiting.admission')
+      expect(body).toContain('mutation.cancel.request')
+      expect(elapsedOf()).toBe('0s')
+      const interval = module.PENDING_REFRESH_MS ?? 4000
+      const clock = module.MUTATION_CLOCK_MS ?? 1000
+      // Live elapsed ticks between polls.
+      await vi.advanceTimersByTimeAsync(clock)
+      tree = runtime.commit(render)
+      expect(elapsedOf()).toBe('1s')
+      expect(mutationCalls).toBe(1)
+      // A hidden tab neither polls nor re-reads the receipt list.
+      document.visibilityState = 'hidden'
+      await vi.advanceTimersByTimeAsync(interval)
+      tree = await settle()
+      expect(mutationCalls).toBe(1)
+      // Becoming visible again re-reads the list.
+      document.visibilityState = 'visible'
+      handlers[0]?.()
+      tree = await settle()
+      expect(mutationCalls).toBe(2)
+      expect(handlers).toHaveLength(1)
+      expect(elapsedOf()).not.toBe('0s')
+      // Still pending: the visible auto-refresh polls again.
+      await vi.advanceTimersByTimeAsync(interval)
+      tree = await settle()
+      expect(mutationCalls).toBe(3)
+      expect(liveMutation()?.props['data-pending']).toBe('true')
+      // A terminal receipt renders its final phase and stops polling.
+      receipts = [
+        {
+          ok: true,
+          requestId: 'req-live',
+          operation: 'start',
+          status: 'accepted',
+          durable: true,
+          phase: 'completed',
+          runId: 'run-live',
+        },
+      ]
+      await vi.advanceTimersByTimeAsync(interval)
+      tree = await settle()
+      expect(mutationCalls).toBe(4)
+      expect(liveMutation()?.props).toMatchObject({
+        'data-status': 'accepted',
+        'data-phase': 'completed',
+        'data-durable': 'true',
+        'data-pending': 'false',
+        'data-cancel': 'none',
+      })
+      expect(
+        renderElements(tree).find((element) => element.props['data-waiting'] !== undefined),
+      ).toBeUndefined()
+      expect(
+        renderElements(tree).find((element) => element.props['data-elapsed'] !== undefined),
+      ).toBeUndefined()
+      expect(renderText(tree)).toContain('mutation.phase.completed')
+      expect(renderText(tree)).toContain('mutation.cancel.none')
+      await vi.advanceTimersByTimeAsync(interval * 2)
+      tree = await settle()
+      expect(mutationCalls).toBe(4)
+      expect(tracker.violations).toEqual([])
+    } finally {
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
+  })
+
+  it('renders terminal mutation receipts without waiting, elapsed, or cancellation', async () => {
+    const runtime = createRuntime()
+    const module = runtime.load() as {
+      WorkflowsView?: (props: Record<string, unknown>) => unknown
+    }
+    const tracker = installFetch((url) => {
+      if (url.includes('/api/workflows/mutation-receipts')) {
+        return json({
+          session: 'session-1',
+          receipts: [
+            {
+              ok: true,
+              requestId: 'req-done',
+              operation: 'start',
+              status: 'accepted',
+              durable: true,
+              phase: 'completed',
+              runId: 'run-done',
+            },
+            {
+              ok: true,
+              requestId: 'req-cancel',
+              operation: 'cancel',
+              status: 'cancelled',
+              durable: false,
+              phase: 'cancelled',
+              reason: 'cancelled by the host',
+            },
+            {
+              ok: false,
+              requestId: 'req-failed',
+              operation: 'resume',
+              status: 'failed',
+              durable: false,
+              phase: 'failed',
+              reason: 'admission failed',
+            },
+          ],
+        })
+      }
+      const overview = overviewResponse(url)
+      if (overview !== undefined) return overview
+      if (url.includes('/api/workflows/health')) return json(HEALTH)
+      return json({ runs: [] })
+    })
+    const view = module.WorkflowsView
+    if (view === undefined) throw new Error('WorkflowsView is not exported')
+    const render = (): unknown => view({ sessionId: 'session-1', t: (key: string) => key })
+    const tree = await runtime.settle(render)
+    const rows = renderElements(tree).filter(
+      (element) => typeof element.props['data-mutation'] === 'string',
+    )
+    expect(rows.map((element) => element.props['data-mutation'])).toEqual([
+      'req-done',
+      'req-cancel',
+      'req-failed',
+    ])
+    for (const row of rows) {
+      expect(row.props).toMatchObject({
+        'data-pending': 'false',
+        'data-cancel': 'none',
+      })
+    }
+    expect(rows.map((element) => element.props['data-phase'])).toEqual([
+      'completed',
+      'cancelled',
+      'failed',
+    ])
+    expect(rows.map((element) => element.props['data-durable'])).toEqual(['true', 'false', 'false'])
+    expect(
+      renderElements(tree).find((element) => element.props['data-waiting'] !== undefined),
+    ).toBeUndefined()
+    expect(
+      renderElements(tree).find((element) => element.props['data-elapsed'] !== undefined),
+    ).toBeUndefined()
+    const body = renderText(tree)
+    expect(body).toContain('mutation.phase.completed')
+    expect(body).toContain('mutation.phase.cancelled')
+    expect(body).toContain('mutation.phase.failed')
+    expect(body).toContain('cancelled by the host')
+    expect(body).toContain('admission failed')
+    expect(body).toContain('mutation.cancel.none')
+    expect(tracker.violations).toEqual([])
+  })
+
+  it('hides the mutation receipts section on an empty list or a failed read', async () => {
+    const runtime = createRuntime()
+    const module = runtime.load() as {
+      WorkflowsView?: (props: Record<string, unknown>) => unknown
+    }
+    let listResponse = (): Response => json({ session: 'session-1', receipts: [] })
+    const tracker = installFetch((url) => {
+      if (url.includes('/api/workflows/mutation-receipts')) return listResponse()
+      const overview = overviewResponse(url)
+      if (overview !== undefined) return overview
+      if (url.includes('/api/workflows/health')) return json(HEALTH)
+      if (url.includes('definition=')) return json({ runs: [] })
+      return json({ runs: [] })
+    })
+    const view = module.WorkflowsView
+    if (view === undefined) throw new Error('WorkflowsView is not exported')
+    const render = (): unknown => view({ sessionId: 'session-1', t: (key: string) => key })
+    let tree = await runtime.settle(render)
+    expect(
+      renderElements(tree).find((element) => element.props['data-section'] === 'mutations'),
+    ).toBeUndefined()
+    expect(renderText(tree)).toContain('OpenSpec change intake')
+    listResponse = () => json({ error: 'the receipt list failed' }, 500)
+    ;(button(tree, 'state.refresh')?.props.onClick as (() => void) | undefined)?.()
+    tree = await runtime.settle(render)
+    expect(
+      renderElements(tree).find((element) => element.props['data-section'] === 'mutations'),
+    ).toBeUndefined()
+    expect(renderText(tree)).not.toContain('the receipt list failed')
+    expect(renderText(tree)).toContain('OpenSpec change intake')
+    listResponse = () =>
+      json({
+        session: 'session-1',
+        receipts: [
+          {
+            ok: true,
+            requestId: 'req-bad',
+            operation: 'start',
+            status: 'submitted',
+            durable: true,
+            phase: 'queued',
+          },
+        ],
+      })
+    ;(button(tree, 'state.refresh')?.props.onClick as (() => void) | undefined)?.()
+    tree = await runtime.settle(render)
+    expect(
+      renderElements(tree).find((element) => element.props['data-section'] === 'mutations'),
+    ).toBeUndefined()
+    listResponse = () =>
+      json({
+        session: 'session-1',
+        receipts: [
+          {
+            ok: true,
+            requestId: 'req-ok',
+            operation: 'start',
+            status: 'accepted',
+            durable: true,
+            phase: 'completed',
+            runId: 'run-ok',
+          },
+        ],
+      })
+    ;(button(tree, 'state.refresh')?.props.onClick as (() => void) | undefined)?.()
+    tree = await runtime.settle(render)
+    expect(
+      renderElements(tree).find((element) => element.props['data-section'] === 'mutations'),
+    ).toBeDefined()
+    expect(renderText(tree)).toContain('mutation.phase.completed')
+    expect(tracker.violations).toEqual([])
   })
 
   it('keeps a run selected when a refresh pushes it out of the window, and returns to its row', async () => {
