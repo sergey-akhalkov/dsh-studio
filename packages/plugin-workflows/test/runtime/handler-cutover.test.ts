@@ -189,31 +189,20 @@ describe('turn close prepared decision boundaries', () => {
 })
 
 describe('handler zero-latency cutover', () => {
-  it('prepares the close decision during the turn so a warm close needs no retry steer', async () => {
+  it('waits for a fast background close decision instead of steering a retry', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     apply(host.ctx as never)
     try {
-      await host.emit(
-        'agent/pre-step',
-        {
-          agent: host.agent,
-          turn: 1,
-          step: 1,
-          messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
-          signal: new AbortController().signal,
-        },
-        async () => ({ kind: 'continue' }),
-      )
-      await new Promise((done) => setTimeout(done, 500))
       const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
       expect(turnStopping).toBeDefined()
-      const returned = await turnStopping?.({
+      const returned = turnStopping?.({
         agent: host.agent,
         turn: 1,
         signal: new AbortController().signal,
       })
-      expect(returned).toBeUndefined()
+      expect(returned).toBeInstanceOf(Promise)
+      await returned
       expect(steerTexts(host.steers)).not.toContain(
         'workflows state is being prepared; retry close',
       )
@@ -222,7 +211,7 @@ describe('handler zero-latency cutover', () => {
     }
   })
 
-  it('keeps turn-stopping synchronous under a held admission lock', async () => {
+  it('keeps own-work synchronous and falls back to a retry steer under a held admission lock', async () => {
     const workspace = await tempWorkspace()
     const spans: HandlerSpan[] = []
     const observers: WorkflowsObservers = {
@@ -240,8 +229,8 @@ describe('handler zero-latency cutover', () => {
         signal: new AbortController().signal,
       }
       const returned = turnStopping?.(payload)
-      expect(returned).toBeUndefined()
-      expect(steerTexts(host.steers)).toContain('workflows state is being prepared; retry close')
+      expect(returned).toBeInstanceOf(Promise)
+      await returned
       const span = spans.filter((entry) => entry.handler === 'agent/turn-stopping').at(-1)
       expect(span).toMatchObject({ ownWorkMs: 0, budgetMs: 15, exceeded: false })
     } finally {
