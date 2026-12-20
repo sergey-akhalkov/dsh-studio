@@ -1,7 +1,9 @@
-import { execFileSync } from 'node:child_process'
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { buildSync } from 'esbuild'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HostAuth } from '../../src/host/host-auth.ts'
 import { apply as applyHost } from '../../src/host/index.ts'
@@ -14,6 +16,7 @@ import {
 
 const fsFaults = vi.hoisted(() => ({
   holdOwnerIntakeRead: undefined as Promise<void> | undefined,
+  onOwnerIntakeRead: undefined as (() => void) | undefined,
 }))
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -24,6 +27,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       const target = String(args[0]).replaceAll('\\', '/')
       const hold = fsFaults.holdOwnerIntakeRead
       if (hold !== undefined && target.endsWith('/runtime/owner-intake/state.json')) {
+        fsFaults.onOwnerIntakeRead?.()
         await hold
       }
       return actual.readFile(...args)
@@ -36,10 +40,19 @@ const HOST_KEY = Buffer.from(KEY, 'hex')
 const OWNER_INTAKE_KEY = HostAuth.fromKey(HOST_KEY).runtimeJournalKey()
 const cleanups: Array<() => void | Promise<void>> = []
 const tempDirectories: string[] = []
+const childProcesses: ChildProcess[] = []
 
 afterEach(async () => {
   delete process.env.DSH_WORKFLOWS_HOST_KEY
   fsFaults.holdOwnerIntakeRead = undefined
+  fsFaults.onOwnerIntakeRead = undefined
+  for (const child of childProcesses.splice(0)) {
+    try {
+      child.kill()
+    } catch {
+      // Already exited.
+    }
+  }
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
   for (const directory of tempDirectories.splice(0)) {
     await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }).catch(
@@ -94,6 +107,7 @@ async function seedRecords(
     storage.remember(eventId, payload)
   }
   await storage.save(records)
+  await storage.release()
 }
 
 function ownerInput(workspace: string, eventId = 'user:seed'): Record<string, unknown> {
@@ -124,6 +138,7 @@ interface TestHost {
   readonly agent: TestAgent
   readonly other: TestAgent
   readonly steers: Array<{ readonly agentId: string; readonly text: string }>
+  readonly toolDefinitions: Array<Record<string, unknown>>
   emit(name: string, ...args: unknown[]): Promise<unknown>
   emitOnce(name: string, ...args: unknown[]): Promise<unknown>
   preExecute(
@@ -141,6 +156,7 @@ function createHost(workspace: string): TestHost {
   const provided = new Map<string, unknown>()
   const disposers: Array<() => unknown> = []
   const steers: Array<{ readonly agentId: string; readonly text: string }> = []
+  const toolDefinitions: Array<Record<string, unknown>> = []
   const makeAgent = (id: string): TestAgent => ({
     id,
     session: { id, header: { origin: 'root' as const, cwd: workspace } },
@@ -177,7 +193,15 @@ function createHost(workspace: string): TestHost {
         }
       }
       if (name === 'connection') return { fetch: { register: () => () => {} } }
-      if (name === 'tools') return { get: () => undefined, register: () => () => {} }
+      if (name === 'tools') {
+        return {
+          get: (toolName: string) => toolDefinitions.find((entry) => entry.name === toolName),
+          register: (definition: Record<string, unknown>) => {
+            toolDefinitions.push(definition)
+            return () => {}
+          },
+        }
+      }
       if (name === 'systemPrompt') return { context: () => () => {} }
       if (name === 'commands') return { register: () => () => {} }
       if (provided.has(name)) return provided.get(name)
@@ -257,6 +281,7 @@ function createHost(workspace: string): TestHost {
     agent,
     other,
     steers,
+    toolDefinitions,
     emit,
     emitOnce,
     async preExecute(agent, callId, name, args) {
@@ -279,9 +304,9 @@ function createHost(workspace: string): TestHost {
   return host
 }
 
-function apply(host: TestHost): void {
+function apply(host: TestHost, config: Record<string, unknown> = {}): void {
   process.env.DSH_WORKFLOWS_HOST_KEY = KEY
-  applyHost(host.ctx as never, {})
+  applyHost(host.ctx as never, config)
 }
 
 function textsFor(host: TestHost, agentId: string): string {
@@ -537,6 +562,7 @@ describe('owner-intake host wiring', () => {
     const signedWorkspace = await tempDirectory()
     const storage = storageFor(signedWorkspace)
     await storage.save([])
+    await storage.release()
     const valid = await readFile(ownerIntakeStateFile(signedWorkspace), 'utf8')
     await writeFile(
       ownerIntakeStateFile(signedWorkspace),
@@ -601,6 +627,412 @@ describe('owner-intake host wiring', () => {
     await host.close(host.agent, 1)
     expect(textsFor(host, 'session-1')).toContain('still pending')
   })
+
+  it('keeps payloads remembered while an existing signed state is loading', async () => {
+    const workspace = await tempDirectory()
+    const seed = storageFor(workspace)
+    seed.remember('evt-old', { old: true })
+    await seed.save([
+      {
+        eventId: 'evt-old',
+        scopeId: 'session-2',
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: Date.now() + 600_000,
+      },
+    ])
+    await seed.release()
+    let readStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      readStarted = resolve
+    })
+    fsFaults.onOwnerIntakeRead = () => readStarted()
+    let releaseRead!: () => void
+    fsFaults.holdOwnerIntakeRead = new Promise<void>((resolve) => {
+      releaseRead = resolve
+    })
+    const storage = storageFor(workspace)
+    const loading = storage.load()
+    await started
+    storage.remember('evt-new', { fresh: true })
+    releaseRead()
+    fsFaults.holdOwnerIntakeRead = undefined
+    fsFaults.onOwnerIntakeRead = undefined
+    const records = await loading
+    expect(records.map((record) => record.eventId)).toEqual(['evt-old'])
+    expect(storage.payloadOf('evt-old')).toEqual({ old: true })
+    expect(storage.payloadOf('evt-new')).toEqual({ fresh: true })
+    await storage.save([
+      ...records,
+      {
+        eventId: 'evt-new',
+        scopeId: 'session-1',
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: Date.now() + 600_000,
+      },
+    ])
+    await storage.release()
+    const verify = storageFor(workspace)
+    expect((await verify.load()).map((record) => record.eventId).sort()).toEqual([
+      'evt-new',
+      'evt-old',
+    ])
+    expect(verify.payloadOf('evt-new')).toEqual({ fresh: true })
+    expect(verify.payloadOf('evt-old')).toEqual({ old: true })
+    await verify.release()
+  })
+
+  it('keeps a cold-start owner payload remembered during load and replays it after load', async () => {
+    const workspace = await gitWorkspace()
+    await seedRecords(
+      workspace,
+      [
+        {
+          eventId: 'evt-loaded-old',
+          scopeId: 'session-2',
+          status: 'pending',
+          attempts: 0,
+          nextAttemptAt: Date.now() + 600_000,
+        },
+      ],
+      { 'evt-loaded-old': ownerInput(workspace, 'user:old') },
+    )
+    let readStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      readStarted = resolve
+    })
+    fsFaults.onOwnerIntakeRead = () => readStarted()
+    let releaseRead!: () => void
+    fsFaults.holdOwnerIntakeRead = new Promise<void>((resolve) => {
+      releaseRead = resolve
+    })
+    const host = createHost(workspace)
+    apply(host, {
+      continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+    })
+    await started
+    const execution = (host.ctx.get as (name: string) => unknown)('workflowsExecution') as {
+      recordOwnerEvent: (input: unknown) => Promise<unknown>
+    }
+    let calls = 0
+    let seen: unknown
+    execution.recordOwnerEvent = async (input: unknown) => {
+      calls += 1
+      seen = input
+      return { status: 'ignored', reason: 'continuous execution is disabled' }
+    }
+    await runPreStep(host, host.agent, 1, [
+      { type: 'turn/start', data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: 7,
+        data: { source: { kind: 'user' }, turn: 1, text: 'Please inspect the workspace.' },
+      },
+    ])
+    releaseRead()
+    fsFaults.holdOwnerIntakeRead = undefined
+    fsFaults.onOwnerIntakeRead = undefined
+    await waitUntil(() => calls > 0, 10_000)
+    expect(seen).toMatchObject({ eventId: 'user:7', text: 'Please inspect the workspace.' })
+    await waitUntil(async () => {
+      const result = await host.preExecute(host.agent, 'goal-cold-start', 'update_goal', {
+        action: 'complete',
+      })
+      return result.nextCalled
+    }, 10_000)
+    const otherGoal = await host.preExecute(host.other, 'goal-old-pending', 'update_goal', {
+      action: 'complete',
+    })
+    expect(otherGoal.nextCalled).toBe(false)
+    expect(denialReason(otherGoal.result)).toContain('evt-loaded-old')
+    expect(denialReason(otherGoal.result)).toContain('still pending')
+  })
+
+  it('lets ordinary owner prose settle without blocking while invalid evidence stays unresolved', async () => {
+    const workspace = await gitWorkspace()
+    const host = createHost(workspace)
+    apply(host, {
+      continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+    })
+    await runPreStep(host, host.agent, 1, [
+      { type: 'turn/start', data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: 1,
+        data: { source: { kind: 'user' }, turn: 1, text: 'Please explain the current task.' },
+      },
+    ])
+    await waitUntil(async () => {
+      const result = await host.preExecute(host.agent, 'goal-prose', 'update_goal', {
+        action: 'complete',
+      })
+      return result.nextCalled
+    }, 15_000)
+    await host.close(host.agent, 1)
+    expect(textsFor(host, 'session-1')).not.toContain('unresolved and needs reconciliation')
+
+    await runPreStep(host, host.agent, 2, [
+      { type: 'turn/start', data: { turn: 2 } },
+      {
+        type: 'user/message',
+        seq: 2,
+        data: {
+          source: { kind: 'user' },
+          turn: 2,
+          text: '/openspec-apply-change missing-change',
+        },
+      },
+    ])
+    await waitUntil(async () => {
+      const result = await host.preExecute(host.agent, 'goal-invalid', 'update_goal', {
+        action: 'complete',
+      })
+      return denialReason(result.result).includes('unresolved and needs reconciliation')
+    }, 15_000)
+    await host.close(host.agent, 2)
+    expect(textsFor(host, 'session-1')).toContain('unresolved and needs reconciliation')
+  })
+
+  it('refuses close with a steer when the host key is unavailable', async () => {
+    const workspace = await gitWorkspace()
+    process.env.DSH_WORKFLOWS_HOST_KEY = 'not-a-valid-host-key'
+    const host = createHost(workspace)
+    applyHost(host.ctx as never, {})
+    await host.close(host.agent, 1)
+    const text = textsFor(host, 'session-1')
+    expect(text).not.toBe('')
+    expect(text).toContain('close is refused')
+    expect(text).toMatch(/host key|owner-intake state/u)
+  })
+
+  it('blocks integration_integrate without authorizing or merging for a blocked root owner queue', async () => {
+    for (const mode of ['pending', 'unresolved', 'corrupt'] as const) {
+      const workspace = await gitWorkspace()
+      if (mode === 'pending') {
+        await seedRecords(workspace, [
+          {
+            eventId: 'evt-int-pending',
+            scopeId: 'session-1',
+            status: 'pending',
+            attempts: 0,
+            nextAttemptAt: Date.now() + 600_000,
+          },
+        ])
+      } else if (mode === 'unresolved') {
+        await seedRecords(workspace, [
+          {
+            eventId: 'evt-int-unresolved',
+            scopeId: 'session-1',
+            status: 'unresolved',
+            attempts: 0,
+            nextAttemptAt: 0,
+            lastError: 'invalid owner evidence',
+          },
+        ])
+      } else {
+        const file = ownerIntakeStateFile(workspace)
+        await mkdir(dirname(file), { recursive: true })
+        await writeFile(file, 'corrupt owner-intake state', 'utf8')
+      }
+      const host = createHost(workspace)
+      apply(host)
+      await waitUntil(async () => {
+        const result = await host.preExecute(host.agent, `intake-ready-${mode}`, 'update_goal', {
+          action: 'complete',
+        })
+        return mode === 'corrupt'
+          ? denialReason(result.result).includes('owner-intake state')
+          : denialReason(result.result).includes('evt-int-')
+      }, 15_000)
+      const execution = (host.ctx.get as (name: string) => unknown)('workflowsExecution') as {
+        integrateQueuedChange?: (...args: unknown[]) => Promise<unknown>
+      }
+      let managerCalled = false
+      execution.integrateQueuedChange = async () => {
+        managerCalled = true
+        return { ok: false, code: 'STUB', reason: 'stub', returnedToLead: true }
+      }
+      const headBefore = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: workspace,
+        encoding: 'utf8',
+      }).trim()
+      const tool = workflowsTool(host)
+      const result = await tool.execute(
+        { action: 'integration_integrate', change: 'auth', base: 'main' },
+        { agent: host.agent },
+      )
+      const text = String(result.text)
+      expect(text).toContain(
+        mode === 'pending'
+          ? 'OWNER_INTAKE_PENDING'
+          : mode === 'unresolved'
+            ? 'OWNER_INTAKE_UNRESOLVED'
+            : 'OWNER_INTAKE_UNAVAILABLE',
+      )
+      expect(text).toContain('integration merge is refused')
+      expect(managerCalled).toBe(false)
+      expect(
+        execFileSync('git', ['rev-parse', 'HEAD'], { cwd: workspace, encoding: 'utf8' }).trim(),
+      ).toBe(headBefore)
+      await expect(readFile(join(workspace, '.git', 'MERGE_HEAD'), 'utf8')).rejects.toThrow()
+    }
+  })
+
+  it('rechecks the root owner queue immediately before integration merge authorization', async () => {
+    const workspace = await gitWorkspace()
+    const host = createHost(workspace)
+    apply(host, {
+      continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+    })
+    await waitUntil(async () => {
+      const result = await host.preExecute(host.agent, 'goal-ready', 'update_goal', {
+        action: 'complete',
+      })
+      return result.nextCalled
+    }, 15_000)
+    const execution = (host.ctx.get as (name: string) => unknown)('workflowsExecution') as {
+      recordOwnerEvent: (input: unknown) => Promise<unknown>
+      integrateQueuedChange: (
+        workspace: string,
+        input: {
+          authorize: (request: {
+            workspace: string
+            change: string
+            branch: string
+            base: string
+          }) => Promise<{ readonly ok: boolean; readonly reason?: string }>
+        },
+      ) => Promise<unknown>
+    }
+    let firstAttempt!: () => void
+    const attempted = new Promise<void>((resolve) => {
+      firstAttempt = resolve
+    })
+    execution.recordOwnerEvent = async () => {
+      firstAttempt()
+      return { status: 'ignored', reason: 'execution-state lock timeout', retryable: true }
+    }
+    execution.integrateQueuedChange = async (_workspace, input) => {
+      await runPreStep(host, host.agent, 1, [
+        { type: 'turn/start', data: { turn: 1 } },
+        {
+          type: 'user/message',
+          seq: 1,
+          data: { source: { kind: 'user' }, turn: 1, text: '/openspec-apply-change auth' },
+        },
+      ])
+      await attempted
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      const authorized = await input.authorize({
+        workspace,
+        change: 'auth',
+        branch: 'automation/impl/auth',
+        base: 'main',
+      })
+      return {
+        ok: false,
+        code: authorized.ok ? 'AUTHORIZE_CALLED' : 'AUTHORIZE_DENIED',
+        reason: authorized.reason ?? '',
+        returnedToLead: true,
+        failedChange: 'auth',
+      }
+    }
+    const tool = workflowsTool(host)
+    const result = await tool.execute(
+      { action: 'integration_integrate', change: 'auth', base: 'main' },
+      { agent: host.agent },
+    )
+    expect(String(result.text)).toContain('integration merge is refused')
+    expect(String(result.text)).toContain('still pending')
+  })
+
+  it('fences a second host process from overwriting another live owner queue', async () => {
+    const workspace = await tempDirectory()
+    const bundleDirectory = await tempDirectory()
+    const bundle = join(bundleDirectory, 'intake-child.mjs')
+    buildSync({
+      stdin: {
+        contents: `
+import { OwnerIntakeFileStorage } from '../../src/host/runtime/owner-intake-storage.ts'
+const [mode, file, workspaceId, keyHex, eventId, scopeId] = process.argv.slice(2)
+const key = Buffer.from(keyHex ?? '', 'hex')
+const storage = new OwnerIntakeFileStorage({ workspaceId, file, key: () => key })
+const payload = (id) => ({ eventId: id, sourceKind: 'direct_owner_event', rootSessionId: scopeId, originTurn: 1, workspaceId, repositoryId: workspaceId })
+const send = (message) => process.send === undefined ? undefined : new Promise((resolve) => process.send(message, () => resolve(undefined)))
+if (mode === 'owner') {
+  const records = await storage.load()
+  storage.remember(eventId, payload(eventId))
+  await storage.save([...records, { eventId, scopeId, status: 'pending', attempts: 0, nextAttemptAt: Date.now() + 600000 }])
+  await send({ type: 'ready', pid: process.pid })
+  setInterval(() => {}, 1000)
+} else {
+  let blocked = false
+  let blockedMessage = ''
+  try { await storage.load() } catch (error) { blocked = true; blockedMessage = error instanceof Error ? error.message : String(error) }
+  await send({ type: 'attempt', blocked, blockedMessage })
+  process.on('message', async (message) => {
+    if (message?.type === 'retry') {
+      const records = await storage.load()
+      storage.remember(eventId, payload(eventId))
+      await storage.save([...records, { eventId, scopeId, status: 'pending', attempts: 0, nextAttemptAt: Date.now() + 600000 }])
+      await send({ type: 'retried', records: records.map((record) => record.eventId), firstPayload: storage.payloadOf(records[0]?.eventId ?? ''), ownPayload: storage.payloadOf(eventId) })
+      await storage.release()
+      await send({ type: 'released' })
+      process.exit(0)
+    }
+  })
+}
+`,
+        resolveDir: dirname(fileURLToPath(import.meta.url)),
+        loader: 'ts',
+      },
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node24',
+      outfile: bundle,
+      logLevel: 'silent',
+    })
+    const args = [bundle]
+    const spawnRole = async (mode: string, eventId: string): Promise<BundleChild> => {
+      const child = spawn(
+        process.execPath,
+        [
+          ...args,
+          mode,
+          ownerIntakeStateFile(workspace),
+          workspaceStoreKey(workspace),
+          OWNER_INTAKE_KEY.toString('hex'),
+          eventId,
+          `scope-${mode}`,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], windowsHide: true },
+      )
+      childProcesses.push(child)
+      return watchBundleChild(child)
+    }
+    const owner = await spawnRole('owner', 'evt-owner')
+    const ownerReady = await owner.waitFor('ready')
+    expect(ownerReady.pid).toBe(owner.child.pid)
+    const contender = await spawnRole('contender', 'evt-contender')
+    const attempt = await contender.waitFor('attempt')
+    expect(attempt.blocked).toBe(true)
+    expect(String(attempt.blockedMessage)).toContain('another live host process')
+    owner.child.kill()
+    await new Promise<void>((resolve) => owner.child.once('exit', () => resolve()))
+    contender.send({ type: 'retry' })
+    const retried = await contender.waitFor('retried')
+    expect(retried.records).toEqual(['evt-owner'])
+    expect(retried.ownPayload).toMatchObject({ eventId: 'evt-contender' })
+    await contender.waitFor('released')
+    const verify = storageFor(workspace)
+    const records = await verify.load()
+    expect(records.map((record) => record.eventId).sort()).toEqual(['evt-contender', 'evt-owner'])
+    expect(verify.payloadOf('evt-owner')).toMatchObject({ eventId: 'evt-owner' })
+    expect(verify.payloadOf('evt-contender')).toMatchObject({ eventId: 'evt-contender' })
+    await verify.release()
+  }, 30_000)
 })
 
 async function waitUntil(
@@ -613,4 +1045,105 @@ async function waitUntil(
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
   throw new Error('condition did not settle in time')
+}
+
+async function runPreStep(
+  host: TestHost,
+  agent: TestAgent,
+  turn: number,
+  events: readonly unknown[],
+  once = false,
+): Promise<void> {
+  ;(agent.session as { snapshotEvents?: () => unknown }).snapshotEvents = () => events
+  const payload = {
+    agent,
+    turn,
+    step: 1,
+    messages: [],
+    signal: new AbortController().signal,
+    modelSelection: { provider: 'p', model: 'm' },
+  }
+  const next = async (): Promise<{ readonly kind: 'continue' }> => ({ kind: 'continue' })
+  if (once) await host.emitOnce('agent/pre-step', payload, next)
+  else await host.emit('agent/pre-step', payload, next)
+}
+
+function workflowsTool(host: TestHost): {
+  execute(
+    args: Record<string, unknown>,
+    context: { readonly agent: unknown },
+  ): Promise<{ readonly text?: unknown }>
+} {
+  const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows')
+  if (tool === undefined) throw new Error('the workflows tool was not registered')
+  return tool as unknown as {
+    execute(
+      args: Record<string, unknown>,
+      context: { readonly agent: unknown },
+    ): Promise<{ readonly text?: unknown }>
+  }
+}
+
+interface BundleChild {
+  readonly child: ChildProcess
+  waitFor(type: string, timeoutMs?: number): Promise<Record<string, unknown>>
+  send(message: Record<string, unknown>): void
+}
+
+function watchBundleChild(child: ChildProcess): BundleChild {
+  const messages: Array<Record<string, unknown>> = []
+  const waiters: Array<{
+    readonly type: string
+    readonly resolve: (message: Record<string, unknown>) => void
+    readonly reject: (error: Error) => void
+    readonly timer: ReturnType<typeof setTimeout>
+  }> = []
+  let stderr = ''
+  let exitCode: number | null | undefined
+  child.stderr?.setEncoding('utf8')
+  child.stderr?.on('data', (chunk: string) => {
+    stderr += chunk
+  })
+  child.on('message', (raw: unknown) => {
+    if (typeof raw !== 'object' || raw === null) return
+    const message = raw as Record<string, unknown>
+    messages.push(message)
+    for (let index = waiters.length - 1; index >= 0; index -= 1) {
+      const waiter = waiters[index]
+      if (waiter === undefined || waiter.type !== message.type) continue
+      waiters.splice(index, 1)
+      clearTimeout(waiter.timer)
+      waiter.resolve(message)
+    }
+  })
+  child.on('exit', (code) => {
+    exitCode = code
+    for (const waiter of waiters.splice(0)) {
+      clearTimeout(waiter.timer)
+      waiter.reject(new Error(`child exited (${String(code)}) before ${waiter.type}: ${stderr}`))
+    }
+  })
+  return {
+    child,
+    waitFor(type, timeoutMs = 10_000) {
+      const existing = messages.find((message) => message.type === type)
+      if (existing !== undefined) return Promise.resolve(existing)
+      if (exitCode !== undefined) {
+        return Promise.reject(
+          new Error(`child already exited (${String(exitCode)}) before ${type}: ${stderr}`),
+        )
+      }
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const index = waiters.findIndex((entry) => entry.timer === timer)
+          if (index >= 0) waiters.splice(index, 1)
+          reject(new Error(`timed out waiting for child message ${type}: ${stderr}`))
+        }, timeoutMs)
+        waiters.push({ type, resolve, reject, timer })
+      })
+    },
+    send(message) {
+      child.send(message)
+    },
+  }
 }
