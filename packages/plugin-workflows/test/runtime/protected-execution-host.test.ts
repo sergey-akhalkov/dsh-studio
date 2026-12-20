@@ -212,6 +212,7 @@ async function setup(options: SetupOptions = {}) {
     binding: overrides.binding ?? makeBinding(),
     lease: overrides.lease ?? lease,
     authority: overrides.authority ?? authority(),
+    ...(overrides.refUpdates === undefined ? {} : { refUpdates: overrides.refUpdates }),
     ...(overrides.expiresAt === undefined ? {} : { expiresAt: overrides.expiresAt }),
     ...(overrides.canDefer === undefined ? {} : { canDefer: overrides.canDefer }),
   })
@@ -299,10 +300,15 @@ describe('ProtectedExecutionHost', () => {
 
   it('applies the managed-merge expected-SHA ref transition once and executes once', async () => {
     const h = await setup({ operation: 'managed-merge', fingerprint: 'op-pair-feature-main' })
-    const prepared = h.host.prepare(h.prepareInput())
+    const updates = [{ ref: 'refs/heads/feature', expectedOldSha: SHA_B, newSha: SHA_D }] as const
+    const prepared = h.host.prepare(
+      h.prepareInput({
+        authority: h.authority({ approvedRefs: ['refs/heads/feature'] }),
+        refUpdates: updates,
+      }),
+    )
     expectPrepared(prepared)
     const refs = new Map(Object.entries(h.state.body.refs ?? {}))
-    const updates = [{ ref: 'refs/heads/feature', expectedOldSha: SHA_B, newSha: SHA_D }] as const
     let transitions = 0
     let merges = 0
     const result = await h.host.execute({
@@ -333,7 +339,15 @@ describe('ProtectedExecutionHost', () => {
 
   it('rejects stale-SHA before the ref transition and burns the authorization', async () => {
     const h = await setup({ operation: 'managed-merge', fingerprint: 'op-pair-feature-main' })
-    const prepared = h.host.prepare(h.prepareInput())
+    const staleUpdates = [
+      { ref: 'refs/heads/feature', expectedOldSha: SHA_D, newSha: SHA_A },
+    ] as const
+    const prepared = h.host.prepare(
+      h.prepareInput({
+        authority: h.authority({ approvedRefs: ['refs/heads/feature'] }),
+        refUpdates: staleUpdates,
+      }),
+    )
     expectPrepared(prepared)
     let transitions = 0
     let operations = 0
@@ -341,7 +355,7 @@ describe('ProtectedExecutionHost', () => {
       authorizationId: prepared.authorizationId,
       binding: h.makeBinding(),
       lease: h.lease,
-      refUpdates: [{ ref: 'refs/heads/feature', expectedOldSha: SHA_D, newSha: SHA_A }],
+      refUpdates: staleUpdates,
       refTransition: () => {
         transitions += 1
         return { ok: true }
@@ -373,14 +387,22 @@ describe('ProtectedExecutionHost', () => {
     expect(operations).toBe(0)
 
     const raced = await setup({ operation: 'managed-merge', fingerprint: 'op-pair-feature-main' })
-    const racedPrepared = raced.host.prepare(raced.prepareInput())
+    const racedUpdates = [
+      { ref: 'refs/heads/feature', expectedOldSha: SHA_B, newSha: SHA_D },
+    ] as const
+    const racedPrepared = raced.host.prepare(
+      raced.prepareInput({
+        authority: raced.authority({ approvedRefs: ['refs/heads/feature'] }),
+        refUpdates: racedUpdates,
+      }),
+    )
     expectPrepared(racedPrepared)
     let racedMerges = 0
     const race = await raced.host.execute({
       authorizationId: racedPrepared.authorizationId,
       binding: raced.makeBinding(),
       lease: raced.lease,
-      refUpdates: [{ ref: 'refs/heads/feature', expectedOldSha: SHA_B, newSha: SHA_D }],
+      refUpdates: racedUpdates,
       refTransition: () => ({ ok: false, reason: 'stale-sha' }),
       operation: () => {
         racedMerges += 1
@@ -389,6 +411,177 @@ describe('ProtectedExecutionHost', () => {
     })
     expectRefusal(race, 'DENY', 'stale-sha', false)
     expect(racedMerges).toBe(0)
+  })
+
+  it('binds exact approved ref updates at prepare and rejects unauthorized refs', async () => {
+    const archive = await setup({ operation: 'archive', fingerprint: 'op-archive' })
+    const prepared = archive.host.prepare(archive.prepareInput())
+    expectPrepared(prepared)
+    let transitions = 0
+    let operations = 0
+    const arbitrary = [{ ref: 'refs/heads/main', expectedOldSha: SHA_C, newSha: SHA_D }] as const
+    const injected = await archive.host.execute({
+      authorizationId: prepared.authorizationId,
+      binding: archive.makeBinding(),
+      lease: archive.lease,
+      refUpdates: arbitrary,
+      refTransition: () => {
+        transitions += 1
+        return { ok: true }
+      },
+      operation: () => {
+        operations += 1
+        return 'archived'
+      },
+    })
+    expectRefusal(injected, 'DENY', 'ref-unauthorized', false)
+    expect(transitions).toBe(0)
+    expect(operations).toBe(0)
+    const replay = await archive.host.execute({
+      authorizationId: prepared.authorizationId,
+      binding: archive.makeBinding(),
+      lease: archive.lease,
+      operation: () => {
+        operations += 1
+        return 'archived'
+      },
+    })
+    expectRefusal(replay, 'DENY', 'authorization-invalid', false)
+    expect(operations).toBe(0)
+
+    const archiveWithRef = archive.host.prepare(
+      archive.prepareInput({
+        authority: archive.authority({ approvedRefs: ['refs/heads/main'] }),
+        refUpdates: arbitrary,
+      }),
+    )
+    expectRefusal(archiveWithRef, 'DENY', 'ref-unauthorized', false)
+    for (const [operation, fingerprint] of [
+      ['goal-completion', 'op-goal'],
+      ['workflows-start', 'op-workflows-start'],
+    ] as const) {
+      const other = await setup({ operation, fingerprint })
+      const refused = other.host.prepare(
+        other.prepareInput({
+          authority: other.authority({ approvedRefs: ['refs/heads/main'] }),
+          refUpdates: arbitrary,
+        }),
+      )
+      expectRefusal(refused, 'DENY', 'ref-unauthorized', false)
+    }
+
+    const merge = await setup({ operation: 'managed-merge', fingerprint: 'op-pair-feature-main' })
+    const unapproved = merge.host.prepare(
+      merge.prepareInput({ authority: merge.authority(), refUpdates: arbitrary }),
+    )
+    expectRefusal(unapproved, 'DENY', 'ref-unauthorized', false)
+    const wrongTarget = merge.host.prepare(
+      merge.prepareInput({
+        authority: merge.authority({ approvedRefs: ['refs/heads/feature'] }),
+        refUpdates: arbitrary,
+      }),
+    )
+    expectRefusal(wrongTarget, 'DENY', 'ref-unauthorized', false)
+    const tagUpdate = [{ ref: 'refs/tags/v1', expectedOldSha: SHA_B, newSha: SHA_D }] as const
+    const tagTarget = merge.host.prepare(
+      merge.prepareInput({
+        authority: merge.authority({ approvedRefs: ['refs/tags/v1'] }),
+        refUpdates: tagUpdate,
+      }),
+    )
+    expectRefusal(tagTarget, 'DENY', 'ref-unauthorized', false)
+
+    const approvedUpdates = [
+      { ref: 'refs/heads/feature', expectedOldSha: SHA_B, newSha: SHA_D },
+    ] as const
+    const valid = merge.host.prepare(
+      merge.prepareInput({
+        authority: merge.authority({ approvedRefs: ['refs/heads/feature'] }),
+        refUpdates: approvedUpdates,
+      }),
+    )
+    expectPrepared(valid)
+    const changed = [{ ref: 'refs/heads/feature', expectedOldSha: SHA_B, newSha: SHA_A }] as const
+    const changedResult = await merge.host.execute({
+      authorizationId: valid.authorizationId,
+      binding: merge.makeBinding(),
+      lease: merge.lease,
+      refUpdates: changed,
+      refTransition: () => {
+        transitions += 1
+        return { ok: true }
+      },
+      operation: () => {
+        operations += 1
+        return 'merged'
+      },
+    })
+    expectRefusal(changedResult, 'DENY', 'ref-unauthorized', false)
+    expect(transitions).toBe(0)
+    expect(operations).toBe(0)
+  })
+
+  it('executes no operation after revoke, dispose or expiry during async refTransition', async () => {
+    const race = async (mode: 'revoke' | 'dispose' | 'expire', ttlMs?: number) => {
+      const h = await setup({
+        operation: 'managed-merge',
+        fingerprint: 'op-pair-feature-main',
+        ...(ttlMs === undefined ? {} : { ttlMs }),
+      })
+      const updates = [{ ref: 'refs/heads/feature', expectedOldSha: SHA_B, newSha: SHA_D }] as const
+      const prepared = h.host.prepare(
+        h.prepareInput({
+          authority: h.authority({ approvedRefs: ['refs/heads/feature'] }),
+          refUpdates: updates,
+        }),
+      )
+      expectPrepared(prepared)
+      const started = gate()
+      const release = gate()
+      let transitions = 0
+      let operations = 0
+      const running = h.host.execute({
+        authorizationId: prepared.authorizationId,
+        binding: h.makeBinding(),
+        lease: h.lease,
+        refUpdates: updates,
+        refTransition: async () => {
+          transitions += 1
+          started.resolve()
+          await release.promise
+          return { ok: true }
+        },
+        operation: () => {
+          operations += 1
+          return 'merged'
+        },
+      })
+      await started.promise
+      if (mode === 'revoke') {
+        expect(h.host.revoke({ session: 'session-1', turn: 'turn-1' }, 'user stop')).toBe(1)
+      } else if (mode === 'dispose') {
+        h.host.dispose('host unloaded')
+      } else {
+        h.state.clock.value = prepared.expiresAt
+      }
+      release.resolve()
+      return { result: await running, transitions, operations }
+    }
+
+    const revoked = await race('revoke')
+    expectRefusal(revoked.result, 'DENY', 'authorization-revoked', false)
+    expect(revoked.transitions).toBe(1)
+    expect(revoked.operations).toBe(0)
+
+    const disposed = await race('dispose')
+    expectRefusal(disposed.result, 'DENY', 'disposed', false)
+    expect(disposed.transitions).toBe(1)
+    expect(disposed.operations).toBe(0)
+
+    const expired = await race('expire', 60)
+    expectRefusal(expired.result, 'DENY', 'authorization-expired', false)
+    expect(expired.transitions).toBe(1)
+    expect(expired.operations).toBe(0)
   })
 
   it('rejects wrong pair, wrong operation and wrong fingerprint', async () => {

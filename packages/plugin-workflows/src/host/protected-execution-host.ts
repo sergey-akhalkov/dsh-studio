@@ -81,6 +81,7 @@ export type ProtectedHostRefusalCode =
   | 'integrity-failed'
   | 'worker-degraded'
   | 'frontier-unconfirmed'
+  | 'ref-unauthorized'
   | 'stale-sha'
   | 'ref-transition-failed'
   | 'operation-failed'
@@ -137,12 +138,15 @@ export interface ProtectedAuthority {
   readonly scopeId: string
   readonly boundaries: DecisionBoundaries
   readonly requiredFrontiers?: readonly RequiredProducerFrontier[]
+  /** Exact branch refs this prepared operation is allowed to transition. */
+  readonly approvedRefs?: readonly string[]
 }
 
 export interface ProtectedPrepareInput {
   readonly binding: ProtectedBinding
   readonly lease: RuntimeLease
   readonly authority: ProtectedAuthority
+  readonly refUpdates?: readonly ProtectedRefUpdate[]
   readonly expiresAt?: number
   readonly canDefer?: boolean
 }
@@ -208,6 +212,7 @@ export interface ProtectedExecutionHostOptions {
 interface PreparedContext {
   readonly binding: ProtectedBinding
   readonly authority: ProtectedAuthority
+  readonly refUpdates: readonly ProtectedRefUpdate[]
   readonly leaseOwner: string
   readonly leaseEpoch: number
   readonly authorizationExpiresAt: number
@@ -426,10 +431,23 @@ function normalizeAuthority(value: unknown): ProtectedAuthority | undefined {
     if (parsed === undefined) return undefined
     requiredFrontiers = parsed
   }
+  let approvedRefs: readonly string[] | undefined
+  if (value.approvedRefs !== undefined) {
+    if (!Array.isArray(value.approvedRefs) || value.approvedRefs.length > 64) return undefined
+    const seen = new Set<string>()
+    const refs: string[] = []
+    for (const ref of value.approvedRefs) {
+      if (!validRefName(ref) || seen.has(ref)) return undefined
+      seen.add(ref)
+      refs.push(ref)
+    }
+    approvedRefs = Object.freeze(refs)
+  }
   return Object.freeze({
     scopeId: value.scopeId,
     boundaries,
     ...(requiredFrontiers === undefined ? {} : { requiredFrontiers }),
+    ...(approvedRefs === undefined ? {} : { approvedRefs }),
   })
 }
 
@@ -469,6 +487,51 @@ function normalizeRefUpdates(value: unknown): readonly ProtectedRefUpdate[] | un
     )
   }
   return Object.freeze(updates)
+}
+
+function sameRefUpdates(
+  left: readonly ProtectedRefUpdate[],
+  right: readonly ProtectedRefUpdate[],
+): boolean {
+  if (left.length !== right.length) return false
+  return left.every((update, index) => {
+    const other = right[index]
+    return (
+      other !== undefined &&
+      update.ref === other.ref &&
+      update.expectedOldSha === other.expectedOldSha &&
+      update.newSha === other.newSha
+    )
+  })
+}
+
+function refUpdateApproval(
+  operation: ProtectedOperation,
+  authority: ProtectedAuthority,
+  updates: readonly ProtectedRefUpdate[],
+): ProtectedHostRefusal | undefined {
+  if (updates.length === 0) return undefined
+  if (operation !== 'managed-merge') {
+    return deny(
+      'ref-unauthorized',
+      `the protected ${operation} authorization cannot transition Git refs`,
+    )
+  }
+  for (const update of updates) {
+    if (!update.ref.startsWith('refs/heads/')) {
+      return deny(
+        'ref-unauthorized',
+        `the protected ${operation} target ${update.ref} is not an approved branch ref`,
+      )
+    }
+    if (authority.approvedRefs?.includes(update.ref) !== true) {
+      return deny(
+        'ref-unauthorized',
+        `the protected ${operation} authorization is not approved to update ${update.ref}`,
+      )
+    }
+  }
+  return undefined
 }
 
 function parseStoreBody(value: unknown): ProtectedStoreBody | undefined {
@@ -602,6 +665,16 @@ export class ProtectedExecutionHost {
       }
     }
     if (!canDefer) return PREPARED_RETRY_FALLBACK
+    let refUpdates: readonly ProtectedRefUpdate[] = Object.freeze([])
+    if (input.refUpdates !== undefined) {
+      const normalized = normalizeRefUpdates(input.refUpdates)
+      if (normalized === undefined) {
+        return deny('invalid-request', 'the protected ref updates are invalid')
+      }
+      refUpdates = normalized
+    }
+    const approvalIssue = refUpdateApproval(binding.operation, authority, refUpdates)
+    if (approvalIssue !== undefined) return approvalIssue
     if (input.lease.ownerId !== binding.owner || this.leases.ownerId !== binding.owner) {
       return deny('lease-invalid', 'the protected lease is not owned by the bound owner')
     }
@@ -636,6 +709,7 @@ export class ProtectedExecutionHost {
     this.prepared.set(grant.authorizationId, {
       binding,
       authority,
+      refUpdates,
       leaseOwner: input.lease.ownerId,
       leaseEpoch: input.lease.epoch,
       authorizationExpiresAt: grant.expiresAt,
@@ -680,6 +754,15 @@ export class ProtectedExecutionHost {
       await this.burnAuthorization(authorizationId, context.binding, shapeError.reason)
       return shapeError
     }
+    const requestedUpdates = normalizeRefUpdates(input.refUpdates ?? []) ?? []
+    if (!sameRefUpdates(requestedUpdates, context.refUpdates)) {
+      const issue = deny(
+        'ref-unauthorized',
+        'the protected ref updates do not match the prepared authorization',
+      )
+      await this.burnAuthorization(authorizationId, context.binding, issue.reason)
+      return issue
+    }
     const binding = copyBinding(input.binding)
     const lease = copyLease(input.lease)
     if (
@@ -692,7 +775,7 @@ export class ProtectedExecutionHost {
       await this.burnAuthorization(authorizationId, context.binding, issue.reason)
       return issue
     }
-    const updates = normalizeRefUpdates(input.refUpdates ?? []) ?? []
+    const updates = context.refUpdates
     let captured: ProtectedHostRefusal | undefined
     let verified: VerifiedCommit | undefined
     const fail = (issue: ProtectedHostRefusal) => {
@@ -803,6 +886,41 @@ export class ProtectedExecutionHost {
               const refIssue = this.checkExpectedRefs(verification.body, updates)
               if (refIssue !== undefined) return fail(refIssue)
               verified = { decision: fresh.decision, lease: copyLease(fencedLease) }
+              if (updates.length > 0) {
+                const transition = input.refTransition
+                if (transition === undefined) {
+                  return fail(
+                    deny('invalid-request', 'the protected ref transition callback is missing'),
+                  )
+                }
+                const liveBefore = this.liveCommitGuard(
+                  verified,
+                  currentBinding,
+                  context,
+                  fencedLease,
+                )
+                if (liveBefore !== undefined) return fail(liveBefore)
+                let transitionOutcome: ProtectedRefTransitionOutcome
+                try {
+                  transitionOutcome = await transition(updates, copyBinding(currentBinding))
+                } catch (error) {
+                  return fail(
+                    deny(
+                      'ref-transition-failed',
+                      `protected ref transition failed: ${errorText(error)}`,
+                    ),
+                  )
+                }
+                const transitionIssue = mapRefTransitionOutcome(transitionOutcome)
+                if (transitionIssue !== undefined) return fail(transitionIssue)
+                const liveAfter = this.liveCommitGuard(
+                  verified,
+                  currentBinding,
+                  context,
+                  fencedLease,
+                )
+                if (liveAfter !== undefined) return fail(liveAfter)
+              }
               return { ok: true as const, binding: copyBinding(currentBinding) }
             } catch (error) {
               return fail(
@@ -811,33 +929,8 @@ export class ProtectedExecutionHost {
             }
           },
           operation: async (currentBinding) => {
-            const ensureLive = (): void => {
-              const issue = this.liveCommitGuard(verified, currentBinding, context, fencedLease)
-              if (issue !== undefined) throw new ProtectedCommitAbort(issue)
-            }
-            ensureLive()
-            if (updates.length > 0) {
-              const transition = input.refTransition
-              if (transition === undefined) {
-                throw new ProtectedCommitAbort(
-                  deny('invalid-request', 'the protected ref transition callback is missing'),
-                )
-              }
-              let transitionOutcome: ProtectedRefTransitionOutcome
-              try {
-                transitionOutcome = await transition(updates, copyBinding(currentBinding))
-              } catch (error) {
-                throw new ProtectedCommitAbort(
-                  deny(
-                    'ref-transition-failed',
-                    `protected ref transition failed: ${errorText(error)}`,
-                  ),
-                )
-              }
-              const transitionIssue = mapRefTransitionOutcome(transitionOutcome)
-              if (transitionIssue !== undefined) throw new ProtectedCommitAbort(transitionIssue)
-              ensureLive()
-            }
+            const issue = this.liveCommitGuard(verified, currentBinding, context, fencedLease)
+            if (issue !== undefined) throw new ProtectedCommitAbort(issue)
             try {
               return await input.operation(copyBinding(currentBinding))
             } catch (error) {
@@ -1177,6 +1270,7 @@ export class ProtectedExecutionHost {
     if (/missing|revoked, or already consumed|already in progress|already consumed/u.test(reason)) {
       return deny('authorization-invalid', reason)
     }
+    if (/disposed|unloaded/u.test(reason)) return deny('disposed', reason)
     if (/stop|revok|cancel|dispose|unload/iu.test(reason)) {
       return deny('authorization-revoked', reason)
     }
