@@ -218,6 +218,11 @@ interface PreparedContext {
   readonly authorizationExpiresAt: number
 }
 
+interface ActiveAuthorization {
+  readonly binding: ProtectedBinding
+  revokedReason: string | undefined
+}
+
 interface VerifiedCommit {
   readonly decision: PreparedDecision
   readonly lease: RuntimeLease
@@ -303,6 +308,30 @@ function copyBinding(binding: ProtectedBinding): ProtectedBinding {
     operation: binding.operation,
     operationFingerprint: binding.operationFingerprint,
   })
+}
+
+function matchesRevocation(
+  binding: ProtectedBinding,
+  match: ProtectedRevocation | undefined,
+): boolean {
+  if (match === undefined) return true
+  if (!isRecord(match)) return true
+  for (const field of [
+    'workspace',
+    'session',
+    'turn',
+    'callId',
+    'owner',
+    'head',
+    'inputDigest',
+    'operation',
+    'operationFingerprint',
+  ] as const) {
+    const expected = match[field]
+    if (expected !== undefined && binding[field] !== expected) return false
+  }
+  if (match.generation !== undefined && binding.generation !== match.generation) return false
+  return true
 }
 
 function validBinding(value: unknown): value is ProtectedBinding {
@@ -616,6 +645,9 @@ export class ProtectedExecutionHost {
   private readonly workerHealth: (() => ProtectedWorkerHealth) | undefined
   private readonly canDefer: ((operation: ProtectedOperation) => boolean) | undefined
   private readonly prepared = new Map<string, PreparedContext>()
+  private readonly active = new Map<string, ActiveAuthorization>()
+  private disposed = false
+  private disposedReason = 'protected execution host disposed'
 
   constructor(options: ProtectedExecutionHostOptions) {
     if (
@@ -778,10 +810,15 @@ export class ProtectedExecutionHost {
     const updates = context.refUpdates
     let captured: ProtectedHostRefusal | undefined
     let verified: VerifiedCommit | undefined
+    const active: ActiveAuthorization = {
+      binding: context.binding,
+      revokedReason: undefined,
+    }
     const fail = (issue: ProtectedHostRefusal) => {
       captured = issue
       return { ok: false as const, status: issue.status, reason: issue.reason }
     }
+    this.active.set(authorizationId, active)
     try {
       return await this.leases.withFence(lease, async (fencedLease) => {
         const outcome = await this.executor.execute<T>({
@@ -789,37 +826,14 @@ export class ProtectedExecutionHost {
           binding,
           revalidate: async (currentBinding) => {
             try {
-              const beforeRead = this.safeNow()
-              if (beforeRead === undefined) {
-                return fail(deny('revalidation-failed', 'the protected clock is unavailable'))
-              }
-              if (
-                fencedLease.ownerId !== currentBinding.owner ||
-                fencedLease.ownerId !== this.leases.ownerId ||
-                fencedLease.epoch !== context.leaseEpoch
-              ) {
-                return fail(deny('lease-fenced', 'the protected lease owner or epoch changed'))
-              }
-              if (fencedLease.expiresAt <= beforeRead) {
-                return fail(
-                  deny('lease-fenced', 'the protected lease is stale or expired before commit'),
-                )
-              }
-              if (!this.workerReady()) {
-                return fail(
-                  pending(
-                    'worker-degraded',
-                    'the workflows worker is degraded; retry after recovery',
-                  ),
-                )
-              }
-              const initial = this.checkStateAndDecision(
+              const initial = this.liveCommitGuard(
+                active,
+                undefined,
                 currentBinding,
-                context.authority,
-                beforeRead,
-                'execute',
+                context,
+                fencedLease,
               )
-              if (!initial.ok) return fail(initial)
+              if (initial !== undefined) return fail(initial)
               let signed: SignedProtectedStore | undefined
               try {
                 signed = await this.readStore()
@@ -894,6 +908,7 @@ export class ProtectedExecutionHost {
                   )
                 }
                 const liveBefore = this.liveCommitGuard(
+                  active,
                   verified,
                   currentBinding,
                   context,
@@ -914,6 +929,7 @@ export class ProtectedExecutionHost {
                 const transitionIssue = mapRefTransitionOutcome(transitionOutcome)
                 if (transitionIssue !== undefined) return fail(transitionIssue)
                 const liveAfter = this.liveCommitGuard(
+                  active,
                   verified,
                   currentBinding,
                   context,
@@ -929,7 +945,13 @@ export class ProtectedExecutionHost {
             }
           },
           operation: async (currentBinding) => {
-            const issue = this.liveCommitGuard(verified, currentBinding, context, fencedLease)
+            const issue = this.liveCommitGuard(
+              active,
+              verified,
+              currentBinding,
+              context,
+              fencedLease,
+            )
             if (issue !== undefined) throw new ProtectedCommitAbort(issue)
             try {
               return await input.operation(copyBinding(currentBinding))
@@ -956,17 +978,37 @@ export class ProtectedExecutionHost {
       const issue = deny('revalidation-failed', `protected execution failed: ${errorText(error)}`)
       await this.burnAuthorization(authorizationId, context.binding, issue.reason)
       return issue
+    } finally {
+      this.active.delete(authorizationId)
     }
   }
 
   /** Revoke pending or in-flight authorizations, for example on Stop, cancel or external write. */
   revoke(match?: ProtectedRevocation, reason = 'protected authorization revoked'): number {
-    if (match === undefined) this.prepared.clear()
+    if (match === undefined) {
+      this.prepared.clear()
+    } else {
+      for (const [id, context] of this.prepared) {
+        if (matchesRevocation(context.binding, match)) this.prepared.delete(id)
+      }
+    }
+    for (const record of this.active.values()) {
+      if (matchesRevocation(record.binding, match) && record.revokedReason === undefined) {
+        record.revokedReason = reason
+      }
+    }
     return this.executor.revoke(match, reason)
   }
 
   dispose(reason = 'protected execution host disposed'): void {
+    if (!this.disposed) {
+      this.disposed = true
+      this.disposedReason = reason
+    }
     this.prepared.clear()
+    for (const record of this.active.values()) {
+      if (record.revokedReason === undefined) record.revokedReason = reason
+    }
     this.executor.dispose(reason)
   }
 
@@ -1174,17 +1216,23 @@ export class ProtectedExecutionHost {
   }
 
   private liveCommitGuard(
+    active: ActiveAuthorization,
     verified: VerifiedCommit | undefined,
     binding: ProtectedBinding,
     context: PreparedContext,
     lease: RuntimeLease,
   ): ProtectedHostRefusal | undefined {
+    if (this.disposed) return deny('disposed', this.disposedReason)
+    if (active.revokedReason !== undefined) {
+      return deny('authorization-revoked', active.revokedReason)
+    }
     const now = this.safeNow()
     if (now === undefined) {
       return deny('revalidation-failed', 'the protected clock is unavailable')
     }
     if (
       lease.ownerId !== binding.owner ||
+      lease.ownerId !== this.leases.ownerId ||
       lease.epoch !== context.leaseEpoch ||
       this.leases.ownerId !== binding.owner
     ) {
@@ -1203,6 +1251,9 @@ export class ProtectedExecutionHost {
     if (!state.ok) return state
     if (verified !== undefined && !sameDecision(state.decision, verified.decision)) {
       return deny('decision-stale', 'the protected prepared decision changed before commit')
+    }
+    if (lease.storeRevision !== state.decision.boundaries.storeRevision) {
+      return deny('lease-fenced', 'the protected lease store revision changed before commit')
     }
     return undefined
   }

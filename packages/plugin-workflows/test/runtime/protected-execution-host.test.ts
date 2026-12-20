@@ -584,6 +584,72 @@ describe('ProtectedExecutionHost', () => {
     expect(expired.operations).toBe(0)
   })
 
+  it('checks revoke, dispose and expiry after delayed readStore before refTransition and operation', async () => {
+    const race = async (mode: 'revoke' | 'dispose' | 'expire', ttlMs?: number) => {
+      const h = await setup({
+        operation: 'managed-merge',
+        fingerprint: 'op-pair-feature-main',
+        ...(ttlMs === undefined ? {} : { ttlMs }),
+      })
+      const updates = [{ ref: 'refs/heads/feature', expectedOldSha: SHA_B, newSha: SHA_D }] as const
+      const prepared = h.host.prepare(
+        h.prepareInput({
+          authority: h.authority({ approvedRefs: ['refs/heads/feature'] }),
+          refUpdates: updates,
+        }),
+      )
+      expectPrepared(prepared)
+      const started = gate()
+      const release = gate()
+      h.state.read = async () => {
+        started.resolve()
+        await release.promise
+        return signProtectedStore(h.state.body, AUTH)
+      }
+      let transitions = 0
+      let operations = 0
+      const running = h.host.execute({
+        authorizationId: prepared.authorizationId,
+        binding: h.makeBinding(),
+        lease: h.lease,
+        refUpdates: updates,
+        refTransition: () => {
+          transitions += 1
+          return { ok: true }
+        },
+        operation: () => {
+          operations += 1
+          return 'merged'
+        },
+      })
+      await started.promise
+      if (mode === 'revoke') {
+        expect(h.host.revoke({ session: 'session-1', turn: 'turn-1' }, 'user stop')).toBe(1)
+      } else if (mode === 'dispose') {
+        h.host.dispose('host unloaded')
+      } else {
+        h.state.clock.value = prepared.expiresAt
+      }
+      release.resolve()
+      return { result: await running, transitions, operations }
+    }
+
+    const revoked = await race('revoke')
+    expectRefusal(revoked.result, 'DENY', 'authorization-revoked', false)
+    expect(revoked.transitions).toBe(0)
+    expect(revoked.operations).toBe(0)
+
+    const disposed = await race('dispose')
+    expectRefusal(disposed.result, 'DENY', 'disposed', false)
+    expect(disposed.transitions).toBe(0)
+    expect(disposed.operations).toBe(0)
+
+    const expired = await race('expire', 60)
+    expectRefusal(expired.result, 'DENY', 'authorization-expired', false)
+    expect(expired.transitions).toBe(0)
+    expect(expired.operations).toBe(0)
+  })
+
   it('rejects wrong pair, wrong operation and wrong fingerprint', async () => {
     const h = await setup({ operation: 'managed-merge', fingerprint: 'op-pair-feature-main' })
     const prepared = h.host.prepare(h.prepareInput())
