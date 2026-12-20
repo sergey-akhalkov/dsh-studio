@@ -135,6 +135,12 @@ import {
   turnCloseRevision,
 } from './handlers/close-state.js'
 import {
+  canonicalLaneRoot,
+  preExecuteOperationKeyOf,
+  protectedExecFingerprintOf,
+  workerLaneGuardIdentityKey,
+} from './handlers/guard-keys.js'
+import {
   boundedToolResultMetadata,
   boundedToolResultText,
   boundedWorkerReceiptText,
@@ -400,6 +406,7 @@ import {
 import { ownerIntakeStateFile } from './runtime/owner-intake-storage.js'
 import { ProjectionStore } from './runtime/projections.js'
 import { HandlerLatencyRecorder, type MeasuredHandler, measuredCallback } from './runtime/spans.js'
+import { RuntimeWorkerError } from './runtime/worker-runtime.js'
 import {
   hostSubagentRunner as buildSubagentRunner,
   capturedAssignmentIdForChild,
@@ -1480,6 +1487,133 @@ async function workerVerifyEvidenceFor(
     },
     { workspace: context.workspace },
   )) as Awaited<ReturnType<typeof verifyEvidence>>
+}
+
+/** Fence/stop errors must propagate; only an unavailable worker falls back locally. */
+function isHeavyFenceError(error: unknown): boolean {
+  return (
+    error instanceof RuntimeWorkerError &&
+    (error.code === 'cancelled' || error.code === 'stale-generation' || error.code === 'disposed')
+  )
+}
+
+/**
+ * Trigger evaluation on the bounded heavy worker with an exact in-process
+ * fallback. Dedupe keys travel as plain data so the worker rebuilds the same
+ * predicate; a stale fence never falls back.
+ */
+async function workerTriggerEvaluationFor(
+  heavy: HostHeavyTasks,
+  workspace: string,
+  definition: Definition,
+  event: DefinitionEvent,
+  options: {
+    readonly enabled?: boolean
+    readonly ready?: boolean
+    readonly applicability?: boolean
+    readonly conditions?: ReadonlyMap<string, boolean>
+    readonly conditionError?: string
+    readonly dedupeKeys?: readonly string[]
+    readonly signal?: AbortSignal
+  } = {},
+): Promise<DefinitionEvaluation> {
+  const context: Record<string, unknown> = {
+    ...(options.enabled === undefined ? {} : { enabled: options.enabled }),
+    ...(options.ready === undefined ? {} : { ready: options.ready }),
+    ...(options.applicability === undefined ? {} : { applicability: options.applicability }),
+    ...(options.conditions === undefined ? {} : { conditions: new Map(options.conditions) }),
+    ...(options.conditionError === undefined ? {} : { conditionError: options.conditionError }),
+  }
+  try {
+    return (await heavy.run(
+      'trigger/evaluate',
+      {
+        definition,
+        event,
+        context,
+        ...(options.dedupeKeys === undefined ? {} : { dedupeKeys: [...options.dedupeKeys] }),
+      },
+      {
+        workspace,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      },
+    )) as DefinitionEvaluation
+  } catch (error) {
+    if (isHeavyFenceError(error) || options.signal?.aborted === true) throw error
+    const keys = new Set(options.dedupeKeys ?? [])
+    return evaluateDefinitionTrigger(definition, event, {
+      ...(options.enabled === undefined ? {} : { enabled: options.enabled }),
+      ...(options.ready === undefined ? {} : { ready: options.ready }),
+      ...(options.applicability === undefined ? {} : { applicability: options.applicability }),
+      ...(options.conditions === undefined ? {} : { conditions: options.conditions }),
+      ...(options.conditionError === undefined ? {} : { conditionError: options.conditionError }),
+      isDuplicate: (key) => keys.has(key),
+    })
+  }
+}
+
+/** Intent classification on the heavy worker; classifier rules stay pure. */
+async function workerIntentClassificationFor(
+  heavy: HostHeavyTasks,
+  workspace: string,
+  text: string,
+  signal?: AbortSignal,
+): Promise<ReturnType<typeof classifyIntent>> {
+  try {
+    return (await heavy.run(
+      'trigger/classify-intent',
+      { text },
+      { workspace, ...(signal === undefined ? {} : { signal }) },
+    )) as ReturnType<typeof classifyIntent>
+  } catch (error) {
+    if (isHeavyFenceError(error) || signal?.aborted === true) throw error
+    return classifyIntent(text)
+  }
+}
+
+/** Intent trigger evaluation on the heavy worker with the same dedupe data. */
+async function workerIntentEvaluationFor(
+  heavy: HostHeavyTasks,
+  workspace: string,
+  definition: Definition,
+  classification: NonNullable<ReturnType<typeof classifyIntent>>,
+  context: {
+    readonly enabled?: boolean
+    readonly ready?: boolean
+    readonly allowIntent?: boolean
+    readonly confirmed?: boolean
+    readonly session?: string
+    readonly workspace?: string
+    readonly turn?: number
+  },
+  dedupeKeys: readonly string[],
+  signal?: AbortSignal,
+): Promise<DefinitionEvaluation> {
+  const serialized = {
+    ...(context.enabled === undefined ? {} : { enabled: context.enabled }),
+    ...(context.ready === undefined ? {} : { ready: context.ready }),
+    ...(context.allowIntent === undefined ? {} : { allowIntent: context.allowIntent }),
+    ...(context.confirmed === undefined ? {} : { confirmed: context.confirmed }),
+    ...(context.session === undefined ? {} : { session: context.session }),
+    ...(context.workspace === undefined ? {} : { workspace: context.workspace }),
+    ...(context.turn === undefined ? {} : { turn: context.turn }),
+  }
+  try {
+    return (await heavy.run(
+      'trigger/evaluate-intent',
+      { definition, classification, context: serialized, dedupeKeys: [...dedupeKeys] },
+      { workspace, ...(signal === undefined ? {} : { signal }) },
+    )) as DefinitionEvaluation
+  } catch (error) {
+    if (isHeavyFenceError(error) || signal?.aborted === true) throw error
+    const keys = new Set(dedupeKeys)
+    return evaluateIntentDefinition(definition, classification, {
+      ...serialized,
+      allowIntent: context.allowIntent ?? false,
+      confirmed: context.confirmed ?? false,
+      isDuplicate: (key) => keys.has(key),
+    })
+  }
 }
 
 /** Worker-backed change digest for module-level helpers outside one plugin closure. */
@@ -5337,6 +5471,58 @@ export function apply(
       ...(cwd === undefined ? {} : { cwd }),
     }
   }
+  /**
+   * Synchronous plan/checkpoint lane lookup used only while managed execution
+   * is disabled (there is no managed binding to resolve). When managed
+   * execution is enabled the tagged start resolves in the background.
+   * shortcut: reads tasks.md/checkpoint JSON synchronously in this disabled
+   * mode; upgrade to a prepared lane catalog if managed-off handlers must do
+   * zero filesystem reads.
+   */
+  const laneStartTargetImmediate = (
+    workspace: string,
+    session: string,
+    turn: number | undefined,
+    args: Readonly<Record<string, unknown>>,
+    checkpointRoot: string = workspace,
+  ): PendingLaneStart | undefined => {
+    const tags: readonly LaneStartTag[] = startTagsOf(args)
+    if (tags.length !== 1) return undefined
+    const tag = tags[0] as LaneStartTag
+    const cwd = typeof args.cwd === 'string' ? args.cwd : undefined
+    if (tag.kind === 'plan') {
+      const change = tag.change ?? ''
+      let plan: string
+      try {
+        plan = readFileSync(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8')
+      } catch {
+        return undefined
+      }
+      const lane = taskLanes(plan).find((entry) => entry.n === tag.n)
+      if (lane === undefined || lane.title === '') return undefined
+      return {
+        callId: '',
+        change,
+        laneKey: lane.title,
+        planTag: `${change}#${String(lane.n)}`,
+        fingerprint: laneFingerprint(change, lane),
+        mode: lane.mode,
+        scope: lane.owned,
+        ...(cwd === undefined ? {} : { cwd }),
+      }
+    }
+    const lane = goalCheckpointLane(workspace, session, turn, tag, checkpointRoot)
+    if (lane === undefined) return undefined
+    return {
+      callId: '',
+      change: '',
+      laneKey: lane.id,
+      fingerprint: lane.fingerprint,
+      mode: lane.mode,
+      scope: lane.scope,
+      ...(cwd === undefined ? {} : { cwd }),
+    }
+  }
 
   /** The current pre-step index per session, for checkpoint freshness. */
   const turnSteps = new Map<string, number>()
@@ -7386,7 +7572,18 @@ export function apply(
                 intentGeneration !== sessionGeneration(sessionId) ||
                 intentSignal?.aborted === true ||
                 turnCancelled(sessionId, intentTurn)
-              const classification = classifyIntent(text)
+              let classification: ReturnType<typeof classifyIntent>
+              try {
+                classification = await workerIntentClassificationFor(
+                  heavyTasks,
+                  activeWorkspace,
+                  text,
+                  intentSignal,
+                )
+              } catch {
+                return
+              }
+              if (intentAborted()) return
               if (classification !== undefined) {
                 submitRuntimeEvent(
                   activeWorkspace,
@@ -7592,7 +7789,24 @@ export function apply(
                 }
                 const rows: DefinitionEvaluation[] = []
                 for (const definition of intentDefinitions) {
-                  const row = evaluateIntentDefinition(definition, classification, intentContext)
+                  const row = await workerIntentEvaluationFor(
+                    heavyTasks,
+                    activeWorkspace,
+                    definition,
+                    classification,
+                    {
+                      allowIntent: intentContext.allowIntent,
+                      confirmed: intentContext.confirmed,
+                      enabled: intentContext.enabled,
+                      ready: intentContext.ready,
+                      session: intentContext.session,
+                      workspace: intentContext.workspace,
+                      turn: intentContext.turn,
+                    },
+                    [...sessionSeen.keys()],
+                    intentSignal,
+                  )
+                  if (intentAborted()) return
                   if (!row.matched) {
                     rows.push(row)
                     continue
@@ -14005,29 +14219,37 @@ export function apply(
         ...(command === undefined ? {} : { command }),
       }
       const previewMetrics = turnMetrics.get(sessionId)
-      const previews = definitions.map((definition) => {
-        const applicability =
-          definition.trigger.applicability === 'checkpoint-required'
-            ? checkpointRequired({
-                toolCalls: previewMetrics?.toolCalls ?? 0,
-                ...(previewMetrics?.lastTool === undefined
-                  ? {}
-                  : { lastTool: previewMetrics.lastTool }),
-                ...(previewMetrics?.lastAskOutcome === undefined
-                  ? {}
-                  : { lastAskOutcome: previewMetrics.lastAskOutcome }),
-                written: previewMetrics?.written ?? 0,
-                workers: previewMetrics?.workers ?? 0,
-              })
-            : undefined
-        return {
-          definition,
-          evaluation: evaluateDefinitionTrigger(definition, observed, {
-            ...(applicability === undefined ? {} : { applicability }),
-            isDuplicate: () => false,
-          }),
-        }
-      })
+      const previews = await Promise.all(
+        definitions.map(async (definition) => {
+          const applicability =
+            definition.trigger.applicability === 'checkpoint-required'
+              ? checkpointRequired({
+                  toolCalls: previewMetrics?.toolCalls ?? 0,
+                  ...(previewMetrics?.lastTool === undefined
+                    ? {}
+                    : { lastTool: previewMetrics.lastTool }),
+                  ...(previewMetrics?.lastAskOutcome === undefined
+                    ? {}
+                    : { lastAskOutcome: previewMetrics.lastAskOutcome }),
+                  written: previewMetrics?.written ?? 0,
+                  workers: previewMetrics?.workers ?? 0,
+                })
+              : undefined
+          return {
+            definition,
+            evaluation: await workerTriggerEvaluationFor(
+              heavyTasks,
+              workspace,
+              definition,
+              observed,
+              {
+                ...(applicability === undefined ? {} : { applicability }),
+                dedupeKeys: [],
+              },
+            ),
+          }
+        }),
+      )
       const couldAct = previews.some(({ evaluation }) => evaluation.matched)
       if (cancelled()) {
         return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
@@ -14216,10 +14438,16 @@ export function apply(
                     workers: currentMetrics?.workers ?? 0,
                   })
                 : undefined
-            const evaluation = evaluateDefinitionTrigger(definition, observed, {
-              ...(applicability === undefined ? {} : { applicability }),
-              isDuplicate: (key) => sessionSeen.has(key),
-            })
+            const evaluation = await workerTriggerEvaluationFor(
+              heavyTasks,
+              workspace,
+              definition,
+              observed,
+              {
+                ...(applicability === undefined ? {} : { applicability }),
+                dedupeKeys: [...sessionSeen.keys()],
+              },
+            )
             const row: TriggerEvaluationRecord = {
               id: `definition:${definition.id}`,
               matched: evaluation.matched,
@@ -15020,19 +15248,7 @@ export function apply(
     workspace: string,
     exec: Readonly<ToolExecution>,
     command: string | undefined,
-  ): string => {
-    let args = ''
-    try {
-      args = JSON.stringify(exec.arguments ?? null) ?? ''
-    } catch {
-      args = String(exec.callId ?? exec.name)
-    }
-    return createHash('sha256')
-      .update(
-        `${workspaceStoreKey(workspace)}\u0000${exec.name}\u0000${command ?? ''}\u0000${args}`,
-      )
-      .digest('hex')
-  }
+  ): string => protectedExecFingerprintOf(workspaceStoreKey(workspace), exec, command)
   const protectedCallKey = (
     workspace: string,
     exec: Readonly<ToolExecution>,
@@ -15104,19 +15320,15 @@ export function apply(
     sessionId: string,
     exec: Readonly<ToolExecution>,
     command: string | undefined,
-  ): string => {
-    const operation =
-      command !== undefined
-        ? `${shellWorkdirOf(exec) ?? ''}\u0000${command}`
-        : (() => {
-            try {
-              return JSON.stringify(exec.arguments ?? null)
-            } catch {
-              return String(exec.callId ?? exec.name)
-            }
-          })()
-    return `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${exec.name}\u0000${operation}`
-  }
+  ): string =>
+    preExecuteOperationKeyOf(
+      workspaceStoreKey(workspace),
+      sessionId,
+      exec.name,
+      exec,
+      command,
+      shellWorkdirOf(exec),
+    )
   const applyPreExecuteSideEffects = (
     exec: Readonly<ToolExecution>,
     workspace: string,
@@ -16482,13 +16694,19 @@ export function apply(
     readonly effectiveCwdReal?: string
     readonly verifiedRoot?: string
     readonly verifiedStore?: string
+    /** True after the background retry recheck proved the canonical root and pending entry. */
+    readonly revalidated?: boolean
   }
   const workerLaneGuards = new Map<string, PreparedWorkerLaneGuard>()
   const workerLaneGuardPreparing = new Set<string>()
-  const canonicalLaneRoot = (value: string): string => {
-    const unified = resolve(value).replaceAll('\\', '/').replace(/\/+$/u, '')
-    return process.platform === 'win32' ? unified.toLowerCase() : unified
+  const workerLaneGuardRevalidating = new Set<string>()
+  interface PreparedWorkerLaneTarget {
+    readonly identity: string
+    readonly target: PendingLaneStart | undefined
+    readonly denyReason?: string
   }
+  const workerLaneStartTargets = new Map<string, PreparedWorkerLaneTarget>()
+  const workerLaneStartTargetPreparing = new Set<string>()
   const canonicalLanePath = async (value: string): Promise<string | undefined> => {
     try {
       return canonicalLaneRoot(await realpath(value))
@@ -16496,22 +16714,95 @@ export function apply(
       return undefined
     }
   }
-  const workerLaneGuardIdentityKey = (
+  const storeWorkerLaneGuard = (key: string, outcome: PreparedWorkerLaneGuard): void => {
+    if (workerLaneGuards.size >= 512) {
+      const oldest = workerLaneGuards.keys().next().value
+      if (oldest !== undefined) workerLaneGuards.delete(oldest)
+    }
+    workerLaneGuards.set(key, outcome)
+  }
+  const laneArgsIdentity = (
+    exec: Readonly<ToolExecution>,
+    turn: number | undefined,
+    checkpointRoot: string,
+  ): string => {
+    let args = ''
+    try {
+      args = JSON.stringify(exec.arguments ?? null) ?? ''
+    } catch {
+      args = String(exec.callId ?? exec.name)
+    }
+    return createHash('sha256')
+      .update(`${exec.name}\u0000${String(turn ?? '')}\u0000${checkpointRoot}\u0000${args}`)
+      .digest('hex')
+  }
+  /**
+   * Resolve the tagged lane start in the background: execution-service reads,
+   * plan-file reads and checkpoint scans never run inside the handler.
+   */
+  const prepareWorkerLaneTarget = (
+    workspace: string,
+    session: string,
+    turn: number | undefined,
+    args: Readonly<Record<string, unknown>>,
+    checkpointRoot: string,
+    requestedGeneration: number,
+    key: string,
+    identity: string,
+    callId: string,
     effectiveCwd: string,
-    cwd: string,
-    target: PendingLaneStart,
-  ): string =>
-    [
-      effectiveCwd,
-      cwd,
-      target.laneKey,
-      target.fingerprint,
-      target.mode,
-      target.change,
-      target.planTag ?? '',
-      target.root ?? '',
-      target.store ?? '',
-    ].join('\u0000')
+  ): void => {
+    if (workerLaneStartTargetPreparing.has(key) || pluginDisposed) return
+    workerLaneStartTargetPreparing.add(key)
+    backgroundTask(workspace, 'worker-lane-target', async () => {
+      try {
+        let outcome: PreparedWorkerLaneTarget
+        try {
+          outcome = {
+            identity,
+            target: await laneStartTarget(workspace, session, turn, args, checkpointRoot),
+          }
+        } catch (error) {
+          outcome =
+            error instanceof LaneRootStoreError
+              ? {
+                  identity,
+                  target: undefined,
+                  denyReason: `lane root guard: the root reservation could not be verified or committed (${error.message}); the write start was not launched.`,
+                }
+              : { identity, target: undefined }
+        }
+        if (pluginDisposed || sessionGeneration(session) !== requestedGeneration) return
+        if (workerLaneStartTargets.size >= 512) {
+          const oldest = workerLaneStartTargets.keys().next().value
+          if (oldest !== undefined) workerLaneStartTargets.delete(oldest)
+        }
+        workerLaneStartTargets.set(key, outcome)
+        // A write lane reserves its verified root without waiting for the retry.
+        const target = outcome.target
+        if (
+          target !== undefined &&
+          target.mode === 'write' &&
+          target.cwd !== undefined &&
+          sessionGeneration(session) === requestedGeneration
+        ) {
+          prepareWorkerLaneRoot(
+            workspace,
+            session,
+            requestedGeneration,
+            key,
+            target,
+            callId,
+            effectiveCwd,
+            target.cwd,
+            workerLaneGuardIdentityKey(effectiveCwd, target.cwd, target),
+          )
+        }
+      } finally {
+        workerLaneStartTargetPreparing.delete(key)
+      }
+    })
+  }
   const rememberPendingLaneStart = (
     session: string,
     callId: string,
@@ -16636,13 +16927,74 @@ export function apply(
                 }
         }
         if (pluginDisposed || sessionGeneration(session) !== requestedGeneration) return
-        if (workerLaneGuards.size >= 512) {
-          const oldest = workerLaneGuards.keys().next().value
-          if (oldest !== undefined) workerLaneGuards.delete(oldest)
-        }
-        workerLaneGuards.set(key, outcome)
+        storeWorkerLaneGuard(key, outcome)
       } finally {
         workerLaneGuardPreparing.delete(key)
+      }
+    })
+  }
+  /**
+   * Recheck a prepared allow against the live canonical paths in the
+   * background: a junction/symlink retarget between preparation and retry must
+   * never reuse the earlier allow.
+   */
+  const revalidateWorkerLaneGuard = (
+    workspace: string,
+    session: string,
+    requestedGeneration: number,
+    key: string,
+    target: PendingLaneStart,
+    callId: string,
+    effectiveCwd: string,
+    cwd: string,
+    identityKey: string,
+    prepared: PreparedWorkerLaneGuard,
+  ): void => {
+    if (workerLaneGuardRevalidating.has(key) || pluginDisposed) return
+    workerLaneGuardRevalidating.add(key)
+    backgroundTask(workspace, 'worker-lane-recheck', async () => {
+      try {
+        const retryEffectiveReal = await canonicalLanePath(effectiveCwd)
+        const retryTargetReal = await canonicalLanePath(resolve(effectiveCwd, cwd))
+        if (pluginDisposed || sessionGeneration(session) !== requestedGeneration) return
+        if (
+          retryEffectiveReal !== undefined &&
+          retryEffectiveReal === prepared.effectiveCwdReal &&
+          retryTargetReal !== undefined &&
+          retryTargetReal === prepared.verifiedRoot
+        ) {
+          const pending = (pendingLaneStarts.get(session) ?? []).find(
+            (entry) => entry.callId === callId,
+          )
+          if (
+            pending !== undefined &&
+            pending.root === prepared.verifiedRoot &&
+            pending.store === prepared.verifiedStore &&
+            pending.laneKey === target.laneKey &&
+            pending.fingerprint === target.fingerprint &&
+            pending.mode === target.mode &&
+            pending.change === target.change &&
+            pending.planTag === target.planTag &&
+            pending.cwd === target.cwd
+          ) {
+            storeWorkerLaneGuard(key, { ...prepared, revalidated: true })
+            return
+          }
+        }
+        forgetPendingLaneStart(session, callId)
+        prepareWorkerLaneRoot(
+          workspace,
+          session,
+          requestedGeneration,
+          key,
+          target,
+          callId,
+          effectiveCwd,
+          cwd,
+          identityKey,
+        )
+      } finally {
+        workerLaneGuardRevalidating.delete(key)
       }
     })
   }
@@ -16707,15 +17059,49 @@ export function apply(
         if (workspace === undefined) return await next()
         const session = String(agent.session.id)
         const effectiveCwd = sessionCwd(services, agent.session)
-        const target = await laneStartTarget(
-          workspace,
-          session,
-          turns.get(session),
-          exec.arguments as Record<string, unknown>,
-          agent.session.header.cwd ?? workspace,
-        )
-        if (target === undefined) return await next()
+        const sessionTurn = turns.get(session)
+        const checkpointRoot = agent.session.header.cwd ?? workspace
         const callId = String(exec.callId)
+        const generation = sessionGeneration(session)
+        const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${callId}`
+        let target: PendingLaneStart | undefined
+        if (!executionService.enabled) {
+          target = laneStartTargetImmediate(
+            workspace,
+            session,
+            sessionTurn,
+            exec.arguments as Record<string, unknown>,
+            checkpointRoot,
+          )
+        } else {
+          const identity = laneArgsIdentity(exec, sessionTurn, checkpointRoot)
+          const preparedTarget = workerLaneStartTargets.get(key)
+          if (preparedTarget === undefined || preparedTarget.identity !== identity) {
+            if (preparedTarget !== undefined) workerLaneStartTargets.delete(key)
+            prepareWorkerLaneTarget(
+              workspace,
+              session,
+              sessionTurn,
+              exec.arguments as Record<string, unknown>,
+              checkpointRoot,
+              generation,
+              key,
+              identity,
+              callId,
+              effectiveCwd,
+            )
+            return {
+              kind: 'deny' as const,
+              reason: 'workflows state is being prepared; retry the call',
+            }
+          }
+          workerLaneStartTargets.delete(key)
+          if (preparedTarget.denyReason !== undefined) {
+            return { kind: 'deny' as const, reason: preparedTarget.denyReason }
+          }
+          target = preparedTarget.target
+        }
+        if (target === undefined) return await next()
         if (target.mode !== 'write') {
           rememberPendingLaneStart(session, callId, target)
           return await next()
@@ -16726,8 +17112,6 @@ export function apply(
             reason: `lane root guard: lane "${target.laneKey}" runs in write mode and needs a cwd that resolves to its own sibling checkout; the lead root stays reserved for read lanes. Nothing was started.`,
           }
         }
-        const generation = sessionGeneration(session)
-        const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${callId}`
         const identityKey = workerLaneGuardIdentityKey(effectiveCwd, target.cwd, target)
         const prepared = workerLaneGuards.get(key)
         if (prepared !== undefined) {
@@ -16739,32 +17123,46 @@ export function apply(
                 reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
               }
             }
-            if (prepared.verifiedRoot !== undefined && prepared.effectiveCwdReal !== undefined) {
-              // Re-resolve the canonical paths at retry: a junction/symlink
-              // retarget leaves the argument string unchanged while the actual
-              // checkout moves, so only the canonical root may authorize launch.
-              const retryEffectiveReal = await canonicalLanePath(effectiveCwd)
-              const retryTargetReal = await canonicalLanePath(resolve(effectiveCwd, target.cwd))
+            if (prepared.revalidated === true) {
+              const pending = (pendingLaneStarts.get(session) ?? []).find(
+                (entry) => entry.callId === callId,
+              )
               if (
-                retryEffectiveReal === prepared.effectiveCwdReal &&
-                retryTargetReal === prepared.verifiedRoot
+                pending !== undefined &&
+                pending.root === prepared.verifiedRoot &&
+                pending.store === prepared.verifiedStore &&
+                pending.laneKey === target.laneKey &&
+                pending.fingerprint === target.fingerprint &&
+                pending.mode === target.mode &&
+                pending.change === target.change &&
+                pending.planTag === target.planTag &&
+                pending.cwd === target.cwd
               ) {
-                const pending = (pendingLaneStarts.get(session) ?? []).find(
-                  (entry) => entry.callId === callId,
-                )
-                if (
-                  pending !== undefined &&
-                  pending.root === prepared.verifiedRoot &&
-                  pending.store === prepared.verifiedStore &&
-                  pending.laneKey === target.laneKey &&
-                  pending.fingerprint === target.fingerprint &&
-                  pending.mode === target.mode &&
-                  pending.change === target.change &&
-                  pending.planTag === target.planTag &&
-                  pending.cwd === target.cwd
-                ) {
-                  return await next()
-                }
+                return await next()
+              }
+            } else if (
+              prepared.verifiedRoot !== undefined &&
+              prepared.effectiveCwdReal !== undefined
+            ) {
+              // Re-resolve the canonical paths in the background at retry: a
+              // junction/symlink retarget leaves the argument string unchanged
+              // while the actual checkout moves, so only the canonical root
+              // may authorize launch.
+              revalidateWorkerLaneGuard(
+                workspace,
+                session,
+                generation,
+                key,
+                target,
+                callId,
+                effectiveCwd,
+                target.cwd,
+                identityKey,
+                prepared,
+              )
+              return {
+                kind: 'deny' as const,
+                reason: 'workflows state is being prepared; retry the call',
               }
             }
           }
