@@ -14518,8 +14518,9 @@ describe('workflows start action selectors', () => {
       name: 'auth',
       taskId: taskIdOf('First task'),
     })
-    // Review activation runs in the background now; let it settle before the next start.
-    await new Promise((resolve) => setTimeout(resolve, 500))
+    // Review activation runs in the background now; give the first activation
+    // enough time to register before starting the section-scoped review.
+    await new Promise((resolve) => setTimeout(resolve, 1_500))
     expect(
       await settleMutation(
         host,
