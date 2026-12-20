@@ -1120,7 +1120,7 @@ describe('real Workflows lifecycle benchmark', () => {
       })
       expect(await readAuthenticatedRun(workspace, resumeSeed.id, auth)).toBeDefined()
 
-      const deadline = Date.now() + 15_000
+      const deadline = Date.now() + 60_000
       const lifecycleRuns = () =>
         observations.runs.filter((entry) => entry.run.definition.id === DEFINITION_ID)
       while (

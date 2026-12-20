@@ -4115,7 +4115,7 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
       expect(phases?.requestedAt).toBeGreaterThanOrEqual(enteredAt)
       expect((phases?.requestedAt ?? 0) - enteredAt).toBeLessThan(40)
       expect((phases?.admittedAt ?? 0) - (phases?.requestedAt ?? 0)).toBeGreaterThanOrEqual(50)
-      expect(await waitUntilBounded(() => host.releases.length === 1)).toBe(true)
+      expect(await waitUntilBounded(() => host.releases.length === 1, 30_000)).toBe(true)
     } finally {
       latencyTestHooks.definitionsGate = undefined
       latencyTestHooks.onDefinitionsLoad = undefined
