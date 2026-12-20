@@ -6,6 +6,12 @@ import type { CompletionBoundary, ExecutionResponse, ScopeInput } from './execut
 import { type ExecutionCaller, type ExecutionService, executionFailure } from './execution/scope.js'
 import type { HumanQuestionService } from './executors.js'
 import type { HostAuth } from './host-auth.js'
+import type {
+  WorkflowsMutationAdmission,
+  WorkflowsMutationEnqueueResult,
+  WorkflowsMutationOperation,
+  WorkflowsQueuedMutation,
+} from './mutation-receipts.js'
 import { type NoteInput, PROGRESS_STATUSES, type ProgressStatus } from './notes.js'
 import { snapshotFallbackCategoryOf } from './review-snapshot.js'
 import { liveSlotCount, reviewDurationsView, type WorkflowRun } from './runs.js'
@@ -39,6 +45,8 @@ export type WorkflowsToolAction = (typeof WORKFLOWS_TOOL_ACTIONS)[number]
 
 export interface WorkflowsToolRequest {
   readonly action: WorkflowsToolAction
+  /** Idempotency identity for a start/resume/cancel retry; omitted allocates a fresh one. */
+  readonly requestId?: string
   /** The batch form of `start`: every due review unit of the calling workspace. */
   readonly all?: boolean
   readonly definitionId?: string
@@ -150,6 +158,12 @@ export interface WorkflowsToolHost {
     at: number,
   ): Promise<{ readonly run: WorkflowRun; readonly stepId: string }>
   cancelRun(runId: string, at: number): Promise<WorkflowRun>
+  /**
+   * Optional queued mutation admission. Present means start/resume/cancel return
+   * the immediate submitted receipt and admit in the background; absent keeps
+   * synchronous admission.
+   */
+  enqueueWorkflowsMutation?(mutation: WorkflowsQueuedMutation): WorkflowsMutationEnqueueResult
   /** Every authenticated run in the workspace. */
   listRuns(): Promise<readonly WorkflowRun[]>
   /** One authenticated run in the workspace, or undefined. */
@@ -187,6 +201,7 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   const args = objectArgs(value)
   const allowed = new Set([
     'action',
+    'requestId',
     'all',
     'definitionId',
     'runId',
@@ -252,6 +267,7 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
     status = args.status as ProgressStatus
   }
   const definitionId = text('definitionId')
+  const requestId = text('requestId')
   const runId = text('runId')
   const stepId = text('stepId')
   const change = text('change')
@@ -261,6 +277,14 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   const executionId = text('executionId')
   const base = text('base')
   const batchId = text('batchId')
+  if (requestId !== undefined) {
+    if (requestId.length > 200 || !/^[A-Za-z0-9][A-Za-z0-9_.:-]*$/u.test(requestId)) {
+      fail('requestId must be a bounded plain identity')
+    }
+    if (action !== 'start' && action !== 'resume' && action !== 'cancel') {
+      fail('requestId is available only to start, resume, and cancel')
+    }
+  }
   if (base !== undefined && (/\s/u.test(base) || base.length > 200)) {
     fail('base must be a single Git ref or commit id')
   }
@@ -359,6 +383,7 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   // refused instead of being silently ignored.
   if (all === true) {
     if (action !== 'start') fail('all is available only to the start action')
+    if (requestId !== undefined) fail('requestId is not available to the batch start form')
     if (
       definitionId !== undefined ||
       change !== undefined ||
@@ -423,6 +448,7 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   }
   return {
     action: action as WorkflowsToolAction,
+    ...(requestId === undefined ? {} : { requestId }),
     ...(all === undefined ? {} : { all }),
     ...(definitionId === undefined ? {} : { definitionId }),
     ...(runId === undefined ? {} : { runId }),
@@ -638,6 +664,68 @@ async function sessionRun(
   return run
 }
 
+/** Stable identity of one requested mutation; the same requestId must not describe another. */
+function mutationFingerprint(
+  operation: WorkflowsMutationOperation,
+  request: WorkflowsToolRequest,
+): string {
+  return JSON.stringify([
+    operation,
+    request.definitionId ?? null,
+    request.runId ?? null,
+    request.change ?? null,
+    request.task ?? null,
+    request.section ?? null,
+  ])
+}
+
+/** Queue one mutation through the host capability and serialize its immediate receipt. */
+function queueMutation(
+  host: WorkflowsToolHost,
+  operation: WorkflowsMutationOperation,
+  request: WorkflowsToolRequest,
+  admit: () => Promise<WorkflowsMutationAdmission>,
+): string {
+  const enqueue = host.enqueueWorkflowsMutation
+  if (enqueue === undefined) fail('this host cannot queue workflow mutations')
+  const result = enqueue({
+    ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
+    operation,
+    fingerprint: mutationFingerprint(operation, request),
+    admit,
+  })
+  if (!result.ok) fail(result.message)
+  return JSON.stringify(result.receipt)
+}
+
+/** The admission half of a start: bounded run-limit check, user confirmation, durable start. */
+async function admitStartRun(
+  host: WorkflowsToolHost,
+  definition: Definition,
+  at: number,
+  selection:
+    | {
+        readonly change?: string
+        readonly task?: string
+        readonly section?: string
+      }
+    | undefined,
+): Promise<{ readonly run: WorkflowRun; readonly firstStep: string; readonly reused?: boolean }> {
+  const maxRuns = host.maxRuns ?? 20
+  // A review start is bounded by the plan, not by the run history, so it
+  // reads no store listing for the generic limit.
+  if (definition.settings.gate !== 'review') {
+    const runs = await host.listRuns()
+    if (liveSlotCount(runs) >= maxRuns) {
+      fail(`the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`)
+    }
+  }
+  if (definition.settings.risk === 'high' && !(await confirmHighRisk(host, definition.name))) {
+    fail(`the high-risk start of "${definition.id}" needs a direct user yes; nothing started`)
+  }
+  return await host.startRun(definition, at, selection)
+}
+
 /** Execute one tool action. */
 export async function executeWorkflowsTool(
   value: unknown,
@@ -690,18 +778,6 @@ export async function executeWorkflowsTool(
           `definition "${definition.id}" refuses a model start; the user must run /workflows run ${definition.id}`,
         )
       }
-      const maxRuns = host.maxRuns ?? 20
-      // A review start is bounded by the plan, not by the run history, so it
-      // reads no store listing for the generic limit.
-      if (definition.settings.gate !== 'review') {
-        const runs = await host.listRuns()
-        if (liveSlotCount(runs) >= maxRuns) {
-          fail(`the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`)
-        }
-      }
-      if (definition.settings.risk === 'high' && !(await confirmHighRisk(host, definition.name))) {
-        fail(`the high-risk start of "${definition.id}" needs a direct user yes; nothing started`)
-      }
       const selection =
         request.change === undefined && request.task === undefined && request.section === undefined
           ? undefined
@@ -710,14 +786,43 @@ export async function executeWorkflowsTool(
               ...(request.task === undefined ? {} : { task: request.task }),
               ...(request.section === undefined ? {} : { section: request.section }),
             }
-      const started = await host.startRun(definition, at, selection)
+      if (host.enqueueWorkflowsMutation !== undefined) {
+        return queueMutation(host, 'start', request, async () => {
+          const started = await admitStartRun(host, definition, at, selection)
+          const failedStep = started.run.steps.find((step) => step.state === 'failed')
+          if (failedStep !== undefined || started.run.status === 'failed') {
+            return {
+              status: 'failed',
+              reason:
+                failedStep?.reason ??
+                started.run.reason ??
+                `run ${started.run.id} failed before its reviewer started`,
+            }
+          }
+          return {
+            status: 'accepted',
+            runId: started.run.id,
+            stepId: started.firstStep,
+            phase: 'admitted',
+          }
+        })
+      }
+      const started = await admitStartRun(host, definition, at, selection)
       return `run ${started.run.id} started at step "${started.firstStep}"`
     }
     case 'resume': {
       if (request.runId === undefined) fail('resume needs a runId')
-      await sessionRun(host, request.runId)
-      const resumed = await host.resumeRun(request.runId, at)
-      return `run ${request.runId} resumed at step "${resumed.stepId}"`
+      const runId = request.runId
+      if (host.enqueueWorkflowsMutation !== undefined) {
+        return queueMutation(host, 'resume', request, async () => {
+          await sessionRun(host, runId)
+          const resumed = await host.resumeRun(runId, at)
+          return { status: 'accepted', runId, stepId: resumed.stepId, phase: 'admitted' }
+        })
+      }
+      await sessionRun(host, runId)
+      const resumed = await host.resumeRun(runId, at)
+      return `run ${runId} resumed at step "${resumed.stepId}"`
     }
     case 'status': {
       if (request.runId === undefined) fail('status needs a runId')
@@ -910,9 +1015,17 @@ export async function executeWorkflowsTool(
     }
     case 'cancel': {
       if (request.runId === undefined) fail('cancel needs a runId')
-      await sessionRun(host, request.runId, { allowDeadOwner: true })
-      await host.cancelRun(request.runId, at)
-      return `run ${request.runId} cancelled`
+      const runId = request.runId
+      if (host.enqueueWorkflowsMutation !== undefined) {
+        return queueMutation(host, 'cancel', request, async () => {
+          await sessionRun(host, runId, { allowDeadOwner: true })
+          const cancelledRun = await host.cancelRun(runId, at)
+          return { status: 'accepted', runId: cancelledRun.id, phase: 'cancelled' }
+        })
+      }
+      await sessionRun(host, runId, { allowDeadOwner: true })
+      await host.cancelRun(runId, at)
+      return `run ${runId} cancelled`
     }
     case 'execution_begin':
     case 'execution_status':
