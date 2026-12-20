@@ -4,7 +4,7 @@ import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
 import { jobById, readBacklogConfig, trackerBoundaryError } from './config.js';
 import { appTokenEnv, isAppAccount } from './github.js';
-import { assignSharedChange, deliverSharedDecision, } from './issue-delivery.js';
+import { assignSharedChange, deliverPublishedChange, } from './issue-delivery.js';
 import { transitionIssueLabels } from './publisher.js';
 import { listIssueBindings, readCheckoutLock, readIdentity, readIssueBinding, readProposalRun, readSelection, readTaskBinding, updateIssueBinding, writeProposalRun, writeSelection, } from './state.js';
 /**
@@ -987,37 +987,37 @@ async function finalizeProposalIssues(input, opened, issues) {
             env: appTokenEnv(input.token),
             ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
-        if (viewed.exitCode !== 0)
-            continue;
         let labels = [];
-        try {
-            const parsed = JSON.parse(viewed.stdout);
-            if (typeof parsed === 'object' &&
-                parsed !== null &&
-                Array.isArray(parsed.labels)) {
-                labels = (parsed.labels ?? []).flatMap((entry) => typeof entry === 'string'
-                    ? [entry]
-                    : typeof entry === 'object' &&
-                        entry !== null &&
-                        typeof entry.name === 'string'
-                        ? [entry.name]
-                        : []);
+        if (viewed.exitCode === 0) {
+            try {
+                const parsed = JSON.parse(viewed.stdout);
+                if (typeof parsed === 'object' &&
+                    parsed !== null &&
+                    Array.isArray(parsed.labels)) {
+                    labels = (parsed.labels ?? []).flatMap((entry) => typeof entry === 'string'
+                        ? [entry]
+                        : typeof entry === 'object' &&
+                            entry !== null &&
+                            typeof entry.name === 'string'
+                            ? [entry.name]
+                            : []);
+                }
+            }
+            catch {
+                labels = [];
             }
         }
-        catch {
-            continue;
+        if (labels.includes(input.config.labels.propose)) {
+            await transitionIssueLabels({
+                root: input.root,
+                issue,
+                add: [input.config.labels.proposeDone],
+                remove: [input.config.labels.propose],
+                token: input.token,
+                gh: input.gh,
+                ...(input.signal === undefined ? {} : { signal: input.signal }),
+            });
         }
-        if (!labels.includes(input.config.labels.propose))
-            continue;
-        await transitionIssueLabels({
-            root: input.root,
-            issue,
-            add: [input.config.labels.proposeDone],
-            remove: [input.config.labels.propose],
-            token: input.token,
-            gh: input.gh,
-            ...(input.signal === undefined ? {} : { signal: input.signal }),
-        });
         const binding = await readIssueBinding(input.root, issue);
         if (binding !== undefined) {
             const at = new Date().toISOString();
@@ -1523,13 +1523,17 @@ export function buildProposalTool(deps) {
             const repository = config.repository ?? (await repositoryFromOrigin(root, deps.git, signal));
             if (repository === undefined)
                 return opened;
+            const schedule = deps.schedule?.();
             try {
-                const delivered = await deliverSharedDecision({
+                const delivered = await deliverPublishedChange({
                     root,
                     repository,
                     change: name,
                     issues,
+                    ...(schedule === undefined ? {} : { schedule }),
                     stage: 'proposal-result',
+                    stageRecord: { stage: 'propose', pullRequest: opened.number },
+                    participation: 'nightly',
                     event: `proposal-pull-request:${String(opened.number)}@${opened.head}`,
                     session,
                     promptForIssue: (binding) => `Proposal pull request #${String(opened.number)} (${opened.url}) was published for change "${name}", which covers issue #${String(binding.issue)}. The owner reviews the plan on the pull request; wait for further requests.`,
@@ -1539,15 +1543,17 @@ export function buildProposalTool(deps) {
                     ...(deps.now === undefined ? {} : { now: deps.now }),
                     ...(signal === undefined ? {} : { signal }),
                 });
-                return delivered.length === 0
+                const deliveries = delivered.deliveries;
+                return deliveries.length === 0 && delivered.errors.length === 0
                     ? opened
                     : {
                         ...opened,
-                        deliveries: delivered.map((entry) => ({
+                        deliveries: deliveries.map((entry) => ({
                             issue: entry.issue,
                             status: entry.result.status,
                             repeated: entry.result.repeated,
                         })),
+                        ...(delivered.errors.length === 0 ? {} : { bindingErrors: delivered.errors }),
                     };
             }
             catch (error) {

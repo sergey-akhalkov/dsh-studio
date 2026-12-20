@@ -2,6 +2,7 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
 import { type IssueSessionApi } from './issue-delivery.js';
+import type { ScheduleApi } from './schedule.js';
 import { type IdentityRecord } from './state.js';
 /**
  * The proposal job: approved-only issue selection, change artifact creation on
@@ -191,6 +192,8 @@ export interface ProposalToolDeps {
     readonly reviews: () => ReviewStatusApi | undefined;
     /** Delivers the published result to bound persistent issue sessions. */
     readonly sessions?: () => IssueSessionApi | undefined;
+    /** Establishes missing persistent issue tasks for the published issues. */
+    readonly schedule?: () => ScheduleApi | undefined;
     /** The calling Host session, so its own issue is not prompted twice. */
     readonly callerSessionId?: (exec: ToolRunContext) => string | undefined;
     /** Registry reader used by the tool; tests replace it. */

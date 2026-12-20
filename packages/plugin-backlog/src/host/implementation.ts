@@ -7,7 +7,7 @@ import { DEFAULT_CLAIM_TTL_MS, renewClaim } from './claim.js'
 import { type CommandRunner, commandInvocation } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
 import { appTokenEnv, type GithubAccount, isAppAccount, isAppLogin } from './github.js'
-import { deliverSharedDecision, type IssueSessionApi } from './issue-delivery.js'
+import { deliverPublishedChange, type IssueSessionApi } from './issue-delivery.js'
 import {
   CLOSING_KEYWORD,
   githubHttpsUrl,
@@ -15,6 +15,7 @@ import {
   readIssueDiscussion,
 } from './proposal.js'
 import { attributedIssues, planReleaseWindow, type ReleaseBump } from './release.js'
+import type { ScheduleApi } from './schedule.js'
 import {
   type ArchiveRecord,
   appendJournalEntry,
@@ -6858,6 +6859,8 @@ export interface ImplementationToolDeps {
   readonly receipts: () => AutomationReceiptApi | undefined
   /** Delivers the published result to bound persistent issue sessions. */
   readonly sessions?: () => IssueSessionApi | undefined
+  /** Establishes missing persistent issue tasks for the published issues. */
+  readonly schedule?: () => ScheduleApi | undefined
   /** The calling Host session, so its own issue is not prompted twice. */
   readonly callerSessionId?: (exec: ToolRunContext) => string | undefined
   readonly readConfig?: (root: string) => BacklogConfig
@@ -7161,12 +7164,15 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
         }
         try {
           const caller = deps.callerSessionId?.(exec)
-          const delivered = await deliverSharedDecision({
+          const schedule = deps.schedule?.()
+          const delivered = await deliverPublishedChange({
             root,
             repository,
             change,
             issues: opened.issues,
+            ...(schedule === undefined ? {} : { schedule }),
             stage: 'implementation-result',
+            participation: 'nightly',
             event: `implementation-pull-request:${String(opened.number)}@${opened.head}`,
             session,
             promptForIssue: (binding) =>
@@ -7175,15 +7181,16 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
             ...(deps.now === undefined ? {} : { now: deps.now }),
             ...(signal === undefined ? {} : { signal }),
           })
-          return delivered.length === 0
+          return delivered.deliveries.length === 0 && delivered.errors.length === 0
             ? opened
             : {
                 ...opened,
-                deliveries: delivered.map((entry) => ({
+                deliveries: delivered.deliveries.map((entry) => ({
                   issue: entry.issue,
                   status: entry.result.status,
                   repeated: entry.result.repeated,
                 })),
+                ...(delivered.errors.length === 0 ? {} : { bindingErrors: delivered.errors }),
               }
         } catch (error) {
           return {

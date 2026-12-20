@@ -701,6 +701,7 @@ export function apply(ctx: Context): void {
       openspec: defaultCommandRunner,
       token,
       sessions,
+      schedule: seams.schedule,
       callerSessionId: callerSessionIdOf,
       reviews: () => {
         try {
@@ -721,6 +722,7 @@ export function apply(ctx: Context): void {
       mergeGate,
       receipts,
       sessions,
+      schedule: seams.schedule,
       callerSessionId: callerSessionIdOf,
       readConfig,
       now: () => Date.now(),

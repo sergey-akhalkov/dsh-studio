@@ -34,7 +34,7 @@ import {
   type IssueSessionApi,
   recordIssueStage,
 } from './issue-delivery.js'
-import { transitionIssueLabels } from './publisher.js'
+import { transitionIssueLabels, writeIssueSessionMarker } from './publisher.js'
 import { attributedIssues } from './release.js'
 import { releaseMonitorDecision } from './release-monitor.js'
 import { readReleaseState } from './release-state.js'
@@ -2889,7 +2889,10 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           for (const [issue, events] of [...eventsByIssue.entries()].sort(
             (left, right) => left[0] - right[0],
           )) {
-            const issueView = await deps.api.request<{ readonly labels?: unknown }>({
+            const issueView = await deps.api.request<{
+              readonly labels?: unknown
+              readonly body?: unknown
+            }>({
               method: 'GET',
               path: `/repos/${repository}/issues/${String(issue)}`,
               token,
@@ -2904,6 +2907,12 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                       isRecord(label) && typeof label.name === 'string' ? [label.name] : [],
                     ),
                   )
+                : undefined
+            const issueBody =
+              issueView.status === 200 &&
+              isRecord(issueView.data) &&
+              typeof issueView.data.body === 'string'
+                ? issueView.data.body
                 : undefined
             if (currentLabels === undefined) {
               deliveries.push({
@@ -3031,14 +3040,40 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                   event: chosen.eventId,
                   prompt,
                   session,
+                  ...(issueBody === undefined ? {} : { issueBody }),
                   ...(signal === undefined ? {} : { signal }),
                   now,
                 })
+                const bound = await readIssueBinding(root, issue)
+                let marker:
+                  | { readonly action: 'updated' | 'unchanged' }
+                  | { readonly error: string }
+                  | undefined
+                if (bound?.sessionId !== undefined) {
+                  try {
+                    marker = {
+                      action: (
+                        await writeIssueSessionMarker({
+                          root,
+                          issue,
+                          sessionId: bound.sessionId,
+                          token,
+                          gh: deps.gh,
+                          ...(signal === undefined ? {} : { signal }),
+                          now: new Date(now()).toISOString(),
+                        })
+                      ).action,
+                    }
+                  } catch (error) {
+                    marker = { error: error instanceof Error ? error.message : String(error) }
+                  }
+                }
                 deliveries.push({
                   issue: chosen.issue,
                   stage: chosen.stage,
                   eventId: chosen.eventId,
                   ...delivery,
+                  ...(marker === undefined ? {} : { marker }),
                 })
               }
               const binding = await readIssueBinding(root, issue)

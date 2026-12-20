@@ -7,10 +7,11 @@ import { type BacklogConfig, jobById, readBacklogConfig, trackerBoundaryError } 
 import { type AppAccount, appTokenEnv, type GithubAccount, isAppAccount } from './github.js'
 import {
   assignSharedChange,
-  deliverSharedDecision,
+  deliverPublishedChange,
   type IssueSessionApi,
 } from './issue-delivery.js'
 import { transitionIssueLabels } from './publisher.js'
+import type { ScheduleApi } from './schedule.js'
 import {
   type IdentityRecord,
   listIssueBindings,
@@ -1319,38 +1320,40 @@ async function finalizeProposalIssues(
         ...(input.signal === undefined ? {} : { signal: input.signal }),
       },
     )
-    if (viewed.exitCode !== 0) continue
     let labels: string[] = []
-    try {
-      const parsed = JSON.parse(viewed.stdout) as unknown
-      if (
-        typeof parsed === 'object' &&
-        parsed !== null &&
-        Array.isArray((parsed as { labels?: unknown }).labels)
-      ) {
-        labels = ((parsed as { labels: unknown[] }).labels ?? []).flatMap((entry) =>
-          typeof entry === 'string'
-            ? [entry]
-            : typeof entry === 'object' &&
-                entry !== null &&
-                typeof (entry as { name?: unknown }).name === 'string'
-              ? [(entry as { name: string }).name]
-              : [],
-        )
+    if (viewed.exitCode === 0) {
+      try {
+        const parsed = JSON.parse(viewed.stdout) as unknown
+        if (
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          Array.isArray((parsed as { labels?: unknown }).labels)
+        ) {
+          labels = ((parsed as { labels: unknown[] }).labels ?? []).flatMap((entry) =>
+            typeof entry === 'string'
+              ? [entry]
+              : typeof entry === 'object' &&
+                  entry !== null &&
+                  typeof (entry as { name?: unknown }).name === 'string'
+                ? [(entry as { name: string }).name]
+                : [],
+          )
+        }
+      } catch {
+        labels = []
       }
-    } catch {
-      continue
     }
-    if (!labels.includes(input.config.labels.propose)) continue
-    await transitionIssueLabels({
-      root: input.root,
-      issue,
-      add: [input.config.labels.proposeDone],
-      remove: [input.config.labels.propose],
-      token: input.token,
-      gh: input.gh,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    })
+    if (labels.includes(input.config.labels.propose)) {
+      await transitionIssueLabels({
+        root: input.root,
+        issue,
+        add: [input.config.labels.proposeDone],
+        remove: [input.config.labels.propose],
+        token: input.token,
+        gh: input.gh,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+    }
     const binding = await readIssueBinding(input.root, issue)
     if (binding !== undefined) {
       const at = new Date().toISOString()
@@ -1840,6 +1843,8 @@ export interface ProposalToolDeps {
   readonly reviews: () => ReviewStatusApi | undefined
   /** Delivers the published result to bound persistent issue sessions. */
   readonly sessions?: () => IssueSessionApi | undefined
+  /** Establishes missing persistent issue tasks for the published issues. */
+  readonly schedule?: () => ScheduleApi | undefined
   /** The calling Host session, so its own issue is not prompted twice. */
   readonly callerSessionId?: (exec: ToolRunContext) => string | undefined
   /** Registry reader used by the tool; tests replace it. */
@@ -1971,13 +1976,17 @@ export function buildProposalTool(deps: ProposalToolDeps): ToolDefinition {
       if (session === undefined) return opened
       const repository = config.repository ?? (await repositoryFromOrigin(root, deps.git, signal))
       if (repository === undefined) return opened
+      const schedule = deps.schedule?.()
       try {
-        const delivered = await deliverSharedDecision({
+        const delivered = await deliverPublishedChange({
           root,
           repository,
           change: name,
           issues,
+          ...(schedule === undefined ? {} : { schedule }),
           stage: 'proposal-result',
+          stageRecord: { stage: 'propose', pullRequest: opened.number },
+          participation: 'nightly',
           event: `proposal-pull-request:${String(opened.number)}@${opened.head}`,
           session,
           promptForIssue: (binding) =>
@@ -1988,15 +1997,17 @@ export function buildProposalTool(deps: ProposalToolDeps): ToolDefinition {
           ...(deps.now === undefined ? {} : { now: deps.now }),
           ...(signal === undefined ? {} : { signal }),
         })
-        return delivered.length === 0
+        const deliveries = delivered.deliveries
+        return deliveries.length === 0 && delivered.errors.length === 0
           ? opened
           : {
               ...opened,
-              deliveries: delivered.map((entry) => ({
+              deliveries: deliveries.map((entry) => ({
                 issue: entry.issue,
                 status: entry.result.status,
                 repeated: entry.result.repeated,
               })),
+              ...(delivered.errors.length === 0 ? {} : { bindingErrors: delivered.errors }),
             }
       } catch (error) {
         return {

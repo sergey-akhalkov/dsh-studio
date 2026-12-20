@@ -53,10 +53,13 @@ import {
   journalFile,
   readCheckoutLock,
   readClaimRecord,
+  readIssueBinding,
   readJournal,
   readMonitorRecord,
   releaseCheckoutLock,
+  reserveIssueBinding,
   stateDirectory,
+  updateIssueBinding,
   writeApproval,
   writeClaimRecord,
   writeIdentity,
@@ -7005,5 +7008,53 @@ describe('dedicated implementation worktree publication', () => {
         EXEC,
       ),
     ).rejects.toThrow(/not included in the assembled branch/u)
+  })
+})
+
+describe('publication result delivery to issue sessions', () => {
+  it('delivers the published implementation pull request into a bound persistent issue session', async () => {
+    const root = await implementationWorkspace()
+    await reserveIssueBinding({
+      root,
+      repository: 'owner/repo',
+      issue: 7,
+      checkout: root,
+      now: () => NOW,
+    })
+    await updateIssueBinding(root, 7, (binding) => ({
+      ...binding,
+      taskId: 'task-7',
+      sessionId: 'session-7',
+      participation: 'nightly',
+    }))
+    const gh = pullRequestStub()
+    const prompts: Array<{ sessionId: string; text: string }> = []
+    const tool = buildImplementationTool({
+      resolveRoot: () => root,
+      gh,
+      git: gh,
+      openspec: gh,
+      token: () => Promise.resolve('token'),
+      reviews: () => taskReviewApi({ checked: 1, passed: 1, missing: [] }),
+      receipts: () => receiptApi(),
+      readConfig: () => configAt(root),
+      now: () => NOW,
+      sessions: () => ({
+        prompt: (request) => {
+          prompts.push({ sessionId: request.sessionId, text: request.content[0]?.text ?? '' })
+          return Promise.resolve({ accepted: true })
+        },
+      }),
+    })
+    const opened = (await tool.execute(
+      { action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' },
+      EXEC,
+    )) as { number: number; deliveries?: Array<{ issue: number; status: string }> }
+    expect(opened.number).toBe(77)
+    expect(opened.deliveries).toMatchObject([{ issue: 7, status: 'confirmed' }])
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]?.sessionId).toBe('session-7')
+    expect(prompts[0]?.text).toContain('pull request #77')
+    expect(await readIssueBinding(root, 7)).toMatchObject({ change: 'auth' })
   })
 })

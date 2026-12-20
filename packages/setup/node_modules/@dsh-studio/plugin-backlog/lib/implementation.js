@@ -6,7 +6,7 @@ import { DEFAULT_CLAIM_TTL_MS, renewClaim } from './claim.js';
 import { commandInvocation } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv, isAppAccount, isAppLogin } from './github.js';
-import { deliverSharedDecision } from './issue-delivery.js';
+import { deliverPublishedChange } from './issue-delivery.js';
 import { CLOSING_KEYWORD, githubHttpsUrl, readIssueDiscussion, } from './proposal.js';
 import { attributedIssues, planReleaseWindow } from './release.js';
 import { appendJournalEntry, consumeReviewEvidence, listClaimRecords, listIssueBindings, readApproval, readClaimRecord, readIdentity, readJournal, readMonitorRecord, readPresentation, readTaskBinding, reconcileExpiration, stateDirectory, verifyCheckoutLock, writeJsonFile, writeMonitorRecord, } from './state.js';
@@ -5616,12 +5616,15 @@ export function buildImplementationTool(deps) {
                 }
                 try {
                     const caller = deps.callerSessionId?.(exec);
-                    const delivered = await deliverSharedDecision({
+                    const schedule = deps.schedule?.();
+                    const delivered = await deliverPublishedChange({
                         root,
                         repository,
                         change,
                         issues: opened.issues,
+                        ...(schedule === undefined ? {} : { schedule }),
                         stage: 'implementation-result',
+                        participation: 'nightly',
                         event: `implementation-pull-request:${String(opened.number)}@${opened.head}`,
                         session,
                         promptForIssue: (binding) => `Implementation pull request #${String(opened.number)} (${opened.url}) was published for change "${change}", which covers issue #${String(binding.issue)}. The owner reviews the implementation on the pull request; wait for further requests.`,
@@ -5629,15 +5632,16 @@ export function buildImplementationTool(deps) {
                         ...(deps.now === undefined ? {} : { now: deps.now }),
                         ...(signal === undefined ? {} : { signal }),
                     });
-                    return delivered.length === 0
+                    return delivered.deliveries.length === 0 && delivered.errors.length === 0
                         ? opened
                         : {
                             ...opened,
-                            deliveries: delivered.map((entry) => ({
+                            deliveries: delivered.deliveries.map((entry) => ({
                                 issue: entry.issue,
                                 status: entry.result.status,
                                 repeated: entry.result.repeated,
                             })),
+                            ...(delivered.errors.length === 0 ? {} : { bindingErrors: delivered.errors }),
                         };
                 }
                 catch (error) {

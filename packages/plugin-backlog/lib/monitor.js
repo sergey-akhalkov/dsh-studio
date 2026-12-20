@@ -6,7 +6,7 @@ import { dependencyMergeGate } from './dependency.js';
 import { appTokenEnv, isAppAccount, isAppLogin, } from './github.js';
 import { appPushUrl, commitArchive, implementationBranch, prepareArchive, pushEnvironment, readArchivePreparation, resolveChangeWorkspace, unarchiveChange, verifyArchiveCommit, } from './implementation.js';
 import { deliverIssueWork, deliverSharedDecision, ensureIssueTask, recordIssueStage, } from './issue-delivery.js';
-import { transitionIssueLabels } from './publisher.js';
+import { transitionIssueLabels, writeIssueSessionMarker } from './publisher.js';
 import { attributedIssues } from './release.js';
 import { releaseMonitorDecision } from './release-monitor.js';
 import { readReleaseState } from './release-state.js';
@@ -2255,6 +2255,11 @@ export function buildMonitorTool(deps) {
                             Array.isArray(issueView.data.labels)
                             ? new Set(issueView.data.labels.flatMap((label) => isRecord(label) && typeof label.name === 'string' ? [label.name] : []))
                             : undefined;
+                        const issueBody = issueView.status === 200 &&
+                            isRecord(issueView.data) &&
+                            typeof issueView.data.body === 'string'
+                            ? issueView.data.body
+                            : undefined;
                         if (currentLabels === undefined) {
                             deliveries.push({
                                 issue,
@@ -2354,14 +2359,36 @@ export function buildMonitorTool(deps) {
                                     event: chosen.eventId,
                                     prompt,
                                     session,
+                                    ...(issueBody === undefined ? {} : { issueBody }),
                                     ...(signal === undefined ? {} : { signal }),
                                     now,
                                 });
+                                const bound = await readIssueBinding(root, issue);
+                                let marker;
+                                if (bound?.sessionId !== undefined) {
+                                    try {
+                                        marker = {
+                                            action: (await writeIssueSessionMarker({
+                                                root,
+                                                issue,
+                                                sessionId: bound.sessionId,
+                                                token,
+                                                gh: deps.gh,
+                                                ...(signal === undefined ? {} : { signal }),
+                                                now: new Date(now()).toISOString(),
+                                            })).action,
+                                        };
+                                    }
+                                    catch (error) {
+                                        marker = { error: error instanceof Error ? error.message : String(error) };
+                                    }
+                                }
                                 deliveries.push({
                                     issue: chosen.issue,
                                     stage: chosen.stage,
                                     eventId: chosen.eventId,
                                     ...delivery,
+                                    ...(marker === undefined ? {} : { marker }),
                                 });
                             }
                             const binding = await readIssueBinding(root, issue);
