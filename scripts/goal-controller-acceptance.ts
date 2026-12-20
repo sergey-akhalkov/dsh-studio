@@ -135,8 +135,9 @@ function runScenario(
 ): RunOutcome {
   const args = [`--profile`, `headless`, `--patch`, `"${env.patch}"`, `start`].join(' ')
   const cli = env.cli.replace(/^"|"$/g, '')
-  // Windows cmd treats a quoted multi-word command such as the `pnpm dlx` default as one path.
-  const command = `${/[\\/]/u.test(cli) ? `"${cli}"` : cli} ${args}`
+  // Quote only an executable path: cmd treats a quoted multi-word command such as the `pnpm dlx` default as one path.
+  const cliPath = /^[A-Za-z]:[\\/]/u.test(cli) || cli.includes('\\') || /^\.{0,2}[\\/]/u.test(cli)
+  const command = `${cliPath ? `"${cli}"` : cli} ${args}`
   const result = spawnSync(command, {
     shell: true,
     cwd: env.workspace,
@@ -153,6 +154,14 @@ function runScenario(
     timeout: Math.max(timeoutMs, 120000),
   })
   const log = existsSync(env.log) ? readFileSync(env.log, 'utf8') : ''
+  if (result.status !== 0) {
+    const detail = `${result.stderr ?? ''}\n${result.stdout ?? ''}`.trim().slice(-400)
+    if (detail.length > 0) {
+      console.error(
+        `goal-controller acceptance: ${env.name} host exited with ${String(result.status)}: ${detail}`,
+      )
+    }
+  }
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '', log }
 }
 
