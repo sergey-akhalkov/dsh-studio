@@ -64,6 +64,7 @@ export interface ActiveRunsPromptTarget {
 export function registerActiveRunsContext(
   ctx: ActiveRunsPromptTarget,
   activeRuns: (context?: { readonly scope?: unknown }) => readonly WorkflowRun[],
+  preparedText?: (context?: { readonly scope?: unknown }) => string | undefined,
 ): boolean {
   const target = ctx.systemPrompt
   const register = target?.context
@@ -73,7 +74,8 @@ export function registerActiveRunsContext(
     order: 500,
     required: false,
     interpolate: false,
-    text: (context?: { readonly scope?: unknown }) => renderActiveRunsContext(activeRuns(context)),
+    text: (context?: { readonly scope?: unknown }) =>
+      preparedText?.(context) ?? renderActiveRunsContext(activeRuns(context)),
   }
   // Keep the service receiver: the real method reads its private layer state.
   const add = (): (() => void) => register.call(target, contribution)

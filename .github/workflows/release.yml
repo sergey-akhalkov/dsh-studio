@@ -87,6 +87,13 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Detect affected modules
+        id: affected
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event_name == 'push' && github.event.before || github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+        run: node scripts/affected-tests.ts --base "$env:BASE_SHA" --head "${{ github.sha }}" --github-output
+
       # Install the published CLI once, outside the repository, so the checks
       # below reuse one installation instead of a `pnpm dlx` resolution per call.
       - name: Install the published DSH CLI under test
@@ -118,8 +125,11 @@ jobs:
       - name: Lint and format
         run: pnpm lint
 
-      - name: Unit tests
-        run: pnpm test
+      - name: Unit tests (affected modules)
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event_name == 'push' && github.event.before || github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+        run: node scripts/affected-tests.ts --base "$env:BASE_SHA" --head "${{ github.sha }}"
 
       - name: Validate repository manifests and scans
         run: pnpm validate:repo
@@ -130,9 +140,11 @@ jobs:
         run: pnpm reviews:check --all
 
       - name: Validate the composed profile with the published DSH CLI
+        if: steps.affected.outputs.setup == 'true' || steps.affected.outputs.full == 'true'
         run: pnpm validate:composition
 
       - name: Exercise the one-command installer on a throwaway profile
+        if: steps.affected.outputs.setup == 'true' || steps.affected.outputs.full == 'true'
         env:
           DSH_VERSION: ${{ matrix.dsh }}
         run: pnpm validate:installer

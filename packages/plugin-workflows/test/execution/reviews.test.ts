@@ -467,7 +467,34 @@ function reportFor(input: {
 interface EngineHostHandle {
   readonly agent: Record<string, unknown>
   readonly toolDefinitions: Array<Record<string, unknown>>
+  /** Latest receipt for a tool mutation queued in this host. */
+  mutationReceipt(requestId: string): MutationReceipt | undefined
   dispose(): void
+}
+
+interface MutationReceipt {
+  readonly ok: boolean
+  readonly requestId: string
+  readonly operation: 'start' | 'resume' | 'cancel'
+  readonly status: 'submitted' | 'accepted' | 'cancelled' | 'failed'
+  readonly durable: boolean
+  readonly phase: string
+  readonly runId?: string
+  readonly stepId?: string
+  readonly reason?: string
+}
+
+interface AcceptedMutationReceipt extends MutationReceipt {
+  readonly status: 'accepted'
+  readonly durable: true
+  readonly runId: string
+}
+
+interface MutationReceiptsService {
+  receipt(
+    scope: { readonly workspace: string; readonly session: string },
+    requestId: string,
+  ): MutationReceipt | undefined
 }
 
 function createEngineHost(
@@ -479,6 +506,7 @@ function createEngineHost(
   }) => Promise<unknown>,
 ): EngineHostHandle {
   const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
+  const provided = new Map<string, unknown>()
   const toolDefinitions: Array<Record<string, unknown>> = []
   const cleanups: Array<() => void> = []
   let calls = 0
@@ -526,9 +554,12 @@ function createEngineHost(
           },
         }
       }
+      if (provided.has(name)) return provided.get(name)
       return undefined
     },
-    provide: () => {},
+    provide(name: string, value: unknown): void {
+      provided.set(name, value)
+    },
     on(name: string, listener: (...args: unknown[]) => unknown): () => void {
       const list = listeners.get(name) ?? []
       list.push(listener)
@@ -549,6 +580,12 @@ function createEngineHost(
   return {
     agent,
     toolDefinitions,
+    mutationReceipt: (requestId: string) => {
+      const service = provided.get('workflowsMutationReceipts') as
+        | MutationReceiptsService
+        | undefined
+      return service?.receipt({ workspace, session: 'session-1' }, requestId)
+    },
     dispose: () => {
       for (const cleanup of cleanups.splice(0).reverse()) {
         try {
@@ -559,6 +596,42 @@ function createEngineHost(
       }
     },
   }
+}
+
+async function settleWorkflowsMutation(
+  host: EngineHostHandle,
+  call: Promise<{ readonly text?: string }>,
+): Promise<MutationReceipt> {
+  const result = await call
+  const submitted = JSON.parse(result?.text ?? '') as MutationReceipt
+  expect(submitted).toMatchObject({
+    ok: true,
+    status: 'submitted',
+    durable: false,
+    phase: 'queued',
+  })
+  const deadline = Date.now() + 30_000
+  while (Date.now() < deadline) {
+    const current = host.mutationReceipt(submitted.requestId)
+    if (current !== undefined && current.status !== 'submitted') return current
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error(
+    `the ${submitted.operation} request ${submitted.requestId} did not settle: ${JSON.stringify(host.mutationReceipt(submitted.requestId))}`,
+  )
+}
+
+async function acceptWorkflowsMutation(
+  host: EngineHostHandle,
+  call: Promise<{ readonly text?: string }>,
+): Promise<AcceptedMutationReceipt> {
+  const receipt = await settleWorkflowsMutation(host, call)
+  if (receipt.status !== 'accepted' || receipt.runId === undefined) {
+    throw new Error(
+      `the ${receipt.operation} request ${receipt.requestId} was not admitted: ${JSON.stringify(receipt)}`,
+    )
+  }
+  return receipt as AcceptedMutationReceipt
 }
 
 describe('managed review starts', () => {
@@ -1852,19 +1925,19 @@ describe('findings routing and code-only corrections', () => {
           }
           if (request.section !== undefined) args.section = request.section
           if (request.task !== undefined) args.task = request.task
-          const result = await tool.execute(args, {
-            agent: firstHost?.agent,
-            signal: new AbortController().signal,
-          })
-          const text = result?.text ?? ''
-          const runId = /run (\S+) started/u.exec(text)?.[1]
-          if (text.includes('started')) {
-            return { kind: 'started', ...(runId === undefined ? {} : { runId }) }
+          const currentHost = firstHost
+          if (currentHost === undefined) throw new Error('the engine host is missing')
+          const receipt = await settleWorkflowsMutation(
+            currentHost,
+            tool.execute(args, {
+              agent: currentHost.agent,
+              signal: new AbortController().signal,
+            }),
+          )
+          if (receipt.status === 'accepted' && receipt.runId !== undefined) {
+            return { kind: 'started', runId: receipt.runId }
           }
-          if (/duplicate|already|live/iu.test(text)) {
-            return { kind: 'duplicate', ...(runId === undefined ? {} : { runId }) }
-          }
-          return { kind: 'rejected', reason: text }
+          return { kind: 'rejected', reason: receipt.reason ?? JSON.stringify(receipt) }
         },
       })
       expect(submitted.status).toBe('started')
@@ -1999,16 +2072,19 @@ describe('findings routing and code-only corrections', () => {
           }
         | undefined
       if (tool === undefined) throw new Error('the workflows tool is missing')
-      const started = await tool.execute(
-        {
-          action: 'start',
-          definitionId: definition.id,
-          change: 'auth',
-          section: sectionSelector('1'),
-        },
-        { agent: host.agent, signal: new AbortController().signal },
+      const started = await acceptWorkflowsMutation(
+        host,
+        tool.execute(
+          {
+            action: 'start',
+            definitionId: definition.id,
+            change: 'auth',
+            section: sectionSelector('1'),
+          },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      expect(started?.text ?? '').toContain('started')
+      expect(started.runId).toEqual(expect.any(String))
       const recordPath = join(
         root,
         '.dsh',

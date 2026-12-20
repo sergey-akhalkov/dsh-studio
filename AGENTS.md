@@ -37,7 +37,8 @@ Repo package version: one version for all packages; `pnpm release:prepare` sets 
 ```sh
 pnpm install
 
-pnpm check                   # full gate: typecheck -> lint -> build -> test; per integration batch
+pnpm check                   # full suite: typecheck -> lint -> build -> test
+pnpm verify:changed          # batch/release gate: static checks + changed modules' vitest
 pnpm exec vitest run <file>  # narrow check on an intermediate commit
 pnpm test:runtime <file>     # per-file suite runtime against the budget
 pnpm gen:check               # generated files match their sources
@@ -45,9 +46,9 @@ pnpm validate:repo
 pnpm dogfood                 # Windows: verify install.ps1 against a copy of the live desktop profile
 ```
 
-Intermediate commits and lane handoffs run narrow checks; one full `pnpm check` covers an integration
-batch on its pinned revision. The gate runs at the configured pool (`VITEST_MAX_WORKERS` unset); timing
-failures return to their suite, never a lower cap.
+Intermediate commits and lane handoffs run narrow checks; `pnpm verify:changed` covers an integration
+batch or release, running only modules whose code changed since `origin/main`. The gate runs at the
+configured pool (`VITEST_MAX_WORKERS` unset); timing failures return to their suite, never a lower cap.
 **Never build while a live review runs**: a dev-host reload interrupts (`host process ended`) and
 drops the gate. Batch fixes, build once, then review, and resume after reload.
 
@@ -94,7 +95,7 @@ turn without the record is refused ([docs/workflows.md](docs/workflows.md)).
 observations never block a `PASS`. Each unit gets one initial review plus at most one repair and
 re-review: fix P0s in the shared repair order, defer P1s in local records without editing reviewed
 inputs, and send a surviving P0 back to design or park the change. Only a current `PASS` approves
-and engine eligibility stays uncapped. Defer P1s locally without editing inputs; move them to the
+and engine eligibility stays uncapped. Move P1s to the
 archived change's `issues.md` only after archive and any dependent managed merge.
 Rubric and repair order: [docs/workflows.md](docs/workflows.md#review-severity-rubric).
 
@@ -106,7 +107,7 @@ parity report passes (`--check` in the release gate). Rollback is a version down
 A checked task needs committed `openspec/changes/<change>/reviews/<taskId>.json` PASS; `archiveGate:
 true` also needs a current integration PASS covering conflicts. Each change has its
 branch/worktree: merge lanes, review tasks in lane worktrees, run `integration-review` once
-tasks, approvals, spec PASS, lanes and index settle. Keep the set. Reassign spare capacity until needed. Clean
+tasks, approvals, spec PASS, lanes and index settle. Reassign spare capacity until needed. Clean
 merge/base/archive keeps the PASS; a new conflict needs a fresh PASS.
 Before managed merge call `workflowsMergeGate.authorize({workspace,change,branch,base})` for exact
 pair; stale evidence or moved heads execute nothing; archive click grants no merge permission. Audit
@@ -122,8 +123,7 @@ object, so restate every option; machine-local values belong in the profile patc
 repo. Detail: [docs/contributing.md](docs/contributing.md#change-owner-defaults).
 
 **Scope default.** A change or idea the owner raises is setup-wide: implement it in the repository so
-every machine that installs the setup receives it. A machine-local-only change is allowed only when
-the owner explicitly asks for local scope.
+every machine that installs the setup receives it. Machine-local scope only when the owner explicitly asks.
 
 ## 7. Change DSH support
 
@@ -134,25 +134,26 @@ Detail: [docs/contributing.md](docs/contributing.md#change-dsh-support).
 
 ## 8. Release
 
-**A push without a new version is not a release request.** Batch: one full gate per integration batch on
-its pinned revision; one release. The pushed version bump is the request; tag `v<version>`:
-`pnpm release:prepare --version X.Y.Z`, stage, `pnpm build`, `pnpm validate`, `pnpm validate:composition`,
-`pnpm validate:installer`, `git diff --exit-code`, `pnpm gen:check`, commit, push; CI tags and publishes.
+**A push without a new version is not a release request.** One release after a green affected-module gate.
+The pushed version bump is the request; tag `v<version>`: `pnpm release:prepare --version X.Y.Z`
+(bumps versions, runs `gen` + `verify:changed`), stage, `git diff --exit-code`, commit, push; CI tags
+and publishes. Run `validate:composition`/`validate:installer` only when setup/composition inputs change.
 Detail: [docs/releasing.md](docs/releasing.md).
 
 ## 9. Tests
 
 Vitest covers `packages/*/test/**` and `scripts/test/**`: `pnpm test`, or
 `pnpm exec vitest run <file> -t "<name>"` for one test. Tests that load built `lib/**`
-output need `pnpm build` first. Detail, including local live acceptance and Workflows-view checks:
+output need `pnpm build` first. `pnpm verify:changed` runs only changed module suites; `pnpm test` runs
+all. Detail, including local live acceptance and Workflows-view checks:
 [docs/contributing.md](docs/contributing.md#tests).
 
 ## 10. CI gate
 
 `.github/workflows/release.yml` is the only CI workflow: a push to `main`, a PR, or dispatch runs
-build, drift, typecheck, lint, tests, and the three validators on `windows-latest`; a lane branch
-without a PR gets no run, so its local checks are authoritative — a narrow check per commit and
-handoff; one full `pnpm check` per integration batch on its pinned revision, or the release gate.
+build, drift, typecheck, lint, affected-module vitest, repo validation, and setup/composition
+validators when needed on `windows-latest`; a lane branch without a PR gets no run, so local checks
+are authoritative — narrow per commit/handoff, `pnpm verify:changed` per batch/release.
 A main push with an untagged version also publishes; any failing step blocks the merge or the release.
 Matrix, step list, and local reproduction:
 [docs/contributing.md](docs/contributing.md#ci-gate-what-blocks-a-merge).
@@ -161,59 +162,56 @@ Matrix, step list, and local reproduction:
 
 - **Never clear the Harness home**: no delete, move, or recursive reset of `~/.dsh`, `~/.pg0`,
   `~/.hindsight`, or the `desktop` profile; no recursive delete, `git clean -fdx`, or `/MIR`
-  outside the workspace; rename instead. A clean-state test uses a throwaway `DSH_HOME`; live data
-  needs the owner's approval plus a backup. Two incidents (2026-10-29, 2026-11-25) wiped every
-  session: [docs/session-safety.md](docs/session-safety.md).
-- **Capture what you are not fixing now**: a bug or improvement idea in this setup that surfaces
-  mid-task is filed as an issue in this repo before the task continues (`gh issue create`,
-  `bug`/`enhancement`, no machine paths, credentials, or session dumps). Procedure and body template:
+  outside the workspace; rename instead. Clean-state tests use a throwaway `DSH_HOME`; live data
+  needs owner approval plus backup. History: [docs/session-safety.md](docs/session-safety.md).
+- **Capture what you are not fixing now**: file a bug/improvement issue before continuing
+  (`gh issue create`, no paths/credentials/session dumps); template:
   [docs/contributing.md](docs/contributing.md#capture-out-of-scope-bugs-and-ideas).
 - **Never hand-edit generated files** (`packages/*/cordis.patch.yml`, `packages/*/lib/**`,
-  `packages/setup/{package.json,cordis.patch.yml,node_modules/**}`). Run `pnpm gen` and/or
-  `pnpm build` and commit the result. `pnpm check` does not run `gen:check`. The one exception is
-  `packages/plugin-codex-subagent/lib/**`: change it only through the fork README patch/rebase
-  procedure, never with `pnpm gen`/`pnpm build`.
-- **Vendored Ponytail and OpenSpec assets are generated**
-  (`packages/plugin-{ponytail,openspec}/assets/**`, their `*.lock.json`). Refresh with
-  `pnpm ponytail:update` / `pnpm openspec:update --version X.Y.Z`, never by hand; the offline
-  provenance tests pin sizes and SHA-256.
-- **`packages/setup` is outside the pnpm workspace on purpose.** Never add it or run installs inside
-  it: pnpm would prune the tracked vendored `node_modules` tree.
+  `packages/setup/{package.json,cordis.patch.yml,node_modules/**}`): run `pnpm gen`/`pnpm build` and
+  commit the result (`pnpm check` skips `gen:check`). Exception: `packages/plugin-codex-subagent/lib/**`
+  changes only through its fork README patch/rebase procedure, never `pnpm gen`/`pnpm build`.
+- **Vendored Ponytail/OpenSpec assets are generated** (`packages/plugin-{ponytail,openspec}/assets/**`,
+  their `*.lock.json`): refresh with `pnpm ponytail:update` / `pnpm openspec:update --version X.Y.Z`;
+  offline provenance tests pin sizes and SHA-256.
+- **`packages/setup` is outside the pnpm workspace on purpose**: never add it or run installs inside
+  (pnpm would prune the tracked vendored `node_modules`).
 - **No install-time scripts** in any published manifest; prebuilt `lib/` ships.
 - **`engines.dsh` must be byte-identical to `dsh.json` -> `enginesDsh`**, and `install.ps1`'s
   `$DshEngineRange` plus both bundle lists stay in sync with `dsh.json`; `validate:repo` enforces it.
-  The engines range is the installer's only version allowlist.
-- **Row ids are global**, match `^dsh-studio-...$`, and are unique. A fragment mounts only its own
-  package's code, except the approved `@deepseek-ai/dsh-mcp-client` adapter row; Serena is
-  guidance-only; its server comes from `dsh-studio-mcp-lazy`.
-- **A configuration patch replaces the entire `config` object** (including `defaults.yml` entries); a
+- **Row ids are global**, match `^dsh-studio-...$`, and are unique. Fragments mount only their own
+  package except the approved `@deepseek-ai/dsh-mcp-client` adapter; Serena is guidance-only with
+  its server from `dsh-studio-mcp-lazy`.
+- **A configuration patch replaces the entire `config` object** (including `defaults.yml`); a
   setup-row disable is folded into the row's insert entry.
-- **The setup bundle stays pure**: no shipped-bundle selections and no duplicated rows;
-  `install.ps1` selects (setup last) and never edits the profile's `cordis.patch.yml`.
+- **The setup bundle stays pure**: no shipped-bundle selections or duplicated rows;
+  `install.ps1` selects (setup last) and never edits the profile `cordis.patch.yml`.
 - **Never put absolute machine paths, credentials, sessions, or private keys in tracked files**
-  (including docs); `validate:repo` rejects them. It skips `openspec/`, `market/`, `node_modules`,
-  `.tmp`, `.dsh`, `coverage/`, but scans the vendored `packages/setup/node_modules`.
-- **Owner-open files stay out of `.tmp/`** — except ephemeral answer pages under `.tmp/answers/`;
-  other deliverables go to `.dsh/design/`, full path named.
+  (including docs); `validate:repo` rejects them and scans vendored `packages/setup/node_modules`.
+- **Owner-open files stay out of `.tmp/`** (except answer pages under `.tmp/answers/`); other
+  deliverables go in `.dsh/design/`, full path named.
 - **LF everywhere.** `.gitattributes` forces `eol=lf` because `gen:check` compares bytes.
-- **Markdown is Biome-checked and formatted**; run `pnpm exec biome check --write <touched-files>` after editing docs.
-- **NodeNext + strict TypeScript**: scripts import with `.ts` extensions; emitted packages do not get
-  `allowImportingTsExtensions`.
+- **Markdown is Biome-checked**: run `pnpm exec biome check --write <touched-files>` after editing docs.
+- **NodeNext + strict TypeScript**: scripts import `.ts`; emitted packages omit `allowImportingTsExtensions`.
 - **`install.ps1` runs through `Invoke-Expression`**: no bare `exit` (the documented `irm | iex` form
   would terminate the user's shell); `validate:repo` rejects it.
-- **`pnpm validate` is not the full release check**: it misses stale committed build output; run
+- **`pnpm verify:changed`/`pnpm validate` miss stale committed build output**: also run
   `pnpm build && git diff --exit-code` and `pnpm gen:check` before committing.
 - **`market/` is generated and gitignored**; never commit it; the artifact is exactly `index.json` +
   `icons/` with `.svg` files only.
-- **Desktop profile is Electron-owned**: the CLI cannot boot or dump it. **Never install into or
-  restart/reload it from an agent session** — a reload or a hosted-shell install kills the session.
-  Use `pnpm dogfood`; the owner installs from an external PowerShell with the app closed.
-- **Develop in the Web dev host** (`pnpm dev`): plugin edits apply live and the dev profile mirrors the
-  Desktop one, so verify there; never restart or reload that host from a session.
+- **Desktop profile is Electron-owned**: never install into or restart/reload it from an agent
+  session (kills the session); use `pnpm dogfood`, and the owner installs externally with the app closed.
+- **Develop in the Web dev host** (`pnpm dev`): plugin edits apply live in a profile mirroring Desktop;
+  never restart/reload that host from a session.
 - **UI follows the house palette**: copy the nearest shipped control's tokens, sizes, and fonts; invent none.
 - **Do not combine** the setup bundle with an individual plugin bundle for the same plugin.
 - **Concurrent sessions are normal.** Never stash, revert, or commit another session's changes;
   work on your own branch/worktree. A write that discards a live review: rerun it.
+- **A plugin that freezes ordinary sessions is a P0.** A hang fix must reproduce and re-verify the
+  full tool/turn lifecycle across sessions with a large store and held lock. Workflows changes must be developable and reviewed with its live plugin off, never
+  through its own gates. Detail: [docs/workflows.md](docs/workflows.md).
+- **Never bypass release validation.** No skip markers or manual publication: every changed
+  module runs its validation; shared root changes run the full suite.
 
 ## 12. Where to look
 

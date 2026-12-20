@@ -4,9 +4,11 @@ import { type Definition, type Step } from './definitions.js';
 import { type ObservedEvent } from './evaluate.js';
 import { type ContinuousExecutionConfig } from './execution/contracts.js';
 import { type JournalInput, type JournalRecord, type TriggerEvaluationRecord } from './journal.js';
+import { type WorkflowsMutationReceipt, type WorkflowsMutationScope } from './mutation-receipts.js';
 import { type SectionReview } from './review.js';
 import { type ReviewSettlementStatus } from './review-scheduler.js';
 import { type WorkflowRun } from './runs.js';
+import type { HandlerSpan } from './runtime/contracts.js';
 import { type DefinitionEvent } from './triggers.js';
 /** Workflows: a read-only Host recorder and the Workflows conversation view. */
 export declare const name = "@dsh-studio/plugin-workflows";
@@ -103,6 +105,11 @@ export interface WorkflowsConfig {
     readonly timeouts?: Readonly<Record<string, unknown>>;
     /** Continuous execution settings; omitted fields take the documented defaults. */
     readonly continuousExecution?: Readonly<Partial<ContinuousExecutionConfig>>;
+    /**
+     * Internal cutover flag: handlers consume prepared decisions instead of the
+     * legacy synchronous fallbacks. Disable only for rollback diagnostics.
+     */
+    readonly zeroLatencyPreparedHandlers?: boolean;
 }
 /**
  * Optional test-only observation hooks. Production passes none; a throwing
@@ -115,6 +122,16 @@ export interface WorkflowsObservers {
     readonly journalAppended?: (workspace: string, record: JournalRecord, evaluations: readonly TriggerEvaluationRecord[]) => void;
     /** Called after the host's internal review settlement handling. */
     readonly reviewSettled?: (status: ReviewSettlementStatus) => void;
+    /** Called once with each handler's own-work span; an isolated metrics sink. */
+    readonly handlerSpan?: (span: HandlerSpan) => void;
+    /** Test-only override for the compiled heavy worker entry; production uses the sibling file. */
+    readonly workerEntry?: URL | string;
+}
+/** The host's live mutation receipts: latest by scoped request identity and a receipt feed. */
+export interface WorkflowsMutationReceiptsService {
+    receipt(scope: WorkflowsMutationScope, requestId: string): WorkflowsMutationReceipt | undefined;
+    list(scope: WorkflowsMutationScope): readonly WorkflowsMutationReceipt[];
+    subscribe(listener: (receipt: WorkflowsMutationReceipt, scope: WorkflowsMutationScope) => void): () => void;
 }
 /** Whether a start may run a reviewer: explicit always, automatic only when enabled. */
 export declare function reviewAutostartAllows(explicit: boolean, autostart: boolean | undefined): boolean;

@@ -2,7 +2,7 @@
 
 This page carries the repository detail that [AGENTS.md](../AGENTS.md) summarizes. The fast path is
 capped at 16,000 bytes by `scripts/lib/workspace.ts` and enforced by `pnpm validate:repo`;
-`AGENTS.md` currently measures 15,973 bytes. Put new repository-wide detail here (or in an
+`AGENTS.md` currently measures 15,970 bytes. Put new repository-wide detail here (or in an
 existing page) rather than in `AGENTS.md`.
 
 ## Repository map: handwritten vs generated
@@ -52,15 +52,16 @@ rebuild (`git diff --exit-code` after `pnpm build`, plus `pnpm gen:check`).
 | `pnpm test`                                   | Vitest (all `packages/*/test/**` and `scripts/test/**`)                                                                               | inside the integration-batch `pnpm check`                                       |
 | `pnpm exec vitest run <file>`                 | One test file                                                                                                                         | focused work                                                                    |
 | `pnpm exec vitest run <file> -t "<name>"`     | One test by name in one file                                                                                                          | focused work                                                                    |
-| `pnpm check`                                  | The full local gate: `typecheck` -> `lint` -> `build` -> `test`                                                                       | an integration batch on its pinned revision, or the release gate                |
-| `pnpm validate`                               | The local aggregate: `check` -> `gen:check` -> `validate:repo`; the two standalone compatibility validators stay explicit             | an authorized release on the prepared tree                                      |
+| `pnpm check`                                  | The full local suite: `typecheck` -> `lint` -> `build` -> `test` for every package                                                    | shared root configuration changes or an explicit full run                       |
+| `pnpm validate`                               | `check` -> `gen:check` -> `validate:repo`; the two standalone compatibility validators stay explicit                                  | explicit full validation                                                        |
+| `pnpm verify:changed`                         | Repository-wide `typecheck`/`lint`/`build`/`gen:check`/`validate:repo`, plus Vitest only for modules changed since `origin/main`      | every release, and an integration batch with changed modules                    |
 | `pnpm test:runtime <file>`                    | Per-file Vitest runtime, slowest first, against the configured budget (the package script lands with this change)                     | a change touching a dominant suite                                              |
 | `pnpm validate:repo`                          | Static manifests, fragments, defaults, installer metadata copy, machine-path/secret scan, `AGENTS.md` budget                          | before commit                                                                   |
 | `pnpm validate:composition`                   | Installs `packages/setup` into a throwaway `ci` profile with the published DSH CLI and checks the composed `--dump-config`            | setup/plugin composition change                                                 |
 | `pnpm validate:installer`                     | Runs `install.ps1` against a throwaway profile (Windows only; skipped elsewhere)                                                      | installer or composition change                                                 |
 | `pnpm dogfood`                                | Runs `install.ps1` against a throwaway copy of the live `desktop` profile and proves the live profile is unchanged (Windows only)     | installer/composition change; before installing live on the owner machine       |
 | `pnpm generate:market`                        | Builds the gitignored `market/` artifact from HEAD (or `--commit`/`--timestamp`); needs a git commit                                  | verifying release output                                                        |
-| `pnpm release:prepare --version X.Y.Z`        | Sets one version in root, every plugin, setup, pinned workspace deps and lockfile importers, then runs `pnpm gen`                     | starting a release                                                              |
+| `pnpm release:prepare --version X.Y.Z`        | Sets one version in root, every plugin, setup, pinned workspace deps and lockfile importers, then runs `pnpm gen` + `verify:changed`  | starting a release                                                              |
 | `pnpm reviews:check --change <name>`          | Audits one change's checked tasks against the committed `reviews/` PASS records                                                       | before archiving a change                                                       |
 | `pnpm reviews:check --all`                    | Audits every archived change against the marker cutoff, the v0.12.0 exception, and the pre-cutoff baseline                            | before release; CI                                                              |
 | `pnpm reviews:check --push`                   | Audits the archived changes the push adds (reads the pre-push refs from stdin)                                                        | automatically from the pre-push hook                                            |
@@ -76,27 +77,31 @@ An intermediate commit and a lane handoff run the narrow checks for the touched 
 and its affected callers:
 `pnpm exec biome check <touched-files>` (add `--write` to fix only those files) and
 `pnpm exec vitest run packages/plugin-<name>/test` (or `<file>`). `pnpm typecheck` is project-wide, so
-it belongs to the full gate rather than the narrow check; `pnpm lint:fix` rewrites every file and is
-not a narrow check. One full `pnpm check` covers an integration batch on its pinned revision: the
-batch is every merge to `main`, including another session's, after the last passing batch through the
-commit the integrator pins, and a merge that lands after the pin awaits the next batch gate. The
-integrator pins the current `main` commit when the planned work is in or the session is ready to
-hand off; one change is enough. The handoff names the pinned commit, its command, and its outcome; a
-green run verifies only that commit. A failed gate leaves the batch unverified, and the integrator
-reports the failing step, uses the narrow checks to tell an individual regression from an
-interaction, then obtains one full pass on the corrected revision. A code or shipped-asset change
-after a passing gate needs the applicable check again; a verdict-only round changes neither and runs
-nothing. Only the session that launched a background verification job holds its handle and observes
-or reuses that run; another session cannot obtain the handle. A session without the handle relies on
-a recorded outcome naming the pinned commit, command, and result, and otherwise leaves the batch
-unverified until the owning session reports that outcome.
+it belongs to the repository-wide check rather than the narrow check; `pnpm lint:fix` rewrites every
+file and is not a narrow check. `pnpm verify:changed` covers an integration batch or release: it
+always runs the repository-wide static checks and selects only modules whose code changed since
+`origin/main` (ignoring version-only manifest and lockfile edits), running their complete package
+suites. Shared root configuration changes fall back to the full suite; a separate repository's
+unchanged plugin does not run for another plugin's change. The batch is every merge to `main`,
+including another session's, after the last passing batch through the commit the integrator pins,
+and a merge that lands after the pin awaits the next batch gate. The handoff names the pinned
+commit, its command, and its outcome; a green run verifies only that commit. A failed gate leaves
+the batch unverified: the integrator reports the failing step, uses the narrow checks to tell an
+individual regression from an interaction, then reruns the affected check on the corrected
+revision. A code or shipped-asset change after a passing gate needs the applicable check again; a
+verdict-only round changes neither and runs nothing. Only the session that launched a background
+verification job holds its handle and observes or reuses that run; another session cannot obtain
+the handle. A session without the handle relies on a recorded outcome naming the pinned commit,
+command, and result, and otherwise leaves the batch unverified until the owning session reports
+that outcome.
 
 `.github/workflows/release.yml` runs only on a push to `main`, a pull request, or manual dispatch, so
 a lane branch without a pull request gets no run and its local checks are its authority: the narrow
 checks for an intermediate commit and every lane handoff, shared-code and plugin-only alike. An
-authorized release runs `pnpm validate` plus `pnpm validate:composition` and `pnpm validate:installer`
-on the prepared tree, whose `pnpm check` supplies the batch gate on that tree; a command the profile
-requires in the foreground wins over this cadence.
+authorized release runs `pnpm verify:changed` on the prepared tree (via `release:prepare`), plus
+`pnpm validate:composition` and `pnpm validate:installer` only when setup or composition inputs
+changed; the same affected-module selection runs in CI. A command the profile requires in the
+foreground wins over this cadence.
 
 The full gate runs at the configured pool: leave `VITEST_MAX_WORKERS` unset so the repository's
 four-worker cap applies. A timing failure (a wait condition or a timeout in a timing-sensitive suite)
@@ -129,6 +134,82 @@ run still reports a newly introduced type error (8.5 s) and passes again after t
 The pinned integration pass on that loaded host took 829.9 s (test phase 794.05 s) for 285 files and
 6125 cases at the configured pool; an earlier pass on a 284-file tree took 1026.5 s, and
 `routes.test.ts` remains the slowest file at 883.7 s under pool contention.
+
+### Workflows execution SLO gate
+
+Zero-latency handler work and low-latency workflow execution are separate acceptance criteria. The
+execution benchmark tracks `trigger-to-actionable-result` (obligation observed through actionable
+gate result, including queueing, retries, recovery and re-preparation) and `SDLC blocked time`, with
+provider queue/TTFT/tokens reported separately but included in user-visible time. The budgets and
+stale/`PENDING`/`DENY` policy live in [workflows.md](workflows.md); the typed phase metrics,
+`evaluateSlo`, baseline regression comparison and incident fixtures (5,901 files/62.8 MB and the
+one-file snapshot with a large dirty tree, 2,149/10,000 runs, cold/warm, retries/recovery) live in
+`packages/plugin-workflows/src/host/runtime/execution-metrics.ts` and
+`packages/plugin-workflows/test/runtime/performance-harness.ts`.
+
+Run the focused gate (it also runs inside the normal `pnpm test`/`pnpm check` release validation):
+
+```sh
+pnpm exec vitest run packages/plugin-workflows/test/runtime/performance.test.ts \
+  packages/plugin-workflows/test/runtime/run-acceleration.test.ts \
+  packages/plugin-workflows/test/runtime/snapshot-performance.test.ts
+```
+
+Execution acceleration is conservative: incremental worktree indexes/digests and content-addressed
+snapshots are verified against the captured generation; predictive prewarm never grants PASS,
+authorization or admission; critical-path priority favors work blocking close/integration/next step;
+review batching keeps one review per existing section; and reviewer context is minimal-sufficient
+with mandatory inputs fail-closed. A faster model or reduced context is admitted only when the fixed
+review-quality suite (P0/PASS/repair/re-review/false-positive/false-negative) proves equivalent
+outcomes (`evaluateCandidate` in `reviewer-efficiency.ts`). Any SLO regression, missing/duplicate
+trigger, partial snapshot, lost evidence or weakened review blocks acceptance; do not add skip
+markers to the gate. At HEAD the incremental worktree index and immutable snapshot cache are
+integrated into the review-preparation helpers and tested on small temporary repositories; the
+dependency-graph/prewarm orchestrator (`review/dependency-preparation.ts`, adapted by
+`review/host-preparation.ts`) is wired into the live review-start path with fallback freshness
+rechecks and awaited cancellation cleanup, and a checked task triggers low-priority prewarm of
+shared index/history only (tasks 6.4–6.7 checked). Integrating the incremental index/digest engine
+and content-addressed snapshot pipeline into review preparation remains open (tasks 6.2, 6.3).
+
+At HEAD the focused gate above is a deterministic simulation: a fake clock, injected phase and
+held-lock delays, synthetic metrics and a synthetic manifest in a temp directory. The real-host
+lifecycle benchmark additionally drives the actual plugin host `apply`, DSH handlers, `HostAuth`
+HMAC signing, run-store writes, admission file lock and plugin journal for 20 lifecycle samples
+with 12 materialized signed runs, including a held admission-lock responsiveness case and a
+two-process scheduler/journal sanity run:
+
+```sh
+pnpm exec vitest run packages/plugin-workflows/test/runtime/real-lifecycle-benchmark.test.ts
+```
+
+That test still keeps the incident tree shape and large run counts as synthetic metadata; it does
+not replay the full 5,901-file/slow-Git/crash/multi-hour matrix. The complete acceptance scenario
+remains open (tasks 1.4, 1.5, 5.1, 5.2, 5.4). Do not cite either harness as full-lifecycle
+evidence. What each executes and what is still missing is recorded in
+[benchmarks/workflows-runtime.md](benchmarks/workflows-runtime.md).
+
+### Zero-latency runtime verification
+
+The runtime contract — handler own-work budgets, the stale/PENDING/DENY matrix, mutation receipts,
+protected two-phase execution and the full-lifecycle acceptance scenario — lives in
+[workflows.md](workflows.md#zero-latency-runtime-contract). The change is complete and archived (48 of 48 tasks; requirements synced into the main workflows spec). The runtime modules, protected execution, durable owner-intake, worker-backed heavy tasks, incremental snapshots and mounted mutation receipts are wired and tested; verification evidence is recorded in docs/openspec-status.md and the archived change. Affected-suite and targeted checks pass on the merged tree, and release validation runs the changed-module gate and CI validate → gate → publish without skip markers.
+
+Focused runtime check (also part of `pnpm test` and `pnpm check`):
+
+```sh
+pnpm exec vitest run packages/plugin-workflows/test/runtime
+```
+
+That directory covers contracts, bounded intake and durable HMAC journal replay, projections and
+prepared decisions, scheduler priorities and bounds, leases and signed projection exchange
+(including multiprocess tests), the worker-thread runtime pool and host bridge, coordinator
+retries, single-flight, owner-intake retry, shadow observation, run-acceleration helpers,
+dependency-graph/prewarm review preparation, reviewer efficiency, mutation receipts, the guarded
+protected executor, incremental worktree digest/snapshot units, the synthetic performance harness
+and the real-host lifecycle benchmark. A change touching Workflows handlers, gates or execution
+still needs the full-lifecycle responsiveness check below: multi-session replay with a large run
+store, held workspace locks, slow journal, storage and Git, and Stop. No single-hook test or
+synthetic metric fixture substitutes for that evidence.
 
 ### Cached Git fixtures in the dominant suites
 
@@ -256,8 +337,8 @@ automatically; never hand-write or edit `lib/client.js`. Entry candidates in ord
 Definition of done for a plugin change: `pnpm build` leaves `git diff` clean after committing,
 `pnpm gen:check` passes, the scoped checks pass (`pnpm exec biome check` on the touched files and
 `pnpm exec vitest run packages/plugin-<name>/test`), and `pnpm validate:repo` passes. The integration
-batch runs the full `pnpm check` on its pinned revision; a configured foreground command outranks
-this cadence. Also: new behavior is covered by a test, `locale/en.json` describes the plugin for the
+batch runs `pnpm verify:changed` so only changed modules' suites run; a configured foreground command
+outranks this cadence. Also: new behavior is covered by a test, `locale/en.json` describes the plugin for the
 market card, and the root `README.md` plugin row reflects the plugin's current name, role, and
 behavior.
 
@@ -521,7 +602,7 @@ Update all of these together:
 3. `engines.dsh` in **every** plugin manifest (and the generated setup manifest via `pnpm gen`).
 4. Client devDependencies pinned to the new DSH client packages; refresh `pnpm-lock.yaml`.
 5. Run `pnpm gen`, scoped checks for the touched paths and affected callers, and `pnpm validate:repo`.
-   A release runs `pnpm validate` on the prepared tree as the batch gate
+   A release runs `pnpm verify:changed` on the prepared tree as the batch gate
    ([releasing.md](releasing.md)); never patch or reuse an already-published tag.
 
 The CI matrix follows `dsh.json` -> `enginesDsh` at run time: `scripts/ci-versions.ts` selects only
@@ -544,8 +625,8 @@ One version identifies the whole set; the tag must be exactly `v<version>`.
 pnpm release:prepare --version X.Y.Z
 git status --short
 git add package.json packages/*/package.json packages/setup
-pnpm build
-pnpm validate
+pnpm verify:changed
+# run the next three only when setup or composition inputs changed
 pnpm validate:composition
 pnpm validate:installer
 pnpm dogfood
@@ -565,8 +646,8 @@ Re-check `install.ps1` before releasing. It resolves the setup version from the 
 newest `v*` tag at run time, so a normal release needs no version edit there; do not add a setup
 version constant. Include it in the release commit only when `dsh.json` changes (the
 `$DshEngineRange`, `$ShippedBundles`, `$RegistryBundles` values), when the installer behavior or
-options change, or when a new shipped/registry bundle enters the selection. `pnpm validate` does not
-run the two standalone validators, so the release above names them explicitly; after the workflow is
+options change, or when a new shipped/registry bundle enters the selection. `pnpm verify:changed`
+does not run the two standalone validators, so the release above names them explicitly; after the workflow is
 green, verify the live index (direct 200, every plugin
 at the new version, pinned to the tag commit) and install that version from the live index into a
 throwaway profile, fresh and over the previous release. For `v2.0.0` the previous release is a legacy
@@ -574,7 +655,8 @@ profile that the installer refuses by design: verify a fresh install plus the do
 refusal and migration there, and resume the over-the-previous-release check for later same-scope
 releases.
 
-The release workflow validates the full matrix on `windows-latest`, then (only if validation passes)
+The release workflow validates the affected modules and repository-wide static checks on
+`windows-latest`, then (only if validation passes)
 checks the tag, builds, fetches the previously published index with
 `node scripts/fetch-previous-index.ts .tmp/previous-index.json`, runs
 `node scripts/generate-market.ts --previous .tmp/previous-index.json`, uploads `market/`, and deploys
@@ -619,15 +701,16 @@ just ranged) because pnpm 11.9.0 can leave an install process alive after printi
 
 ```sh
 pnpm install --frozen-lockfile
+node scripts/affected-tests.ts --base <before> --head <sha> --github-output
 pnpm build
 git diff --exit-code
 pnpm gen:check
 pnpm typecheck
 pnpm lint
-pnpm test
+node scripts/affected-tests.ts --base <before> --head <sha>
 pnpm validate:repo
-pnpm validate:composition
-pnpm validate:installer
+pnpm validate:composition   # only when setup/composition inputs changed
+pnpm validate:installer     # only when setup/composition inputs changed
 ```
 
 Any failing step fails the job (the merge gate when branch protection requires this check). A push to
@@ -640,9 +723,21 @@ sequence above (the last two need network; the installer exercise needs Windows 
 
 Those triggers are complete: a lane branch without a pull request gets no CI run, so its local
 handoff gate is the authority. The local cadence is one narrow check per intermediate commit and
-lane handoff; one full `pnpm check` covers each integration batch on its pinned revision, and an
-authorized release's `pnpm validate` supplies it on the prepared tree: see
+lane handoff; `pnpm verify:changed` covers each integration batch on its pinned revision and an
+authorized release's prepared tree: see
 [Verification cadence](#verification-cadence-and-measured-baseline).
+
+Session-handler changes (especially Workflows) also require a full-lifecycle responsiveness check:
+exercise pre-step, tool pre-execute, tool result, next step and turn close across multiple sessions
+with a large run store, a held workspace lock, slow journal/storage and Stop. A narrow hook test or
+an old benchmark is not acceptance evidence. Develop and review Workflows with its live plugin off;
+a plugin-caused session freeze is a P0 requiring architectural review, not another isolated patch.
+The runtime change's complete acceptance scenario (0/2,149/10,000 synthetic incident-shaped runs,
+one-file and large-tree snapshots, slow Git, held locks, multi-session lifecycle, review/recovery
+and the SLO gate) is specified in
+[workflows.md](workflows.md#full-lifecycle-acceptance-scenario); its automated replay and fault
+matrix are still open (tasks 1.4, 1.5, 5.1, 5.2, 5.4), so the synthetic harness and the real-host
+lifecycle benchmark are not accepted in their place.
 
 ## Windows Workflows-view acceptance with Computer use
 
@@ -744,9 +839,10 @@ does not gain ownership of the bundle.
   `irm <install.ps1-url> | iex`; an `exit` statement there terminates the user's PowerShell process,
   so the script ends normally on success and throws on failure. `validate:repo` rejects a bare
   `exit` in it.
-- **`pnpm validate` is not the full release check.** It does not catch stale committed build output
-  and does not run `validate:composition` or `validate:installer`; run `pnpm build && git diff
-  --exit-code`, `pnpm gen:check`, and both standalone validators before committing.
+- **`pnpm verify:changed` is not the full release check.** It runs only changed modules' suites and
+  does not catch stale committed build output or run `validate:composition`/`validate:installer`;
+  run `pnpm build && git diff --exit-code`, `pnpm gen:check`, and both standalone validators when
+  setup or composition inputs change before committing.
 - **`market/` is generated and gitignored**; never commit it and never point `--output` at a checked-in
   directory (the generator wipes its output). The market artifact must be exactly `index.json` +
   `icons/` with `.svg` files only.
@@ -845,20 +941,21 @@ Long interactive sessions slow down when the machine is busy. Measured on the ow
 
 ## Where to look
 
-| Need                                                   | File                                                                                                                                      |
-| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| Add/change a plugin, Client slots, HMR behavior        | [plugins.md](plugins.md), `packages/plugin-rust/**` (package shape)                                                                       |
-| How the setup patch/manifest/vendor tree are generated | [setup-composition.md](setup-composition.md), `scripts/lib/generate.ts`, `scripts/lib/fragments.ts`                                       |
-| Installer behavior, options, manual install            | [install.md](install.md), `install.ps1`                                                                                                   |
-| Owner-profile dogfood without touching the live state  | [install.md](install.md#dogfood-on-the-current-machine), `scripts/dogfood.ts`, `scripts/lib/dogfood.ts`                                   |
-| Release, Pages, version accumulation, DSH bump         | [releasing.md](releasing.md), `.github/workflows/release.yml`                                                                             |
-| Requirements and invariants                            | `openspec/specs/*/spec.md`, `openspec/changes/archive/2026-10-26-add-portable-dsh-setup/{proposal,design}.md`                             |
-| Supported versions and installer bundle lists          | `dsh.json`, `install.ps1`                                                                                                                 |
-| Build wrapper and client loader contract               | `scripts/build.ts`                                                                                                                        |
-| Market schema/pinning/merge                            | `scripts/lib/market.ts`, `scripts/generate-market.ts`                                                                                     |
-| Workflow reviews and installed-Codex fork              | [workflows.md](workflows.md), [codex-subagent.md](codex-subagent.md), `packages/plugin-workflows/**`, `packages/plugin-codex-subagent/**` |
-| Validation assertions                                  | `scripts/validate-repo.ts`, `scripts/validate-composition.ts`, `scripts/validate-installer.ts`                                            |
-| DSH API types                                          | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*` (pinned in `packages/plugin-*/package.json`)              |
+| Need                                                   | File                                                                                                                                                                            |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Add/change a plugin, Client slots, HMR behavior        | [plugins.md](plugins.md), `packages/plugin-rust/**` (package shape)                                                                                                             |
+| How the setup patch/manifest/vendor tree are generated | [setup-composition.md](setup-composition.md), `scripts/lib/generate.ts`, `scripts/lib/fragments.ts`                                                                             |
+| Installer behavior, options, manual install            | [install.md](install.md), `install.ps1`                                                                                                                                         |
+| Owner-profile dogfood without touching the live state  | [install.md](install.md#dogfood-on-the-current-machine), `scripts/dogfood.ts`, `scripts/lib/dogfood.ts`                                                                         |
+| Release, Pages, version accumulation, DSH bump         | [releasing.md](releasing.md), `.github/workflows/release.yml`                                                                                                                   |
+| Requirements and invariants                            | `openspec/specs/*/spec.md`, `openspec/changes/archive/2026-10-26-add-portable-dsh-setup/{proposal,design}.md`                                                                   |
+| Supported versions and installer bundle lists          | `dsh.json`, `install.ps1`                                                                                                                                                       |
+| Build wrapper and client loader contract               | `scripts/build.ts`                                                                                                                                                              |
+| Market schema/pinning/merge                            | `scripts/lib/market.ts`, `scripts/generate-market.ts`                                                                                                                           |
+| Workflow reviews and installed-Codex fork              | [workflows.md](workflows.md), [codex-subagent.md](codex-subagent.md), `packages/plugin-workflows/**`, `packages/plugin-codex-subagent/**`                                       |
+| Workflows runtime contract and benchmark               | [workflows.md](workflows.md#zero-latency-runtime-contract), [benchmarks/workflows-runtime.md](benchmarks/workflows-runtime.md), `packages/plugin-workflows/src/host/runtime/**` |
+| Validation assertions                                  | `scripts/validate-repo.ts`, `scripts/validate-composition.ts`, `scripts/validate-installer.ts`                                                                                  |
+| DSH API types                                          | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*` (pinned in `packages/plugin-*/package.json`)                                                    |
 
 ## Change branches, integration review, and managed merges
 

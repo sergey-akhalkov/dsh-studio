@@ -125,6 +125,8 @@ export interface RunView {
   readonly title: string
   readonly startedAt: number
   readonly status: 'running' | 'done' | 'failed' | 'unknown'
+  /** The stored lifecycle before the display status folds it; host projections send it. */
+  readonly lifecycle?: string
   readonly steps: readonly RunStepView[]
   /** The definition identity a workflow run recorded at creation. */
   readonly definition?: { readonly id: string; readonly name: string; readonly version: number }

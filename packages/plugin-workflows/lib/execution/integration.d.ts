@@ -270,6 +270,7 @@ export interface RootIntegrationAuthorizeInput {
     readonly change: string;
     readonly branch: string;
     readonly base: string;
+    readonly signal?: AbortSignal;
 }
 export type RootIntegrationResult = {
     readonly ok: true;
