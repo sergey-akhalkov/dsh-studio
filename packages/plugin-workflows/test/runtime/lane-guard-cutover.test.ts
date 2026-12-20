@@ -1,0 +1,179 @@
+import { execFileSync } from 'node:child_process'
+import { realpathSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { apply as applyHost } from '../../src/host/index.ts'
+
+const KEY = 'a'.repeat(64)
+const tempDirectories: string[] = []
+const disposers: Array<() => void> = []
+
+afterEach(async () => {
+  delete process.env.DSH_WORKFLOWS_HOST_KEY
+  for (const dispose of disposers.splice(0).reverse()) dispose()
+  for (const directory of tempDirectories.splice(0)) {
+    await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }).catch(
+      () => undefined,
+    )
+  }
+})
+
+type Listener = (...args: unknown[]) => unknown
+
+function fakeHost(workspace: string): {
+  ctx: Record<string, unknown>
+  agent: Record<string, unknown>
+  emit(name: string, ...args: unknown[]): Promise<unknown>
+} {
+  const listeners = new Map<string, Listener[]>()
+  const steers: unknown[] = []
+  const agent = {
+    id: 'session-1',
+    status: 'idle',
+    session: { id: 'session-1', header: { origin: 'root' as const, cwd: workspace } },
+    ctx: { on: () => () => {} },
+    steer: (message: unknown) => steers.push(message),
+    inject: () => {},
+    inbox: { remove: () => true },
+  }
+  const ctx = {
+    get(name: string): unknown {
+      if (name === 'agents') {
+        return { get: (id: string) => (id === agent.id ? agent : undefined), list: () => [agent] }
+      }
+      if (name === 'workingDirectory') return { get: () => workspace }
+      if (name === 'fs') {
+        return {
+          resolve: async (path: string) => ({ targetKey: path }),
+          watch: async () => async () => {},
+        }
+      }
+      if (name === 'connection') return { fetch: { register: () => () => {} } }
+      if (name === 'tools') return { get: () => undefined, register: () => () => {} }
+      return undefined
+    },
+    provide: () => {},
+    on(name: string, listener: Listener): () => void {
+      const list = listeners.get(name) ?? []
+      list.push(listener)
+      listeners.set(name, list)
+      return () => {}
+    },
+    effect(callback: () => () => void): () => void {
+      const cleanup = callback()
+      if (typeof cleanup === 'function') disposers.push(cleanup)
+      return () => {}
+    },
+  }
+  const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
+    if (name === 'tools/pre-execute' || name === 'tools/execute') {
+      const [payload, finalNext] = args
+      let next: () => unknown = finalNext as () => unknown
+      for (const listener of [...(listeners.get(name) ?? [])].reverse()) {
+        const following = next
+        next = () => listener(payload, following)
+      }
+      return await next()
+    }
+    let result: unknown
+    for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+    return result
+  }
+  return { ctx, agent, emit }
+}
+
+async function worktreeFixture(): Promise<{ repo: string; sibling: string }> {
+  const parent = await mkdtemp(join(tmpdir(), 'workflows-lane-cutover-'))
+  tempDirectories.push(parent)
+  const repo = join(parent, 'LaneTests', 'repo')
+  await mkdir(repo, { recursive: true })
+  await writeFile(join(repo, '.gitignore'), '.dsh/\n', 'utf8')
+  const git = (...args: string[]): void => {
+    execFileSync('git', args, { cwd: repo, stdio: 'ignore' })
+  }
+  git('init')
+  git('config', 'core.autocrlf', 'false')
+  git('config', 'user.name', 'lane-cutover-test')
+  git('config', 'user.email', 'lane-cutover@example.test')
+  await mkdir(join(repo, 'openspec', 'changes', 'demo'), { recursive: true })
+  await writeFile(
+    join(repo, 'openspec', 'changes', 'demo', 'tasks.md'),
+    '# Tasks\n\n## 1. Write the file `src/a.ts`\n\n- [ ] 1.1 Do it\n',
+    'utf8',
+  )
+  git('add', '-A')
+  git('commit', '-m', 'init')
+  git('worktree', 'add', '../wt-lane-cutover', '-b', 'wt-lane-cutover')
+  return { repo, sibling: join(parent, 'LaneTests', 'wt-lane-cutover') }
+}
+
+async function waitForContinuation(
+  host: ReturnType<typeof fakeHost>,
+  payload: Record<string, unknown>,
+): Promise<unknown> {
+  const deadline = Date.now() + 10_000
+  let last: unknown
+  while (Date.now() < deadline) {
+    last = await host.emit('tools/pre-execute', payload, async () => ({ kind: 'continue' }))
+    if ((last as { kind?: string } | undefined)?.kind === 'continue') return last
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  return last
+}
+
+describe('worker-tag lane guard cutover', () => {
+  it('does not await the write-lane root reservation inside tools/pre-execute', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { repo } = await worktreeFixture()
+    const host = fakeHost(repo)
+    applyHost(host.ctx as never, {})
+    const ordinary = { agent: host.agent, callId: 'warmup', name: 'read', arguments: {} }
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const probe = await host.emit(
+        'tools/pre-execute',
+        { ...ordinary, callId: `warmup-${String(attempt)}` },
+        async () => ({ kind: 'continue' }),
+      )
+      if ((probe as { kind?: string } | undefined)?.kind === 'continue') break
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    // Hold the shared lane-root lock so a handler that awaited reservation would block.
+    const common = realpathSync(join(repo, '.git'))
+    const lock = join(common, '.dsh', 'lane-roots.lock')
+    await mkdir(lock, { recursive: true })
+    await writeFile(join(lock, 'owner.json'), JSON.stringify({ token: 'held', pid: process.pid }))
+    const payload = {
+      agent: host.agent,
+      callId: 'call-lane-held',
+      name: 'subagent',
+      arguments: {
+        description: 'lane-tag: demo#1. Take the write lane.',
+        cwd: '../wt-lane-cutover',
+      },
+    }
+    try {
+      const startedAt = performance.now()
+      const first = await host.emit('tools/pre-execute', payload, async () => ({
+        kind: 'continue',
+      }))
+      const elapsed = performance.now() - startedAt
+      expect(first).toMatchObject({ kind: 'deny' })
+      expect((first as { reason?: string }).reason).toContain('workflows state is being prepared')
+      expect(elapsed).toBeLessThan(1_500)
+    } finally {
+      await rm(lock, { recursive: true, force: true })
+    }
+    const allowed = await waitForContinuation(host, payload)
+    expect(allowed).toEqual({ kind: 'continue' })
+    const reservations = JSON.parse(
+      await readFile(join(common, '.dsh', 'lane-roots.json'), 'utf8'),
+    ) as { reservations: Array<{ callId: string; status: string }> }
+    expect(reservations.reservations).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ callId: 'call-lane-held', status: 'pending' }),
+      ]),
+    )
+  })
+})

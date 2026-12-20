@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
@@ -2278,6 +2279,16 @@ export function apply(
   const heavyTasks = new HostHeavyTasks(
     observers?.workerEntry === undefined ? {} : { workerEntry: observers.workerEntry },
   )
+  // Inline-only builds (source tests without the compiled worker entry, or an
+  // install without lib/runtime/worker-entry.js) have no worker to degrade.
+  const workerEntryConfigured = ((): boolean => {
+    const entry = observers?.workerEntry ?? new URL('./worker-entry.js', import.meta.url)
+    try {
+      return existsSync(entry instanceof URL ? fileURLToPath(entry) : entry)
+    } catch {
+      return false
+    }
+  })()
   const workerWorktreeDigest = (
     workspace: string,
     signal?: AbortSignal,
@@ -3404,6 +3415,15 @@ export function apply(
     sessionId: string,
     operation: string,
   ): string | undefined => ownerIntakeBlock(workspace, sessionId, operation)?.reason
+  /**
+   * Structured fail-closed refusal for protected actions while a configured
+   * heavy worker is degraded. Ordinary commands never consult this guard.
+   */
+  const protectedWorkerRefusal = (operation: string): string | undefined => {
+    if (!workerEntryConfigured) return undefined
+    if (heavyTasks.health() !== 'degraded') return undefined
+    return `the ${operation} is refused: WORKER_DEGRADED — the workflows worker is degraded; retry the ${operation} after recovery`
+  }
   const ownerIntakeRevision = (workspace: string, sessionId: string): string => {
     const handle = ownerIntakes.get(ownerIntakeKey(workspace))
     if (handle === undefined) return 'absent'
@@ -14579,6 +14599,8 @@ export function apply(
               reason: `the archive command runs in "${resolvedWorkdir}", outside the session workspace "${normalize(workspace)}"; its evidence cannot authorize this archive`,
             }
           }
+          const workerRefusal = protectedWorkerRefusal('archive')
+          if (workerRefusal !== undefined) return { kind: 'deny', reason: workerRefusal }
           const intakeRefusal = ownerIntakeCheck(workspace, sessionId, 'archive')
           if (intakeRefusal !== undefined) return { kind: 'deny', reason: intakeRefusal }
           if (!statusRead) await recoverIfNeeded(workspace)
@@ -14623,6 +14645,8 @@ export function apply(
           }
         }
         if (parseMergeCommand(command, { base: 'main' }) !== undefined) {
+          const workerRefusal = protectedWorkerRefusal('merge')
+          if (workerRefusal !== undefined) return { kind: 'deny', reason: workerRefusal }
           const intakeRefusal = ownerIntakeCheck(workspace, sessionId, 'merge')
           if (intakeRefusal !== undefined) return { kind: 'deny', reason: intakeRefusal }
           if (observationsPending(workspace, sessionId)) {
@@ -14684,6 +14708,8 @@ export function apply(
       })()
       if (exec.name === 'update_goal') {
         if (isRecord(exec.arguments) && exec.arguments.action === 'complete') {
+          const workerRefusal = protectedWorkerRefusal('goal completion')
+          if (workerRefusal !== undefined) return { kind: 'deny', reason: workerRefusal }
           const intakeRefusal = ownerIntakeCheck(workspace, sessionId, 'goal completion')
           if (intakeRefusal !== undefined) return { kind: 'deny', reason: intakeRefusal }
         }
@@ -15078,6 +15104,37 @@ export function apply(
       }
     })
   }
+  const protectedOperationOfExec = (
+    exec: Readonly<ToolExecution>,
+    workspace: string,
+  ): string | undefined => {
+    const command = shellCommandOf(exec)
+    if (command !== undefined) {
+      const archive = parseArchiveCommand(command, workspace)
+      if (archive?.kind === 'archive') return 'archive'
+      if (archive === undefined && rawArchiveAction(maskMessageArguments(command)) !== undefined) {
+        return 'archive'
+      }
+      const shape = parseMergeCommand(command, { base: 'main' })
+      if (shape !== undefined && shape.kind !== 'merge-control') return 'merge'
+    }
+    if (
+      exec.name === 'update_goal' &&
+      isRecord(exec.arguments) &&
+      exec.arguments.action === 'complete'
+    ) {
+      return 'goal completion'
+    }
+    if (
+      exec.name === 'workflows' &&
+      isRecord(exec.arguments) &&
+      typeof exec.arguments.action === 'string' &&
+      workflowsMutationActions.has(exec.arguments.action)
+    ) {
+      return 'workflows mutation'
+    }
+    return undefined
+  }
   listenEngine(() =>
     measuredOn('tools/pre-execute', async (exec, next) => {
       try {
@@ -15093,6 +15150,11 @@ export function apply(
           sessionGeneration(sessionId) !== sessionGenerationAtEntry ||
           turnCancelled(sessionId, entryTurn)
         if (cancelled()) return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+        const protectedOperation = protectedOperationOfExec(exec, workspace)
+        if (protectedOperation !== undefined) {
+          const workerRefusal = protectedWorkerRefusal(protectedOperation)
+          if (workerRefusal !== undefined) return { kind: 'deny', reason: workerRefusal }
+        }
         const command = shellCommandOf(exec)
         const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments)
         const writeDecision = authorizationWriteDecision({
@@ -15378,6 +15440,8 @@ export function apply(
           )
         }
       }
+      const workerRefusal = protectedWorkerRefusal('merge')
+      if (workerRefusal !== undefined) return managedMergeFailure(workerRefusal)
       const intakeRefusal = ownerIntakeCheck(workspace, String(agent.session.id), 'merge')
       if (intakeRefusal !== undefined) return managedMergeFailure(intakeRefusal)
       const managed = await managedMergeDecision(workdir, command)
@@ -15913,6 +15977,121 @@ export function apply(
     })
   }
 
+  interface PreparedWorkerLaneGuard {
+    readonly kind: 'continue' | 'deny'
+    readonly reason?: string
+  }
+  const workerLaneGuards = new Map<string, PreparedWorkerLaneGuard>()
+  const workerLaneGuardPreparing = new Set<string>()
+  const rememberPendingLaneStart = (
+    session: string,
+    callId: string,
+    target: PendingLaneStart,
+    root?: string,
+    store?: string,
+  ): void => {
+    // Read the current queue at insertion time: concurrent starts on
+    // different roots must not overwrite each other.
+    const current = pendingLaneStarts.get(session) ?? []
+    pendingLaneStarts.set(session, [
+      ...current.filter((entry) => entry.callId !== callId),
+      {
+        ...target,
+        callId,
+        ...(root === undefined ? {} : { root }),
+        ...(store === undefined ? {} : { store }),
+      },
+    ])
+  }
+  const forgetPendingLaneStart = (session: string, callId: string): void => {
+    const current = pendingLaneStarts.get(session) ?? []
+    const left = current.filter((entry) => entry.callId !== callId)
+    if (left.length === 0) pendingLaneStarts.delete(session)
+    else pendingLaneStarts.set(session, left)
+  }
+  /**
+   * Verify the write lane's sibling checkout and reserve its canonical root in
+   * the background. The handler only consumes the prepared outcome; Git and
+   * lane-store waits stay off the handler.
+   */
+  const prepareWorkerLaneRoot = (
+    workspace: string,
+    session: string,
+    requestedGeneration: number,
+    key: string,
+    target: PendingLaneStart,
+    callId: string,
+    effectiveCwd: string,
+    cwd: string,
+  ): void => {
+    if (workerLaneGuardPreparing.has(key) || pluginDisposed) return
+    workerLaneGuardPreparing.add(key)
+    backgroundTask(workspace, 'worker-lane-root', async () => {
+      try {
+        let outcome: PreparedWorkerLaneGuard
+        try {
+          const checked = await linkedWorktreeRoot(effectiveCwd, cwd)
+          if ('reason' in checked) {
+            outcome = {
+              kind: 'deny',
+              reason: `lane root guard: lane "${target.laneKey}" runs in write mode but ${checked.reason}; a write lane needs its own linked worktree of this repository. Nothing was started.`,
+            }
+          } else {
+            try {
+              // Reserve in the verified worker checkout's repository store: a nested
+              // repository's worktree must not be reserved in the lead's store.
+              const reserved = await reserveLaneRoot(
+                workspace,
+                {
+                  root: checked.root,
+                  callId,
+                  laneKey: target.laneKey,
+                  session,
+                  ...(target.change === '' ? {} : { change: target.change }),
+                  lane: target.planTag ?? target.laneKey,
+                },
+                { store: checked.root },
+              )
+              if (!reserved.ok) {
+                forgetPendingLaneStart(session, callId)
+                outcome = {
+                  kind: 'deny',
+                  reason: `lane root guard: lane "${target.laneKey}" cannot start in that root: ${reserved.reason}. Nothing was started.`,
+                }
+              } else {
+                rememberPendingLaneStart(session, callId, target, checked.root, reserved.store)
+                outcome = { kind: 'continue' }
+              }
+            } catch (error) {
+              forgetPendingLaneStart(session, callId)
+              const detail = error instanceof LaneRootStoreError ? error.message : String(error)
+              outcome = {
+                kind: 'deny',
+                reason: `lane root guard: the root reservation could not be verified or committed (${detail}); the write start was not launched.`,
+              }
+            }
+          }
+        } catch (error) {
+          outcome =
+            error instanceof LaneRootStoreError
+              ? {
+                  kind: 'deny',
+                  reason: `lane root guard: the root reservation could not be verified or committed (${error.message}); the write start was not launched.`,
+                }
+              : { kind: 'continue' }
+        }
+        if (pluginDisposed || sessionGeneration(session) !== requestedGeneration) return
+        if (workerLaneGuards.size >= 512) {
+          const oldest = workerLaneGuards.keys().next().value
+          if (oldest !== undefined) workerLaneGuards.delete(oldest)
+        }
+        workerLaneGuards.set(key, outcome)
+      } finally {
+        workerLaneGuardPreparing.delete(key)
+      }
+    })
+  }
+
   // The lane write-root guard: a tagged write lane must name its own sibling
   // checkout, and the first pending start reserves that canonical root. The
   // reservation record is the one goal-continuity reads too, so the same call
@@ -15959,14 +16138,16 @@ export function apply(
         }
         if (!WORKER_TOOL_NAMES.has(exec.name)) return await next()
         if (typeof exec.arguments !== 'object' || exec.arguments === null) return await next()
+        const tags = startTagsOf(exec.arguments as Record<string, unknown>)
         // Two tags assign nothing; deny before a writer can reach the lead root.
-        if (startTagsOf(exec.arguments as Record<string, unknown>).length > 1) {
+        if (tags.length > 1) {
           return {
             kind: 'deny' as const,
             reason:
               'lane root guard: a worker start may carry exactly one lane tag; keep exactly one tag so a write lane gets its own sibling checkout. Nothing was started.',
           }
         }
+        if (tags.length === 0) return await next()
         const workspace = workspaceFor(services, agent.session)
         if (workspace === undefined) return await next()
         const session = String(agent.session.id)
@@ -15980,28 +16161,8 @@ export function apply(
         )
         if (target === undefined) return await next()
         const callId = String(exec.callId)
-        const release = (): void => {
-          const current = pendingLaneStarts.get(session) ?? []
-          const left = current.filter((entry) => entry.callId !== callId)
-          if (left.length === 0) pendingLaneStarts.delete(session)
-          else pendingLaneStarts.set(session, left)
-        }
-        const remember = (root?: string, store?: string): void => {
-          // Read the current queue at insertion time: concurrent starts on
-          // different roots must not overwrite each other.
-          const current = pendingLaneStarts.get(session) ?? []
-          pendingLaneStarts.set(session, [
-            ...current.filter((entry) => entry.callId !== callId),
-            {
-              ...target,
-              callId,
-              ...(root === undefined ? {} : { root }),
-              ...(store === undefined ? {} : { store }),
-            },
-          ])
-        }
         if (target.mode !== 'write') {
-          remember()
+          rememberPendingLaneStart(session, callId, target)
           return await next()
         }
         if (target.cwd === undefined) {
@@ -16010,46 +16171,33 @@ export function apply(
             reason: `lane root guard: lane "${target.laneKey}" runs in write mode and needs a cwd that resolves to its own sibling checkout; the lead root stays reserved for read lanes. Nothing was started.`,
           }
         }
-        const checked = await linkedWorktreeRoot(effectiveCwd, target.cwd)
-        if ('reason' in checked) {
-          return {
-            kind: 'deny' as const,
-            reason: `lane root guard: lane "${target.laneKey}" runs in write mode but ${checked.reason}; a write lane needs its own linked worktree of this repository. Nothing was started.`,
+        const generation = sessionGeneration(session)
+        const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${callId}`
+        const prepared = workerLaneGuards.get(key)
+        if (prepared !== undefined) {
+          workerLaneGuards.delete(key)
+          if (prepared.kind === 'deny') {
+            return {
+              kind: 'deny' as const,
+              reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
+            }
           }
+          return await next()
         }
-        let reserved: Awaited<ReturnType<typeof reserveLaneRoot>>
-        try {
-          // Reserve in the verified worker checkout's repository store: a nested
-          // repository's worktree must not be reserved in the lead's store.
-          reserved = await reserveLaneRoot(
-            workspace,
-            {
-              root: checked.root,
-              callId,
-              laneKey: target.laneKey,
-              session,
-              ...(target.change === '' ? {} : { change: target.change }),
-              lane: target.planTag ?? target.laneKey,
-            },
-            { store: checked.root },
-          )
-        } catch (error) {
-          release()
-          const detail = error instanceof LaneRootStoreError ? error.message : String(error)
-          return {
-            kind: 'deny' as const,
-            reason: `lane root guard: the root reservation could not be verified or committed (${detail}); the write start was not launched.`,
-          }
+        prepareWorkerLaneRoot(
+          workspace,
+          session,
+          generation,
+          key,
+          target,
+          callId,
+          effectiveCwd,
+          target.cwd,
+        )
+        return {
+          kind: 'deny' as const,
+          reason: 'workflows state is being prepared; retry the call',
         }
-        if (!reserved.ok) {
-          release()
-          return {
-            kind: 'deny' as const,
-            reason: `lane root guard: lane "${target.laneKey}" cannot start in that root: ${reserved.reason}. Nothing was started.`,
-          }
-        }
-        remember(checked.root, reserved.store)
-        return await next()
       } catch (error) {
         if (error instanceof LaneRootStoreError) {
           return {
@@ -18933,6 +19081,16 @@ export function apply(
         },
         integrateChange: async (input) => {
           const ownerSessionId = String(agent.session.id)
+          const workerRefusal = protectedWorkerRefusal('integration merge')
+          if (workerRefusal !== undefined) {
+            return {
+              ok: false as const,
+              code: 'WORKER_DEGRADED',
+              reason: workerRefusal,
+              returnedToLead: true,
+              failedChange: input.change,
+            }
+          }
           const ownerIntakeFailure = (block: NonNullable<ReturnType<typeof ownerIntakeBlock>>) => ({
             ok: false as const,
             code:
@@ -18967,6 +19125,10 @@ export function apply(
             ownerSessionId,
             ...(input.batchId === undefined ? {} : { batchId: input.batchId }),
             authorize: async (request) => {
+              const workerRefusal = protectedWorkerRefusal('integration merge')
+              if (workerRefusal !== undefined) {
+                return { ok: false, reason: workerRefusal }
+              }
               const liveOwnerIntake = ownerIntakeBlock(
                 workspace,
                 ownerSessionId,
@@ -19805,6 +19967,20 @@ export function apply(
               entryTurn,
               exec.signal,
             )
+            if (toolHandler === 'workflows.mutation') {
+              const workerRefusal = protectedWorkerRefusal('workflows mutation')
+              if (workerRefusal !== undefined) {
+                return {
+                  text: JSON.stringify({
+                    ok: false,
+                    status: 'PENDING',
+                    code: 'WORKER_DEGRADED',
+                    retryable: true,
+                    reason: workerRefusal,
+                  }),
+                }
+              }
+            }
             if (toolHandler === undefined) {
               return { text: await executeWorkflowsTool(args, host, requestedAt) }
             }
