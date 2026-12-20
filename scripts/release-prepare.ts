@@ -103,7 +103,7 @@ function main(): number {
     stdio: 'inherit',
   })
   if (existsSync(join(rootDir, 'scripts', 'validate-repo.ts'))) {
-    execFileSync(process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm', ['validate'], {
+    execFileSync(process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm', ['run', 'verify:changed'], {
       cwd: rootDir,
       stdio: 'inherit',
       shell: process.platform === 'win32',

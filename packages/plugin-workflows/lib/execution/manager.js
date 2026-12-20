@@ -798,7 +798,7 @@ function serialize(key, action) {
     localQueues.set(key, next.catch(() => undefined));
     return next;
 }
-async function acquireDirectoryLock(lock) {
+async function acquireDirectoryLock(lock, timeoutMs = LOCK_TIMEOUT_MS) {
     await mkdir(dirname(lock), { recursive: true, mode: 0o700 });
     const token = `${String(process.pid)}-${randomUUID()}`;
     const staged = `${lock}.${token}.tmp`;
@@ -818,7 +818,7 @@ async function acquireDirectoryLock(lock) {
             // A lock already released or reclaimed by another owner is left alone.
         }
     };
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
+    const deadline = Date.now() + timeoutMs;
     for (;;) {
         try {
             await rename(staged, lock);
@@ -1006,11 +1006,11 @@ export class ContinuousExecutionManager {
         }
         return { status: 'ok', state: stored.state };
     }
-    async mutateLocked(workspace, action) {
+    async mutateLocked(workspace, action, lockTimeoutMs = LOCK_TIMEOUT_MS) {
         const file = await this.stateFile(workspace);
         this.knownWorkspaces.add(workspace);
         return serialize(file, async () => {
-            const release = await acquireDirectoryLock(`${file}.lock`);
+            const release = await acquireDirectoryLock(`${file}.lock`, lockTimeoutMs);
             try {
                 const auth = await this.signer();
                 if (auth === undefined) {
@@ -1054,7 +1054,7 @@ export class ContinuousExecutionManager {
         }
         return executionFailure('INTERNAL_ERROR', error instanceof Error ? error.message.slice(0, 240) : 'the execution state operation failed');
     }
-    async runScope(workspace, operation, sideEffects = {}) {
+    async runScope(workspace, operation, sideEffects = {}, lockTimeoutMs = LOCK_TIMEOUT_MS) {
         const captured = {};
         const result = await this.mutateLocked(workspace, async (base) => {
             const inner = createInMemoryExecutionService({
@@ -1084,7 +1084,7 @@ export class ContinuousExecutionManager {
                 changed: captured.state !== undefined,
                 result: value,
             };
-        });
+        }, lockTimeoutMs);
         if (captured.state !== undefined) {
             if (captured.admit !== undefined) {
                 sideEffects.admit?.(captured.admit);
@@ -1424,7 +1424,7 @@ export class ContinuousExecutionManager {
                 afterPersist: (state, value) => value.status === 'authorized'
                     ? this.assessMilestones(event.workspaceId, state, [value.executionId], this.now())
                     : state,
-            });
+            }, 150);
             if (result.status === 'authorized' && result.created) {
                 await this.requestReconcile(event.workspaceId);
             }
@@ -1432,7 +1432,7 @@ export class ContinuousExecutionManager {
         }
         catch (error) {
             if (error instanceof ManagerStateError) {
-                return { status: 'ignored', reason: error.message };
+                return { status: 'ignored', reason: error.message, retryable: true };
             }
             throw error;
         }
@@ -2118,7 +2118,7 @@ export class ContinuousExecutionManager {
                     await method.call(inner, id, kind, observedAt, attemptKey);
             }, {
                 afterPersist: (state) => this.assessMilestones(workspace, state, ids, observedAt ?? this.now()),
-            });
+            }, 150);
             this.notifyScheduler(workspace, schedulerEventKind(kind));
         }
         catch {
@@ -2150,7 +2150,7 @@ export class ContinuousExecutionManager {
                     await method.call(inner, id, kind, observedAt, attemptKey);
             }, {
                 afterPersist: (state) => this.assessMilestones(workspace, state, ids, observedAt ?? this.now()),
-            });
+            }, 150);
             this.notifyScheduler(workspace, schedulerEventKind(kind));
         }
         catch {
@@ -2902,7 +2902,7 @@ export class ContinuousExecutionManager {
                     ...(workerStartDeclarations === undefined ? {} : { workerStartDeclarations }),
                 };
                 return { state: next, changed: true, result: undefined };
-            });
+            }, 150);
         }
         catch {
             // Observation bookkeeping is best-effort and never blocks the tool call.
@@ -5402,6 +5402,7 @@ export class ContinuousExecutionManager {
             dependenciesSatisfied,
             authorize: input.authorize,
             runGit: defaultGit,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
         if (!result.ok) {
             if (result.returnedToLead) {

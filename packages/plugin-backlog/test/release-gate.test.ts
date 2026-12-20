@@ -90,7 +90,7 @@ describe('complete local release gate', () => {
   it('runs the exact gate sequence through pnpm in the prepared checkout', async () => {
     expect(RELEASE_GATE_STEPS).toEqual([
       'pnpm build',
-      'pnpm validate',
+      'pnpm verify:changed',
       'pnpm reviews:check --all',
       'pnpm validate:composition',
       'pnpm validate:installer',

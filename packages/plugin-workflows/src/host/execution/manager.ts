@@ -1242,7 +1242,10 @@ function serialize<T>(key: string, action: () => Promise<T>): Promise<T> {
   return next
 }
 
-async function acquireDirectoryLock(lock: string): Promise<() => Promise<void>> {
+async function acquireDirectoryLock(
+  lock: string,
+  timeoutMs = LOCK_TIMEOUT_MS,
+): Promise<() => Promise<void>> {
   await mkdir(dirname(lock), { recursive: true, mode: 0o700 })
   const token = `${String(process.pid)}-${randomUUID()}`
   const staged = `${lock}.${token}.tmp`
@@ -1260,7 +1263,7 @@ async function acquireDirectoryLock(lock: string): Promise<() => Promise<void>> 
       // A lock already released or reclaimed by another owner is left alone.
     }
   }
-  const deadline = Date.now() + LOCK_TIMEOUT_MS
+  const deadline = Date.now() + timeoutMs
   for (;;) {
     try {
       await rename(staged, lock)
@@ -1464,11 +1467,12 @@ export class ContinuousExecutionManager implements ExecutionService {
       readonly changed: boolean
       readonly result: T
     }>,
+    lockTimeoutMs = LOCK_TIMEOUT_MS,
   ): Promise<T> {
     const file = await this.stateFile(workspace)
     this.knownWorkspaces.add(workspace)
     return serialize(file, async () => {
-      const release = await acquireDirectoryLock(`${file}.lock`)
+      const release = await acquireDirectoryLock(`${file}.lock`, lockTimeoutMs)
       try {
         const auth = await this.signer()
         if (auth === undefined) {
@@ -1530,42 +1534,47 @@ export class ContinuousExecutionManager implements ExecutionService {
       readonly persist?: (state: ExecutionRegistryState) => void
       readonly afterPersist?: (state: ExecutionRegistryState, result: T) => ExecutionRegistryState
     } = {},
+    lockTimeoutMs = LOCK_TIMEOUT_MS,
   ): Promise<T> {
     const captured: {
       state?: ExecutionRegistryState
       admit?: ExecutionSummary
       stop?: ExecutionStopResult
     } = {}
-    const result = await this.mutateLocked(workspace, async (base) => {
-      const inner = createInMemoryExecutionService({
-        config: this.options.config,
-        resolver: this.options.resolver,
-        ...(this.options.now === undefined ? {} : { now: this.options.now }),
-        state: base,
-        hooks: {
-          persist: async (state) => {
-            captured.state = cloneState(state)
-            sideEffects.persist?.(state)
+    const result = await this.mutateLocked(
+      workspace,
+      async (base) => {
+        const inner = createInMemoryExecutionService({
+          config: this.options.config,
+          resolver: this.options.resolver,
+          ...(this.options.now === undefined ? {} : { now: this.options.now }),
+          state: base,
+          hooks: {
+            persist: async (state) => {
+              captured.state = cloneState(state)
+              sideEffects.persist?.(state)
+            },
+            admit: async (summary) => {
+              captured.admit = summary
+            },
+            onStop: async (stopResult) => {
+              captured.stop = stopResult
+            },
           },
-          admit: async (summary) => {
-            captured.admit = summary
-          },
-          onStop: async (stopResult) => {
-            captured.stop = stopResult
-          },
-        },
-      })
-      const value = await operation(inner)
-      const finalState =
-        captured.state === undefined || sideEffects.afterPersist === undefined
-          ? (captured.state ?? base)
-          : sideEffects.afterPersist(captured.state, value)
-      return {
-        state: finalState,
-        changed: captured.state !== undefined,
-        result: value,
-      }
-    })
+        })
+        const value = await operation(inner)
+        const finalState =
+          captured.state === undefined || sideEffects.afterPersist === undefined
+            ? (captured.state ?? base)
+            : sideEffects.afterPersist(captured.state, value)
+        return {
+          state: finalState,
+          changed: captured.state !== undefined,
+          result: value,
+        }
+      },
+      lockTimeoutMs,
+    )
     if (captured.state !== undefined) {
       if (captured.admit !== undefined) {
         sideEffects.admit?.(captured.admit)
@@ -1944,6 +1953,7 @@ export class ContinuousExecutionManager implements ExecutionService {
               ? this.assessMilestones(event.workspaceId, state, [value.executionId], this.now())
               : state,
         },
+        150,
       )
       if (result.status === 'authorized' && result.created) {
         await this.requestReconcile(event.workspaceId)
@@ -1951,7 +1961,7 @@ export class ContinuousExecutionManager implements ExecutionService {
       return result
     } catch (error) {
       if (error instanceof ManagerStateError) {
-        return { status: 'ignored', reason: error.message }
+        return { status: 'ignored', reason: error.message, retryable: true }
       }
       throw error
     }
@@ -2699,6 +2709,7 @@ export class ContinuousExecutionManager implements ExecutionService {
           afterPersist: (state) =>
             this.assessMilestones(workspace, state, ids, observedAt ?? this.now()),
         },
+        150,
       )
       this.notifyScheduler(workspace, schedulerEventKind(kind))
     } catch {
@@ -2740,6 +2751,7 @@ export class ContinuousExecutionManager implements ExecutionService {
           afterPersist: (state) =>
             this.assessMilestones(workspace, state, ids, observedAt ?? this.now()),
         },
+        150,
       )
       this.notifyScheduler(workspace, schedulerEventKind(kind))
     } catch {
@@ -3554,46 +3566,50 @@ export class ContinuousExecutionManager implements ExecutionService {
     const loaded = await this.readVerified(workspace)
     if (loaded.status !== 'ok') return
     try {
-      await this.mutateLocked(workspace, async (base) => {
-        const state = base as ManagerRegistryState
-        const key = `${sessionId}\u0000${callId}`
-        const existingSequence = state.observationSequences?.[key]
-        let changed = existingSequence !== sequence
-        const observationSequences = {
-          ...(state.observationSequences ?? {}),
-          [key]: sequence,
-        }
-        let workerStartDeclarations = state.workerStartDeclarations
-        if (input?.kind === 'worker_start' && input.arguments !== undefined) {
-          const tags = startTagsOf(input.arguments)
-          const tag = tags.length === 1 ? tags[0]?.text : undefined
-          const previousDeclaration = state.workerStartDeclarations?.[key]
-          if (
-            previousDeclaration === undefined ||
-            previousDeclaration.sequence !== sequence ||
-            previousDeclaration.tag !== tag
-          ) {
-            workerStartDeclarations = {
-              ...(state.workerStartDeclarations ?? {}),
-              [key]: {
-                sessionId,
-                callId,
-                sequence,
-                ...(tag === undefined ? {} : { tag }),
-                at: this.now(),
-              },
-            }
-            changed = true
+      await this.mutateLocked(
+        workspace,
+        async (base) => {
+          const state = base as ManagerRegistryState
+          const key = `${sessionId}\u0000${callId}`
+          const existingSequence = state.observationSequences?.[key]
+          let changed = existingSequence !== sequence
+          const observationSequences = {
+            ...(state.observationSequences ?? {}),
+            [key]: sequence,
           }
-        }
-        if (!changed) return { state: base, changed: false, result: undefined }
-        const next: ManagerRegistryState = {
-          ...base,
-          observationSequences,
-          ...(workerStartDeclarations === undefined ? {} : { workerStartDeclarations }),
-        }
-        return { state: next, changed: true, result: undefined }
-      })
+          let workerStartDeclarations = state.workerStartDeclarations
+          if (input?.kind === 'worker_start' && input.arguments !== undefined) {
+            const tags = startTagsOf(input.arguments)
+            const tag = tags.length === 1 ? tags[0]?.text : undefined
+            const previousDeclaration = state.workerStartDeclarations?.[key]
+            if (
+              previousDeclaration === undefined ||
+              previousDeclaration.sequence !== sequence ||
+              previousDeclaration.tag !== tag
+            ) {
+              workerStartDeclarations = {
+                ...(state.workerStartDeclarations ?? {}),
+                [key]: {
+                  sessionId,
+                  callId,
+                  sequence,
+                  ...(tag === undefined ? {} : { tag }),
+                  at: this.now(),
+                },
+              }
+              changed = true
+            }
+          }
+          if (!changed) return { state: base, changed: false, result: undefined }
+          const next: ManagerRegistryState = {
+            ...base,
+            observationSequences,
+            ...(workerStartDeclarations === undefined ? {} : { workerStartDeclarations }),
+          }
+          return { state: next, changed: true, result: undefined }
+        },
+        150,
+      )
     } catch {
       // Observation bookkeeping is best-effort and never blocks the tool call.
     }
@@ -6426,6 +6442,7 @@ export class ContinuousExecutionManager implements ExecutionService {
       dependenciesSatisfied,
       authorize: input.authorize,
       runGit: defaultGit,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
     if (!result.ok) {
       if (result.returnedToLead) {
@@ -6663,6 +6680,7 @@ export interface IntegrateQueuedChangeInput {
   readonly authorize: (
     input: RootIntegrationAuthorizeInput,
   ) => Promise<{ readonly ok: boolean; readonly reason?: string }>
+  readonly signal?: AbortSignal
   readonly now?: number
 }
 

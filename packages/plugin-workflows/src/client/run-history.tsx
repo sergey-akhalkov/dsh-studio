@@ -111,6 +111,10 @@ function RunRow(props: {
   const relative =
     run.startedAt > 0 ? relativeLabel(relativeTime(run.startedAt, props.now), t) : t('time.unknown')
   const duration = durationText(run.startedAt, run.endedAt)
+  const elapsed =
+    run.endedAt === undefined && run.status === 'running'
+      ? durationText(run.startedAt, props.now)
+      : undefined
   return (
     <li className="dsh-wf-row" data-row-key={run.id} data-status={run.status}>
       <Button
@@ -135,6 +139,11 @@ function RunRow(props: {
         {duration === undefined ? null : (
           <span className="dsh-wf-time" data-duration={duration}>
             {duration}
+          </span>
+        )}
+        {elapsed === undefined ? null : (
+          <span className="dsh-wf-time" data-elapsed={elapsed}>
+            {elapsed}
           </span>
         )}
       </Button>

@@ -177,7 +177,10 @@ async function createGuard(guard: string, token: string): Promise<boolean> {
   try {
     handle = await open(guard, 'wx')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
+    const code = (error as NodeJS.ErrnoException).code
+    // Windows may report contention on a lock file created or deleted by a
+    // competing writer as EPERM/EACCES instead of EEXIST; retry as busy.
+    if (code === 'EEXIST' || code === 'EPERM' || code === 'EACCES') return false
     throw error
   }
   try {
