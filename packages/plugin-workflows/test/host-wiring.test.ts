@@ -678,13 +678,29 @@ interface MutationReceipt {
 }
 
 interface MutationReceiptsService {
-  receipt(requestId: string): MutationReceipt | undefined
-  subscribe(listener: (receipt: MutationReceipt) => void): () => void
+  receipt(scope: MutationScope, requestId: string): MutationReceipt | undefined
+  subscribe(listener: (receipt: MutationReceipt, scope: MutationScope) => void): () => void
 }
 
-function receiptsServiceOf(host: {
+interface MutationScope {
+  readonly workspace: string
+  readonly session: string
+}
+
+interface MutationHost {
   readonly ctx: Record<string, unknown>
-}): MutationReceiptsService {
+  readonly workspace: string
+  readonly agent: Record<string, unknown>
+}
+
+function mutationScopeOf(host: MutationHost): MutationScope {
+  return {
+    workspace: host.workspace,
+    session: String((host.agent.session as { id?: unknown }).id ?? 'session-1'),
+  }
+}
+
+function receiptsServiceOf(host: MutationHost): MutationReceiptsService {
   const service = (host.ctx as { get?: (name: string) => unknown }).get?.(
     'workflowsMutationReceipts',
   )
@@ -699,14 +715,15 @@ function submittedReceiptOf(text: string): MutationReceipt {
 }
 
 async function waitForMutation(
-  host: { readonly ctx: Record<string, unknown> },
+  host: MutationHost,
   requestId: string,
   predicate: (receipt: MutationReceipt) => boolean = (receipt) => receipt.status !== 'submitted',
 ): Promise<MutationReceipt> {
   const service = receiptsServiceOf(host)
+  const scope = mutationScopeOf(host)
   let receipt: MutationReceipt | undefined
   await waitFor(() => {
-    receipt = service.receipt(requestId)
+    receipt = service.receipt(scope, requestId)
     return receipt !== undefined && predicate(receipt)
   })
   return receipt as MutationReceipt
@@ -714,7 +731,7 @@ async function waitForMutation(
 
 /** Parse the immediate submitted receipt, then wait for its background admission to settle. */
 async function settleMutation(
-  host: { readonly ctx: Record<string, unknown> },
+  host: MutationHost,
   call: Promise<{ text?: string }>,
 ): Promise<MutationReceipt> {
   const submitted = submittedReceiptOf(String((await call).text ?? ''))
@@ -723,7 +740,7 @@ async function settleMutation(
 
 /** Settle one mutation and return its concrete failure reason. */
 async function failedMutation(
-  host: { readonly ctx: Record<string, unknown> },
+  host: MutationHost,
   call: Promise<{ text?: string }>,
 ): Promise<string> {
   const receipt = await settleMutation(host, call)
@@ -1041,6 +1058,7 @@ function fakeHost(
   } = {},
 ): {
   readonly ctx: Record<string, unknown>
+  readonly workspace: string
   readonly agent: Record<string, unknown>
   readonly commands: Array<Record<string, unknown>>
   readonly toolDefinitions: Array<Record<string, unknown>>
@@ -1443,6 +1461,7 @@ function fakeHost(
   }
   const host = {
     ctx,
+    workspace,
     agent,
     commands,
     toolDefinitions,
@@ -13330,10 +13349,11 @@ describe('session disposal', { timeout: 120_000 }, () => {
     await host.emit('agent/disposed', { agent: host.agent })
     release()
     expect(await resuming).toBeInstanceOf(Error)
-    // The cancelled receipt settles before the fenced admission finishes its
-    // compensating write; wait for the durable interrupted publication.
-    await host.signals.waitForRun(
-      (event) => event.run.id === run.id && event.run.status === 'interrupted',
+    // The aborted admission never publishes the running state; the stored run
+    // stays interrupted without a compensating write.
+    await waitFor(
+      async () =>
+        (await runs.readAuthenticatedRun(workspace, run.id, auth))?.status === 'interrupted',
     )
     const settled = await runs.readAuthenticatedRun(workspace, run.id, auth)
     expect(settled?.status).toBe('interrupted')
@@ -20315,6 +20335,16 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       stepId: 'review',
     })
     expect(accepted.runId).toBeDefined()
+    expect(service.receipt(mutationScopeOf(host), 'req-progress')).toMatchObject({
+      status: 'accepted',
+      runId: accepted.runId,
+    })
+    expect(
+      service.receipt({ workspace: dir, session: 'session-2' }, 'req-progress'),
+    ).toBeUndefined()
+    expect(
+      service.receipt({ workspace: `${dir}-other`, session: 'session-1' }, 'req-progress'),
+    ).toBeUndefined()
     await waitFor(() => stub.releases.length > 0)
     for (const release of stub.releases.splice(0)) release()
     await waitFor(

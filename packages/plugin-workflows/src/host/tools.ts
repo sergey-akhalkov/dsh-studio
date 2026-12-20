@@ -152,12 +152,14 @@ export interface WorkflowsToolHost {
       readonly task?: string
       readonly section?: string
     },
+    options?: WorkflowsToolRunOptions,
   ): Promise<{ readonly run: WorkflowRun; readonly firstStep: string; readonly reused?: boolean }>
   resumeRun(
     runId: string,
     at: number,
+    options?: WorkflowsToolRunOptions,
   ): Promise<{ readonly run: WorkflowRun; readonly stepId: string }>
-  cancelRun(runId: string, at: number): Promise<WorkflowRun>
+  cancelRun(runId: string, at: number, options?: WorkflowsToolRunOptions): Promise<WorkflowRun>
   /**
    * Optional queued mutation admission. Present means start/resume/cancel return
    * the immediate submitted receipt and admit in the background; absent keeps
@@ -183,6 +185,12 @@ export interface WorkflowsToolHost {
   readonly orchestration?: WorkflowsOrchestrationHost
   /** Host-verified caller identity for execution actions. */
   readonly executionCaller?: ExecutionCaller
+}
+
+/** Admission binding passed to a host run mutation from the queued request. */
+export interface WorkflowsToolRunOptions {
+  readonly signal?: AbortSignal
+  readonly requestId?: string
 }
 
 function fail(message: string): never {
@@ -679,22 +687,37 @@ function mutationFingerprint(
   ])
 }
 
+function abortReason(signal: AbortSignal): string {
+  const reason: unknown = signal.reason
+  if (typeof reason === 'string' && reason.trim() !== '') return reason
+  if (reason instanceof Error && reason.message.trim() !== '') return reason.message
+  return 'the workflow mutation was cancelled'
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted === true) throw new Error(abortReason(signal))
+}
+
 /** Queue one mutation through the host capability and serialize its immediate receipt. */
 function queueMutation(
   host: WorkflowsToolHost,
   operation: WorkflowsMutationOperation,
   request: WorkflowsToolRequest,
-  admit: () => Promise<WorkflowsMutationAdmission>,
+  admit: (signal: AbortSignal, requestId: string) => Promise<WorkflowsMutationAdmission>,
 ): string {
   const enqueue = host.enqueueWorkflowsMutation
   if (enqueue === undefined) fail('this host cannot queue workflow mutations')
+  // Admission starts on a later timer, after this synchronous assignment.
+  let requestId = ''
   const result = enqueue({
+    scope: { workspace: host.workspace, session: host.session },
     ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
     operation,
     fingerprint: mutationFingerprint(operation, request),
-    admit,
+    admit: async (signal) => await admit(signal, requestId),
   })
   if (!result.ok) fail(result.message)
+  requestId = result.receipt.requestId
   return JSON.stringify(result.receipt)
 }
 
@@ -710,20 +733,32 @@ async function admitStartRun(
         readonly section?: string
       }
     | undefined,
+  signal?: AbortSignal,
+  requestId?: string,
 ): Promise<{ readonly run: WorkflowRun; readonly firstStep: string; readonly reused?: boolean }> {
+  throwIfAborted(signal)
   const maxRuns = host.maxRuns ?? 20
   // A review start is bounded by the plan, not by the run history, so it
   // reads no store listing for the generic limit.
   if (definition.settings.gate !== 'review') {
     const runs = await host.listRuns()
+    throwIfAborted(signal)
     if (liveSlotCount(runs) >= maxRuns) {
       fail(`the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`)
     }
   }
+  throwIfAborted(signal)
   if (definition.settings.risk === 'high' && !(await confirmHighRisk(host, definition.name))) {
     fail(`the high-risk start of "${definition.id}" needs a direct user yes; nothing started`)
   }
-  return await host.startRun(definition, at, selection)
+  throwIfAborted(signal)
+  if (signal === undefined && requestId === undefined) {
+    return await host.startRun(definition, at, selection)
+  }
+  return await host.startRun(definition, at, selection, {
+    ...(signal === undefined ? {} : { signal }),
+    ...(requestId === undefined ? {} : { requestId }),
+  })
 }
 
 /** Execute one tool action. */
@@ -787,8 +822,8 @@ export async function executeWorkflowsTool(
               ...(request.section === undefined ? {} : { section: request.section }),
             }
       if (host.enqueueWorkflowsMutation !== undefined) {
-        return queueMutation(host, 'start', request, async () => {
-          const started = await admitStartRun(host, definition, at, selection)
+        return queueMutation(host, 'start', request, async (signal, requestId) => {
+          const started = await admitStartRun(host, definition, at, selection, signal, requestId)
           const failedStep = started.run.steps.find((step) => step.state === 'failed')
           if (failedStep !== undefined || started.run.status === 'failed') {
             return {
@@ -797,6 +832,23 @@ export async function executeWorkflowsTool(
                 failedStep?.reason ??
                 started.run.reason ??
                 `run ${started.run.id} failed before its reviewer started`,
+            }
+          }
+          if (started.run.status === 'cancelled') {
+            return {
+              status: 'cancelled',
+              reason:
+                failedStep?.reason ??
+                started.run.reason ??
+                `run ${started.run.id} was cancelled before its receipt was published`,
+            }
+          }
+          if (started.run.status === 'interrupted') {
+            return {
+              status: 'failed',
+              reason:
+                started.run.reason ??
+                `run ${started.run.id} was interrupted before its receipt was published`,
             }
           }
           return {
@@ -814,9 +866,29 @@ export async function executeWorkflowsTool(
       if (request.runId === undefined) fail('resume needs a runId')
       const runId = request.runId
       if (host.enqueueWorkflowsMutation !== undefined) {
-        return queueMutation(host, 'resume', request, async () => {
+        return queueMutation(host, 'resume', request, async (signal, requestId) => {
+          throwIfAborted(signal)
           await sessionRun(host, runId)
-          const resumed = await host.resumeRun(runId, at)
+          throwIfAborted(signal)
+          const resumed = await host.resumeRun(runId, at, { signal, requestId })
+          if (resumed.run.status === 'failed') {
+            return {
+              status: 'failed',
+              reason:
+                resumed.run.steps.find((step) => step.state === 'failed')?.reason ??
+                resumed.run.reason ??
+                `run ${runId} failed before its resume was admitted`,
+            }
+          }
+          if (resumed.run.status === 'cancelled') {
+            return {
+              status: 'cancelled',
+              reason:
+                resumed.run.steps.find((step) => step.state === 'failed')?.reason ??
+                resumed.run.reason ??
+                `run ${runId} was cancelled before its resume was admitted`,
+            }
+          }
           return { status: 'accepted', runId, stepId: resumed.stepId, phase: 'admitted' }
         })
       }
@@ -1017,9 +1089,20 @@ export async function executeWorkflowsTool(
       if (request.runId === undefined) fail('cancel needs a runId')
       const runId = request.runId
       if (host.enqueueWorkflowsMutation !== undefined) {
-        return queueMutation(host, 'cancel', request, async () => {
+        return queueMutation(host, 'cancel', request, async (signal, requestId) => {
+          throwIfAborted(signal)
           await sessionRun(host, runId, { allowDeadOwner: true })
-          const cancelledRun = await host.cancelRun(runId, at)
+          throwIfAborted(signal)
+          const cancelledRun = await host.cancelRun(runId, at, { signal, requestId })
+          if (cancelledRun.status === 'failed') {
+            return {
+              status: 'failed',
+              reason:
+                cancelledRun.steps.find((step) => step.state === 'failed')?.reason ??
+                cancelledRun.reason ??
+                `run ${runId} could not be cancelled`,
+            }
+          }
           return { status: 'accepted', runId: cancelledRun.id, phase: 'cancelled' }
         })
       }
