@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import z from '@deepseek-ai/schemastery';
 import { AdmissionLockError, acquireFileLock } from './admission-lock.js';
 import { adoptChange } from './adoption.js';
@@ -1505,15 +1504,19 @@ export function apply(ctx, config = {}, observers) {
     const heavyTasks = new HostHeavyTasks(observers?.workerEntry === undefined ? {} : { workerEntry: observers.workerEntry });
     // Inline-only builds (source tests without the compiled worker entry, or an
     // install without lib/runtime/worker-entry.js) have no worker to degrade.
-    const workerEntryConfigured = (() => {
-        const entry = observers?.workerEntry ?? new URL('./worker-entry.js', import.meta.url);
-        try {
-            return existsSync(entry instanceof URL ? fileURLToPath(entry) : entry);
-        }
-        catch {
-            return false;
-        }
-    })();
+    // The adapter owns the resolved entry path (sibling of the compiled runtime).
+    const workerEntryConfigured = heavyTasks.workerEntryAvailable();
+    /**
+     * Structured fail-closed refusal for protected actions while a configured
+     * heavy worker is degraded. Ordinary commands never consult this guard.
+     */
+    const protectedWorkerRefusal = (operation) => {
+        if (!workerEntryConfigured)
+            return undefined;
+        if (heavyTasks.health() !== 'degraded')
+            return undefined;
+        return `the ${operation} is refused: WORKER_DEGRADED — the workflows worker is degraded; retry the ${operation} after recovery`;
+    };
     const workerWorktreeDigest = (workspace, signal) => workerWorktreeDigestFor(heavyTasks, workspace, signal);
     const workerReviewSignature = (workspace, kind, changeDir, signal) => workerReviewSignatureFor(heavyTasks, workspace, kind, changeDir, signal);
     const workerSpecDigest = (workspace, change) => workerSpecDigestFor(heavyTasks, workspace, change);
@@ -1879,6 +1882,9 @@ export function apply(ctx, config = {}, observers) {
     try {
         const mergeGateService = {
             authorize: async (input) => {
+                const workerRefusal = protectedWorkerRefusal('merge');
+                if (workerRefusal !== undefined)
+                    return { ok: false, reason: workerRefusal };
                 const { live, settled } = await reviewFeedFacts(input.workspace);
                 const newest = new Map();
                 for (const entry of settled) {
@@ -1903,7 +1909,12 @@ export function apply(ctx, config = {}, observers) {
                     runGit: input.runGit ?? defaultGit,
                 });
             },
-            baseUpdate: async (input) => runManagedBaseUpdate({ ...input, runGit: input.runGit ?? defaultGit }),
+            baseUpdate: async (input) => {
+                const workerRefusal = protectedWorkerRefusal('managed base update');
+                if (workerRefusal !== undefined)
+                    return { ok: false, reason: workerRefusal };
+                return await runManagedBaseUpdate({ ...input, runGit: input.runGit ?? defaultGit });
+            },
         };
         workflowsMergeGateService = mergeGateService;
         ctx.provide('workflowsMergeGate', mergeGateService);
@@ -1932,6 +1943,9 @@ export function apply(ctx, config = {}, observers) {
      * exists only when a user clicked the button.
      */
     async function authorizeArchiveFromClick(workspace, change) {
+        const workerRefusal = protectedWorkerRefusal('archive');
+        if (workerRefusal !== undefined)
+            return { ok: false, reason: workerRefusal };
         const auth = storedAuth ?? (await ensureAuth());
         if (auth === undefined) {
             return {
@@ -2498,17 +2512,6 @@ export function apply(ctx, config = {}, observers) {
             : { decision, reason: ownerIntakeRefusal(decision, operation) };
     };
     const ownerIntakeCheck = (workspace, sessionId, operation) => ownerIntakeBlock(workspace, sessionId, operation)?.reason;
-    /**
-     * Structured fail-closed refusal for protected actions while a configured
-     * heavy worker is degraded. Ordinary commands never consult this guard.
-     */
-    const protectedWorkerRefusal = (operation) => {
-        if (!workerEntryConfigured)
-            return undefined;
-        if (heavyTasks.health() !== 'degraded')
-            return undefined;
-        return `the ${operation} is refused: WORKER_DEGRADED — the workflows worker is degraded; retry the ${operation} after recovery`;
-    };
     const ownerIntakeRevision = (workspace, sessionId) => {
         const handle = ownerIntakes.get(ownerIntakeKey(workspace));
         if (handle === undefined)
@@ -13220,6 +13223,17 @@ export function apply(ctx, config = {}, observers) {
     };
     const workerLaneGuards = new Map();
     const workerLaneGuardPreparing = new Set();
+    const workerLaneGuardIdentityKey = (effectiveCwd, cwd, target) => [
+        effectiveCwd,
+        cwd,
+        target.laneKey,
+        target.fingerprint,
+        target.mode,
+        target.change,
+        target.planTag ?? '',
+        target.root ?? '',
+        target.store ?? '',
+    ].join('\u0000');
     const rememberPendingLaneStart = (session, callId, target, root, store) => {
         // Read the current queue at insertion time: concurrent starts on
         // different roots must not overwrite each other.
@@ -13247,7 +13261,7 @@ export function apply(ctx, config = {}, observers) {
      * the background. The handler only consumes the prepared outcome; Git and
      * lane-store waits stay off the handler.
      */
-    const prepareWorkerLaneRoot = (workspace, session, requestedGeneration, key, target, callId, effectiveCwd, cwd) => {
+    const prepareWorkerLaneRoot = (workspace, session, requestedGeneration, key, target, callId, effectiveCwd, cwd, identityKey) => {
         if (workerLaneGuardPreparing.has(key) || pluginDisposed)
             return;
         workerLaneGuardPreparing.add(key);
@@ -13258,6 +13272,7 @@ export function apply(ctx, config = {}, observers) {
                     const checked = await linkedWorktreeRoot(effectiveCwd, cwd);
                     if ('reason' in checked) {
                         outcome = {
+                            identityKey,
                             kind: 'deny',
                             reason: `lane root guard: lane "${target.laneKey}" runs in write mode but ${checked.reason}; a write lane needs its own linked worktree of this repository. Nothing was started.`,
                         };
@@ -13277,20 +13292,29 @@ export function apply(ctx, config = {}, observers) {
                             if (!reserved.ok) {
                                 forgetPendingLaneStart(session, callId);
                                 outcome = {
+                                    identityKey,
                                     kind: 'deny',
+                                    verifiedRoot: checked.root,
                                     reason: `lane root guard: lane "${target.laneKey}" cannot start in that root: ${reserved.reason}. Nothing was started.`,
                                 };
                             }
                             else {
                                 rememberPendingLaneStart(session, callId, target, checked.root, reserved.store);
-                                outcome = { kind: 'continue' };
+                                outcome = {
+                                    identityKey,
+                                    kind: 'continue',
+                                    verifiedRoot: checked.root,
+                                    verifiedStore: reserved.store,
+                                };
                             }
                         }
                         catch (error) {
                             forgetPendingLaneStart(session, callId);
                             const detail = error instanceof LaneRootStoreError ? error.message : String(error);
                             outcome = {
+                                identityKey,
                                 kind: 'deny',
+                                verifiedRoot: checked.root,
                                 reason: `lane root guard: the root reservation could not be verified or committed (${detail}); the write start was not launched.`,
                             };
                         }
@@ -13300,10 +13324,11 @@ export function apply(ctx, config = {}, observers) {
                     outcome =
                         error instanceof LaneRootStoreError
                             ? {
+                                identityKey,
                                 kind: 'deny',
                                 reason: `lane root guard: the root reservation could not be verified or committed (${error.message}); the write start was not launched.`,
                             }
-                            : { kind: 'continue' };
+                            : { identityKey, kind: 'continue' };
                 }
                 if (pluginDisposed || sessionGeneration(session) !== requestedGeneration)
                     return;
@@ -13399,18 +13424,37 @@ export function apply(ctx, config = {}, observers) {
             }
             const generation = sessionGeneration(session);
             const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${callId}`;
+            const identityKey = workerLaneGuardIdentityKey(effectiveCwd, target.cwd, target);
             const prepared = workerLaneGuards.get(key);
             if (prepared !== undefined) {
                 workerLaneGuards.delete(key);
-                if (prepared.kind === 'deny') {
-                    return {
-                        kind: 'deny',
-                        reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
-                    };
+                if (prepared.identityKey === identityKey) {
+                    if (prepared.kind === 'deny') {
+                        return {
+                            kind: 'deny',
+                            reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
+                        };
+                    }
+                    if (prepared.verifiedRoot === undefined)
+                        return await next();
+                    const pending = (pendingLaneStarts.get(session) ?? []).find((entry) => entry.callId === callId);
+                    if (pending !== undefined &&
+                        pending.root === prepared.verifiedRoot &&
+                        pending.store === prepared.verifiedStore &&
+                        pending.laneKey === target.laneKey &&
+                        pending.fingerprint === target.fingerprint &&
+                        pending.mode === target.mode &&
+                        pending.change === target.change &&
+                        pending.planTag === target.planTag &&
+                        pending.cwd === target.cwd) {
+                        return await next();
+                    }
                 }
-                return await next();
+                // The prepared allow is bound to a verified root and exact destination:
+                // a replay with another cwd/lane identity is discarded, never allowed.
+                forgetPendingLaneStart(session, callId);
             }
-            prepareWorkerLaneRoot(workspace, session, generation, key, target, callId, effectiveCwd, target.cwd);
+            prepareWorkerLaneRoot(workspace, session, generation, key, target, callId, effectiveCwd, target.cwd, identityKey);
             return {
                 kind: 'deny',
                 reason: 'workflows state is being prepared; retry the call',

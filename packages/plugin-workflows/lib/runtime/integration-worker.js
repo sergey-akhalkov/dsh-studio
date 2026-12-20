@@ -73,6 +73,8 @@ export class HostHeavyTasks {
     maxWorkspaceQueueItems;
     entryAvailable;
     adapter;
+    workspaceGenerations = new Map();
+    globalGeneration = 1;
     disposed = false;
     degraded;
     constructor(options = {}) {
@@ -87,14 +89,20 @@ export class HostHeavyTasks {
     health() {
         return this.disposed || this.degraded ? 'degraded' : 'ready';
     }
+    /** Whether the configured heavy worker entry resolves to an existing file. */
+    workerEntryAvailable() {
+        return this.entryAvailable && !this.disposed;
+    }
     /** Cancel in-flight jobs for one workspace (or all) by advancing its generation. */
     fence(workspace) {
-        if (this.adapter === undefined)
-            return;
-        if (workspace === undefined)
-            this.adapter.fence();
-        else
-            this.adapter.fence(workspace);
+        if (workspace === undefined) {
+            this.globalGeneration = this.maxGeneration() + 1;
+            this.adapter?.fence();
+        }
+        else {
+            this.workspaceGenerations.set(workspace, this.currentGeneration(workspace) + 1);
+            this.adapter?.fence(workspace);
+        }
     }
     async run(task, payload, options = {}) {
         if (this.disposed)
@@ -103,20 +111,22 @@ export class HostHeavyTasks {
         if (signal?.aborted === true) {
             throw new RuntimeWorkerError('cancelled', 'heavy task was cancelled');
         }
+        const workspace = options.workspace ?? '';
+        const generation = this.currentGeneration(workspace);
         const fallback = options.fallback ?? this.defaultFallback;
         if (!isSerializable(payload)) {
             if (fallback === 'none') {
                 throw new RuntimeWorkerError('invalid-request', 'heavy task payload is not structured-cloneable');
             }
-            return (await this.executeInline(task, payload, signal));
+            return (await this.runInlineFenced(task, payload, signal, workspace, generation));
         }
         const adapter = this.workerAdapter();
         if (adapter === undefined) {
-            return (await this.runFallback(task, payload, signal, fallback));
+            return (await this.runFallback(task, payload, signal, fallback, workspace, generation));
         }
         const before = adapter.stats();
         const submitted = adapter.submitTaskAs(task, payload, {
-            workspaceId: options.workspace ?? '',
+            workspaceId: workspace,
             ...(options.generation === undefined ? {} : { generation: options.generation }),
             ...(signal === undefined ? {} : { signal }),
             fallback,
@@ -124,7 +134,7 @@ export class HostHeavyTasks {
         if (!submitted.ok) {
             if (submitted.reason === 'queue-items-overflow' && fallback === 'inline') {
                 this.degraded = true;
-                return (await this.executeInline(task, payload, signal));
+                return (await this.runInlineFenced(task, payload, signal, workspace, generation));
             }
             const message = submitted.reason === 'disposed'
                 ? 'host heavy tasks are disposed'
@@ -143,7 +153,7 @@ export class HostHeavyTasks {
                 fallback === 'inline' &&
                 !this.disposed) {
                 this.degraded = true;
-                return (await this.executeInline(task, payload, signal));
+                return (await this.runInlineFenced(task, payload, signal, workspace, generation));
             }
             if (error instanceof RuntimeWorkerError && error.code === 'worker-exit') {
                 this.degraded = true;
@@ -173,12 +183,42 @@ export class HostHeavyTasks {
         });
         return this.adapter;
     }
-    async runFallback(task, payload, signal, fallback) {
+    async runFallback(task, payload, signal, fallback, workspace, generation) {
         if (fallback === 'none') {
             this.degraded = true;
             throw new RuntimeWorkerError('worker-exit', 'the heavy worker is unavailable');
         }
-        return await this.executeInline(task, payload, signal);
+        return await this.runInlineFenced(task, payload, signal, workspace, generation);
+    }
+    async runInlineFenced(task, payload, signal, workspace, generation) {
+        try {
+            const value = await this.executeInline(task, payload, signal);
+            this.assertGenerationCurrent(workspace, generation);
+            return value;
+        }
+        catch (error) {
+            this.assertGenerationCurrent(workspace, generation);
+            throw error;
+        }
+    }
+    currentGeneration(workspace) {
+        return Math.max(this.globalGeneration, this.workspaceGenerations.get(workspace) ?? 0);
+    }
+    maxGeneration() {
+        let max = this.globalGeneration;
+        for (const generation of this.workspaceGenerations.values()) {
+            if (generation > max)
+                max = generation;
+        }
+        return max;
+    }
+    assertGenerationCurrent(workspace, generation) {
+        if (this.disposed) {
+            throw new RuntimeWorkerError('disposed', 'host heavy tasks are disposed');
+        }
+        if (this.currentGeneration(workspace) !== generation) {
+            throw new RuntimeWorkerError('stale-generation', 'job generation was fenced before completion');
+        }
     }
     async executeInline(task, payload, signal) {
         try {

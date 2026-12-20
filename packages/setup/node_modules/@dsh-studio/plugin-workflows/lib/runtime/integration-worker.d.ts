@@ -29,15 +29,23 @@ export declare class HostHeavyTasks {
     private readonly maxWorkspaceQueueItems;
     private readonly entryAvailable;
     private adapter;
+    private readonly workspaceGenerations;
+    private globalGeneration;
     private disposed;
     private degraded;
     constructor(options?: HostHeavyTasksOptions);
     health(): HostWorkerHealth;
+    /** Whether the configured heavy worker entry resolves to an existing file. */
+    workerEntryAvailable(): boolean;
     /** Cancel in-flight jobs for one workspace (or all) by advancing its generation. */
     fence(workspace?: string): void;
     run<K extends HeavyTaskName>(task: K, payload: HeavyTaskPayload<K>, options?: HostHeavyRunOptions): Promise<HeavyTaskResult<K>>;
     dispose(): Promise<void>;
     private workerAdapter;
     private runFallback;
+    private runInlineFenced;
+    private currentGeneration;
+    private maxGeneration;
+    private assertGenerationCurrent;
     private executeInline;
 }
