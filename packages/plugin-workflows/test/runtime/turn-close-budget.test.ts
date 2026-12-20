@@ -84,14 +84,6 @@ function fakeHost(workspace: string) {
   }
 }
 
-function steerTexts(steers: readonly unknown[]): string[] {
-  return steers.map((message) =>
-    ((message as { content?: Array<{ text?: string }> }).content ?? [])
-      .map((block) => block.text ?? '')
-      .join(''),
-  )
-}
-
 async function writeLargeRunStore(workspace: string): Promise<number> {
   const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
   const base = createRun({

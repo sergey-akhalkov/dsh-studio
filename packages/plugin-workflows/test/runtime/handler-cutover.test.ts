@@ -211,6 +211,39 @@ describe('handler zero-latency cutover', () => {
     }
   })
 
+  it('does not steer a stopped turn when an earlier pre-step owns the stop signal', async () => {
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    try {
+      const stop = new AbortController()
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+          signal: stop.signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
+      expect(turnStopping).toBeDefined()
+      const returned = turnStopping?.({
+        agent: host.agent,
+        turn: 1,
+        signal: undefined,
+      })
+      expect(returned).toBeInstanceOf(Promise)
+      stop.abort()
+      await returned
+      expect(steerTexts(host.steers)).toEqual([])
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('keeps own-work synchronous and falls back to a retry steer under a held admission lock', async () => {
     const workspace = await tempWorkspace()
     const spans: HandlerSpan[] = []

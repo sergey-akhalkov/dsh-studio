@@ -16962,17 +16962,17 @@ export function apply(ctx, config = {}, observers) {
             const closeRecord = recordQueues.get(sessionId);
             submitRuntimeEvent(workspace, 'turn/stopping', { turn, generation }, { sessionId, turnId: String(turn) });
             const closeRevision = { generation, revision: externalRevision };
-            const consumePreparedClose = () => {
-                const preparedEntry = preparedTurnCloses.lookup(baseKey, closeRevision);
+            const consumePreparedClose = (revision = closeRevision) => {
+                const preparedEntry = preparedTurnCloses.lookup(baseKey, revision);
                 if (preparedEntry.status !== 'ready' || preparedEntry.value === undefined)
                     return false;
                 const prepared = {
-                    externalRevision,
+                    externalRevision: revision.revision,
                     steers: preparedEntry.value,
                 };
                 preparedTurnCloses.delete(baseKey);
                 const steers = preparedCloseSteers(prepared, {
-                    externalRevision,
+                    externalRevision: revision.revision,
                     cancelled: turnCancelled(sessionId, turn),
                     currentGeneration: generation === sessionGeneration(sessionId),
                     disposed: pluginDisposed,
@@ -17026,9 +17026,21 @@ export function apply(ctx, config = {}, observers) {
             // steer is used. The synthetic step is fenced out of external activity
             // so a fallback steer cannot invalidate the decision it is waiting for.
             return waitForTurnClosePreparation(baseKey).then(() => {
-                if (stopSignal?.aborted === true || pluginDisposed)
+                if (stopSignal?.aborted === true ||
+                    pluginDisposed ||
+                    turnCancelled(sessionId, turn) ||
+                    generation !== sessionGeneration(sessionId)) {
                     return;
-                if (consumePreparedClose())
+                }
+                const currentRevision = {
+                    generation,
+                    revision: closeExternalRevision(workspace, sessionId, turn),
+                };
+                if (currentRevision.revision !== closeRevision.revision) {
+                    deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER]);
+                    return;
+                }
+                if (consumePreparedClose(currentRevision))
                     return;
                 deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER]);
             });
