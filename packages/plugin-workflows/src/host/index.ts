@@ -14127,13 +14127,25 @@ export function apply(
           }
           await new Promise((resolve) => setTimeout(resolve, 10))
         }
-        const revision = preExecuteStateRevision(workspace, sessionId)
-        const result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }))
-        if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration) return
-        if (preExecuteStateRevision(workspace, sessionId) !== revision) return
-        const storeRevision = preExecuteStoreRevision(workspace)
-        const inputDigest = protectedInputs ? await protectedInputFingerprint(workspace) : undefined
-        if (protectedInputs && inputDigest === undefined) return
+        let revision = preExecuteStateRevision(workspace, sessionId)
+        let storeRevision = ''
+        let inputDigest: string | undefined
+        let result: unknown
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          revision = preExecuteStateRevision(workspace, sessionId)
+          inputDigest = protectedInputs ? await protectedInputFingerprint(workspace) : undefined
+          if (protectedInputs && inputDigest === undefined) return
+          result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }))
+          if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration) return
+          if (preExecuteStateRevision(workspace, sessionId) !== revision) return
+          storeRevision = preExecuteStoreRevision(workspace)
+          if (!protectedInputs) break
+          const after = await protectedInputFingerprint(workspace)
+          if (after === inputDigest) break
+          // Another process changed protected inputs while rules were evaluated;
+          // retry evaluation against the new state, never bind a stale ALLOW.
+          if (attempt === 2) return
+        }
         const decision =
           isRecord(result) && result.kind === 'deny'
             ? {
