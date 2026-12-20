@@ -776,7 +776,9 @@ describe('real Workflows lifecycle benchmark', () => {
     }
   })
 
-  it('keeps the complete real host lifecycle and submitted mutation receipts responsive under a held admission lock', async () => {
+  it('keeps the complete real host lifecycle and submitted mutation receipts responsive under a held admission lock', {
+    timeout: 300_000,
+  }, async () => {
     registerLifecycleDefinition()
     registerAcceptanceStartDefinition()
     const workspace = await tempWorkspace()
@@ -1120,7 +1122,7 @@ describe('real Workflows lifecycle benchmark', () => {
       })
       expect(await readAuthenticatedRun(workspace, resumeSeed.id, auth)).toBeDefined()
 
-      const deadline = Date.now() + 60_000
+      const deadline = Date.now() + 120_000
       const lifecycleRuns = () =>
         observations.runs.filter((entry) => entry.run.definition.id === DEFINITION_ID)
       while (

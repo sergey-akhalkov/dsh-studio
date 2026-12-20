@@ -5624,7 +5624,11 @@ describe('real review diagnostic paths and recovery completion', { timeout: 300_
         }
         return body.live.find((entry) => entry.runId === runId)
       }
-      const liveEntry = await readFeed()
+      let liveEntry: Record<string, unknown> | undefined
+      await waitUntilBounded(async () => {
+        liveEntry = await readFeed()
+        return liveEntry?.reviewMode === 'snapshot'
+      }, 30_000)
       expect(liveEntry?.reviewMode).toBe('snapshot')
       expect(liveEntry?.durations).toBeTypeOf('object')
       const status = await tool.execute(
