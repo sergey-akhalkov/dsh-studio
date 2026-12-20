@@ -2421,7 +2421,6 @@ export function apply(
   ) {
     throw new Error('workflows zeroLatencyPreparedHandlers must be a boolean')
   }
-  const zeroLatencyPreparedHandlers = config.zeroLatencyPreparedHandlers !== false
   const resolvedContinuousExecution = resolveContinuousExecutionSettings(config.continuousExecution)
   if (!resolvedContinuousExecution.ok) throw new Error(resolvedContinuousExecution.issue.message)
   const continuousExecutionConfig = resolvedContinuousExecution.config
@@ -7649,7 +7648,7 @@ export function apply(
                   activeWorkspace,
                   text,
                   intentSignal,
-                  !zeroLatencyPreparedHandlers,
+                  true,
                 )
               } catch {
                 return
@@ -7876,7 +7875,7 @@ export function apply(
                     },
                     [...sessionSeen.keys()],
                     intentSignal,
-                    !zeroLatencyPreparedHandlers,
+                    true,
                   )
                   if (intentAborted()) return
                   if (!row.matched) {
@@ -14317,7 +14316,7 @@ export function apply(
               {
                 ...(applicability === undefined ? {} : { applicability }),
                 dedupeKeys: [],
-                legacyFallback: !zeroLatencyPreparedHandlers,
+            legacyFallback: true,
               },
             ),
           }
@@ -14519,7 +14518,7 @@ export function apply(
               {
                 ...(applicability === undefined ? {} : { applicability }),
                 dedupeKeys: [...sessionSeen.keys()],
-                legacyFallback: !zeroLatencyPreparedHandlers,
+              legacyFallback: true,
               },
             )
             const row: TriggerEvaluationRecord = {
@@ -21363,7 +21362,7 @@ export function apply(
                         heavyTasks,
                         targetWorkspace,
                         change,
-                        !zeroLatencyPreparedHandlers,
+                  true,
                       ),
                   })
                   return adopted.ok ? { ok: true } : { ok: false, reason: adopted.reason }
@@ -21429,7 +21428,7 @@ export function apply(
   // The bounded active-run system-prompt context.
   registerActiveRunsContext(
     ctx as never,
-    zeroLatencyPreparedHandlers ? () => [] : activePromptRuns,
+                  activePromptRuns,
     preparedPromptText,
   )
 

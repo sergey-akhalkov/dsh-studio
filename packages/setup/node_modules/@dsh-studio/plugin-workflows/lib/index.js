@@ -1574,7 +1574,6 @@ export function apply(ctx, config = {}, observers) {
         typeof config.zeroLatencyPreparedHandlers !== 'boolean') {
         throw new Error('workflows zeroLatencyPreparedHandlers must be a boolean');
     }
-    const zeroLatencyPreparedHandlers = config.zeroLatencyPreparedHandlers !== false;
     const resolvedContinuousExecution = resolveContinuousExecutionSettings(config.continuousExecution);
     if (!resolvedContinuousExecution.ok)
         throw new Error(resolvedContinuousExecution.issue.message);
@@ -6124,7 +6123,7 @@ export function apply(ctx, config = {}, observers) {
                             turnCancelled(sessionId, intentTurn);
                         let classification;
                         try {
-                            classification = await workerIntentClassificationFor(heavyTasks, activeWorkspace, text, intentSignal, !zeroLatencyPreparedHandlers);
+                            classification = await workerIntentClassificationFor(heavyTasks, activeWorkspace, text, intentSignal, true);
                         }
                         catch {
                             return;
@@ -6319,7 +6318,7 @@ export function apply(ctx, config = {}, observers) {
                                     session: intentContext.session,
                                     workspace: intentContext.workspace,
                                     turn: intentContext.turn,
-                                }, [...sessionSeen.keys()], intentSignal, !zeroLatencyPreparedHandlers);
+                                }, [...sessionSeen.keys()], intentSignal, true);
                                 if (intentAborted())
                                     return;
                                 if (!row.matched) {
@@ -11780,7 +11779,7 @@ export function apply(ctx, config = {}, observers) {
                     evaluation: await workerTriggerEvaluationFor(heavyTasks, workspace, definition, observed, {
                         ...(applicability === undefined ? {} : { applicability }),
                         dedupeKeys: [],
-                        legacyFallback: !zeroLatencyPreparedHandlers,
+                        legacyFallback: true,
                     }),
                 };
             }));
@@ -11963,7 +11962,7 @@ export function apply(ctx, config = {}, observers) {
                         const evaluation = await workerTriggerEvaluationFor(heavyTasks, workspace, definition, observed, {
                             ...(applicability === undefined ? {} : { applicability }),
                             dedupeKeys: [...sessionSeen.keys()],
-                            legacyFallback: !zeroLatencyPreparedHandlers,
+                            legacyFallback: true,
                         });
                         const row = {
                             id: `definition:${definition.id}`,
@@ -17675,7 +17674,7 @@ export function apply(ctx, config = {}, observers) {
                                 auth,
                                 ...(questions === undefined ? {} : { questions }),
                                 now: journal.time(),
-                                verify: (targetWorkspace, change) => workerVerifyAdoptionFor(heavyTasks, targetWorkspace, change, !zeroLatencyPreparedHandlers),
+                                verify: (targetWorkspace, change) => workerVerifyAdoptionFor(heavyTasks, targetWorkspace, change, true),
                             });
                             return adopted.ok ? { ok: true } : { ok: false, reason: adopted.reason };
                         },
@@ -17729,7 +17728,7 @@ export function apply(ctx, config = {}, observers) {
         }));
     }
     // The bounded active-run system-prompt context.
-    registerActiveRunsContext(ctx, zeroLatencyPreparedHandlers ? () => [] : activePromptRuns, preparedPromptText);
+    registerActiveRunsContext(ctx, activePromptRuns, preparedPromptText);
     // The read-only API is optional at runtime but present on the Web host that
     // also carries the Client view; a host without Fetch keeps recording only.
     // The routes resolve the same OpenSpec workspace the host uses, so a nested

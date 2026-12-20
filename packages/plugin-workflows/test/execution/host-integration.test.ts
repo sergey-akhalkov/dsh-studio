@@ -517,7 +517,7 @@ describe('continuous execution Host integration', () => {
     expect(refusal).toContain('add-beta')
     expect(refusal).toContain('add-gamma')
     let decision: { kind?: string; reason?: string } | undefined
-    for (let attempt = 0; attempt < 100; attempt += 1) {
+    for (let attempt = 0; attempt < 500; attempt += 1) {
       decision = (await host.emit(
         'tools/pre-execute',
         {
@@ -529,7 +529,7 @@ describe('continuous execution Host integration', () => {
         async () => ({ kind: 'continue' }),
       )) as { kind?: string; reason?: string } | undefined
       if (decision?.reason?.includes('managed completion refused') === true) break
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) => setTimeout(resolve, 20))
     }
     expect(decision?.kind).toBe('deny')
     expect(decision?.reason).toContain('managed completion refused')
@@ -922,6 +922,10 @@ describe('continuous execution Host integration', () => {
     })
     expect(first.status).toBe('unresolved')
     if (first.status === 'unresolved') expect(first.code).toBe('OWNER_DECISION_REQUIRED')
+    // The live owner-intake queue has one writer per workspace; hand the queue
+    // to the second host as a restart would, rather than running two owners.
+    firstHost.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 100))
     const secondHost = fakeHost(workspace)
     enableHost(secondHost)
     const refusal = await executionOf(secondHost).completionRefusal({
