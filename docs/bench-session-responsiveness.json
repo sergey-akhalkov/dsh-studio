@@ -27,7 +27,7 @@
     "change": "zero-latency-workflows-runtime",
     "state": "in-progress",
     "tasks": {
-      "complete": 27,
+      "complete": 29,
       "total": 48,
       "remaining": [
         "1.1",
@@ -36,7 +36,6 @@
         "2.3",
         "2.5",
         "2.6",
-        "2.7",
         "3.2",
         "3.3",
         "3.4",
@@ -45,7 +44,6 @@
         "3.7",
         "3.8",
         "4.2",
-        "4.3",
         "5.1",
         "5.2",
         "5.4",

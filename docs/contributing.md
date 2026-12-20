@@ -187,8 +187,8 @@ evidence. What each executes and what is still missing is recorded in
 
 The runtime contract — handler own-work budgets, the stale/PENDING/DENY matrix, mutation receipts,
 protected two-phase execution and the full-lifecycle acceptance scenario — lives in
-[workflows.md](workflows.md#zero-latency-runtime-contract). The change is in progress at HEAD: 27 of
-48 tasks are checked, with 21 open: 1.1, 1.4, 1.5, 2.3, 2.5, 2.6, 2.7, 3.2–3.8, 4.2, 4.3, 5.1,
+[workflows.md](workflows.md#zero-latency-runtime-contract). The change is in progress at HEAD: 29 of
+48 tasks are checked, with 19 open: 1.1, 1.4, 1.5, 2.3, 2.5, 2.6, 3.2–3.8, 4.2, 5.1,
 5.2, 5.4, 6.2, 6.3. All 425 test files and 8,957 tests passed on receipt UI revision
 `ad84b7106a7ca3182eaf4f5347af9b8922a49b9a`, and a Codex static review returned PASS on receipt
 UI/API `a6011dd`/`ad84b71`; repeated full-gate runs exited nonzero only on unrelated Windows

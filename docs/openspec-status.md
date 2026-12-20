@@ -1785,8 +1785,8 @@ together.
 
 ## zero-latency-workflows-runtime (in progress)
 
-The `zero-latency-workflows-runtime` change is active and unarchived: 27 of 48 tasks are checked
-and 21 remain open: 1.1, 1.4, 1.5, 2.3, 2.5, 2.6, 2.7, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 4.2, 4.3,
+The `zero-latency-workflows-runtime` change is active and unarchived: 29 of 48 tasks are checked
+and 19 remain open: 1.1, 1.4, 1.5, 2.3, 2.5, 2.6, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 4.2,
 5.1, 5.2, 5.4, 6.2, 6.3. The full test suite passed all 425 files and 8,957 tests on the receipt UI
 source revision `ad84b7106a7ca3182eaf4f5347af9b8922a49b9a` (a later full run exited nonzero only on
 unrelated Windows temp-file flakes that pass isolated), and a Codex static review returned PASS
