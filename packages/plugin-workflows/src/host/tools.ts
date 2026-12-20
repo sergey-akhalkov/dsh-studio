@@ -838,7 +838,6 @@ export async function executeWorkflowsTool(
             return {
               status: 'cancelled',
               reason:
-                failedStep?.reason ??
                 started.run.reason ??
                 `run ${started.run.id} was cancelled before its receipt was published`,
             }

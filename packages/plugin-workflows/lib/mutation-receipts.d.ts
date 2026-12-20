@@ -1,6 +1,14 @@
 import { type RunPhase } from './runtime/contracts.js';
 /** The tool mutations that return a submitted receipt before background admission. */
 export type WorkflowsMutationOperation = 'start' | 'resume' | 'cancel';
+/**
+ * The dedupe and receipt-lookup partition of one mutation: a requestId is
+ * idempotent only inside one workspace and session.
+ */
+export interface WorkflowsMutationScope {
+    readonly workspace: string;
+    readonly session: string;
+}
 interface WorkflowsMutationReceiptFields {
     readonly requestId: string;
     readonly operation: WorkflowsMutationOperation;
@@ -53,11 +61,13 @@ export type WorkflowsMutationAdmission = WorkflowsMutationAdmissionAccepted | Wo
 export interface WorkflowsQueuedMutation {
     /** Retry identity. Omitted allocates a fresh one-time id; a reused id joins its existing request. */
     readonly requestId?: string;
+    /** Workspace and session that own requestId and its receipt. */
+    readonly scope: WorkflowsMutationScope;
     readonly operation: WorkflowsMutationOperation;
     /** Stable identity of the requested operation; an id reused for another request is refused. */
     readonly fingerprint: string;
     /** Runs off the tool call path; resolves only once admission is durable. */
-    admit(): Promise<WorkflowsMutationAdmission>;
+    admit(signal: AbortSignal): Promise<WorkflowsMutationAdmission>;
 }
 export type WorkflowsMutationEnqueueRejectionReason = 'queue_full' | 'stopped' | 'request_conflict' | 'invalid_mutation';
 export type WorkflowsMutationEnqueueResult = {
@@ -82,7 +92,9 @@ export interface WorkflowMutationQueueOptions {
  * Bounded in-memory receipt and background-admission queue for `workflows`
  * start/resume/cancel. Enqueue is synchronous; admission runs afterwards on a
  * timer, and an accepted/durable receipt is published only for a live request
- * whose admission succeeded.
+ * whose admission succeeded. Cancellation and stop abort the signal passed to
+ * admit; a running request is never reported cancelled while its admission could
+ * still persist a side effect.
  */
 export declare class WorkflowMutationQueue {
     private readonly maxConcurrent;
@@ -97,26 +109,32 @@ export declare class WorkflowMutationQueue {
     constructor(options?: WorkflowMutationQueueOptions);
     /** Synchronously submit a mutation; admission never starts inside this call. */
     enqueue(mutation: WorkflowsQueuedMutation): WorkflowsMutationEnqueueResult;
-    /** Latest receipt for one request identity, or undefined when unknown or evicted. */
-    receipt(requestId: string): WorkflowsMutationReceipt | undefined;
+    /** Latest receipt for one workspace/session request identity, or undefined when unknown or evicted. */
+    receipt(scope: WorkflowsMutationScope, requestId: string): WorkflowsMutationReceipt | undefined;
     /** Subscribe to submitted, accepted, progress, failed, and cancelled receipts. */
-    subscribe(listener: (receipt: WorkflowsMutationReceipt) => void): () => void;
+    subscribe(listener: (receipt: WorkflowsMutationReceipt, scope: WorkflowsMutationScope) => void): () => void;
     /**
      * Advance an already durable accepted request to a later explicit phase.
-     * Never turns an unsettled, failed, or cancelled request into accepted.
+     * Never turns an unsettled, failed, or cancelled request into accepted; a run
+     * that is already terminal while its request is still submitted settles the
+     * request as cancelled or failed instead.
      */
-    progress(requestId: string, phase: RunPhase): boolean;
+    progress(scope: WorkflowsMutationScope, requestId: string, phase: RunPhase, reason?: string): boolean;
     /**
-     * Cancel a submitted request before it becomes durable. An admission already
-     * in flight cannot publish accepted after this call; a durable accepted
-     * request or a terminal failure is left unchanged.
+     * Cancel a submitted request before it becomes durable. A queued request is
+     * cancelled at once; a running admission receives an aborted signal and its
+     * receipt becomes cancelled only once admission settles without a durable
+     * side effect. A durable accepted request or terminal failure is unchanged.
      */
-    cancelRequest(requestId: string, reason?: string): WorkflowsMutationReceipt | undefined;
-    /** Stop admission (host dispose/restart): pending requests cancel and late results are ignored. */
+    cancelRequest(scope: WorkflowsMutationScope, requestId: string, reason?: string): WorkflowsMutationReceipt | undefined;
+    /** Stop admission (host dispose/restart): queued requests cancel; in-flight ones abort and settle. */
     stop(reason?: string): void;
+    private abort;
     private reserveReceiptSlot;
     private schedule;
     private run;
+    private publishCancelled;
+    private settleSubmittedRun;
     private receiptForOutcome;
     private emit;
 }

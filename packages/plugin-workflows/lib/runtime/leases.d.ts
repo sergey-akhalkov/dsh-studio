@@ -1,12 +1,19 @@
 import type { RuntimeLease } from './contracts.js';
 export declare class LeaseFenceError extends Error {
-    readonly name = "LeaseFenceError";
+    readonly name: string;
+}
+/** The internal lease lock is held elsewhere; retry outside the host handler path. */
+export declare class LeaseBusyError extends LeaseFenceError {
+    readonly name = "LeaseBusyError";
+    readonly retryable = true;
 }
 export interface LeaseManagerOptions {
     readonly ttlMs?: number;
     readonly now?: () => number;
     /** Supplies the store revision bound into the lease; a moved revision fails the fence. */
     readonly fence?: () => string | Promise<string>;
+    /** Wait for the internal lease lock on renew/release/verify/withFence; lower it for off-host retries. */
+    readonly lockWaitMs?: number;
 }
 export declare class LeaseManager {
     readonly leaseDir: string;
@@ -14,6 +21,7 @@ export declare class LeaseManager {
     private readonly ttlMs;
     private readonly now;
     private readonly fence;
+    private readonly lockWaitMs;
     constructor(leaseDir: string, ownerId: string, options?: LeaseManagerOptions);
     private get leasePath();
     private get epochPath();

@@ -11616,6 +11616,25 @@ window.__ModuleLoader__.load({
       "definitions.source": "Source",
       "receipts.heading": "Receipts",
       "receipts.empty": "No authenticated receipt exists yet.",
+      "mutation.phase.queued": "submitted \u2014 queued for admission",
+      "mutation.phase.accepted": "accepted",
+      "mutation.phase.admitted": "admitted \u2014 waiting for preparation",
+      "mutation.phase.preparing-inputs": "preparing inputs",
+      "mutation.phase.snapshot-ready": "snapshot ready",
+      "mutation.phase.activating": "activating reviewer",
+      "mutation.phase.running": "running",
+      "mutation.phase.completed": "completed",
+      "mutation.phase.failed": "failed",
+      "mutation.phase.cancelled": "cancelled",
+      "mutation.waiting.admission": "waiting for durable admission",
+      "mutation.waiting.preparation": "waiting for input preparation to start",
+      "mutation.waiting.preparing-inputs": "preparing review inputs",
+      "mutation.waiting.activation": "waiting for reviewer activation",
+      "mutation.waiting.activation-confirmation": "waiting for the provider to confirm activation",
+      "mutation.waiting.reviewer": "waiting for the reviewer to finish",
+      "mutation.cancel.request": "The request can be cancelled before admission.",
+      "mutation.cancel.run": "The run can be cancelled.",
+      "mutation.cancel.none": "Cancellation is not available.",
       "triggers.title": "Triggers",
       "triggers.empty": "No trigger catalog is loaded.",
       "triggers.id": "Trigger",
@@ -16412,6 +16431,7 @@ window.__ModuleLoader__.load({
       const started = run.startedAt > 0 ? new Date(run.startedAt).toLocaleString() : t("time.unknown");
       const relative = run.startedAt > 0 ? relativeLabel((0, import_dsh_client_ui_primitives12.relativeTime)(run.startedAt, props.now), t) : t("time.unknown");
       const duration = durationText2(run.startedAt, run.endedAt);
+      const elapsed = run.endedAt === void 0 && run.status === "running" ? durationText2(run.startedAt, props.now) : void 0;
       return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("li", { className: "dsh-wf-row", "data-row-key": run.id, "data-status": run.status, children: /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
         import_dsh_client_ui_primitives12.Button,
         {
@@ -16427,7 +16447,8 @@ window.__ModuleLoader__.load({
             /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(import_dsh_client_ui_primitives12.Tag, { tone: "quiet", children: run.trigger === void 0 ? t(`runs.source.${run.source}`) : `${t("runs.trigger")}: ${run.trigger}` }),
             /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-run-status", children: t(`runs.status.${run.status}`) }),
             /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(import_dsh_client_ui_primitives12.Tooltip, { label: started, children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-time", children: relative }) }),
-            duration === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-time", "data-duration": duration, children: duration })
+            duration === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-time", "data-duration": duration, children: duration }),
+            elapsed === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-time", "data-elapsed": elapsed, children: elapsed })
           ]
         }
       ) });
@@ -17118,7 +17139,10 @@ window.__ModuleLoader__.load({
     function RunDetailPage(props) {
       const { run, t, session } = props;
       const identity4 = run.definition === void 0 ? t(`runs.source.${run.source}`) : `${run.definition.name} \xB7 v${String(run.definition.version)}`;
-      const duration = durationText2(run.startedAt, run.endedAt);
+      const duration = durationText2(
+        run.startedAt,
+        run.endedAt ?? (run.status === "running" ? props.now ?? Date.now() : void 0)
+      );
       return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("section", { className: "dsh-wf-detail", "data-run-detail": run.id, children: [
         /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "dsh-wf-detail-bar", children: [
           /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives14.Button, { type: "button", variant: "ghost", size: "sm", onClick: props.onBack, children: t("runs.back") }),
@@ -17219,6 +17243,16 @@ window.__ModuleLoader__.load({
 
     // packages/plugin-workflows/src/client/view.tsx
     var import_jsx_runtime18 = require("react/jsx-runtime");
+    var PENDING_REFRESH_MS = 4e3;
+    function hasPendingRuns(runs) {
+      return runs.some((run) => {
+        if (run.source !== "workflow" && run.source !== "execution") return false;
+        if (run.lifecycle !== void 0) {
+          return run.lifecycle === "running" || run.lifecycle === "blocked";
+        }
+        return run.status === "running";
+      });
+    }
     var VIEW_CSS = `
     .dsh-wf { display: flex; flex-direction: column; gap: 12px; box-sizing: border-box; height: 100%; min-height: 0; padding: 12px; overflow: hidden; color: var(--dsw-alias-label-primary); }
     .dsh-wf-body { display: flex; flex-direction: column; gap: 12px; min-height: 0; flex: 1; }
@@ -17454,6 +17488,7 @@ window.__ModuleLoader__.load({
               run: selectedRun,
               t,
               ...props.sessionId === void 0 ? {} : { session: props.sessionId },
+              ...props.now === void 0 ? {} : { now: props.now },
               onBack: props.onBack ?? empty2
             }
           );
@@ -17786,6 +17821,22 @@ window.__ModuleLoader__.load({
         document.addEventListener("visibilitychange", onVisible);
         return () => document.removeEventListener("visibilitychange", onVisible);
       }, []);
+      (0, import_react11.useEffect)(() => {
+        if (state.phase !== "ready" || state.refreshing === true || state.refreshError !== void 0) {
+          return;
+        }
+        const runs = [
+          ...state.loaded?.runs.items ?? [],
+          ...definitionId === void 0 ? [] : workflow.runs?.items ?? []
+        ];
+        if (!hasPendingRuns(runs)) return;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        const timer2 = setTimeout(() => {
+          if (workflowRefreshing.current !== 0) return;
+          loadRef.current("background");
+        }, PENDING_REFRESH_MS);
+        return () => clearTimeout(timer2);
+      }, [state, workflow, definitionId]);
       (0, import_react11.useLayoutEffect)(() => {
         const target = detailReturn.current;
         if (target === void 0) return;

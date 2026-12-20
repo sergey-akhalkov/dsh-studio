@@ -1,0 +1,376 @@
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+export const PROJECTION_EXCHANGE_VERSION = 1;
+export const PROJECTION_EXCHANGE_FILE = 'projection.json';
+const PROJECTION_DOMAIN = 'workflows/runtime/projection-exchange/v1';
+const HEX_SIGNATURE = /^[a-f0-9]{64}$/u;
+const MAX_ID_LENGTH = 1024;
+const MAX_FRONTIERS = 1024;
+const RENAME_RETRY_MS = 5;
+const RENAME_ATTEMPTS = 10;
+export class ProjectionIntegrityError extends Error {
+    name = 'ProjectionIntegrityError';
+}
+export class ProjectionStaleError extends Error {
+    name = 'ProjectionStaleError';
+}
+export class ProjectionFrontierError extends Error {
+    name = 'ProjectionFrontierError';
+    gaps;
+    constructor(gaps) {
+        super(`projection frontier blocked: ${gaps.join(', ')}`);
+        this.gaps = gaps;
+    }
+}
+/**
+ * Checks required durable/applied producer frontiers and rejects gap, stale-epoch, or regressed
+ * frontiers. A missing producer is an unconfirmed frontier and blocks dependent authority.
+ */
+export function validateProducerFrontiers(frontiers, required, previous) {
+    const gaps = [];
+    const byProducer = new Map();
+    for (const frontier of frontiers) {
+        if (byProducer.has(frontier.producerId)) {
+            gaps.push(`duplicate-producer:${frontier.producerId}`);
+            continue;
+        }
+        byProducer.set(frontier.producerId, frontier);
+    }
+    for (const requirement of required) {
+        const known = byProducer.get(requirement.producerId);
+        if (known === undefined) {
+            gaps.push(`${requirement.producerId}:missing`);
+            continue;
+        }
+        if (known.producerEpoch < requirement.producerEpoch) {
+            gaps.push(`${requirement.producerId}:stale-epoch`);
+            continue;
+        }
+        if (known.producerEpoch > requirement.producerEpoch) {
+            gaps.push(`${requirement.producerId}:epoch-unconfirmed`);
+            continue;
+        }
+        if (known.sequence < requirement.sequence) {
+            gaps.push(`${requirement.producerId}:sequence-gap`);
+        }
+    }
+    if (previous !== undefined) {
+        for (const [producerId, prior] of previous) {
+            const known = byProducer.get(producerId);
+            if (known === undefined)
+                continue;
+            if (known.producerEpoch < prior.producerEpoch) {
+                gaps.push(`${producerId}:epoch-regression`);
+            }
+            else if (known.producerEpoch === prior.producerEpoch && known.sequence < prior.sequence) {
+                gaps.push(`${producerId}:sequence-regression`);
+            }
+        }
+    }
+    return { ok: gaps.length === 0, gaps };
+}
+/** Signs a projection body with the shared runtime HMAC key. */
+export function signProjection(body, hmacKey) {
+    assertKey(hmacKey);
+    const normalized = normalizeBody(body);
+    return {
+        ...normalized,
+        hmac: signBody(normalized, hmacKey),
+    };
+}
+/** Rejects unsigned, malformed, or tampered projection documents. */
+export function verifySignedProjection(value, hmacKey) {
+    assertKey(hmacKey);
+    if (!isPlainRecord(value) || !hasExactKeys(value, ENVELOPE_KEYS)) {
+        throw new ProjectionIntegrityError('projection document is unsigned or malformed');
+    }
+    const hmac = value.hmac;
+    if (typeof hmac !== 'string' || !HEX_SIGNATURE.test(hmac)) {
+        throw new ProjectionIntegrityError('projection signature is missing or malformed');
+    }
+    const body = normalizeBody({
+        v: value.v,
+        workspaceId: value.workspaceId,
+        publisherId: value.publisherId,
+        publisherEpoch: value.publisherEpoch,
+        generation: value.generation,
+        publishedAt: value.publishedAt,
+        frontiers: value.frontiers,
+        delta: value.delta,
+    });
+    const expected = Buffer.from(signBody(body, hmacKey), 'hex');
+    const actual = Buffer.from(hmac, 'hex');
+    if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+        throw new ProjectionIntegrityError('projection signature mismatch');
+    }
+    return body;
+}
+/**
+ * File-backed signed projection exchange. Followers accept only verified projections whose
+ * publisher epoch/generation advances and whose required producer frontiers are confirmed;
+ * every rejection invalidates local protected authority for the workspace.
+ */
+export class ProjectionExchange {
+    directory;
+    workspaceId;
+    path;
+    hmacKey;
+    lastAccepted;
+    lastFrontiers = new Map();
+    constructor(options) {
+        if (typeof options.directory !== 'string' || options.directory.trim() === '') {
+            throw new TypeError('projection exchange directory must be a non-empty path');
+        }
+        if (typeof options.workspaceId !== 'string' || options.workspaceId.length === 0) {
+            throw new TypeError('projection exchange workspaceId is required');
+        }
+        assertKey(options.hmacKey);
+        this.directory = options.directory;
+        this.workspaceId = options.workspaceId;
+        this.path = join(options.directory, PROJECTION_EXCHANGE_FILE);
+        this.hmacKey = Buffer.from(options.hmacKey);
+    }
+    get accepted() {
+        return this.lastAccepted;
+    }
+    /** Verifies the exchange file without accepting it into the local projection store. */
+    async read() {
+        let content;
+        try {
+            content = await readFile(this.path, 'utf8');
+        }
+        catch (error) {
+            if (error.code === 'ENOENT')
+                return undefined;
+            throw error;
+        }
+        let raw;
+        try {
+            raw = JSON.parse(content);
+        }
+        catch {
+            throw new ProjectionIntegrityError('invalid projection JSON');
+        }
+        const body = verifySignedProjection(raw, this.hmacKey);
+        if (body.workspaceId !== this.workspaceId) {
+            throw new ProjectionIntegrityError('projection workspace does not match the exchange');
+        }
+        return body;
+    }
+    async publish(input) {
+        const body = {
+            v: PROJECTION_EXCHANGE_VERSION,
+            workspaceId: this.workspaceId,
+            publisherId: input.publisherId,
+            publisherEpoch: input.publisherEpoch,
+            generation: input.generation,
+            publishedAt: input.publishedAt ?? Date.now(),
+            frontiers: input.frontiers,
+            delta: input.delta,
+        };
+        const signed = signProjection(body, this.hmacKey);
+        await writeJsonAtomic(this.path, signed);
+        return signed;
+    }
+    /**
+     * Verifies, checks monotonic publisher epoch/generation and required producer frontiers, then
+     * applies the signed delta to the local projection store. Any failure invalidates authority.
+     */
+    async accept(options) {
+        try {
+            const document = await this.read();
+            if (document === undefined) {
+                throw new ProjectionIntegrityError('projection is unavailable');
+            }
+            if (options.minimumPublisherEpoch !== undefined &&
+                document.publisherEpoch < options.minimumPublisherEpoch) {
+                throw new ProjectionStaleError('projection publisher epoch is stale');
+            }
+            if (options.expectedPublisherId !== undefined &&
+                document.publisherId !== options.expectedPublisherId) {
+                throw new ProjectionStaleError('projection publisher does not match the current owner');
+            }
+            const last = this.lastAccepted;
+            if (last !== undefined) {
+                if (document.publisherEpoch < last.publisherEpoch) {
+                    throw new ProjectionStaleError('projection publisher epoch regressed');
+                }
+                if (document.publisherEpoch === last.publisherEpoch) {
+                    if (document.publisherId !== last.publisherId) {
+                        throw new ProjectionStaleError('projection publisher changed within one epoch');
+                    }
+                    if (document.generation <= last.generation) {
+                        throw new ProjectionStaleError('projection generation is stale or replayed');
+                    }
+                }
+            }
+            const validation = validateProducerFrontiers(document.frontiers, options.requiredFrontiers ?? [], this.lastFrontiers);
+            if (!validation.ok)
+                throw new ProjectionFrontierError(validation.gaps);
+            const nextFrontiers = new Map(this.lastFrontiers);
+            for (const frontier of document.frontiers) {
+                nextFrontiers.set(frontier.producerId, frontier);
+            }
+            if (!options.projections.applyDelta(document.delta)) {
+                throw new ProjectionStaleError('projection delta is stale for the local store');
+            }
+            this.lastAccepted = document;
+            this.lastFrontiers = nextFrontiers;
+            return document;
+        }
+        catch (error) {
+            options.projections.invalidateScope(this.workspaceId, '*');
+            throw error;
+        }
+    }
+    /** Validates new operation requirements against the last accepted frontiers. */
+    checkRequiredFrontiers(required) {
+        return validateProducerFrontiers(this.lastAccepted?.frontiers ?? [], required);
+    }
+}
+const BODY_KEYS = [
+    'v',
+    'workspaceId',
+    'publisherId',
+    'publisherEpoch',
+    'generation',
+    'publishedAt',
+    'frontiers',
+    'delta',
+];
+const ENVELOPE_KEYS = [...BODY_KEYS, 'hmac'];
+const FRONTIER_KEYS = ['producerId', 'producerEpoch', 'sequence'];
+function assertKey(hmacKey) {
+    if (!Buffer.isBuffer(hmacKey) || hmacKey.length < 32) {
+        throw new TypeError('projection HMAC key must be a Buffer of at least 32 bytes');
+    }
+}
+function isPlainRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function hasExactKeys(record, keys) {
+    return (Object.keys(record).length === keys.length && keys.every((key) => Object.hasOwn(record, key)));
+}
+function isBoundedId(value) {
+    return typeof value === 'string' && value.length > 0 && value.length <= MAX_ID_LENGTH;
+}
+function isSafeIntegerAtLeast(value, minimum) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum;
+}
+function normalizeFrontier(value) {
+    if (!isPlainRecord(value) || !hasExactKeys(value, FRONTIER_KEYS)) {
+        throw new ProjectionIntegrityError('projection producer frontier is malformed');
+    }
+    if (!isBoundedId(value.producerId) ||
+        !isSafeIntegerAtLeast(value.producerEpoch, 0) ||
+        !isSafeIntegerAtLeast(value.sequence, 0)) {
+        throw new ProjectionIntegrityError('projection producer frontier is invalid');
+    }
+    return {
+        producerId: value.producerId,
+        producerEpoch: value.producerEpoch,
+        sequence: value.sequence,
+    };
+}
+function normalizeBody(raw) {
+    if (!isPlainRecord(raw) || !hasExactKeys(raw, BODY_KEYS)) {
+        throw new ProjectionIntegrityError('projection body is malformed');
+    }
+    if (raw.v !== PROJECTION_EXCHANGE_VERSION) {
+        throw new ProjectionIntegrityError('projection version is unsupported');
+    }
+    if (!isBoundedId(raw.workspaceId) || !isBoundedId(raw.publisherId)) {
+        throw new ProjectionIntegrityError('projection workspace or publisher id is invalid');
+    }
+    if (!isSafeIntegerAtLeast(raw.publisherEpoch, 1) ||
+        !isSafeIntegerAtLeast(raw.generation, 0) ||
+        typeof raw.publishedAt !== 'number' ||
+        !Number.isFinite(raw.publishedAt)) {
+        throw new ProjectionIntegrityError('projection counters or timestamp are invalid');
+    }
+    if (!Array.isArray(raw.frontiers) || raw.frontiers.length > MAX_FRONTIERS) {
+        throw new ProjectionIntegrityError('projection frontiers are invalid');
+    }
+    const frontiers = [];
+    const seen = new Set();
+    for (const entry of raw.frontiers) {
+        const frontier = normalizeFrontier(entry);
+        if (seen.has(frontier.producerId)) {
+            throw new ProjectionIntegrityError('projection contains duplicate producer frontiers');
+        }
+        seen.add(frontier.producerId);
+        frontiers.push(frontier);
+    }
+    if (!isPlainRecord(raw.delta)) {
+        throw new ProjectionIntegrityError('projection delta is missing');
+    }
+    if (raw.delta.workspaceId !== raw.workspaceId) {
+        throw new ProjectionIntegrityError('projection delta workspace does not match its envelope');
+    }
+    if (!isSafeIntegerAtLeast(raw.delta.runtimeEpoch, 0)) {
+        throw new ProjectionIntegrityError('projection delta runtimeEpoch is invalid');
+    }
+    return {
+        v: PROJECTION_EXCHANGE_VERSION,
+        workspaceId: raw.workspaceId,
+        publisherId: raw.publisherId,
+        publisherEpoch: raw.publisherEpoch,
+        generation: raw.generation,
+        publishedAt: raw.publishedAt,
+        frontiers,
+        delta: raw.delta,
+    };
+}
+function canonicalJson(value) {
+    if (value === null || typeof value !== 'object')
+        return JSON.stringify(value) ?? 'null';
+    if (Array.isArray(value))
+        return `[${value.map((entry) => canonicalJson(entry)).join(',')}]`;
+    const entries = Object.entries(value)
+        .filter(([, entry]) => entry !== undefined)
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+    return `{${entries
+        .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`)
+        .join(',')}}`;
+}
+function signBody(body, hmacKey) {
+    return createHmac('sha256', hmacKey)
+        .update(`${PROJECTION_DOMAIN}\n${canonicalJson(body)}`)
+        .digest('hex');
+}
+async function writeJsonAtomic(path, document) {
+    await mkdir(dirname(path), { recursive: true });
+    const temporary = `${path}.${String(process.pid)}.${randomUUID()}.tmp`;
+    const handle = await open(temporary, 'w', 0o600);
+    try {
+        await handle.writeFile(`${JSON.stringify(document)}\n`, 'utf8');
+        await handle.sync();
+    }
+    catch (error) {
+        await handle.close().catch(() => undefined);
+        await rm(temporary, { force: true }).catch(() => undefined);
+        throw error;
+    }
+    await handle.close();
+    try {
+        for (let attempt = 0;; attempt += 1) {
+            try {
+                await rename(temporary, path);
+                return;
+            }
+            catch (error) {
+                const code = error.code;
+                if (attempt >= RENAME_ATTEMPTS - 1 ||
+                    (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) {
+                    throw error;
+                }
+                await new Promise((resolve) => setTimeout(resolve, RENAME_RETRY_MS));
+            }
+        }
+    }
+    catch (error) {
+        await rm(temporary, { force: true }).catch(() => undefined);
+        throw error;
+    }
+}

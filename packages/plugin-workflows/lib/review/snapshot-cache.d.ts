@@ -139,6 +139,7 @@ export declare class SnapshotCache {
     open(scopeIdentity: string, input: SnapshotOpenInput): Promise<SnapshotLease>;
     evict(target: string | ImmutableSnapshot): Promise<void>;
     private oneShot;
+    private initializeEntry;
     private startBuild;
     private finishBuild;
     private failBuild;

@@ -825,66 +825,32 @@ export class SnapshotCache {
             snapshotFormatVersion: input.snapshotFormatVersion,
         };
         const key = snapshotKey(keyInput);
-        await this.waitForCleanup(key);
-        await mkdir(this.snapshotsDir, { recursive: true });
-        await mkdir(this.stagingDir, { recursive: true });
-        await mkdir(this.leasesDir, { recursive: true });
         let entry = this.entries.get(key);
-        let isNew = false;
         if (entry === undefined) {
-            const finalDir = join(this.snapshotsDir, key);
-            let existing;
-            try {
-                existing = await lstat(finalDir);
-            }
-            catch (error) {
-                if (!isMissingPathError(error))
-                    throw error;
-            }
-            if (existing !== undefined) {
-                if (!existing.isDirectory()) {
-                    throw new SnapshotIntegrityError('cached snapshot path is not a directory');
-                }
-                const stored = await readStoredManifest(finalDir, key);
-                await verifyManifest(finalDir, stored.manifest);
-                const snapshot = Object.freeze({
-                    key,
-                    scopeIdentity: resolvedScope,
-                    directory: finalDir,
-                    manifest: stored.manifest,
-                });
-                entry = {
-                    key,
-                    scopeIdentity: resolvedScope,
-                    kind: 'ready',
-                    refCount: 0,
-                    waiters: new Set(),
-                    settled: Promise.resolve(),
-                    snapshot,
-                };
-                this.entries.set(key, entry);
-                this.counters.hits += 1;
-            }
-            else {
-                entry = {
-                    key,
-                    scopeIdentity: resolvedScope,
-                    kind: 'building',
-                    refCount: 0,
-                    controller: new AbortController(),
-                    waiters: new Set(),
-                    settled: Promise.resolve(),
-                };
-                this.entries.set(key, entry);
-                isNew = true;
-                this.counters.builds += 1;
-            }
+            entry = {
+                key,
+                scopeIdentity: resolvedScope,
+                kind: 'building',
+                refCount: 0,
+                controller: new AbortController(),
+                waiters: new Set(),
+                initialized: false,
+                initialization: Promise.resolve(),
+                settled: Promise.resolve(),
+            };
+            this.entries.set(key, entry);
+            entry.initialization = this.initializeEntry(entry, key, resolvedScope);
         }
         else if (entry.kind === 'ready') {
             this.counters.hits += 1;
         }
         else {
             this.counters.joins += 1;
+        }
+        if (!entry.initialized) {
+            await entry.initialization;
+            if (this.entries.get(key) !== entry)
+                return this.open(scopeIdentity, input);
         }
         const consumer = createConsumer(randomUUID());
         entry.refCount += 1;
@@ -909,15 +875,32 @@ export class SnapshotCache {
                 entry.refCount -= 1;
             entry.waiters.delete(consumer);
             consumer.reject(error instanceof Error ? error : new Error(String(error)));
-            if (isNew && entry.refCount === 0)
+            if (this.entries.get(key) === entry && entry.kind === 'building' && entry.refCount === 0) {
                 this.entries.delete(key);
+                entry.controller?.abort(new SnapshotCancelledError());
+                if (entry.build !== undefined) {
+                    this.counters.cancels += 1;
+                    const cleanup = (async () => {
+                        await entry.settled.catch(() => undefined);
+                        await rm(join(this.snapshotsDir, key), {
+                            recursive: true,
+                            force: true,
+                        }).catch(() => undefined);
+                        await rm(join(this.leasesDir, key), {
+                            recursive: true,
+                            force: true,
+                        }).catch(() => undefined);
+                    })();
+                    await this.trackCleanup(key, cleanup);
+                }
+            }
             await unlink(leaseFile).catch(() => undefined);
             throw error;
         }
-        if (isNew &&
-            entry.kind === 'building' &&
+        if (entry.kind === 'building' &&
             entry.controller !== undefined &&
-            entry.build === undefined) {
+            entry.build === undefined &&
+            this.entries.get(key) === entry) {
             this.startBuild(entry, key, resolvedScope, input, entry.controller);
         }
         const ready = consumer.promise;
@@ -970,6 +953,48 @@ export class SnapshotCache {
             await lease.release().catch(() => undefined);
         }
     }
+    async initializeEntry(entry, key, scopeIdentity) {
+        try {
+            await this.waitForCleanup(key);
+            await mkdir(this.snapshotsDir, { recursive: true });
+            await mkdir(this.stagingDir, { recursive: true });
+            await mkdir(this.leasesDir, { recursive: true });
+            const finalDir = join(this.snapshotsDir, key);
+            let existing;
+            try {
+                existing = await lstat(finalDir);
+            }
+            catch (error) {
+                if (!isMissingPathError(error))
+                    throw error;
+            }
+            if (existing !== undefined) {
+                if (!existing.isDirectory()) {
+                    throw new SnapshotIntegrityError('cached snapshot path is not a directory');
+                }
+                const stored = await readStoredManifest(finalDir, key);
+                await verifyManifest(finalDir, stored.manifest);
+                entry.kind = 'ready';
+                entry.snapshot = Object.freeze({
+                    key,
+                    scopeIdentity,
+                    directory: finalDir,
+                    manifest: stored.manifest,
+                });
+                this.counters.hits += 1;
+                return;
+            }
+            this.counters.builds += 1;
+        }
+        catch (error) {
+            if (this.entries.get(key) === entry)
+                this.entries.delete(key);
+            throw error;
+        }
+        finally {
+            entry.initialized = true;
+        }
+    }
     startBuild(entry, key, scopeIdentity, input, controller) {
         const build = this.buildSnapshot(key, scopeIdentity, input, controller.signal);
         entry.build = build;
@@ -981,8 +1006,7 @@ export class SnapshotCache {
         entry.settled = handler.then(() => undefined, () => undefined);
     }
     finishBuild(entry, snapshot) {
-        if (this.entries.get(entry.key) !== entry || entry.kind !== 'building')
-            return;
+        // Waiters belong to the entry, not its map slot, so eviction cannot strand them.
         entry.kind = 'ready';
         entry.snapshot = snapshot;
         entry.build = undefined;

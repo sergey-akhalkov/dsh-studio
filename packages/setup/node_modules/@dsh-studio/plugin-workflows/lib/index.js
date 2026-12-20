@@ -1434,58 +1434,115 @@ export function apply(ctx, config = {}, observers) {
         handlerLatency.subscribe((span) => handlerSpanObserver({ ...span }));
     }
     const mutationQueue = new WorkflowMutationQueue();
+    const mutationIdentities = new Map();
     const pendingMutationsBySession = new Map();
     const mutationTargets = new Map();
     const mutationCancelRequests = new Set();
     const mutationRunRequests = new Map();
     const mutationRequestRuns = new Map();
-    const mutationRequestSessions = new Map();
-    const forgetSubmittedMutation = (requestId) => {
-        const session = mutationRequestSessions.get(requestId);
-        if (session !== undefined) {
+    const mutationKeyOf = (scope, requestId) => JSON.stringify([scope.workspace, scope.session, requestId]);
+    const forgetPendingMutation = (key) => {
+        const identity = mutationIdentities.get(key);
+        if (identity !== undefined) {
+            const session = identity.scope.session;
             const pending = pendingMutationsBySession.get(session);
-            pending?.delete(requestId);
+            pending?.delete(key);
             if (pending !== undefined && pending.size === 0)
                 pendingMutationsBySession.delete(session);
-            mutationRequestSessions.delete(requestId);
         }
-        mutationTargets.delete(requestId);
-        mutationCancelRequests.delete(requestId);
+        mutationTargets.delete(key);
+        mutationCancelRequests.delete(key);
     };
-    mutationQueue.subscribe((receipt) => {
+    const unlinkMutationRun = (key) => {
+        const previous = mutationRequestRuns.get(key);
+        if (previous === undefined)
+            return;
+        const stale = mutationRunRequests.get(previous);
+        stale?.delete(key);
+        if (stale?.size === 0)
+            mutationRunRequests.delete(previous);
+        mutationRequestRuns.delete(key);
+    };
+    const forgetMutation = (key) => {
+        forgetPendingMutation(key);
+        unlinkMutationRun(key);
+        mutationIdentities.delete(key);
+    };
+    /**
+     * Bind a request to its run when the run is first durable, before the
+     * accepted receipt is published: a later run cancellation or terminal write
+     * then reaches the still-submitted request.
+     */
+    const linkMutationRun = (scope, requestId, runId) => {
+        const key = mutationKeyOf(scope, requestId);
+        const identity = mutationIdentities.get(key);
+        if (identity === undefined || mutationCancelRequests.has(key))
+            return;
+        const current = mutationQueue.receipt(identity.scope, identity.requestId);
+        if (current === undefined || current.status === 'cancelled' || current.status === 'failed') {
+            return;
+        }
+        if (current.status === 'submitted')
+            mutationTargets.set(key, runId);
+        const previous = mutationRequestRuns.get(key);
+        if (previous !== undefined && previous !== runId) {
+            const stale = mutationRunRequests.get(previous);
+            stale?.delete(key);
+            if (stale?.size === 0)
+                mutationRunRequests.delete(previous);
+        }
+        const requests = mutationRunRequests.get(runId) ?? new Set();
+        requests.add(key);
+        mutationRunRequests.set(runId, requests);
+        mutationRequestRuns.set(key, runId);
+    };
+    mutationQueue.subscribe((receipt, scope) => {
         if (receipt.status === 'submitted')
             return;
-        forgetSubmittedMutation(receipt.requestId);
-        if (receipt.status !== 'accepted' || receipt.runId === undefined)
+        const key = mutationKeyOf(scope, receipt.requestId);
+        if (receipt.status !== 'accepted' || receipt.runId === undefined) {
+            forgetMutation(key);
             return;
+        }
+        forgetPendingMutation(key);
         if (receipt.phase === 'completed' ||
             receipt.phase === 'failed' ||
             receipt.phase === 'cancelled') {
+            forgetMutation(key);
             return;
         }
-        const previous = mutationRequestRuns.get(receipt.requestId);
+        const previous = mutationRequestRuns.get(key);
         if (previous !== undefined && previous !== receipt.runId) {
             const stale = mutationRunRequests.get(previous);
-            stale?.delete(receipt.requestId);
+            stale?.delete(key);
             if (stale?.size === 0)
                 mutationRunRequests.delete(previous);
         }
         const requests = mutationRunRequests.get(receipt.runId) ?? new Set();
-        requests.add(receipt.requestId);
+        requests.add(key);
         mutationRunRequests.set(receipt.runId, requests);
-        mutationRequestRuns.set(receipt.requestId, receipt.runId);
+        mutationRequestRuns.set(key, receipt.runId);
     });
-    const progressRunMutation = (runId, phase) => {
+    const progressRunMutation = (runId, phase, reason) => {
         const requests = mutationRunRequests.get(runId);
         if (requests === undefined)
             return;
-        for (const requestId of [...requests]) {
-            if (!mutationQueue.progress(requestId, phase))
+        const terminal = phase === 'completed' || phase === 'failed' || phase === 'cancelled';
+        for (const key of [...requests]) {
+            const identity = mutationIdentities.get(key);
+            if (identity === undefined) {
+                requests.delete(key);
                 continue;
-            if (phase === 'completed' || phase === 'failed' || phase === 'cancelled') {
-                requests.delete(requestId);
-                mutationRequestRuns.delete(requestId);
             }
+            mutationQueue.progress(identity.scope, identity.requestId, phase, reason);
+            if (!terminal)
+                continue;
+            requests.delete(key);
+            if (mutationRequestRuns.get(key) === runId)
+                mutationRequestRuns.delete(key);
+            const current = mutationQueue.receipt(identity.scope, identity.requestId);
+            if (current === undefined || current.status !== 'submitted')
+                mutationIdentities.delete(key);
         }
         if (requests.size === 0)
             mutationRunRequests.delete(runId);
@@ -1494,36 +1551,48 @@ export function apply(ctx, config = {}, observers) {
         const pending = pendingMutationsBySession.get(sessionId);
         if (pending === undefined)
             return;
-        for (const requestId of [...pending])
-            mutationQueue.cancelRequest(requestId, reason);
-    };
-    const cancelRunMutations = (runId, reason) => {
-        for (const [requestId, target] of [...mutationTargets]) {
-            if (target === runId && !mutationCancelRequests.has(requestId)) {
-                mutationQueue.cancelRequest(requestId, reason);
-            }
+        for (const key of [...pending]) {
+            const identity = mutationIdentities.get(key);
+            if (identity === undefined)
+                continue;
+            mutationQueue.cancelRequest(identity.scope, identity.requestId, reason);
         }
     };
-    const enqueueWorkflowsMutation = (sessionId, mutation) => {
+    const cancelRunMutations = (runId, reason) => {
+        for (const [key, target] of [...mutationTargets]) {
+            if (target !== runId || mutationCancelRequests.has(key))
+                continue;
+            const identity = mutationIdentities.get(key);
+            if (identity === undefined)
+                continue;
+            mutationQueue.cancelRequest(identity.scope, identity.requestId, reason);
+        }
+    };
+    const enqueueWorkflowsMutation = (mutation) => {
         const result = mutationQueue.enqueue(mutation);
         if (!result.ok || result.receipt.status !== 'submitted')
             return result;
+        const scope = {
+            workspace: mutation.scope.workspace,
+            session: mutation.scope.session,
+        };
         const requestId = result.receipt.requestId;
-        if (mutationRequestSessions.has(requestId))
+        const key = mutationKeyOf(scope, requestId);
+        if (mutationIdentities.has(key))
             return result;
-        mutationRequestSessions.set(requestId, sessionId);
-        const pending = pendingMutationsBySession.get(sessionId) ?? new Set();
-        pending.add(requestId);
-        pendingMutationsBySession.set(sessionId, pending);
+        mutationIdentities.set(key, { scope, requestId });
+        const pending = pendingMutationsBySession.get(scope.session) ?? new Set();
+        pending.add(key);
+        pendingMutationsBySession.set(scope.session, pending);
         if (mutation.operation === 'start')
             return result;
         try {
             // The tool fingerprint is [operation, definitionId, runId, change, task, section].
             const fingerprint = JSON.parse(mutation.fingerprint);
             if (Array.isArray(fingerprint) && typeof fingerprint[2] === 'string') {
-                mutationTargets.set(requestId, fingerprint[2]);
+                mutationTargets.set(key, fingerprint[2]);
                 if (mutation.operation === 'cancel')
-                    mutationCancelRequests.add(requestId);
+                    mutationCancelRequests.add(key);
             }
         }
         catch {
@@ -1533,7 +1602,7 @@ export function apply(ctx, config = {}, observers) {
     };
     try {
         const receiptsService = {
-            receipt: (requestId) => mutationQueue.receipt(requestId),
+            receipt: (scope, requestId) => mutationQueue.receipt(scope, requestId),
             subscribe: (listener) => mutationQueue.subscribe(listener),
         };
         ctx.provide('workflowsMutationReceipts', receiptsService);
@@ -7392,16 +7461,17 @@ export function apply(ctx, config = {}, observers) {
         }
     };
     /** Write one run without a lock/expected check; commits use the guards below. */
-    const writeCommit = async (workspace, run, auth, cancelled) => {
+    const writeCommit = async (workspace, run, auth, cancelled, onPublished) => {
         const published = await writeRun(workspace, run, auth, cancelled === undefined ? {} : { cancelled });
         _lifecycleEpoch += 1;
         if (published) {
+            onPublished?.();
             if (run.status === 'completed')
                 progressRunMutation(run.id, 'completed');
             else if (run.status === 'failed')
-                progressRunMutation(run.id, 'failed');
+                progressRunMutation(run.id, 'failed', run.reason);
             else if (run.status === 'cancelled')
-                progressRunMutation(run.id, 'cancelled');
+                progressRunMutation(run.id, 'cancelled', run.reason);
             const observer = observers?.runPersisted;
             notifyObserver(observer === undefined ? undefined : () => observer(workspace, structuredClone(run)));
         }
@@ -7520,8 +7590,11 @@ export function apply(ctx, config = {}, observers) {
             return changed ? { ...run, steps } : run;
         };
         const merged = withAttempts();
-        if (merged !== current)
-            await writeCommit(workspace, merged, auth, cancelled);
+        if (merged !== current) {
+            const published = await writeCommit(workspace, merged, auth, cancelled);
+            if (!published)
+                return current;
+        }
         // A disposal can fence the session during the write; the lock serializes
         // the writers, but the fence and the session generation are set
         // synchronously, so re-check both after the write.
@@ -7643,7 +7716,9 @@ export function apply(ctx, config = {}, observers) {
      * while the write is pending keeps its interrupted state instead of the
      * resumed running one.
      */
-    const commitResume = async (workspace, resumed, prior, sessionId, auth, entryGeneration) => {
+    const commitResume = async (workspace, resumed, prior, sessionId, auth, entryGeneration, cancelled) => {
+        if (cancelled?.() === true)
+            return undefined;
         const runId = resumed.run.id;
         // A recreated agent clears the session fence; a run-level fence from the
         // same disposal is stale once that session is live again.
@@ -7654,7 +7729,7 @@ export function apply(ctx, config = {}, observers) {
         // The resuming flag below accepts the intended interrupted->running
         // transition; the disposal, session, generation, and freshness fences still
         // reject a concurrent disposal.
-        const persisted = await persistRunLocked(workspace, resumed.run, auth, runGeneration(runId), sessionGeneration(sessionId), prior?.updatedAt, undefined, true);
+        const persisted = await persistRunLocked(workspace, resumed.run, auth, runGeneration(runId), sessionGeneration(sessionId), prior?.updatedAt, cancelled, true);
         if (persisted.status !== 'running' || persisted.updatedAt !== resumed.run.updatedAt) {
             bumpRunGeneration(runId);
             return undefined;
@@ -9661,7 +9736,7 @@ export function apply(ctx, config = {}, observers) {
         return result.run;
     };
     const boundedError = (error) => (error instanceof Error ? error.message : String(error)).slice(0, 200);
-    const startRunForUnlocked = async (workspace, sessionId, auth, definition, context = {}, dedupeKey, cancelled, preparedHistory) => {
+    const startRunForUnlocked = async (workspace, sessionId, auth, definition, context = {}, dedupeKey, cancelled, preparedHistory, onDurable) => {
         const entryGeneration = sessionGeneration(sessionId);
         // A review start is exempt from the generic open-run limit: the number of due
         // units is bounded by the plan, not by the run history, so it reads no full
@@ -9675,10 +9750,16 @@ export function apply(ctx, config = {}, observers) {
                 throw new Error(`the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`);
             }
         }
+        if (cancelled?.() === true) {
+            throw new Error('the run start was stopped before it was persisted');
+        }
         reserveStart(workspace);
         try {
             const reviewStep = definition.steps.find((step) => step.executor === 'review');
             const startContext = await withResolutionConflict(workspace, definition, context);
+            if (cancelled?.() === true) {
+                throw new Error('the run start was stopped before it was persisted');
+            }
             const capturedReviewKey = reviewStep === undefined ? undefined : reviewKeyOfContext(reviewStep, startContext);
             const run = createRun({
                 definition: { id: definition.id, name: definition.name, version: definition.version },
@@ -9709,12 +9790,21 @@ export function apply(ctx, config = {}, observers) {
             // The initial write and its disposal rollback share the per-run lock
             // with resume/cancel, so a cancellation always wins or is seen here.
             const committed = await withRunLock(workspace, run.id, async () => {
-                await writeCommit(workspace, toWrite, auth, cancelled);
+                if (cancelled?.() === true) {
+                    throw new Error('the run start was stopped before it was persisted');
+                }
+                const published = await writeCommit(workspace, toWrite, auth, cancelled, () => onDurable?.(run.id));
+                if (!published) {
+                    throw new Error('the run start was stopped before it was persisted');
+                }
                 // A disposal can finish listing runs before this new file appeared.
                 if (!fenced &&
                     (endedSessionIds.has(sessionId) || entryGeneration !== sessionGeneration(sessionId))) {
                     const interrupted = setRunStatus(toWrite, 'interrupted', journal.time(), 'the session ended during the start');
-                    await writeCommit(workspace, interrupted, auth, cancelled);
+                    const rollbackPublished = await writeCommit(workspace, interrupted, auth, cancelled);
+                    if (!rollbackPublished) {
+                        throw new Error('the run start was stopped before it was persisted');
+                    }
                     return interrupted;
                 }
                 return toWrite;
@@ -14884,7 +14974,7 @@ export function apply(ctx, config = {}, observers) {
             definitions,
             auth,
             maxRuns,
-            enqueueWorkflowsMutation: (mutation) => enqueueWorkflowsMutation(String(agent.session.id), mutation),
+            enqueueWorkflowsMutation: (mutation) => enqueueWorkflowsMutation(mutation),
             execution: executionService,
             executionCaller: {
                 sessionId: String(agent.session.id),
@@ -15045,8 +15135,15 @@ export function apply(ctx, config = {}, observers) {
                     : `1\u0000${unit.change}\u0000${unit.unit}`;
                 return starts.sort((left, right) => keyOf(left).localeCompare(keyOf(right)));
             },
-            startRun: async (definition, at, selection) => {
+            startRun: async (definition, at, selection, admission) => {
                 const sessionId = String(agent.session.id);
+                const mutationScope = { workspace, session: sessionId };
+                const linkRun = (runId) => {
+                    if (admission?.requestId === undefined)
+                        return;
+                    linkMutationRun(mutationScope, admission.requestId, runId);
+                };
+                const stoppedStartError = () => new Error('the run start was stopped before it was committed');
                 const reviewStep = definition.steps.find((step) => step.executor === 'review');
                 // A signal-less model start may outlive its turn's in-memory binding
                 // (a reload clears the maps): bind the journaled open turn before
@@ -15068,10 +15165,13 @@ export function apply(ctx, config = {}, observers) {
                 // The turn and session lifecycle were captured at tool entry: a later
                 // turn, or a disposal followed by a recreated agent, must not decide
                 // this call's cancellation state.
-                const cancelled = () => entrySignal?.aborted === true ||
+                const cancelled = () => admission?.signal?.aborted === true ||
+                    entrySignal?.aborted === true ||
                     sessionGeneration(sessionId) !== sessionGenerationAtEntry ||
                     turnCancelled(sessionId, startTurn);
                 await recoverIfNeeded(workspace);
+                if (cancelled())
+                    throw stoppedStartError();
                 let context = {};
                 if (reviewStep === undefined) {
                     if (selection !== undefined &&
@@ -15090,6 +15190,8 @@ export function apply(ctx, config = {}, observers) {
                     if (definition.id === 'integration-review' &&
                         reviewStep.review?.phase === 'integration') {
                         const readiness = await integrationReadinessOf(workspace, selection.change);
+                        if (cancelled())
+                            throw stoppedStartError();
                         if (!readiness.ready) {
                             throw new Error(`integration review for "${selection.change}" is not ready: ${readiness.detail}; ${readiness.remedy}`);
                         }
@@ -15098,6 +15200,8 @@ export function apply(ctx, config = {}, observers) {
                         ...(await reviewStartContext(workspace, definition, selection)),
                         explicitReview: true,
                     };
+                    if (cancelled())
+                        throw stoppedStartError();
                     // The selection helper bounds the request before the explicit flag:
                     // check the complete signed context that will be created, including
                     // the consumed flag a publication appends.
@@ -15110,6 +15214,8 @@ export function apply(ctx, config = {}, observers) {
                 }
                 if (typeof context.name === 'string') {
                     await rememberInvolvement(workspace, sessionId, context.name);
+                    if (cancelled())
+                        throw stoppedStartError();
                 }
                 // Reuse a live run that already covers the selected unit: a repeated
                 // model start must not create a second open run for the same task. A
@@ -15222,7 +15328,7 @@ export function apply(ctx, config = {}, observers) {
                 }
                 try {
                     if (reviewStep === undefined) {
-                        run = await startRunForUnlocked(workspace, sessionId, auth, definition, context, undefined, cancelled, preparedHistory);
+                        run = await startRunForUnlocked(workspace, sessionId, auth, definition, context, undefined, cancelled, preparedHistory, linkRun);
                         dispatchNow = true;
                     }
                     else {
@@ -15236,6 +15342,8 @@ export function apply(ctx, config = {}, observers) {
                             selection: context,
                             explicit: true,
                         });
+                        if (cancelled())
+                            throw stoppedReview();
                         if (refreshed.kind === 'refused')
                             throw new Error(refreshed.reason);
                         if (refreshed.kind === 'skipped') {
@@ -15272,6 +15380,8 @@ export function apply(ctx, config = {}, observers) {
                                 session: sessionId,
                                 runs: history,
                             });
+                        if (cancelled())
+                            throw stoppedReview();
                         const complete = coverage.complete;
                         if (complete !== undefined) {
                             run = complete;
@@ -15302,10 +15412,11 @@ export function apply(ctx, config = {}, observers) {
                                 explicit: true,
                                 requestedAt: at,
                                 cancelled,
+                                ...(admission?.signal === undefined ? {} : { signal: admission.signal }),
                                 ...(pending === undefined ? {} : { deferred: pending }),
                                 runs: history,
                                 historyComplete: true,
-                                create: (selection, createCancelled) => startRunForUnlocked(workspace, sessionId, auth, definition, selection, undefined, createCancelled ?? cancelled, preparedHistory),
+                                create: (selection, createCancelled) => startRunForUnlocked(workspace, sessionId, auth, definition, selection, undefined, createCancelled ?? cancelled, preparedHistory, linkRun),
                             });
                             if (started.kind === 'started') {
                                 run = started.run;
@@ -15332,6 +15443,7 @@ export function apply(ctx, config = {}, observers) {
                             }
                         }
                     }
+                    linkRun(run.id);
                     // Hold the admission from the moment the run is actionable: the
                     // workspace lock is released next, so a concurrent start sees this
                     // run (fresh or resumed) before its reviewer is admitted.
@@ -15363,55 +15475,86 @@ export function apply(ctx, config = {}, observers) {
                 });
                 return { run, firstStep: definition.steps[0]?.id ?? 'end', reused };
             },
-            resumeRun: async (runId) => {
+            resumeRun: async (runId, _at, admission) => {
+                const stopped = () => admission?.signal?.aborted === true;
                 await recoverIfNeeded(workspace);
+                if (stopped())
+                    throw new Error('the run resume was stopped before it was committed');
                 const sessionId = String(agent.session.id);
                 const entryGeneration = sessionGenerationAtEntry;
                 let refusal;
                 // The transition is read, validated and committed inside the lock; a
                 // disposal that lands while it waits makes the commit fail.
                 const committed = await withRunLock(workspace, runId, async () => {
+                    if (stopped())
+                        return undefined;
                     try {
                         const prior = await readAuthenticatedRun(workspace, runId, auth);
+                        if (stopped())
+                            return undefined;
                         if (prior !== undefined) {
                             const denied = await integrationResumeRefusal(workspace, prior);
+                            if (stopped())
+                                return undefined;
                             if (denied !== undefined) {
                                 refusal = denied;
                                 return undefined;
                             }
                         }
                         const resumed = await resumeRun(workspace, runId, auth, Date.now(), sessionId, false);
-                        return await commitResume(workspace, resumed, prior, sessionId, auth, entryGeneration);
+                        if (stopped())
+                            return undefined;
+                        const result = await commitResume(workspace, resumed, prior, sessionId, auth, entryGeneration, stopped);
+                        if (result !== undefined && admission?.requestId !== undefined) {
+                            linkMutationRun({ workspace, session: sessionId }, admission.requestId, result.run.id);
+                        }
+                        return result;
                     }
                     catch {
                         return undefined;
                     }
                 });
                 if (committed === undefined) {
+                    if (stopped())
+                        throw new Error('the run resume was stopped before it was committed');
                     throw new Error(refusal ?? 'the run could not be resumed; retry');
                 }
                 void refreshPromptRuns(workspace);
                 return { run: committed.run, stepId: committed.stepId };
             },
-            cancelRun: async (runId) => {
+            cancelRun: async (runId, _at, admission) => {
+                const stopped = () => admission?.signal?.aborted === true;
+                if (stopped())
+                    throw new Error('the run cancel was stopped before it was committed');
                 await recoverIfNeeded(workspace);
+                if (stopped())
+                    throw new Error('the run cancel was stopped before it was committed');
                 // The transition is read, validated and committed inside the lock; a
                 // delayed disposal either goes first (and the cancel reads it) or sees
                 // the terminal cancellation and skips.
                 const committed = await withRunLock(workspace, runId, async () => {
+                    if (stopped())
+                        return undefined;
                     try {
-                        const cancelled = await cancelRun(workspace, runId, auth, Date.now(), undefined, false);
-                        await writeCommit(workspace, cancelled, auth);
+                        const cancelledRun = await cancelRun(workspace, runId, auth, Date.now(), undefined, false);
+                        if (stopped())
+                            return undefined;
+                        const published = await writeCommit(workspace, cancelledRun, auth, stopped);
+                        if (!published)
+                            return undefined;
                         bumpRunGeneration(runId);
-                        forgetSettledTriggerKey(seen, cancelled);
-                        return cancelled;
+                        forgetSettledTriggerKey(seen, cancelledRun);
+                        return cancelledRun;
                     }
                     catch {
                         return undefined;
                     }
                 });
-                if (committed === undefined)
+                if (committed === undefined) {
+                    if (stopped())
+                        throw new Error('the run cancel was stopped before it was committed');
                     throw new Error('the run could not be cancelled; retry');
+                }
                 cancelRunMutations(runId, 'the run was cancelled');
                 void refreshPromptRuns(workspace);
                 return committed;

@@ -124,16 +124,16 @@ export interface WorkflowsToolHost {
         readonly change?: string;
         readonly task?: string;
         readonly section?: string;
-    }): Promise<{
+    }, options?: WorkflowsToolRunOptions): Promise<{
         readonly run: WorkflowRun;
         readonly firstStep: string;
         readonly reused?: boolean;
     }>;
-    resumeRun(runId: string, at: number): Promise<{
+    resumeRun(runId: string, at: number, options?: WorkflowsToolRunOptions): Promise<{
         readonly run: WorkflowRun;
         readonly stepId: string;
     }>;
-    cancelRun(runId: string, at: number): Promise<WorkflowRun>;
+    cancelRun(runId: string, at: number, options?: WorkflowsToolRunOptions): Promise<WorkflowRun>;
     /**
      * Optional queued mutation admission. Present means start/resume/cancel return
      * the immediate submitted receipt and admit in the background; absent keeps
@@ -159,6 +159,11 @@ export interface WorkflowsToolHost {
     readonly orchestration?: WorkflowsOrchestrationHost;
     /** Host-verified caller identity for execution actions. */
     readonly executionCaller?: ExecutionCaller;
+}
+/** Admission binding passed to a host run mutation from the queued request. */
+export interface WorkflowsToolRunOptions {
+    readonly signal?: AbortSignal;
+    readonly requestId?: string;
 }
 /** Parse and validate the tool arguments; an unknown field is refused. */
 export declare function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest;

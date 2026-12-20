@@ -373,7 +373,7 @@ export class WorkerRuntime {
             await this.pool.dispose();
             this.actors.clear();
             this.handles.clear();
-            await this.actionChain;
+            // A host-action handler may be awaiting dispose, so never await its action chain here.
         })();
         return this.disposePromise;
     }

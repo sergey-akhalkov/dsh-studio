@@ -4,7 +4,7 @@ import { type Definition, type Step } from './definitions.js';
 import { type ObservedEvent } from './evaluate.js';
 import { type ContinuousExecutionConfig } from './execution/contracts.js';
 import { type JournalInput, type JournalRecord, type TriggerEvaluationRecord } from './journal.js';
-import { type WorkflowsMutationReceipt } from './mutation-receipts.js';
+import { type WorkflowsMutationReceipt, type WorkflowsMutationScope } from './mutation-receipts.js';
 import { type SectionReview } from './review.js';
 import { type ReviewSettlementStatus } from './review-scheduler.js';
 import { type WorkflowRun } from './runs.js';
@@ -120,10 +120,10 @@ export interface WorkflowsObservers {
     /** Called once with each handler's own-work span; an isolated metrics sink. */
     readonly handlerSpan?: (span: HandlerSpan) => void;
 }
-/** The host's live mutation receipts: latest by request identity and a receipt feed. */
+/** The host's live mutation receipts: latest by scoped request identity and a receipt feed. */
 export interface WorkflowsMutationReceiptsService {
-    receipt(requestId: string): WorkflowsMutationReceipt | undefined;
-    subscribe(listener: (receipt: WorkflowsMutationReceipt) => void): () => void;
+    receipt(scope: WorkflowsMutationScope, requestId: string): WorkflowsMutationReceipt | undefined;
+    subscribe(listener: (receipt: WorkflowsMutationReceipt, scope: WorkflowsMutationScope) => void): () => void;
 }
 /** Whether a start may run a reviewer: explicit always, automatic only when enabled. */
 export declare function reviewAutostartAllows(explicit: boolean, autostart: boolean | undefined): boolean;

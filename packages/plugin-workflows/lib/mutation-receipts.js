@@ -36,7 +36,9 @@ const TERMINAL_PHASES = new Set(['completed', 'failed', 'cancelled']);
  * Bounded in-memory receipt and background-admission queue for `workflows`
  * start/resume/cancel. Enqueue is synchronous; admission runs afterwards on a
  * timer, and an accepted/durable receipt is published only for a live request
- * whose admission succeeded.
+ * whose admission succeeded. Cancellation and stop abort the signal passed to
+ * admit; a running request is never reported cancelled while its admission could
+ * still persist a side effect.
  */
 export class WorkflowMutationQueue {
     maxConcurrent;
@@ -74,15 +76,21 @@ export class WorkflowMutationQueue {
             !OPERATIONS.has(mutation.operation) ||
             typeof mutation.fingerprint !== 'string' ||
             mutation.fingerprint.length === 0 ||
-            typeof mutation.admit !== 'function') {
+            typeof mutation.admit !== 'function' ||
+            !validScope(mutation.scope)) {
             return rejected('invalid_mutation', false, 'the workflow mutation request is malformed');
         }
         const operation = mutation.operation;
+        const scope = Object.freeze({
+            workspace: mutation.scope.workspace,
+            session: mutation.scope.session,
+        });
         const requestId = mutation.requestId ?? this.idFactory();
         if (!validRequestId(requestId)) {
             return rejected('invalid_mutation', false, 'requestId must be a bounded plain identity');
         }
-        const existing = this.entries.get(requestId);
+        const key = entryKey(scope, requestId);
+        const existing = this.entries.get(key);
         if (existing !== undefined) {
             if (existing.operation !== operation || existing.fingerprint !== mutation.fingerprint) {
                 return rejected('request_conflict', false, `requestId "${requestId}" is already bound to a different workflow mutation`);
@@ -95,23 +103,28 @@ export class WorkflowMutationQueue {
         this.reserveReceiptSlot();
         const receipt = submittedFor(requestId, operation);
         const entry = {
+            key,
+            scope,
             requestId,
             operation,
             fingerprint: mutation.fingerprint,
-            admit: () => mutation.admit(),
+            admit: (signal) => mutation.admit(signal),
+            controller: new AbortController(),
             state: 'queued',
-            cancelled: false,
+            admitting: false,
+            cancelRequested: false,
+            terminalRun: false,
             receipt,
         };
-        this.entries.set(requestId, entry);
+        this.entries.set(key, entry);
         this.queue.push(entry);
-        this.emit(receipt);
+        this.emit(receipt, scope);
         this.schedule();
         return { ok: true, receipt, joined: false };
     }
-    /** Latest receipt for one request identity, or undefined when unknown or evicted. */
-    receipt(requestId) {
-        return this.entries.get(requestId)?.receipt;
+    /** Latest receipt for one workspace/session request identity, or undefined when unknown or evicted. */
+    receipt(scope, requestId) {
+        return this.entries.get(entryKey(scope, requestId))?.receipt;
     }
     /** Subscribe to submitted, accepted, progress, failed, and cancelled receipts. */
     subscribe(listener) {
@@ -122,16 +135,24 @@ export class WorkflowMutationQueue {
     }
     /**
      * Advance an already durable accepted request to a later explicit phase.
-     * Never turns an unsettled, failed, or cancelled request into accepted.
+     * Never turns an unsettled, failed, or cancelled request into accepted; a run
+     * that is already terminal while its request is still submitted settles the
+     * request as cancelled or failed instead.
      */
-    progress(requestId, phase) {
-        const entry = this.entries.get(requestId);
+    progress(scope, requestId, phase, reason) {
+        const entry = this.entries.get(entryKey(scope, requestId));
         if (entry === undefined)
             return false;
         const current = entry.receipt;
-        if (current.status !== 'accepted')
-            return false;
         if (!RUN_PHASES.includes(phase))
+            return false;
+        if (current.status === 'submitted') {
+            if (phase !== 'cancelled' && phase !== 'failed')
+                return false;
+            this.settleSubmittedRun(entry, phase, reason);
+            return true;
+        }
+        if (current.status !== 'accepted')
             return false;
         if (TERMINAL_PHASES.has(current.phase))
             return false;
@@ -141,35 +162,44 @@ export class WorkflowMutationQueue {
             return false;
         const next = Object.freeze({ ...current, phase });
         entry.receipt = next;
-        this.emit(next);
+        this.emit(next, entry.scope);
         return true;
     }
     /**
-     * Cancel a submitted request before it becomes durable. An admission already
-     * in flight cannot publish accepted after this call; a durable accepted
-     * request or a terminal failure is left unchanged.
+     * Cancel a submitted request before it becomes durable. A queued request is
+     * cancelled at once; a running admission receives an aborted signal and its
+     * receipt becomes cancelled only once admission settles without a durable
+     * side effect. A durable accepted request or terminal failure is unchanged.
      */
-    cancelRequest(requestId, reason = 'cancelled by the host') {
-        const entry = this.entries.get(requestId);
+    cancelRequest(scope, requestId, reason = 'cancelled by the host') {
+        const entry = this.entries.get(entryKey(scope, requestId));
         if (entry === undefined)
             return undefined;
         if (entry.receipt.status === 'cancelled')
             return entry.receipt;
         if (entry.receipt.status !== 'submitted')
             return undefined;
-        const cancelled = cancelledFor(requestId, entry.operation, reason);
-        entry.cancelled = true;
-        entry.receipt = cancelled;
-        if (entry.state === 'queued') {
-            const index = this.queue.indexOf(entry);
-            if (index >= 0)
-                this.queue.splice(index, 1);
+        if (entry.terminalRun)
+            return entry.receipt;
+        entry.cancelRequested = true;
+        if (entry.cancelReason === undefined)
+            entry.cancelReason = reasonText(reason, 'cancelled');
+        this.abort(entry, entry.cancelReason);
+        if (!entry.admitting) {
+            if (entry.state === 'queued') {
+                const index = this.queue.indexOf(entry);
+                if (index >= 0)
+                    this.queue.splice(index, 1);
+            }
             entry.state = 'settled';
+            const cancelled = cancelledFor(entry.requestId, entry.operation, entry.cancelReason);
+            entry.receipt = cancelled;
+            this.emit(cancelled, entry.scope);
+            return cancelled;
         }
-        this.emit(cancelled);
-        return cancelled;
+        return entry.receipt;
     }
-    /** Stop admission (host dispose/restart): pending requests cancel and late results are ignored. */
+    /** Stop admission (host dispose/restart): queued requests cancel; in-flight ones abort and settle. */
     stop(reason = 'stopped') {
         if (this.stopped)
             return;
@@ -178,20 +208,35 @@ export class WorkflowMutationQueue {
         for (const entry of pending) {
             if (entry.receipt.status !== 'submitted')
                 continue;
-            const cancelled = cancelledFor(entry.requestId, entry.operation, reason);
-            entry.cancelled = true;
-            entry.receipt = cancelled;
-            entry.state = 'settled';
-            this.emit(cancelled);
+            entry.cancelRequested = true;
+            if (entry.cancelReason === undefined)
+                entry.cancelReason = reasonText(reason, 'stopped');
+            this.abort(entry, entry.cancelReason);
+            if (!entry.admitting) {
+                entry.state = 'settled';
+                const cancelled = cancelledFor(entry.requestId, entry.operation, entry.cancelReason);
+                entry.receipt = cancelled;
+                this.emit(cancelled, entry.scope);
+            }
         }
         for (const entry of [...this.running]) {
             if (entry.receipt.status !== 'submitted')
                 continue;
-            const cancelled = cancelledFor(entry.requestId, entry.operation, reason);
-            entry.cancelled = true;
+            entry.cancelRequested = true;
+            if (entry.cancelReason === undefined)
+                entry.cancelReason = reasonText(reason, 'stopped');
+            this.abort(entry, entry.cancelReason);
+            if (entry.admitting)
+                continue;
+            entry.state = 'settled';
+            const cancelled = cancelledFor(entry.requestId, entry.operation, entry.cancelReason);
             entry.receipt = cancelled;
-            this.emit(cancelled);
+            this.emit(cancelled, entry.scope);
         }
+    }
+    abort(entry, reason) {
+        if (!entry.controller.signal.aborted)
+            entry.controller.abort(new Error(reason));
     }
     reserveReceiptSlot() {
         if (this.entries.size < this.maxReceipts)
@@ -210,7 +255,7 @@ export class WorkflowMutationQueue {
             const entry = this.queue.shift();
             if (entry === undefined)
                 return;
-            if (entry.state !== 'queued' || entry.cancelled)
+            if (entry.state !== 'queued' || entry.receipt.status !== 'submitted')
                 continue;
             entry.state = 'running';
             this.running.add(entry);
@@ -222,11 +267,16 @@ export class WorkflowMutationQueue {
     }
     async run(entry) {
         try {
-            if (this.stopped || entry.cancelled)
+            if (entry.receipt.status !== 'submitted')
                 return;
+            if (this.stopped || entry.cancelRequested) {
+                this.publishCancelled(entry, entry.cancelReason ?? 'cancelled');
+                return;
+            }
+            entry.admitting = true;
             let outcome;
             try {
-                outcome = await entry.admit();
+                outcome = await entry.admit(entry.controller.signal);
             }
             catch (error) {
                 outcome = {
@@ -234,17 +284,59 @@ export class WorkflowMutationQueue {
                     reason: reasonText(error instanceof Error ? error.message : String(error), 'admission failed'),
                 };
             }
-            if (this.stopped || entry.cancelled)
+            if (entry.terminalRun || entry.receipt.status !== 'submitted')
                 return;
+            if (outcome.status === 'accepted') {
+                // A durable side effect is never reported cancelled: if admission
+                // already committed, its accepted result is the truthful receipt.
+                const receipt = this.receiptForOutcome(entry, outcome);
+                entry.receipt = receipt;
+                this.emit(receipt, entry.scope);
+                return;
+            }
+            if (this.stopped || entry.cancelRequested) {
+                const fallback = outcome.status === 'cancelled' ? outcome.reason : undefined;
+                this.publishCancelled(entry, entry.cancelReason ?? fallback ?? 'the admission was cancelled');
+                return;
+            }
             const receipt = this.receiptForOutcome(entry, outcome);
             entry.receipt = receipt;
-            this.emit(receipt);
+            this.emit(receipt, entry.scope);
         }
         finally {
             entry.state = 'settled';
             this.running.delete(entry);
             this.schedule();
         }
+    }
+    publishCancelled(entry, reason) {
+        const cancelled = cancelledFor(entry.requestId, entry.operation, reason);
+        entry.receipt = cancelled;
+        this.emit(cancelled, entry.scope);
+    }
+    settleSubmittedRun(entry, phase, reason) {
+        const fallback = phase === 'cancelled'
+            ? 'the linked run was cancelled before admission finished'
+            : 'the linked run failed before admission finished';
+        const settledReason = reasonText(reason, fallback);
+        entry.terminalRun = true;
+        entry.cancelRequested = true;
+        if (entry.cancelReason === undefined)
+            entry.cancelReason = settledReason;
+        if (!entry.admitting) {
+            if (entry.state === 'queued') {
+                const index = this.queue.indexOf(entry);
+                if (index >= 0)
+                    this.queue.splice(index, 1);
+            }
+            entry.state = 'settled';
+        }
+        this.abort(entry, settledReason);
+        const receipt = phase === 'cancelled'
+            ? cancelledFor(entry.requestId, entry.operation, settledReason)
+            : failedFor(entry.requestId, entry.operation, settledReason);
+        entry.receipt = receipt;
+        this.emit(receipt, entry.scope);
     }
     receiptForOutcome(entry, outcome) {
         if (typeof outcome !== 'object' || outcome === null) {
@@ -278,16 +370,28 @@ export class WorkflowMutationQueue {
         }
         return acceptedFor(entry.requestId, entry.operation, runId, phase, stepId);
     }
-    emit(receipt) {
+    emit(receipt, scope) {
         for (const listener of [...this.listeners]) {
             try {
-                listener(receipt);
+                listener(receipt, scope);
             }
             catch {
                 // Receipt observers never change admission or hide a failure.
             }
         }
     }
+}
+function entryKey(scope, requestId) {
+    return JSON.stringify([scope.workspace, scope.session, requestId]);
+}
+function validScope(value) {
+    if (typeof value !== 'object' || value === null)
+        return false;
+    const scope = value;
+    return (typeof scope.workspace === 'string' &&
+        scope.workspace.length > 0 &&
+        typeof scope.session === 'string' &&
+        scope.session.length > 0);
 }
 function submittedFor(requestId, operation) {
     const base = submittedReceipt(requestId);
