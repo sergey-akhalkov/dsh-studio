@@ -201,13 +201,29 @@ describe('worker-tag lane guard cutover', () => {
       error: { message: (first as { reason?: string }).reason },
       content: [{ type: 'text', text: (first as { reason?: string }).reason ?? '' }],
     })
-    const retryPayload = {
-      agent: host.agent,
-      callId: 'call-lane-retried',
-      name: 'subagent',
-      arguments: args,
+    let allowed: unknown
+    const deadline = Date.now() + 10_000
+    for (let attempt = 0; attempt < 80 && Date.now() < deadline; attempt += 1) {
+      const result = await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: `call-lane-retried-${String(attempt)}`,
+          name: 'subagent',
+          arguments: args,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      if ((result as { kind?: string } | undefined)?.kind === 'continue') {
+        allowed = result
+        break
+      }
+      const reason = (result as { reason?: string } | undefined)?.reason ?? ''
+      expect(reason).toContain('workflows state is being prepared')
+      expect(reason).not.toContain('already reserved')
+      expect(reason).not.toContain('cannot start in that root')
+      await new Promise((resolve) => setTimeout(resolve, 10))
     }
-    const allowed = await waitForContinuation(host, retryPayload)
     expect(allowed).toEqual({ kind: 'continue' })
     const common = realpathSync(join(repo, '.git'))
     const reservations = JSON.parse(

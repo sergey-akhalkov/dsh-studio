@@ -2416,7 +2416,9 @@ function isOwnPreparedRefusalText(text: string): boolean {
     text.includes('managed merge decision is being prepared') ||
     text.includes('PENDING defer-unavailable') ||
     text.includes('is refused: PENDING ') ||
-    text.includes('is being prepared; retry')
+    text.includes('is being prepared; retry') ||
+    text.includes('is still pending; retry') ||
+    text.includes('is not ready or is unreadable; retry')
   )
 }
 
@@ -3548,9 +3550,12 @@ export function apply(
     {
       readonly state: ReadOnlyOwnerIntakeState
       readonly incoming: ReadOnlyOwnerIntakeIncomingState
+      readonly processedOwnerEvents: ReadonlySet<string>
       readonly readAt: number
     }
   >()
+  /** Monotonic signed processedOwnerEvents confirmations per workspace. */
+  const ownerIntakeProcessedEvents = new Map<string, Set<string>>()
   const ownerIntakeReadOnlyRefreshes = new Map<string, Promise<void>>()
   /** Refresh the cross-process read-only queue view without taking ownership. */
   const refreshOwnerIntakeReadOnly = (workspace: string): Promise<void> => {
@@ -3560,25 +3565,50 @@ export function apply(
     const run = (async () => {
       let state: ReadOnlyOwnerIntakeState
       let incoming: ReadOnlyOwnerIntakeIncomingState
+      let processedOwnerEvents: ReadonlySet<string> = new Set()
       try {
         const auth = await ensureAuth()
         if (auth === undefined) {
           state = { kind: 'invalid' }
           incoming = { kind: 'invalid' }
         } else {
-          const key = auth.runtimeJournalKey()
-          state = await readOwnerIntakeStateReadOnly(workspace, key)
+          const journalKey = auth.runtimeJournalKey()
           incoming = readOwnerIntakeIncomingStateReadOnlySync(
             ownerIntakeIncomingFile(workspace),
             ownerIntakeKey(workspace),
-            key,
+            journalKey,
           )
+          state = await readOwnerIntakeStateReadOnly(workspace, journalKey)
+          try {
+            const managed = await executionService.snapshotState(workspace)
+            const processed = isRecord(managed)
+              ? (managed as { readonly processedOwnerEvents?: unknown }).processedOwnerEvents
+              : undefined
+            if (isRecord(processed)) {
+              const ids = new Set<string>()
+              for (const eventKey of Object.keys(processed)) {
+                const separator = eventKey.indexOf('\u0000')
+                if (separator >= 0) ids.add(eventKey.slice(separator + 1))
+              }
+              processedOwnerEvents = ids
+              const confirmed = ownerIntakeProcessedEvents.get(key) ?? new Set<string>()
+              for (const id of ids) confirmed.add(id)
+              ownerIntakeProcessedEvents.set(key, confirmed)
+            }
+          } catch {
+            processedOwnerEvents = new Set()
+          }
         }
       } catch {
         state = { kind: 'invalid' }
         incoming = { kind: 'invalid' }
       }
-      ownerIntakeReadOnlyStates.set(key, { state, incoming, readAt: Date.now() })
+      ownerIntakeReadOnlyStates.set(key, {
+        state,
+        incoming,
+        processedOwnerEvents,
+        readAt: Date.now(),
+      })
     })().finally(() => {
       ownerIntakeReadOnlyRefreshes.delete(key)
     })
@@ -3632,31 +3662,65 @@ export function apply(
         ),
       ])
     }
-    if (local.reason !== 'owner_intake_unavailable') return local
     const localBlocked = handle.intake
       .records()
       .filter(
         (record) =>
           record.scopeId === sessionId || record.conflictScopes?.includes(sessionId) === true,
       )
-    const localBlock: Extract<OwnerIntakeGateDecision, { allowed: false }> | undefined =
-      localBlocked.length === 0
+    const blockOf = (
+      records: readonly (typeof localBlocked)[number][],
+    ): Extract<OwnerIntakeGateDecision, { allowed: false }> | undefined =>
+      records.length === 0
         ? undefined
         : Object.freeze({
             allowed: false,
-            reason: localBlocked.some((record) => record.status === 'unresolved')
+            reason: records.some((record) => record.status === 'unresolved')
               ? 'owner_intake_unresolved'
               : 'owner_intake_pending',
-            eventIds: Object.freeze(localBlocked.map((record) => record.eventId)),
-            retryable: !localBlocked.some((record) => record.status === 'unresolved'),
+            eventIds: Object.freeze(records.map((record) => record.eventId)),
+            retryable: !records.some((record) => record.status === 'unresolved'),
           })
-    if (!handle.storage.ownershipBusy) return localBlock ?? local
-    if (handle.intake.hasGlobalLocalBlock) return localBlock ?? local
     const key = ownerIntakeKey(workspace)
     const snapshot = ownerIntakeReadOnlyStates.get(key)
     const fresh = snapshot !== undefined && Date.now() - snapshot.readAt <= 1_000
     if (!fresh) {
       void refreshOwnerIntakeReadOnly(workspace).catch(() => undefined)
+    }
+    // Clear a local pending block only when the signed execution state proves
+    // this exact event was processed; an empty remote queue alone is not proof.
+    const confirmedProcessed = ownerIntakeProcessedEvents.get(key)
+    const unconfirmedLocal = localBlocked.filter(
+      (record) => confirmedProcessed?.has(record.eventId) !== true,
+    )
+    const localBlock = blockOf(unconfirmedLocal)
+    if (localBlock !== undefined) return localBlock
+    if (local.reason !== 'owner_intake_unavailable') {
+      // Every local blocker has signed processedOwnerEvents proof; verify the
+      // remaining signed queues immediately before allowing.
+      const auth = storedAuth
+      if (auth === undefined) {
+        return Object.freeze({
+          allowed: false,
+          reason: 'owner_intake_unavailable' as const,
+          eventIds: Object.freeze([]),
+          retryable: false,
+        })
+      }
+      const incomingDecision = ownerIntakeIncomingDecisionSync(
+        ownerIntakeIncomingFile(workspace),
+        ownerIntakeKey(workspace),
+        auth.runtimeJournalKey(),
+        sessionId,
+      )
+      const stateDecision = ownerIntakeReadOnlyDecision(
+        readOwnerIntakeStateReadOnlySync(workspace, auth.runtimeJournalKey()),
+        sessionId,
+      )
+      return combineOwnerIntakeDecisions([incomingDecision, stateDecision])
+    } else {
+      if (!handle.storage.ownershipBusy) return local
+      if (handle.intake.hasGlobalLocalBlock) return local
     }
     const remote =
       snapshot === undefined
@@ -3692,18 +3756,17 @@ export function apply(
     // cached async snapshot may predate a newly saved remote observation.
     const auth = storedAuth
     if (auth === undefined) return local
-    const authoritative = combineOwnerIntakeDecisions([
-      ownerIntakeReadOnlyDecision(
-        readOwnerIntakeStateReadOnlySync(workspace, auth.runtimeJournalKey()),
-        sessionId,
-      ),
-      ownerIntakeIncomingDecisionSync(
-        ownerIntakeIncomingFile(workspace),
-        ownerIntakeKey(workspace),
-        auth.runtimeJournalKey(),
-        sessionId,
-      ),
-    ])
+    const incomingDecision = ownerIntakeIncomingDecisionSync(
+      ownerIntakeIncomingFile(workspace),
+      ownerIntakeKey(workspace),
+      auth.runtimeJournalKey(),
+      sessionId,
+    )
+    const stateDecision = ownerIntakeReadOnlyDecision(
+      readOwnerIntakeStateReadOnlySync(workspace, auth.runtimeJournalKey()),
+      sessionId,
+    )
+    const authoritative = combineOwnerIntakeDecisions([incomingDecision, stateDecision])
     return authoritative
   }
   const ownerIntakeRefusal = (
@@ -16342,6 +16405,8 @@ export function apply(
           },
           run: async () => {
             if (mergeStopped()) throw new Error('the call was stopped before execution')
+            const liveIntake = ownerIntakeCheck(workspace, actorSession, 'merge')
+            if (liveIntake !== undefined) throw new Error(liveIntake)
             const [liveBranch, liveHeadNow, liveCheckout] = await Promise.all([
               resolveCommit(workspace, managed.branch, defaultGit).catch(() => undefined),
               resolveCommit(workspace, 'HEAD', defaultGit).catch(() => undefined),
@@ -16480,6 +16545,8 @@ export function apply(
         },
         run: async () => {
           if (mergeStopped()) throw new Error('the call was stopped before execution')
+          const liveIntake = ownerIntakeCheck(workspace, mergeActorSession, 'merge')
+          if (liveIntake !== undefined) throw new Error(liveIntake)
           const [liveBranch, liveBase, liveHeadNow, liveCheckout] = await Promise.all([
             resolveCommit(workspace, managed.branch, defaultGit).catch(() => undefined),
             resolveCommit(workdir, managed.base, defaultGit).catch(() => undefined),
@@ -16766,6 +16833,14 @@ export function apply(
             const outcome = await protectedActions.executeProtected(activePrepared, () => {
               if (protectedStopped()) {
                 throw new Error('the call was stopped before execution')
+              }
+              // A new owner observation can arrive after authorization; check
+              // the durable/read-only intake under the lease lock immediately
+              // before the side effect.
+              const liveIntake = ownerIntakeCheck(workspace, protectedSessionId, label)
+              if (liveIntake !== undefined) {
+                rememberOwnPendingRefusal(protectedSessionId, exec.callId, liveIntake)
+                return managedMergeFailure(liveIntake)
               }
               return next()
             })
@@ -17635,17 +17710,22 @@ export function apply(
             reason: 'workflows state is being prepared; retry the call',
           }
         }
-        workerLaneStartTargets.delete(key)
         if (preparedTarget.denyReason !== undefined) {
+          workerLaneStartTargets.delete(key)
           return { kind: 'deny' as const, reason: preparedTarget.denyReason }
         }
         const target = preparedTarget.target
-        if (target === undefined) return await next()
+        if (target === undefined) {
+          workerLaneStartTargets.delete(key)
+          return await next()
+        }
         if (target.mode !== 'write') {
+          workerLaneStartTargets.delete(key)
           rememberPendingLaneStart(session, callId, target, undefined, undefined, key)
           return await next()
         }
         if (target.cwd === undefined) {
+          workerLaneStartTargets.delete(key)
           return {
             kind: 'deny' as const,
             reason: `lane root guard: lane "${target.laneKey}" runs in write mode and needs a cwd that resolves to its own sibling checkout; the lead root stays reserved for read lanes. Nothing was started.`,
@@ -17656,6 +17736,7 @@ export function apply(
         const prepared = workerLaneGuards.get(key)
         if (prepared !== undefined && prepared.identityKey === identityKey) {
           if (prepared.kind === 'deny') {
+            workerLaneStartTargets.delete(key)
             workerLaneGuards.delete(key)
             return {
               kind: 'deny' as const,
@@ -17675,6 +17756,7 @@ export function apply(
               pending.planTag === target.planTag &&
               pending.cwd === target.cwd
             ) {
+              workerLaneStartTargets.delete(key)
               workerLaneGuards.delete(key)
               return await next()
             }
@@ -17717,13 +17799,15 @@ export function apply(
           workerLaneGuards.delete(key)
           forgetPendingLaneStart(session, pendingForCall?.reservationCallId ?? callId)
         }
+        const reservationCallId =
+          pendingForCall?.reservationCallId ?? pendingForCall?.callId ?? callId
         prepareWorkerLaneRoot(
           workspace,
           session,
           generation,
           key,
           target,
-          callId,
+          reservationCallId,
           effectiveCwd,
           target.cwd,
           identityKey,
@@ -21626,6 +21710,12 @@ export function apply(
                       ) {
                         throw new Error('the workflow mutation was stopped before execution')
                       }
+                      const liveIntake = ownerIntakeCheck(
+                        workspace,
+                        sessionIdAtEntry,
+                        'workflows mutation',
+                      )
+                      if (liveIntake !== undefined) throw new Error(liveIntake)
                       return await executeWorkflowsTool(args, host, requestedAt)
                     },
                   })

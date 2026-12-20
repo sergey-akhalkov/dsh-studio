@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HostAuth } from '../../src/host/host-auth.ts'
 import { apply as applyHost } from '../../src/host/index.ts'
 import { workspaceStoreKey } from '../../src/host/runs.ts'
@@ -621,6 +621,103 @@ describe('owner intake durability across disabled execution and cross-process lo
       const reason = denialReason(goal.result)
       return !goal.nextCalled && reason.includes('not ready or is unreadable')
     }, 5_000)
+  })
+
+  it('clears stale local pending only after signed processedOwnerEvents confirmation', async () => {
+    const workspace = await gitWorkspace()
+    const eventId = 'evt-local-processed'
+    await seedRecords(
+      workspace,
+      [
+        {
+          eventId,
+          scopeId: 'session-1',
+          status: 'pending',
+          attempts: 0,
+          nextAttemptAt: Date.now() + 600_000,
+        },
+      ],
+      { [eventId]: ownerInput(workspace, eventId) },
+    )
+    const originalLoad = OwnerIntakeFileStorage.prototype.load
+    let captured: OwnerIntakeFileStorage | undefined
+    const loadSpy = vi.spyOn(OwnerIntakeFileStorage.prototype, 'load').mockImplementation(function (
+      this: OwnerIntakeFileStorage,
+    ) {
+      captured ??= this
+      return originalLoad.call(this)
+    })
+    cleanups.push(() => loadSpy.mockRestore())
+    const host = createHost(workspace)
+    apply(host, {
+      continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+    })
+    await waitUntil(async () => {
+      const goal = await host.preExecute(host.agent, 'goal-local-before', 'update_goal', {
+        action: 'complete',
+      })
+      const reason = denialReason(goal.result)
+      return !goal.nextCalled && reason.includes('still pending') && reason.includes(eventId)
+    }, 5_000)
+    expect(captured).toBeDefined()
+    const ownerDir = `${ownerIntakeStateFile(workspace)}.owner`
+    const entries = await readdir(ownerDir)
+    const ownMarker = entries.find((name) => name.startsWith('owner.'))
+    expect(ownMarker).toBeDefined()
+    await writeFile(
+      join(ownerDir, 'owner.foreign-token.json'),
+      JSON.stringify({ token: 'foreign-token', pid: process.pid, at: Date.now() }),
+      'utf8',
+    )
+    if (ownMarker !== undefined) await unlink(join(ownerDir, ownMarker))
+    await captured?.load().catch(() => undefined)
+    await rm(ownerDir, { recursive: true, force: true })
+    await seedRecords(workspace, [])
+    let allowedEarly = false
+    await waitUntil(async () => {
+      const stillBlocked = await host.preExecute(
+        host.agent,
+        'goal-local-after-empty',
+        'update_goal',
+        { action: 'complete' },
+      )
+      if (stillBlocked.nextCalled) {
+        allowedEarly = true
+        return true
+      }
+      return denialReason(stillBlocked.result).includes('still pending')
+    }, 5_000)
+    expect(allowedEarly).toBe(false)
+    const execution = (host.ctx.get as (name: string) => unknown)('workflowsExecution') as {
+      recordOwnerEvent(input: Record<string, unknown>): Promise<unknown>
+      snapshotState(workspace: string): Promise<Record<string, unknown>>
+    }
+    const processed = await execution.recordOwnerEvent({
+      ...ownerInput(workspace, eventId),
+      scope: { kind: 'changes', changes: ['auth'] },
+    })
+    expect(processed).toMatchObject({ status: 'authorized' })
+    const state = await execution.snapshotState(workspace)
+    expect(JSON.stringify(state.processedOwnerEvents)).toContain(eventId)
+    let lastProcessedReason = ''
+    const processedDeadline = Date.now() + 5_000
+    let clearedAfterProcessing = false
+    while (Date.now() < processedDeadline) {
+      const goal = await host.preExecute(host.agent, 'goal-local-after-processed', 'update_goal', {
+        action: 'complete',
+      })
+      lastProcessedReason = denialReason(goal.result)
+      if (
+        !lastProcessedReason.includes('still pending') &&
+        !lastProcessedReason.includes(eventId) &&
+        lastProcessedReason.includes('managed completion refused')
+      ) {
+        clearedAfterProcessing = true
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    expect(clearedAfterProcessing, lastProcessedReason).toBe(true)
   })
 
   it('keeps the local overflow prohibition even when the remote read-only snapshot is clean', async () => {

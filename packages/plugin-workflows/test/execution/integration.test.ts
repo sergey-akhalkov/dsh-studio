@@ -1534,6 +1534,49 @@ describe('root integration queue and frozen batches', () => {
     expect(git(root, 'rev-parse', 'main')).toBe(integrated.mergedHead)
   }, 120_000)
 
+  it('returns the completed merge result when Stop arrives after Git created the merge commit', async () => {
+    const { root, container } = await repository()
+    await write(root, 'README.md', 'base\n')
+    const base = await commit(root, 'base')
+    const auth = await archivedCandidate(root, container, 'auth', {
+      'src/auth.ts': 'export const auth = 1\n',
+    })
+    const batch = await passedBatchFor(root, base, [
+      { change: 'auth', workspace: auth.worktree, branch: 'change/auth', head: auth.head },
+    ])
+    const controller = new AbortController()
+    const result = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch,
+      dependenciesSatisfied: true,
+      signal: controller.signal,
+      authorize: async () => ({ ok: true }),
+      runGit: async (args, cwd, signal) => {
+        if (
+          args[0] === 'merge' &&
+          args[1] === '--no-ff' &&
+          args[2] === '--no-edit' &&
+          args[3] !== undefined
+        ) {
+          await defaultGit(args, cwd, new AbortController().signal)
+          controller.abort()
+          throw new Error('git reported abort after the merge commit was created')
+        }
+        return await defaultGit(args, cwd, signal)
+      },
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.mergedHead).not.toBe(base)
+    expect(git(root, 'rev-parse', 'main')).toBe(result.mergedHead)
+    expect(controller.signal.aborted).toBe(true)
+    expect(() => git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
+  }, 120_000)
+
   it('confirms administrative transitions from Git and refuses a wrong target branch or foreign merge state', async () => {
     const { root } = await repository()
     await write(root, 'src/shared.ts', 'export const shared = 1\n')

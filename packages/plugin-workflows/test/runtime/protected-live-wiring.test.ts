@@ -4,7 +4,13 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { HostAuth } from '../../src/host/host-auth.ts'
 import { apply } from '../../src/host/index.ts'
+import { workspaceStoreKey } from '../../src/host/runs.ts'
+import {
+  OwnerIntakeIncomingJournal,
+  ownerIntakeIncomingFile,
+} from '../../src/host/runtime/owner-intake-incoming.ts'
 
 type Listener = (...args: unknown[]) => unknown
 
@@ -622,5 +628,41 @@ describe('live protected action wiring', () => {
     } finally {
       gate.authorize = original
     }
+  })
+
+  it('rechecks owner intake immediately before next after a late owner event', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await allowPreExecute(host, 'call-late-owner', 'update_goal', { action: 'complete' })
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const journal = new OwnerIntakeIncomingJournal({
+      workspaceId: workspaceStoreKey(workspace),
+      file: ownerIntakeIncomingFile(workspace),
+      key: () => auth.runtimeJournalKey(),
+    })
+    await journal.enqueue(
+      { eventId: 'evt-late-owner', scopeId: 'session-1' },
+      { eventId: 'evt-late-owner', scopeId: 'session-1' },
+    )
+    let nextCalls = 0
+    const result = await host.emit(
+      'tools/execute',
+      {
+        agent: host.agent,
+        callId: 'call-late-owner',
+        name: 'update_goal',
+        arguments: { action: 'complete' },
+        signal: new AbortController().signal,
+      },
+      async () => {
+        nextCalls += 1
+        return { isError: false }
+      },
+    )
+    expect(nextCalls).toBe(0)
+    expect(result).toMatchObject({ isError: true })
+    expect(JSON.stringify(result)).toMatch(/still pending|evt-late-owner|owner observation/u)
   })
 })
