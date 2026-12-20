@@ -32,6 +32,7 @@ export const SNAPSHOT_MANIFEST_FILE = '.snapshot-manifest.json'
 const SNAPSHOT_KEY_DOMAIN = 'workflows-snapshot-key-v1'
 const SHA256_RE = /^[0-9a-f]{64}$/u
 const FILE_MODE_RE = /^(?:100644|100755)$/u
+const MAX_SNAPSHOT_CHAIN_DEPTH = 32
 
 export interface SnapshotKeyInput {
   readonly repositoryIdentity: string
@@ -54,9 +55,18 @@ export interface SnapshotManifestFile {
   readonly type: SnapshotFileType
 }
 
+export interface SnapshotBaseReference {
+  readonly key: string
+  readonly manifestSha256: string
+}
+
 export interface SnapshotManifest {
   readonly version: 1
   readonly files: readonly SnapshotManifestFile[]
+  /** Shared base snapshot whose unchanged files this snapshot inherits. */
+  readonly base?: SnapshotBaseReference
+  /** Files physically stored in this snapshot directory when `base` is used. */
+  readonly stored?: readonly string[]
 }
 
 export interface ImmutableSnapshot {
@@ -139,6 +149,9 @@ export interface SnapshotCacheStats {
   readonly cancels: number
   readonly stale: number
   readonly evictions: number
+  readonly sharedBases: number
+  readonly filesCopied: number
+  readonly filesInherited: number
 }
 
 export interface SnapshotCacheOptions {
@@ -330,7 +343,63 @@ function validateManifest(value: unknown): SnapshotManifest {
       }),
     )
   }
-  return Object.freeze({ version: 1 as const, files: Object.freeze(files) })
+  let base: SnapshotBaseReference | undefined
+  if (record.base !== undefined) {
+    if (typeof record.base !== 'object' || record.base === null || Array.isArray(record.base)) {
+      throw new SnapshotIntegrityError('snapshot manifest base reference is invalid')
+    }
+    const rawBase = record.base as Record<string, unknown>
+    if (
+      typeof rawBase.key !== 'string' ||
+      !SHA256_RE.test(rawBase.key) ||
+      typeof rawBase.manifestSha256 !== 'string' ||
+      !SHA256_RE.test(rawBase.manifestSha256)
+    ) {
+      throw new SnapshotIntegrityError('snapshot manifest base reference is invalid')
+    }
+    base = Object.freeze({ key: rawBase.key, manifestSha256: rawBase.manifestSha256 })
+  }
+  let stored: readonly string[] | undefined
+  if (base !== undefined) {
+    if (!Array.isArray(record.stored)) {
+      throw new SnapshotIntegrityError('shared snapshot manifest has no stored file list')
+    }
+    const storedPaths: string[] = []
+    const storedSeen = new Set<string>()
+    for (const raw of record.stored) {
+      const path = normalizeManifestPath(raw)
+      if (storedSeen.has(path) || !seen.has(path)) {
+        throw new SnapshotIntegrityError('shared snapshot manifest stored list is invalid')
+      }
+      storedSeen.add(path)
+      storedPaths.push(path)
+    }
+    storedPaths.sort(compareText)
+    stored = Object.freeze(storedPaths)
+  } else if (record.stored !== undefined) {
+    throw new SnapshotIntegrityError('snapshot manifest stored list requires a base')
+  }
+  return Object.freeze({
+    version: 1 as const,
+    files: Object.freeze(files),
+    ...(base === undefined ? {} : { base }),
+    ...(stored === undefined ? {} : { stored }),
+  })
+}
+
+function snapshotManifestSha256(manifest: SnapshotManifest): string {
+  const files = [...manifest.files].sort((left, right) => compareText(left.path, right.path))
+  return sha256Hex(JSON.stringify([SNAPSHOT_FORMAT_VERSION, 'snapshot-manifest', files]))
+}
+
+function manifestFilesEqual(left: SnapshotManifestFile, right: SnapshotManifestFile): boolean {
+  return (
+    left.path === right.path &&
+    left.size === right.size &&
+    left.sha256 === right.sha256 &&
+    left.mode === right.mode &&
+    left.type === right.type
+  )
 }
 
 function gitModeToFsMode(mode: SnapshotFileMode): number {
@@ -476,22 +545,86 @@ async function copyFileStreaming(
   return { sha256: hash.digest('hex'), size }
 }
 
+interface SnapshotIdentityMetadata {
+  readonly repositoryIdentity: string
+  readonly worktreeIdentity: string
+  readonly reviewScope: string
+  readonly snapshotFormatVersion: number
+}
+
+interface StoredSnapshotMetadata {
+  readonly identity?: SnapshotIdentityMetadata
+  readonly createdAt?: number
+  readonly depth?: number
+}
+
 async function writeStoredManifest(
   directory: string,
   key: string,
   manifest: SnapshotManifest,
+  metadata: StoredSnapshotMetadata = {},
 ): Promise<void> {
   await writeFile(
     join(directory, SNAPSHOT_MANIFEST_FILE),
-    `${JSON.stringify({ version: manifest.version, key, files: manifest.files }, null, 2)}\n`,
+    `${JSON.stringify(
+      {
+        version: manifest.version,
+        key,
+        ...(metadata.identity === undefined ? {} : { identity: metadata.identity }),
+        ...(metadata.createdAt === undefined ? {} : { createdAt: metadata.createdAt }),
+        ...(metadata.depth === undefined ? {} : { depth: metadata.depth }),
+        ...(manifest.base === undefined ? {} : { base: manifest.base }),
+        ...(manifest.stored === undefined ? {} : { stored: manifest.stored }),
+        files: manifest.files,
+      },
+      null,
+      2,
+    )}\n`,
     'utf8',
   )
 }
 
-async function readStoredManifest(
+function parseStoredMetadata(record: Record<string, unknown>): StoredSnapshotMetadata {
+  let identity: SnapshotIdentityMetadata | undefined
+  if (typeof record.identity === 'object' && record.identity !== null) {
+    const raw = record.identity as Record<string, unknown>
+    if (
+      typeof raw.repositoryIdentity === 'string' &&
+      raw.repositoryIdentity.length > 0 &&
+      typeof raw.worktreeIdentity === 'string' &&
+      raw.worktreeIdentity.length > 0 &&
+      typeof raw.reviewScope === 'string' &&
+      raw.reviewScope.length > 0 &&
+      typeof raw.snapshotFormatVersion === 'number' &&
+      Number.isFinite(raw.snapshotFormatVersion)
+    ) {
+      identity = Object.freeze({
+        repositoryIdentity: raw.repositoryIdentity,
+        worktreeIdentity: raw.worktreeIdentity,
+        reviewScope: raw.reviewScope,
+        snapshotFormatVersion: raw.snapshotFormatVersion,
+      })
+    }
+  }
+  const createdAt =
+    typeof record.createdAt === 'number' && Number.isFinite(record.createdAt)
+      ? record.createdAt
+      : undefined
+  const depth =
+    typeof record.depth === 'number' && Number.isSafeInteger(record.depth) && record.depth > 0
+      ? record.depth
+      : undefined
+  return Object.freeze({
+    ...(identity === undefined ? {} : { identity }),
+    ...(createdAt === undefined ? {} : { createdAt }),
+    ...(depth === undefined ? {} : { depth }),
+  })
+}
+
+async function readStoredSnapshot(
   directory: string,
   expectedKey?: string,
-): Promise<{ key: string; manifest: SnapshotManifest }> {
+): Promise<{ key: string; manifest: SnapshotManifest; metadata: StoredSnapshotMetadata }> {
   let raw: string
   try {
     raw = await readFile(join(directory, SNAPSHOT_MANIFEST_FILE), 'utf8')
@@ -514,7 +647,19 @@ async function readStoredManifest(
   if (expectedKey !== undefined && record.key !== expectedKey) {
     throw new SnapshotIntegrityError('stored snapshot manifest key does not match the snapshot key')
   }
-  return { key: record.key, manifest: validateManifest(parsed) }
+  return {
+    key: record.key,
+    manifest: validateManifest(parsed),
+    metadata: parseStoredMetadata(record),
+  }
+}
+
+async function readStoredManifest(
+  directory: string,
+  expectedKey?: string,
+): Promise<{ key: string; manifest: SnapshotManifest }> {
+  const stored = await readStoredSnapshot(directory, expectedKey)
+  return { key: stored.key, manifest: stored.manifest }
 }
 
 async function walkSnapshotFiles(
@@ -554,19 +699,57 @@ async function walkSnapshotFiles(
   }
 }
 
-export async function verifyManifest(
+async function verifySnapshotTree(
   directory: string,
-  manifest?: SnapshotManifest,
+  manifest: SnapshotManifest,
+  visited: Set<string>,
+  baseRootDirectory?: string,
 ): Promise<SnapshotManifest> {
-  const root = resolve(directory)
-  const expected =
-    manifest === undefined ? (await readStoredManifest(root)).manifest : validateManifest(manifest)
+  if (visited.has(directory)) {
+    throw new SnapshotIntegrityError('snapshot base chain contains a cycle')
+  }
+  if (visited.size > 128) {
+    throw new SnapshotIntegrityError('snapshot base chain is too deep')
+  }
+  visited.add(directory)
+  let parent: SnapshotManifest | undefined
+  if (manifest.base !== undefined) {
+    if (manifest.stored === undefined) {
+      throw new SnapshotIntegrityError('shared snapshot manifest has no stored file list')
+    }
+    const baseDir = join(baseRootDirectory ?? dirname(directory), manifest.base.key)
+    const baseStored = await readStoredSnapshot(baseDir, manifest.base.key)
+    if (snapshotManifestSha256(baseStored.manifest) !== manifest.base.manifestSha256) {
+      throw new SnapshotIntegrityError('snapshot base manifest does not match its reference')
+    }
+    parent = await verifySnapshotTree(baseDir, baseStored.manifest, visited)
+  }
+  const local =
+    manifest.stored === undefined
+      ? new Set(manifest.files.map((file) => file.path))
+      : new Set(manifest.stored)
   const actual = new Map<string, { absolute: string; type: SnapshotFileType; lstatMode: number }>()
-  await walkSnapshotFiles(root, '', actual)
-  if (actual.size !== expected.files.length) {
+  await walkSnapshotFiles(directory, '', actual)
+  if (actual.size !== local.size) {
     throw new SnapshotIntegrityError('snapshot file set does not match its manifest')
   }
-  for (const file of expected.files) {
+  for (const path of actual.keys()) {
+    if (!local.has(path)) {
+      throw new SnapshotIntegrityError('snapshot directory contains an unexpected file')
+    }
+  }
+  const parentByPath =
+    parent === undefined
+      ? new Map<string, SnapshotManifestFile>()
+      : new Map(parent.files.map((file) => [file.path, file]))
+  for (const file of manifest.files) {
+    if (!local.has(file.path)) {
+      const inherited = parentByPath.get(file.path)
+      if (inherited === undefined || !manifestFilesEqual(inherited, file)) {
+        throw new SnapshotIntegrityError('snapshot inherited file does not match its base manifest')
+      }
+      continue
+    }
     const found = actual.get(file.path)
     if (found === undefined) {
       throw new SnapshotIntegrityError('snapshot file listed in the manifest is missing')
@@ -603,7 +786,60 @@ export async function verifyManifest(
       throw new SnapshotIntegrityError('snapshot file mode does not match its manifest')
     }
   }
-  return expected
+  return manifest
+}
+
+export async function verifyManifest(
+  directory: string,
+  manifest?: SnapshotManifest,
+): Promise<SnapshotManifest> {
+  const root = resolve(directory)
+  const expected =
+    manifest === undefined ? (await readStoredManifest(root)).manifest : validateManifest(manifest)
+  return verifySnapshotTree(root, expected, new Set())
+}
+
+function verifyStagedManifest(
+  directory: string,
+  manifest: SnapshotManifest,
+  baseRootDirectory: string,
+): Promise<SnapshotManifest> {
+  return verifySnapshotTree(
+    resolve(directory),
+    validateManifest(manifest),
+    new Set(),
+    baseRootDirectory,
+  )
+}
+
+async function snapshotFileDirectories(
+  directory: string,
+  manifest: SnapshotManifest,
+  visited: Set<string>,
+): Promise<Map<string, string>> {
+  if (visited.has(directory)) {
+    throw new SnapshotIntegrityError('snapshot base chain contains a cycle')
+  }
+  visited.add(directory)
+  const local = manifest.stored === undefined ? undefined : new Set(manifest.stored)
+  const locations = new Map<string, string>()
+  if (manifest.base !== undefined) {
+    const baseDir = join(dirname(directory), manifest.base.key)
+    const baseStored = await readStoredSnapshot(baseDir, manifest.base.key)
+    if (snapshotManifestSha256(baseStored.manifest) !== manifest.base.manifestSha256) {
+      throw new SnapshotIntegrityError('snapshot base manifest does not match its reference')
+    }
+    const inherited = await snapshotFileDirectories(baseDir, baseStored.manifest, visited)
+    for (const [path, sourceDirectory] of inherited) locations.set(path, sourceDirectory)
+  }
+  for (const file of manifest.files) {
+    if (local === undefined || local.has(file.path)) {
+      locations.set(file.path, directory)
+    } else if (!locations.has(file.path)) {
+      throw new SnapshotIntegrityError('snapshot inherited file has no base source')
+    }
+  }
+  return locations
 }
 
 async function ensureDestinationDirectory(
@@ -632,16 +868,20 @@ export async function materializeWritable(
 ): Promise<void> {
   const snapshotDir = resolve(snapshot.directory)
   const dest = resolve(destination)
-  const relativeToSnapshot = relative(snapshotDir, dest)
-  if (
-    relativeToSnapshot === '' ||
-    (!relativeToSnapshot.startsWith(`..${sep}`) &&
-      relativeToSnapshot !== '..' &&
-      !isAbsolute(relativeToSnapshot))
-  ) {
+  const insideDirectory = (directory: string): boolean => {
+    const rel = relative(resolve(directory), dest)
+    return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel))
+  }
+  if (insideDirectory(snapshotDir)) {
     throw new SnapshotPathError('snapshot destination must not be inside the immutable cache')
   }
-  await verifyManifest(snapshotDir, snapshot.manifest)
+  const validated = await verifyManifest(snapshotDir, snapshot.manifest)
+  const fileDirectories = await snapshotFileDirectories(snapshotDir, validated, new Set())
+  for (const directory of new Set(fileDirectories.values())) {
+    if (insideDirectory(directory)) {
+      throw new SnapshotPathError('snapshot destination must not be inside the immutable cache')
+    }
+  }
   let destinationInfo: Stats | undefined
   try {
     destinationInfo = await lstat(dest)
@@ -654,12 +894,16 @@ export async function materializeWritable(
   } else if (!destinationInfo.isDirectory() || destinationInfo.isSymbolicLink()) {
     throw new SnapshotPathError('snapshot destination must be a real directory')
   }
-  for (const file of snapshot.manifest.files) {
+  for (const file of validated.files) {
     const relativePath = normalizeManifestPath(file.path)
     const target = containedPath(dest, relativePath)
     const parentSegments = relativePath.split('/').slice(0, -1)
     await ensureDestinationDirectory(dest, parentSegments)
-    const source = containedPath(snapshotDir, relativePath)
+    const sourceDirectory = fileDirectories.get(file.path)
+    if (sourceDirectory === undefined) {
+      throw new SnapshotIntegrityError('snapshot file has no stored source')
+    }
+    const source = containedPath(sourceDirectory, relativePath)
     if (file.type === 'symlink') {
       let linkTarget: string
       try {
@@ -805,10 +1049,34 @@ function collectFilesSource(source: SnapshotFilesSource, out: CollectedSource[])
   }
 }
 
+interface SnapshotBase {
+  readonly key: string
+  readonly manifest: SnapshotManifest
+  readonly manifestSha256: string
+  readonly depth: number
+}
+
+function withBaseLayout(
+  files: readonly SnapshotManifestFile[],
+  stored: readonly string[],
+  base: SnapshotBase | undefined,
+): SnapshotManifest {
+  if (base === undefined) {
+    return Object.freeze({ version: 1 as const, files: Object.freeze([...files]) })
+  }
+  return Object.freeze({
+    version: 1 as const,
+    files: Object.freeze([...files]),
+    base: Object.freeze({ key: base.key, manifestSha256: base.manifestSha256 }),
+    stored: Object.freeze([...stored].sort(compareText)),
+  })
+}
+
 async function buildManifestFromSources(
   sources: readonly SnapshotSource[],
   stagingDir: string,
   signal: AbortSignal,
+  base?: SnapshotBase,
 ): Promise<SnapshotManifest> {
   const collected: CollectedSource[] = []
   for (const source of sources) {
@@ -830,6 +1098,9 @@ async function buildManifestFromSources(
     byPath.set(destination, { ...item, destination })
   }
   const files: SnapshotManifestFile[] = []
+  const stored: string[] = []
+  const baseByPath =
+    base === undefined ? undefined : new Map(base.manifest.files.map((file) => [file.path, file]))
   for (const item of [...byPath.values()].sort((left, right) =>
     compareText(left.destination, right.destination),
   )) {
@@ -854,26 +1125,58 @@ async function buildManifestFromSources(
       if (!isSafeSymlinkTarget(item.destination, target)) {
         throw new SnapshotPathError('snapshot symlink target escapes the snapshot root')
       }
+      const bytes = Buffer.from(target, 'utf8')
+      const entry = Object.freeze({
+        path: item.destination,
+        size: bytes.length,
+        sha256: sha256Hex(bytes),
+        mode: '120000' as const,
+        type: 'symlink' as const,
+      })
+      files.push(entry)
+      const inherited = baseByPath?.get(item.destination)
+      if (
+        baseByPath !== undefined &&
+        inherited !== undefined &&
+        manifestFilesEqual(inherited, entry)
+      ) {
+        continue
+      }
       await mkdir(dirname(destination), { recursive: true })
       await symlink(target, destination, process.platform === 'win32' ? 'file' : undefined)
-      const bytes = Buffer.from(target, 'utf8')
-      files.push(
-        Object.freeze({
-          path: item.destination,
-          size: bytes.length,
-          sha256: sha256Hex(bytes),
-          mode: '120000' as const,
-          type: 'symlink' as const,
-        }),
-      )
+      stored.push(item.destination)
       continue
     }
     if (!info.isFile()) {
       throw new SnapshotPathError('snapshot source contains an unsupported entry type')
     }
+    const mode = item.mode ?? fileModeFromStat(info.mode)
+    if (baseByPath !== undefined) {
+      // Hash first so unchanged files are inherited without being written into
+      // this snapshot directory; only changed/new additions are copied.
+      const hashed = await hashFileStream(item.source, signal)
+      let entry: SnapshotManifestFile = Object.freeze({
+        path: item.destination,
+        size: hashed.size,
+        sha256: hashed.sha256,
+        mode,
+        type: 'file' as const,
+      })
+      files.push(entry)
+      const inherited = baseByPath.get(item.destination)
+      if (inherited !== undefined && manifestFilesEqual(inherited, entry)) continue
+      await mkdir(dirname(destination), { recursive: true })
+      const copied = await copyFileStreaming(item.source, destination, signal)
+      if (copied.size !== entry.size || copied.sha256 !== entry.sha256) {
+        entry = Object.freeze({ ...entry, size: copied.size, sha256: copied.sha256 })
+        files[files.length - 1] = entry
+      }
+      await chmod(destination, gitModeToFsMode(mode))
+      stored.push(item.destination)
+      continue
+    }
     await mkdir(dirname(destination), { recursive: true })
     const copied = await copyFileStreaming(item.source, destination, signal)
-    const mode = item.mode ?? fileModeFromStat(info.mode)
     await chmod(destination, gitModeToFsMode(mode))
     files.push(
       Object.freeze({
@@ -885,7 +1188,7 @@ async function buildManifestFromSources(
       }),
     )
   }
-  return Object.freeze({ version: 1 as const, files: Object.freeze(files) })
+  return withBaseLayout(files, stored, base)
 }
 
 async function buildManifestFromPublish(
@@ -893,6 +1196,7 @@ async function buildManifestFromPublish(
   sourceDirectory: string,
   stagingDir: string,
   signal: AbortSignal,
+  base?: SnapshotBase,
 ): Promise<SnapshotManifest> {
   const manifest = validateManifest(inputManifest)
   const sourceRoot = resolve(requireText(sourceDirectory, 'snapshot sourceDirectory'))
@@ -900,10 +1204,23 @@ async function buildManifestFromPublish(
     throw new SnapshotPathError('snapshot sourceDirectory does not exist')
   })
   const files: SnapshotManifestFile[] = []
+  const stored: string[] = []
+  const baseByPath =
+    base === undefined ? undefined : new Map(base.manifest.files.map((file) => [file.path, file]))
   for (const file of [...manifest.files].sort((left, right) =>
     compareText(left.path, right.path),
   )) {
     throwIfAborted(signal)
+    const entry = Object.freeze({ ...file })
+    files.push(entry)
+    const inherited = baseByPath?.get(file.path)
+    if (
+      baseByPath !== undefined &&
+      inherited !== undefined &&
+      manifestFilesEqual(inherited, entry)
+    ) {
+      continue
+    }
     const source = containedPath(sourceRoot, file.path)
     let info: Stats
     try {
@@ -945,9 +1262,9 @@ async function buildManifestFromPublish(
       }
       await chmod(destination, gitModeToFsMode(file.mode))
     }
-    files.push(Object.freeze({ ...file }))
+    stored.push(file.path)
   }
-  return Object.freeze({ version: 1 as const, files: Object.freeze(files) })
+  return withBaseLayout(files, stored, base)
 }
 
 interface Consumer {
@@ -1009,6 +1326,9 @@ interface SnapshotCounters {
   cancels: number
   stale: number
   evictions: number
+  sharedBases: number
+  filesCopied: number
+  filesInherited: number
 }
 
 export class SnapshotCache {
@@ -1018,6 +1338,8 @@ export class SnapshotCache {
   readonly leasesDir: string
   private readonly entries = new Map<string, CacheEntry>()
   private readonly pendingCleanup = new Map<string, Promise<void>>()
+  private readonly latestByScope = new Map<string, { key: string; createdAt: number }>()
+  private latestScanned = false
   private readonly counters: SnapshotCounters = {
     builds: 0,
     hits: 0,
@@ -1025,6 +1347,9 @@ export class SnapshotCache {
     cancels: 0,
     stale: 0,
     evictions: 0,
+    sharedBases: 0,
+    filesCopied: 0,
+    filesInherited: 0,
   }
 
   constructor(options: string | SnapshotCacheOptions) {
@@ -1189,18 +1514,61 @@ export class SnapshotCache {
   async evict(target: string | ImmutableSnapshot): Promise<void> {
     const key = typeof target === 'string' ? target : target.key
     if (!SHA256_RE.test(key)) throw new SnapshotPathError('snapshot key is not a valid hash')
-    const entry = this.entries.get(key)
-    if (entry?.kind === 'building') {
-      throw new SnapshotBusyError('cannot evict a snapshot while it is being prepared')
+    const keys = await this.evictKeysOf(key)
+    for (const candidate of keys) {
+      const entry = this.entries.get(candidate)
+      if (entry?.kind === 'building') {
+        throw new SnapshotBusyError('cannot evict a snapshot while it is being prepared')
+      }
+      if (entry !== undefined && entry.refCount > 0) {
+        throw new SnapshotBusyError('cannot evict a snapshot with active consumers')
+      }
     }
-    if (entry !== undefined && entry.refCount > 0) {
-      throw new SnapshotBusyError('cannot evict a snapshot with active consumers')
+    const removed = new Set(keys)
+    for (const candidate of keys) {
+      await this.waitForCleanup(candidate)
+      await rm(join(this.snapshotsDir, candidate), { recursive: true, force: true })
+      await rm(join(this.leasesDir, candidate), { recursive: true, force: true })
+      const entry = this.entries.get(candidate)
+      if (entry !== undefined) this.entries.delete(candidate)
+      this.counters.evictions += 1
     }
-    await this.waitForCleanup(key)
-    await rm(join(this.snapshotsDir, key), { recursive: true, force: true })
-    await rm(join(this.leasesDir, key), { recursive: true, force: true })
-    if (entry !== undefined && this.entries.get(key) === entry) this.entries.delete(key)
-    this.counters.evictions += 1
+    for (const [scopeKey, latest] of [...this.latestByScope.entries()]) {
+      if (removed.has(latest.key)) this.latestByScope.delete(scopeKey)
+    }
+  }
+
+  /** A target plus every snapshot whose base chain descends from it. */
+  private async evictKeysOf(key: string): Promise<string[]> {
+    const keys = new Set<string>([key])
+    let directories: Dirent<string>[] = []
+    try {
+      directories = await readdir(this.snapshotsDir, { withFileTypes: true })
+    } catch {
+      directories = []
+    }
+    const manifests = new Map<string, SnapshotManifest>()
+    for (const entry of directories) {
+      if (!entry.isDirectory() || !SHA256_RE.test(entry.name)) continue
+      try {
+        const stored = await readStoredSnapshot(join(this.snapshotsDir, entry.name), entry.name)
+        manifests.set(entry.name, stored.manifest)
+      } catch {
+        // An unreadable sibling cannot prove a dependency; evict the target only.
+      }
+    }
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const [candidate, manifest] of manifests) {
+        if (keys.has(candidate)) continue
+        if (manifest.base !== undefined && keys.has(manifest.base.key)) {
+          keys.add(candidate)
+          changed = true
+        }
+      }
+    }
+    return [...keys]
   }
 
   private async oneShot(
@@ -1236,8 +1604,11 @@ export class SnapshotCache {
         if (!existing.isDirectory()) {
           throw new SnapshotIntegrityError('cached snapshot path is not a directory')
         }
-        const stored = await readStoredManifest(finalDir, key)
+        const stored = await readStoredSnapshot(finalDir, key)
         await verifyManifest(finalDir, stored.manifest)
+        if (stored.metadata.identity !== undefined) {
+          this.recordLatest(stored.metadata.identity, key, stored.metadata.createdAt ?? 0)
+        }
         entry.kind = 'ready'
         entry.snapshot = Object.freeze({
           key,
@@ -1384,6 +1755,87 @@ export class SnapshotCache {
     }
   }
 
+  private scopeKeyOf(identity: SnapshotIdentityMetadata): string {
+    return JSON.stringify([
+      identity.repositoryIdentity,
+      identity.worktreeIdentity,
+      identity.reviewScope,
+      identity.snapshotFormatVersion,
+    ])
+  }
+
+  private recordLatest(identity: SnapshotIdentityMetadata, key: string, createdAt: number): void {
+    const scopeKey = this.scopeKeyOf(identity)
+    const existing = this.latestByScope.get(scopeKey)
+    if (existing === undefined || createdAt >= existing.createdAt) {
+      this.latestByScope.set(scopeKey, { key, createdAt })
+    }
+  }
+
+  private forgetLatest(scopeKey: string, key: string): void {
+    const latest = this.latestByScope.get(scopeKey)
+    if (latest?.key === key) this.latestByScope.delete(scopeKey)
+  }
+
+  private async ensureLatestScanned(): Promise<void> {
+    if (this.latestScanned) return
+    this.latestScanned = true
+    let directories: Dirent<string>[] = []
+    try {
+      directories = await readdir(this.snapshotsDir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of directories) {
+      if (!entry.isDirectory() || !SHA256_RE.test(entry.name)) continue
+      try {
+        const stored = await readStoredSnapshot(join(this.snapshotsDir, entry.name), entry.name)
+        if (stored.metadata.identity === undefined) continue
+        this.recordLatest(stored.metadata.identity, entry.name, stored.metadata.createdAt ?? 0)
+      } catch {
+        // A damaged legacy entry is skipped; the next build stays self-contained.
+      }
+    }
+  }
+
+  /** Reuse the latest verified same-scope snapshot as an immutable base. */
+  private async findBase(
+    identity: SnapshotIdentityMetadata,
+    key: string,
+    signal: AbortSignal,
+  ): Promise<SnapshotBase | undefined> {
+    await this.ensureLatestScanned()
+    throwIfAborted(signal)
+    const scopeKey = this.scopeKeyOf(identity)
+    const candidate = this.latestByScope.get(scopeKey)
+    if (candidate === undefined || candidate.key === key) return undefined
+    const baseDir = join(this.snapshotsDir, candidate.key)
+    try {
+      const stored = await readStoredSnapshot(baseDir, candidate.key)
+      if (
+        stored.metadata.identity === undefined ||
+        this.scopeKeyOf(stored.metadata.identity) !== scopeKey
+      ) {
+        this.forgetLatest(scopeKey, candidate.key)
+        return undefined
+      }
+      const depth = stored.metadata.depth ?? 1
+      if (depth >= MAX_SNAPSHOT_CHAIN_DEPTH) return undefined
+      await verifyManifest(baseDir, stored.manifest)
+      throwIfAborted(signal)
+      return {
+        key: candidate.key,
+        manifest: stored.manifest,
+        manifestSha256: snapshotManifestSha256(stored.manifest),
+        depth,
+      }
+    } catch {
+      if (signal.aborted) throw abortReason(signal)
+      this.forgetLatest(scopeKey, candidate.key)
+      return undefined
+    }
+  }
+
   private async buildSnapshot(
     key: string,
     scopeIdentity: string,
@@ -1398,27 +1850,41 @@ export class SnapshotCache {
     await mkdir(this.stagingDir, { recursive: true })
     const staging = await mkdtemp(join(this.stagingDir, `${key.slice(0, 12)}-`))
     const finalDir = join(this.snapshotsDir, key)
+    const identity: SnapshotIdentityMetadata = {
+      repositoryIdentity: input.repositoryIdentity,
+      worktreeIdentity: input.worktreeIdentity,
+      reviewScope: scopeIdentity,
+      snapshotFormatVersion: input.snapshotFormatVersion,
+    }
+    const createdAt = Date.now()
     let publishedHere = false
     try {
       throwIfAborted(signal)
+      const base = await this.findBase(identity, key, signal)
       let manifest: SnapshotManifest
       if (input.sources !== undefined) {
-        manifest = await buildManifestFromSources(input.sources, staging, signal)
+        manifest = await buildManifestFromSources(input.sources, staging, signal, base)
       } else if (input.manifest !== undefined && input.sourceDirectory !== undefined) {
         manifest = await buildManifestFromPublish(
           input.manifest,
           input.sourceDirectory,
           staging,
           signal,
+          base,
         )
       } else {
         throw new SnapshotPathError(
           'snapshot input requires sources or manifest and sourceDirectory',
         )
       }
+      const copied = manifest.stored?.length ?? manifest.files.length
+      if (manifest.base !== undefined) this.counters.sharedBases += 1
+      this.counters.filesCopied += copied
+      this.counters.filesInherited += manifest.files.length - copied
       throwIfAborted(signal)
-      await writeStoredManifest(staging, key, manifest)
-      await verifyManifest(staging, manifest)
+      const depth = base === undefined ? 1 : base.depth + 1
+      await writeStoredManifest(staging, key, manifest, { identity, createdAt, depth })
+      await verifyStagedManifest(staging, manifest, this.snapshotsDir)
       await verifyGeneration(input, key, captured, signal)
       throwIfAborted(signal)
       let existing: Stats | undefined
@@ -1431,8 +1897,11 @@ export class SnapshotCache {
         if (!existing.isDirectory()) {
           throw new SnapshotIntegrityError('cached snapshot path is not a directory')
         }
-        const stored = await readStoredManifest(finalDir, key)
+        const stored = await readStoredSnapshot(finalDir, key)
         await verifyManifest(finalDir, stored.manifest)
+        if (stored.metadata.identity !== undefined) {
+          this.recordLatest(stored.metadata.identity, key, stored.metadata.createdAt ?? 0)
+        }
         return Object.freeze({
           key,
           scopeIdentity,
@@ -1444,6 +1913,7 @@ export class SnapshotCache {
       throwIfAborted(signal)
       await rename(staging, finalDir)
       publishedHere = true
+      this.recordLatest(identity, key, createdAt)
       throwIfAborted(signal)
       return Object.freeze({
         key,

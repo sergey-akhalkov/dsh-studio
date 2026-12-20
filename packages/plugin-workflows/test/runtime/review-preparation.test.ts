@@ -228,7 +228,8 @@ describe('WorktreeIndex', () => {
     fsReads.paths.length = 0
     const digestBefore = index.canonicalDigest()
     await index.refresh()
-    expect(calls.filter((args) => args[0] === 'status')).toHaveLength(1)
+    expect(calls.filter((args) => args[0] === 'status')).toHaveLength(0)
+    expect(calls.filter((args) => args[0] === 'ls-files')).toHaveLength(0)
     expect(calls.filter((args) => args[0] === 'rev-parse' && args[1] === 'HEAD')).toHaveLength(1)
     expect(index.canonicalDigest()).toBe(digestBefore)
     expect(
@@ -288,6 +289,60 @@ describe('WorktreeIndex', () => {
 
     index.invalidate([join(dir, 'dirty.txt')])
     expect(index.generation).toBe(generation + 2)
+  })
+
+  it('detects same-size/mtime-preserving edits to clean tracked and dirty files without trusted stat proof', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, 'clean.txt'), 'aaaa')
+    await writeFile(join(dir, 'dirty.txt'), 'base\n')
+    git(dir, ['add', '.'])
+    git(dir, ['commit', '-q', '-m', 'base'])
+    await writeFile(join(dir, 'dirty.txt'), 'bbbb')
+    const fixedTime = new Date(2020, 0, 1, 0, 0, 0, 0)
+    await utimes(join(dir, 'clean.txt'), fixedTime, fixedTime)
+    await utimes(join(dir, 'dirty.txt'), fixedTime, fixedTime)
+
+    const index = new WorktreeIndex(dir)
+    await index.refresh()
+    expect(index.trackedEntries.get('clean.txt')?.digest).toMatch(/^git-blob:/u)
+    expect(index.dirtyEntries.get('dirty.txt')?.sha256).toBe(sha256('bbbb'))
+    const before = index.canonicalDigest()
+
+    // A clean tracked edit preserving size and mtime still changes ctime; the
+    // stat hint only schedules a Git recheck, and Git identity remains authoritative.
+    await writeFile(join(dir, 'clean.txt'), 'cccc')
+    await utimes(join(dir, 'clean.txt'), fixedTime, fixedTime)
+    await index.refresh()
+    expect(index.dirtyEntries.get('clean.txt')?.sha256).toBe(sha256('cccc'))
+    expect(index.canonicalDigest()).not.toBe(before)
+
+    const afterClean = index.canonicalDigest()
+    await writeFile(join(dir, 'dirty.txt'), 'dddd')
+    await utimes(join(dir, 'dirty.txt'), fixedTime, fixedTime)
+    await index.refresh()
+    expect(index.dirtyEntries.get('dirty.txt')?.sha256).toBe(sha256('dddd'))
+    expect(index.canonicalDigest()).not.toBe(afterClean)
+  })
+
+  it('detects new files in hidden non-ignored directories and ignores git-ignored ones on warm refresh', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), 'build/\n.dsh/\n')
+    await writeFile(join(dir, 'tracked.txt'), 'tracked\n')
+    await mkdir(join(dir, '.hidden', 'empty'), { recursive: true })
+    await mkdir(join(dir, 'build'), { recursive: true })
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+
+    const index = new WorktreeIndex(dir)
+    await index.refresh()
+    const before = index.canonicalDigest()
+    await writeFile(join(dir, 'build', 'out.txt'), 'ignored\n')
+    await index.refresh()
+    expect(index.canonicalDigest()).toBe(before)
+    await writeFile(join(dir, '.hidden', 'empty', 'note.txt'), 'hidden\n')
+    await index.refresh()
+    expect(index.untrackedEntries.get('.hidden/empty/note.txt')?.sha256).toBe(sha256('hidden\n'))
+    expect(index.canonicalDigest()).not.toBe(before)
   })
 
   it('marks completeness false when Git fails or the index is uncertain', async () => {
@@ -811,6 +866,175 @@ describe('SnapshotCache', () => {
       cache.materializeWritable(snapshot, join(snapshot.directory, 'reviewer')),
     ).rejects.toThrow(SnapshotPathError)
   })
+
+  it('shares a base manifest, copies only changed additions and rejects tampering along the chain', async () => {
+    const cacheDir = await tempDir('wf-review-cache-')
+    const cache = new SnapshotCache(cacheDir)
+    const src = await sourceFiles({
+      'src/a.txt': 'alpha\n',
+      'src/b.txt': 'beta\n',
+      'bin/run.sh': '#!/bin/sh\n',
+    })
+    const baseInput = keyInput({ reviewScope: 'task:shared-base' })
+    const base = await cache.create({
+      ...baseInput,
+      sources: [{ directory: src }],
+      generation: 1,
+    })
+    expect(base.manifest.base).toBeUndefined()
+    expect(cache.stats).toMatchObject({
+      builds: 1,
+      sharedBases: 0,
+      filesCopied: 3,
+      filesInherited: 0,
+    })
+
+    const changed = await sourceFiles({
+      'src/a.txt': 'alpha-2\n',
+      'src/b.txt': 'beta\n',
+      'src/c.txt': 'gamma\n',
+      'bin/run.sh': '#!/bin/sh\n',
+    })
+    const childInput = keyInput({
+      reviewScope: 'task:shared-base',
+      verifiedInputsDigest: 'e'.repeat(64),
+      changeDigest: 'f'.repeat(64),
+    })
+    const child = await cache.create({
+      ...childInput,
+      sources: [{ directory: changed }],
+      generation: 2,
+    })
+    expect(child.manifest.base?.key).toBe(base.key)
+    expect(child.manifest.stored).toEqual(['src/a.txt', 'src/c.txt'])
+    expect(child.manifest.files.map((file) => file.path)).toEqual([
+      'bin/run.sh',
+      'src/a.txt',
+      'src/b.txt',
+      'src/c.txt',
+    ])
+    // The child directory physically stores only the diff; unchanged files live in the base.
+    expect(existsSync(join(child.directory, 'src', 'a.txt'))).toBe(true)
+    expect(existsSync(join(child.directory, 'src', 'c.txt'))).toBe(true)
+    expect(existsSync(join(child.directory, 'src', 'b.txt'))).toBe(false)
+    expect(existsSync(join(child.directory, 'bin', 'run.sh'))).toBe(false)
+    expect(existsSync(join(base.directory, 'src', 'c.txt'))).toBe(false)
+    expect(cache.stats).toMatchObject({
+      builds: 2,
+      sharedBases: 1,
+      filesCopied: 5,
+      filesInherited: 2,
+    })
+    expect(await cache.verifyManifest(child.directory)).toEqual(child.manifest)
+
+    const dest = await tempDir('wf-review-shared-dest-')
+    await cache.materializeWritable(child, dest)
+    expect(await readFile(join(dest, 'src', 'a.txt'), 'utf8')).toBe('alpha-2\n')
+    expect(await readFile(join(dest, 'src', 'b.txt'), 'utf8')).toBe('beta\n')
+    expect(await readFile(join(dest, 'src', 'c.txt'), 'utf8')).toBe('gamma\n')
+    expect(await readFile(join(dest, 'bin', 'run.sh'), 'utf8')).toBe('#!/bin/sh\n')
+    expect((await lstat(join(dest, 'src', 'b.txt'))).nlink).toBe(1)
+    await writeFile(join(dest, 'src', 'b.txt'), 'reviewer edit\n')
+    expect(await readFile(join(base.directory, 'src', 'b.txt'), 'utf8')).toBe('beta\n')
+    expect(await readFile(join(child.directory, 'src', 'a.txt'), 'utf8')).toBe('alpha-2\n')
+    await expect(cache.verifyManifest(child.directory, child.manifest)).resolves.toEqual(
+      child.manifest,
+    )
+    await expect(
+      cache.materializeWritable(child, join(base.directory, 'reviewer')),
+    ).rejects.toThrow(SnapshotPathError)
+
+    // A restarted cache verifies the whole parent chain before serving the child hit.
+    const restarted = new SnapshotCache(cacheDir)
+    const lease = await restarted.open(childInput.reviewScope, {
+      ...childInput,
+      sources: [{ directory: join(changed, 'does-not-exist') }],
+      verify: () => {
+        throw new Error('a shared-base cache hit must not rebuild')
+      },
+    })
+    expect(await lease.ready).toEqual(child)
+    expect(restarted.stats).toMatchObject({ builds: 0, hits: 1 })
+    await lease.release()
+
+    // Tampering the inherited base file or the local addition is rejected.
+    await writeFile(join(base.directory, 'src', 'b.txt'), 'tampered\n')
+    await expect(cache.verifyManifest(child.directory, child.manifest)).rejects.toThrow(
+      SnapshotIntegrityError,
+    )
+    await expect(
+      cache.materializeWritable(child, await tempDir('wf-review-shared-tamper-')),
+    ).rejects.toThrow(SnapshotIntegrityError)
+    await writeFile(join(base.directory, 'src', 'b.txt'), 'beta\n')
+    await writeFile(join(child.directory, 'src', 'c.txt'), 'tampered\n')
+    await expect(cache.verifyManifest(child.directory)).rejects.toThrow(SnapshotIntegrityError)
+    await writeFile(join(child.directory, 'src', 'c.txt'), 'gamma\n')
+    const storedManifestPath = join(child.directory, '.snapshot-manifest.json')
+    const originalManifest = await readFile(storedManifestPath, 'utf8')
+    const parsedManifest = JSON.parse(originalManifest) as {
+      base: { key: string; manifestSha256: string }
+    }
+    parsedManifest.base.manifestSha256 = '0'.repeat(64)
+    await writeFile(storedManifestPath, `${JSON.stringify(parsedManifest)}\n`)
+    await expect(cache.verifyManifest(child.directory)).rejects.toThrow(SnapshotIntegrityError)
+    await writeFile(storedManifestPath, originalManifest)
+
+    // Evicting a base cascades to snapshots whose manifest depends on it.
+    await restarted.evict(base.key)
+    expect(existsSync(base.directory)).toBe(false)
+    expect(existsSync(child.directory)).toBe(false)
+  })
+
+  it('publishes a manifest diff against a shared base without reading inherited sources', async () => {
+    const cacheDir = await tempDir('wf-review-cache-')
+    const cache = new SnapshotCache(cacheDir)
+    const src = await sourceFiles({ 'src/a.txt': 'alpha\n', 'src/b.txt': 'beta\n' })
+    const baseInput = keyInput({ reviewScope: 'task:publish-base' })
+    const base = await cache.create({
+      ...baseInput,
+      sources: [{ directory: src }],
+      generation: 1,
+    })
+    const changed = await sourceFiles({ 'src/a.txt': 'alpha-2\n' })
+    const desired: SnapshotManifest = {
+      version: 1,
+      files: [
+        {
+          path: 'src/a.txt',
+          size: 'alpha-2\n'.length,
+          sha256: sha256('alpha-2\n'),
+          mode: '100644',
+          type: 'file',
+        },
+        {
+          path: 'src/b.txt',
+          size: 'beta\n'.length,
+          sha256: sha256('beta\n'),
+          mode: '100644',
+          type: 'file',
+        },
+      ],
+    }
+    const input = keyInput({
+      reviewScope: 'task:publish-base',
+      verifiedInputsDigest: '1'.repeat(64),
+      changeDigest: '2'.repeat(64),
+    })
+    const published = await cache.publish({
+      ...input,
+      manifest: desired,
+      sourceDirectory: changed,
+      generation: 2,
+    })
+    expect(published.manifest.base?.key).toBe(base.key)
+    expect(published.manifest.stored).toEqual(['src/a.txt'])
+    expect(existsSync(join(published.directory, 'src', 'b.txt'))).toBe(false)
+    const dest = await tempDir('wf-review-publish-dest-')
+    await cache.materializeWritable(published, dest)
+    expect(await readFile(join(dest, 'src', 'a.txt'), 'utf8')).toBe('alpha-2\n')
+    expect(await readFile(join(dest, 'src', 'b.txt'), 'utf8')).toBe('beta\n')
+    expect(cache.stats).toMatchObject({ sharedBases: 1, filesCopied: 3, filesInherited: 1 })
+  })
 })
 
 async function reviewPreparationRepository(): Promise<{
@@ -922,6 +1146,64 @@ describe('review snapshot cache integration', () => {
     for (const key of ['review-warm-cold', 'review-warm-hot', 'review-warm-restart']) {
       await discardReviewSnapshot(dir, key, defaultGit)
     }
+  })
+
+  it('reuses a shared base for a changed change artifact and keeps review copies independent', async () => {
+    const { dir, changeDir } = await reviewPreparationRepository()
+    const signal = new AbortController().signal
+    const first = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'review-shared-a',
+      defaultGit,
+      signal,
+    )
+    if (first === undefined) throw new Error('expected the base review snapshot')
+    await writeFile(join(changeDir, 'design.md'), '# Design v2\n')
+    const second = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'review-shared-b',
+      defaultGit,
+      signal,
+    )
+    if (second === undefined) throw new Error('expected the shared-base review snapshot')
+    expect(reviewSnapshotCacheStats(dir)).toMatchObject({ builds: 2, sharedBases: 1 })
+    expect(await readFile(join(first.changeDir, 'design.md'), 'utf8')).toBe('# Design\n')
+    expect(await readFile(join(second.changeDir, 'design.md'), 'utf8')).toBe('# Design v2\n')
+    expect(await readFile(join(second.changeDir, 'tasks.md'), 'utf8')).toBe('- [x] 1.1 Task\n')
+    expect(await readFile(join(second.changeDir, 'assets', 'diagram.txt'), 'utf8')).toBe(
+      'diagram\n',
+    )
+    await writeFile(join(second.changeDir, 'tasks.md'), 'reviewer-b edit\n')
+    expect(await readFile(join(first.changeDir, 'tasks.md'), 'utf8')).toBe('- [x] 1.1 Task\n')
+    expect((await lstat(join(second.changeDir, 'tasks.md'))).nlink).toBe(1)
+
+    const snapshotsDir = join(dir, SNAPSHOT_CACHE_DIR, 'snapshots')
+    const keys = await readdir(snapshotsDir)
+    expect(keys).toHaveLength(2)
+    let childKey: string | undefined
+    let baseKey: string | undefined
+    for (const key of keys) {
+      const stored = JSON.parse(
+        await readFile(join(snapshotsDir, key, '.snapshot-manifest.json'), 'utf8'),
+      ) as { base?: { key: string }; stored?: string[] }
+      if (stored.base !== undefined) {
+        childKey = key
+        baseKey = stored.base.key
+        expect(stored.stored).toEqual(['design.md'])
+      }
+    }
+    expect(childKey).toBeDefined()
+    expect(baseKey).toBeDefined()
+    const childEntries = await readdir(join(snapshotsDir, childKey as string), {
+      recursive: true,
+    })
+    expect(childEntries.some((path) => path.includes('design.md'))).toBe(true)
+    expect(childEntries.some((path) => path.includes('tasks.md'))).toBe(false)
+
+    await discardReviewSnapshot(dir, 'review-shared-a', defaultGit)
+    await discardReviewSnapshot(dir, 'review-shared-b', defaultGit)
   })
 
   it('rejects a tampered cache entry and rebuilds it from live inputs', async () => {
@@ -1051,6 +1333,86 @@ describe('WorktreeIndex review preparation helper', () => {
     expect(fsReads.paths.some((path) => path.endsWith('dirty.ts'))).toBe(true)
     expect(fsReads.paths.some((path) => path.endsWith('untracked.txt'))).toBe(true)
     expect(fsReads.paths.some((path) => path.endsWith('clean.ts'))).toBe(false)
+  })
+
+  it('reads only dirty/untracked entries and never rehashes clean tracked inputs', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n.tmp/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    for (let index = 0; index < 24; index += 1) {
+      await writeFile(
+        join(dir, 'src', `clean-${String(index)}.ts`),
+        `export const c${String(index)} = 1\n`,
+      )
+    }
+    await writeFile(join(dir, 'dirty.txt'), 'base\n')
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+    const dirtyPath = join(dir, 'dirty.txt')
+    await writeFile(dirtyPath, 'changed-1\n')
+
+    clearPreparedReviewInputs()
+    fsReads.paths.length = 0
+    const cold = await prepareReviewInputs(dir, defaultGit)
+    expect(cold.completeness).toBe(true)
+    expect(cold.index.trackedEntries.get('src/clean-0.ts')?.digest).toMatch(/^git-blob:/u)
+    expect(cold.index.dirtyEntries.get('dirty.txt')?.sha256).toBe(sha256('changed-1\n'))
+    expect(fsReads.paths.filter((path) => path.startsWith(dir))).toEqual([dirtyPath])
+
+    fsReads.paths.length = 0
+    const warm = await prepareReviewInputs(dir, defaultGit)
+    expect(warm.verifiedInputsDigest).toBe(cold.verifiedInputsDigest)
+    expect(fsReads.paths).toEqual([])
+
+    await writeFile(dirtyPath, 'changed-2\n')
+    invalidatePreparedReviewInputs(dir, ['dirty.txt'])
+    fsReads.paths.length = 0
+    const updated = await prepareReviewInputs(dir, defaultGit)
+    expect(updated.verifiedInputsDigest).not.toBe(cold.verifiedInputsDigest)
+    expect(fsReads.paths.filter((path) => path.startsWith(dir))).toEqual([dirtyPath])
+    expect(fsReads.paths.some((path) => path.includes('clean-'))).toBe(false)
+  })
+
+  it('reuses Git identity on warm snapshot preparation without repeated status/ls-files walks', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n.tmp/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await mkdir(join(dir, 'openspec', 'changes', 'one'), { recursive: true })
+    await writeFile(join(dir, 'openspec', 'changes', 'one', 'tasks.md'), '- [ ] 1.1 Task\n')
+    for (let index = 0; index < 20; index += 1) {
+      await writeFile(
+        join(dir, 'src', `clean-${String(index)}.ts`),
+        `export const c${String(index)} = 1\n`,
+      )
+    }
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+
+    const calls: string[][] = []
+    const runner: GitRunner = (args, cwd, signal, env, stdin) => {
+      calls.push([...args])
+      return defaultGit(args, cwd, signal, env, stdin)
+    }
+    clearPreparedReviewInputs()
+    const cold = await prepareReviewInputs(dir, runner)
+    expect(cold.completeness).toBe(true)
+    expect(calls.some((args) => args[0] === 'status')).toBe(true)
+    expect(calls.some((args) => args[0] === 'ls-files')).toBe(true)
+
+    calls.length = 0
+    fsReads.paths.length = 0
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const warm = await prepareReviewInputs(dir, runner)
+      expect(warm.verifiedInputsDigest).toBe(cold.verifiedInputsDigest)
+    }
+    expect(calls.some((args) => args[0] === 'status')).toBe(false)
+    expect(calls.some((args) => args[0] === 'ls-files')).toBe(false)
+    expect(fsReads.paths).toEqual([])
+
+    calls.length = 0
+    await prepareReviewInputs(dir, runner, { full: true })
+    expect(calls.some((args) => args[0] === 'status')).toBe(true)
+    expect(calls.some((args) => args[0] === 'ls-files')).toBe(true)
   })
 
   it('keeps canonical worktreeDigest compatibility across mixed review inputs', async () => {

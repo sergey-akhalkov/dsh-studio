@@ -207,6 +207,119 @@ describe('worktree digest incremental cache', () => {
     expect(await worktreeDigest(dir, defaultGit)).toBeUndefined()
   })
 
+  it('tracks hidden non-ignored directories and ignores git-ignored directories on warm calls', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), 'build/\n.dsh/\n')
+    await writeFile(join(dir, 'tracked.txt'), 'tracked\n')
+    await mkdir(join(dir, '.hidden', 'nested'), { recursive: true })
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+    const base = await worktreeDigest(dir, defaultGit)
+    expect(base).toBe(await legacyWorktreeDigest(dir, dir))
+
+    await mkdir(join(dir, 'build'), { recursive: true })
+    await writeFile(join(dir, 'build', 'out.txt'), 'ignored build output\n')
+    await mkdir(join(dir, '.dsh', 'workflows'), { recursive: true })
+    await writeFile(join(dir, '.dsh', 'workflows', 'state.txt'), 'engine state\n')
+    expect(await worktreeDigest(dir, defaultGit)).toBe(base)
+    expect(await worktreeDigest(dir, defaultGit)).toBe(await legacyWorktreeDigest(dir, dir))
+
+    await writeFile(join(dir, '.hidden', 'nested', 'note.txt'), 'hidden\n')
+    const hidden = await worktreeDigest(dir, defaultGit)
+    expect(hidden).not.toBe(base)
+    expect(hidden).toBe(await legacyWorktreeDigest(dir, dir))
+    await writeFile(join(dir, 'build', 'out.txt'), 'ignored build changed\n')
+    expect(await worktreeDigest(dir, defaultGit)).toBe(hidden)
+  })
+
+  it('uses Git identity for clean tracked files and rehashes only the changed file', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    for (let index = 0; index < 30; index += 1) {
+      await writeFile(
+        join(dir, 'src', `clean-${String(index)}.ts`),
+        `export const clean${String(index)} = "${'x'.repeat(2048)}"\n`,
+      )
+    }
+    await writeFile(join(dir, 'big-clean.bin'), Buffer.alloc(2 * 1024 * 1024, 97))
+    await writeFile(join(dir, 'dirty.txt'), 'base\n')
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+    const dirtyPath = join(dir, 'dirty.txt')
+    await writeFile(dirtyPath, 'change-1\n')
+
+    clearWorktreeDigestCache()
+    resetWorktreeDigestMetrics()
+    const counter = countingRunner()
+    const before = worktreeDigestMetrics()
+    const digest = await worktreeDigest(dir, counter.runGit)
+    expect(digest).toBe(await legacyWorktreeDigest(dir, dir))
+    const cold = metricDelta(before, worktreeDigestMetrics())
+    expect(cold.statusCalls).toBe(1)
+    expect(cold.filesScanned).toBe(1)
+    expect(cold.bytesHashed).toBe(0)
+
+    const warmBefore = worktreeDigestMetrics()
+    expect(await worktreeDigest(dir, counter.runGit)).toBe(digest)
+    const warm = metricDelta(warmBefore, worktreeDigestMetrics())
+    expect(warm.statusCalls).toBe(0)
+    expect(warm.filesScanned).toBe(0)
+    expect(warm.filesVerified).toBe(1)
+    expect(warm.bytesVerified).toBe('change-1\n'.length)
+
+    const fixedTime = new Date(2020, 0, 1, 0, 0, 0, 0)
+    await utimes(dirtyPath, fixedTime, fixedTime)
+    await writeFile(dirtyPath, 'change-2\n')
+    await utimes(dirtyPath, fixedTime, fixedTime)
+    const editBefore = worktreeDigestMetrics()
+    const edited = await worktreeDigest(dir, counter.runGit)
+    expect(edited).not.toBe(digest)
+    expect(edited).toBe(await legacyWorktreeDigest(dir, dir))
+    const edit = metricDelta(editBefore, worktreeDigestMetrics())
+    expect(edit.statusCalls).toBe(1)
+    expect(edit.filesScanned).toBe(1)
+    expect(edit.bytesHashed).toBe(0)
+  })
+
+  it('detects a clean tracked edit by stat hint and rehashes only that changed file', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    for (let index = 0; index < 20; index += 1) {
+      await writeFile(
+        join(dir, 'src', `clean-${String(index)}.ts`),
+        `export const clean${String(index)} = "${'y'.repeat(2048)}"\n`,
+      )
+    }
+    await writeFile(join(dir, 'big-clean.bin'), Buffer.alloc(2 * 1024 * 1024, 98))
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+    const clean = await worktreeDigest(dir, defaultGit)
+    expect(clean).toBe(await legacyWorktreeDigest(dir, dir))
+
+    const cleanPath = join(dir, 'src', 'clean-0.ts')
+    const fixedTime = new Date(2020, 0, 1, 0, 0, 0, 0)
+    const original = await readFile(cleanPath, 'utf8')
+    await utimes(cleanPath, fixedTime, fixedTime)
+    const beforeStat = await stat(cleanPath)
+    await writeFile(cleanPath, original.replace('y', 'z'))
+    await utimes(cleanPath, fixedTime, fixedTime)
+    const afterStat = await stat(cleanPath)
+    expect(afterStat.size).toBe(beforeStat.size)
+    expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs)
+
+    resetWorktreeDigestMetrics()
+    const before = worktreeDigestMetrics()
+    const edited = await worktreeDigest(dir, defaultGit)
+    expect(edited).not.toBe(clean)
+    expect(edited).toBe(await legacyWorktreeDigest(dir, dir))
+    const delta = metricDelta(before, worktreeDigestMetrics())
+    expect(delta.statusCalls).toBe(1)
+    expect(delta.filesScanned).toBe(1)
+    expect(delta.bytesHashed).toBe(0)
+  })
+
   it('reuses verified content and detects size/mtime-preserving edits and new files', async () => {
     const { dir } = await committedRepository()
     const untracked = join(dir, 'src', 'untracked.txt')

@@ -45,6 +45,32 @@ function runnerIdOf(runGit: GitRunner): number {
 
 const reviewInputIndexes = new Map<string, WorktreeIndex>()
 
+/** Default period for full background reconciliation of tracked worktrees. */
+export const WORKTREE_RECONCILIATION_INTERVAL_MS = 60_000
+
+export interface WorktreeReconciliationOptions {
+  readonly intervalMs?: number
+  readonly signal?: AbortSignal
+  readonly onError?: (error: unknown) => void
+}
+
+interface ReconciliationSubscriber {
+  readonly onError?: (error: unknown) => void
+  readonly signal?: AbortSignal
+}
+
+interface ReconciliationEntry {
+  readonly timer: NodeJS.Timeout
+  readonly controller: AbortController
+  readonly worktree: string
+  readonly runGit: GitRunner
+  readonly subscribers: Set<ReconciliationSubscriber>
+  running: boolean
+  stopped: boolean
+}
+
+const reconciliationEntries = new Map<string, ReconciliationEntry>()
+
 function indexKey(worktree: string, runGit: GitRunner): string {
   return `${worktree}\u0000${String(runnerIdOf(runGit))}`
 }
@@ -132,6 +158,84 @@ export function clearPreparedReviewInputs(worktree?: string): void {
   for (const [key, index] of [...reviewInputIndexes.entries()]) {
     if (index.root === root) reviewInputIndexes.delete(key)
   }
+}
+
+/**
+ * Background periodic full reconciliation: re-reads dirty/untracked inputs and
+ * re-runs the Git status walk even without a watcher/tool invalidation signal.
+ * Consumers sharing the same worktree/runner/period share one timer. Returns an
+ * idempotent stop function; the last stop aborts an in-flight refresh.
+ */
+export function startWorktreeReconciliation(
+  worktree: string,
+  runGit: GitRunner = defaultGit,
+  options: WorktreeReconciliationOptions = {},
+): () => void {
+  const root = resolve(worktree)
+  const intervalMs = options.intervalMs ?? WORKTREE_RECONCILIATION_INTERVAL_MS
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+    throw new RangeError('worktree reconciliation interval must be a positive finite number')
+  }
+  const key = `${indexKey(root, runGit)}\u0000${String(intervalMs)}`
+  const existing = reconciliationEntries.get(key)
+  const entry: ReconciliationEntry =
+    existing ??
+    (() => {
+      const controller = new AbortController()
+      const created: ReconciliationEntry = {
+        controller,
+        worktree: root,
+        runGit,
+        subscribers: new Set(),
+        running: false,
+        stopped: false,
+        timer: setInterval(() => {
+          if (created.running || created.stopped) return
+          created.running = true
+          void prepareReviewInputs(root, runGit, {
+            full: true,
+            signal: controller.signal,
+          })
+            .catch((error: unknown) => {
+              if (created.stopped || controller.signal.aborted) return
+              for (const subscriber of [...created.subscribers]) subscriber.onError?.(error)
+            })
+            .finally(() => {
+              created.running = false
+            })
+        }, intervalMs),
+      }
+      created.timer.unref?.()
+      reconciliationEntries.set(key, created)
+      return created
+    })()
+  const subscriber: ReconciliationSubscriber = {
+    ...(options.onError === undefined ? {} : { onError: options.onError }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  }
+  entry.subscribers.add(subscriber)
+  let released = false
+  const stop = (): void => {
+    if (released) return
+    released = true
+    subscriber.signal?.removeEventListener('abort', stop)
+    const current = reconciliationEntries.get(key)
+    if (current !== entry) return
+    current.subscribers.delete(subscriber)
+    if (current.subscribers.size > 0) return
+    current.stopped = true
+    clearInterval(current.timer)
+    current.controller.abort(new DOMException('worktree reconciliation stopped', 'AbortError'))
+    reconciliationEntries.delete(key)
+  }
+  if (options.signal !== undefined) {
+    if (options.signal.aborted) {
+      stop()
+      return stop
+    }
+    options.signal.addEventListener('abort', stop, { once: true })
+  }
+  return stop
 }
 
 function compareText(left: string, right: string): number {

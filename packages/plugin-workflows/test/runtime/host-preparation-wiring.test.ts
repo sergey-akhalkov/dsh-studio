@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -18,7 +19,12 @@ import {
   invalidateHostReviewPreparation,
   registerHostPreparationInvalidator,
 } from '../../src/host/review/host-preparation.js'
-import { clearPreparedReviewInputs } from '../../src/host/review/preparation.js'
+import {
+  clearPreparedReviewInputs,
+  startWorktreeReconciliation,
+  worktreeIndexFor,
+} from '../../src/host/review/preparation.js'
+import { WorktreeIndex } from '../../src/host/review/worktree-index.js'
 import { clearReviewSnapshotCache } from '../../src/host/review-snapshot.js'
 import { createRun, readAuthenticatedRun, writeRun } from '../../src/host/runs.js'
 import { taskIdOf } from '../../src/host/tasks.js'
@@ -76,6 +82,10 @@ function changeFiles(): Record<string, string> {
     'openspec/changes/auth/tasks.md': '- [x] 1.1 Task\n',
     'openspec/changes/auth/specs/auth/spec.md': '# Spec\n',
   }
+}
+
+function sha256Text(text: string): string {
+  return createHash('sha256').update(text).digest('hex')
 }
 
 function deferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
@@ -174,6 +184,63 @@ describe('HostReviewPreparation adapter', () => {
     gate.resolve()
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
     expect(adapter.generationOf(workspace)).toBe(generation + 2)
+  })
+
+  it('runs periodic background full reconciliation and stops cleanly', async () => {
+    const workspace = await repository({ 'src/a.ts': 'export const a = 1\n' })
+    await writeFile(join(workspace, 'src', 'a.ts'), 'export const a = 2\n')
+    clearPreparedReviewInputs()
+    const index = worktreeIndexFor(workspace, defaultGit)
+    await index.refresh()
+    expect(index.contentDigests.get('src/a.ts')?.sha256).toBe(sha256Text('export const a = 2\n'))
+
+    const refreshSpy = vi.spyOn(WorktreeIndex.prototype, 'refresh')
+    const stop = startWorktreeReconciliation(workspace, defaultGit, { intervalMs: 20 })
+    cleanups.push(async () => stop())
+    await writeFile(join(workspace, 'src', 'a.ts'), 'export const a = 3\n')
+    await waitUntil(
+      () => index.contentDigests.get('src/a.ts')?.sha256 === sha256Text('export const a = 3\n'),
+    )
+    expect(refreshSpy.mock.calls.some((call) => call[0]?.full === true)).toBe(true)
+
+    await stop()
+    await writeFile(join(workspace, 'src', 'a.ts'), 'export const a = 4\n')
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 80))
+    expect(index.contentDigests.get('src/a.ts')?.sha256).toBe(sha256Text('export const a = 3\n'))
+  })
+
+  it('schedules periodic full reconciliation from HostReviewPreparation and clears it on dispose', async () => {
+    const workspace = await repository({ 'src/a.ts': 'export const a = 1\n' })
+    await writeFile(join(workspace, 'src', 'a.ts'), 'export const a = 2\n')
+    clearPreparedReviewInputs()
+    const adapter = new HostReviewPreparation<{ readonly frozen: string }>({
+      reconcileIntervalMs: 20,
+    })
+    cleanups.push(async () => adapter.dispose())
+    const refreshSpy = vi.spyOn(WorktreeIndex.prototype, 'refresh')
+    await adapter.prepare({
+      workspace,
+      scopeId: 'review:reconcile',
+      inputDigest: 'digest-reconcile',
+      reviewScope: 'task:reconcile',
+      changeDigest: 'c'.repeat(64),
+      worktree: workspace,
+      runGit: defaultGit,
+      verifyHistory: () => ({ verified: true, revision: 'rev-reconcile' }),
+      prepareSnapshotInputs: () => ({ frozen: 'snapshot-reconcile' }),
+      verifyFreshness: () => true,
+    })
+    const index = worktreeIndexFor(workspace, defaultGit)
+    await waitUntil(() => refreshSpy.mock.calls.some((call) => call[0]?.full === true))
+    await writeFile(join(workspace, 'src', 'a.ts'), 'export const a = 3\n')
+    await waitUntil(
+      () => index.contentDigests.get('src/a.ts')?.sha256 === sha256Text('export const a = 3\n'),
+    )
+
+    adapter.dispose()
+    await writeFile(join(workspace, 'src', 'a.ts'), 'export const a = 4\n')
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 80))
+    expect(index.contentDigests.get('src/a.ts')?.sha256).toBe(sha256Text('export const a = 3\n'))
   })
 })
 

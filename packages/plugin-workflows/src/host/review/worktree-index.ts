@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
-import { createReadStream, type Stats } from 'node:fs'
-import { lstat, readlink, realpath } from 'node:fs/promises'
-import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { type BigIntStats, createReadStream } from 'node:fs'
+import { lstat, readdir, readFile, readlink, realpath } from 'node:fs/promises'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { defaultGit, type GitRunner } from '../git.js'
 
 /**
@@ -76,6 +76,174 @@ interface ParsedStatus {
 interface CachedDigest {
   readonly signature: string
   readonly digest: WorktreeFileDigest
+}
+
+const STAT_HINT_CONCURRENCY = 32
+
+function statHintOf(info: BigIntStats): string {
+  // A mismatch is a change signal that forces a Git/content recheck; a match is
+  // never proof of unchanged content (invalidation and full reconciliation own that).
+  return `${String(info.mode)}:${String(info.size)}:${String(info.mtimeNs)}:${String(info.ctimeNs)}:${String(info.ino)}:${String(info.dev)}`
+}
+
+async function absoluteStatHint(absolute: string): Promise<string> {
+  try {
+    const info = await lstat(absolute, { bigint: true })
+    const type = info.isDirectory()
+      ? 'dir'
+      : info.isSymbolicLink()
+        ? 'symlink'
+        : info.isFile()
+          ? 'file'
+          : 'other'
+    return `${type}:${statHintOf(info)}`
+  } catch (error) {
+    return isMissingPathError(error) ? 'missing' : 'unreadable'
+  }
+}
+
+async function fileDigestOf(path: string): Promise<string | undefined> {
+  try {
+    return sha256Hex(await readFile(path))
+  } catch (error) {
+    return isMissingPathError(error) ? 'missing' : undefined
+  }
+}
+
+async function collectStatHints(paths: readonly string[]): Promise<Map<string, string>> {
+  const hints = new Map<string, string>()
+  let cursor = 0
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const index = cursor
+      cursor += 1
+      const path = paths[index]
+      if (path === undefined) return
+      hints.set(path, await absoluteStatHint(path))
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(STAT_HINT_CONCURRENCY, Math.max(1, paths.length)) }, () =>
+      worker(),
+    ),
+  )
+  return hints
+}
+
+/**
+ * Git's blob object id for the current working-tree bytes. Used only when a
+ * clean tracked file's stat hint changed: equality of mtime/size is never proof,
+ * so the content must still match the index blob identity before it stays clean.
+ */
+async function gitBlobOidOf(
+  absolute: string,
+  expectedOid: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const algorithm =
+    expectedOid.length === 40 ? 'sha1' : expectedOid.length === 64 ? 'sha256' : undefined
+  if (algorithm === undefined) return undefined
+  let info: BigIntStats
+  try {
+    info = await lstat(absolute, { bigint: true })
+  } catch (error) {
+    throwIfAborted(signal, error)
+    return undefined
+  }
+  const hash = createHash(algorithm)
+  if (info.isSymbolicLink()) {
+    let target: string
+    try {
+      target = await readlink(absolute)
+    } catch (error) {
+      throwIfAborted(signal, error)
+      return undefined
+    }
+    const bytes = Buffer.from(target, 'utf8')
+    hash.update(`blob ${String(bytes.length)}\0`)
+    hash.update(bytes)
+    return hash.digest('hex')
+  }
+  if (!info.isFile()) return undefined
+  const expectedSize = Number(info.size)
+  hash.update(`blob ${String(expectedSize)}\0`)
+  let size = 0
+  try {
+    const stream = createReadStream(absolute, signal === undefined ? undefined : { signal })
+    for await (const chunk of stream) {
+      throwIfAborted(signal)
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+      hash.update(bytes)
+      size += bytes.length
+    }
+  } catch (error) {
+    throwIfAborted(signal, error)
+    return undefined
+  }
+  if (size !== expectedSize) return undefined
+  return hash.digest('hex')
+}
+
+function ignoredForIndexWatch(path: string): boolean {
+  return path.split('/').some((segment) => {
+    const lowered = segment.toLowerCase()
+    return lowered === '.dsh' || lowered === '.tmp' || lowered === '.tmp-workspace'
+  })
+}
+
+/** Non-ignored directories, including empty/hidden ones, watched by hint only. */
+async function extraDirectoriesForIndex(
+  root: string,
+  runGit: GitRunner,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const ignoredDirectories = new Set<string>()
+  try {
+    const ignored = await runGit(
+      ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'],
+      root,
+      signal,
+    )
+    for (const entry of ignored.toString('utf8').split('\u0000')) {
+      if (entry === '') continue
+      ignoredDirectories.add(entry.replace(/\/+$/u, ''))
+    }
+  } catch (error) {
+    throwIfAborted(signal, error)
+    // Without Git's ignore listing, walk all non-engine directories.
+  }
+  const extras: string[] = []
+  let pending: string[] = ['']
+  while (pending.length > 0) {
+    const next: string[] = []
+    for (const relativeDir of pending) {
+      throwIfAborted(signal)
+      const absoluteDir = relativeDir === '' ? root : resolve(root, relativeDir)
+      let entries: Array<{ name: string; isDirectory: () => boolean }>
+      try {
+        entries = await readdir(absoluteDir, { withFileTypes: true, encoding: 'utf8' })
+      } catch (error) {
+        throwIfAborted(signal, error)
+        continue
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue
+        if (entry.name === '.git') continue
+        const path = relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`
+        if (ignoredForIndexWatch(path)) continue
+        if (
+          ignoredDirectories.has(path) ||
+          [...ignoredDirectories].some((ignoredPath) => path.startsWith(`${ignoredPath}/`))
+        ) {
+          continue
+        }
+        extras.push(resolve(root, path))
+        next.push(path)
+      }
+    }
+    pending = next
+  }
+  return extras
 }
 
 function isMissingPathError(error: unknown): boolean {
@@ -253,6 +421,11 @@ export class WorktreeIndex {
     Promise<{ repositoryIdentity: string; worktreeIdentity: string; proven: boolean }>
   >()
   private refreshQueue: Promise<void> = Promise.resolve()
+  private hasState = false
+  private gitIdentityKey = ''
+  private indexPath = ''
+  private statHints = new Map<string, string>()
+  private canonicalCache: string | undefined
 
   constructor(root: string, runGit: GitRunner = defaultGit) {
     this.root = resolve(root)
@@ -302,6 +475,7 @@ export class WorktreeIndex {
 
   /** Deterministic digest over identities, HEAD/index state and verified inputs. */
   canonicalDigest(): string {
+    if (this.canonicalCache !== undefined) return this.canonicalCache
     const files = [...this.contentDigests.entries()]
       .sort(([left], [right]) => compareText(left, right))
       .map(([path, entry]) => [
@@ -328,7 +502,9 @@ export class WorktreeIndex {
       dirty,
       untracked,
     ])
-    return sha256Hex(canonical)
+    const digest = sha256Hex(canonical)
+    this.canonicalCache = digest
+    return digest
   }
 
   private identity(): Promise<{
@@ -385,15 +561,74 @@ export class WorktreeIndex {
       this.repositoryIdentity = identity.repositoryIdentity
       let complete = identity.proven
 
-      let headRaw: Buffer | undefined
-      let statusRaw: Buffer | undefined
-      let indexRaw: Buffer | undefined
+      let headOid: string | undefined
+      let treeOid: string | undefined
+      let refIdentity = ''
+      let identityProbeOk = false
       try {
-        headRaw = await this.runGit(['rev-parse', 'HEAD'], this.root, signal)
+        const raw = await this.runGit(['rev-parse', 'HEAD', 'HEAD^{tree}'], this.root, signal)
+        const lines = raw
+          .toString('utf8')
+          .trim()
+          .split(/\r?\n/u)
+          .map((line) => line.trim())
+          .filter((line) => line !== '')
+        if (lines.length >= 2 && OID_RE.test(lines[0] ?? '') && OID_RE.test(lines[1] ?? '')) {
+          headOid = lines[0]
+          treeOid = lines[1]
+          identityProbeOk = true
+        }
       } catch (error) {
         throwIfAborted(signal, error)
-        complete = false
       }
+      throwIfAborted(signal)
+      try {
+        const symbolic = (await this.runGit(['symbolic-ref', '-q', 'HEAD'], this.root, signal))
+          .toString('utf8')
+          .trim()
+        refIdentity = symbolic === '' ? (headOid === undefined ? 'unborn' : 'detached') : symbolic
+      } catch (error) {
+        throwIfAborted(signal, error)
+        refIdentity = headOid === undefined ? 'unborn' : `detached:${headOid}`
+      }
+      throwIfAborted(signal)
+      let indexFileDigest: string | undefined
+      try {
+        if (this.indexPath === '') {
+          const raw = (await this.runGit(['rev-parse', '--git-path', 'index'], this.root, signal))
+            .toString('utf8')
+            .trim()
+          if (raw === '') throw new Error('index path unavailable')
+          this.indexPath = isAbsolute(raw) ? raw : resolve(this.root, raw)
+        }
+        indexFileDigest = await fileDigestOf(this.indexPath)
+        if (indexFileDigest === undefined) identityProbeOk = false
+      } catch (error) {
+        throwIfAborted(signal, error)
+        identityProbeOk = false
+      }
+      const identityKey =
+        identityProbeOk &&
+        headOid !== undefined &&
+        treeOid !== undefined &&
+        indexFileDigest !== undefined
+          ? `${headOid}:${treeOid}:${refIdentity}:${indexFileDigest}`
+          : ''
+
+      if (
+        !full &&
+        pendingInvalidations.size === 0 &&
+        this.hasState &&
+        identityKey !== '' &&
+        identityKey === this.gitIdentityKey &&
+        (await this.statHintsMatch(signal))
+      ) {
+        return this
+      }
+
+      let statusRaw: Buffer | undefined
+      let indexRaw: Buffer | undefined
+      if (headOid === undefined) complete = false
       signal?.throwIfAborted()
       try {
         statusRaw = await this.runGit(
@@ -413,13 +648,6 @@ export class WorktreeIndex {
         complete = false
       }
       signal?.throwIfAborted()
-
-      let headOid: string | undefined
-      if (headRaw !== undefined) {
-        const candidate = headRaw.toString('utf8').trim()
-        if (OID_RE.test(candidate)) headOid = candidate
-        else complete = false
-      }
 
       const parsedIndex: ParsedIndex =
         indexRaw === undefined ? { records: [], complete: false } : parseIndex(indexRaw)
@@ -450,8 +678,41 @@ export class WorktreeIndex {
         return entry
       }
 
+      const specificInvalidations = [...pendingInvalidations].filter(
+        (path) => path !== '.' && path !== '*' && path !== '..',
+      )
       for (const record of parsedIndex.records) {
         if (dirtyByPath.has(record.path)) continue
+        const absolute = resolveInside(this.root, record.path)
+        if (this.hasState && absolute !== undefined && record.mode !== '160000') {
+          const explicitlyInvalidated = specificInvalidations.some((path) =>
+            invalidatedPathMatches(path, record.path),
+          )
+          const previouslySyntheticDirty = this.dirtyEntries.has(record.path)
+          const oldHint = this.statHints.get(absolute)
+          if (
+            explicitlyInvalidated ||
+            previouslySyntheticDirty ||
+            oldHint !== (await absoluteStatHint(absolute))
+          ) {
+            const currentOid = await gitBlobOidOf(absolute, record.oid, signal)
+            if (currentOid !== record.oid) {
+              signal?.throwIfAborted()
+              const digest = await this.workingDigest(
+                record.path,
+                { full: true, invalidated: true, signal, indexRecord: record, state },
+                this.digestCache,
+              )
+              const entry = addDigest(record.path, digest)
+              dirty.set(
+                record.path,
+                freezeEntry({ ...entry, status: digest.type === 'missing' ? ' D' : ' M' }),
+              )
+              if (digest.type !== 'missing') tracked.set(record.path, entry)
+              continue
+            }
+          }
+        }
         const entry = addDigest(record.path, this.gitDigest(record.mode, record.oid))
         tracked.set(record.path, entry)
       }
@@ -504,6 +765,43 @@ export class WorktreeIndex {
         if (indexRecord !== undefined && digest.type !== 'missing') tracked.set(record.path, entry)
       }
 
+      const watchedPaths = new Set<string>()
+      for (const path of indexByPath.keys()) watchedPaths.add(path)
+      for (const path of tracked.keys()) watchedPaths.add(path)
+      for (const path of dirty.keys()) watchedPaths.add(path)
+      for (const path of untracked.keys()) watchedPaths.add(path)
+      for (const record of parsedStatus.records) {
+        watchedPaths.add(record.path)
+        if (record.originalPath !== undefined) watchedPaths.add(record.originalPath)
+      }
+      const watchedDirectories = new Set<string>([this.root])
+      for (const path of watchedPaths) {
+        const absolute = resolveInside(this.root, path)
+        if (absolute === undefined) continue
+        let current = dirname(absolute)
+        for (;;) {
+          if (current === this.root) {
+            watchedDirectories.add(this.root)
+            break
+          }
+          const rel = relative(this.root, current)
+          if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) break
+          watchedDirectories.add(current)
+          const next = dirname(current)
+          if (next === current) break
+          current = next
+        }
+      }
+      const hintTargets = new Set<string>(watchedDirectories)
+      for (const path of watchedPaths) {
+        const absolute = resolveInside(this.root, path)
+        if (absolute !== undefined) hintTargets.add(absolute)
+      }
+      for (const directory of await extraDirectoriesForIndex(this.root, this.runGit, signal)) {
+        hintTargets.add(directory)
+      }
+      const statHints = await collectStatHints([...hintTargets])
+
       complete = complete && state.complete
       this.headOid = headOid
       this.indexRevision = indexRaw === undefined ? '' : sha256Hex(indexRaw)
@@ -512,12 +810,42 @@ export class WorktreeIndex {
       this.untrackedEntries = untracked
       this.contentDigests = digests
       this.completeness = complete
+      this.gitIdentityKey = identityKey
+      this.statHints = statHints
+      this.hasState = true
+      this.canonicalCache = undefined
       return this
     } catch (error) {
       for (const path of pendingInvalidations) this.invalidatedPaths.add(path)
       if (signal?.aborted === true) throw signal.reason ?? error
       throw error
     }
+  }
+
+  private async statHintsMatch(signal?: AbortSignal): Promise<boolean> {
+    const entries = [...this.statHints.entries()]
+    let cursor = 0
+    let match = true
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        if (!match) return
+        throwIfAborted(signal)
+        const index = cursor
+        cursor += 1
+        const entry = entries[index]
+        if (entry === undefined) return
+        if ((await absoluteStatHint(entry[0])) !== entry[1]) {
+          match = false
+          return
+        }
+      }
+    }
+    await Promise.all(
+      Array.from({ length: Math.min(STAT_HINT_CONCURRENCY, Math.max(1, entries.length)) }, () =>
+        worker(),
+      ),
+    )
+    return match
   }
 
   private async workingDigest(
@@ -537,9 +865,9 @@ export class WorktreeIndex {
       state.complete = false
       return missingDigest()
     }
-    let info: Stats
+    let info: BigIntStats
     try {
-      info = await lstat(absolute)
+      info = await lstat(absolute, { bigint: true })
     } catch (error) {
       throwIfAborted(signal, error)
       if (isMissingPathError(error)) {
@@ -561,10 +889,10 @@ export class WorktreeIndex {
       mode = '120000'
     } else if (info.isFile()) {
       type = 'file'
-      mode = fileModeFromStat((info.mode & 0o111) !== 0, indexRecord?.mode)
+      mode = fileModeFromStat((info.mode & 0o111n) !== 0n, indexRecord?.mode)
     } else if (info.isDirectory() && indexRecord?.mode === '160000') {
       state.complete = false
-      const signature = 'gitlink-dir'
+      const signature = `gitlink-dir:${statHintOf(info)}`
       const cached = cache.get(path)
       if (!full && !invalidated && cached?.signature === signature) return cached.digest
       const digest = freezeDigest({
@@ -580,7 +908,7 @@ export class WorktreeIndex {
       return missingDigest()
     }
 
-    const signature = `worktree:${type}:${mode}`
+    const signature = `worktree:${type}:${mode}:${statHintOf(info)}`
     const cached = cache.get(path)
     if (!full && !invalidated && cached?.signature === signature) return cached.digest
     let digest: WorktreeFileDigest

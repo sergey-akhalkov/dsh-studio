@@ -11,6 +11,7 @@ import {
   ReviewPreparationOrchestrator,
   type ReviewPreparationRequest,
 } from './dependency-preparation.js'
+import { startWorktreeReconciliation, WORKTREE_RECONCILIATION_INTERVAL_MS } from './preparation.js'
 
 /**
  * Host adapter for the dependency-graph review preparation orchestrator.
@@ -48,12 +49,23 @@ export interface HostReviewPreparationInput<TSnapshot> {
   ) => boolean | Promise<boolean>
 }
 
+export interface HostReviewPreparationOptions {
+  /** Background full-reconciliation period per tracked worktree; 0 disables it. */
+  readonly reconcileIntervalMs?: number
+}
+
 export class HostReviewPreparation<TSnapshot> {
   private readonly orchestrator = new ReviewPreparationOrchestrator<TSnapshot>(
     new RuntimeScheduler(),
   )
   private readonly scopes = new Map<string, Set<string>>()
   private readonly generations = new Map<string, number>()
+  private readonly reconcileIntervalMs: number
+  private readonly reconcilers = new Map<string, () => void>()
+
+  constructor(options: HostReviewPreparationOptions = {}) {
+    this.reconcileIntervalMs = options.reconcileIntervalMs ?? WORKTREE_RECONCILIATION_INTERVAL_MS
+  }
 
   generationOf(workspace: string): number {
     return this.generations.get(keyOf(workspace)) ?? 0
@@ -64,13 +76,13 @@ export class HostReviewPreparation<TSnapshot> {
     signal?: AbortSignal,
   ): Promise<PreparedReviewPreparation<TSnapshot>> {
     const request = this.requestFor(input)
-    this.track(input.workspace, input.scopeId)
+    this.track(input)
     return this.orchestrator.prepare(request, signal)
   }
 
   async prewarm(input: HostReviewPreparationInput<TSnapshot>): Promise<void> {
     const request = this.requestFor(input)
-    this.track(input.workspace, input.scopeId)
+    this.track(input)
     await this.orchestrator.prewarm(request)
   }
 
@@ -88,14 +100,31 @@ export class HostReviewPreparation<TSnapshot> {
   }
 
   dispose(): void {
+    for (const stop of this.reconcilers.values()) stop()
+    this.reconcilers.clear()
     for (const workspace of [...this.scopes.keys()]) this.invalidate(workspace)
   }
 
-  private track(workspace: string, scopeId: string): void {
+  private track(input: HostReviewPreparationInput<TSnapshot>): void {
+    const workspace = input.workspace
+    const scopeId = input.scopeId
     const key = keyOf(workspace)
     const scopeIds = this.scopes.get(key) ?? new Set<string>()
     scopeIds.add(scopeId)
     this.scopes.set(key, scopeIds)
+    this.startReconciliation(input)
+  }
+
+  private startReconciliation(input: HostReviewPreparationInput<TSnapshot>): void {
+    if (!(this.reconcileIntervalMs > 0)) return
+    const worktree = resolve(input.worktree ?? input.workspace)
+    const runGit = input.runGit ?? defaultGit
+    const key = `${keyOf(input.workspace)}\u0000${worktree}\u0000${String(this.reconcileIntervalMs)}`
+    if (this.reconcilers.has(key)) return
+    const stop = startWorktreeReconciliation(worktree, runGit, {
+      intervalMs: this.reconcileIntervalMs,
+    })
+    this.reconcilers.set(key, stop)
   }
 
   private requestFor(
