@@ -437,10 +437,32 @@ async function gitWorkspace(): Promise<string> {
 
 interface ResumeHost {
   readonly ctx: Record<string, unknown>
+  readonly workspace: string
   readonly agent: Record<string, unknown>
   readonly activations: Array<{ prompt: string; digest: string }>
   readonly releases: Array<() => void>
   readonly toolDefinitions: Array<Record<string, unknown>>
+  /** Latest receipt for a tool mutation queued in this host. */
+  mutationReceipt(requestId: string): MutationReceipt | undefined
+}
+
+interface MutationReceipt {
+  readonly ok: boolean
+  readonly requestId: string
+  readonly operation: 'start' | 'resume' | 'cancel'
+  readonly status: 'submitted' | 'accepted' | 'cancelled' | 'failed'
+  readonly durable: boolean
+  readonly phase: string
+  readonly runId?: string
+  readonly stepId?: string
+  readonly reason?: string
+}
+
+interface MutationReceiptsService {
+  receipt(
+    scope: { readonly workspace: string; readonly session: string },
+    requestId: string,
+  ): MutationReceipt | undefined
 }
 
 function resumeHost(
@@ -454,6 +476,7 @@ function resumeHost(
     onActivation?: (cwd: string | undefined) => Promise<void> | void
   } = {},
 ): ResumeHost {
+  const provided = new Map<string, unknown>()
   const activations: Array<{ prompt: string; digest: string }> = []
   const releases: Array<() => void> = []
   const toolDefinitions: Array<Record<string, unknown>> = []
@@ -542,31 +565,69 @@ function resumeHost(
           },
         }
       }
+      if (provided.has(name)) return provided.get(name)
       return undefined
     },
-    provide: () => {},
+    provide(name: string, value: unknown): void {
+      provided.set(name, value)
+    },
     on: () => () => {},
     effect(callback: () => () => void): () => void {
       callback()
       return () => {}
     },
   }
-  return { ctx, agent, activations, releases, toolDefinitions }
+  return {
+    ctx,
+    workspace,
+    agent,
+    activations,
+    releases,
+    toolDefinitions,
+    mutationReceipt: (requestId: string) => {
+      const service = provided.get('workflowsMutationReceipts') as
+        | MutationReceiptsService
+        | undefined
+      return service?.receipt({ workspace, session: 'session-1' }, requestId)
+    },
+  }
 }
 
-async function startWorkflows(host: ResumeHost, args: Record<string, unknown>): Promise<void> {
+async function startWorkflows(
+  host: ResumeHost,
+  args: Record<string, unknown>,
+): Promise<MutationReceipt> {
   const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
     | {
         execute: (
           input: Record<string, unknown>,
           context: { agent: unknown; signal?: AbortSignal },
-        ) => Promise<unknown>
+        ) => Promise<{ text?: string }>
       }
     | undefined
   if (tool === undefined) throw new Error('the workflows tool was not registered')
   // The live pipeline always supplies a cancellation signal; ordinary starts
   // here exercise the bound-turn path, not the unbound deferral.
-  await tool.execute(args, { agent: host.agent, signal: new AbortController().signal })
+  const result = await tool.execute(args, {
+    agent: host.agent,
+    signal: new AbortController().signal,
+  })
+  const submitted = JSON.parse(result?.text ?? '') as MutationReceipt
+  expect(submitted).toMatchObject({
+    ok: true,
+    status: 'submitted',
+    durable: false,
+    phase: 'queued',
+  })
+  const deadline = Date.now() + 30_000
+  while (Date.now() < deadline) {
+    const current = host.mutationReceipt(submitted.requestId)
+    if (current !== undefined && current.status !== 'submitted') return current
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error(
+    `the ${submitted.operation} request ${submitted.requestId} did not settle: ${JSON.stringify(host.mutationReceipt(submitted.requestId))}`,
+  )
 }
 
 function interruptedReview(workspace: string, now = 1_000): WorkflowRun {
@@ -1057,18 +1118,19 @@ describe('resume start paths', () => {
       // Drop the fixture's seeded involvement: the rejected request must not add
       // a new record before its admission bound is checked.
       await rm(involvementPath(workspace, 'session-1'), { force: true })
-      let failure: unknown
-      try {
-        await startWorkflows(host, {
-          action: 'start',
-          definitionId: 'task-review',
-          change: 'auth',
-          section: '1',
-        })
-      } catch (error) {
-        failure = error
-      }
-      expect(String(failure)).toContain('over the 4096-byte context limit')
+      const receipt = await startWorkflows(host, {
+        action: 'start',
+        definitionId: 'task-review',
+        change: 'auth',
+        section: '1',
+      })
+      expect(receipt).toMatchObject({
+        ok: false,
+        status: 'failed',
+        durable: false,
+        phase: 'failed',
+      })
+      expect(receipt.reason ?? '').toContain('over the 4096-byte context limit')
       // The rejected start persists no run and activates no reviewer.
       expect(
         (await listAuthenticatedRuns(workspace, auth)).filter(

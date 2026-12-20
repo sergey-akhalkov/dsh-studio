@@ -184,11 +184,39 @@ interface FakeHost {
   pendingCount(): number
   /** What the agent loop does next: claim one queued message and start its turn. */
   claimInbox(): unknown
+  /** Latest receipt for a tool mutation queued in this host. */
+  mutationReceipt(requestId: string): MutationReceipt | undefined
   emit(name: string, ...args: unknown[]): Promise<unknown>
+}
+
+interface MutationReceipt {
+  readonly ok: boolean
+  readonly requestId: string
+  readonly operation: 'start' | 'resume' | 'cancel'
+  readonly status: 'submitted' | 'accepted' | 'cancelled' | 'failed'
+  readonly durable: boolean
+  readonly phase: string
+  readonly runId?: string
+  readonly stepId?: string
+  readonly reason?: string
+}
+
+interface AcceptedMutationReceipt extends MutationReceipt {
+  readonly status: 'accepted'
+  readonly durable: true
+  readonly runId: string
+}
+
+interface MutationReceiptsService {
+  receipt(
+    scope: { readonly workspace: string; readonly session: string },
+    requestId: string,
+  ): MutationReceipt | undefined
 }
 
 function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = true): FakeHost {
   const listeners = new Map<string, Listener[]>()
+  const provided = new Map<string, unknown>()
   const steers: Array<{ content?: Array<{ text?: string }> }> = []
   const removed: string[] = []
   const injected: number[] = []
@@ -302,9 +330,12 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
             reviewer.start(spec),
         }
       }
+      if (provided.has(name)) return provided.get(name)
       return undefined
     },
-    provide: () => {},
+    provide(name: string, value: unknown): void {
+      provided.set(name, value)
+    },
     on(name: string, listener: Listener): () => void {
       const list = listeners.get(name) ?? []
       list.push(listener)
@@ -326,6 +357,12 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
     toolDefinitions,
     pendingCount: () => queued.size,
     claimInbox: () => (agent.inbox.claim as () => unknown)(),
+    mutationReceipt: (requestId: string) => {
+      const service = provided.get('workflowsMutationReceipts') as
+        | MutationReceiptsService
+        | undefined
+      return service?.receipt({ workspace, session: 'session-1' }, requestId)
+    },
     emit: async (name, ...args) => {
       const dispatch = async (): Promise<unknown> => {
         // A pre-execute dispatch is a waterfall: each listener's `next` continues
@@ -367,6 +404,38 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
       return outcome
     },
   }
+}
+
+async function acceptMutation(
+  host: FakeHost,
+  call: Promise<{ readonly text?: string }>,
+): Promise<AcceptedMutationReceipt> {
+  const result = await call
+  const submitted = JSON.parse(result?.text ?? '') as MutationReceipt
+  expect(submitted).toMatchObject({
+    ok: true,
+    status: 'submitted',
+    durable: false,
+    phase: 'queued',
+  })
+  const deadline = Date.now() + 30_000
+  let receipt: MutationReceipt | undefined
+  while (Date.now() < deadline) {
+    receipt = host.mutationReceipt(submitted.requestId)
+    if (receipt !== undefined && receipt.status !== 'submitted') break
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  if (receipt === undefined || receipt.status === 'submitted') {
+    throw new Error(
+      `the ${submitted.operation} request ${submitted.requestId} did not settle: ${JSON.stringify(receipt)}`,
+    )
+  }
+  if (receipt.status !== 'accepted' || receipt.runId === undefined) {
+    throw new Error(
+      `the ${receipt.operation} request ${receipt.requestId} was not admitted: ${JSON.stringify(receipt)}`,
+    )
+  }
+  return receipt as AcceptedMutationReceipt
 }
 
 async function acceptanceWorkspace(): Promise<string> {
@@ -513,11 +582,15 @@ describe('local acceptance: the lane review loop', () => {
           ) => Promise<{ text?: string }>
         }
       | undefined
-    const started = await tool?.execute(
-      { action: 'start', definitionId: 'task-review', change: CHANGE, section: '1' },
-      { agent: host.agent },
+    if (tool === undefined) throw new Error('the workflows tool was not registered')
+    const started = await acceptMutation(
+      host,
+      tool.execute(
+        { action: 'start', definitionId: 'task-review', change: CHANGE, section: '1' },
+        { agent: host.agent },
+      ),
     )
-    expect(started?.text).toContain('started')
+    expect(started.runId).not.toBe('')
     await waitFor(() => reviewer.activations.length >= 4, 60_000)
     const laneOneAgain = reviewer.activations.find(
       (entry) => entry.key === laneOneKey && entry.round === 2,
