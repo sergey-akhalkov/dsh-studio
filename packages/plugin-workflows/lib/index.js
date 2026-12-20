@@ -45,6 +45,7 @@ import { issueCompletionReceipt, listReceipts } from './receipts.js';
 import { definitionsRegistry } from './registry.js';
 import { cancelRun, INTERRUPTED_REASON, pendingStep, recoverRuns, resumableStep, resumeRun, } from './resume.js';
 import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf, retiredRootOfChild, } from './retired-roots.js';
+import { HostReviewPreparation, invalidateHostReviewPreparation, registerHostPreparationInvalidator, } from './review/host-preparation.js';
 import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, currentReviewUnitDigests, DEFAULT_REVIEW_QUEUE, DEFAULT_REVIEW_TIMEOUT_MS, InputMutationError, isTerminalReviewError, localReviewRecordPath, ProviderStartError, passContractOf, preparedReviewDigest, provisionalReviewSteps, REVIEW_QUEUE_LIMITS, REVIEW_TIMEOUT_LIMITS, readSettledReviewRound, recordReviewFailure, resolveReviewer, resolveReviewers, resolveReviewQueue, resolveReviewTimeoutSource, reviewDigest, reviewFreshRoundCommand, reviewPhase, reviewUnitDigests, reviewUnitKey, sectionReviewDigest, settleDuplicateReviewAttempt, settleStoredReviewRound, TASK_ID_PATTERN, } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js';
@@ -129,6 +130,7 @@ export function definitionEventsOf(input, event, workspace) {
         case 'fs.change': {
             const path = event.subject;
             invalidatePreparedReviewInputs(workspace, [path]);
+            invalidateHostReviewPreparation(workspace, [path]);
             // The path is carried raw; a trigger's `{name}` path segment captures the
             // change name, so the engine keeps no product path regex here.
             const events = [
@@ -1867,6 +1869,11 @@ export function apply(ctx, config = {}, observers) {
     /** One health writer per workspace, created on its first event. */
     const healths = new Map();
     let pluginDisposed = false;
+    /** Shared dependency-graph review preparation: strict consumers verify inputs; prewarm never authorizes. */
+    const hostPreparation = new HostReviewPreparation();
+    const prewarmPreparation = new HostReviewPreparation();
+    const releaseHostPreparation = registerHostPreparationInvalidator(hostPreparation);
+    const releasePrewarmPreparation = registerHostPreparationInvalidator(prewarmPreparation);
     /** The session most recently observed in each workspace. */
     const activeSession = new WorkspaceKeyedMap();
     /**
@@ -3453,6 +3460,10 @@ export function apply(ctx, config = {}, observers) {
     };
     ctx.effect(() => () => {
         pluginDisposed = true;
+        releaseHostPreparation();
+        releasePrewarmPreparation();
+        hostPreparation.dispose();
+        prewarmPreparation.dispose();
         for (const health of healths.values())
             health.dispose();
         healths.clear();
@@ -4016,6 +4027,64 @@ export function apply(ctx, config = {}, observers) {
         // The store kept moving across every attempt: report the read as unstable
         // so no caller gates on evidence a concurrent change may have superseded.
         return { ...(await stableRuns(workspace, auth, stopped)), stable: false };
+    };
+    /**
+     * Conservative predictive preparation after a checked task is observed: only
+     * the shared worktree index/digest and verified run history are warmed at P4.
+     * No snapshot, lease, record or reviewer is created, and the next consumer
+     * always verifies its own captured inputs.
+     */
+    const prewarmEffects = new Map();
+    const prewarmReviewInputs = (workspace, change) => {
+        if (pluginDisposed || !CHANGE_NAME.test(change))
+            return;
+        const key = `${workspaceStoreKey(workspace)}\u0000${change}`;
+        if (prewarmEffects.has(key))
+            return;
+        const work = (async () => {
+            const auth = storedAuth;
+            if (auth === undefined)
+                return;
+            const changeDigest = await currentSpecDigest(workspace, change).catch(() => undefined);
+            if (changeDigest === undefined || pluginDisposed)
+                return;
+            await prewarmPreparation.prewarm({
+                workspace,
+                scopeId: `prewarm:${change}`,
+                inputDigest: changeDigest,
+                reviewScope: `change:${change}`,
+                changeDigest,
+                worktree: workspace,
+                runGit: defaultGit,
+                verifyHistory: async () => {
+                    try {
+                        const snapshot = await stableRunsCached(workspace, auth, () => pluginDisposed);
+                        if (pluginDisposed || !snapshot.stable || snapshot.revision === undefined) {
+                            return { verified: false, revision: snapshot.revision ?? '' };
+                        }
+                        const proof = await readRunStoreProof(workspace, () => pluginDisposed).catch(() => undefined);
+                        return {
+                            verified: proof?.complete === true && proof.revision === snapshot.revision,
+                            revision: snapshot.revision,
+                        };
+                    }
+                    catch {
+                        return { verified: false, revision: '' };
+                    }
+                },
+                prepareSnapshotInputs: () => ({ changeDigest }),
+                verifyFreshness: async () => !pluginDisposed &&
+                    (await currentSpecDigest(workspace, change).catch(() => undefined)) === changeDigest,
+            });
+        })();
+        let tracked;
+        tracked = work
+            .catch(() => undefined)
+            .finally(() => {
+            if (prewarmEffects.get(key) === tracked)
+                prewarmEffects.delete(key);
+        });
+        prewarmEffects.set(key, tracked);
     };
     /** The last turn whose user message was classified, one classification per turn. */
     const intentTurns = new Map();
@@ -6022,6 +6091,7 @@ export function apply(ctx, config = {}, observers) {
                 return;
             if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
                 invalidatePreparedReviewInputs(workspace);
+                invalidateHostReviewPreparation(workspace);
             }
             if (!ownedCalls.has(String(exec.callId))) {
                 bumpExternalActivity(workspace, String(session.id));
@@ -6288,6 +6358,7 @@ export function apply(ctx, config = {}, observers) {
                 }
                 for (const taskId of ticks.taskIds)
                     retained.add(taskId);
+                prewarmReviewInputs(workspace, ticks.change);
             }
             if (observed.length > 100)
                 observed.shift();
@@ -9134,7 +9205,7 @@ export function apply(ctx, config = {}, observers) {
                     // The decisive fallback stage of this preparation attempt: reset when
                     // a preparation starts and set only by a snapshot that could not be built.
                     let fallbackCategory;
-                    const prepareInputs = async (signature) => {
+                    const prepareInputsDirect = async (signature) => {
                         fallbackCategory = undefined;
                         let integrationEvidence = {};
                         if (bindsWorktree && spec.phase === 'integration') {
@@ -9438,6 +9509,99 @@ export function apply(ctx, config = {}, observers) {
                                 ? reviewDigest({ scope: 'task', specDigest })
                                 : reviewDigest({ scope: 'task', specDigest, tree: liveTree }),
                         };
+                    };
+                    const prepareInputs = async (signature) => {
+                        let preparedDirect;
+                        let directFailure;
+                        let directPromise;
+                        const prepareScope = `${reviewDefinition.id}:${spec.scope}:${spec.phase ?? 'default'}:${change}:${unitKey}`;
+                        const request = {
+                            workspace,
+                            scopeId: `review:${prepareScope}`,
+                            inputDigest: `${signatureHash(signature)}:${specDigest}`,
+                            reviewScope: prepareScope,
+                            changeDigest: specDigest,
+                            blocks: spec.phase === 'integration'
+                                ? 'integration'
+                                : explicitReview
+                                    ? 'next-step'
+                                    : 'close',
+                            worktree: workspace,
+                            runGit: defaultGit,
+                            verifyHistory: async () => {
+                                try {
+                                    const snapshot = await stableRunsCached(workspace, auth, aborted);
+                                    if (aborted() || !snapshot.stable || snapshot.revision === undefined) {
+                                        return { verified: false, revision: snapshot.revision ?? '' };
+                                    }
+                                    const proof = await readRunStoreProof(workspace, aborted).catch(() => undefined);
+                                    return {
+                                        verified: proof?.complete === true && proof.revision === snapshot.revision,
+                                        revision: snapshot.revision,
+                                    };
+                                }
+                                catch {
+                                    return { verified: false, revision: '' };
+                                }
+                            },
+                            prepareSnapshotInputs: async (context) => {
+                                fallbackCategory = undefined;
+                                const attempt = prepareInputsDirect(signature);
+                                directPromise = attempt;
+                                try {
+                                    const prepared = await attempt;
+                                    if (context.signal.aborted) {
+                                        if (prepared.prepared.reviewCwd !== undefined) {
+                                            await discardReviewSnapshot(workspace, unitKey, defaultGit).catch(() => undefined);
+                                        }
+                                        context.signal.throwIfAborted();
+                                    }
+                                    preparedDirect = prepared;
+                                    return prepared;
+                                }
+                                catch (error) {
+                                    if (!context.signal.aborted)
+                                        directFailure = error;
+                                    throw error;
+                                }
+                            },
+                            verifyFreshness: async (_captured, prepared) => {
+                                if ((mutationEpochs.get(workspace) ?? 0) !== startEpoch)
+                                    return false;
+                                if (prepared.snapshot.prepared.specDigest !== specDigest)
+                                    return false;
+                                const currentDigest = await currentSpecDigest(workspace, change).catch(() => undefined);
+                                return currentDigest === specDigest;
+                            },
+                        };
+                        try {
+                            const shared = await hostPreparation.prepare(request, stop);
+                            return shared.snapshot;
+                        }
+                        catch (error) {
+                            if (aborted())
+                                throw error;
+                            if (preparedDirect !== undefined)
+                                return preparedDirect;
+                            if (directFailure !== undefined)
+                                throw directFailure;
+                            if (directPromise !== undefined) {
+                                // A failed sibling stage aborts the snapshot stage; wait for its
+                                // cleanup before retrying the existing preparation path once.
+                                try {
+                                    await directPromise;
+                                }
+                                catch {
+                                    if (directFailure !== undefined)
+                                        throw directFailure;
+                                }
+                                if (preparedDirect !== undefined)
+                                    return preparedDirect;
+                                if (aborted())
+                                    throw error;
+                            }
+                            return prepareInputsDirect(signature);
+                        }
                     };
                     const selectedModeOf = (prepared) => prepared.reviewCwd === undefined ? 'live' : 'snapshot';
                     let current;
