@@ -8,7 +8,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HostAuth } from '../../src/host/host-auth.ts'
 import { apply as applyHost } from '../../src/host/index.ts'
 import { workspaceStoreKey } from '../../src/host/runs.ts'
-import type { StoredOwnerIntakeRecord } from '../../src/host/runtime/owner-intake.ts'
+import {
+  type StoredOwnerIntakeRecord,
+  UNSUPPORTED_OWNER_TEXT_MESSAGE,
+} from '../../src/host/runtime/owner-intake.ts'
 import {
   OwnerIntakeFileStorage,
   ownerIntakeStateFile,
@@ -1033,6 +1036,225 @@ if (mode === 'owner') {
     expect(verify.payloadOf('evt-contender')).toMatchObject({ eventId: 'evt-contender' })
     await verify.release()
   }, 30_000)
+
+  it('retries ownership in a second process and applies its queued event after the first exits', async () => {
+    const workspace = await tempDirectory()
+    const bundle = await buildTestBundle(`
+import { OwnerIntakeFileStorage } from '../../src/host/runtime/owner-intake-storage.ts'
+import { OwnerIntakeRetry } from '../../src/host/runtime/owner-intake.ts'
+import { ProjectionStore } from '../../src/host/runtime/projections.ts'
+const [mode, file, workspaceId, keyHex, eventId, scopeId] = process.argv.slice(2)
+const storage = new OwnerIntakeFileStorage({ workspaceId, file, key: () => Buffer.from(keyHex ?? '', 'hex') })
+const send = (message) => process.send === undefined ? undefined : new Promise((resolve) => process.send(message, () => resolve(undefined)))
+const payload = (id) => ({ eventId: id, sourceKind: 'direct_owner_event', rootSessionId: 'session-1', originTurn: 1, workspaceId, repositoryId: workspaceId })
+if (mode === 'owner') {
+  const records = await storage.load()
+  storage.remember('evt-owner-first', payload('evt-owner-first'))
+  await storage.save([...records, { eventId: 'evt-owner-first', scopeId: 'scope-owner', status: 'pending', attempts: 0, nextAttemptAt: Date.now() + 600000 }])
+  await send({ type: 'ready', pid: process.pid })
+  process.on('message', async (message) => {
+    if (message?.type === 'release') {
+      await storage.release()
+      await send({ type: 'released' })
+      process.exit(0)
+    }
+  })
+  setInterval(() => {}, 1000)
+} else {
+  let applied = 0
+  setInterval(() => {}, 1000)
+  const intake = new OwnerIntakeRetry({
+    workspaceId,
+    projections: new ProjectionStore(),
+    storage,
+    baseDelayMs: 20,
+    maxDelayMs: 50,
+    apply: async (observation) => {
+      applied += 1
+      await send({ type: 'applied', eventId: observation.eventId, applied })
+      return { status: 'applied' }
+    },
+  })
+  void intake.start()
+  await send({ type: 'waiting', blocked: intake.checkProtected(scopeId) })
+  const result = await intake.submit({ eventId, scopeId })
+  await send({ type: 'submitted', result })
+  process.on('message', async (message) => {
+    if (message?.type === 'finish') {
+      await intake.dispose()
+      await storage.release()
+      await send({ type: 'released' })
+      process.exit(0)
+    }
+  })
+}
+`)
+    const args = [
+      ownerIntakeStateFile(workspace),
+      workspaceStoreKey(workspace),
+      OWNER_INTAKE_KEY.toString('hex'),
+      'evt-second',
+      'scope-second',
+    ]
+    const owner = await spawnTestChild(bundle, ['owner', ...args])
+    await owner.waitFor('ready')
+    const waiting = await spawnTestChild(bundle, ['waiting', ...args])
+    const blocked = await waiting.waitFor('waiting')
+    expect(blocked.blocked).toMatchObject({
+      allowed: false,
+      reason: 'owner_intake_unavailable',
+      retryable: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    owner.send({ type: 'release' })
+    await owner.waitFor('released')
+    await new Promise<void>((resolve) => owner.child.once('exit', () => resolve()))
+    const submitted = await waiting.waitFor('submitted', 15_000)
+    expect(submitted.result).toMatchObject({
+      ok: true,
+      duplicate: false,
+      status: 'pending',
+      durable: true,
+    })
+    const applied = await waiting.waitFor('applied', 15_000)
+    expect(applied).toMatchObject({ eventId: 'evt-second' })
+    waiting.send({ type: 'finish' })
+    await waiting.waitFor('released', 15_000)
+    await new Promise<void>((resolve) => waiting.child.once('exit', () => resolve()))
+    const verify = storageFor(workspace)
+    const records = await verify.load()
+    expect(records.map((record) => record.eventId)).toEqual(['evt-owner-first'])
+    expect(verify.payloadOf('evt-owner-first')).toMatchObject({ eventId: 'evt-owner-first' })
+    expect(verify.payloadOf('evt-second')).toBeUndefined()
+    await verify.release()
+  }, 30_000)
+
+  it('lets only one contender take over a dead owner queue', async () => {
+    const bundle = await buildTestBundle(`
+import { OwnerIntakeFileStorage } from '../../src/host/runtime/owner-intake-storage.ts'
+const [mode, file, workspaceId, keyHex, eventId, scopeId] = process.argv.slice(2)
+const storage = new OwnerIntakeFileStorage({ workspaceId, file, key: () => Buffer.from(keyHex ?? '', 'hex') })
+const send = (message) => process.send === undefined ? undefined : new Promise((resolve) => process.send(message, () => resolve(undefined)))
+const payload = (id) => ({ eventId: id, sourceKind: 'direct_owner_event', rootSessionId: 'session-1', originTurn: 1, workspaceId, repositoryId: workspaceId })
+if (mode === 'owner') {
+  await storage.save(await storage.load())
+  await send({ type: 'ready', pid: process.pid })
+  setInterval(() => {}, 1000)
+} else {
+  process.on('message', async (message) => {
+    if (message?.type !== 'go') return
+    try {
+      await storage.load()
+    } catch (error) {
+      await send({ type: 'result', won: false, retryable: error?.retryable === true, message: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    storage.remember(eventId, payload(eventId))
+    await storage.save([{ eventId, scopeId, status: 'pending', attempts: 0, nextAttemptAt: Date.now() + 600000 }])
+    await send({ type: 'result', won: true })
+    process.on('message', async (next) => {
+      if (next?.type === 'release') {
+        await storage.release()
+        await send({ type: 'released' })
+        process.exit(0)
+      }
+    })
+    setInterval(() => {}, 1000)
+  })
+  await send({ type: 'ready' })
+  setInterval(() => {}, 1000)
+}
+`)
+    for (let round = 0; round < 3; round += 1) {
+      const workspace = await tempDirectory()
+      const args = [
+        ownerIntakeStateFile(workspace),
+        workspaceStoreKey(workspace),
+        OWNER_INTAKE_KEY.toString('hex'),
+      ]
+      const owner = await spawnTestChild(bundle, ['owner', ...args, 'evt-owner', 'scope-owner'])
+      await owner.waitFor('ready')
+      owner.child.kill()
+      await new Promise<void>((resolve) => owner.child.once('exit', () => resolve()))
+      const first = await spawnTestChild(bundle, ['contend', ...args, 'evt-a', 'scope-a'])
+      const second = await spawnTestChild(bundle, ['contend', ...args, 'evt-b', 'scope-b'])
+      await Promise.all([first.waitFor('ready'), second.waitFor('ready')])
+      first.send({ type: 'go' })
+      second.send({ type: 'go' })
+      const results = await Promise.all([first.waitFor('result'), second.waitFor('result')])
+      const winners = results.filter((result) => result.won === true)
+      const losers = results.filter((result) => result.won === false)
+      expect(winners).toHaveLength(1)
+      expect(losers).toHaveLength(1)
+      expect(losers[0]?.retryable).toBe(true)
+      const winner = results[0]?.won === true ? first : second
+      const loser = winner === first ? second : first
+      winner.send({ type: 'release' })
+      await winner.waitFor('released')
+      await new Promise<void>((resolve) => winner.child.once('exit', () => resolve()))
+      loser.child.kill()
+      const verify = storageFor(workspace)
+      const records = await verify.load()
+      expect(records).toHaveLength(1)
+      const winnerEventId = String(records[0]?.eventId)
+      expect(['evt-a', 'evt-b']).toContain(winnerEventId)
+      expect(verify.payloadOf(winnerEventId)).toMatchObject({ eventId: winnerEventId })
+      await verify.release()
+    }
+  }, 30_000)
+
+  it('reclassifies legacy signed unsupported unresolved records as non-blocking on load', async () => {
+    const workspace = await gitWorkspace()
+    await seedRecords(workspace, [
+      {
+        eventId: 'evt-legacy-prose',
+        scopeId: 'session-1',
+        status: 'unresolved',
+        attempts: 0,
+        nextAttemptAt: 0,
+        lastError: UNSUPPORTED_OWNER_TEXT_MESSAGE,
+      },
+    ])
+    const host = createHost(workspace)
+    apply(host)
+    const goal = await host.preExecute(host.agent, 'goal-legacy-prose', 'update_goal', {
+      action: 'complete',
+    })
+    expect(goal.result).toEqual({ kind: 'continue' })
+    expect(goal.nextCalled).toBe(true)
+    await host.close(host.agent, 1)
+    expect(textsFor(host, 'session-1')).not.toContain('unresolved and needs reconciliation')
+    const persisted = JSON.parse(await readFile(ownerIntakeStateFile(workspace), 'utf8')) as {
+      readonly records: unknown[]
+      readonly payloads: Record<string, unknown>
+    }
+    expect(persisted.records).toEqual([])
+    expect(persisted.payloads).toEqual({})
+
+    const other = await gitWorkspace()
+    await seedRecords(other, [
+      {
+        eventId: 'evt-invalid-evidence',
+        scopeId: 'session-1',
+        status: 'unresolved',
+        attempts: 0,
+        nextAttemptAt: 0,
+        lastError: 'invalid owner evidence: repository mismatch',
+      },
+    ])
+    const otherHost = createHost(other)
+    apply(otherHost)
+    const blocked = await otherHost.preExecute(
+      otherHost.agent,
+      'goal-invalid-evidence',
+      'update_goal',
+      {
+        action: 'complete',
+      },
+    )
+    expect(blocked.nextCalled).toBe(false)
+    expect(denialReason(blocked.result)).toContain('unresolved and needs reconciliation')
+  })
 })
 
 async function waitUntil(
@@ -1088,6 +1310,34 @@ interface BundleChild {
   readonly child: ChildProcess
   waitFor(type: string, timeoutMs?: number): Promise<Record<string, unknown>>
   send(message: Record<string, unknown>): void
+}
+
+async function buildTestBundle(source: string): Promise<string> {
+  const directory = await tempDirectory()
+  const outfile = join(directory, 'child.mjs')
+  buildSync({
+    stdin: {
+      contents: source,
+      resolveDir: dirname(fileURLToPath(import.meta.url)),
+      loader: 'ts',
+    },
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node24',
+    outfile,
+    logLevel: 'silent',
+  })
+  return outfile
+}
+
+async function spawnTestChild(bundle: string, args: readonly string[]): Promise<BundleChild> {
+  const child = spawn(process.execPath, [bundle, ...args], {
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    windowsHide: true,
+  })
+  childProcesses.push(child)
+  return watchBundleChild(child)
 }
 
 function watchBundleChild(child: ChildProcess): BundleChild {

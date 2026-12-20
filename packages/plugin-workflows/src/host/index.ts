@@ -377,7 +377,11 @@ import {
 } from './runs.js'
 import type { HandlerSpan } from './runtime/contracts.js'
 import type { HostRuntimeBridge } from './runtime/host-bridge.js'
-import { type OwnerIntakeGateDecision, OwnerIntakeRetry } from './runtime/owner-intake.js'
+import {
+  type OwnerIntakeGateDecision,
+  OwnerIntakeRetry,
+  UNSUPPORTED_OWNER_TEXT_MESSAGE,
+} from './runtime/owner-intake.js'
 import { OwnerIntakeFileStorage, ownerIntakeStateFile } from './runtime/owner-intake-storage.js'
 import { ProjectionStore } from './runtime/projections.js'
 import { HandlerLatencyRecorder, type MeasuredHandler, measuredCallback } from './runtime/spans.js'
@@ -3034,10 +3038,6 @@ export function apply(
     readonly intake: OwnerIntakeRetry
     readonly storage: OwnerIntakeFileStorage
   }
-  // execution/scope.ts returns this exact message for unsupported owner prose:
-  // the message is non-blocking intent noise, not invalid owner evidence.
-  const UNSUPPORTED_OWNER_TEXT_MESSAGE =
-    'the owner request is not a supported explicit scope or OpenSpec command; provide a structured scope, /openspec-apply-change <change>, or /openspec-archive-change <change>'
   /** One durable owner-intake queue per workspace, created on first observation. */
   const ownerIntakes = new Map<string, OwnerIntakeHandle>()
   const ownerInputValue = (value: unknown): OwnerEventInput | undefined => {
