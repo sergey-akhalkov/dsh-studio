@@ -1,6 +1,7 @@
 import { Worker } from 'node:worker_threads'
 import type { AreaWatermarks, JournalCheckpoint, JournalRecord } from './contracts.js'
 import type { OutboxEntry } from './journal.js'
+import type { VerifiedHistoryTaskPayload, VerifiedHistoryTaskResult } from './verified-history.js'
 
 export const DEFAULT_MAX_HEAVY_WORKERS = 2
 export const DEFAULT_MAX_HEAVY_QUEUE_ITEMS = 1024
@@ -174,6 +175,7 @@ export const HEAVY_TASK_NAMES = [
   'prompt/active-runs',
   'retention/plan',
   'runtime/cold-start-replay',
+  'verified-history/load',
   'projection/verify',
   'review/context',
   'review/prepare-inputs',
@@ -228,6 +230,7 @@ export interface HeavyTaskPayloads {
     readonly hmacKeyHex: string
     readonly maxSegmentBytes?: number
   }
+  readonly 'verified-history/load': VerifiedHistoryTaskPayload
   readonly 'projection/verify': { readonly document: unknown; readonly hmacKeyHex: string }
   readonly 'review/context': { readonly input: ReviewContextInputPayload }
   readonly 'review/prepare-inputs': { readonly worktree: string; readonly full?: boolean }
@@ -281,6 +284,7 @@ export interface HeavyTaskResults {
   readonly 'prompt/active-runs': { readonly text: string }
   readonly 'retention/plan': RetentionPlanResult
   readonly 'runtime/cold-start-replay': ColdStartReplayResult
+  readonly 'verified-history/load': VerifiedHistoryTaskResult
   readonly 'projection/verify': unknown
   readonly 'review/context': ReviewContextResult
   readonly 'review/prepare-inputs': PreparedReviewInputsResult
@@ -307,6 +311,12 @@ export type RuntimeErrorCode =
   | 'unknown-task'
   | 'task-failed'
   | 'worker-exit'
+  | 'file-too-large'
+  | 'unreadable-store'
+  | 'corrupt-hmac'
+  | 'invalid-run'
+  | 'stale-revision'
+  | 'stale-projection'
 
 export interface RuntimeErrorPayload {
   readonly code: RuntimeErrorCode

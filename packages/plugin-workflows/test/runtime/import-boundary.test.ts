@@ -42,6 +42,7 @@ const REQUIRED_RUNTIME_MODULES = [
   'shadow.ts',
   'execution-metrics.ts',
   'run-acceleration.ts',
+  'verified-history.ts',
 ] as const
 
 interface ModuleReference {

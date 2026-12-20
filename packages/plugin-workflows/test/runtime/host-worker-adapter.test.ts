@@ -11,11 +11,12 @@ import {
   recoverExecution,
 } from '../../src/host/execution/recovery.ts'
 import { defaultGit, worktreeDigest } from '../../src/host/git.ts'
+import { HostAuth } from '../../src/host/host-auth.ts'
 import { renderActiveRunsContext } from '../../src/host/prompt.ts'
 import { ReviewContextPlanner } from '../../src/host/review/reviewer-efficiency.ts'
 import { snapshotKey } from '../../src/host/review/snapshot-cache.ts'
 import { changedInputPaths, signatureHash } from '../../src/host/review-snapshot.ts'
-import type { WorkflowRun } from '../../src/host/runs.ts'
+import { createRun, type WorkflowRun, writeRun } from '../../src/host/runs.ts'
 import {
   HostWorkerAdapter,
   type HostWorkerAdapterOptions,
@@ -788,5 +789,53 @@ describe('HostWorkerAdapter', () => {
       context: { workspace: directory, values: {}, runGit: defaultGit },
     })
     expect(inlineEvidence).toMatchObject({ ok: true })
+  })
+
+  it('loads verified history with HMAC verification through the worker', async () => {
+    const adapter = createAdapter()
+    const hostKey = 'adapter-verified-history-key-0123456789'
+    const workspace = await temporaryDirectory('workflows-worker-history-')
+    const run = createRun({
+      id: 'run-adapter-00000001',
+      definition: 'task-review',
+      trigger: 'turn.stopping',
+      session: 'session-a',
+      workspace,
+      context: { name: 'auth' },
+      steps: ['prepare', 'review'],
+      now: 1_700_000_000_000,
+    })
+    expect(await writeRun(workspace, run, HostAuth.fromKey(hostKey))).toBe(true)
+    const hmacKeyHex = Buffer.from(hostKey, 'utf8').toString('hex')
+
+    const result = await adapter.runTask('verified-history/load', { workspace, hmacKeyHex })
+    expect(result.complete).toBe(true)
+    expect(result.source).toBe('full')
+    expect(result.revision).toMatch(/^[a-f0-9]{64}$/u)
+    expect(result.authority).toMatch(/^[a-f0-9]{64}$/u)
+    expect(result.runs.map((entry) => entry.id)).toEqual(['run-adapter-00000001'])
+    expect(result.activeRuns.map((entry) => entry.id)).toEqual(['run-adapter-00000001'])
+    expect(result.sessionId).toBeUndefined()
+
+    const session = await adapter.runTask('verified-history/load', {
+      workspace,
+      hmacKeyHex,
+      sessionId: 'session-a',
+    })
+    expect(session.sessionId).toBe('session-a')
+    expect(session.runs.map((entry) => entry.id)).toEqual(['run-adapter-00000001'])
+    expect(session.activeRuns.map((entry) => entry.id)).toEqual(['run-adapter-00000001'])
+    expect(session.revision).toBe(result.revision)
+
+    const wrongKey = 'different-adapter-history-key-0123456789'
+    await expect(
+      adapter.runTask('verified-history/load', {
+        workspace,
+        hmacKeyHex: Buffer.from(wrongKey, 'utf8').toString('hex'),
+      }),
+    ).rejects.toMatchObject({ code: 'corrupt-hmac' })
+    await expect(
+      adapter.runTask('verified-history/load', { workspace, hmacKeyHex: 'abcd' }),
+    ).rejects.toMatchObject({ code: 'invalid-request' })
   })
 })

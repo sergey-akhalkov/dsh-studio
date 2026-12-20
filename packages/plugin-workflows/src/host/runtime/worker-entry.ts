@@ -446,6 +446,29 @@ function readSignaturePayload(
   return { root, entries }
 }
 
+function verifiedHistoryRuntimeCode(code: string): RuntimeErrorCode {
+  switch (code) {
+    case 'invalid-request':
+      return 'invalid-request'
+    case 'queue-overflow':
+      return 'queue-items-overflow'
+    case 'file-too-large':
+      return 'file-too-large'
+    case 'unreadable-store':
+      return 'unreadable-store'
+    case 'corrupt-hmac':
+      return 'corrupt-hmac'
+    case 'invalid-run':
+      return 'invalid-run'
+    case 'stale-revision':
+      return 'stale-revision'
+    case 'stale-projection':
+      return 'stale-projection'
+    default:
+      return 'task-failed'
+  }
+}
+
 function stringArrayValue(value: unknown, label: string): string[] {
   if (!Array.isArray(value) || !value.every((entry) => typeof entry === 'string')) {
     throw new HeavyTaskError('invalid-request', `${label} must be a string array`)
@@ -706,6 +729,19 @@ async function executeTask(task: string, payload: unknown, signal?: AbortSignal)
       const watermarks = journal.watermarks()
       const outbox = await journal.pendingOutbox()
       return { checkpoint, records, watermarks, outbox }
+    }
+    case 'verified-history/load': {
+      const { executeVerifiedHistoryTask, VerifiedHistoryError } = await import(
+        './verified-history.js'
+      )
+      try {
+        return await executeVerifiedHistoryTask(payload, signal)
+      } catch (error) {
+        if (error instanceof VerifiedHistoryError) {
+          throw new HeavyTaskError(verifiedHistoryRuntimeCode(error.code), error.message)
+        }
+        throw error
+      }
     }
     case 'projection/verify': {
       const record = expectPayload(payload, task)
