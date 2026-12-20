@@ -93,11 +93,12 @@ class FlakyStorage extends MemoryStorage {
   }
 
   override save(records: readonly StoredOwnerIntakeRecord[]): void {
+    this.saves += 1
     if (this.failures > 0) {
       this.failures -= 1
       throw new Error('checkpoint storage temporarily busy')
     }
-    super.save(records)
+    this.records = records.map((record) => ({ ...record }))
   }
 }
 
@@ -619,6 +620,7 @@ describe('OwnerIntakeRetry', () => {
       status: 'pending',
       durable: false,
     })
+    expect(intake.inspect('evt-retry')).toMatchObject({ status: 'pending', durable: false })
     expect(projections.isPoisoned('ws', 'evt-retry')).toBe(true)
     expect(intake.checkProtected('scope-a')).toMatchObject({
       allowed: false,
@@ -630,6 +632,11 @@ describe('OwnerIntakeRetry', () => {
     expect(attempts).toBe(0)
     await timers.advance(1)
     expect(attempts).toBe(1)
+    expect(intake.inspect('evt-retry')).toMatchObject({
+      status: 'pending',
+      attempts: 1,
+      durable: true,
+    })
     expect(storage.records).toEqual([
       {
         eventId: 'evt-retry',
@@ -652,6 +659,153 @@ describe('OwnerIntakeRetry', () => {
     expect(projections.isPoisoned('ws', 'evt-retry')).toBe(false)
     expect(intake.checkProtected('scope-a')).toEqual({ allowed: true })
     expect(storage.records).toEqual([])
+    await intake.dispose()
+  })
+
+  it('fails closed for protected checks until saved state finishes loading', async () => {
+    const timers = new FakeTimers()
+    const projections = new ProjectionStore()
+    let resolveLoad: ((records: readonly StoredOwnerIntakeRecord[]) => void) | undefined
+    const storage: OwnerIntakeStorage = {
+      load: () =>
+        new Promise<readonly StoredOwnerIntakeRecord[]>((resolve) => {
+          resolveLoad = resolve
+        }),
+      save: () => undefined,
+    }
+    const { intake } = createIntake({
+      timers,
+      projections,
+      storage,
+      apply: () => ({ status: 'applied' }),
+    })
+    expect(intake.checkProtected('scope-a')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_unavailable',
+      eventIds: [],
+      retryable: true,
+    })
+    const starting = intake.start()
+    expect(intake.checkProtected('scope-a')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_unavailable',
+      eventIds: [],
+      retryable: true,
+    })
+    expect(intake.checkProtected('scope-b')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_unavailable',
+      eventIds: [],
+      retryable: true,
+    })
+    if (resolveLoad === undefined) throw new Error('load was not requested')
+    resolveLoad([
+      {
+        eventId: 'evt-loaded',
+        scopeId: 'scope-a',
+        status: 'pending',
+        attempts: 2,
+        nextAttemptAt: 500,
+        lastError: 'busy',
+      },
+    ])
+    await starting
+    expect(projections.isPoisoned('ws', 'evt-loaded')).toBe(true)
+    expect(intake.checkProtected('scope-a')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-loaded'],
+      retryable: true,
+    })
+    expect(intake.checkProtected('scope-b')).toEqual({ allowed: true })
+    await timers.advance(500)
+    expect(projections.isPoisoned('ws', 'evt-loaded')).toBe(false)
+    expect(intake.checkProtected('scope-a')).toEqual({ allowed: true })
+
+    const plain = createIntake({
+      timers,
+      projections: new ProjectionStore(),
+      apply: () => ({ status: 'applied' }),
+    }).intake
+    expect(plain.checkProtected('scope-a')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_unavailable',
+      eventIds: [],
+      retryable: true,
+    })
+    await plain.start()
+    expect(plain.checkProtected('scope-a')).toEqual({ allowed: true })
+    await plain.dispose()
+    await intake.dispose()
+  })
+
+  it('reports durable truthfully on duplicate submit after a failed initial save and retries persistence', async () => {
+    const timers = new FakeTimers()
+    const storage = new FlakyStorage(2)
+    let attempts = 0
+    const { intake, projections } = createIntake({
+      timers,
+      storage,
+      random: () => 1,
+      apply: () => {
+        attempts += 1
+        return { status: 'applied' }
+      },
+    })
+    expect(await intake.submit({ eventId: 'evt-a', scopeId: 'scope-a' })).toEqual({
+      ok: true,
+      duplicate: false,
+      status: 'pending',
+      durable: false,
+    })
+    expect(intake.inspect('evt-a')).toMatchObject({ status: 'pending', durable: false })
+    expect(storage.saves).toBe(1)
+    expect(attempts).toBe(0)
+    expect(timers.pendingDelays()).toEqual([100])
+
+    expect(await intake.submit({ eventId: 'evt-a', scopeId: 'scope-a' })).toEqual({
+      ok: true,
+      duplicate: true,
+      status: 'pending',
+      durable: false,
+    })
+    expect(storage.saves).toBe(2)
+    expect(intake.inspect('evt-a')).toMatchObject({ durable: false })
+    expect(attempts).toBe(0)
+    expect(timers.pendingDelays()).toEqual([100])
+
+    expect(await intake.submit({ eventId: 'evt-a', scopeId: 'scope-a' })).toEqual({
+      ok: true,
+      duplicate: true,
+      status: 'pending',
+      durable: true,
+    })
+    expect(storage.saves).toBe(3)
+    expect(storage.records).toEqual([
+      {
+        eventId: 'evt-a',
+        scopeId: 'scope-a',
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: 0,
+      },
+    ])
+    expect(intake.inspect('evt-a')).toMatchObject({ durable: true })
+    expect(attempts).toBe(0)
+    expect(timers.pendingDelays()).toEqual([0])
+
+    await timers.advance(0)
+    expect(attempts).toBe(1)
+    expect(projections.isPoisoned('ws', 'evt-a')).toBe(false)
+    expect(storage.records).toEqual([])
+    expect(timers.pendingDelays()).toEqual([])
+    expect(await intake.submit({ eventId: 'evt-a', scopeId: 'scope-a' })).toEqual({
+      ok: true,
+      duplicate: true,
+      status: 'applied',
+      durable: true,
+    })
+    expect(attempts).toBe(1)
     await intake.dispose()
   })
 
