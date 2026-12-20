@@ -377,7 +377,7 @@ import {
   writeRun,
   writeRunSync,
 } from './runs.js'
-import type { HandlerSpan } from './runtime/contracts.js'
+import type { DefinitionsState, HandlerSpan, ProtectedOperation } from './runtime/contracts.js'
 import type { HostRuntimeBridge } from './runtime/host-bridge.js'
 import {
   ObservedOwnerIntakeRetry,
@@ -387,6 +387,11 @@ import {
   readOwnerIntakeStateReadOnly,
   readOwnerIntakeStateReadOnlySync,
 } from './runtime/integration-owner-intake.js'
+import {
+  type PreparedProtectedAction,
+  ProtectedActionCoordinator,
+  type ProtectedObservation,
+} from './runtime/integration-protected.js'
 import { HostHeavyTasks } from './runtime/integration-worker.js'
 import {
   type OwnerIntakeGateDecision,
@@ -2616,7 +2621,29 @@ export function apply(
   // host that loads the engine after the OpenSpec plugin.
   try {
     const archiveGateService: WorkflowsArchiveGateService = {
-      authorizeAndCheck: (workspace, change) => authorizeArchiveFromClick(workspace, change),
+      authorizeAndCheck: async (workspace, change) => {
+        const workerRefusal = protectedWorkerRefusal('archive')
+        if (workerRefusal !== undefined) {
+          return { ok: false, reason: workerRefusal }
+        }
+        const outcome = await protectedActions.runProtected({
+          workspace,
+          operation: 'archive',
+          session: 'archive-click',
+          turn: '0',
+          callId: `archive-click:${change}`,
+          operationFingerprint: `archive-click:${workspaceStoreKey(workspace)}:${change}`,
+          // The user click is the final authorization and never needs the
+          // trigger catalog; an empty definitions state is authoritative here.
+          definitions: { state: 'empty', revision: 'archive-click' },
+          gate: () => ({ allow: true }),
+          run: async () => await authorizeArchiveFromClick(workspace, change),
+        })
+        if (!outcome.ok) {
+          return { ok: false, reason: `${outcome.status} ${outcome.code}: ${outcome.reason}` }
+        }
+        return outcome.value
+      },
     }
     ctx.provide('workflowsArchiveGate', archiveGateService)
   } catch (error) {
@@ -14644,6 +14671,27 @@ export function apply(
           } finally {
             await releaseArchive()
           }
+          const preparedArchive = await protectedActions.prepareProtected({
+            workspace,
+            operation: 'archive',
+            session: sessionId,
+            turn: String(entryTurn ?? 0),
+            generation: sessionGenerationAtEntry,
+            callId: `archive:${String(exec.callId ?? archive.change)}`,
+            operationFingerprint: protectedExecFingerprint(workspace, exec, command),
+            definitions: protectedDefinitionsState(workspace),
+            gate: () => ({ allow: true }),
+            recovery: async () => {
+              await loadDefinitions(workspace)
+            },
+          })
+          if (!preparedArchive.ok) {
+            return {
+              kind: 'deny',
+              reason: `the archive is refused: ${preparedArchive.status} ${preparedArchive.code}: ${preparedArchive.reason}`,
+            }
+          }
+          rememberPreparedProtected(protectedCallKey(workspace, exec), preparedArchive.prepared)
         }
         if (parseMergeCommand(command, { base: 'main' }) !== undefined) {
           const workerRefusal = protectedWorkerRefusal('merge')
@@ -14752,6 +14800,33 @@ export function apply(
         callId: String(exec.callId),
       })
       if (writeDecision?.kind === 'deny') return { kind: 'deny', reason: writeDecision.reason }
+      if (
+        exec.name === 'update_goal' &&
+        isRecord(exec.arguments) &&
+        exec.arguments.action === 'complete'
+      ) {
+        const preparedGoal = await protectedActions.prepareProtected({
+          workspace,
+          operation: 'goal-completion',
+          session: sessionId,
+          turn: String(entryTurn ?? 0),
+          generation: sessionGenerationAtEntry,
+          callId: `goal:${String(exec.callId ?? sessionId)}`,
+          operationFingerprint: protectedExecFingerprint(workspace, exec, command),
+          definitions: protectedDefinitionsState(workspace),
+          gate: () => ({ allow: true }),
+          recovery: async () => {
+            await loadDefinitions(workspace)
+          },
+        })
+        if (!preparedGoal.ok) {
+          return {
+            kind: 'deny',
+            reason: `the goal completion is refused: ${preparedGoal.status} ${preparedGoal.code}: ${preparedGoal.reason}`,
+          }
+        }
+        rememberPreparedProtected(protectedCallKey(workspace, exec), preparedGoal.prepared)
+      }
       if (pendingManagedMerge !== undefined) {
         const callKey = managedMergeCallKey(workspace, exec.callId)
         if (callKey !== undefined) {
@@ -14860,6 +14935,117 @@ export function apply(
     return gitDigest === undefined
       ? `fs:${evidenceDigest}`
       : `git:${gitDigest}:fs:${evidenceDigest}`
+  }
+  const protectedStoreRevision = (workspace: string): string => String(runStoreRevision(workspace))
+  const protectedDefinitionsState = (workspace: string): DefinitionsState => {
+    const loaded = definitionsReady(workspace)
+    const revision = `defs:${String(definitionLoadRevisions.get(workspace) ?? 0)}:${definitionsRegistry.revision}`
+    if (loaded !== undefined) {
+      return { state: loaded.length === 0 ? 'empty' : 'ready', revision }
+    }
+    if (definitionLoadFailed.get(workspace) === true) {
+      return { state: 'failed', revision, error: 'the workflow definitions could not be loaded' }
+    }
+    return { state: 'loading', revision }
+  }
+  const protectedObservationDigest = async (workspace: string): Promise<string> => {
+    const hash = createHash('sha256')
+    const walk = async (directory: string, prefix: string): Promise<void> => {
+      const entries = await readdir(directory, { withFileTypes: true }).catch(() => [])
+      for (const entry of [...entries].sort((left, right) => left.name.localeCompare(right.name))) {
+        const relativePath = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+        const fullPath = join(directory, entry.name)
+        if (entry.isDirectory()) {
+          await walk(fullPath, relativePath)
+        } else if (entry.isFile()) {
+          hash.update(relativePath).update('\u0000')
+          hash.update(await readFile(fullPath).catch(() => Buffer.alloc(0))).update('\u0000')
+        }
+      }
+    }
+    await walk(join(workspace, 'openspec', 'changes'), 'openspec/changes')
+    await walk(join(workspace, '.dsh', 'workflows', 'records'), '.dsh/workflows/records')
+    await walk(join(workspace, '.dsh', 'workflows', 'notes'), '.dsh/workflows/notes')
+    await walk(join(workspace, '.dsh', 'workflows', 'receipts'), '.dsh/workflows/receipts')
+    await walk(join(workspace, '.dsh', 'workflows', 'runs'), '.dsh/workflows/runs')
+    return hash.digest('hex')
+  }
+  const protectedObservationFor = async (
+    workspace: string,
+  ): Promise<ProtectedObservation | undefined> => {
+    try {
+      const changeRevision = await protectedObservationDigest(workspace)
+      const head =
+        (await resolveCommit(workspace, 'HEAD', defaultGit).catch(() => undefined)) ??
+        `nogit:${workspaceStoreKey(workspace)}`
+      const refs: Record<string, string> = { HEAD: head }
+      const inputDigest = `fs:${changeRevision}:${head}:${Object.entries(refs)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([ref, sha]) => `${ref}=${sha}`)
+        .join(',')}`
+      return {
+        storeRevision: protectedStoreRevision(workspace),
+        changeRevision,
+        evidenceRevision: changeRevision,
+        ownerFrontier: 0,
+        evaluatedThrough: 0,
+        head,
+        inputDigest,
+        refs,
+      }
+    } catch {
+      return undefined
+    }
+  }
+  const protectedActions = new ProtectedActionCoordinator({
+    observe: protectedObservationFor,
+    storeRevision: protectedStoreRevision,
+    auth: async () => storedAuth ?? (await ensureAuth()),
+    workerHealth: () =>
+      workerEntryConfigured && heavyTasks.health() === 'degraded' ? 'degraded' : 'ready',
+  })
+  ctx.effect(() => () => {
+    protectedActions.dispose()
+  })
+  const preparedProtectedByCall = new Map<string, PreparedProtectedAction>()
+  const protectedCallKey = (workspace: string, exec: Readonly<ToolExecution>): string =>
+    `${workspaceStoreKey(workspace)}\u0000${String(exec.agent?.session.id ?? '')}\u0000${String(exec.callId ?? '')}`
+  const rememberPreparedProtected = (key: string, prepared: PreparedProtectedAction): void => {
+    const previous = preparedProtectedByCall.get(key)
+    if (previous !== undefined) {
+      void protectedActions.abandonPrepared(previous).catch(() => undefined)
+    }
+    if (preparedProtectedByCall.size >= 256) {
+      const oldest = preparedProtectedByCall.keys().next().value
+      if (oldest !== undefined) preparedProtectedByCall.delete(oldest)
+    }
+    preparedProtectedByCall.set(key, prepared)
+  }
+  const protectedExecFingerprint = (
+    workspace: string,
+    exec: Readonly<ToolExecution>,
+    command: string | undefined,
+  ): string => {
+    let args = ''
+    try {
+      args = JSON.stringify(exec.arguments ?? null) ?? ''
+    } catch {
+      args = String(exec.callId ?? exec.name)
+    }
+    return createHash('sha256')
+      .update(
+        `${workspaceStoreKey(workspace)}\u0000${exec.name}\u0000${command ?? ''}\u0000${args}`,
+      )
+      .digest('hex')
+  }
+  const mutationProtectedOperation = (action: string): ProtectedOperation => {
+    if (action === 'adopt') return 'workflows-adopt'
+    if (action === 'note') return 'workflows-note'
+    if (action === 'evidence') return 'workflows-evidence'
+    if (action.startsWith('execution_') || action.startsWith('integration_')) {
+      return 'workflows-execution'
+    }
+    return 'workflows-update'
   }
   const preExecuteOperationKey = (
     workspace: string,
@@ -15487,13 +15673,75 @@ export function apply(
             `the checkout is not at the change branch "${managed.branch}"; the managed base update runs nothing`,
           )
         }
-        const result = await workflowsMergeGateService.baseUpdate({
+        const mergeGate = workflowsMergeGateService
+        const actorSession = String(agent.session.id)
+        const protectedBase = await protectedActions.runProtected({
           workspace,
-          change: managed.change,
-          branch: managed.branch,
-          base: managed.base,
-          signal: exec.signal,
+          operation: 'managed-merge',
+          session: actorSession,
+          turn: String(turns.get(actorSession) ?? 0),
+          generation: sessionGeneration(actorSession),
+          callId: `base-update:${String(exec.callId ?? managed.change)}`,
+          operationFingerprint: protectedExecFingerprint(workspace, exec, command),
+          definitions: protectedDefinitionsState(workspace),
+          recovery: async () => {
+            await loadDefinitions(workspace)
+          },
+          gate: async () => {
+            const workerRefusal = protectedWorkerRefusal('merge')
+            if (workerRefusal !== undefined) {
+              return {
+                allow: false,
+                reason: workerRefusal,
+                status: 'PENDING',
+                code: 'worker-degraded',
+                retryable: true,
+              }
+            }
+            const intakeRefusal = ownerIntakeCheck(workspace, actorSession, 'merge')
+            if (intakeRefusal !== undefined) {
+              return { allow: false, reason: intakeRefusal }
+            }
+            const [liveBranch, liveHeadNow] = await Promise.all([
+              resolveCommit(workspace, managed.branch, defaultGit).catch(() => undefined),
+              resolveCommit(workspace, 'HEAD', defaultGit).catch(() => undefined),
+            ])
+            if (liveBranch !== branchHead || liveHeadNow !== head) {
+              return {
+                allow: false,
+                reason: 'the checkout moved before the protected base update; retry',
+                status: 'PENDING',
+                code: 'decision-stale',
+                retryable: true,
+              }
+            }
+            return { allow: true }
+          },
+          run: async () => {
+            const [liveBranch, liveHeadNow] = await Promise.all([
+              resolveCommit(workspace, managed.branch, defaultGit).catch(() => undefined),
+              resolveCommit(workspace, 'HEAD', defaultGit).catch(() => undefined),
+            ])
+            if (liveBranch !== branchHead || liveHeadNow !== head) {
+              throw new Error(
+                'the checkout moved before the managed base update; no merge was executed',
+              )
+            }
+            return await mergeGate.baseUpdate({
+              workspace,
+              change: managed.change,
+              branch: managed.branch,
+              base: managed.base,
+              signal: exec.signal,
+            })
+          },
         })
+        if (!protectedBase.ok) {
+          return managedMergeFailure(
+            `the managed base update is refused: ${protectedBase.status} ${protectedBase.code}: ${protectedBase.reason}`,
+          )
+        }
+        const result = protectedBase.value
         if (!result.ok) {
           return managedMergeFailure(`the managed base update is refused: ${result.reason}`)
         }
@@ -15542,11 +15790,55 @@ export function apply(
           'the branch or base moved during authorization; recheck the live pair and retry',
         )
       }
-      try {
-        await defaultGit(['merge', '--no-ff', '--no-edit', pinnedBranch], workdir, exec.signal)
-      } catch (error) {
+      const mergeActorSession = String(agent.session.id)
+      const protectedMerge = await protectedActions.runProtected({
+        workspace,
+        operation: 'managed-merge',
+        session: mergeActorSession,
+        turn: String(turns.get(mergeActorSession) ?? 0),
+        generation: sessionGeneration(mergeActorSession),
+        callId: `merge:${String(exec.callId ?? managed.change)}`,
+        operationFingerprint: protectedExecFingerprint(workspace, exec, command),
+        definitions: protectedDefinitionsState(workspace),
+        recovery: async () => {
+          await loadDefinitions(workspace)
+        },
+        gate: async () => {
+          const workerRefusal = protectedWorkerRefusal('merge')
+          if (workerRefusal !== undefined) {
+            return {
+              allow: false,
+              reason: workerRefusal,
+              status: 'PENDING',
+              code: 'worker-degraded',
+              retryable: true,
+            }
+          }
+          const intakeRefusal = ownerIntakeCheck(workspace, mergeActorSession, 'merge')
+          if (intakeRefusal !== undefined) return { allow: false, reason: intakeRefusal }
+          return { allow: true }
+        },
+        run: async () => {
+          const [liveBranch, liveBase, liveHeadNow] = await Promise.all([
+            resolveCommit(workspace, managed.branch, defaultGit).catch(() => undefined),
+            resolveCommit(workdir, managed.base, defaultGit).catch(() => undefined),
+            resolveCommit(workdir, 'HEAD', defaultGit).catch(() => undefined),
+          ])
+          if (
+            liveBranch !== pinnedBranch ||
+            liveBase !== pinnedBase ||
+            liveHeadNow !== pinnedBase
+          ) {
+            throw new Error(
+              'the source branch, target base or checkout head moved before the protected merge; no merge was executed',
+            )
+          }
+          await defaultGit(['merge', '--no-ff', '--no-edit', pinnedBranch], workdir, exec.signal)
+        },
+      })
+      if (!protectedMerge.ok) {
         return managedMergeFailure(
-          `the managed merge failed: ${error instanceof Error ? error.message : String(error)}`,
+          `the managed merge is refused: ${protectedMerge.status} ${protectedMerge.code}: ${protectedMerge.reason}`,
         )
       }
       const mergedHead = await resolveCommit(workdir, 'HEAD', defaultGit)
@@ -15577,6 +15869,54 @@ export function apply(
         const workspace = workspaceFor(services, agent.session)
         if (workspace === undefined) return next()
         const command = shellCommandOf(exec)
+        // Consume the one-time protected authorization only at the actual side
+        // effect: archive and goal completion run `next()` under the same lease
+        // fence and fresh signed store revalidation, never from the prepared
+        // decision alone.
+        let protectedExecOperation: ProtectedOperation | undefined
+        if (command !== undefined) {
+          const archive = parseArchiveCommand(command, workspace)
+          if (
+            archive?.kind === 'archive' ||
+            (archive === undefined && rawArchiveAction(maskMessageArguments(command)) !== undefined)
+          ) {
+            protectedExecOperation = 'archive'
+          }
+        }
+        if (
+          protectedExecOperation === undefined &&
+          exec.name === 'update_goal' &&
+          isRecord(exec.arguments) &&
+          exec.arguments.action === 'complete'
+        ) {
+          protectedExecOperation = 'goal-completion'
+        }
+        if (protectedExecOperation !== undefined) {
+          const protectedKey = protectedCallKey(workspace, exec)
+          const prepared = preparedProtectedByCall.get(protectedKey)
+          preparedProtectedByCall.delete(protectedKey)
+          if (prepared === undefined) {
+            return Promise.resolve(
+              managedMergeFailure(
+                'workflows state is being prepared; retry the call (PENDING defer-unavailable)',
+              ),
+            )
+          }
+          return runInBackground(workspace, 'protected-execute', async () => {
+            const outcome = await protectedActions.executeProtected(prepared, () => next())
+            if (!outcome.ok) {
+              const label = protectedExecOperation === 'archive' ? 'archive' : 'goal completion'
+              return managedMergeFailure(
+                `the ${label} is refused: ${outcome.status} ${outcome.code}${outcome.retryable ? ' (retryable)' : ''}: ${outcome.reason}`,
+              )
+            }
+            return outcome.value as ToolExecutionResult
+          }).catch((error: unknown) =>
+            managedMergeFailure(
+              `workflows: the protected ${protectedExecOperation} wrapper failed internally (${boundedError(error)}); the call was not run`,
+            ),
+          )
+        }
         if (command === undefined) return next()
         const shape = parseMergeCommand(command, { base: 'main' })
         if (shape === undefined || shape.kind === 'merge-control') return next()
@@ -20076,6 +20416,79 @@ export function apply(
             }
             if (toolHandler === undefined) {
               return { text: await executeWorkflowsTool(args, host, requestedAt) }
+            }
+            if (
+              toolHandler === 'workflows.mutation' &&
+              action !== undefined &&
+              action !== 'start' &&
+              action !== 'resume' &&
+              action !== 'cancel'
+            ) {
+              const operation = mutationProtectedOperation(action)
+              const fingerprint = createHash('sha256')
+                .update(
+                  JSON.stringify([workspaceStoreKey(workspace), sessionIdAtEntry, action, args]),
+                )
+                .digest('hex')
+              return {
+                text: await handlerLatency.measureAsync(toolHandler, async () => {
+                  const outcome = await protectedActions.runProtected({
+                    workspace,
+                    operation,
+                    session: sessionIdAtEntry,
+                    turn: String(entryTurn ?? 0),
+                    generation: sessionGenerationAtEntry,
+                    callId: `workflows:${action}:${fingerprint.slice(0, 24)}`,
+                    operationFingerprint: fingerprint,
+                    definitions: protectedDefinitionsState(workspace),
+                    recovery: async () => {
+                      await loadDefinitions(workspace)
+                    },
+                    gate: () => {
+                      if (
+                        exec.signal?.aborted === true ||
+                        sessionGeneration(sessionIdAtEntry) !== sessionGenerationAtEntry ||
+                        turnCancelled(sessionIdAtEntry, entryTurn)
+                      ) {
+                        return {
+                          allow: false,
+                          reason: 'the workflow mutation was stopped before execution',
+                        }
+                      }
+                      const workerRefusal = protectedWorkerRefusal('workflows mutation')
+                      if (workerRefusal !== undefined) {
+                        return {
+                          allow: false,
+                          reason: workerRefusal,
+                          status: 'PENDING',
+                          code: 'worker-degraded',
+                          retryable: true,
+                        }
+                      }
+                      const intakeRefusal = ownerIntakeCheck(
+                        workspace,
+                        sessionIdAtEntry,
+                        'workflows mutation',
+                      )
+                      if (intakeRefusal !== undefined) {
+                        return { allow: false, reason: intakeRefusal }
+                      }
+                      return { allow: true }
+                    },
+                    run: async () => await executeWorkflowsTool(args, host, requestedAt),
+                  })
+                  if (!outcome.ok) {
+                    return JSON.stringify({
+                      ok: false,
+                      status: outcome.status,
+                      code: outcome.code,
+                      retryable: outcome.retryable,
+                      reason: outcome.reason,
+                    })
+                  }
+                  return outcome.value
+                }),
+              }
             }
             return {
               text: await handlerLatency.measureAsync(toolHandler, () =>

@@ -25,6 +25,12 @@ const WORKER_PURE_HOST_IMPORTS = new Set([
   '../review/snapshot-cache.js',
 ])
 
+// The live protected-action integration module owns the Host-side two-phase
+// guard; ProtectedExecutionHost itself stays outside runtime and is pointed at
+// the same runtime leases/projections.
+const INTEGRATION_PROTECTED = resolve(RUNTIME_DIR, 'integration-protected.ts')
+const INTEGRATION_PROTECTED_HOST_IMPORTS = new Set(['../protected-execution-host.js'])
+
 const REQUIRED_RUNTIME_MODULES = [
   'contracts.ts',
   'scheduler.ts',
@@ -120,6 +126,12 @@ function boundaryViolation(importer: string, reference: ModuleReference): string
   if (importer === WORKER_ENTRY && WORKER_PURE_HOST_IMPORTS.has(specifier)) {
     if (!existsSync(sourceTarget) || !statSync(sourceTarget).isFile()) {
       return `${location} imports unresolved pure host module '${specifier}'`
+    }
+    return undefined
+  }
+  if (importer === INTEGRATION_PROTECTED && INTEGRATION_PROTECTED_HOST_IMPORTS.has(specifier)) {
+    if (!existsSync(sourceTarget) || !statSync(sourceTarget).isFile()) {
+      return `${location} imports unresolved protected-host module '${specifier}'`
     }
     return undefined
   }
