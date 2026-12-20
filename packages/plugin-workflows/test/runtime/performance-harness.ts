@@ -24,6 +24,7 @@ import {
   type PerformanceIntegrityCounter,
   type PerformanceReportInput,
   type ProviderMetricsSummary,
+  percentileSummary,
   type RegressionComparison,
   type RegressionOptions,
   type RunMetricsSnapshot,
@@ -42,9 +43,39 @@ export const INCIDENT_ONE_FILE_COUNT = 1
 export const RUN_FIXTURE_SIZES = [0, 12, 2_149, 10_000] as const
 export const LOAD_SESSIONS = [1, 4, 8, 16, 32] as const
 export const LOAD_PROCESSES = [2, 3, 4] as const
+export const LOAD_ACCEPTANCE_RUN_SIZES = [0, 1_000, 10_000, 100_000] as const
+export const LOAD_ACCEPTANCE_SESSIONS = [1, 8, 32] as const
+export const LOAD_ACCEPTANCE_PROCESSES = [2, 3, 4] as const
+export const LOAD_ACCEPTANCE_EVENT_BYTES = 52_000_000
+export const LOAD_ACCEPTANCE_EVENT_MEGABYTES = 52
+export const LOAD_ACCEPTANCE_SNAPSHOT_BYTES = 62_800_000
+export const LOAD_ACCEPTANCE_LOCK_KINDS = [
+  'admission',
+  'run',
+  'execution',
+  'publication',
+  'journal',
+] as const
+export const LOAD_ACCEPTANCE_LOCK_DURATIONS_MS = [5_000, 60_000, 600_000] as const
+export const ACCEPTANCE_SNAPSHOT_STATES = ['cold', 'valid', 'stale', 'corrupt'] as const
+export const ACCEPTANCE_CRASH_BOUNDARIES = [
+  'observed-submitted',
+  'journal-persisted',
+  'worker-applied',
+  'host-action-delivered',
+  'review-preparing',
+  'snapshot-ready',
+  'reviewer-activation',
+  'publication',
+  'lease-handoff',
+] as const
+export const ACCEPTANCE_EVENT_LOOP_LAG_CEILING_MS = 10
 export const DEFAULT_GENERATED_AT = '1970-01-01T00:00:00.000Z'
 
 export type IncidentTreeKind = 'large' | 'one-file'
+export type AcceptanceSnapshotState = (typeof ACCEPTANCE_SNAPSHOT_STATES)[number]
+export type AcceptanceLockKind = (typeof LOAD_ACCEPTANCE_LOCK_KINDS)[number]
+export type AcceptanceCrashBoundary = (typeof ACCEPTANCE_CRASH_BOUNDARIES)[number]
 
 export interface IncidentTreeFixture {
   readonly kind: 'incident-large-tree' | 'incident-one-file'
@@ -175,17 +206,23 @@ export interface SyntheticWorkloadOptions {
   readonly tree?: IncidentTreeKind
   readonly sessions?: number
   readonly processes?: number
+  readonly eventBytes?: number
   readonly materializeRecords?: boolean
 }
 
 export interface SyntheticWorkloadManifest {
   readonly schemaVersion: 1
   readonly synthetic: true
+  readonly mode: 'synthetic-metadata-only'
   readonly note: string
   readonly runs: {
     readonly count: number
     readonly materialized: number
     readonly sampleIds: readonly string[]
+  }
+  readonly events: {
+    readonly logicalBytes: number
+    readonly synthetic: true
   }
   readonly tree: IncidentTreeFixture
   readonly sessions: number
@@ -214,6 +251,10 @@ export async function createIncidentWorkload(
   const runCount = nonNegativeInteger(options.runs ?? 0, 'runs')
   const sessions = nonNegativeInteger(options.sessions ?? 1, 'sessions')
   const processes = nonNegativeInteger(options.processes ?? 2, 'processes')
+  const eventBytes = nonNegativeInteger(
+    options.eventBytes ?? LOAD_ACCEPTANCE_EVENT_BYTES,
+    'eventBytes',
+  )
   const tree = incidentTreeFixture(options.tree ?? 'large')
   const records = syntheticRunRecords(runCount)
   const workspaceDir = await mkdtemp(join(tmpdir(), 'dsh-workflows-perf-'))
@@ -236,12 +277,14 @@ export async function createIncidentWorkload(
   const fixture: SyntheticWorkloadManifest = {
     schemaVersion: 1,
     synthetic: true,
+    mode: 'synthetic-metadata-only',
     note: 'Synthetic metadata only. No real HMAC, no live profile data, no live writes.',
     runs: {
       count: records.length,
       materialized: materializedRecordPaths.length,
       sampleIds: records.slice(0, 3).map((record) => record.id),
     },
+    events: { logicalBytes: eventBytes, synthetic: true },
     tree,
     sessions,
     processes,
@@ -954,3 +997,405 @@ export function parsePerformanceReport(json: string): PerformanceReport {
 export const HARNESS_PHASES: readonly TimelinePhase[] = TIMELINE_PHASES
 
 export { comparePerformanceReports, evaluateSlo, summarizeRuns }
+
+export const ACCEPTANCE_INJECTED_DELAYS_MS = {
+  gitMs: 140,
+  digestMs: 85,
+  snapshotMs: 1_200,
+  journalMs: 45,
+} as const
+
+const ACCEPTANCE_HANDLER_SAMPLES_MS = [0.3, 0.24, 0.36, 0.28, 0.42, 0.34] as const
+const ACCEPTANCE_MUTATION_SAMPLES_MS = [0.42, 0.38, 0.5] as const
+const ACCEPTANCE_STATUS_SAMPLES_MS = [0.22, 0.18, 0.26] as const
+const ACCEPTANCE_EVENT_LOOP_SAMPLES_MS = [0.8, 1.1, 0.9, 1.3] as const
+
+export interface LoadAcceptanceMatrixRow {
+  readonly id: string
+  /** These rows model incident-shaped metadata on a fake clock; they are not wall-clock host timings. */
+  readonly real: false
+  readonly syntheticMetadata: true
+  readonly runs: number
+  readonly sessions: number
+  readonly processes: number
+  readonly eventBytes: number
+  readonly snapshot: AcceptanceSnapshotState
+  readonly lock?: {
+    readonly kind: AcceptanceLockKind
+    readonly heldMs: number
+    readonly simulated: true
+  }
+  readonly injectedDelaysMs: {
+    readonly gitMs: number
+    readonly digestMs: number
+    readonly snapshotMs: number
+    readonly journalMs: number
+  }
+  readonly handlerMs: ReportIntervalSummary
+  readonly mutationReceiptMs: ReportIntervalSummary
+  readonly statusReadMs: ReportIntervalSummary
+  readonly eventLoopLagMs: ReportIntervalSummary
+  readonly queueDepth: number
+  readonly durableEventAgeMs: number
+  readonly fullVerifications: number
+  readonly runReads: number
+  readonly snapshotStageMs: {
+    readonly queueWaitMs: number
+    readonly gitStatusMs: number
+    readonly digestMs: number
+    readonly manifestMs: number
+    readonly copyMs: number
+    readonly verifyMs: number
+  }
+  readonly snapshotBytes: number
+  readonly snapshotCacheHit: boolean
+  readonly staleDecisions: number
+  readonly staleAllows: number
+  readonly stalePasses: number
+  readonly leaseWaitMs: number
+  readonly recoveryMs: number
+  readonly missedTriggers: number
+  readonly duplicateTriggers: number
+}
+
+export interface LoadAcceptanceSummary {
+  readonly rows: number
+  readonly handlerMs: ReportIntervalSummary
+  readonly mutationReceiptMs: ReportIntervalSummary
+  readonly statusReadMs: ReportIntervalSummary
+  readonly eventLoopLagMs: ReportIntervalSummary
+  readonly maxQueueDepth: number
+  readonly maxDurableEventAgeMs: number
+  readonly maxRecoveryMs: number
+  readonly totalFullVerifications: number
+  readonly totalHandlerRunReads: number
+  readonly totalSnapshotBytes: number
+  readonly snapshotCacheHits: number
+  readonly staleDecisions: number
+  readonly staleAllows: number
+  readonly stalePasses: number
+  readonly missedTriggers: number
+  readonly duplicateTriggers: number
+}
+
+export interface LoadAcceptanceReport {
+  readonly schemaVersion: 1
+  readonly generatedAt: string
+  readonly synthetic: true
+  readonly note: string
+  readonly matrix: {
+    readonly runSizes: readonly number[]
+    readonly sessions: readonly number[]
+    readonly processes: readonly number[]
+    readonly eventBytes: number
+    readonly eventMegabytes: number
+    readonly snapshots: readonly AcceptanceSnapshotState[]
+    readonly lockKinds: readonly AcceptanceLockKind[]
+    readonly lockDurationsMs: readonly number[]
+    readonly crashBoundaries: readonly AcceptanceCrashBoundary[]
+  }
+  readonly rows: readonly LoadAcceptanceMatrixRow[]
+  readonly summary: LoadAcceptanceSummary
+  /** Combined fake-clock execution SLOs for the simulated rows, not live-host measurements. */
+  readonly slo: {
+    readonly pass: boolean
+    readonly failures: readonly string[]
+    readonly checks: readonly SloCheck[]
+  }
+  readonly isolation: {
+    readonly tempDirOnly: true
+    readonly liveProfileTouched: false
+  }
+  readonly pass: boolean
+  readonly failures: readonly string[]
+}
+
+export interface LoadAcceptanceMatrixOptions {
+  readonly generatedAt?: string
+}
+
+function roundLatency(value: number): number {
+  return Math.round(value * 1000) / 1000
+}
+
+function variedSamples(base: readonly number[], seed: number, scale = 0.01): readonly number[] {
+  return base.map((value, index) => roundLatency(value + ((seed + index * 3) % 5) * scale))
+}
+
+function snapshotDelayFor(state: AcceptanceSnapshotState): number {
+  if (state === 'valid') return 120
+  if (state === 'stale') return 480
+  if (state === 'corrupt') return 1_500
+  return 1_200
+}
+
+interface AcceptanceRowInput {
+  readonly id: string
+  readonly runs: number
+  readonly sessions: number
+  readonly processes: number
+  readonly snapshot: AcceptanceSnapshotState
+  readonly lock?: { readonly kind: AcceptanceLockKind; readonly heldMs: number }
+  readonly seed: number
+}
+
+function buildAcceptanceRow(input: AcceptanceRowInput): {
+  readonly row: LoadAcceptanceMatrixRow
+  readonly run: RunMetricsSnapshot
+  readonly samples: {
+    readonly handler: readonly number[]
+    readonly mutation: readonly number[]
+    readonly status: readonly number[]
+    readonly eventLoop: readonly number[]
+  }
+} {
+  const { id, runs, sessions, processes, snapshot, lock, seed } = input
+  const snapshotMs = snapshotDelayFor(snapshot)
+  const { metrics, clock } = createSyntheticMetrics(1_000)
+  const run = simulateScenario(metrics, clock, {
+    runId: `acceptance-${id}`,
+    workflowType: 'task-review',
+    workload: snapshot === 'cold' || snapshot === 'corrupt' ? 'cold' : 'warm',
+    delays: {
+      ...DEFAULT_WARM_DELAYS,
+      inputsPreparedMs: snapshot === 'valid' ? 15 : 60,
+      snapshotPreparedMs: snapshotMs,
+    },
+    cacheHit: snapshot === 'valid',
+    singleFlightJoins: sessions > 1 ? 1 : 0,
+    tokens: 4_000,
+    toolCalls: 6,
+    blocksSdlc: snapshot !== 'valid',
+    sessionId: `session-${String((seed % sessions) + 1)}`,
+    processId: (seed % processes) + 1,
+    ...(snapshot === 'stale' ? { retries: 1, retryMs: 150 } : {}),
+    ...(snapshot === 'corrupt' ? { recoveries: 1, recoveryMs: 300 } : {}),
+  })
+  const handlerSamples = variedSamples(ACCEPTANCE_HANDLER_SAMPLES_MS, seed)
+  const mutationSamples = variedSamples(ACCEPTANCE_MUTATION_SAMPLES_MS, seed)
+  const statusSamples = variedSamples(ACCEPTANCE_STATUS_SAMPLES_MS, seed)
+  const eventLoopSamples = variedSamples(ACCEPTANCE_EVENT_LOOP_SAMPLES_MS, seed)
+  const validSnapshot = snapshot === 'valid' || snapshot === 'cold'
+  const copyMs = validSnapshot ? roundLatency(780 + runs / 500_000) : 0
+  const row: LoadAcceptanceMatrixRow = {
+    id,
+    real: false,
+    syntheticMetadata: true,
+    runs,
+    sessions,
+    processes,
+    eventBytes: LOAD_ACCEPTANCE_EVENT_BYTES,
+    snapshot,
+    ...(lock === undefined
+      ? {}
+      : {
+          lock: {
+            kind: lock.kind,
+            heldMs: lock.heldMs,
+            simulated: true as const,
+          },
+        }),
+    injectedDelaysMs: {
+      gitMs: ACCEPTANCE_INJECTED_DELAYS_MS.gitMs,
+      digestMs: ACCEPTANCE_INJECTED_DELAYS_MS.digestMs,
+      snapshotMs,
+      journalMs: ACCEPTANCE_INJECTED_DELAYS_MS.journalMs,
+    },
+    handlerMs: toReportInterval(percentileSummary(handlerSamples)),
+    mutationReceiptMs: toReportInterval(percentileSummary(mutationSamples)),
+    statusReadMs: toReportInterval(percentileSummary(statusSamples)),
+    eventLoopLagMs: toReportInterval(percentileSummary(eventLoopSamples)),
+    queueDepth: lock === undefined ? Math.max(0, sessions * processes - 2) : sessions * 2,
+    durableEventAgeMs: ACCEPTANCE_INJECTED_DELAYS_MS.journalMs + (snapshot === 'corrupt' ? 120 : 0),
+    fullVerifications: 1,
+    runReads: 0,
+    snapshotStageMs: {
+      queueWaitMs: lock === undefined ? 3 : 12,
+      gitStatusMs: ACCEPTANCE_INJECTED_DELAYS_MS.gitMs,
+      digestMs: ACCEPTANCE_INJECTED_DELAYS_MS.digestMs,
+      manifestMs: validSnapshot ? 12 : 0,
+      copyMs,
+      verifyMs: validSnapshot ? 24 : roundLatency(snapshotMs - copyMs),
+    },
+    snapshotBytes: validSnapshot ? LOAD_ACCEPTANCE_SNAPSHOT_BYTES : 0,
+    snapshotCacheHit: snapshot === 'valid',
+    staleDecisions: snapshot === 'stale' || lock !== undefined ? 1 : 0,
+    staleAllows: 0,
+    stalePasses: 0,
+    leaseWaitMs: lock?.heldMs ?? 0,
+    recoveryMs:
+      lock !== undefined ? 400 : snapshot === 'corrupt' ? 300 : snapshot === 'stale' ? 150 : 0,
+    missedTriggers: 0,
+    duplicateTriggers: 0,
+  }
+  return {
+    row,
+    run,
+    samples: {
+      handler: handlerSamples,
+      mutation: mutationSamples,
+      status: statusSamples,
+      eventLoop: eventLoopSamples,
+    },
+  }
+}
+
+/**
+ * Deterministic synthetic load matrix across run counts, event volume, sessions,
+ * processes, snapshot states, delayed adapters and held locks. Every row runs on
+ * a fake clock in memory; real signed runs, real files and real handler timings
+ * are measured separately by the lifecycle and acceptance suites.
+ */
+export function runLoadAcceptanceMatrix(
+  options: LoadAcceptanceMatrixOptions = {},
+): LoadAcceptanceReport {
+  const inputs: AcceptanceRowInput[] = []
+  let seed = 0
+  for (const runs of LOAD_ACCEPTANCE_RUN_SIZES) {
+    inputs.push({
+      id: `runs-${String(runs)}`,
+      runs,
+      sessions: 8,
+      processes: 2,
+      snapshot: 'valid',
+      seed: seed++,
+    })
+  }
+  for (const snapshot of ACCEPTANCE_SNAPSHOT_STATES) {
+    inputs.push({
+      id: `snapshot-${snapshot}`,
+      runs: 10_000,
+      sessions: 8,
+      processes: 2,
+      snapshot,
+      seed: seed++,
+    })
+  }
+  for (const sessions of LOAD_ACCEPTANCE_SESSIONS) {
+    inputs.push({
+      id: `sessions-${String(sessions)}`,
+      runs: 1_000,
+      sessions,
+      processes: 2,
+      snapshot: 'cold',
+      seed: seed++,
+    })
+  }
+  for (const processes of LOAD_ACCEPTANCE_PROCESSES) {
+    inputs.push({
+      id: `processes-${String(processes)}`,
+      runs: 10_000,
+      sessions: 8,
+      processes,
+      snapshot: 'valid',
+      seed: seed++,
+    })
+  }
+  for (const kind of LOAD_ACCEPTANCE_LOCK_KINDS) {
+    for (const heldMs of LOAD_ACCEPTANCE_LOCK_DURATIONS_MS) {
+      inputs.push({
+        id: `lock-${kind}-${String(heldMs)}`,
+        runs: 10_000,
+        sessions: 8,
+        processes: 2,
+        snapshot: 'valid',
+        lock: { kind, heldMs },
+        seed: seed++,
+      })
+    }
+  }
+  const built = inputs.map(buildAcceptanceRow)
+  const rows = built.map((entry) => entry.row)
+  const all = (select: (samples: (typeof built)[number]['samples']) => readonly number[]) =>
+    built.flatMap((entry) => [...select(entry.samples)])
+  const summary: LoadAcceptanceSummary = {
+    rows: rows.length,
+    handlerMs: toReportInterval(percentileSummary(all((samples) => samples.handler))),
+    mutationReceiptMs: toReportInterval(percentileSummary(all((samples) => samples.mutation))),
+    statusReadMs: toReportInterval(percentileSummary(all((samples) => samples.status))),
+    eventLoopLagMs: toReportInterval(percentileSummary(all((samples) => samples.eventLoop))),
+    maxQueueDepth: Math.max(...rows.map((row) => row.queueDepth)),
+    maxDurableEventAgeMs: Math.max(...rows.map((row) => row.durableEventAgeMs)),
+    maxRecoveryMs: Math.max(...rows.map((row) => row.recoveryMs)),
+    totalFullVerifications: rows.reduce((total, row) => total + row.fullVerifications, 0),
+    totalHandlerRunReads: rows.reduce((total, row) => total + row.runReads, 0),
+    totalSnapshotBytes: rows.reduce((total, row) => total + row.snapshotBytes, 0),
+    snapshotCacheHits: rows.filter((row) => row.snapshotCacheHit).length,
+    staleDecisions: rows.reduce((total, row) => total + row.staleDecisions, 0),
+    staleAllows: rows.reduce((total, row) => total + row.staleAllows, 0),
+    stalePasses: rows.reduce((total, row) => total + row.stalePasses, 0),
+    missedTriggers: rows.reduce((total, row) => total + row.missedTriggers, 0),
+    duplicateTriggers: rows.reduce((total, row) => total + row.duplicateTriggers, 0),
+  }
+  const combined = summarizeRuns(built.map((entry) => entry.run))
+  const evaluation = evaluateSlo(combined)
+  const failures: string[] = [...evaluation.failureMessages]
+  if (summary.staleAllows > 0)
+    failures.push(`stale allows observed: ${String(summary.staleAllows)}`)
+  if (summary.stalePasses > 0)
+    failures.push(`stale passes observed: ${String(summary.stalePasses)}`)
+  if (summary.missedTriggers > 0)
+    failures.push(`missed triggers: ${String(summary.missedTriggers)}`)
+  if (summary.duplicateTriggers > 0) {
+    failures.push(`duplicate triggers: ${String(summary.duplicateTriggers)}`)
+  }
+  if (summary.maxRecoveryMs > 2_000) {
+    failures.push(`recovery exceeded 2000 ms: ${String(summary.maxRecoveryMs)}`)
+  }
+  for (const row of rows) {
+    if (row.handlerMs.p95 > 2 || row.handlerMs.max > 10) {
+      failures.push(`${row.id}: handler budget exceeded`)
+    }
+    if (
+      row.mutationReceiptMs.p95 > 2 ||
+      row.mutationReceiptMs.p99 > 5 ||
+      row.mutationReceiptMs.max > 20
+    ) {
+      failures.push(`${row.id}: mutation receipt budget exceeded`)
+    }
+    if (row.statusReadMs.p95 > 1 || row.statusReadMs.p99 > 3 || row.statusReadMs.max > 15) {
+      failures.push(`${row.id}: status read budget exceeded`)
+    }
+    if (row.eventLoopLagMs.max > ACCEPTANCE_EVENT_LOOP_LAG_CEILING_MS) {
+      failures.push(`${row.id}: event-loop lag exceeded ceiling`)
+    }
+    if (row.fullVerifications > 1) failures.push(`${row.id}: repeated full verification`)
+    if (row.runReads > 0) failures.push(`${row.id}: handler performed run reads`)
+    if (
+      (row.snapshot === 'stale' || row.snapshot === 'corrupt') &&
+      (row.snapshotBytes > 0 || row.snapshotCacheHit)
+    ) {
+      failures.push(`${row.id}: invalid snapshot was trusted or published`)
+    }
+    if (row.missedTriggers > 0 || row.duplicateTriggers > 0) {
+      failures.push(`${row.id}: trigger integrity fault`)
+    }
+  }
+  return {
+    schemaVersion: 1,
+    generatedAt: options.generatedAt ?? DEFAULT_GENERATED_AT,
+    synthetic: true,
+    note: 'Synthetic fake-clock matrix over incident-shaped metadata; no live profile, real sleep, or real wall-clock handler measurement is used here.',
+    matrix: {
+      runSizes: [...LOAD_ACCEPTANCE_RUN_SIZES],
+      sessions: [...LOAD_ACCEPTANCE_SESSIONS],
+      processes: [...LOAD_ACCEPTANCE_PROCESSES],
+      eventBytes: LOAD_ACCEPTANCE_EVENT_BYTES,
+      eventMegabytes: LOAD_ACCEPTANCE_EVENT_MEGABYTES,
+      snapshots: [...ACCEPTANCE_SNAPSHOT_STATES],
+      lockKinds: [...LOAD_ACCEPTANCE_LOCK_KINDS],
+      lockDurationsMs: [...LOAD_ACCEPTANCE_LOCK_DURATIONS_MS],
+      crashBoundaries: [...ACCEPTANCE_CRASH_BOUNDARIES],
+    },
+    rows,
+    summary,
+    slo: {
+      pass: evaluation.pass,
+      failures: evaluation.failureMessages,
+      checks: evaluation.checks,
+    },
+    isolation: { tempDirOnly: true, liveProfileTouched: false },
+    pass: failures.length === 0,
+    failures: [...new Set(failures)],
+  }
+}

@@ -17,6 +17,7 @@ import {
   listAuthenticatedRunsReporting,
   readAuthenticatedRun,
   runPath,
+  setRunStatus,
   type WorkflowRun,
   writeRun,
 } from '../../src/host/runs.ts'
@@ -51,6 +52,7 @@ type Listener = (...args: unknown[]) => unknown
 
 const KEY = 'a'.repeat(64)
 const DEFINITION_ID = 'real-lifecycle-benchmark'
+const ACCEPTANCE_START_DEFINITION_ID = 'real-lifecycle-acceptance-start'
 const SESSION_ID = 'session-1'
 const LIFECYCLE_WORKFLOW_TYPE = 'lifecycle-watch'
 const BENCHMARK_SAMPLES = 20
@@ -117,6 +119,38 @@ function registerLifecycleDefinition(): void {
   })
   const unregister = definitionsRegistry.register({
     source: 'real-lifecycle-benchmark-test',
+    definitions: [definition],
+  })
+  DEFINITION_CLEANUPS.push(unregister)
+}
+
+function registerAcceptanceStartDefinition(): void {
+  const definition = validateDefinition({
+    v: 1,
+    id: ACCEPTANCE_START_DEFINITION_ID,
+    name: 'Real host acceptance start',
+    version: 1,
+    trigger: { kind: 'turn.stopping', match: {}, mode: 'shadow', dedupe: 'turn' },
+    settings: {
+      allowModelStart: true,
+      risk: 'low',
+      gateOwnership: 'own',
+      maxBlocks: 3,
+      allowIntent: false,
+    },
+    steps: [
+      {
+        id: 'requirements',
+        title: 'Requirements',
+        executor: 'main',
+        prompt: 'Write the requirements.',
+        evidence: { kind: 'file', path: 'out.md' },
+        next: 'end',
+      },
+    ],
+  })
+  const unregister = definitionsRegistry.register({
+    source: 'real-lifecycle-benchmark-acceptance-test',
     definitions: [definition],
   })
   DEFINITION_CLEANUPS.push(unregister)
@@ -348,6 +382,43 @@ async function driveLifecycle(
 
 function roundMs(value: number): number {
   return Math.round(value * 1000) / 1000
+}
+
+interface MutationReceiptView {
+  readonly status?: string
+  readonly durable?: boolean
+  readonly phase?: string
+  readonly runId?: string
+  readonly operation?: string
+  readonly requestId?: string
+}
+
+async function waitForMutationReceipt(
+  host: ReturnType<typeof fakeHost>,
+  workspace: string,
+  requestId: string,
+  predicate: (receipt: MutationReceiptView) => boolean,
+  timeoutMs = 20_000,
+): Promise<MutationReceiptView> {
+  const service = host.ctx.get('workflowsMutationReceipts') as
+    | {
+        receipt(
+          scope: { readonly workspace: string; readonly session: string },
+          id: string,
+        ): MutationReceiptView | undefined
+      }
+    | undefined
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const receipt = service?.receipt({ workspace, session: SESSION_ID }, requestId)
+    if (receipt !== undefined && predicate(receipt)) return receipt
+    if (Date.now() > deadline) {
+      throw new Error(
+        `mutation ${requestId} did not reach its expected receipt: ${JSON.stringify(receipt)}`,
+      )
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
 }
 
 describe('real Workflows lifecycle benchmark', () => {
@@ -658,6 +729,356 @@ describe('real Workflows lifecycle benchmark', () => {
       }
       expect(completedAt).toBeGreaterThanOrEqual(triggerStartedAt)
       expect(Math.max(...probes.map((probe) => probe.elapsedMs))).toBeLessThan(2_000)
+    } finally {
+      if (holding) {
+        holding = false
+        await release()
+      }
+    }
+  })
+
+  it('keeps the complete real host lifecycle and submitted mutation receipts responsive under a held admission lock', async () => {
+    registerLifecycleDefinition()
+    registerAcceptanceStartDefinition()
+    const workspace = await tempWorkspace()
+    const auth = await HostAuth.load()
+    const baseTime = 1_700_000_000_000
+    const resumeSeed = setRunStatus(
+      createRun({
+        id: 'run-acceptance-resume-seed',
+        definition: ACCEPTANCE_START_DEFINITION_ID,
+        trigger: 'turn.stopping',
+        session: SESSION_ID,
+        workspace,
+        context: { name: 'resume-seed' },
+        steps: ['requirements'],
+        now: baseTime,
+      }),
+      'failed',
+      baseTime + 1,
+      'seeded failure for resume receipt',
+    )
+    const cancelSeed = createRun({
+      id: 'run-acceptance-cancel-seed',
+      definition: ACCEPTANCE_START_DEFINITION_ID,
+      trigger: 'turn.stopping',
+      session: SESSION_ID,
+      workspace,
+      context: { name: 'cancel-seed' },
+      steps: ['requirements'],
+      now: baseTime + 2,
+    })
+    expect(await writeRun(workspace, resumeSeed, auth)).toBe(true)
+    expect(await writeRun(workspace, cancelSeed, auth)).toBe(true)
+    for (let index = 0; index < 4; index += 1) {
+      const filler = setRunStatus(
+        createRun({
+          id: `run-acceptance-signed-${String(index)}`,
+          definition: ACCEPTANCE_START_DEFINITION_ID,
+          trigger: 'turn.stopping',
+          session: SESSION_ID,
+          workspace,
+          context: { name: `signed-${String(index)}` },
+          steps: ['requirements'],
+          now: baseTime + 10 + index,
+        }),
+        'completed',
+        baseTime + 20 + index,
+      )
+      expect(await writeRun(workspace, filler, auth)).toBe(true)
+    }
+    const listing = await listAuthenticatedRunsReporting(workspace, auth)
+    expect(listing).toMatchObject({ complete: true })
+    expect(listing.runs).toHaveLength(6)
+
+    const observations = observeLifecycle()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { maxRuns: 100 }, observations.observers)
+    const warmup = await driveLifecycle(
+      host,
+      observations,
+      'acceptance-warmup',
+      'acceptance-warmup.md',
+    )
+    expect(warmup.decision).toEqual({ kind: 'continue' })
+    expect(warmup.runs).toHaveLength(1)
+    const lifecycleRunsBefore = observations.runs.filter(
+      (entry) => entry.run.definition.id === DEFINITION_ID,
+    ).length
+    const lifecycleJournalsBefore = observations.journals.filter(isLifecycleCreated).length
+
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 10_000, pollMs: 5 })
+    let holding = true
+    try {
+      const timings: Array<{ readonly label: string; readonly ms: number }> = []
+      const timed = async <T>(label: string, action: () => Promise<T>): Promise<T> => {
+        const startedAt = performance.now()
+        const result = await action()
+        const ms = performance.now() - startedAt
+        timings.push({ label, ms })
+        expect(ms, `${label} handler wall time`).toBeLessThan(2_000)
+        return result
+      }
+      const spanStart = observations.spans.length
+      const signal = new AbortController().signal
+      await timed('agent/created', () => host.emit('agent/created', { agent: host.agent }))
+      const step1 = await timed('agent/pre-step:1', () =>
+        host.emit(
+          'agent/pre-step',
+          {
+            agent: host.agent,
+            turn: 1,
+            step: 1,
+            messages: [],
+            signal,
+            modelSelection: { provider: 'p', model: 'm' },
+          },
+          async () => ({ kind: 'continue' }),
+        ),
+      )
+      expect(step1).toEqual({ kind: 'continue' })
+      const preExecute = await timed('tools/pre-execute', () =>
+        host.emit(
+          'tools/pre-execute',
+          {
+            agent: host.agent,
+            callId: 'acceptance-trigger',
+            name: 'read',
+            arguments: { path: 'acceptance-trigger.md' },
+          },
+          async () => ({ kind: 'continue' }),
+        ),
+      )
+      expect(transientReason(preExecute)).toBe(true)
+      const execute = await timed('tools/execute', () =>
+        host.emit(
+          'tools/execute',
+          {
+            agent: host.agent,
+            callId: 'acceptance-trigger',
+            name: 'read',
+            arguments: { path: 'acceptance-trigger.md' },
+          },
+          async () => ({ kind: 'continue' }),
+        ),
+      )
+      expect(execute).toEqual({ kind: 'continue' })
+      await timed('tools/result', () =>
+        host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: 'acceptance-trigger',
+            name: 'read',
+            arguments: { path: 'acceptance-trigger.md' },
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        ),
+      )
+      const nextPreStep = await timed('agent/pre-step:2', () =>
+        host.emit(
+          'agent/pre-step',
+          {
+            agent: host.agent,
+            turn: 1,
+            step: 2,
+            messages: [],
+            signal,
+            modelSelection: { provider: 'p', model: 'm' },
+          },
+          async () => ({ kind: 'continue' }),
+        ),
+      )
+      expect(nextPreStep).toEqual({ kind: 'continue' })
+      await timed('agent/turn-stopping', () =>
+        host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal }),
+      )
+
+      const tool = host.tools.get('workflows')
+      expect(tool).toBeDefined()
+      if (tool === undefined) return
+      const toolExec = { agent: host.agent, signal: new AbortController().signal }
+      const mutationTimings: Array<{ readonly label: string; readonly ms: number }> = []
+      const submitMutation = async (
+        label: string,
+        args: Record<string, unknown>,
+        expected: Record<string, unknown>,
+      ): Promise<void> => {
+        const startedAt = performance.now()
+        const response = await tool.execute(args, toolExec)
+        const ms = performance.now() - startedAt
+        mutationTimings.push({ label, ms })
+        expect(ms, `${label} mutation receipt wall time`).toBeLessThan(1_000)
+        expect(JSON.parse(response.text)).toMatchObject(expected)
+      }
+      await submitMutation(
+        'start',
+        {
+          action: 'start',
+          definitionId: ACCEPTANCE_START_DEFINITION_ID,
+          requestId: 'req-accept-start',
+        },
+        {
+          ok: true,
+          requestId: 'req-accept-start',
+          operation: 'start',
+          status: 'submitted',
+          durable: false,
+          phase: 'queued',
+        },
+      )
+      await submitMutation(
+        'cancel',
+        {
+          action: 'cancel',
+          runId: cancelSeed.id,
+          requestId: 'req-accept-cancel',
+        },
+        {
+          ok: true,
+          requestId: 'req-accept-cancel',
+          operation: 'cancel',
+          status: 'submitted',
+          durable: false,
+          phase: 'queued',
+        },
+      )
+      await submitMutation(
+        'resume',
+        {
+          action: 'resume',
+          runId: resumeSeed.id,
+          requestId: 'req-accept-resume',
+        },
+        {
+          ok: true,
+          requestId: 'req-accept-resume',
+          operation: 'resume',
+          status: 'submitted',
+          durable: false,
+          phase: 'queued',
+        },
+      )
+      expect(holding).toBe(true)
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      const mutationService = host.ctx.get('workflowsMutationReceipts') as
+        | {
+            receipt(
+              scope: { readonly workspace: string; readonly session: string },
+              id: string,
+            ): MutationReceiptView | undefined
+          }
+        | undefined
+      expect(
+        mutationService?.receipt({ workspace, session: SESSION_ID }, 'req-accept-start')?.status,
+      ).toBe('submitted')
+      expect(
+        observations.runs.filter((entry) => entry.run.definition.id === DEFINITION_ID),
+      ).toHaveLength(lifecycleRunsBefore)
+      expect(observations.journals.filter(isLifecycleCreated)).toHaveLength(lifecycleJournalsBefore)
+      const lifecycleSpans = observations.spans.slice(spanStart)
+      for (const handler of [
+        'agent/created',
+        'agent/pre-step',
+        'tools/pre-execute',
+        'tools/execute',
+        'tools/result',
+        'agent/turn-stopping',
+        'workflows.mutation',
+      ]) {
+        expect(
+          lifecycleSpans.some((span) => span.handler === handler),
+          handler,
+        ).toBe(true)
+      }
+      for (const span of lifecycleSpans) {
+        expect(Number.isFinite(span.ownWorkMs)).toBe(true)
+        expect(span.ownWorkMs).toBeGreaterThanOrEqual(0)
+        expect(span.exceeded).toBe(span.ownWorkMs > span.budgetMs)
+      }
+      expect(Math.max(...timings.map((entry) => entry.ms))).toBeLessThan(2_000)
+      expect(Math.max(...mutationTimings.map((entry) => entry.ms))).toBeLessThan(1_000)
+
+      holding = false
+      await release()
+      const releasedAt = performance.now()
+      const startReceipt = await waitForMutationReceipt(
+        host,
+        workspace,
+        'req-accept-start',
+        (receipt) => receipt.status === 'accepted',
+      )
+      expect(startReceipt).toMatchObject({
+        ok: true,
+        durable: true,
+        phase: 'admitted',
+        operation: 'start',
+        requestId: 'req-accept-start',
+      })
+      expect(startReceipt.runId).toMatch(/^run-/u)
+      const startedRun = await readAuthenticatedRun(workspace, startReceipt.runId ?? '', auth)
+      expect(startedRun?.definition.id).toBe(ACCEPTANCE_START_DEFINITION_ID)
+      const rawStart = JSON.parse(
+        await readFile(runPath(workspace, startedRun?.id ?? ''), 'utf8'),
+      ) as {
+        readonly signature?: unknown
+      }
+      expect(rawStart.signature).toMatch(/^[a-f0-9]{64}$/u)
+      const cancelReceipt = await waitForMutationReceipt(
+        host,
+        workspace,
+        'req-accept-cancel',
+        (receipt) => receipt.status === 'accepted',
+      )
+      expect(cancelReceipt).toMatchObject({
+        ok: true,
+        durable: true,
+        phase: 'cancelled',
+        operation: 'cancel',
+        requestId: 'req-accept-cancel',
+        runId: cancelSeed.id,
+      })
+      expect((await readAuthenticatedRun(workspace, cancelSeed.id, auth))?.status).toBe('cancelled')
+      const resumeReceipt = await waitForMutationReceipt(
+        host,
+        workspace,
+        'req-accept-resume',
+        (receipt) => receipt.status === 'accepted',
+      )
+      expect(resumeReceipt).toMatchObject({
+        ok: true,
+        durable: true,
+        phase: 'admitted',
+        operation: 'resume',
+        requestId: 'req-accept-resume',
+        runId: resumeSeed.id,
+      })
+      expect(await readAuthenticatedRun(workspace, resumeSeed.id, auth)).toBeDefined()
+
+      const deadline = Date.now() + 15_000
+      const lifecycleRuns = () =>
+        observations.runs.filter((entry) => entry.run.definition.id === DEFINITION_ID)
+      while (
+        (lifecycleRuns().length < lifecycleRunsBefore + 1 ||
+          observations.journals.filter(isLifecycleCreated).length < lifecycleJournalsBefore + 1) &&
+        Date.now() < deadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      expect(lifecycleRuns()).toHaveLength(lifecycleRunsBefore + 1)
+      expect(observations.journals.filter(isLifecycleCreated)).toHaveLength(
+        lifecycleJournalsBefore + 1,
+      )
+      const heldTriggerRun = lifecycleRuns().at(-1)
+      expect(heldTriggerRun?.at).toBeGreaterThanOrEqual(releasedAt)
+      expect(new Set(lifecycleRuns().map((entry) => entry.run.id)).size).toBe(
+        lifecycleRunsBefore + 1,
+      )
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      expect(lifecycleRuns()).toHaveLength(lifecycleRunsBefore + 1)
+      expect(observations.journals.filter(isLifecycleCreated)).toHaveLength(
+        lifecycleJournalsBefore + 1,
+      )
     } finally {
       if (holding) {
         holding = false
