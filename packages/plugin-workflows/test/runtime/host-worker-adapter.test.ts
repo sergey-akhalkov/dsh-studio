@@ -26,6 +26,7 @@ import {
   signProjection,
   verifySignedProjection,
 } from '../../src/host/runtime/projection-exchange.ts'
+import { executeHeavyTask } from '../../src/host/runtime/worker-entry.ts'
 import { type ReviewContextResult, WorkerRuntime } from '../../src/host/runtime/worker-runtime.ts'
 import { classifyIntent } from '../../src/host/triggers.ts'
 
@@ -404,6 +405,61 @@ describe('HostWorkerAdapter', () => {
       adapter.runTask('evidence/verify', { evidence, context: evidenceContext }),
     ).resolves.toEqual(await verifyEvidence(evidence, evidenceContext))
 
+    const recordPath = '.dsh/workflows/records/integration-review/auth/integration.json'
+    const record = {
+      rule: 'integration-review',
+      change: 'auth',
+      phase: 'integration',
+      scope: 'whole',
+      digest: 'a'.repeat(64),
+      reviewedHead: 'b'.repeat(40),
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+    }
+    const worktreeEvidence = {
+      kind: 'record' as const,
+      rule: 'integration-review',
+      change: 'auth',
+      phase: 'integration',
+      scope: 'whole' as const,
+      verdict: 'PASS',
+      digest: 'current',
+      path: recordPath,
+    }
+    const explicitValues = { name: 'auth', explicitReview: true }
+    const withoutGit = await verifyEvidence(worktreeEvidence, {
+      workspace: directory,
+      values: explicitValues,
+      records: new Map([[recordPath, record]]),
+    })
+    expect(withoutGit).toMatchObject({
+      ok: false,
+      failure: {
+        reason: 'record-mismatch',
+        detail: expect.stringContaining('without the host git runner'),
+      },
+    })
+    const expectedWithGit = await verifyEvidence(worktreeEvidence, {
+      workspace: directory,
+      values: explicitValues,
+      records: new Map([[recordPath, record]]),
+      runGit: defaultGit,
+    })
+    expect(expectedWithGit).not.toEqual(withoutGit)
+    await expect(
+      adapter.runTask('evidence/verify', {
+        evidence: worktreeEvidence,
+        context: {
+          workspace: directory,
+          values: explicitValues,
+          records: [[recordPath, record]],
+          runGit: 'default',
+        },
+      }),
+    ).resolves.toEqual(expectedWithGit)
+
     const adoption = await adapter.runTask('adoption/verify', {
       workspace: directory,
       change: 'missing-change',
@@ -587,5 +643,150 @@ describe('HostWorkerAdapter', () => {
         assessmentInput as unknown as Parameters<typeof reconcileAssessmentObligations>[0],
       ),
     )
+  })
+
+  it('reconstructs trigger dedupe callbacks from serializable keys and context data', async () => {
+    const adapter = createAdapter()
+    const definition = {
+      id: 'worker-turn-review',
+      trigger: { kind: 'turn.stopping', match: {}, mode: 'active', dedupe: 'turn' },
+    }
+    const event = {
+      kind: 'turn.stopping',
+      subject: 'change:auth',
+      workspace: '/ws',
+      session: 's1',
+      turn: 1,
+      name: 'auth',
+    }
+    const key = 'worker-turn-review\u0000turn\u0000s1\u00001'
+    await expect(
+      adapter.runTask('trigger/evaluate', {
+        definition,
+        event,
+        context: { enabled: true, ready: true },
+        dedupe: { keys: [key] },
+      }),
+    ).resolves.toMatchObject({ matched: false, reason: 'dedupe' })
+    await expect(
+      adapter.runTask('trigger/evaluate', {
+        definition,
+        event,
+        context: { enabled: true, ready: true },
+        dedupeKeys: [key],
+      }),
+    ).resolves.toMatchObject({ matched: false, reason: 'dedupe' })
+    await expect(
+      adapter.runTask('trigger/evaluate', {
+        definition,
+        event,
+        context: { enabled: true, ready: true },
+      }),
+    ).resolves.toMatchObject({ matched: true, reason: 'would-fire' })
+
+    const conditional = {
+      id: 'worker-conditional',
+      trigger: {
+        kind: 'turn.stopping',
+        match: {},
+        mode: 'active',
+        dedupe: 'turn',
+        condition: {},
+      },
+    }
+    const conditionalKey = 'worker-conditional\u0000turn\u0000s1\u00001'
+    await expect(
+      adapter.runTask('trigger/evaluate', {
+        definition: conditional,
+        event,
+        context: {
+          enabled: true,
+          ready: true,
+          conditions: [[conditional.id, true]],
+        },
+        dedupe: { keys: [`${conditionalKey}\u0000auth`], currentChange: 'auth' },
+      }),
+    ).resolves.toMatchObject({ matched: false, reason: 'dedupe' })
+
+    const taskReview = {
+      id: 'task-review',
+      trigger: { kind: 'turn.stopping', match: {}, mode: 'active', dedupe: 'turn' },
+    }
+    const taskReviewKey = 'task-review\u0000turn\u0000s1\u00001'
+    await expect(
+      adapter.runTask('trigger/evaluate', {
+        definition: taskReview,
+        event,
+        context: { enabled: true, ready: true },
+        dedupe: { keys: [taskReviewKey], taskReviewTaskIds: ['task-1'] },
+      }),
+    ).resolves.toMatchObject({ matched: true, reason: 'would-fire' })
+
+    const intentDefinition = {
+      id: 'worker-intent',
+      trigger: { kind: 'intent', match: {}, mode: 'active', dedupe: 'turn' },
+    }
+    const classification = {
+      intent: 'new-change',
+      confidence: 0.72,
+      reason: 'test',
+      classifier: 'heuristic-v1',
+    }
+    const intentContext = {
+      allowIntent: true,
+      confirmed: true,
+      enabled: true,
+      ready: true,
+      session: 's1',
+      turn: 2,
+    }
+    const intentKey = 'worker-intent\u0000intent\u0000s1\u00002\u0000new-change'
+    await expect(
+      adapter.runTask('trigger/evaluate-intent', {
+        definition: intentDefinition,
+        classification,
+        context: intentContext,
+        dedupeKeys: [intentKey],
+      }),
+    ).resolves.toMatchObject({ matched: false, reason: 'dedupe' })
+    await expect(
+      adapter.runTask('trigger/evaluate-intent', {
+        definition: intentDefinition,
+        classification,
+        context: intentContext,
+      }),
+    ).resolves.toMatchObject({ matched: true, reason: 'would-fire' })
+  })
+
+  it('keeps legacy inline callback contexts working for direct execution', async () => {
+    const definition = {
+      id: 'worker-legacy-inline',
+      trigger: { kind: 'turn.stopping', match: {}, mode: 'active', dedupe: 'turn' },
+    }
+    const event = {
+      kind: 'turn.stopping',
+      subject: 'change:auth',
+      session: 's1',
+      turn: 1,
+    }
+    const key = 'worker-legacy-inline\u0000turn\u0000s1\u00001'
+    const inlineTrigger = await executeHeavyTask('trigger/evaluate', {
+      definition,
+      event,
+      context: {
+        enabled: true,
+        ready: true,
+        isDuplicate: (candidate: string) => candidate === key,
+      },
+    })
+    expect(inlineTrigger).toMatchObject({ matched: false, reason: 'dedupe' })
+
+    const directory = await temporaryDirectory('workflows-worker-inline-evidence-')
+    await writeFile(join(directory, 'note.txt'), 'note\n', 'utf8')
+    const inlineEvidence = await executeHeavyTask('evidence/verify', {
+      evidence: { kind: 'file', path: 'note.txt', minBytes: 1 },
+      context: { workspace: directory, values: {}, runGit: defaultGit },
+    })
+    expect(inlineEvidence).toMatchObject({ ok: true })
   })
 })
