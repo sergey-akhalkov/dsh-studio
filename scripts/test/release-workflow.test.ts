@@ -219,10 +219,25 @@ describe('release workflow', () => {
     expect(jobs.release?.permissions).toEqual({ contents: 'write' })
   })
 
-  it('runs pnpm test unconditionally in the validate job', () => {
-    const unit = jobs.validate?.steps?.find((step) => step.name === 'Unit tests')
-    expect(unit?.run).toBe('pnpm test')
+  it('runs affected-module tests in the validate job and gates setup validators by affected input', () => {
+    const detect = jobs.validate?.steps?.find((step) => step.id === 'affected')
+    expect(detect?.run).toContain('scripts/affected-tests.ts')
+    expect(detect?.run).toContain('--github-output')
+    const unit = jobs.validate?.steps?.find((step) => step.name === 'Unit tests (affected modules)')
+    expect(unit?.run).toContain('scripts/affected-tests.ts')
+    expect(unit?.run).not.toContain('pnpm test')
     expect(unit?.if).toBeUndefined()
+    expect(jobs.validate?.if).toBeUndefined()
+    for (const name of [
+      'Validate the composed profile with the published DSH CLI',
+      'Exercise the one-command installer on a throwaway profile',
+    ]) {
+      const step = jobs.validate?.steps?.find((entry) => entry.name === name)
+      expect(step?.if).toContain("steps.affected.outputs.setup == 'true'")
+      expect(step?.if).toContain("steps.affected.outputs.full == 'true'")
+    }
+    expect(readFileSync(join(workflowDir, 'release.yml'), 'utf8')).not.toContain('skip-validate')
+    expect(readFileSync(join(workflowDir, 'release.yml'), 'utf8')).not.toContain('skip-tests')
   })
 
   it('authorizes the recovery gate to read push runs, Releases, and issues', () => {

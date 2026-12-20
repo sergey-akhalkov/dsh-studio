@@ -1,4 +1,6 @@
 import { type GitRunner } from './git.js';
+import { SnapshotCache, type SnapshotCacheStats } from './review/snapshot-cache.js';
+export { clearPreparedReviewInputs, invalidatePreparedReviewInputs, type PreparedReviewInputs, prepareReviewInputs, worktreeIndexFor, } from './review/preparation.js';
 /**
  * The frozen task-review snapshot: a disposable worktree built from the exact
  * review input set, its lease, and the stale-snapshot sweep.
@@ -116,6 +118,30 @@ export declare function specInputs(changeDir: string): Promise<InputSignature>; 
  * repository's local exclude. A fresh project therefore never fails a review on
  * setup, and the owner can still move the rule into .gitignore.
  */
+export interface SnapshotCopyStats {
+    /** Files copied into frozen snapshot change directories. */
+    readonly filesCopied: number;
+    /** Directories created for frozen change inputs. */
+    readonly directoriesCreated: number;
+    readonly bytesCopied: number;
+    readonly copies: number;
+    readonly lastFilesCopied: number;
+    readonly lastDirectoriesCreated: number;
+    readonly lastBytesCopied: number;
+    readonly lastDurationMs: number;
+    readonly concurrency: number;
+}
+/** Cumulative manifest copy counters for the frozen snapshot change inputs. */
+export declare function snapshotCopyStats(): SnapshotCopyStats;
+/** Reset cumulative copy counters without touching active snapshots. */
+export declare function resetSnapshotCopyStats(): void;
+export declare const SNAPSHOT_CACHE_DIR = ".dsh/workflows/snapshot-cache";
+/** One content-addressed immutable cache per workspace, shared by concurrent reviews. */
+export declare function reviewSnapshotCache(cwd: string): SnapshotCache;
+/** Build/hit/join counters for the workspace immutable snapshot cache. */
+export declare function reviewSnapshotCacheStats(cwd: string): SnapshotCacheStats;
+/** Drop the in-process cache registry without touching on-disk snapshots. */
+export declare function clearReviewSnapshotCache(cwd?: string): void;
 /**
  * Build the disposable review snapshot from the exact review input set. The
  * checkout lives at the stable path of `key` (the unit key; a run id also

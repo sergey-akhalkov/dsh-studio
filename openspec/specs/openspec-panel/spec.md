@@ -37,10 +37,7 @@ one.
 
 ### Requirement: Change list is the default view
 
-Opening the panel SHALL show the root view for the requesting session's workspace without further
-navigation: a workspace header with Explore and Propose actions and counted Changes, Specs and Archive
-segments, with Changes selected on the first open. The Changes segment SHALL list every active change
-`openspec list` reports, unfinished changes before complete ones.
+Opening the panel SHALL show the requesting session's workspace header with Explore and Propose actions and counted Changes, Specs and Archive segments. Changes SHALL be selected on first open and list every CLI-reported active change, unfinished first. Active rows SHALL appear as soon as ready. Missing Specs and Archive totals SHALL load independently and display `…` until known.
 
 #### Scenario: Default view lists changes
 
@@ -65,7 +62,7 @@ segments, with Changes selected on the first open. The Changes segment SHALL lis
 #### Scenario: Empty change list still answers
 
 - **WHEN** the workspace reports no active changes
-- **THEN** the segment shows the workspace's archived-change and capability totals, both next-step actions, and the three most recently archived changes
+- **THEN** the segment shows both next-step actions and loads the archived-change and capability totals and the three most recently archived changes, or all available if fewer than three exist
 
 #### Scenario: Counted segments
 
@@ -74,8 +71,21 @@ segments, with Changes selected on the first open. The Changes segment SHALL lis
 
 #### Scenario: Totals arrive with the first list
 
-- **WHEN** the panel opens on Changes and Specs has never been opened
-- **THEN** all three segment counts and the workspace summary are visible without first opening Specs
+- **WHEN** Changes opens and the active rows are ready
+- **THEN** the rows, workspace summary and known totals appear immediately, with `…` for each unknown total
+- **AND** missing totals resolve without opening Specs or Archive, and a confirmed empty family displays `0`
+
+#### Scenario: Cold Changes reads only the active family before paint
+
+- **WHEN** Changes opens without a reusable snapshot
+- **THEN** one `openspec list --json` supplies active membership, status and task counts, and only active rows need file facts before paint
+- **AND** the first active rows do not wait for `list --all`, `list --specs`, a Git log or an archive walk
+
+#### Scenario: An archive count does not load archive cards
+
+- **WHEN** a nonempty Changes view needs the Archive total
+- **THEN** the archived rows reported by `list --all --json` supply the count without loading their cards
+- **AND** opening Archive loads the cards for those rows
 
 ### Requirement: Capability inventory
 
@@ -251,14 +261,12 @@ active or archived change, a capability, or a history entry the CLI did not repo
 
 ### Requirement: Designed states and recovery
 
-Every read SHALL have a designed state: loading, empty, unavailable prerequisite, error, and success.
-A failure MUST name the cause and the next action and MUST offer retry. A missing CLI, a missing local
-root, a timeout, and unreadable CLI output MUST be distinguishable from one another.
+Every read SHALL distinguish loading, empty, unavailable prerequisite, error and success. A failure MUST identify the cause and next action and offer Retry. Missing CLI, missing local root, timeout and unreadable CLI output MUST be distinguishable. A recoverable background failure SHALL retain and mark the last successful content for the confirmed workspace. Loss of access or a root change MUST clear that content immediately.
 
 #### Scenario: Loading
 
-- **WHEN** a read has not settled
-- **THEN** the panel shows a loading state in place of content, without a flash of empty content
+- **WHEN** the selected segment has no available successful snapshot and its first read has not settled
+- **THEN** the panel shows that segment's loading state without a flash of empty content or another segment's rows
 
 #### Scenario: CLI absent
 
@@ -275,11 +283,25 @@ root, a timeout, and unreadable CLI output MUST be distinguishable from one anot
 - **WHEN** the right sidebar is at its narrowest supported width
 - **THEN** rows, tabs, and rendered Markdown remain readable without horizontal scrolling of the panel
 
+#### Scenario: First read fails
+
+- **WHEN** the first read fails and the view has no authorized successful content to show
+- **THEN** a full error card identifies the cause, gives the next action and offers Retry
+
+#### Scenario: Background verification fails
+
+- **WHEN** a background read fails for a view that still has authorized content
+- **THEN** the panel retains its rows or artifact, filter and scroll position, marks the content as last known, and shows the cause and Retry
+- **AND** Retry checks the selected view against its source and clears the error after success
+
+#### Scenario: Access or root changes
+
+- **WHEN** the session loses workspace access or its root changes
+- **THEN** the panel immediately clears the prior workspace's content and a late response for the old binding cannot restore it
+
 ### Requirement: Live artifact updates
 
-An open change or capability view SHALL update its rendered artifacts and task progress when one of the
-files it shows changes on disk. Updates MUST use the host's shipped file observation — never a polling
-timer, a heartbeat, or a plugin-owned filesystem watcher — and MUST stop with the view.
+An open change or capability view SHALL update the affected artifact and dependent progress when its files change. Updates MUST use shipped Host observation, stop with the view, and avoid rereading unrelated changes. Where native directory events are available, the view SHALL discover added and removed delta files. Artifact observation MUST use no polling timer, heartbeat or plugin-owned filesystem watcher.
 
 #### Scenario: The change view observes its artifacts
 
@@ -299,22 +321,41 @@ timer, a heartbeat, or a plugin-owned filesystem watcher — and MUST stop with 
 #### Scenario: No timer when nothing changes
 
 - **WHEN** a view is open and no file changes
-- **THEN** no polling request runs and no panel-owned watcher is open
+- **THEN** no polling request runs for artifacts and no panel-owned watcher is open
 
 #### Scenario: Host without file observation
 
 - **WHEN** the host provides no file resource provider
 - **THEN** the view still renders, and the native refresh and the hidden-to-visible re-read still update it
 
+#### Scenario: A delta file appears or disappears
+
+- **WHEN** a native directory event reports creation or deletion of a nested delta in the open change
+- **THEN** the available deltas and their observation update, the selected delta shows its current body or missing state, and unrelated changes' files are not reread
+
+#### Scenario: The open task file uses a schema-defined path
+
+- **WHEN** a task file identified by the change's CLI status is saved while its tasks are open
+- **THEN** the new text can render before exact progress arrives, and the row and detail share one active CLI list read to confirm the counts
+
+#### Scenario: Leaving the artifact releases observation
+
+- **WHEN** the artifact view is left or unmounted
+- **THEN** its subscriptions are released and later events cannot update the departed view
+
 ### Requirement: Last-updated fact
 
-Each change and capability view SHALL state when the files it shows were last modified, and that
-statement MUST stay consistent with the content it shows.
+Each change and capability view SHALL state when the files it shows were last modified, and that statement MUST stay consistent with the content it shows.
 
 #### Scenario: Last updated follows the content
 
 - **WHEN** a change or capability view renders, and later its content changes on disk
 - **THEN** it states when the shown files were last modified, and that statement advances with the content
+
+#### Scenario: Verification does not change the displayed file time
+
+- **WHEN** the view reopens on a snapshot, background verification fails, or an older response arrives after a newer file version
+- **THEN** the modification time stays with the displayed file version, and neither the verification time nor an obsolete modification time replaces it
 
 ### Requirement: Bundle integration
 
@@ -569,25 +610,17 @@ spacing value where a design token exists, and every interactive row MUST keep t
 
 ### Requirement: Live change list
 
-The root view's Changes segment SHALL re-read the change list when a file shown by any active row it
-renders changes on disk: the row's proposal, design, tasks file, or any delta spec. Archived rows
-SHALL NOT be observed. Updates to the change list MUST use the host's shipped file observation —
-never a polling timer, a heartbeat, or a plugin-owned filesystem watcher — and MUST stop when the
-segment is left or the body unmounts. The separate review-liveness read MAY use a timer while the
-segment or one of its change views is visible; the timer itself MUST NOT re-read the change list,
-and it MUST stop when its view is hidden or unmounted. When a previously observed live review
-settles, the panel MAY perform one debounced change-list re-read to show the settled verdict; that
-transition refresh is not periodic polling.
+The visible Changes segment SHALL use shipped Host observation to update affected active rows and discover membership changes where native directory events are available. It MUST stop its subscriptions on leave or unmount and MUST NOT observe archived rows, poll the list or install a filesystem watcher. The separate review-liveness timer MUST stop when hidden or unmounted. A settled review MAY trigger one debounced read of the affected row.
 
 #### Scenario: The change list observes its rows
 
 - **WHEN** `proposal.md`, `design.md`, `tasks.md`, or any delta `specs/<capability>/spec.md` of an active change changes on disk while the Changes segment is shown
-- **THEN** that row's status, completed and total task counts, purpose, requirement count, and last-modified fact update without reopening the tab
+- **THEN** that row's status, completed and total task counts, purpose, requirement count, and last-modified fact reflect the change without reopening the tab or rereading unrelated rows' files
 
 #### Scenario: A delta spec edit reaches its row
 
 - **WHEN** a delta spec of an active change changes while the Changes segment is shown
-- **THEN** the row's delta and requirement facts update after one debounced re-read of the list
+- **THEN** one debounced update refreshes that row's delta and requirement facts
 
 #### Scenario: Archived rows are not observed
 
@@ -596,33 +629,53 @@ transition refresh is not periodic polling.
 
 #### Scenario: An archived change leaves the list
 
-- **WHEN** an active change is moved into the archive
-- **THEN** the next re-read no longer shows it in the Changes segment
+- **WHEN** an active change is moved into the archive and native directory events cover the move
+- **THEN** the visible Changes segment reconciles active CLI membership and removes the row without a manual refresh
 
 #### Scenario: A new change needs a refresh
 
-- **WHEN** a change is created while the Changes segment is shown
-- **THEN** it appears after the native refresh or a hidden-to-visible re-read, not from file observation alone
+- **WHEN** a change is created while Changes is shown and the Host cannot deliver directory membership events
+- **THEN** the change appears after native Refresh or a hidden-to-visible source check confirms its name
 
 #### Scenario: No timer while the list is idle
 
 - **WHEN** the Changes segment is open and no observed file changes
-- **THEN** no change-list polling request runs and no panel-owned watcher is open; the separate review-liveness read is not a change-list request
+- **THEN** no change-list polling request runs and no panel-owned watcher is open
 
 #### Scenario: Review liveness may poll
 
 - **WHEN** the Changes segment or a change view is open and a review of one of its changes is live
-- **THEN** the review-liveness read runs on its timer while visible, and the change list is not re-read by that timer
+- **THEN** the separate four-second review-liveness read runs while visible, and the timer itself does not reread the change list
 
 #### Scenario: A settled verdict refreshes once
 
 - **WHEN** a previously observed live review settles and no artifact file changed
-- **THEN** the panel performs one debounced change-list re-read and shows the settled verdict without a manual refresh
+- **THEN** the panel performs one debounced change-list read scoped to the affected row and shows the settled verdict without a manual refresh
 
 #### Scenario: Host without file observation
 
 - **WHEN** the host provides no file resource provider
 - **THEN** the list still renders, and the native refresh and the hidden-to-visible re-read still update it
+
+#### Scenario: Both sessions discover a change or rename
+
+- **WHEN** two sessions show Changes for one workspace and a native directory event reports a change created or renamed there
+- **THEN** both lists reflect the current CLI-confirmed names, and neither uses a new directory name to construct an item path before confirmation
+
+#### Scenario: A new delta reaches its row
+
+- **WHEN** native directory observation reports a delta added to or removed from an active change
+- **THEN** the owning row updates its delta and requirement facts and its known file subscriptions without scanning neighboring changes
+
+#### Scenario: A burst of writes reconciles the affected rows
+
+- **WHEN** several observed files are saved before reconciliation starts
+- **THEN** one debounced reconciliation covers the affected changes and shares any required active CLI list read with an open detail
+
+#### Scenario: Leaving Changes releases its subscriptions
+
+- **WHEN** the user leaves Changes or unmounts its body
+- **THEN** that view releases its subscriptions and stops scheduling row reads, and another session's visible view continues observing independently
 
 ### Requirement: Change-card actions
 
@@ -956,36 +1009,78 @@ and no review state.
 
 ### Requirement: Snapshot paint
 
-The panel SHALL paint the rows it last read for a view before a new read returns, and MUST mark that
-paint with the refreshing indicator. The new read MUST replace the painted rows, including with the
-error state when it fails. A paint MUST never be the only read: every open, refresh, and observed
-file change still runs its read. The loading line still shows when the page load has no successful
-snapshot for the view.
+After the Host confirms the live session's workspace and root, the panel SHALL paint available successful data for that workspace and view with a refreshing indicator. Readers SHALL share current results and in-flight work for the same version. Writes MUST invalidate affected data. Obsolete responses MUST NOT enter the cache or overwrite a newer display. A retained snapshot alone MUST NOT authorize a named path.
 
 #### Scenario: Reopening the panel paints at once
 
-- **WHEN** the panel was opened earlier in the page load and its change list was read
-- **THEN** reopening the panel renders those rows with the refreshing indicator before the new read
-  returns, and the new read then replaces them
+- **WHEN** the panel reopens with a successful snapshot for its confirmed workspace and view
+- **THEN** the rows are usable with the refreshing indicator before verification finishes, and the indicator clears when the displayed version is confirmed or replaced
 
 #### Scenario: A fresh view has nothing to paint
 
-- **WHEN** the page load has never read the change list and the panel opens
-- **THEN** the panel shows the loading line exactly as it does today
+- **WHEN** neither page memory nor the first authorized Host response has a successful snapshot for the selected view
+- **THEN** the panel shows its loading line until the first read settles
 
 #### Scenario: A watched file change reads fresh
 
 - **WHEN** an observed proposal, design, tasks, or delta spec file of an active row changes
-- **THEN** the triggered read bypasses every stored snapshot and the painted rows are replaced by
-  its result
+- **THEN** the list and detail may share one read started after that write, and a result from before the write cannot satisfy verification
 
 #### Scenario: A router read inside the window reuses the last result
 
-- **WHEN** a second read of the same view arrives without `fresh=1` and the stored result is younger
-  than the snapshot window
-- **THEN** the host answers from the stored result and runs no OpenSpec CLI call
+- **WHEN** a second authorized reader requests the same data while its version is verified current
+- **THEN** the Host serves the successful result or joins the read for that version without starting another OpenSpec CLI call
 
 #### Scenario: The archive action clears the snapshot
 
-- **WHEN** an archive completes for a workspace
-- **THEN** the next read of that workspace passes no stored result and runs a fresh read
+- **WHEN** an authorized archive POST succeeds after fresh completion and authorization checks
+- **THEN** affected Changes, Archive, Specs and history data are invalidated across sessions of that workspace
+- **AND** a pre-archive response cannot restore the removed active row or overwrite the new archive state
+
+#### Scenario: A second session opens on a warm workspace
+
+- **WHEN** a second session opens the same view and its connection confirms the same workspace identity
+- **THEN** it can paint that workspace's last successful rows from page memory, including a snapshot older than five seconds
+- **AND** before confirmation it shows no cached rows, even for one frame, and its actions and tab addresses belong to the second session
+
+#### Scenario: The page reloads while the Host is warm
+
+- **WHEN** page memory is empty after a reload and the Host has a successful snapshot for the confirmed workspace
+- **THEN** the first authorized Host response can supply the rows for paint while their currency is checked
+
+#### Scenario: A second write arrives during verification
+
+- **WHEN** a second write affects the same data while the read for the first write is running
+- **THEN** verification covers the second write, and the first read cannot publish an obsolete result to the shared cache or the display
+
+#### Scenario: A background read fails
+
+- **WHEN** verification of a painted snapshot fails while the workspace binding remains valid
+- **THEN** the failure is not stored as a successful snapshot, the last successful content remains marked with the cause and Retry, and a later verification can replace it
+
+#### Scenario: Observation starts or resumes
+
+- **WHEN** subscriptions become ready after the initial read and the provider cannot prove continuity
+- **THEN** one reconciliation covers writes in the gap
+- **AND** a later return with continuous observation and matching versions starts no CLI call, while a return after lost observation rechecks the affected source and family membership
+
+#### Scenario: Manual Refresh forces verification
+
+- **WHEN** the user invokes native Refresh or Retry on a view with cached data
+- **THEN** the selected view is checked against its source even if the cached version was previously current
+
+#### Scenario: Detail membership belongs to a workspace and family
+
+- **WHEN** an active or archived detail opens
+- **THEN** it reuses current CLI membership for its confirmed workspace and requested family, or obtains it from `list --json` for active changes or `list --all --json` for archived changes
+- **AND** it refuses an unreported name, a name reported only in the other family, or an escaping path before reading the item
+
+#### Scenario: The requested detail renders before unrelated work
+
+- **WHEN** membership and containment are confirmed and the header and requested artifact are ready
+- **THEN** the panel renders them without waiting for unrelated artifacts, structured deltas, task-path discovery or Git provenance
+
+#### Scenario: Accepted spec text is independent of history
+
+- **WHEN** a user opens a capability reported by the current Specs inventory
+- **THEN** its count, inventory entry and name check reuse the same CLI inventory, and the accepted text can render before its archive history is loaded

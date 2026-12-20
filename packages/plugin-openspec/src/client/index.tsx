@@ -3816,17 +3816,56 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
   )
 }
 
-/** An archived change: the active card's skeleton, with no actions and no review state. */
+/** An archived change: read-only history, with review facts when the engine reports them. */
 function archivedChangeCard(props: ChangeCardProps): ReactNode {
   const { row, t } = props
   const updated = relativeLabel(row.modified, props.now)
   const purpose = row.why ?? row.summary
+  const progress = changeProgress(row)
+  // Archived history offers no repair action: keep only the settled status facts.
+  const units = reviewUnits(row.review, undefined, t, props.now).map((unit) =>
+    unit.action === undefined ? unit : { label: unit.label, dot: unit.dot },
+  )
+  const head = (
+    <span className="dsh-openspec-card-head">
+      <span className="dsh-openspec-card-title">{row.name}</span>
+      {updated === null ? null : (
+        <span className="dsh-openspec-card-count">{`${t('change.updated')} ${updated}`}</span>
+      )}
+    </span>
+  )
+  const purposeNode =
+    summaryText(purpose) === null ? null : (
+      <span
+        className="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two"
+        title={purpose ?? undefined}
+      >
+        {purpose}
+      </span>
+    )
+  const facts = (
+    <>
+      <span className="dsh-openspec-change-phase">
+        <span className="dsh-openspec-change-dot" data-phase="archived" aria-hidden="true" />
+        {t('phase.archived')}
+      </span>
+      {units.map((unit, index) => reviewUnit(unit, `${unit.label}-${String(index)}`))}
+    </>
+  )
+  const nav = (
+    <span className="dsh-openspec-change-nav">
+      {changeNav({ row, t, onOpenArtifact: props.onOpenArtifact })}
+      {row.commit === undefined || row.commit === null ? null : (
+        <span className="dsh-openspec-card-tail">{CommitFactView({ commit: row.commit })}</span>
+      )}
+    </span>
+  )
   return (
     // biome-ignore lint/a11y/useSemanticElements: the card's own buttons cannot nest inside a <button>; the row keeps Enter/Space.
     <div
       role="button"
       tabIndex={0}
-      className="dsh-openspec-change-row dsh-openspec-change-row-progress dsh-openspec-card-archived"
+      className={`dsh-openspec-change-row dsh-openspec-change-row-progress dsh-openspec-card-archived${progress === null ? '' : ' dsh-openspec-change-row-review'}`}
       onClick={() => props.onOpen(row.name)}
       onKeyDown={(event) => {
         // A nested button handles its own Enter/Space; only the row itself opens.
@@ -3836,47 +3875,69 @@ function archivedChangeCard(props: ChangeCardProps): ReactNode {
         props.onOpen(row.name)
       }}
     >
-      <span className="dsh-openspec-change-gutter">
-        <span className="dsh-openspec-change-percent">
-          {row.totalTasks > 0 ? (
-            <>
-              {String(row.completedTasks)}
-              <span className="dsh-openspec-change-percent-unit">{`/${String(row.totalTasks)}`}</span>
-            </>
-          ) : (
-            '—'
-          )}
-        </span>
-        <span className="dsh-openspec-change-gutter-label">{t('change.tasks')}</span>
-      </span>
-      <span className="dsh-openspec-change-body">
-        <span className="dsh-openspec-card-head">
-          <span className="dsh-openspec-card-title">{row.name}</span>
-          {updated === null ? null : (
-            <span className="dsh-openspec-card-count">{`${t('change.updated')} ${updated}`}</span>
-          )}
-        </span>
-        {summaryText(purpose) === null ? null : (
+      {progress === null ? (
+        <>
+          <span className="dsh-openspec-change-gutter">
+            <span className="dsh-openspec-change-percent">
+              {row.totalTasks > 0 ? (
+                <>
+                  {String(row.completedTasks)}
+                  <span className="dsh-openspec-change-percent-unit">{`/${String(row.totalTasks)}`}</span>
+                </>
+              ) : (
+                '—'
+              )}
+            </span>
+            <span className="dsh-openspec-change-gutter-label">{t('change.tasks')}</span>
+          </span>
+          <span className="dsh-openspec-change-body">
+            {head}
+            {purposeNode}
+            <span className="dsh-openspec-change-facts">{facts}</span>
+            {nav}
+          </span>
+        </>
+      ) : (
+        <>
+          <span className="dsh-openspec-change-percent-cell">
+            <span
+              className="dsh-openspec-change-percent"
+              title={`${String(progress.implemented)}/${String(progress.total)} ${t('change.implemented')} · ${String(progress.reviewed)}/${String(progress.total)} ${t('change.reviewed')}`}
+            >
+              {String(progress.percent)}
+              <span className="dsh-openspec-change-percent-unit">%</span>
+            </span>
+          </span>
+          <span className="dsh-openspec-change-gutter-line dsh-openspec-change-gutter-facts">
+            <span
+              className="dsh-openspec-change-state"
+              data-state={progress.implemented === progress.total ? 'done' : 'active'}
+            />
+            <b>{`${String(progress.implemented)}/${String(progress.total)}`}</b>{' '}
+            {t('change.implemented')}
+          </span>
           <span
-            className="dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two"
-            title={purpose ?? undefined}
+            className="dsh-openspec-change-gutter-line dsh-openspec-change-gutter-nav"
+            title={
+              progress.missing.length === 0
+                ? undefined
+                : `${t('review.missingTooltip')} ${progress.missing.join(', ')}`
+            }
           >
-            {purpose}
+            <span
+              className="dsh-openspec-change-state"
+              data-state={progress.reviewed === progress.total ? 'done' : 'active'}
+            />
+            <b>{`${String(progress.reviewed)}/${String(progress.total)}`}</b> {t('change.reviewed')}
           </span>
-        )}
-        <span className="dsh-openspec-change-facts">
-          <span className="dsh-openspec-change-phase">
-            <span className="dsh-openspec-change-dot" data-phase="archived" aria-hidden="true" />
-            {t('phase.archived')}
+          <span className="dsh-openspec-card-top">
+            {head}
+            {purposeNode}
           </span>
-        </span>
-        <span className="dsh-openspec-change-nav">
-          {changeNav({ row, t, onOpenArtifact: props.onOpenArtifact })}
-          {row.commit === undefined || row.commit === null ? null : (
-            <span className="dsh-openspec-card-tail">{CommitFactView({ commit: row.commit })}</span>
-          )}
-        </span>
-      </span>
+          <span className="dsh-openspec-change-facts dsh-openspec-change-facts-cell">{facts}</span>
+          <span className="dsh-openspec-change-nav-cell">{nav}</span>
+        </>
+      )}
     </div>
   )
 }

@@ -45,6 +45,10 @@ export class HostAuth {
             throw new Error('the workflows host key must be at least 16 bytes');
         return new HostAuth(value);
     }
+    /** Derived key for the host-local durable runtime journal (never the raw host key). */
+    runtimeJournalKey() {
+        return createHmac('sha256', this.key).update('dsh-workflows-runtime-journal-v1').digest();
+    }
     /** Load the host key, creating one atomically when it does not exist. */
     static async load(options = {}) {
         const env = options.env ?? process.env;
