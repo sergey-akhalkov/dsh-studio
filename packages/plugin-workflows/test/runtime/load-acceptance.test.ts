@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { defaultGit, type GitRunner } from '../../src/host/git.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
 import {
@@ -31,6 +31,7 @@ import {
   createIncidentWorkload,
   DEFAULT_GENERATED_AT,
   isIsolatedTempWorkspace,
+  type LiveProfileFingerprint,
   LOAD_ACCEPTANCE_EVENT_BYTES,
   LOAD_ACCEPTANCE_EVENT_MEGABYTES,
   LOAD_ACCEPTANCE_LOCK_DURATIONS_MS,
@@ -39,6 +40,7 @@ import {
   LOAD_ACCEPTANCE_RUN_SIZES,
   LOAD_ACCEPTANCE_SESSIONS,
   LOAD_ACCEPTANCE_SNAPSHOT_BYTES,
+  liveProfileFingerprint,
   runLoadAcceptanceMatrix,
   syntheticDigest,
 } from './performance-harness.ts'
@@ -47,18 +49,30 @@ import {
  * Isolated load acceptance: the first test reports the deterministic synthetic
  * matrix; the remaining tests exercise real HMAC-signed runs, real Git digests,
  * real snapshot files, real leases and real scheduler priority without sleeping
- * for the 5 s/60 s/10 min lock durations.
+ * for the 5 s/60 s/10 min lock durations. The 1,000-run real signed workload is
+ * materialized and timed in acceptance-report.test.ts.
  */
 
 const directories: string[] = []
 const KEY = Buffer.alloc(32, 0x33)
+let previousDshHome: string | undefined
+let liveBefore: LiveProfileFingerprint | undefined
+
+beforeEach(async () => {
+  previousDshHome = process.env.DSH_HOME
+  liveBefore = await liveProfileFingerprint()
+  process.env.DSH_HOME = await tempDirectory('workflows-load-home-')
+})
 
 afterEach(async () => {
+  if (previousDshHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = previousDshHome
   for (const directory of directories.splice(0).reverse()) {
     await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }).catch(
       () => undefined,
     )
   }
+  expect(await liveProfileFingerprint()).toEqual(liveBefore)
 })
 
 async function tempDirectory(prefix: string): Promise<string> {
@@ -164,7 +178,7 @@ describe('isolated load acceptance matrix', () => {
     expect(JSON.stringify(second)).toBe(JSON.stringify(report))
   })
 
-  it('materializes real HMAC-signed runs for small sets and keeps 100,000-run / 52 MB shapes synthetic', async () => {
+  it('materializes 16 real HMAC-signed runs and keeps 10,000/100,000-run / 52 MB shapes synthetic', async () => {
     const workspace = await tempDirectory('workflows-load-signed-')
     const auth = HostAuth.fromKey(KEY)
     const definitions = ['task-review', 'lane-review', 'spec-review', 'integration', 'verify']

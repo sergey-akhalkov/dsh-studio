@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,9 +35,14 @@ import {
   INCIDENT_LOGICAL_MEGABYTES,
   incidentTreeFixture,
   isIsolatedTempWorkspace,
+  type LiveProfileFingerprint,
   LOAD_PROCESSES,
   LOAD_SESSIONS,
+  liveProfileFingerprint,
   RUN_FIXTURE_SIZES,
+  realEventLoopLagFailures,
+  realHandlerSpanFailures,
+  startEventLoopLagProbe,
   summarizeHandlerSpans,
 } from './performance-harness.ts'
 
@@ -62,13 +67,31 @@ const TEMP_DIRECTORIES: string[] = []
 const HOSTS: Array<{ dispose(): void }> = []
 const DEFINITION_CLEANUPS: Array<() => void> = []
 const WATERFALL_EVENTS = new Set(['agent/pre-step', 'tools/pre-execute', 'tools/execute'])
+let previousDshHome: string | undefined
+let previousHostKey: string | undefined
+let liveBefore: LiveProfileFingerprint | undefined
 
-beforeEach(() => {
+beforeEach(async () => {
+  previousDshHome = process.env.DSH_HOME
+  previousHostKey = process.env.DSH_WORKFLOWS_HOST_KEY
+  liveBefore = await liveProfileFingerprint()
+  const root = await mkdtemp(join(tmpdir(), 'workflows-real-benchmark-home-'))
+  if (!isIsolatedTempWorkspace(root)) {
+    await rm(root, { recursive: true, force: true })
+    throw new Error('benchmark DSH_HOME escaped the isolated temp directory')
+  }
+  TEMP_DIRECTORIES.push(root)
+  const home = join(root, 'dsh-home')
+  await mkdir(home, { recursive: true })
+  process.env.DSH_HOME = home
   process.env.DSH_WORKFLOWS_HOST_KEY = KEY
 })
 
 afterEach(async () => {
-  delete process.env.DSH_WORKFLOWS_HOST_KEY
+  if (previousDshHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = previousDshHome
+  if (previousHostKey === undefined) delete process.env.DSH_WORKFLOWS_HOST_KEY
+  else process.env.DSH_WORKFLOWS_HOST_KEY = previousHostKey
   for (const host of HOSTS.splice(0)) host.dispose()
   for (const cleanup of DEFINITION_CLEANUPS.splice(0)) cleanup()
   for (const directory of TEMP_DIRECTORIES.splice(0)) {
@@ -76,6 +99,7 @@ afterEach(async () => {
       () => undefined,
     )
   }
+  expect(await liveProfileFingerprint()).toEqual(liveBefore)
 })
 
 async function tempWorkspace(): Promise<string> {
@@ -438,6 +462,7 @@ describe('real Workflows lifecycle benchmark', () => {
 
     const metrics = new ExecutionMetrics()
     const samples: LifecycleResult[] = []
+    const lagProbe = startEventLoopLagProbe()
     for (let index = 0; index < BENCHMARK_SAMPLES; index += 1) {
       const sample = await driveLifecycle(
         host,
@@ -477,7 +502,9 @@ describe('real Workflows lifecycle benchmark', () => {
       metrics.mark(run.id, 'nextStep', sample.actionableAt)
       samples.push(sample)
     }
+    const eventLoopLag = lagProbe.stop()
     expect(samples).toHaveLength(BENCHMARK_SAMPLES)
+    expect(realEventLoopLagFailures(eventLoopLag)).toEqual([])
 
     const report = metrics.report()
     const evaluation = evaluateSlo(report)
@@ -590,6 +617,16 @@ describe('real Workflows lifecycle benchmark', () => {
       expect(span.ownWorkMs).toBeGreaterThanOrEqual(0)
       expect(span.exceeded).toBe(span.ownWorkMs > span.budgetMs)
     }
+    const handlerSummary = summarizeHandlerSpans(observations.spans)
+    expect(handlerSummary.map((entry) => entry.handler)).toEqual(
+      expect.arrayContaining(['tools/pre-execute', 'gate.lookup']),
+    )
+    for (const entry of handlerSummary) {
+      expect(entry.ownWorkMs.median).toBeLessThanOrEqual(entry.ownWorkMs.p95)
+      expect(entry.ownWorkMs.p95).toBeLessThanOrEqual(entry.ownWorkMs.p99)
+      expect(entry.ownWorkMs.p99).toBeLessThanOrEqual(entry.ownWorkMs.max)
+    }
+    expect(realHandlerSpanFailures(handlerSummary)).toEqual([])
   })
 
   it('keeps handlers responsive while a held admission lock delays background lifecycle work', async () => {
@@ -728,6 +765,7 @@ describe('real Workflows lifecycle benchmark', () => {
         expect(span.ownWorkMs).toBeGreaterThanOrEqual(0)
         expect(span.exceeded).toBe(span.ownWorkMs > span.budgetMs)
       }
+      expect(realHandlerSpanFailures(summarizeHandlerSpans(heldSpans))).toEqual([])
       expect(completedAt).toBeGreaterThanOrEqual(triggerStartedAt)
       expect(Math.max(...probes.map((probe) => probe.elapsedMs))).toBeLessThan(2_000)
     } finally {
@@ -810,6 +848,8 @@ describe('real Workflows lifecycle benchmark', () => {
 
     const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 10_000, pollMs: 5 })
     let holding = true
+    const lagProbe = startEventLoopLagProbe()
+    let eventLoopLag: ReturnType<typeof lagProbe.stop> | undefined
     try {
       const timings: Array<{ readonly label: string; readonly ms: number }> = []
       const timed = async <T>(label: string, action: () => Promise<T>): Promise<T> => {
@@ -1020,6 +1060,7 @@ describe('real Workflows lifecycle benchmark', () => {
         expect(entry.exceeded).toBeGreaterThanOrEqual(0)
         expect(entry.exceeded).toBeLessThanOrEqual(entry.count)
       }
+      expect(realHandlerSpanFailures(handlerSummary)).toEqual([])
       expect(Math.max(...timings.map((entry) => entry.ms))).toBeLessThan(2_000)
       expect(Math.max(...mutationTimings.map((entry) => entry.ms))).toBeLessThan(1_000)
 
@@ -1108,7 +1149,10 @@ describe('real Workflows lifecycle benchmark', () => {
         holding = false
         await release()
       }
+      eventLoopLag = lagProbe.stop()
     }
+    expect(eventLoopLag).toBeDefined()
+    if (eventLoopLag !== undefined) expect(realEventLoopLagFailures(eventLoopLag)).toEqual([])
   })
 
   it('materializes real signed runs for a small workload with incident-shaped metadata', async () => {

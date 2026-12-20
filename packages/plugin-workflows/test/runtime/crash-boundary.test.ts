@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { defaultGit } from '../../src/host/git.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
 import {
@@ -33,9 +33,14 @@ import {
   type OutboxEntry,
   RuntimeJournal,
 } from '../../src/host/runtime/journal.ts'
+import { LeaseFenceError, LeaseManager } from '../../src/host/runtime/leases.ts'
 import { ProjectionStore } from '../../src/host/runtime/projections.ts'
 import { type HostAction, WorkerRuntime } from '../../src/host/runtime/worker-runtime.ts'
-import { isIsolatedTempWorkspace } from './performance-harness.ts'
+import {
+  isIsolatedTempWorkspace,
+  type LiveProfileFingerprint,
+  liveProfileFingerprint,
+} from './performance-harness.ts'
 
 /**
  * Fault-injected crash/restart checks over the real journal, coordinator,
@@ -48,13 +53,24 @@ const KEY = Buffer.alloc(32, 0x5a)
 const WORKSPACE_ID = 'ws-crash'
 const AREA = `${WORKSPACE_ID}::session-1`
 const directories: string[] = []
+let previousDshHome: string | undefined
+let liveBefore: LiveProfileFingerprint | undefined
+
+beforeEach(async () => {
+  previousDshHome = process.env.DSH_HOME
+  liveBefore = await liveProfileFingerprint()
+  process.env.DSH_HOME = await tempDirectory('workflows-crash-home-')
+})
 
 afterEach(async () => {
+  if (previousDshHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = previousDshHome
   for (const directory of directories.splice(0).reverse()) {
     await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }).catch(
       () => undefined,
     )
   }
+  expect(await liveProfileFingerprint()).toEqual(liveBefore)
 })
 
 async function tempDirectory(prefix: string): Promise<string> {
@@ -659,5 +675,37 @@ describe('crash and restart at delivery, preparation, activation and publication
     })
     expect(replay.ok).toBe(false)
     expect(sideEffects).toBe(0)
+
+    const leaseDir = await tempDirectory('workflows-crash-lease-')
+    let leaseClock = 1_000
+    const crashedOwner = new LeaseManager(leaseDir, 'owner-crashed', {
+      ttlMs: 50_000,
+      now: () => leaseClock,
+    })
+    const nextOwner = new LeaseManager(leaseDir, 'owner-restarted', {
+      ttlMs: 50_000,
+      now: () => leaseClock,
+    })
+    const crashedLease = await crashedOwner.acquire()
+    if (crashedLease === undefined) throw new Error('expected the crashed owner lease')
+    expect(crashedLease.epoch).toBe(1)
+    // The crashed process never releases: the successor waits for the real TTL
+    // boundary before taking the handoff epoch.
+    expect(await nextOwner.acquire()).toBeUndefined()
+    leaseClock += 50_001
+    const handoffLease = await nextOwner.acquire()
+    expect(handoffLease).toMatchObject({ ownerId: 'owner-restarted', epoch: 2 })
+    expect(await crashedOwner.verifyFence(crashedLease)).toBe(false)
+    let staleLeaseMutated = false
+    await expect(
+      crashedOwner.withFence(crashedLease, () => {
+        staleLeaseMutated = true
+      }),
+    ).rejects.toBeInstanceOf(LeaseFenceError)
+    expect(staleLeaseMutated).toBe(false)
+    if (handoffLease !== undefined) {
+      expect(await nextOwner.withFence(handoffLease, () => 'committed')).toBe('committed')
+      expect(await nextOwner.release(handoffLease)).toBe(true)
+    }
   })
 })

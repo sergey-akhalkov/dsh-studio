@@ -144,6 +144,7 @@ const RUNTIMES: WorkerRuntime[] = []
 const DEFINITION_CLEANUPS: Array<() => void> = []
 let previousDshHome: string | undefined
 let previousHostKey: string | undefined
+let liveBefore: LiveFingerprint | undefined
 
 function registerDefinition(definition: ReturnType<typeof validateDefinition>): void {
   const unregister = definitionsRegistry.register({
@@ -213,9 +214,10 @@ function registerMatrixDefinitions(): void {
   )
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   previousDshHome = process.env.DSH_HOME
   previousHostKey = process.env[HOST_KEY_ENV]
+  liveBefore = await liveWorkflowsFingerprint()
   registerMatrixDefinitions()
 })
 
@@ -235,6 +237,7 @@ afterEach(async () => {
       () => undefined,
     )
   }
+  expect(await liveWorkflowsFingerprint()).toEqual(liveBefore)
 })
 
 interface IsolatedFixture {
@@ -1867,6 +1870,89 @@ describe('full host lifecycle under faults', () => {
       preparation.dispose()
       await slowJournal.dispose().catch(() => undefined)
       await waiterOutcome?.catch(() => undefined)
+    }
+  })
+
+  it('keeps mutation receipts immediate while a real run lock holds background cancel admission', async () => {
+    const { workspace } = await isolatedFixture()
+    await makeGitWorkspace(workspace)
+    const auth = isolatedAuth()
+    const cancelSeed = createRun({
+      id: 'run-matrix-run-lock-cancel',
+      definition: START_ID,
+      trigger: 'turn.stopping',
+      session: SESSION_ID,
+      workspace,
+      context: { name: 'run-lock-cancel-seed' },
+      steps: ['requirements'],
+      now: BASE_TIME,
+    })
+    expect(await writeRun(workspace, cancelSeed, auth)).toBe(true)
+    const observations = observeLifecycle()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { maxRuns: 100 }, observations.observers)
+    await runWatchTrigger(host, observations, 'run-lock-warmup', 'run-lock-warmup.md')
+    const tool = host.tools.get('workflows')
+    if (tool === undefined) throw new Error('workflows tool is not registered')
+    const releaseLock = await acquireFileLock(workspace, `run-${cancelSeed.id}`, {
+      timeoutMs: 5_000,
+      pollMs: 5,
+    })
+    let holding = true
+    try {
+      const spanStart = observations.spans.length
+      const startedAt = performance.now()
+      const response = await tool.execute(
+        { action: 'cancel', runId: cancelSeed.id, requestId: 'req-run-lock-cancel' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      const receiptMs = performance.now() - startedAt
+      expect(receiptMs).toBeLessThan(1_000)
+      expect(JSON.parse(response.text)).toMatchObject({
+        ok: true,
+        requestId: 'req-run-lock-cancel',
+        operation: 'cancel',
+        status: 'submitted',
+        durable: false,
+        phase: 'queued',
+      })
+      const mutationSpan = observations.spans
+        .slice(spanStart)
+        .find((span) => span.handler === 'workflows.mutation')
+      expect(mutationSpan?.budgetMs).toBe(20)
+      expect(mutationSpan?.exceeded).toBe(
+        (mutationSpan?.ownWorkMs ?? 0) > (mutationSpan?.budgetMs ?? 0),
+      )
+      expect(mutationSpan?.ownWorkMs ?? 0).toBeLessThanOrEqual(250)
+      await new Promise<void>((resolveSleep) => setTimeout(resolveSleep, 120))
+      expect((await readAuthenticatedRun(workspace, cancelSeed.id, auth))?.status).not.toBe(
+        'cancelled',
+      )
+      expect(
+        mutationReceiptService(host).receipt(
+          { workspace, session: SESSION_ID },
+          'req-run-lock-cancel',
+        )?.status,
+      ).toBe('submitted')
+      holding = false
+      await releaseLock()
+      const cancelReceipt = await waitForMutationReceipt(
+        host,
+        workspace,
+        'req-run-lock-cancel',
+        (receipt) => receipt.status === 'accepted',
+      )
+      expect(cancelReceipt).toMatchObject({
+        ok: true,
+        durable: true,
+        phase: 'cancelled',
+        operation: 'cancel',
+        requestId: 'req-run-lock-cancel',
+        runId: cancelSeed.id,
+      })
+      expect((await readAuthenticatedRun(workspace, cancelSeed.id, auth))?.status).toBe('cancelled')
+    } finally {
+      if (holding) await releaseLock().catch(() => undefined)
     }
   })
 

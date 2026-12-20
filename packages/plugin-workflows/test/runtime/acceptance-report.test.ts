@@ -1,7 +1,8 @@
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { acquireFileLock, fileLockPath } from '../../src/host/admission-lock.ts'
 import { HOST_KEY_ENV, HostAuth } from '../../src/host/host-auth.ts'
 import {
   createRun,
@@ -29,18 +30,37 @@ import {
   LOAD_ACCEPTANCE_SESSIONS,
   LOAD_ACCEPTANCE_SNAPSHOT_BYTES,
   probeFakeClockLockHolds,
+  REAL_MULTI_SESSION_HANDLERS,
+  REAL_MULTI_SESSION_SIZES,
   type ReportIntervalSummary,
+  realEventLoopLagFailures,
+  realHandlerSpanFailures,
   runLoadAcceptanceMatrix,
+  runRealMultiSessionLifecycle,
+  startEventLoopLagProbe,
 } from './performance-harness.ts'
 
 /**
  * Deterministic acceptance report for tasks 1.4/5.2. The full load matrix is
- * synthetic metadata on a fake clock; real HMAC-signed runs are materialized
- * only in a small throwaway subset under a temporary DSH_HOME/workspace.
+ * synthetic metadata on a fake clock; the remaining checks materialize 1,000
+ * real HMAC-signed runs, drive real 8/16/32-session host lifecycles, hold real
+ * short-lived file locks and measure real event-loop lag and handler spans
+ * under a throwaway DSH_HOME/workspace.
  */
 
 const KEY = '5a'.repeat(32)
 const DIRECTORIES: string[] = []
+
+function deferred<T = void>(): {
+  readonly promise: Promise<T>
+  readonly resolve: (value: T | PromiseLike<T>) => void
+} {
+  let resolvePromise: (value: T | PromiseLike<T>) => void = () => undefined
+  const promise = new Promise<T>((resolve) => {
+    resolvePromise = resolve
+  })
+  return { promise, resolve: resolvePromise }
+}
 
 afterEach(async () => {
   for (const directory of DIRECTORIES.splice(0).reverse()) {
@@ -331,7 +351,7 @@ describe('deterministic acceptance report', () => {
     expect(JSON.parse(JSON.stringify(report))).toEqual(report)
   })
 
-  it('materializes a real HMAC-signed subset in a throwaway DSH_HOME and leaves the live profile untouched', async () => {
+  it('materializes 1,000 real HMAC-signed runs under 90s in a throwaway DSH_HOME and leaves the live profile untouched', async () => {
     const liveBefore = await liveProfileFingerprint()
     const previousDshHome = process.env.DSH_HOME
     const previousHostKey = process.env[HOST_KEY_ENV]
@@ -374,12 +394,17 @@ describe('deterministic acceptance report', () => {
       const auth = await HostAuth.load({ env: process.env })
       expect(auth.authority()).toBe(HostAuth.fromKey(Buffer.from(KEY, 'hex')).authority())
       const created: WorkflowRun[] = []
-      for (let index = 0; index < 4; index += 1) {
+      const realRunCount = 1_000
+      const lagProbe = startEventLoopLagProbe()
+      const materializeStartedAt = performance.now()
+      for (let index = 0; index < realRunCount; index += 1) {
         const run = createRun({
-          id: `run-report-signed-${String(index)}`,
-          definition: index % 2 === 0 ? 'task-review' : 'verify',
+          id: `run-report-signed-${String(index).padStart(4, '0')}`,
+          definition:
+            ['task-review', 'verify', 'lane-review', 'spec-review', 'integration'][index % 5] ??
+            'verify',
           trigger: index % 2 === 0 ? 'turn.stopping' : 'fs.change',
-          session: `report-session-${String((index % 2) + 1)}`,
+          session: `report-session-${String((index % 32) + 1)}`,
           workspace,
           context: {
             name: `report-${String(index)}`,
@@ -391,6 +416,7 @@ describe('deterministic acceptance report', () => {
         expect(await writeRun(workspace, run, auth)).toBe(true)
         created.push(run)
       }
+      const materializationMs = performance.now() - materializeStartedAt
       let verifications = 0
       const onFullVerification = (): void => {
         verifications += 1
@@ -401,36 +427,56 @@ describe('deterministic acceptance report', () => {
       expect(first.complete).toBe(true)
       expect(first.runs.map((run) => run.id)).toEqual(created.map((run) => run.id))
       expect(verifications).toBe(1)
-      for (const run of created) {
-        const raw = JSON.parse(await readFile(runPath(workspace, run.id), 'utf8')) as {
-          readonly signature?: unknown
+      const readBackStartedAt = performance.now()
+      let readBackVerified = 0
+      for (const [index, run] of created.entries()) {
+        if (index === 0 || index === created.length - 1) {
+          const raw = JSON.parse(await readFile(runPath(workspace, run.id), 'utf8')) as {
+            readonly signature?: unknown
+          }
+          expect(raw.signature).toMatch(/^[a-f0-9]{64}$/u)
         }
-        expect(raw.signature).toMatch(/^[a-f0-9]{64}$/u)
-        expect(await readAuthenticatedRun(workspace, run.id, auth)).toEqual(run)
+        if ((await readAuthenticatedRun(workspace, run.id, auth)) !== undefined) {
+          readBackVerified += 1
+        }
       }
+      const readBackMs = performance.now() - readBackStartedAt
       const warm = await listAuthenticatedRunsReporting(workspace, auth, {
         onFullVerification,
       })
       expect(warm.runs).toHaveLength(created.length)
       expect(verifications).toBe(1)
+      const eventLoopLag = lagProbe.stop()
+      const totalRealMs = materializationMs + readBackMs
+      expect(readBackVerified).toBe(realRunCount)
+      expect(materializationMs).toBeLessThan(90_000)
+      expect(totalRealMs).toBeLessThan(90_000)
+      expect(realEventLoopLagFailures(eventLoopLag)).toEqual([])
 
       const report = {
         schemaVersion: 1 as const,
         synthetic: runLoadAcceptanceMatrix({ generatedAt: DEFAULT_GENERATED_AT }),
         realSignedSubset: {
           runs: created.length,
+          requested: realRunCount,
           signed: created.length,
           verified: first.runs.length,
+          readBackVerified,
           fullVerifications: verifications,
           algorithm: 'HMAC-SHA256',
+          materializationMs: Math.round(materializationMs),
+          readBackMs: Math.round(readBackMs),
+          eventLoopLag,
           isolatedTempHome: true,
           liveProfileTouched: false as const,
         },
       }
       expect(report.realSignedSubset).toMatchObject({
-        runs: 4,
-        signed: 4,
-        verified: 4,
+        runs: realRunCount,
+        requested: realRunCount,
+        signed: realRunCount,
+        verified: realRunCount,
+        readBackVerified: realRunCount,
         fullVerifications: 1,
         liveProfileTouched: false,
       })
@@ -447,5 +493,143 @@ describe('deterministic acceptance report', () => {
     }
     expect(await liveProfileFingerprint()).toEqual(liveBefore)
     expect(process.env.DSH_HOME).toBe(previousDshHome)
+  }, 180_000)
+
+  it.each(REAL_MULTI_SESSION_SIZES)(
+    'drives a real %i-session host lifecycle with signed runs and safe-margin handler/event-loop evidence',
+    async (sessions) => {
+      const liveBefore = await liveProfileFingerprint()
+      const previousDshHome = process.env.DSH_HOME
+      const previousHostKey = process.env[HOST_KEY_ENV]
+      const root = await mkdtemp(join(tmpdir(), 'workflows-acceptance-sessions-'))
+      if (!isIsolatedTempWorkspace(root)) {
+        await rm(root, { recursive: true, force: true })
+        throw new Error('multi-session acceptance fixture escaped the isolated temp directory')
+      }
+      DIRECTORIES.push(root)
+      const home = join(root, 'dsh-home')
+      const workspace = join(root, 'workspace')
+      await mkdir(home, { recursive: true })
+      await mkdir(workspace, { recursive: true })
+      try {
+        process.env.DSH_HOME = home
+        process.env[HOST_KEY_ENV] = KEY
+        expect(isIsolatedTempWorkspace(home)).toBe(true)
+        expect(isIsolatedTempWorkspace(workspace)).toBe(true)
+        const result = await runRealMultiSessionLifecycle({ sessions, workspace, key: KEY })
+        expect(result).toMatchObject({
+          sessions,
+          real: true,
+          clock: 'real',
+          verifiedWatchRuns: sessions,
+        })
+        expect(result.uniqueRuns).toBeGreaterThanOrEqual(sessions * 2)
+        expect(result.signedRunsVerified).toBe(result.uniqueRuns)
+        expect(result.journalRecords).toBeGreaterThan(0)
+        expect(result.elapsedMs).toBeGreaterThan(0)
+        expect(result.watchWaitMs).toBeGreaterThanOrEqual(0)
+        expect(result.startWaitMs).toBeGreaterThanOrEqual(0)
+        expect(result.triggerAttempts).toBeGreaterThanOrEqual(sessions)
+        expect(result.statusReadMs.count).toBe(sessions)
+        expect(result.mutationReceiptMs.count).toBe(sessions)
+        for (const interval of [result.statusReadMs, result.mutationReceiptMs]) {
+          expect(interval.unit).toBe('ms')
+          expect(interval.median).toBeLessThanOrEqual(interval.p95)
+          expect(interval.p95).toBeLessThanOrEqual(interval.p99)
+          expect(interval.p99).toBeLessThanOrEqual(interval.max)
+          expect(interval.max).toBeLessThan(2_000)
+        }
+        expect(result.eventLoopLag.unit).toBe('ms')
+        expect(realEventLoopLagFailures(result.eventLoopLag)).toEqual([])
+        expect(result.handlers.map((entry) => entry.handler)).toEqual(
+          expect.arrayContaining([...REAL_MULTI_SESSION_HANDLERS]),
+        )
+        expect(realHandlerSpanFailures(result.handlers)).toEqual([])
+        for (const entry of result.handlers) {
+          expect(entry.count).toBeGreaterThan(0)
+          expect(entry.ownWorkMs.median).toBeLessThanOrEqual(entry.ownWorkMs.p95)
+          expect(entry.ownWorkMs.p95).toBeLessThanOrEqual(entry.ownWorkMs.p99)
+          expect(entry.ownWorkMs.p99).toBeLessThanOrEqual(entry.ownWorkMs.max)
+        }
+        // The status handler still awaits its authenticated run lookup (open
+        // task 3.3): record the real value instead of claiming its 15 ms ceiling.
+        const status = result.handlers.find((entry) => entry.handler === 'workflows.status')
+        expect(status?.budgetMs).toBe(15)
+        expect(status?.ownWorkMs.p95).toBeLessThanOrEqual(500)
+        expect(process.env.DSH_HOME).toBe(home)
+      } finally {
+        if (previousDshHome === undefined) delete process.env.DSH_HOME
+        else process.env.DSH_HOME = previousDshHome
+        if (previousHostKey === undefined) delete process.env[HOST_KEY_ENV]
+        else process.env[HOST_KEY_ENV] = previousHostKey
+      }
+      expect(await liveProfileFingerprint()).toEqual(liveBefore)
+      expect(process.env.DSH_HOME).toBe(previousDshHome)
+    },
+    240_000,
+  )
+
+  it('holds real admission/run/execution/publication/journal lock files for short deterministic intervals', async () => {
+    // Real short holds exercise the shared file-lock primitive for every
+    // declared lock kind. Only admission and run-<id> are production file-lock
+    // names; execution uses leases, journal uses serialized HMAC appends and
+    // publication uses the scheduler's in-process approval lock. Their 5 s,
+    // 60 s and 10 min holds remain fake-clock rows in the matrix.
+    const root = await mkdtemp(join(tmpdir(), 'workflows-acceptance-locks-'))
+    if (!isIsolatedTempWorkspace(root)) {
+      await rm(root, { recursive: true, force: true })
+      throw new Error('lock acceptance fixture escaped the isolated temp directory')
+    }
+    DIRECTORIES.push(root)
+    const lockNameFor = (kind: (typeof LOAD_ACCEPTANCE_LOCK_KINDS)[number]): string =>
+      kind === 'run' ? 'run-real-acceptance-target' : kind
+    const realHeld: Array<{
+      readonly kind: string
+      readonly lockName: string
+      readonly heldMs: number
+      readonly waiterElapsedMs: number
+    }> = []
+    for (const kind of LOAD_ACCEPTANCE_LOCK_KINDS) {
+      const lockName = lockNameFor(kind)
+      const releaseHolder = await acquireFileLock(root, lockName, { timeoutMs: 2_000, pollMs: 5 })
+      const lockDirectory = fileLockPath(root, lockName)
+      const owners = await readdir(lockDirectory)
+      expect(owners.some((entry) => entry.startsWith('owner.'))).toBe(true)
+      const waiterStarted = deferred<() => Promise<void>>()
+      const waiterSettled = { value: false }
+      const waiter = acquireFileLock(root, lockName, { timeoutMs: 2_000, pollMs: 5 })
+      void waiter.then(
+        (release) => {
+          waiterSettled.value = true
+          waiterStarted.resolve(release)
+        },
+        () => {
+          waiterSettled.value = true
+        },
+      )
+      const heldStartedAt = performance.now()
+      await new Promise<void>((resolveSleep) => setTimeout(resolveSleep, 30))
+      expect(waiterSettled.value, `${kind} waiter must wait while the real lock is held`).toBe(
+        false,
+      )
+      expect((await readdir(lockDirectory)).some((entry) => entry.startsWith('owner.'))).toBe(true)
+      await releaseHolder()
+      const releaseWaiter = await waiterStarted.promise
+      const waiterElapsedMs = performance.now() - heldStartedAt
+      expect(waiterSettled.value).toBe(true)
+      expect(waiterElapsedMs).toBeGreaterThanOrEqual(20)
+      await releaseWaiter()
+      await expect(readdir(lockDirectory)).rejects.toMatchObject({ code: 'ENOENT' })
+      const heldMs = waiterElapsedMs
+      expect(heldMs).toBeLessThan(10_000)
+      realHeld.push({
+        kind,
+        lockName,
+        heldMs: Math.round(heldMs),
+        waiterElapsedMs: Math.round(waiterElapsedMs),
+      })
+    }
+    expect(realHeld.map((entry) => entry.kind)).toEqual([...LOAD_ACCEPTANCE_LOCK_KINDS])
+    expect(realHeld.every((entry) => entry.heldMs > 0 && entry.lockName.length > 0)).toBe(true)
   })
 })

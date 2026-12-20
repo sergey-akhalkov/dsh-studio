@@ -1,14 +1,18 @@
 /**
- * Deterministic synthetic performance harness for the Workflows execution SLOs.
- * It never reads or writes the live DSH profile: fixtures live in a throwaway
- * OS temp directory, and injected delays advance a fake clock instead of sleeping.
- * Run records carry synthetic signature-like metadata only; no real HMAC is needed.
- * The real plugin-host lifecycle benchmark (actual handlers, HMAC-signed runs,
- * admission lock, scheduler/journal and observed timings) lives in
+ * Deterministic synthetic performance harness for the Workflows execution SLOs
+ * plus real-execution acceptance helpers. Synthetic fixtures never read or write
+ * the live DSH profile: they live in a throwaway OS temp directory, injected
+ * delays advance a fake clock instead of sleeping, and synthetic run records
+ * carry signature-like metadata only (no real HMAC). Real helpers in this file
+ * (event-loop lag probe, live-profile fingerprint and multi-session host
+ * lifecycle runner) measure real wall-clock work on an isolated temp workspace
+ * with real HMAC-signed runs, the actual plugin `apply` and real DSH handlers;
+ * the DSH carrier is an in-memory fake host and no model reviewer is activated.
+ * The single-session real lifecycle benchmark lives in
  * test/runtime/real-lifecycle-benchmark.test.ts.
  */
 
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import type { HandlerSpan } from '../../src/host/runtime/contracts.ts'
@@ -1189,6 +1193,752 @@ export interface LoadAcceptanceReport {
 
 export interface LoadAcceptanceMatrixOptions {
   readonly generatedAt?: string
+}
+
+export interface EventLoopLagMeasurement {
+  readonly unit: 'ms'
+  /** Every event-loop turn observed while the probe was active. */
+  readonly turns: number
+  /** Sampled turns used for the percentile summary. */
+  readonly sampled: number
+  readonly p50Ms: number
+  readonly p95Ms: number
+  readonly p99Ms: number
+  readonly maxMs: number
+}
+
+/**
+ * Real event-loop lag probe using a `setImmediate` turn chain. Windows timer
+ * resolution makes `monitorEventLoopDelay` quantize idle samples to ~15 ms;
+ * an immediate-chain measures the actual blocking delay between turns.
+ */
+export function startEventLoopLagProbe(sampleEvery = 32): {
+  stop(): EventLoopLagMeasurement
+} {
+  const interval = Math.max(1, Math.floor(sampleEvery))
+  const lags: number[] = []
+  let maxLag = 0
+  let turns = 0
+  let stopped = false
+  let scheduledAt = performance.now()
+  const tick = (): void => {
+    const now = performance.now()
+    const lag = Math.max(0, now - scheduledAt)
+    if (lag > maxLag) maxLag = lag
+    if (turns % interval === 0) lags.push(lag)
+    turns += 1
+    if (stopped) return
+    scheduledAt = performance.now()
+    setImmediate(tick)
+  }
+  setImmediate(tick)
+  return {
+    stop(): EventLoopLagMeasurement {
+      stopped = true
+      const summary = percentileSummary(lags)
+      return {
+        unit: 'ms',
+        turns,
+        sampled: lags.length,
+        p50Ms: summary.p50Ms,
+        p95Ms: summary.p95Ms,
+        p99Ms: summary.p99Ms,
+        maxMs: roundLatency(maxLag),
+      }
+    },
+  }
+}
+
+export const REAL_EVENT_LOOP_LAG_SAFE_MARGIN = {
+  p95Ms: ACCEPTANCE_EVENT_LOOP_LAG_CEILING_MS,
+  p99Ms: 250,
+  maxMs: 5_000,
+} as const
+
+/** Safe-margin checks for real event-loop lag; the synthetic matrix keeps the tight 10 ms ceiling. */
+export function realEventLoopLagFailures(lag: EventLoopLagMeasurement): readonly string[] {
+  const failures: string[] = []
+  if (lag.unit !== 'ms') failures.push(`event loop lag unit is ${String(lag.unit)}`)
+  for (const field of ['p50Ms', 'p95Ms', 'p99Ms', 'maxMs'] as const) {
+    if (!Number.isFinite(lag[field]) || lag[field] < 0) {
+      failures.push(`event loop lag ${field} is invalid: ${String(lag[field])}`)
+    }
+  }
+  if (!(lag.p50Ms <= lag.p95Ms && lag.p95Ms <= lag.p99Ms && lag.p99Ms <= lag.maxMs)) {
+    failures.push('event loop lag percentiles are not monotonic')
+  }
+  if (lag.turns < 1) failures.push('event loop lag probe observed no turns')
+  if (lag.p95Ms > REAL_EVENT_LOOP_LAG_SAFE_MARGIN.p95Ms) {
+    failures.push(
+      `event loop lag p95 ${String(lag.p95Ms)} ms exceeded ${String(REAL_EVENT_LOOP_LAG_SAFE_MARGIN.p95Ms)} ms`,
+    )
+  }
+  if (lag.p99Ms > REAL_EVENT_LOOP_LAG_SAFE_MARGIN.p99Ms) {
+    failures.push(
+      `event loop lag p99 ${String(lag.p99Ms)} ms exceeded ${String(REAL_EVENT_LOOP_LAG_SAFE_MARGIN.p99Ms)} ms`,
+    )
+  }
+  if (lag.maxMs > REAL_EVENT_LOOP_LAG_SAFE_MARGIN.maxMs) {
+    failures.push(
+      `event loop lag max ${String(lag.maxMs)} ms exceeded ${String(REAL_EVENT_LOOP_LAG_SAFE_MARGIN.maxMs)} ms`,
+    )
+  }
+  return failures
+}
+
+export interface RealHandlerSafeMargin {
+  readonly p95Ms: number
+  readonly p99Ms: number
+  readonly maxMs: number
+}
+
+/**
+ * Load-tolerant safe margins for real handler spans measured under parallel
+ * suite execution on Windows. The synthetic matrix checks the exact design
+ * targets; here we tolerate scheduling stalls while rejecting seconds-scale
+ * handler work, and record the actual p50/p95/p99/max values as acceptance
+ * evidence (including the still-open status lookup gap).
+ */
+export const REAL_HANDLER_SAFE_MARGINS_MS: Readonly<Record<string, RealHandlerSafeMargin>> = {
+  'agent/created': { p95Ms: 250, p99Ms: 500, maxMs: 2_000 },
+  'agent/pre-step': { p95Ms: 250, p99Ms: 500, maxMs: 2_000 },
+  'agent/turn-stopping': { p95Ms: 250, p99Ms: 500, maxMs: 2_000 },
+  'gate.lookup': { p95Ms: 100, p99Ms: 250, maxMs: 2_000 },
+  'tools/pre-execute': { p95Ms: 250, p99Ms: 500, maxMs: 2_000 },
+  'tools/execute': { p95Ms: 250, p99Ms: 500, maxMs: 2_000 },
+  'tools/result': { p95Ms: 250, p99Ms: 500, maxMs: 2_000 },
+  'workflows.mutation': { p95Ms: 100, p99Ms: 250, maxMs: 2_000 },
+  // Known open task 3.3 gap: status awaits its authenticated run lookup. Recorded
+  // honestly; the safe margin rejects seconds-scale regressions only.
+  'workflows.status': { p95Ms: 500, p99Ms: 1_000, maxMs: 3_000 },
+}
+
+export function realHandlerSpanFailures(
+  handlers: readonly HandlerSpanSummary[],
+): readonly string[] {
+  const failures: string[] = []
+  for (const entry of handlers) {
+    const margin = REAL_HANDLER_SAFE_MARGINS_MS[entry.handler]
+    if (margin === undefined) {
+      failures.push(`unexpected real handler span: ${entry.handler}`)
+      continue
+    }
+    const { median, p95, p99, max } = entry.ownWorkMs
+    if (entry.count < 1) failures.push(`${entry.handler} recorded no spans`)
+    if (entry.budgetMs <= 0 || !Number.isFinite(entry.budgetMs)) {
+      failures.push(
+        `${entry.handler} reported an invalid hard ceiling ${String(entry.budgetMs)} ms`,
+      )
+    }
+    for (const [field, value] of [
+      ['median', median],
+      ['p95', p95],
+      ['p99', p99],
+      ['max', max],
+    ] as const) {
+      if (!Number.isFinite(value) || value < 0) {
+        failures.push(`${entry.handler} ${field} is invalid: ${String(value)}`)
+      }
+    }
+    if (!(median <= p95 && p95 <= p99 && p99 <= max)) {
+      failures.push(`${entry.handler} percentiles are not monotonic`)
+    }
+    if (entry.exceeded < 0 || entry.exceeded > entry.count) {
+      failures.push(`${entry.handler} exceeded count ${String(entry.exceeded)} is out of range`)
+    }
+    if (p95 > margin.p95Ms) {
+      failures.push(
+        `${entry.handler} p95 ${String(p95)} ms exceeded safe margin ${String(margin.p95Ms)} ms`,
+      )
+    }
+    if (p99 > margin.p99Ms) {
+      failures.push(
+        `${entry.handler} p99 ${String(p99)} ms exceeded safe margin ${String(margin.p99Ms)} ms`,
+      )
+    }
+    if (max > margin.maxMs) {
+      failures.push(
+        `${entry.handler} max ${String(max)} ms exceeded safe margin ${String(margin.maxMs)} ms`,
+      )
+    }
+  }
+  return failures
+}
+
+interface ProfilePathFingerprint {
+  readonly exists: boolean
+  readonly size?: number
+  readonly mtimeMs?: number
+}
+
+async function profilePathFingerprint(path: string): Promise<ProfilePathFingerprint> {
+  try {
+    const info = await stat(path)
+    return { exists: true, size: info.size, mtimeMs: info.mtimeMs }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    return { exists: false }
+  }
+}
+
+export interface LiveProfileFingerprint {
+  readonly keyFile: ProfilePathFingerprint
+  readonly workflowsDirectory: ProfilePathFingerprint
+}
+
+/** Fingerprint the live Workflows host key and store location without modifying them. */
+export async function liveProfileFingerprint(): Promise<LiveProfileFingerprint> {
+  return {
+    keyFile: await profilePathFingerprint(join(homedir(), '.dsh-setup', 'workflows-host.key')),
+    workflowsDirectory: await profilePathFingerprint(join(homedir(), '.dsh', 'workflows')),
+  }
+}
+
+export const REAL_MULTI_SESSION_SIZES = [8, 16, 32] as const
+
+export const REAL_MULTI_SESSION_HANDLERS = [
+  'agent/created',
+  'agent/pre-step',
+  'tools/pre-execute',
+  'tools/execute',
+  'tools/result',
+  'agent/turn-stopping',
+  'gate.lookup',
+  'workflows.mutation',
+  'workflows.status',
+] as const
+
+export interface RealMultiSessionOptions {
+  readonly sessions: number
+  readonly workspace: string
+  /** 64 hex characters; the caller also sets the host key environment for the plugin. */
+  readonly key: string
+  readonly triggerConcurrency?: number
+  readonly timeoutMs?: number
+  readonly maxRuns?: number
+}
+
+export interface RealMultiSessionResult {
+  readonly sessions: number
+  readonly real: true
+  readonly clock: 'real'
+  readonly elapsedMs: number
+  readonly watchWaitMs: number
+  readonly startWaitMs: number
+  readonly triggerAttempts: number
+  readonly runsPersisted: number
+  readonly uniqueRuns: number
+  readonly signedRunsVerified: number
+  readonly verifiedWatchRuns: number
+  readonly journalRecords: number
+  readonly statusReadMs: ReportIntervalSummary
+  readonly mutationReceiptMs: ReportIntervalSummary
+  readonly eventLoopLag: EventLoopLagMeasurement
+  readonly handlers: readonly HandlerSpanSummary[]
+}
+
+type HarnessListener = (...args: unknown[]) => unknown
+
+interface HarnessTool {
+  readonly name: string
+  execute(
+    args: Record<string, unknown>,
+    execution: { readonly agent: unknown; readonly signal: AbortSignal },
+  ): Promise<{ readonly text: string }>
+}
+
+interface HarnessAgent {
+  readonly id: string
+  readonly status: string
+  readonly session: {
+    readonly id: string
+    readonly header: { readonly origin: 'root'; readonly cwd: string }
+  }
+  readonly ctx: { on(name: string, listener: HarnessListener): () => void }
+  steer(message: unknown): void
+  inject(): void
+  readonly inbox: { remove(): boolean }
+}
+
+const HARNESS_WATERFALL_EVENTS = new Set(['agent/pre-step', 'tools/pre-execute', 'tools/execute'])
+
+function createHarnessHost(
+  workspace: string,
+  sessionIds: readonly string[],
+): {
+  readonly ctx: unknown
+  readonly agents: Map<string, HarnessAgent>
+  readonly tools: Map<string, HarnessTool>
+  readonly emit: (name: string, ...args: unknown[]) => Promise<unknown>
+  dispose(): void
+} {
+  const listeners = new Map<string, HarnessListener[]>()
+  const disposers: Array<() => void> = []
+  const provided = new Map<string, unknown>()
+  const tools = new Map<string, HarnessTool>()
+  const add = (name: string, listener: HarnessListener): (() => void) => {
+    const list = listeners.get(name) ?? []
+    list.push(listener)
+    listeners.set(name, list)
+    return () => {
+      const current = listeners.get(name)
+      if (current === undefined) return
+      const index = current.indexOf(listener)
+      if (index >= 0) current.splice(index, 1)
+    }
+  }
+  const agents = new Map<string, HarnessAgent>()
+  for (const id of sessionIds) {
+    agents.set(id, {
+      id,
+      status: 'idle',
+      session: { id, header: { origin: 'root', cwd: workspace } },
+      ctx: { on: (name, listener) => add(name, listener) },
+      steer: () => undefined,
+      inject: () => undefined,
+      inbox: { remove: () => true },
+    })
+  }
+  const ctx = {
+    systemPrompt: { context: () => () => undefined },
+    get(name: string): unknown {
+      if (name === 'agents') {
+        return { get: (id: string) => agents.get(id), list: () => [...agents.values()] }
+      }
+      if (name === 'workingDirectory') return { get: () => workspace }
+      if (name === 'fs') {
+        return {
+          resolve: async (path: string) => ({ targetKey: path }),
+          watch: async () => async () => undefined,
+        }
+      }
+      if (name === 'connection') return { fetch: { register: () => () => undefined } }
+      if (name === 'systemPrompt') return { context: () => () => undefined }
+      if (name === 'tools') {
+        return {
+          get: (toolName: string) => tools.get(toolName),
+          register: (definition: HarnessTool) => {
+            tools.set(definition.name, definition)
+            return () => {
+              tools.delete(definition.name)
+            }
+          },
+        }
+      }
+      if (name === 'commands') return { register: () => () => undefined }
+      if (provided.has(name)) return provided.get(name)
+      return undefined
+    },
+    provide(name: string, value: unknown): void {
+      provided.set(name, value)
+    },
+    on(name: string, listener: HarnessListener): () => void {
+      return add(name, listener)
+    },
+    effect(callback: () => () => void): () => void {
+      const cleanup = callback()
+      if (typeof cleanup === 'function') disposers.push(cleanup)
+      return () => undefined
+    },
+  }
+  const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
+    const registered = [...(listeners.get(name) ?? [])]
+    if (HARNESS_WATERFALL_EVENTS.has(name)) {
+      const payload = args[0]
+      let next = args[1] as () => unknown
+      for (const listener of [...registered].reverse()) {
+        const following = next
+        next = () => listener(payload, following)
+      }
+      return await next()
+    }
+    let result: unknown
+    for (const listener of registered) result = await listener(...args)
+    return result
+  }
+  const dispose = (): void => {
+    for (const cleanup of disposers.splice(0).reverse()) {
+      try {
+        cleanup()
+      } catch {
+        // Disposal is best-effort in the fake carrier host.
+      }
+    }
+    listeners.clear()
+  }
+  return { ctx, agents, tools, emit, dispose }
+}
+
+async function waitUntil(
+  check: () => boolean | Promise<boolean>,
+  label: string,
+  timeoutMs: number,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    if (await check()) return
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+    await new Promise<void>((resolveSleep) => setTimeout(resolveSleep, 10))
+  }
+}
+
+/**
+ * Real plugin host lifecycle for 8/16/32 live sessions on one shared workspace:
+ * real `apply`, real DSH handlers, HMAC-signed run writes, admission locks and
+ * plugin journal; the DSH carrier is an in-memory fake host and the reviewer is
+ * not activated (no model call). Timings are real wall-clock measurements.
+ */
+export async function runRealMultiSessionLifecycle(
+  options: RealMultiSessionOptions,
+): Promise<RealMultiSessionResult> {
+  const sessions = nonNegativeInteger(options.sessions, 'sessions')
+  if (sessions < 1) throw new Error('real multi-session lifecycle needs at least one session')
+  if (!isIsolatedTempWorkspace(options.workspace)) {
+    throw new Error('real multi-session workspace must stay in the isolated temp directory')
+  }
+  if (!/^[a-f0-9]{64}$/u.test(options.key)) {
+    throw new Error('real multi-session key must be 64 hex characters')
+  }
+  const timeoutMs = options.timeoutMs ?? 60_000
+  const triggerConcurrency = Math.max(1, options.triggerConcurrency ?? Math.min(8, sessions))
+  const [
+    { apply },
+    { validateDefinition },
+    { definitionsRegistry },
+    { HostAuth },
+    { readAuthenticatedRun },
+  ] = await Promise.all([
+    import('../../src/host/index.ts'),
+    import('../../src/host/definitions.ts'),
+    import('../../src/host/registry.ts'),
+    import('../../src/host/host-auth.ts'),
+    import('../../src/host/runs.ts'),
+  ])
+  const watchId = `real-matrix-watch-${String(sessions)}`
+  const startId = `real-matrix-start-${String(sessions)}`
+  const unregister = definitionsRegistry.register({
+    source: `performance-harness-real-multisession-${String(sessions)}`,
+    definitions: [
+      validateDefinition({
+        v: 1,
+        id: watchId,
+        name: 'Real multi-session lifecycle watch',
+        version: 1,
+        trigger: {
+          kind: 'tool.pre-execute',
+          match: { tool: 'read' },
+          mode: 'active',
+          dedupe: 'callId',
+        },
+        settings: {
+          allowModelStart: false,
+          risk: 'low',
+          gateOwnership: 'own',
+          maxBlocks: 3,
+          allowIntent: false,
+        },
+        steps: [
+          {
+            id: 'observe',
+            title: 'Observe',
+            executor: 'main',
+            prompt: 'Observe.',
+            evidence: { kind: 'file', path: 'out.md' },
+            next: 'end',
+          },
+        ],
+      }),
+      validateDefinition({
+        v: 1,
+        id: startId,
+        name: 'Real multi-session hosted start',
+        version: 1,
+        trigger: { kind: 'turn.stopping', match: {}, mode: 'shadow', dedupe: 'turn' },
+        settings: {
+          allowModelStart: true,
+          risk: 'low',
+          gateOwnership: 'own',
+          maxBlocks: 3,
+          allowIntent: false,
+        },
+        steps: [
+          {
+            id: 'requirements',
+            title: 'Requirements',
+            executor: 'main',
+            prompt: 'Write the requirements.',
+            evidence: { kind: 'file', path: 'out.md' },
+            next: 'end',
+          },
+        ],
+      }),
+    ],
+  })
+  const warmupId = 'real-matrix-warmup'
+  const sessionIds = Array.from(
+    { length: sessions },
+    (_unused, index) => `real-matrix-session-${String(index + 1)}`,
+  )
+  const host = createHarnessHost(options.workspace, [warmupId, ...sessionIds])
+  const spans: HandlerSpan[] = []
+  const persistedRuns: Array<{
+    readonly id: string
+    readonly session: string
+    readonly definition: string
+  }> = []
+  const journalRecords: string[] = []
+  let capture = true
+  const observers = {
+    handlerSpan: (span: HandlerSpan): void => {
+      if (capture) spans.push({ ...span })
+    },
+    runPersisted: (
+      _workspace: string,
+      run: {
+        readonly id: string
+        readonly definition: { readonly id: string }
+        readonly session: string
+      },
+    ): void => {
+      if (capture) {
+        persistedRuns.push({ id: run.id, session: run.session, definition: run.definition.id })
+      }
+    },
+    journalAppended: (): void => {
+      if (capture) journalRecords.push('record')
+    },
+  }
+  try {
+    apply(host.ctx as never, { maxRuns: options.maxRuns ?? 256 }, observers)
+    const signal = new AbortController().signal
+    const preStep = (agent: HarnessAgent, step: number): Promise<unknown> =>
+      host.emit(
+        'agent/pre-step',
+        {
+          agent,
+          turn: 1,
+          step,
+          messages: [],
+          signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+    const warmupAgent = host.agents.get(warmupId)
+    if (warmupAgent === undefined) throw new Error('warmup agent is unavailable')
+    await host.emit('agent/created', { agent: warmupAgent })
+    await preStep(warmupAgent, 1)
+    const warmupDeadline = Date.now() + timeoutMs
+    for (;;) {
+      const decision = await host.emit(
+        'tools/pre-execute',
+        {
+          agent: warmupAgent,
+          callId: 'real-matrix-warmup-read',
+          name: 'read',
+          arguments: { path: 'warmup.md' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      if ((decision as { kind?: string }).kind === 'continue') break
+      if (Date.now() > warmupDeadline) throw new Error('warmup trigger stayed denied')
+      await new Promise<void>((resolveSleep) => setTimeout(resolveSleep, 10))
+    }
+    await waitUntil(
+      () => persistedRuns.some((run) => run.definition === watchId),
+      'warmup watch run',
+      timeoutMs,
+    )
+    await new Promise<void>((resolveSleep) => setTimeout(resolveSleep, 200))
+    spans.length = 0
+    persistedRuns.length = 0
+    journalRecords.length = 0
+    capture = true
+    const entries = sessionIds.map((id) => {
+      const agent = host.agents.get(id)
+      if (agent === undefined) throw new Error(`missing harness agent ${id}`)
+      return { id, agent }
+    })
+    const startedAt = performance.now()
+    const lagProbe = startEventLoopLagProbe()
+    for (const { agent } of entries) await host.emit('agent/created', { agent })
+    for (const { agent } of entries) await preStep(agent, 1)
+    let triggerAttempts = 0
+    const hasWatchRun = (id: string): boolean =>
+      persistedRuns.some((run) => run.definition === watchId && run.session === id)
+    const emitWatchTrigger = async (entry: {
+      readonly id: string
+      readonly agent: HarnessAgent
+    }): Promise<boolean> => {
+      const { id, agent } = entry
+      triggerAttempts += 1
+      const decision = await host.emit(
+        'tools/pre-execute',
+        {
+          agent,
+          callId: `real-matrix-${id}-0`,
+          name: 'read',
+          arguments: { path: `${id}.md` },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      return (decision as { kind?: string }).kind === 'continue'
+    }
+    const finishSession = async (entry: {
+      readonly id: string
+      readonly agent: HarnessAgent
+    }): Promise<void> => {
+      const { id, agent } = entry
+      const execute = await host.emit(
+        'tools/execute',
+        { agent, callId: `real-matrix-${id}-0`, name: 'read', arguments: { path: `${id}.md` } },
+        async () => ({ kind: 'continue' }),
+      )
+      if ((execute as { kind?: string }).kind !== 'continue') {
+        throw new Error(`tools/execute for ${id} did not continue`)
+      }
+      await host.emit(
+        'tools/result',
+        { agent, callId: `real-matrix-${id}-0`, name: 'read', arguments: { path: `${id}.md` } },
+        { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      )
+      await preStep(agent, 2)
+      await host.emit('agent/turn-stopping', { agent, turn: 1, signal })
+    }
+    // Drive bounded batches so per-session background preparation does not
+    // thrash the shared workspace revision while another batch is still
+    // starting runs; all sessions stay live and are driven concurrently.
+    for (let start = 0; start < entries.length; start += triggerConcurrency) {
+      const batch = entries.slice(start, start + triggerConcurrency)
+      let pending = batch
+      const deadline = Date.now() + timeoutMs
+      for (;;) {
+        const outcomes = await Promise.all(
+          pending.map(async (entry) => ({
+            id: entry.id,
+            done: await emitWatchTrigger(entry),
+          })),
+        )
+        const stillPending = new Set(
+          outcomes.filter((entry) => !entry.done).map((entry) => entry.id),
+        )
+        if (stillPending.size === 0) break
+        if (Date.now() > deadline) {
+          throw new Error(`triggers stayed denied: ${[...stillPending].join(', ')}`)
+        }
+        await waitUntil(
+          () => [...stillPending].every(hasWatchRun),
+          `batch watch runs`,
+          Math.max(1, deadline - Date.now()),
+        )
+        await new Promise<void>((resolveSleep) => setTimeout(resolveSleep, 25))
+        pending = pending.filter((entry) => stillPending.has(entry.id))
+      }
+      await Promise.all(batch.map(finishSession))
+    }
+    const watchWaitStart = performance.now()
+    await waitUntil(
+      () =>
+        new Set(
+          persistedRuns
+            .filter((run) => run.definition === watchId && sessionIds.includes(run.session))
+            .map((run) => run.session),
+        ).size === sessions,
+      `${String(sessions)} session watch runs`,
+      timeoutMs,
+    )
+    const watchWaitMs = performance.now() - watchWaitStart
+    const tool = host.tools.get('workflows')
+    if (tool === undefined)
+      throw new Error('the workflows tool was not registered on the real host')
+    const statusTimings: number[] = []
+    const mutationTimings: number[] = []
+    const receipts = await Promise.all(
+      entries.map(async ({ id, agent }) => {
+        const run = persistedRuns.find(
+          (entry) => entry.definition === watchId && entry.session === id,
+        )
+        if (run === undefined) throw new Error(`missing watch run for ${id}`)
+        const statusStarted = performance.now()
+        await tool.execute({ action: 'status', runId: run.id }, { agent, signal })
+        statusTimings.push(performance.now() - statusStarted)
+        const mutationStarted = performance.now()
+        const response = await tool.execute(
+          { action: 'start', definitionId: startId, requestId: `real-matrix-req-${id}` },
+          { agent, signal },
+        )
+        mutationTimings.push(performance.now() - mutationStarted)
+        return JSON.parse(response.text) as {
+          readonly ok?: unknown
+          readonly status?: unknown
+          readonly durable?: unknown
+          readonly operation?: unknown
+        }
+      }),
+    )
+    for (const receipt of receipts) {
+      if (
+        receipt.ok !== true ||
+        receipt.status !== 'submitted' ||
+        receipt.durable !== false ||
+        receipt.operation !== 'start'
+      ) {
+        throw new Error(`unexpected start receipt: ${JSON.stringify(receipt)}`)
+      }
+    }
+    const startWaitStart = performance.now()
+    await waitUntil(
+      () =>
+        new Set(
+          persistedRuns
+            .filter((run) => run.definition === startId && sessionIds.includes(run.session))
+            .map((run) => run.session),
+        ).size === sessions,
+      `${String(sessions)} session start runs`,
+      timeoutMs,
+    )
+    const startWaitMs = performance.now() - startWaitStart
+    const elapsedMs = performance.now() - startedAt
+    const eventLoopLag = lagProbe.stop()
+    await new Promise<void>((resolveSleep) => setTimeout(resolveSleep, 50))
+    capture = false
+    const handlers = summarizeHandlerSpans(spans)
+    const uniqueIds = [...new Set(persistedRuns.map((run) => run.id))]
+    const auth = HostAuth.fromKey(Buffer.from(options.key, 'hex'))
+    let signedRunsVerified = 0
+    for (const id of uniqueIds) {
+      if ((await readAuthenticatedRun(options.workspace, id, auth)) !== undefined) {
+        signedRunsVerified += 1
+      }
+    }
+    const verifiedWatchRuns = new Set(
+      persistedRuns
+        .filter((run) => run.definition === watchId && sessionIds.includes(run.session))
+        .map((run) => run.session),
+    ).size
+    return {
+      sessions,
+      real: true,
+      clock: 'real',
+      elapsedMs: roundLatency(elapsedMs),
+      watchWaitMs: roundLatency(watchWaitMs),
+      startWaitMs: roundLatency(startWaitMs),
+      triggerAttempts,
+      runsPersisted: persistedRuns.length,
+      uniqueRuns: uniqueIds.length,
+      signedRunsVerified,
+      verifiedWatchRuns,
+      journalRecords: journalRecords.length,
+      statusReadMs: toReportInterval(percentileSummary(statusTimings)),
+      mutationReceiptMs: toReportInterval(percentileSummary(mutationTimings)),
+      eventLoopLag,
+      handlers,
+    }
+  } finally {
+    capture = false
+    host.dispose()
+    unregister()
+  }
 }
 
 function roundLatency(value: number): number {
