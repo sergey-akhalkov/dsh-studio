@@ -4,6 +4,7 @@ import type { CompletionBoundary, ScopeInput } from './execution/contracts.js';
 import { type ExecutionCaller, type ExecutionService } from './execution/scope.js';
 import type { HumanQuestionService } from './executors.js';
 import type { HostAuth } from './host-auth.js';
+import type { WorkflowsMutationEnqueueResult, WorkflowsQueuedMutation } from './mutation-receipts.js';
 import { type NoteInput, type ProgressStatus } from './notes.js';
 import { type WorkflowRun } from './runs.js';
 /**
@@ -17,6 +18,8 @@ export declare const WORKFLOWS_TOOL_ACTIONS: readonly ["list", "start", "resume"
 export type WorkflowsToolAction = (typeof WORKFLOWS_TOOL_ACTIONS)[number];
 export interface WorkflowsToolRequest {
     readonly action: WorkflowsToolAction;
+    /** Idempotency identity for a start/resume/cancel retry; omitted allocates a fresh one. */
+    readonly requestId?: string;
     /** The batch form of `start`: every due review unit of the calling workspace. */
     readonly all?: boolean;
     readonly definitionId?: string;
@@ -131,6 +134,12 @@ export interface WorkflowsToolHost {
         readonly stepId: string;
     }>;
     cancelRun(runId: string, at: number): Promise<WorkflowRun>;
+    /**
+     * Optional queued mutation admission. Present means start/resume/cancel return
+     * the immediate submitted receipt and admit in the background; absent keeps
+     * synchronous admission.
+     */
+    enqueueWorkflowsMutation?(mutation: WorkflowsQueuedMutation): WorkflowsMutationEnqueueResult;
     /** Every authenticated run in the workspace. */
     listRuns(): Promise<readonly WorkflowRun[]>;
     /** One authenticated run in the workspace, or undefined. */

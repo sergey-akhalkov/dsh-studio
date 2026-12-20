@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, rmdir, symlink, unlink, writeFile, } from 'node:fs/promises';
+import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, rmdir, symlink, unlink, writeFile, } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -501,7 +501,9 @@ export async function materializeWritable(snapshot, destination) {
             if (!isMissingPathError(error))
                 throw error;
         }
-        await copyFile(source, target);
+        // Copy bytes into an independent inode (COW/reflink-safe on filesystems
+        // that support it); never share a writable hardlink with the cache.
+        await cp(source, target, { force: true });
         await chmod(target, gitModeToFsMode(file.mode));
     }
 }

@@ -26,7 +26,7 @@ import { resolveContinuousExecutionSettings } from './execution/scope.js';
 import { adaptUserQuestions, OwnedCalls, requestMainStep, } from './executors.js';
 import { isInside, startFsChangeWatcher, } from './fs-change.js';
 import { authorizationWriteDecision, evaluateIntakeGate, evaluateTurnClose, isSoftSettled, recognizeFileWrite, reviewDeliveryFor, runReplaceable, workspaceRelativePath, } from './gates.js';
-import { defaultGit, implementationFingerprint, invalidateWorktreeDigest, resolveCommit, unmergedPaths, worktreeDigest, } from './git.js';
+import { defaultGit, implementationFingerprint, resolveCommit, unmergedPaths, worktreeDigest, } from './git.js';
 import { WorkflowHealth } from './health.js';
 import { HostAuth } from './host-auth.js';
 import { advanceIntake } from './intake.js';
@@ -36,6 +36,7 @@ import { Journal, MAX_RECORD_BYTES, toolResultText, workflowsDirectory, } from '
 import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from './lane-handoff.js';
 import { LaneRootStoreError, laneRootOfChild, laneRootReservationOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
 import { authorizeMerge, conflictObligationStatus, mergeStateStatusOf, readMergeState, reconcileConflictObligation, runManagedBaseUpdate, verifyCleanIntegrationCoverage, verifyIntegrationCoverage, } from './merge-authorization.js';
+import { WorkflowMutationQueue, } from './mutation-receipts.js';
 import { writeProgressNote } from './notes.js';
 import { bindingAcceptsProvider, checkpointGateIssue, checkpointRecordDigest, parityLoadIssues, portableTaskReview, readCheckpointRecord, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
 import { listenerAfterPhase, listenerBeforePhase, PhaseTrace } from './phases.js';
@@ -49,7 +50,7 @@ import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js';
 import { publishedReviewRunId, publishedReviewState, readUnitReviewRecord, recordedReviewIdentity, resumeCandidateFor, resumeCandidateMatches, reviewKeyOfContext, supersedeInterruptedReviews, } from './review-restart.js';
 import { ReviewScheduler, } from './review-scheduler.js';
-import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, mergeReviewThread, readReviewThreadSequenceStrict, reviewedInputs, reviewInputTree, SNAPSHOT_DIR, scopedReviewTree, signatureHash, specInputs, } from './review-snapshot.js';
+import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, invalidatePreparedReviewInputs, mergeReviewThread, readReviewThreadSequenceStrict, reviewedInputs, reviewInputTree, SNAPSHOT_DIR, scopedReviewTree, signatureHash, specInputs, } from './review-snapshot.js';
 import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, assignmentReviewStatus as reviewStatusAssignmentStatus, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
 import { addViolation, clearReviewOutcomePhases, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, sameWorkspace, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
 import { HandlerLatencyRecorder, measuredCallback } from './runtime/spans.js';
@@ -127,7 +128,7 @@ export function definitionEventsOf(input, event, workspace) {
                 ];
         case 'fs.change': {
             const path = event.subject;
-            invalidateWorktreeDigest(workspace, [path]);
+            invalidatePreparedReviewInputs(workspace, [path]);
             // The path is carried raw; a trigger's `{name}` path segment captures the
             // change name, so the engine keeps no product path regex here.
             const events = [
@@ -1432,6 +1433,120 @@ export function apply(ctx, config = {}, observers) {
     if (handlerSpanObserver !== undefined) {
         handlerLatency.subscribe((span) => handlerSpanObserver({ ...span }));
     }
+    const mutationQueue = new WorkflowMutationQueue();
+    const pendingMutationsBySession = new Map();
+    const mutationTargets = new Map();
+    const mutationCancelRequests = new Set();
+    const mutationRunRequests = new Map();
+    const mutationRequestRuns = new Map();
+    const mutationRequestSessions = new Map();
+    const forgetSubmittedMutation = (requestId) => {
+        const session = mutationRequestSessions.get(requestId);
+        if (session !== undefined) {
+            const pending = pendingMutationsBySession.get(session);
+            pending?.delete(requestId);
+            if (pending !== undefined && pending.size === 0)
+                pendingMutationsBySession.delete(session);
+            mutationRequestSessions.delete(requestId);
+        }
+        mutationTargets.delete(requestId);
+        mutationCancelRequests.delete(requestId);
+    };
+    mutationQueue.subscribe((receipt) => {
+        if (receipt.status === 'submitted')
+            return;
+        forgetSubmittedMutation(receipt.requestId);
+        if (receipt.status !== 'accepted' || receipt.runId === undefined)
+            return;
+        if (receipt.phase === 'completed' ||
+            receipt.phase === 'failed' ||
+            receipt.phase === 'cancelled') {
+            return;
+        }
+        const previous = mutationRequestRuns.get(receipt.requestId);
+        if (previous !== undefined && previous !== receipt.runId) {
+            const stale = mutationRunRequests.get(previous);
+            stale?.delete(receipt.requestId);
+            if (stale?.size === 0)
+                mutationRunRequests.delete(previous);
+        }
+        const requests = mutationRunRequests.get(receipt.runId) ?? new Set();
+        requests.add(receipt.requestId);
+        mutationRunRequests.set(receipt.runId, requests);
+        mutationRequestRuns.set(receipt.requestId, receipt.runId);
+    });
+    const progressRunMutation = (runId, phase) => {
+        const requests = mutationRunRequests.get(runId);
+        if (requests === undefined)
+            return;
+        for (const requestId of [...requests]) {
+            if (!mutationQueue.progress(requestId, phase))
+                continue;
+            if (phase === 'completed' || phase === 'failed' || phase === 'cancelled') {
+                requests.delete(requestId);
+                mutationRequestRuns.delete(requestId);
+            }
+        }
+        if (requests.size === 0)
+            mutationRunRequests.delete(runId);
+    };
+    const cancelSessionMutations = (sessionId, reason) => {
+        const pending = pendingMutationsBySession.get(sessionId);
+        if (pending === undefined)
+            return;
+        for (const requestId of [...pending])
+            mutationQueue.cancelRequest(requestId, reason);
+    };
+    const cancelRunMutations = (runId, reason) => {
+        for (const [requestId, target] of [...mutationTargets]) {
+            if (target === runId && !mutationCancelRequests.has(requestId)) {
+                mutationQueue.cancelRequest(requestId, reason);
+            }
+        }
+    };
+    const enqueueWorkflowsMutation = (sessionId, mutation) => {
+        const result = mutationQueue.enqueue(mutation);
+        if (!result.ok || result.receipt.status !== 'submitted')
+            return result;
+        const requestId = result.receipt.requestId;
+        if (mutationRequestSessions.has(requestId))
+            return result;
+        mutationRequestSessions.set(requestId, sessionId);
+        const pending = pendingMutationsBySession.get(sessionId) ?? new Set();
+        pending.add(requestId);
+        pendingMutationsBySession.set(sessionId, pending);
+        if (mutation.operation === 'start')
+            return result;
+        try {
+            // The tool fingerprint is [operation, definitionId, runId, change, task, section].
+            const fingerprint = JSON.parse(mutation.fingerprint);
+            if (Array.isArray(fingerprint) && typeof fingerprint[2] === 'string') {
+                mutationTargets.set(requestId, fingerprint[2]);
+                if (mutation.operation === 'cancel')
+                    mutationCancelRequests.add(requestId);
+            }
+        }
+        catch {
+            // A malformed fingerprint is refused by admission; no target to cancel.
+        }
+        return result;
+    };
+    try {
+        const receiptsService = {
+            receipt: (requestId) => mutationQueue.receipt(requestId),
+            subscribe: (listener) => mutationQueue.subscribe(listener),
+        };
+        ctx.provide('workflowsMutationReceipts', receiptsService);
+    }
+    catch (error) {
+        console.error(`workflows: the mutation receipt service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`);
+    }
+    ctx.effect(() => () => {
+        for (const sessionId of [...pendingMutationsBySession.keys()]) {
+            cancelSessionMutations(sessionId, 'the workflows host was disposed');
+        }
+        mutationQueue.stop('the workflows host was disposed');
+    });
     const handlerEvents = {
         'agent/pre-step': { handler: 'agent/pre-step', next: true },
         'tools/pre-execute': { handler: 'tools/pre-execute', next: true },
@@ -4879,6 +4994,8 @@ export function apply(ctx, config = {}, observers) {
     /** Mark one turn stopped and wake every wait that turn still holds. */
     const markStopped = (stopKey) => {
         stoppedTurnKeys.add(stopKey);
+        const separator = stopKey.indexOf('\u0000');
+        cancelSessionMutations(separator < 0 ? stopKey : stopKey.slice(0, separator), 'the user stopped the turn');
         const waiters = stopWaiters.get(stopKey);
         if (waiters === undefined)
             return;
@@ -5826,7 +5943,7 @@ export function apply(ctx, config = {}, observers) {
             if (workspace === undefined)
                 return;
             if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
-                invalidateWorktreeDigest(workspace);
+                invalidatePreparedReviewInputs(workspace);
             }
             if (!ownedCalls.has(String(exec.callId))) {
                 bumpExternalActivity(workspace, String(session.id));
@@ -6575,6 +6692,7 @@ export function apply(ctx, config = {}, observers) {
         // keeps the invalidation after a recreated agent clears the fence.
         endedSessionIds.add(String(agent.session.id));
         bumpSessionGeneration(String(agent.session.id));
+        cancelSessionMutations(String(agent.session.id), 'the session was disposed');
         const expectedGenerations = new Map(runGenerations);
         // Runs created after this event belong to the replacement agent.
         const disposalSeq = creationCounter;
@@ -7278,6 +7396,12 @@ export function apply(ctx, config = {}, observers) {
         const published = await writeRun(workspace, run, auth, cancelled === undefined ? {} : { cancelled });
         _lifecycleEpoch += 1;
         if (published) {
+            if (run.status === 'completed')
+                progressRunMutation(run.id, 'completed');
+            else if (run.status === 'failed')
+                progressRunMutation(run.id, 'failed');
+            else if (run.status === 'cancelled')
+                progressRunMutation(run.id, 'cancelled');
             const observer = observers?.runPersisted;
             notifyObserver(observer === undefined ? undefined : () => observer(workspace, structuredClone(run)));
         }
@@ -7478,7 +7602,14 @@ export function apply(ctx, config = {}, observers) {
                 const after = stamped.steps.find((step) => step.id === stepId)?.phases;
                 if (JSON.stringify(before) === JSON.stringify(after))
                     return;
-                await writeCommit(workspace, stamped, auth).catch(() => false);
+                const written = await writeCommit(workspace, stamped, auth).catch(() => false);
+                if (written) {
+                    if (phases.snapshotPreparedAt !== undefined) {
+                        progressRunMutation(runId, 'snapshot-ready');
+                    }
+                    if (phases.activationAt !== undefined)
+                        progressRunMutation(runId, 'running');
+                }
             });
         }
         catch {
@@ -8860,6 +8991,7 @@ export function apply(ctx, config = {}, observers) {
                 reviewStarting.set(reviewRun.id, reviewRun);
                 // The admission now carries the run's liveness; the resume hint is spent.
                 resumedReviewUnits.delete(`${workspace}\u0000${reviewRun.definition.id}\u0000${unitKey}`);
+                progressRunMutation(reviewRun.id, 'preparing-inputs');
                 try {
                     // Capture the complete reviewed input set before preparing it: a stat
                     // signature survives an edit-read-restore that a content digest hides.
@@ -9372,6 +9504,7 @@ export function apply(ctx, config = {}, observers) {
                         }
                         return undefined;
                     }
+                    progressRunMutation(reviewRun.id, 'activating');
                     const admission = await reviewScheduler.enqueue({
                         workspace,
                         run: settlementRun,
@@ -11590,6 +11723,8 @@ export function apply(ctx, config = {}, observers) {
         await walk(join(workspace, 'openspec', 'changes'), 'openspec/changes');
         await walk(join(workspace, '.dsh', 'workflows', 'records'), '.dsh/workflows/records');
         await walk(join(workspace, '.dsh', 'workflows', 'notes'), '.dsh/workflows/notes');
+        await walk(join(workspace, '.dsh', 'workflows', 'receipts'), '.dsh/workflows/receipts');
+        await walk(join(workspace, '.dsh', 'workflows', 'runs'), '.dsh/workflows/runs');
         const evidenceDigest = hash.digest('hex');
         // Git digest excludes engine-owned evidence/notes, so always bind both.
         return gitDigest === undefined
@@ -11692,18 +11827,30 @@ export function apply(ctx, config = {}, observers) {
                     }
                     await new Promise((resolve) => setTimeout(resolve, 10));
                 }
-                const revision = preExecuteStateRevision(workspace, sessionId);
-                const inputDigest = protectedInputs ? await protectedInputFingerprint(workspace) : undefined;
-                if (protectedInputs && inputDigest === undefined)
-                    return;
-                const result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }));
-                if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration)
-                    return;
-                if (preExecuteStateRevision(workspace, sessionId) !== revision)
-                    return;
-                const storeRevision = preExecuteStoreRevision(workspace);
-                if (protectedInputs && (await protectedInputFingerprint(workspace)) !== inputDigest) {
-                    return;
+                let revision = preExecuteStateRevision(workspace, sessionId);
+                let storeRevision = '';
+                let inputDigest;
+                let result;
+                for (let attempt = 0; attempt < 3; attempt += 1) {
+                    revision = preExecuteStateRevision(workspace, sessionId);
+                    inputDigest = protectedInputs ? await protectedInputFingerprint(workspace) : undefined;
+                    if (protectedInputs && inputDigest === undefined)
+                        return;
+                    result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }));
+                    if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration)
+                        return;
+                    if (preExecuteStateRevision(workspace, sessionId) !== revision)
+                        return;
+                    storeRevision = preExecuteStoreRevision(workspace);
+                    if (!protectedInputs)
+                        break;
+                    const after = await protectedInputFingerprint(workspace);
+                    if (after === inputDigest)
+                        break;
+                    // Another process changed protected inputs while rules were evaluated;
+                    // retry evaluation against the new state, never bind a stale ALLOW.
+                    if (attempt === 2)
+                        return;
                 }
                 const decision = isRecord(result) && result.kind === 'deny'
                     ? {
@@ -14737,6 +14884,7 @@ export function apply(ctx, config = {}, observers) {
             definitions,
             auth,
             maxRuns,
+            enqueueWorkflowsMutation: (mutation) => enqueueWorkflowsMutation(String(agent.session.id), mutation),
             execution: executionService,
             executionCaller: {
                 sessionId: String(agent.session.id),
@@ -15264,6 +15412,7 @@ export function apply(ctx, config = {}, observers) {
                 });
                 if (committed === undefined)
                     throw new Error('the run could not be cancelled; retry');
+                cancelRunMutations(runId, 'the run was cancelled');
                 void refreshPromptRuns(workspace);
                 return committed;
             },
@@ -15304,6 +15453,10 @@ export function apply(ctx, config = {}, observers) {
                             'integration_integrate',
                         ],
                         description: 'The bounded action to run.',
+                    },
+                    requestId: {
+                        type: 'string',
+                        description: 'The start, resume, and cancel actions only: idempotency identity for a retry; omitted allocates a fresh one.',
                     },
                     all: {
                         type: 'boolean',
