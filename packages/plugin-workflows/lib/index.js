@@ -13043,15 +13043,27 @@ export function apply(ctx, config = {}, observers) {
             return;
         preExecutePreparing.add(operationKey);
         const scheduledTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
+        let boundTurn = scheduledTurn;
         const callStillLive = () => {
             const currentTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
+            const turnMatches = currentTurn === undefined ? scheduledTurn === undefined : currentTurn === boundTurn;
             return (!pluginDisposed &&
                 sessionGeneration(sessionId) === requestedGeneration &&
-                currentTurn === scheduledTurn &&
-                !turnCancelled(sessionId, scheduledTurn));
+                turnMatches &&
+                !turnCancelled(sessionId, boundTurn));
         };
         backgroundTask(workspace, 'pre-execute', async () => {
             try {
+                if (boundTurn === undefined) {
+                    const observedTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
+                    const journalTurn = await journalTurnOf(workspace, sessionId);
+                    if (pluginDisposed ||
+                        sessionGeneration(sessionId) !== requestedGeneration ||
+                        (turns.get(sessionId) ?? recoveredTurns.get(sessionId)) !== observedTurn) {
+                        return;
+                    }
+                    boundTurn = journalTurn;
+                }
                 await ensureAuth().catch(() => undefined);
                 await ownerIntakeFor(workspace)
                     .intake.start()
@@ -13080,7 +13092,7 @@ export function apply(ctx, config = {}, observers) {
                     for (let retry = 0; retry < 20; retry += 1) {
                         if (!callStillLive())
                             return;
-                        result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }), scheduledTurn);
+                        result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }), boundTurn);
                         const deniedReason = isRecord(result) && result.kind === 'deny' && typeof result.reason === 'string'
                             ? result.reason
                             : '';

@@ -15799,17 +15799,32 @@ export function apply(
     if (preExecutePreparing.has(operationKey) || pluginDisposed) return
     preExecutePreparing.add(operationKey)
     const scheduledTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId)
+    let boundTurn: number | undefined = scheduledTurn
     const callStillLive = (): boolean => {
       const currentTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId)
+      const turnMatches =
+        currentTurn === undefined ? scheduledTurn === undefined : currentTurn === boundTurn
       return (
         !pluginDisposed &&
         sessionGeneration(sessionId) === requestedGeneration &&
-        currentTurn === scheduledTurn &&
-        !turnCancelled(sessionId, scheduledTurn)
+        turnMatches &&
+        !turnCancelled(sessionId, boundTurn)
       )
     }
     backgroundTask(workspace, 'pre-execute', async () => {
       try {
+        if (boundTurn === undefined) {
+          const observedTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId)
+          const journalTurn = await journalTurnOf(workspace, sessionId)
+          if (
+            pluginDisposed ||
+            sessionGeneration(sessionId) !== requestedGeneration ||
+            (turns.get(sessionId) ?? recoveredTurns.get(sessionId)) !== observedTurn
+          ) {
+            return
+          }
+          boundTurn = journalTurn
+        }
         await ensureAuth().catch(() => undefined)
         await ownerIntakeFor(workspace)
           .intake.start()
@@ -15837,7 +15852,7 @@ export function apply(
             result = await evaluatePreExecuteRules(
               exec,
               async () => ({ kind: 'continue' }),
-              scheduledTurn,
+              boundTurn,
             )
             const deniedReason =
               isRecord(result) && result.kind === 'deny' && typeof result.reason === 'string'
