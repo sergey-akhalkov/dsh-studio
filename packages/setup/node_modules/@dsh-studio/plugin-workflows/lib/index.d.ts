@@ -123,6 +123,7 @@ export interface WorkflowsObservers {
 /** The host's live mutation receipts: latest by scoped request identity and a receipt feed. */
 export interface WorkflowsMutationReceiptsService {
     receipt(scope: WorkflowsMutationScope, requestId: string): WorkflowsMutationReceipt | undefined;
+    list(scope: WorkflowsMutationScope): readonly WorkflowsMutationReceipt[];
     subscribe(listener: (receipt: WorkflowsMutationReceipt, scope: WorkflowsMutationScope) => void): () => void;
 }
 /** Whether a start may run a reviewer: explicit always, automatic only when enabled. */

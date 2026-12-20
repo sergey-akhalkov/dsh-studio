@@ -575,8 +575,24 @@ export function createWorkflowRoutes(services) {
                 return json(400, { error: 'the workspace does not match the session workspace' });
             }
             const requestId = url.searchParams.get('requestId');
-            if (requestId === null ||
-                requestId.length === 0 ||
+            // Absent requestId returns the session's bounded receipt list; a supplied
+            // one keeps the single-receipt lookup and its validation unchanged.
+            if (requestId === null) {
+                const receipts = services.mutationReceiptsFor?.({
+                    workspace: resolved.workspace,
+                    session: resolved.session,
+                }) ?? [];
+                const safe = [];
+                for (const entry of receipts) {
+                    const parsed = parseMutationReceipt(redactValue(entry));
+                    if (parsed === undefined) {
+                        return json(500, { error: 'the mutation receipts are malformed' });
+                    }
+                    safe.push(parsed);
+                }
+                return json(200, { session: resolved.session, receipts: safe });
+            }
+            if (requestId.length === 0 ||
                 requestId.length > MAX_MUTATION_REQUEST_ID_LENGTH ||
                 !MUTATION_REQUEST_ID_PATTERN.test(requestId)) {
                 return json(400, { error: 'a bounded requestId is required' });

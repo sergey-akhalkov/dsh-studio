@@ -91,6 +91,8 @@ export interface WorkflowApiServices {
     readonly receiptsFor?: (workspace: string) => Promise<readonly WorkflowReceipt[]>;
     /** Latest in-memory receipt of one live workspace/session mutation request. */
     readonly mutationReceiptFor?: (scope: WorkflowsMutationScope, requestId: string) => WorkflowsMutationReceipt | undefined;
+    /** Bounded in-memory receipts of one live workspace/session mutation scope. */
+    readonly mutationReceiptsFor?: (scope: WorkflowsMutationScope) => readonly WorkflowsMutationReceipt[];
     /** Host-owned read-only authenticated run lookup; the key never leaves the Host. */
     readonly readAuthenticatedRun?: AuthenticatedRunLookup;
     /** The live/waiting reviews and the settled tail of one workspace. */

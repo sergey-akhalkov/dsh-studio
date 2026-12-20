@@ -1614,6 +1614,7 @@ export function apply(ctx, config = {}, observers) {
     try {
         const receiptsService = {
             receipt: (scope, requestId) => mutationQueue.receipt(scope, requestId),
+            list: (scope) => mutationQueue.list(scope),
             subscribe: (listener) => mutationQueue.subscribe(listener),
         };
         ctx.provide('workflowsMutationReceipts', receiptsService);
@@ -16242,6 +16243,7 @@ export function apply(ctx, config = {}, observers) {
             return auth === undefined ? [] : listReceipts(workspace, auth);
         },
         mutationReceiptFor: (scope, requestId) => mutationQueue.receipt(scope, requestId),
+        mutationReceiptsFor: (scope) => mutationQueue.list(scope),
         readAuthenticatedRun: authenticatedRunLookup,
         executionStatusFor: (workspace) => executionService.projection(workspace),
         reviewFeedFor: (workspace, sessions, authenticatedRun) => liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup, {

@@ -11616,6 +11616,7 @@ window.__ModuleLoader__.load({
       "definitions.source": "Source",
       "receipts.heading": "Receipts",
       "receipts.empty": "No authenticated receipt exists yet.",
+      "mutation.heading": "Mutation receipts",
       "mutation.phase.queued": "submitted \u2014 queued for admission",
       "mutation.phase.accepted": "accepted",
       "mutation.phase.admitted": "admitted \u2014 waiting for preparation",
@@ -15819,6 +15820,119 @@ window.__ModuleLoader__.load({
     var import_dsh_client_ui_primitives15 = require("@deepseek-ai/dsh-client-ui-primitives");
     var import_react11 = require("react");
 
+    // packages/plugin-workflows/src/host/mutation-status.ts
+    var WORKFLOWS_MUTATION_PHASES = [
+      "queued",
+      "accepted",
+      "admitted",
+      "preparing-inputs",
+      "snapshot-ready",
+      "activating",
+      "running",
+      "completed",
+      "failed",
+      "cancelled",
+      "interrupted"
+    ];
+    var STATUSES = /* @__PURE__ */ new Set(["submitted", "accepted", "cancelled", "failed"]);
+    var OPERATIONS = /* @__PURE__ */ new Set(["start", "resume", "cancel"]);
+    var PHASES = new Set(WORKFLOWS_MUTATION_PHASES);
+    var TERMINAL_PHASES = /* @__PURE__ */ new Set([
+      "completed",
+      "failed",
+      "cancelled",
+      "interrupted"
+    ]);
+    var MAX_ID_LENGTH = 200;
+    var MAX_REASON_LENGTH = 600;
+    function boundedText(value2, maximum) {
+      if (typeof value2 !== "string" || value2.trim() === "" || value2.length > maximum) return void 0;
+      return value2;
+    }
+    function parseMutationReceipt(value2) {
+      if (typeof value2 !== "object" || value2 === null || Array.isArray(value2)) return void 0;
+      const record2 = value2;
+      const requestId = boundedText(record2.requestId, MAX_ID_LENGTH);
+      const status = record2.status;
+      const operation = record2.operation;
+      const phase = record2.phase;
+      const durable = record2.durable;
+      const ok = record2.ok;
+      if (requestId === void 0 || typeof status !== "string" || !STATUSES.has(status) || typeof operation !== "string" || !OPERATIONS.has(operation) || typeof phase !== "string" || !PHASES.has(phase) || typeof durable !== "boolean" || typeof ok !== "boolean") {
+        return void 0;
+      }
+      if (ok !== (status !== "failed") || durable !== (status === "accepted")) return void 0;
+      if (status === "submitted" && phase !== "queued") return void 0;
+      if (status === "cancelled" && phase !== "cancelled") return void 0;
+      if (status === "failed" && phase !== "failed") return void 0;
+      if (status === "accepted" && phase === "queued") return void 0;
+      const runId = record2.runId === void 0 ? void 0 : boundedText(record2.runId, MAX_ID_LENGTH);
+      if (record2.runId !== void 0 && runId === void 0) return void 0;
+      if (status === "accepted" && runId === void 0) return void 0;
+      const stepId = record2.stepId === void 0 ? void 0 : boundedText(record2.stepId, MAX_ID_LENGTH);
+      if (record2.stepId !== void 0 && stepId === void 0) return void 0;
+      const reason = record2.reason === void 0 ? void 0 : boundedText(record2.reason, MAX_REASON_LENGTH);
+      if (record2.reason !== void 0 && reason === void 0) return void 0;
+      if (status === "failed" && reason === void 0) return void 0;
+      return {
+        ok,
+        requestId,
+        operation,
+        status,
+        durable,
+        phase,
+        ...runId === void 0 ? {} : { runId },
+        ...stepId === void 0 ? {} : { stepId },
+        ...reason === void 0 ? {} : { reason }
+      };
+    }
+    var PHASE_KEYS = {
+      queued: "mutation.phase.queued",
+      accepted: "mutation.phase.accepted",
+      admitted: "mutation.phase.admitted",
+      "preparing-inputs": "mutation.phase.preparing-inputs",
+      "snapshot-ready": "mutation.phase.snapshot-ready",
+      activating: "mutation.phase.activating",
+      running: "mutation.phase.running",
+      completed: "mutation.phase.completed",
+      failed: "mutation.phase.failed",
+      cancelled: "mutation.phase.cancelled",
+      interrupted: "mutation.phase.interrupted"
+    };
+    var WAITING_REASON_KEYS = {
+      queued: "mutation.waiting.admission",
+      accepted: "mutation.waiting.preparation",
+      admitted: "mutation.waiting.preparation",
+      "preparing-inputs": "mutation.waiting.preparing-inputs",
+      "snapshot-ready": "mutation.waiting.activation",
+      activating: "mutation.waiting.activation-confirmation",
+      running: "mutation.waiting.reviewer"
+    };
+    function projectMutationStatus(receipt, clock2) {
+      const pending = receipt.status === "submitted" || receipt.status === "accepted" && !TERMINAL_PHASES.has(receipt.phase);
+      const terminal = !pending;
+      const cancelAvailability = !pending ? "none" : receipt.status === "submitted" ? "request" : receipt.runId === void 0 ? "none" : "run";
+      const startedAt = clock2?.startedAt;
+      const now2 = clock2?.now;
+      const elapsedMs = pending && typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt >= 0 && typeof now2 === "number" && Number.isFinite(now2) && now2 >= startedAt ? now2 - startedAt : void 0;
+      const waitingReasonKey = pending ? WAITING_REASON_KEYS[receipt.phase] : void 0;
+      return {
+        requestId: receipt.requestId,
+        operation: receipt.operation,
+        status: receipt.status,
+        phase: receipt.phase,
+        durable: receipt.durable,
+        pending,
+        terminal,
+        phaseKey: PHASE_KEYS[receipt.phase],
+        ...waitingReasonKey === void 0 ? {} : { waitingReasonKey },
+        cancelAvailability,
+        cancelAvailable: cancelAvailability !== "none",
+        ...receipt.reason === void 0 ? {} : { reason: receipt.reason },
+        ...elapsedMs === void 0 ? {} : { elapsedMs }
+      };
+    }
+
     // packages/plugin-workflows/src/client/execution.tsx
     var import_jsx_runtime14 = require("react/jsx-runtime");
     function valueText(value2, t) {
@@ -16328,6 +16442,118 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // packages/plugin-workflows/src/client/mutation-client.ts
+    var MUTATION_RECEIPTS_PATH = "/api/workflows/mutation-receipts";
+    function mutationReceiptsUrl(session) {
+      const query = new URLSearchParams({ session });
+      return `${MUTATION_RECEIPTS_PATH}?${query.toString()}`;
+    }
+    async function readJson(response) {
+      let body;
+      try {
+        body = await response.json();
+      } catch {
+        throw new Error(`the request failed (${String(response.status)})`);
+      }
+      const record2 = typeof body === "object" && body !== null ? body : {};
+      if (!response.ok) {
+        const error = record2.error;
+        throw new Error(
+          typeof error === "string" && error !== "" ? error : `the request failed (${String(response.status)})`
+        );
+      }
+      return record2;
+    }
+    async function fetchMutationReceipts(session) {
+      const response = await fetch(mutationReceiptsUrl(session), {
+        headers: { accept: "application/json" }
+      });
+      const record2 = await readJson(response);
+      if (!Array.isArray(record2.receipts)) {
+        throw new Error("the host returned an invalid mutation receipt list");
+      }
+      const receipts = [];
+      for (const value2 of record2.receipts) {
+        const receipt = parseMutationReceipt(value2);
+        if (receipt === void 0) throw new Error("the host returned an invalid mutation receipt");
+        receipts.push(receipt);
+      }
+      return receipts;
+    }
+
+    // packages/plugin-workflows/src/client/mutation-status-view.tsx
+    var import_jsx_runtime15 = require("react/jsx-runtime");
+    var CANCEL_KEYS = {
+      request: "mutation.cancel.request",
+      run: "mutation.cancel.run",
+      none: "mutation.cancel.none"
+    };
+    function elapsedText(milliseconds) {
+      const seconds = Math.max(0, Math.round(milliseconds / 1e3));
+      if (seconds < 60) return `${String(seconds)}s`;
+      const minutes = Math.floor(seconds / 60);
+      if (minutes < 60) return `${String(minutes)}m ${String(seconds % 60)}s`;
+      return `${String(Math.floor(minutes / 60))}h ${String(minutes % 60)}m`;
+    }
+    function MutationStatusView(props) {
+      const { projection, t } = props;
+      const waiting = projection.waitingReasonKey;
+      const elapsed = projection.elapsedMs === void 0 ? void 0 : elapsedText(projection.elapsedMs);
+      return /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
+        "div",
+        {
+          className: "dsh-wf-mutation",
+          "data-mutation": projection.requestId,
+          "data-operation": projection.operation,
+          "data-status": projection.status,
+          "data-phase": projection.phase,
+          "data-durable": projection.durable ? "true" : "false",
+          "data-pending": projection.pending ? "true" : "false",
+          "data-cancel": projection.cancelAvailability,
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-mutation-phase", children: t(projection.phaseKey) }),
+            waiting === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-muted", "data-waiting": waiting, children: t(waiting) }),
+            elapsed === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-time", "data-elapsed": elapsed, children: elapsed }),
+            projection.reason === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-error", "data-reason": true, children: projection.reason }),
+            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-muted", "data-cancel-availability": projection.cancelAvailability, children: t(CANCEL_KEYS[projection.cancelAvailability]) })
+          ]
+        }
+      );
+    }
+
+    // packages/plugin-workflows/src/client/mutation-receipts.tsx
+    var import_jsx_runtime16 = require("react/jsx-runtime");
+    function MutationReceiptsSection(props) {
+      const { receipts, t } = props;
+      if (receipts.length === 0) return null;
+      const now2 = props.now ?? Date.now();
+      return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)(
+        "section",
+        {
+          className: "dsh-wf-section dsh-wf-mutations",
+          "data-section": "mutations",
+          "aria-label": t("mutation.heading"),
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("h3", { className: "dsh-wf-heading", children: t("mutation.heading") }),
+            receipts.map((receipt) => {
+              const startedAt = props.startedAt?.[receipt.requestId];
+              return /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+                MutationStatusView,
+                {
+                  projection: projectMutationStatus(
+                    receipt,
+                    typeof startedAt === "number" ? { startedAt, now: now2 } : void 0
+                  ),
+                  t
+                },
+                receipt.requestId
+              );
+            })
+          ]
+        }
+      );
+    }
+
     // packages/plugin-workflows/src/client/overview.tsx
     var import_dsh_client_ui_primitives13 = require("@deepseek-ai/dsh-client-ui-primitives");
     var import_react10 = require("react");
@@ -16370,7 +16596,7 @@ window.__ModuleLoader__.load({
 
     // packages/plugin-workflows/src/client/run-history.tsx
     var import_dsh_client_ui_primitives12 = require("@deepseek-ai/dsh-client-ui-primitives");
-    var import_jsx_runtime15 = require("react/jsx-runtime");
+    var import_jsx_runtime17 = require("react/jsx-runtime");
     function runDot(status) {
       if (status === "running") return "ongoing";
       if (status === "done") return "done";
@@ -16410,11 +16636,11 @@ window.__ModuleLoader__.load({
     }
     function StatusLine(props) {
       const { health, t } = props;
-      return /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "dsh-wf-status", "data-state": health.state, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(import_dsh_client_ui_primitives12.StateDot, { state: healthDot(health.state) }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-status-text", children: t(`health.${health.state}`) }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(import_dsh_client_ui_primitives12.Tooltip, { label: statusDetails(health, t), children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(import_dsh_client_ui_primitives12.Button, { type: "button", variant: "ghost", size: "sm", children: t("status.details") }) }),
-        props.onRefresh === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "dsh-wf-status", "data-state": health.state, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives12.StateDot, { state: healthDot(health.state) }),
+        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "dsh-wf-status-text", children: t(`health.${health.state}`) }),
+        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives12.Tooltip, { label: statusDetails(health, t), children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives12.Button, { type: "button", variant: "ghost", size: "sm", children: t("status.details") }) }),
+        props.onRefresh === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
           import_dsh_client_ui_primitives12.Button,
           {
             type: "button",
@@ -16433,7 +16659,7 @@ window.__ModuleLoader__.load({
       const relative = run.startedAt > 0 ? relativeLabel((0, import_dsh_client_ui_primitives12.relativeTime)(run.startedAt, props.now), t) : t("time.unknown");
       const duration = durationText2(run.startedAt, run.endedAt);
       const elapsed = run.endedAt === void 0 && run.status === "running" ? durationText2(run.startedAt, props.now) : void 0;
-      return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("li", { className: "dsh-wf-row", "data-row-key": run.id, "data-status": run.status, children: /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("li", { className: "dsh-wf-row", "data-row-key": run.id, "data-status": run.status, children: /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(
         import_dsh_client_ui_primitives12.Button,
         {
           type: "button",
@@ -16443,13 +16669,13 @@ window.__ModuleLoader__.load({
           "data-run": run.id,
           onClick: props.onOpen,
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(import_dsh_client_ui_primitives12.StateDot, { state: runDot(run.status) }),
-            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-run-title", children: run.title }),
-            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(import_dsh_client_ui_primitives12.Tag, { tone: "quiet", children: run.trigger === void 0 ? t(`runs.source.${run.source}`) : `${t("runs.trigger")}: ${run.trigger}` }),
-            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-run-status", children: t(`runs.status.${run.status}`) }),
-            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(import_dsh_client_ui_primitives12.Tooltip, { label: started, children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-time", children: relative }) }),
-            duration === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-time", "data-duration": duration, children: duration }),
-            elapsed === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-time", "data-elapsed": elapsed, children: elapsed })
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives12.StateDot, { state: runDot(run.status) }),
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "dsh-wf-run-title", children: run.title }),
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives12.Tag, { tone: "quiet", children: run.trigger === void 0 ? t(`runs.source.${run.source}`) : `${t("runs.trigger")}: ${run.trigger}` }),
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "dsh-wf-run-status", children: t(`runs.status.${run.status}`) }),
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives12.Tooltip, { label: started, children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "dsh-wf-time", children: relative }) }),
+            duration === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "dsh-wf-time", "data-duration": duration, children: duration }),
+            elapsed === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "dsh-wf-time", "data-elapsed": elapsed, children: elapsed })
           ]
         }
       ) });
@@ -16457,10 +16683,10 @@ window.__ModuleLoader__.load({
     function RunList(props) {
       const { runs, t } = props;
       if (runs.length === 0) {
-        return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("p", { className: "dsh-wf-muted", "data-section": "runs", "data-state": "empty", children: t("runs.empty") });
+        return /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("p", { className: "dsh-wf-muted", "data-section": "runs", "data-state": "empty", children: t("runs.empty") });
       }
       const now2 = props.now ?? Date.now();
-      return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
         import_dsh_client_ui_primitives12.AnimatedRows,
         {
           className: "dsh-wf-rows",
@@ -16469,13 +16695,13 @@ window.__ModuleLoader__.load({
           rowKeys: runs.map((run) => run.id),
           ready: true,
           resetKey: `runs:${String(runs.length)}`,
-          children: runs.map((run) => /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(RunRow, { run, t, now: now2, onOpen: () => props.onOpen?.(run.id) }, run.id))
+          children: runs.map((run) => /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(RunRow, { run, t, now: now2, onOpen: () => props.onOpen?.(run.id) }, run.id))
         }
       );
     }
 
     // packages/plugin-workflows/src/client/overview.tsx
-    var import_jsx_runtime16 = require("react/jsx-runtime");
+    var import_jsx_runtime18 = require("react/jsx-runtime");
     function definitionEvaluationId(definitionId) {
       return `definition:${definitionId}`;
     }
@@ -16619,30 +16845,30 @@ window.__ModuleLoader__.load({
         return evaluations.length === 0 ? [] : [{ event, evaluations }];
       });
       if (rows.length === 0) {
-        return /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("p", { className: "dsh-wf-muted", "data-section": "workflow-history", "data-state": "empty", children: t("workflow.noHistory") });
+        return /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-muted", "data-section": "workflow-history", "data-state": "empty", children: t("workflow.noHistory") });
       }
-      return /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("ol", { className: "dsh-wf-events", "data-section": "workflow-history", children: rows.map(({ event, evaluations }, index2) => /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("li", { "data-kind": event.kind, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("div", { className: "dsh-wf-event-head", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-time", children: formatTime(event.at, t) }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: event.kind }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-subject", children: event.subject }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-summary", children: event.summary }),
-          event.truncated ? /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "warning", children: t("events.truncated") }) : null
+      return /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("ol", { className: "dsh-wf-events", "data-section": "workflow-history", children: rows.map(({ event, evaluations }, index2) => /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("li", { "data-kind": event.kind, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-event-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-time", children: formatTime(event.at, t) }),
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: event.kind }),
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-subject", children: event.subject }),
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-summary", children: event.summary }),
+          event.truncated ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "warning", children: t("events.truncated") }) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("ul", { className: "dsh-wf-evaluations", "aria-label": t("events.evaluations"), children: evaluations.map((evaluation) => {
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("ul", { className: "dsh-wf-evaluations", "aria-label": t("events.evaluations"), children: evaluations.map((evaluation) => {
           const runId = evaluation.runId === void 0 ? void 0 : projectedRunId(evaluation.runId);
-          return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)(
+          return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(
             "li",
             {
               "data-trigger": evaluation.id,
               "data-matched": evaluation.matched ? "true" : "false",
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-trigger", children: evaluation.id }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-reason", children: reasonLabel(evaluation.reason, t) }),
-                evaluation.path === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-muted", children: `${t("triggers.filter")}: ${evaluation.path}` }),
-                evaluation.filter === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-muted", children: evaluation.filter }),
-                evaluation.detail === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-muted", children: evaluation.detail }),
-                runId === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-trigger", children: evaluation.id }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-reason", children: reasonLabel(evaluation.reason, t) }),
+                evaluation.path === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-muted", children: `${t("triggers.filter")}: ${evaluation.path}` }),
+                evaluation.filter === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-muted", children: evaluation.filter }),
+                evaluation.detail === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-muted", children: evaluation.detail }),
+                runId === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
                   import_dsh_client_ui_primitives13.Button,
                   {
                     type: "button",
@@ -16663,7 +16889,7 @@ window.__ModuleLoader__.load({
     function WorkflowRow(props) {
       const { bucket, latest, now: now2, t } = props;
       const definition = bucket.definition;
-      return /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("li", { className: "dsh-wf-row", "data-row-key": definition.id, children: /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("li", { className: "dsh-wf-row", "data-row-key": definition.id, children: /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(
         import_dsh_client_ui_primitives13.Button,
         {
           type: "button",
@@ -16673,15 +16899,15 @@ window.__ModuleLoader__.load({
           "data-workflow": definition.id,
           onClick: props.onOpen,
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("span", { className: "dsh-wf-card-head", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-run-title", children: definition.name }),
-              definition.version === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: `v${String(definition.version)}` }),
-              definition.risk === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: `${t("definitions.risk")}: ${definition.risk}` }),
-              definition.source === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", "data-source": definition.source, children: `${t("definitions.source")}: ${definition.plugin === void 0 ? definition.source : `${definition.source}:${definition.plugin}`}` })
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("span", { className: "dsh-wf-card-head", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-run-title", children: definition.name }),
+              definition.version === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: `v${String(definition.version)}` }),
+              definition.risk === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: `${t("definitions.risk")}: ${definition.risk}` }),
+              definition.source === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", "data-source": definition.source, children: `${t("definitions.source")}: ${definition.plugin === void 0 ? definition.source : `${definition.source}:${definition.plugin}`}` })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-card-meta", children: /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-summary", children: triggerText(definition.trigger, t) }) }),
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("span", { className: "dsh-wf-card-stats", children: [
-              bucket.stats === void 0 || bucket.stats.total === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-progress", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-card-meta", children: /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-summary", children: triggerText(definition.trigger, t) }) }),
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("span", { className: "dsh-wf-card-stats", children: [
+              bucket.stats === void 0 || bucket.stats.total === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-progress", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
                 "span",
                 {
                   className: "dsh-wf-progress-fill",
@@ -16690,10 +16916,10 @@ window.__ModuleLoader__.load({
                   }
                 }
               ) }),
-              /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-summary", "data-workflow-stats": definition.id, children: runStatsLabel(bucket.stats, t) })
+              /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-summary", "data-workflow-stats": definition.id, children: runStatsLabel(bucket.stats, t) })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-card-foot", children: latest === void 0 ? bucket.stats === void 0 || bucket.stats.total === 0 ? /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-muted", children: t("overview.noRuns") }) : null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Tooltip, { label: `${latest.title} \xB7 ${new Date(latest.startedAt).toLocaleString()}`, children: /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("span", { className: "dsh-wf-time", "data-latest-run": latest.id, children: [
-              /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.StateDot, { state: runDot(latest.status) }),
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-card-foot", children: latest === void 0 ? bucket.stats === void 0 || bucket.stats.total === 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-muted", children: t("overview.noRuns") }) : null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tooltip, { label: `${latest.title} \xB7 ${new Date(latest.startedAt).toLocaleString()}`, children: /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("span", { className: "dsh-wf-time", "data-latest-run": latest.id, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.StateDot, { state: runDot(latest.status) }),
               " ",
               `${t("overview.latestRun")}: ${relativeLabel((0, import_dsh_client_ui_primitives13.relativeTime)(latest.startedAt, now2), t)} \xB7 ${runStatusLabel(latest, t)}`
             ] }) }) })
@@ -16704,31 +16930,31 @@ window.__ModuleLoader__.load({
     function WorkflowOverview(props) {
       const { t } = props;
       if (props.definitions.length === 0) {
-        return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("div", { className: "dsh-wf-overview", "data-section": "workflow-overview", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("p", { className: "dsh-wf-muted", "data-state": "empty", children: t("overview.empty") }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(EngineGateCards, { t })
+        return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-overview", "data-section": "workflow-overview", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-muted", "data-state": "empty", children: t("overview.empty") }),
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(EngineGateCards, { t })
         ] });
       }
       const now2 = props.now ?? Date.now();
       const groups = groupByTrigger(props.definitions, props.triggers, props.stats);
       const bound = groups.filter((group) => group.workflows.length > 0);
       const unbound = groups.filter((group) => group.workflows.length === 0);
-      return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("div", { className: "dsh-wf-overview", "data-section": "workflow-overview", children: [
+      return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-overview", "data-section": "workflow-overview", children: [
         bound.map((group) => {
           const label = group.kind === "" ? t("overview.unknownKind") : group.kind;
-          return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)(
+          return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(
             "section",
             {
               className: "dsh-wf-group",
               "data-trigger-kind": group.kind,
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("div", { className: "dsh-wf-group-head", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("h3", { className: "dsh-wf-group-title", children: label }),
-                  group.firings === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: `${String(group.firings.matched)} / ${String(group.firings.total)} ${t("overview.firings")}` })
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-group-head", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("h3", { className: "dsh-wf-group-title", children: label }),
+                  group.firings === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: `${String(group.firings.matched)} / ${String(group.firings.total)} ${t("overview.firings")}` })
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("ul", { className: "dsh-wf-rows", "aria-label": label, children: group.workflows.map((bucket) => {
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("ul", { className: "dsh-wf-rows", "aria-label": label, children: group.workflows.map((bucket) => {
                   const latest = props.latestRuns === void 0 ? latestRunFor(props.runs, bucket.definition.id) : Object.hasOwn(props.latestRuns, bucket.definition.id) ? props.latestRuns[bucket.definition.id] : void 0;
-                  return /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+                  return /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
                     WorkflowRow,
                     {
                       bucket,
@@ -16745,51 +16971,51 @@ window.__ModuleLoader__.load({
             group.kind === "" ? "__unknown" : group.kind
           );
         }),
-        unbound.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("section", { className: "dsh-wf-unbound", "data-section": "unbound-triggers", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("h3", { className: "dsh-wf-group-title", children: t("overview.unbound") }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("div", { className: "dsh-wf-unbound-list", children: unbound.map((group) => /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)(
+        unbound.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("section", { className: "dsh-wf-unbound", "data-section": "unbound-triggers", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("h3", { className: "dsh-wf-group-title", children: t("overview.unbound") }),
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("div", { className: "dsh-wf-unbound-list", children: unbound.map((group) => /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(
             "span",
             {
               className: "dsh-wf-unbound-row",
               "data-trigger-empty": group.kind,
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-summary", children: group.kind === "" ? t("overview.unknownKind") : group.kind }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-muted", children: t("overview.noWorkflows") })
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-summary", children: group.kind === "" ? t("overview.unknownKind") : group.kind }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-muted", children: t("overview.noWorkflows") })
               ]
             },
             group.kind === "" ? "__unknown" : group.kind
           )) })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(EngineGateCards, { t })
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(EngineGateCards, { t })
       ] });
     }
     function Fact(props) {
-      return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)(import_jsx_runtime16.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("dt", { children: props.label }),
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("dd", { children: props.value })
+      return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(import_jsx_runtime18.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("dt", { children: props.label }),
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("dd", { children: props.value })
       ] });
     }
     function EngineGateCard(props) {
       const { gate, t } = props;
-      return /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("li", { className: "dsh-wf-row", "data-gate": gate.gate, children: /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("div", { className: "dsh-wf-gate-card", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("div", { className: "dsh-wf-card-head", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-run-title", children: t(gate.titleKey) }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: gate.gate }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: t("gates.readOnly") })
+      return /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("li", { className: "dsh-wf-row", "data-gate": gate.gate, children: /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-gate-card", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-card-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-run-title", children: t(gate.titleKey) }),
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: gate.gate }),
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: t("gates.readOnly") })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("dl", { className: "dsh-wf-gate-facts", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(Fact, { label: t("gates.trigger"), value: t(gate.triggerKey) }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(Fact, { label: t("gates.evidence"), value: t(gate.evidenceKey) }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(Fact, { label: t("gates.record"), value: t(gate.recordKey) }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(Fact, { label: t("gates.steer"), value: t(gate.steerKey) })
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("dl", { className: "dsh-wf-gate-facts", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(Fact, { label: t("gates.trigger"), value: t(gate.triggerKey) }),
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(Fact, { label: t("gates.evidence"), value: t(gate.evidenceKey) }),
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(Fact, { label: t("gates.record"), value: t(gate.recordKey) }),
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(Fact, { label: t("gates.steer"), value: t(gate.steerKey) })
         ] })
       ] }) });
     }
     function EngineGateCards(props) {
-      return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("section", { className: "dsh-wf-group", "data-section": "engine-gates", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("div", { className: "dsh-wf-group-head", children: /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("h3", { className: "dsh-wf-group-title", children: props.t("gates.heading") }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("p", { className: "dsh-wf-muted", children: props.t("gates.intro") }),
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("ul", { className: "dsh-wf-rows", children: ENGINE_GATES.map((gate) => /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(EngineGateCard, { gate, t: props.t }, gate.gate)) })
+      return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("section", { className: "dsh-wf-group", "data-section": "engine-gates", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("div", { className: "dsh-wf-group-head", children: /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("h3", { className: "dsh-wf-group-title", children: props.t("gates.heading") }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-muted", children: props.t("gates.intro") }),
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("ul", { className: "dsh-wf-rows", children: ENGINE_GATES.map((gate) => /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(EngineGateCard, { gate, t: props.t }, gate.gate)) })
       ] });
     }
     function ReviewContractCards(props) {
@@ -16799,38 +17025,38 @@ window.__ModuleLoader__.load({
         return contract === void 0 ? [] : [{ step, contract }];
       });
       if (items.length === 0) return null;
-      return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("section", { className: "dsh-wf-section", "data-section": "review-contracts", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("h3", { className: "dsh-wf-heading", children: t("review.contracts") }),
-        items.map(({ step, contract }) => /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("section", { className: "dsh-wf-section", "data-section": "review-contracts", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("h3", { className: "dsh-wf-heading", children: t("review.contracts") }),
+        items.map(({ step, contract }) => /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(
           "div",
           {
             className: "dsh-wf-review-contract",
             "data-contract": "review",
             "data-review-step": step.id,
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("div", { className: "dsh-wf-row-head", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-subject", children: step.title }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-chip", children: step.executor }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: contract.instruction }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: contract.scope })
+              /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-row-head", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-subject", children: step.title }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-chip", children: step.executor }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: contract.instruction }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: contract.scope })
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("dl", { className: "dsh-wf-facts", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(Fact, { label: t("review.prompt"), value: promptSummary(contract, t) }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(Fact, { label: t("review.phase"), value: contract.phase ?? "\u2014" }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("dl", { className: "dsh-wf-facts", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(Fact, { label: t("review.prompt"), value: promptSummary(contract, t) }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(Fact, { label: t("review.phase"), value: contract.phase ?? "\u2014" }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
                   Fact,
                   {
                     label: t("review.digestScope"),
                     value: contract.scope === "task" ? t("review.digest.task") : t("review.digest.whole")
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(Fact, { label: t("review.verdictSchema"), value: t("review.verdictSchema.text") }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(Fact, { label: t("review.reuse"), value: reviewReuseText(contract, t) }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(Fact, { label: t("review.verdictSchema"), value: t("review.verdictSchema.text") }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(Fact, { label: t("review.reuse"), value: reviewReuseText(contract, t) }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
                   Fact,
                   {
                     label: t("review.record"),
-                    value: /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-mono", children: contract.recordPath })
+                    value: /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-mono", children: contract.recordPath })
                   }
                 )
               ] })
@@ -16874,21 +17100,21 @@ window.__ModuleLoader__.load({
     ];
     function StepPreparation(props) {
       const { steps, t } = props;
-      return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("section", { className: "dsh-wf-section", "data-section": "step-phases", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("h3", { className: "dsh-wf-heading", children: t("phases.heading") }),
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("p", { className: "dsh-wf-muted", children: t("phases.intro") }),
-        steps.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("p", { className: "dsh-wf-muted", "data-state": "empty", children: t("phases.empty") }) : steps.map((step, index2) => /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("section", { className: "dsh-wf-section", "data-section": "step-phases", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("h3", { className: "dsh-wf-heading", children: t("phases.heading") }),
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-muted", children: t("phases.intro") }),
+        steps.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-muted", "data-state": "empty", children: t("phases.empty") }) : steps.map((step, index2) => /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(
           "div",
           {
             className: "dsh-wf-group",
             "data-step-phases": step.step === void 0 ? "" : String(step.step),
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("div", { className: "dsh-wf-event-head", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-subject", children: `${t("phases.turn")} ${step.turn === void 0 ? "\u2014" : String(step.turn)} \xB7 ${t("phases.step")} ${step.step === void 0 ? "\u2014" : String(step.step)}` }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-time", children: formatTime(step.at, t) }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: step.interrupted ? "warning" : "quiet", children: step.interrupted ? t("phases.interrupted") : t("phases.measured") })
+              /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-event-head", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-subject", children: `${t("phases.turn")} ${step.turn === void 0 ? "\u2014" : String(step.turn)} \xB7 ${t("phases.step")} ${step.step === void 0 ? "\u2014" : String(step.step)}` }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-time", children: formatTime(step.at, t) }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: step.interrupted ? "warning" : "quiet", children: step.interrupted ? t("phases.interrupted") : t("phases.measured") })
               ] }),
-              step.phases.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("p", { className: "dsh-wf-muted", "data-state": "unmeasured", children: t("phases.legacy") }) : null,
+              step.phases.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-muted", "data-state": "unmeasured", children: t("phases.legacy") }) : null,
               (() => {
                 const byPhase = /* @__PURE__ */ new Map();
                 for (const span of step.phases) {
@@ -16911,23 +17137,23 @@ window.__ModuleLoader__.load({
                     for (const span of spans) rows.push({ span, phase });
                   }
                 }
-                return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("table", { className: "dsh-wf-table", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("tr", { children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("th", { children: t("phases.phase") }),
-                    /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("th", { children: t("phases.duration") }),
-                    /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("th", { children: t("phases.boundary") })
+                return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("table", { className: "dsh-wf-table", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("tr", { children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("th", { children: t("phases.phase") }),
+                    /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("th", { children: t("phases.duration") }),
+                    /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("th", { children: t("phases.boundary") })
                   ] }) }),
-                  /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("tbody", { children: rows.map((row, spanIndex) => {
+                  /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("tbody", { children: rows.map((row, spanIndex) => {
                     const duration = row.span === void 0 ? void 0 : phaseDuration(row.span);
-                    return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)(
+                    return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(
                       "tr",
                       {
                         "data-phase": row.phase,
                         "data-unmeasured": duration === void 0 ? "true" : "false",
                         children: [
-                          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("td", { children: row.phase }),
-                          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("td", { children: duration === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-muted", children: t("phases.notMeasured") }) : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-time", children: durationMs(duration) }) }),
-                          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("td", { className: "dsh-wf-muted", children: phaseBoundary(row.phase, t) })
+                          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("td", { children: row.phase }),
+                          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("td", { children: duration === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-muted", children: t("phases.notMeasured") }) : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-time", children: durationMs(duration) }) }),
+                          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("td", { className: "dsh-wf-muted", children: phaseBoundary(row.phase, t) })
                         ]
                       },
                       `${row.phase}:${String(spanIndex)}`
@@ -16951,39 +17177,39 @@ window.__ModuleLoader__.load({
       const chain = architectureChain(document2?.steps, t);
       const pageRuns = props.runs?.items ?? [];
       const canvas = document2 === void 0 ? void 0 : workflowCanvasModel(document2, pageRuns, overlayRunId);
-      return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("section", { className: "dsh-wf-detail", "data-workflow-page": definitionId, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("div", { className: "dsh-wf-detail-bar", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Button, { type: "button", variant: "ghost", size: "sm", onClick: props.onBack, children: t("workflow.back") }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("h2", { className: "dsh-wf-detail-title", children: document2?.name ?? definitionId }),
-          document2?.version === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: `v${String(document2.version)}` })
+      return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("section", { className: "dsh-wf-detail", "data-workflow-page": definitionId, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-detail-bar", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Button, { type: "button", variant: "ghost", size: "sm", onClick: props.onBack, children: t("workflow.back") }),
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("h2", { className: "dsh-wf-detail-title", children: document2?.name ?? definitionId }),
+          document2?.version === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: `v${String(document2.version)}` })
         ] }),
-        props.phase === "loading" ? /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(LoadingLine, { t }) : props.phase === "error" || document2 === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(ErrorLine, { message: props.message ?? "", t, onRetry: props.onRetry }) : /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)(import_jsx_runtime16.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("p", { className: "dsh-wf-description", "data-section": "workflow-description", children: document2.description === void 0 || document2.description.trim() === "" ? t("workflow.noDescription") : document2.description }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("dl", { className: "dsh-wf-facts", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+        props.phase === "loading" ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(LoadingLine, { t }) : props.phase === "error" || document2 === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(ErrorLine, { message: props.message ?? "", t, onRetry: props.onRetry }) : /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(import_jsx_runtime18.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-description", "data-section": "workflow-description", children: document2.description === void 0 || document2.description.trim() === "" ? t("workflow.noDescription") : document2.description }),
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("dl", { className: "dsh-wf-facts", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
               Fact,
               {
                 label: t("workflow.version"),
                 value: document2.version === void 0 ? "\u2014" : `v${String(document2.version)}`
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(Fact, { label: t("definitions.risk"), value: risk ?? "\u2014" }),
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(Fact, { label: t("workflow.gateOwnership"), value: gateOwnership ?? "\u2014" }),
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(Fact, { label: t("definitions.risk"), value: risk ?? "\u2014" }),
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(Fact, { label: t("workflow.gateOwnership"), value: gateOwnership ?? "\u2014" }),
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
               Fact,
               {
                 label: t("definitions.source"),
                 value: document2.source === void 0 ? "\u2014" : document2.plugin === void 0 ? document2.source : `${document2.source}:${document2.plugin}`
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
               Fact,
               {
                 label: t("workflow.trigger"),
                 value: document2.trigger === void 0 ? t("overview.unknownKind") : `${document2.trigger.kind} \xB7 ${t("definitions.mode")}: ${document2.trigger.mode ?? "\u2014"} \xB7 ${t("triggers.filter")}: ${matchText(document2.trigger.match)}`
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
               Fact,
               {
                 label: t("workflow.firings"),
@@ -16991,14 +17217,14 @@ window.__ModuleLoader__.load({
               }
             )
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("section", { className: "dsh-wf-section", "data-section": "workflow-architecture", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("h3", { className: "dsh-wf-heading", children: t("workflow.architecture") }),
-            canvas === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)(import_jsx_runtime16.Fragment, { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("style", { children: FLOW_CSS }),
-              /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("div", { className: "dsh-wf-canvas-toolbar", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("label", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("section", { className: "dsh-wf-section", "data-section": "workflow-architecture", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("h3", { className: "dsh-wf-heading", children: t("workflow.architecture") }),
+            canvas === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(import_jsx_runtime18.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("style", { children: FLOW_CSS }),
+              /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-canvas-toolbar", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("label", { children: [
                   t("workflow.overlayRun"),
-                  /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)(
+                  /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(
                     "select",
                     {
                       "aria-label": t("workflow.overlayRun"),
@@ -17008,26 +17234,26 @@ window.__ModuleLoader__.load({
                       ),
                       disabled: pageRuns.length === 0,
                       children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("option", { value: "", children: t("workflow.overlayLatest") }),
-                        pageRuns.map((run) => /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("option", { value: run.id, children: `${run.id} \xB7 ${run.status}` }, run.id))
+                        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("option", { value: "", children: t("workflow.overlayLatest") }),
+                        pageRuns.map((run) => /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("option", { value: run.id, children: `${run.id} \xB7 ${run.status}` }, run.id))
                       ]
                     }
                   )
                 ] }),
-                canvas.overlay.versionsDiffer ? /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-muted", children: t("workflow.overlayDiffers") }) : null
+                canvas.overlay.versionsDiffer ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-muted", children: t("workflow.overlayDiffers") }) : null
               ] }),
-              canvas.overlay.notices.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("p", { className: "dsh-wf-issue", role: "status", children: canvas.overlay.notices.join(" ") }),
-              /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+              canvas.overlay.notices.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-issue", role: "status", children: canvas.overlay.notices.join(" ") }),
+              /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
                 "div",
                 {
                   className: "dsh-wf-canvas dsh-wf-session-canvas",
                   "data-readonly": "true",
                   "data-tab-group": "workflow-canvas",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+                  children: /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
                     CanvasBoundary,
                     {
-                      fallback: /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("p", { className: "dsh-wf-muted", children: t("workflow.canvasFallback") }),
-                      children: /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+                      fallback: /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-muted", children: t("workflow.canvasFallback") }),
+                      children: /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
                         DesignCanvas,
                         {
                           nodes: withOverlay(canvas.graph.nodes, canvas.overlay),
@@ -17043,24 +17269,24 @@ window.__ModuleLoader__.load({
                 }
               )
             ] }),
-            chain.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("p", { className: "dsh-wf-muted", children: t("workflow.noSteps") }) : /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("table", { className: "dsh-wf-table", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("tr", { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("th", { children: t("workflow.step") }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("th", { children: t("workflow.executor") }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("th", { children: t("workflow.next") })
+            chain.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-muted", children: t("workflow.noSteps") }) : /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("table", { className: "dsh-wf-table", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("tr", { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("th", { children: t("workflow.step") }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("th", { children: t("workflow.executor") }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("th", { children: t("workflow.next") })
               ] }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("tbody", { children: chain.map((row) => /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("tr", { "data-step": row.step.id, children: [
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("td", { children: row.step.title }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("td", { children: /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: "dsh-wf-chip", children: row.step.executor }) }),
-                /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("td", { className: "dsh-wf-summary", children: chainTargetsText(row, t) })
+              /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("tbody", { children: chain.map((row) => /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("tr", { "data-step": row.step.id, children: [
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("td", { children: row.step.title }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("td", { children: /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-chip", children: row.step.executor }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("td", { className: "dsh-wf-summary", children: chainTargetsText(row, t) })
               ] }, row.step.id)) })
             ] })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(ReviewContractCards, { definitionId, steps: document2.steps ?? [], t }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("section", { className: "dsh-wf-section", "data-section": "workflow-runs", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("h3", { className: "dsh-wf-heading", children: t("workflow.runs") }),
-            props.runs === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(LoadingLine, { t }) : props.runs.items.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("p", { className: "dsh-wf-muted", "data-state": "empty", children: t("workflow.noRuns") }) : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(RunList, { runs: props.runs.items, t, now: props.now, onOpen: props.onOpenRun }),
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(ReviewContractCards, { definitionId, steps: document2.steps ?? [], t }),
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("section", { className: "dsh-wf-section", "data-section": "workflow-runs", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("h3", { className: "dsh-wf-heading", children: t("workflow.runs") }),
+            props.runs === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(LoadingLine, { t }) : props.runs.items.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-muted", "data-state": "empty", children: t("workflow.noRuns") }) : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(RunList, { runs: props.runs.items, t, now: props.now, onOpen: props.onOpenRun }),
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
               LoadMore,
               {
                 next: props.runs?.next,
@@ -17070,9 +17296,9 @@ window.__ModuleLoader__.load({
               }
             )
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("section", { className: "dsh-wf-section", "data-section": "workflow-history", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("h3", { className: "dsh-wf-heading", children: t("workflow.history") }),
-            props.events === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(LoadingLine, { t }) : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("section", { className: "dsh-wf-section", "data-section": "workflow-history", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("h3", { className: "dsh-wf-heading", children: t("workflow.history") }),
+            props.events === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(LoadingLine, { t }) : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
               DefinitionHistory,
               {
                 events: props.events.items,
@@ -17081,7 +17307,7 @@ window.__ModuleLoader__.load({
                 onOpenRun: props.onOpenRun
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
               LoadMore,
               {
                 next: props.events?.next,
@@ -17097,16 +17323,16 @@ window.__ModuleLoader__.load({
 
     // packages/plugin-workflows/src/client/run-detail.tsx
     var import_dsh_client_ui_primitives14 = require("@deepseek-ai/dsh-client-ui-primitives");
-    var import_jsx_runtime17 = require("react/jsx-runtime");
+    var import_jsx_runtime19 = require("react/jsx-runtime");
     function evidenceCell(step, session) {
       const ref = step.evidenceRef;
       if (ref !== void 0) {
         const raw = ref.ref;
         const name = ref.kind;
-        if (raw === void 0) return /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { "data-evidence-kind": name, children: name });
-        const label = raw.includes("/") ? /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives14.PathLabel, { path: raw }) : /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { children: raw });
+        if (raw === void 0) return /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("span", { "data-evidence-kind": name, children: name });
+        const label = raw.includes("/") ? /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(import_dsh_client_ui_primitives14.PathLabel, { path: raw }) : /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("span", { children: raw });
         if (session !== void 0 && isRecordEvidence(raw)) {
-          return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(
+          return /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)(
             "a",
             {
               href: evidenceUrl(session, raw),
@@ -17114,27 +17340,27 @@ window.__ModuleLoader__.load({
               rel: "noreferrer",
               "data-evidence-kind": name,
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "dsh-wf-evidence-kind", children: name }),
+                /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("span", { className: "dsh-wf-evidence-kind", children: name }),
                 " ",
                 label
               ]
             }
           );
         }
-        return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("span", { "data-evidence-kind": name, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "dsh-wf-evidence-kind", children: name }),
+        return /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("span", { "data-evidence-kind": name, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("span", { className: "dsh-wf-evidence-kind", children: name }),
           " ",
           label
         ] });
       }
       if (step.evidence === void 0) return "\u2014";
       if (session === void 0 || !isRecordEvidence(step.evidence)) return step.evidence;
-      return /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("a", { href: evidenceUrl(session, step.evidence), target: "_blank", rel: "noreferrer", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives14.PathLabel, { path: step.evidence }) });
+      return /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("a", { href: evidenceUrl(session, step.evidence), target: "_blank", rel: "noreferrer", children: /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(import_dsh_client_ui_primitives14.PathLabel, { path: step.evidence }) });
     }
     function Fact2(props) {
-      return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(import_jsx_runtime17.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("dt", { children: props.label }),
-        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("dd", { children: props.value })
+      return /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)(import_jsx_runtime19.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("dt", { children: props.label }),
+        /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("dd", { children: props.value })
       ] });
     }
     function RunDetailPage(props) {
@@ -17144,11 +17370,11 @@ window.__ModuleLoader__.load({
         run.startedAt,
         run.endedAt ?? (run.status === "running" ? props.now ?? Date.now() : void 0)
       );
-      return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("section", { className: "dsh-wf-detail", "data-run-detail": run.id, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "dsh-wf-detail-bar", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives14.Button, { type: "button", variant: "ghost", size: "sm", onClick: props.onBack, children: t("runs.back") }),
-          /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("h2", { className: "dsh-wf-detail-title", children: run.title }),
-          /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("section", { className: "dsh-wf-detail", "data-run-detail": run.id, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("div", { className: "dsh-wf-detail-bar", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(import_dsh_client_ui_primitives14.Button, { type: "button", variant: "ghost", size: "sm", onClick: props.onBack, children: t("runs.back") }),
+          /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("h2", { className: "dsh-wf-detail-title", children: run.title }),
+          /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
             import_dsh_client_ui_primitives14.Tag,
             {
               tone: run.status === "failed" ? "danger" : run.status === "done" ? "success" : "neutral",
@@ -17156,53 +17382,53 @@ window.__ModuleLoader__.load({
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("dl", { className: "dsh-wf-facts", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("dl", { className: "dsh-wf-facts", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
             Fact2,
             {
               label: t("runs.definition"),
-              value: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { "data-run-definition": run.definition?.id ?? run.source, children: identity4 })
+              value: /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("span", { "data-run-definition": run.definition?.id ?? run.source, children: identity4 })
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(Fact2, { label: t("runs.trigger"), value: run.trigger ?? "\u2014" }),
-          /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(Fact2, { label: t("runs.started"), value: formatTime(run.startedAt, t) }),
-          run.endedAt === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(Fact2, { label: t("runs.ended"), value: formatTime(run.endedAt, t) }),
-          duration === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(Fact2, { label: t("runs.duration"), value: duration })
+          /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(Fact2, { label: t("runs.trigger"), value: run.trigger ?? "\u2014" }),
+          /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(Fact2, { label: t("runs.started"), value: formatTime(run.startedAt, t) }),
+          run.endedAt === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(Fact2, { label: t("runs.ended"), value: formatTime(run.endedAt, t) }),
+          duration === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(Fact2, { label: t("runs.duration"), value: duration })
         ] }),
-        run.record === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("p", { className: "dsh-wf-muted", children: [
+        run.record === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("p", { className: "dsh-wf-muted", children: [
           `${t("runs.record")}: `,
-          session === void 0 ? run.record : /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("a", { href: evidenceUrl(session, run.record), target: "_blank", rel: "noreferrer", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives14.PathLabel, { path: run.record }) })
+          session === void 0 ? run.record : /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("a", { href: evidenceUrl(session, run.record), target: "_blank", rel: "noreferrer", children: /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(import_dsh_client_ui_primitives14.PathLabel, { path: run.record }) })
         ] }),
-        run.error === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("p", { className: "dsh-wf-error", role: "alert", children: run.error }),
-        /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("section", { className: "dsh-wf-section", "data-section": "steps", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("h3", { className: "dsh-wf-heading", children: t("runs.steps") }),
-          /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("table", { className: "dsh-wf-table", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("tr", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("th", { children: t("runs.step") }),
-              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("th", { children: t("runs.state") }),
-              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("th", { children: t("runs.time") }),
-              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("th", { children: t("runs.evidence") }),
-              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("th", { children: t("runs.issue") })
+        run.error === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("p", { className: "dsh-wf-error", role: "alert", children: run.error }),
+        /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("section", { className: "dsh-wf-section", "data-section": "steps", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("h3", { className: "dsh-wf-heading", children: t("runs.steps") }),
+          /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("table", { className: "dsh-wf-table", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("tr", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("th", { children: t("runs.step") }),
+              /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("th", { children: t("runs.state") }),
+              /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("th", { children: t("runs.time") }),
+              /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("th", { children: t("runs.evidence") }),
+              /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("th", { children: t("runs.issue") })
             ] }) }),
-            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("tbody", { children: run.steps.map((step) => /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("tr", { "data-step": step.id, "data-state": step.state, children: [
-              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("td", { children: step.title }),
-              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("td", { children: step.state }),
-              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("td", { children: step.at === void 0 ? "\u2014" : formatTime(step.at, t) }),
-              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("td", { children: evidenceCell(step, session) }),
-              /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("td", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("tbody", { children: run.steps.map((step) => /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("tr", { "data-step": step.id, "data-state": step.state, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("td", { children: step.title }),
+              /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("td", { children: step.state }),
+              /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("td", { children: step.at === void 0 ? "\u2014" : formatTime(step.at, t) }),
+              /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("td", { children: evidenceCell(step, session) }),
+              /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("td", { children: [
                 (() => {
                   const lines = reviewDiagnosticLines(step, t);
-                  return lines.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
+                  return lines.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
                     "ul",
                     {
                       className: "dsh-wf-review-diagnostics",
                       "data-review-diagnostics": step.reviewMode,
-                      children: lines.map((line) => /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("li", { children: line }, line))
+                      children: lines.map((line) => /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("li", { children: line }, line))
                     }
                   );
                 })(),
-                step.failureClass === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { "data-failure-class": step.failureClass, children: step.failureClass }),
-                step.reason === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("span", { className: "dsh-wf-error", children: [
+                step.failureClass === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("span", { "data-failure-class": step.failureClass, children: step.failureClass }),
+                step.reason === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("span", { className: "dsh-wf-error", children: [
                   " ",
                   step.reason
                 ] }),
@@ -17211,9 +17437,9 @@ window.__ModuleLoader__.load({
             ] }, step.id)) })
           ] })
         ] }),
-        run.violations === void 0 || run.violations.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("section", { className: "dsh-wf-section", "data-section": "violations", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("h3", { className: "dsh-wf-heading", children: t("runs.violations") }),
-          /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("ul", { className: "dsh-wf-violations", children: run.violations.map((violation, index2) => /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("li", { "data-step": violation.stepId, children: [
+        run.violations === void 0 || run.violations.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("section", { className: "dsh-wf-section", "data-section": "violations", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("h3", { className: "dsh-wf-heading", children: t("runs.violations") }),
+          /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("ul", { className: "dsh-wf-violations", children: run.violations.map((violation, index2) => /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("li", { "data-step": violation.stepId, children: [
             violation.stepId === void 0 ? "" : `${violation.stepId}: `,
             violation.reason
           ] }, `${String(violation.at)}:${String(index2)}`)) })
@@ -17221,21 +17447,21 @@ window.__ModuleLoader__.load({
       ] });
     }
     function MissingRunPage(props) {
-      return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("section", { className: "dsh-wf-detail", "data-state": "missing", role: "status", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("div", { className: "dsh-wf-detail-bar", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives14.Button, { type: "button", variant: "ghost", size: "sm", onClick: props.onBack, children: props.t("runs.back") }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("p", { className: "dsh-wf-empty-title", children: props.t("runs.missing") }),
-        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("p", { className: "dsh-wf-muted", children: props.t("runs.missingBody") })
+      return /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("section", { className: "dsh-wf-detail", "data-state": "missing", role: "status", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("div", { className: "dsh-wf-detail-bar", children: /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(import_dsh_client_ui_primitives14.Button, { type: "button", variant: "ghost", size: "sm", onClick: props.onBack, children: props.t("runs.back") }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("p", { className: "dsh-wf-empty-title", children: props.t("runs.missing") }),
+        /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("p", { className: "dsh-wf-muted", children: props.t("runs.missingBody") })
       ] });
     }
     function RunLookupPage(props) {
-      return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)(
         "section",
         {
           className: "dsh-wf-detail",
           "data-state": props.message === void 0 ? "loading" : "error",
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("div", { className: "dsh-wf-detail-bar", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives14.Button, { type: "button", variant: "ghost", size: "sm", onClick: props.onBack, children: props.t("runs.back") }) }),
-            props.message === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(LoadingLine, { t: props.t }) : /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(ErrorLine, { message: props.message, t: props.t, onRetry: props.onRetry ?? (() => {
+            /* @__PURE__ */ (0, import_jsx_runtime19.jsx)("div", { className: "dsh-wf-detail-bar", children: /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(import_dsh_client_ui_primitives14.Button, { type: "button", variant: "ghost", size: "sm", onClick: props.onBack, children: props.t("runs.back") }) }),
+            props.message === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(LoadingLine, { t: props.t }) : /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(ErrorLine, { message: props.message, t: props.t, onRetry: props.onRetry ?? (() => {
             }) })
           ]
         }
@@ -17243,8 +17469,9 @@ window.__ModuleLoader__.load({
     }
 
     // packages/plugin-workflows/src/client/view.tsx
-    var import_jsx_runtime18 = require("react/jsx-runtime");
+    var import_jsx_runtime20 = require("react/jsx-runtime");
     var PENDING_REFRESH_MS = 4e3;
+    var MUTATION_CLOCK_MS = 1e3;
     function hasPendingRuns(runs) {
       return runs.some((run) => {
         if (run.source !== "workflow" && run.source !== "execution") return false;
@@ -17292,6 +17519,7 @@ window.__ModuleLoader__.load({
     .dsh-wf-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); color: var(--dsw-alias-label-secondary); font: var(--dsw-font-xxs-12); white-space: nowrap; }
     .dsh-wf-evidence-kind { color: var(--dsw-alias-label-tertiary); font: var(--dsw-font-xxs-12); }
     .dsh-wf-muted { margin: 0; color: var(--dsw-alias-label-tertiary); font: var(--dsw-font-xxs-12); }
+    .dsh-wf-mutation { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font: var(--dsw-font-xs-13); }
     .dsh-wf-empty-title { margin: 0; font: var(--dsw-font-s-strong-14); }
     .dsh-wf-error { margin: 0; color: var(--dsw-alias-state-error-primary); font: var(--dsw-font-xs-13); }
     .dsh-wf-error-block { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
@@ -17469,9 +17697,9 @@ window.__ModuleLoader__.load({
       let body;
       if (props.selected !== void 0) {
         if (props.missing === true) {
-          body = /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(MissingRunPage, { t, onBack: props.onBack ?? empty2 });
+          body = /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(MissingRunPage, { t, onBack: props.onBack ?? empty2 });
         } else if (props.detailError !== void 0) {
-          body = /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+          body = /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             RunLookupPage,
             {
               t,
@@ -17481,9 +17709,9 @@ window.__ModuleLoader__.load({
             }
           );
         } else if (selectedRun === void 0) {
-          body = /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(RunLookupPage, { t, onBack: props.onBack ?? empty2 });
+          body = /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(RunLookupPage, { t, onBack: props.onBack ?? empty2 });
         } else {
-          body = /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+          body = /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             RunDetailPage,
             {
               run: selectedRun,
@@ -17496,7 +17724,7 @@ window.__ModuleLoader__.load({
         }
       } else if (currentDefinition !== void 0) {
         const workflow = props.workflow ?? { phase: "loading" };
-        body = /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+        body = /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
           WorkflowPage,
           {
             definitionId: currentDefinition,
@@ -17517,10 +17745,10 @@ window.__ModuleLoader__.load({
           }
         );
       } else if (segment === "workflows") {
-        body = /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(import_jsx_runtime18.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(ExecutionPanel, { execution: loaded.health.execution, t }),
-          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(StepPreparation, { steps: loaded.phases ?? [], t }),
-          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+        body = /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(import_jsx_runtime20.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(ExecutionPanel, { execution: loaded.health.execution, t }),
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(StepPreparation, { steps: loaded.phases ?? [], t }),
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             WorkflowOverview,
             {
               definitions: loaded.definitions,
@@ -17535,8 +17763,8 @@ window.__ModuleLoader__.load({
           )
         ] });
       } else {
-        body = /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(import_jsx_runtime18.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+        body = /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(import_jsx_runtime20.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             RunList,
             {
               runs: loaded.runs.items,
@@ -17545,7 +17773,7 @@ window.__ModuleLoader__.load({
               ...props.onSelect === void 0 ? {} : { onOpen: props.onSelect }
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             LoadMore,
             {
               next: loaded.runs.next,
@@ -17558,14 +17786,14 @@ window.__ModuleLoader__.load({
         ] });
       }
       const detail = props.selected !== void 0 || currentDefinition !== void 0;
-      return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(
         "div",
         {
           className: "dsh-wf-body",
           "data-segment": segment,
           "data-view": props.selected !== void 0 ? "detail" : currentDefinition === void 0 ? "list" : "workflow",
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
               StatusLine,
               {
                 health: loaded.health,
@@ -17574,9 +17802,18 @@ window.__ModuleLoader__.load({
                 ...props.onRefresh === void 0 ? {} : { onRefresh: props.onRefresh }
               }
             ),
-            props.refreshError === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(ErrorLine, { message: props.refreshError, t, onRetry: props.onRetryRefresh ?? empty2 }),
-            detail ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("div", { className: "dsh-wf-scroll", ref: props.scrollRef, children: body }) : /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(import_jsx_runtime18.Fragment, { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
+              MutationReceiptsSection,
+              {
+                receipts: props.mutationReceipts ?? [],
+                ...props.mutationStartedAt === void 0 ? {} : { startedAt: props.mutationStartedAt },
+                ...props.mutationNow === void 0 ? {} : { now: props.mutationNow },
+                t
+              }
+            ),
+            props.refreshError === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(ErrorLine, { message: props.refreshError, t, onRetry: props.onRetryRefresh ?? empty2 }),
+            detail ? /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("div", { className: "dsh-wf-scroll", ref: props.scrollRef, children: body }) : /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(import_jsx_runtime20.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                 import_dsh_client_ui_primitives15.SegmentedControl,
                 {
                   id: "dsh-wf-segments",
@@ -17587,7 +17824,7 @@ window.__ModuleLoader__.load({
                   className: "dsh-wf-segments"
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("div", { className: "dsh-wf-scroll", ref: props.scrollRef, children: body })
+              /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("div", { className: "dsh-wf-scroll", ref: props.scrollRef, children: body })
             ] })
           ]
         }
@@ -17604,6 +17841,11 @@ window.__ModuleLoader__.load({
       const [missing, setMissing] = (0, import_react11.useState)(false);
       const [detailError, setDetailError] = (0, import_react11.useState)();
       const [pageStates, setPageStates] = (0, import_react11.useState)(emptyPageStates());
+      const [mutationReceipts, setMutationReceipts] = (0, import_react11.useState)(
+        []
+      );
+      const [mutationStartedAt, setMutationStartedAt] = (0, import_react11.useState)({});
+      const [mutationNow, setMutationNow] = (0, import_react11.useState)(() => Date.now());
       const loadId = (0, import_react11.useRef)(0);
       const lookupId = (0, import_react11.useRef)(0);
       const workflowToken = (0, import_react11.useRef)(0);
@@ -17627,7 +17869,40 @@ window.__ModuleLoader__.load({
       stateRef.current = state;
       const workflowRef = (0, import_react11.useRef)(workflow);
       workflowRef.current = workflow;
+      const mutationObservedAt = (0, import_react11.useRef)({});
+      const mutationToken = (0, import_react11.useRef)(0);
       const messageOf = (error) => error instanceof Error ? error.message : String(error);
+      const refreshMutationReceipts = () => {
+        if (sessionId === void 0) return;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        const token = ++mutationToken.current;
+        const generation = loadId.current;
+        void fetchMutationReceipts(sessionId).then(
+          (receipts) => {
+            if (token !== mutationToken.current) return;
+            if (isStaleGeneration(generation, loadId.current)) return;
+            const now2 = Date.now();
+            const observed = {};
+            for (const receipt of receipts) {
+              if (!projectMutationStatus(receipt).pending) continue;
+              observed[receipt.requestId] = mutationObservedAt.current[receipt.requestId] ?? now2;
+            }
+            mutationObservedAt.current = observed;
+            setMutationStartedAt(observed);
+            setMutationNow(now2);
+            setMutationReceipts(receipts);
+          },
+          () => {
+            if (token !== mutationToken.current) return;
+            if (isStaleGeneration(generation, loadId.current)) return;
+            mutationObservedAt.current = {};
+            setMutationStartedAt({});
+            setMutationReceipts([]);
+          }
+        );
+      };
+      const refreshMutationReceiptsRef = (0, import_react11.useRef)(refreshMutationReceipts);
+      refreshMutationReceiptsRef.current = refreshMutationReceipts;
       const resolveSelected = (generation, token, session, runId) => {
         setDetailError(void 0);
         const current = () => !isStaleGeneration(generation, loadId.current) && token === lookupId.current && selectedRef.current === runId;
@@ -17701,6 +17976,7 @@ window.__ModuleLoader__.load({
       const load = (mode) => {
         if (sessionId === void 0) return;
         const generation = ++loadId.current;
+        refreshMutationReceiptsRef.current();
         lookupId.current += 1;
         pendingPages.current.clear();
         setPageStates(emptyPageStates());
@@ -17804,10 +18080,15 @@ window.__ModuleLoader__.load({
         historyPages.current = 1;
         workflowRefreshing.current = 0;
         knownRun.current = void 0;
+        mutationToken.current += 1;
+        mutationObservedAt.current = {};
+        setMutationReceipts([]);
+        setMutationStartedAt({});
         load("initial");
         return () => {
           loadId.current += 1;
           workflowToken.current += 1;
+          mutationToken.current += 1;
         };
       }, [sessionId]);
       (0, import_react11.useEffect)(() => {
@@ -17830,14 +18111,23 @@ window.__ModuleLoader__.load({
           ...state.loaded?.runs.items ?? [],
           ...definitionId === void 0 ? [] : workflow.runs?.items ?? []
         ];
-        if (!hasPendingRuns(runs)) return;
+        const pendingMutations = mutationReceipts.some(
+          (receipt) => projectMutationStatus(receipt).pending
+        );
+        if (!hasPendingRuns(runs) && !pendingMutations) return;
         if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         const timer2 = setTimeout(() => {
           if (workflowRefreshing.current !== 0) return;
           loadRef.current("background");
         }, PENDING_REFRESH_MS);
         return () => clearTimeout(timer2);
-      }, [state, workflow, definitionId]);
+      }, [state, workflow, definitionId, mutationReceipts]);
+      (0, import_react11.useEffect)(() => {
+        if (!mutationReceipts.some((receipt) => projectMutationStatus(receipt).pending)) return;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        const timer2 = setInterval(() => setMutationNow(Date.now()), MUTATION_CLOCK_MS);
+        return () => clearInterval(timer2);
+      }, [mutationReceipts]);
       (0, import_react11.useLayoutEffect)(() => {
         const target = detailReturn.current;
         if (target === void 0) return;
@@ -17863,7 +18153,7 @@ window.__ModuleLoader__.load({
         restoreListPosition(container, target.id, target.scrollTop, "workflow");
       }, [definitionId, selected2]);
       if (sessionId === void 0) {
-        return /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("div", { className: "dsh-wf", "data-state": "no-session", children: /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-muted", children: t("state.noSession") }) });
+        return /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("div", { className: "dsh-wf", "data-state": "no-session", children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("p", { className: "dsh-wf-muted", children: t("state.noSession") }) });
       }
       const openWorkflowPage = (id2) => {
         const container = scrollRef.current;
@@ -18091,11 +18381,11 @@ window.__ModuleLoader__.load({
       };
       let body;
       if (state.phase === "loading") {
-        body = /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(LoadingLine, { t });
+        body = /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(LoadingLine, { t });
       } else if (state.phase === "error") {
-        body = /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(ErrorLine, { message: state.message ?? "", t, onRetry: () => load("initial") });
+        body = /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(ErrorLine, { message: state.message ?? "", t, onRetry: () => load("initial") });
       } else {
-        body = /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+        body = /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
           WorkflowsLoaded,
           {
             loaded: state.loaded,
@@ -18111,6 +18401,9 @@ window.__ModuleLoader__.load({
             ...detailError === void 0 ? {} : { detailError },
             ...state.refreshing === true ? { refreshing: true } : {},
             ...state.refreshError === void 0 ? {} : { refreshError: state.refreshError },
+            mutationReceipts,
+            mutationStartedAt,
+            mutationNow,
             pageStates,
             scrollRef,
             onSegment: setSegment,
@@ -18129,14 +18422,14 @@ window.__ModuleLoader__.load({
           }
         );
       }
-      return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf", "data-state": state.phase, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("style", { children: VIEW_CSS }),
+      return /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)("div", { className: "dsh-wf", "data-state": state.phase, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("style", { children: VIEW_CSS }),
         body
       ] });
     }
 
     // packages/plugin-workflows/src/client/index.tsx
-    var import_jsx_runtime19 = require("react/jsx-runtime");
+    var import_jsx_runtime21 = require("react/jsx-runtime");
     var ENTRY_LIMITATION = "The host exposes no command that opens a conversation view; the Workflows tab is the entry.";
     var inject = ["slots", "locale", "resources"];
     var DESIGN_ID = "@dsh-studio/plugin-workflows/design";
@@ -18157,7 +18450,7 @@ window.__ModuleLoader__.load({
             "conversation.view",
             () => slots.register(
               { name: "conversation.view", id: "workflows", order: 30, label: () => t("view.label") },
-              (props) => /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
+              (props) => /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(
                 WorkflowsView,
                 {
                   t,
@@ -18177,7 +18470,7 @@ window.__ModuleLoader__.load({
                 order: 40,
                 locale: NS
               },
-              (props) => /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(SidebarReviewMark, { sessionId: props.sessionId, t })
+              (props) => /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(SidebarReviewMark, { sessionId: props.sessionId, t })
             )
           )
         );
@@ -18191,7 +18484,7 @@ window.__ModuleLoader__.load({
                 order: 15,
                 locale: NS
               },
-              (props) => /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(ReviewHeader, { sessionId: props.sessionId, t })
+              (props) => /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(ReviewHeader, { sessionId: props.sessionId, t })
             )
           )
         );
@@ -18239,7 +18532,7 @@ window.__ModuleLoader__.load({
             "sidebar.right.pane.tab",
             () => slots.register(
               { name: "sidebar.right.pane.tab", key: DESIGN_ID, locale: NS },
-              (props) => /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(DesignPage, { ...props })
+              (props) => /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(DesignPage, { ...props })
             )
           )
         );

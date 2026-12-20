@@ -135,6 +135,20 @@ export class WorkflowMutationQueue {
     receipt(scope, requestId) {
         return this.entries.get(entryKey(scope, requestId))?.receipt;
     }
+    /**
+     * Retained pending and terminal receipts of one workspace/session scope,
+     * oldest first. Eviction drops the oldest terminal receipt first and the
+     * receipt bound caps the list; no queue internals leave the queue.
+     */
+    list(scope) {
+        const receipts = [];
+        for (const entry of this.entries.values()) {
+            if (entry.scope.workspace === scope.workspace && entry.scope.session === scope.session) {
+                receipts.push(entry.receipt);
+            }
+        }
+        return receipts;
+    }
     /** Subscribe to submitted, accepted, progress, failed, and cancelled receipts. */
     subscribe(listener) {
         this.listeners.add(listener);
