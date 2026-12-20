@@ -41,7 +41,7 @@
 - [ ] 4.3 Implement the per-worktree incremental index with Git/ref/index state, dirty/untracked content digests, completeness, watcher/tool invalidation, periodic background reconciliation and canonical digest compatibility; verify changed files invalidate only affected entries, mtime/size never prove content unchanged, and a one-file snapshot no longer repeats full tree walks.
 - [x] 4.4 Implement immutable snapshot manifest/cache keyed by repository/worktree/scope/heads/input digest/change digest/format, manifest-based copying preserving all inputs, writable per-reviewer copies without shared writable hardlinks, captured-generation verification and single-flight/refcounted consumers; verify snapshot reuse, concurrent input change rejection, failed fallback diagnostics and leak-free cancellation.
 - [x] 4.5 Make duplicate starts reuse admitting/preparing/live request/run and make Stop/dispose/crash/cancel at every phase prevent late reviewer activation and reclaim snapshots/leases; verify overlap/coverage/duplicate-start/race/cancellation tests.
-- [ ] 4.6 Update prompt/status/UI projections and docs/callers for submitted/accepted/preparing/queued phases, elapsed/waiting reason/cancel availability; verify client/API tests render and report phases truthfully and preserve existing result fields where applicable.
+- [x] 4.6 Update prompt/status/UI projections and docs/callers for submitted/accepted/preparing/queued phases, elapsed/waiting reason/cancel availability; verify client/API tests render and report phases truthfully and preserve existing result fields where applicable.
 
 ## 5. Durability verification, acceptance, and rollout
 
