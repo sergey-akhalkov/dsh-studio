@@ -417,7 +417,11 @@ describe('Workflows handler spans', () => {
           agent: host.agent,
         },
       )
-      expect(cancelled?.text).toContain('cancelled')
+      expect(JSON.parse(cancelled?.text ?? '{}')).toMatchObject({
+        operation: 'cancel',
+        status: 'submitted',
+        durable: false,
+      })
       const statusSpan = spans.find((span) => span.handler === 'workflows.status')
       const mutationSpan = spans.find((span) => span.handler === 'workflows.mutation')
       expect(statusSpan).toMatchObject({ budgetMs: 15, exceeded: false })
