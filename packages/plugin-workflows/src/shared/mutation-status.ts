@@ -16,6 +16,7 @@ export const WORKFLOWS_MUTATION_PHASES = [
   'completed',
   'failed',
   'cancelled',
+  'interrupted',
 ] as const
 
 export type WorkflowsMutationPhase = (typeof WORKFLOWS_MUTATION_PHASES)[number]
@@ -29,6 +30,7 @@ const TERMINAL_PHASES: ReadonlySet<WorkflowsMutationPhase> = new Set([
   'completed',
   'failed',
   'cancelled',
+  'interrupted',
 ])
 const MAX_ID_LENGTH = 200
 const MAX_REASON_LENGTH = 600
@@ -139,6 +141,7 @@ const PHASE_KEYS: Readonly<Record<WorkflowsMutationPhase, string>> = {
   completed: 'mutation.phase.completed',
   failed: 'mutation.phase.failed',
   cancelled: 'mutation.phase.cancelled',
+  interrupted: 'mutation.phase.interrupted',
 }
 
 const WAITING_REASON_KEYS: Readonly<Partial<Record<WorkflowsMutationPhase, string>>> = {
