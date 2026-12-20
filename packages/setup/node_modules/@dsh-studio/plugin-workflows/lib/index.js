@@ -17177,7 +17177,7 @@ export function apply(ctx, config = {}, observers) {
                 // workflows tool and the host event loop independent of snapshot/Git
                 // duration. The run id/first step remain the synchronous contract.
                 const legacyState = legacySignalState();
-                void runInBackground(workspace, 'advance-run', () => advanceRun(workspace, run, definition, agent, auth, legacyState.installed, legacyState.enabled, startTurn ?? 1, undefined, undefined, entrySignal, cancelled))
+                void advanceRun(workspace, run, definition, agent, auth, legacyState.installed, legacyState.enabled, startTurn ?? 1, undefined, undefined, entrySignal, cancelled)
                     .catch(() => undefined)
                     .finally(() => {
                     if (admitsReview)
