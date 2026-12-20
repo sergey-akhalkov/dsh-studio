@@ -366,7 +366,7 @@ coordinates them and drafts the English summary. The Host owns every decision an
   the intended notes file), rejects unexpected tracked/untracked changes or deletions, and cleans its
   own failed preparation without deleting foreign files.
 - **Complete local gate and guarded commit.** After preparation the Host runs, in order:
-  `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
+  `pnpm build`, `pnpm verify:changed`, `pnpm reviews:check --all`, `pnpm validate:composition`,
   `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and `pnpm issues:close`. The last
   command is a dry run against the planned baseline tag whose issue set must equal the canonical
   planned set. Any failed stage stops the gate without creating a commit. Only approved outputs are

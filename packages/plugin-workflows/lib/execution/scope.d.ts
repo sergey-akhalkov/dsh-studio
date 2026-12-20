@@ -74,6 +74,7 @@ export type OwnerIntakeResult = {
 } | {
     readonly status: 'ignored';
     readonly reason: string;
+    readonly retryable?: boolean;
 } | {
     readonly status: 'unresolved';
     readonly code: 'OWNER_DECISION_REQUIRED' | 'SCOPE_REVISION_STALE' | 'SCOPE_NOT_AUTHORIZED';

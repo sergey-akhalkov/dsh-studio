@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "zero-latency-workflows-runtime",
+  "scope": "task",
+  "taskId": "161c3edddb33c727",
+  "digest": "6edb99b0d106a2ce3c0168de30e85afff2a78618cc0b7c74b4e4bf73ec8a1cc2",
+  "worktreeDigest": "9b7eda7846db723528d71aa5ca0a665957568a810507baf0a66179af0791844a",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "codex-subagent",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-20T21:40:12.857Z"
+}

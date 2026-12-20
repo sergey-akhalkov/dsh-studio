@@ -1,9 +1,13 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { appendFile, cp, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile, } from 'node:fs/promises';
+import { appendFile, chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile, } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { specDigest } from './evidence.js';
 import { GitError, repositoryRoot, repositoryRootStrict } from './git.js';
+import { worktreeIndexFor } from './review/preparation.js';
+import { SNAPSHOT_FORMAT_VERSION, SnapshotCache, SnapshotIntegrityError, SnapshotStaleError, snapshotKey as snapshotCacheKey, } from './review/snapshot-cache.js';
+export { clearPreparedReviewInputs, invalidatePreparedReviewInputs, prepareReviewInputs, worktreeIndexFor, } from './review/preparation.js';
 /**
  * The frozen task-review snapshot: a disposable worktree built from the exact
  * review input set, its lease, and the stale-snapshot sweep.
@@ -686,6 +690,346 @@ function ownedPathMatches(path, owned) {
         return new RegExp(`^${regexText}(?:/.*)?$`, 'u').test(path);
     });
 }
+const indexFlagCache = new Map();
+const excludePathCache = new Map();
+const indexExcludeRevisions = new WeakMap();
+const inputTreeCache = new WeakMap();
+/**
+ * Split, sparse, v4 or special-flag indexes are not proven by plain entry
+ * identity; the caller falls back to the existing Git walk for those.
+ */
+function indexFlagsAllowIdentity(bytes) {
+    if (bytes.length < 12 || bytes.toString('ascii', 0, 4) !== 'DIRC')
+        return 'fallback';
+    const version = bytes.readUInt32BE(4);
+    const count = bytes.readUInt32BE(8);
+    if ((version !== 2 && version !== 3) || count > 10_000_000)
+        return 'fallback';
+    for (const oidLength of [20, 32]) {
+        let offset = 12;
+        let normal = true;
+        let valid = true;
+        for (let entry = 0; entry < count; entry += 1) {
+            const fixed = 40 + oidLength + 2;
+            if (offset + fixed > bytes.length) {
+                valid = false;
+                break;
+            }
+            const flags = bytes.readUInt16BE(offset + 40 + oidLength);
+            if ((flags & 0x8000) !== 0)
+                normal = false;
+            let extra = 0;
+            if ((flags & 0x4000) !== 0) {
+                if (version !== 3 || offset + fixed + 2 > bytes.length) {
+                    valid = false;
+                    break;
+                }
+                if (bytes.readUInt16BE(offset + fixed) !== 0)
+                    normal = false;
+                extra = 2;
+            }
+            const nameStart = offset + fixed + extra;
+            const nameLength = flags & 0x0fff;
+            let nameEnd;
+            if (nameLength < 0x0fff) {
+                nameEnd = nameStart + nameLength;
+                if (nameEnd >= bytes.length || bytes[nameEnd] !== 0) {
+                    valid = false;
+                    break;
+                }
+            }
+            else {
+                nameEnd = bytes.indexOf(0, nameStart);
+                if (nameEnd < 0) {
+                    valid = false;
+                    break;
+                }
+            }
+            offset += Math.ceil((nameEnd + 1 - offset) / 8) * 8;
+            if (offset > bytes.length) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid || bytes.length - offset < oidLength)
+            continue;
+        let extensionsValid = true;
+        while (offset < bytes.length - oidLength) {
+            if (offset + 8 > bytes.length - oidLength) {
+                extensionsValid = false;
+                break;
+            }
+            const signature = bytes.toString('ascii', offset, offset + 4);
+            if (!/^[A-Za-z0-9 ]{4}$/u.test(signature)) {
+                extensionsValid = false;
+                break;
+            }
+            if (signature === 'link' || signature === 'sdir')
+                return 'fallback';
+            const size = bytes.readUInt32BE(offset + 4);
+            offset += 8 + size;
+            if (offset > bytes.length - oidLength) {
+                extensionsValid = false;
+                break;
+            }
+        }
+        if (!extensionsValid || offset !== bytes.length - oidLength)
+            continue;
+        return normal ? 'normal' : 'fallback';
+    }
+    return 'fallback';
+}
+async function gitDirOf(root) {
+    const dotGit = resolve(root, '.git');
+    const dotGitInfo = await lstat(dotGit);
+    if (dotGitInfo.isDirectory())
+        return dotGit;
+    if (!dotGitInfo.isFile())
+        return undefined;
+    const pointer = await readFile(dotGit, 'utf8');
+    const line = pointer.split(/\r?\n/u).find((candidate) => candidate.startsWith('gitdir:'));
+    if (line === undefined)
+        return undefined;
+    const target = line.slice('gitdir:'.length).trim();
+    if (target === '')
+        return undefined;
+    return isAbsolute(target) ? target : resolve(root, target);
+}
+async function indexAllowsIdentityFastPath(gitDir, signal) {
+    try {
+        const indexPath = join(gitDir, 'index');
+        const info = await stat(indexPath, { bigint: true });
+        const stamp = `${String(info.size)}:${String(info.mtimeNs)}:${String(info.ctimeNs)}:${String(info.ino)}`;
+        const cached = indexFlagCache.get(indexPath);
+        if (cached?.stamp === stamp)
+            return cached.allowed;
+        const allowed = indexFlagsAllowIdentity(await readFile(indexPath)) === 'normal';
+        indexFlagCache.set(indexPath, { stamp, allowed });
+        return allowed;
+    }
+    catch (error) {
+        throwIfAborted(signal, error);
+        return false;
+    }
+}
+async function gitExcludePath(gitDir, root, runGit, signal) {
+    const cached = excludePathCache.get(gitDir);
+    if (cached !== undefined)
+        return cached;
+    try {
+        const raw = (await runGit(['rev-parse', '--git-path', 'info/exclude'], root, signal))
+            .toString('utf8')
+            .trim();
+        if (raw !== '') {
+            const resolved = isAbsolute(raw) ? resolve(raw) : resolve(root, raw);
+            excludePathCache.set(gitDir, resolved);
+            return resolved;
+        }
+    }
+    catch (error) {
+        throwIfAborted(signal, error);
+    }
+    try {
+        const pointer = (await readFile(join(gitDir, 'commondir'), 'utf8')).trim();
+        if (pointer !== '') {
+            const common = isAbsolute(pointer) ? resolve(pointer) : resolve(gitDir, pointer);
+            const resolved = join(common, 'info', 'exclude');
+            excludePathCache.set(gitDir, resolved);
+            return resolved;
+        }
+    }
+    catch (error) {
+        throwIfAborted(signal, error);
+    }
+    return join(gitDir, 'info', 'exclude');
+}
+async function gitExcludeDigest(excludePath, signal) {
+    try {
+        const bytes = await readFile(excludePath);
+        return createHash('sha256').update(bytes).digest('hex');
+    }
+    catch (error) {
+        throwIfAborted(signal, error);
+        return isMissingPathError(error) ? 'missing' : undefined;
+    }
+}
+async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, ownedPaths) {
+    let gitDir;
+    try {
+        gitDir = await gitDirOf(root);
+    }
+    catch (error) {
+        throwIfAborted(signal, error);
+        return undefined;
+    }
+    if (gitDir === undefined)
+        return undefined;
+    if (!(await indexAllowsIdentityFastPath(gitDir, signal)))
+        return undefined;
+    const excludePath = await gitExcludePath(gitDir, root, runGit, signal);
+    const excludeBefore = await gitExcludeDigest(excludePath, signal);
+    if (excludeBefore === undefined)
+        return undefined;
+    const index = worktreeIndexFor(root, runGit);
+    const needsFullRefresh = indexExcludeRevisions.get(index) !== excludeBefore;
+    try {
+        await index.refresh(needsFullRefresh ? { full: true, signal } : { signal });
+    }
+    catch (error) {
+        throwIfAborted(signal, error);
+        return undefined;
+    }
+    if (!index.completeness || index.headOid === undefined)
+        return undefined;
+    const excludeDigest = await gitExcludeDigest(excludePath, signal);
+    if (excludeDigest === undefined)
+        return undefined;
+    if (excludeDigest !== excludeBefore) {
+        throw new Error('the reviewed worktree inputs changed while the input tree was being built');
+    }
+    indexExcludeRevisions.set(index, excludeDigest);
+    const captured = {
+        digest: index.canonicalDigest(),
+        headOid: index.headOid,
+        indexRevision: index.indexRevision,
+        generation: index.generation,
+        excludeDigest,
+    };
+    const filtersKey = `${relChange}\u0000${ownedPaths === undefined ? '*' : ownedPaths.join('\u0000')}`;
+    const cached = inputTreeCache.get(index)?.get(filtersKey);
+    if (cached !== undefined &&
+        cached.digest === captured.digest &&
+        cached.headOid === captured.headOid &&
+        cached.indexRevision === captured.indexRevision &&
+        cached.generation === captured.generation &&
+        cached.excludeDigest === captured.excludeDigest) {
+        return cached.tree;
+    }
+    const included = (path) => !ignoredForDigest(path) &&
+        path !== relChange &&
+        !path.startsWith(`${relChange}/`) &&
+        (ownedPaths === undefined || ownedPathMatches(path, ownedPaths));
+    const identities = new Map();
+    const working = new Set();
+    for (const [path, entry] of index.trackedEntries) {
+        if (!included(path))
+            continue;
+        if (entry.type === 'gitlink' || entry.mode === '160000')
+            return undefined;
+        if (index.dirtyEntries.has(path) || index.untrackedEntries.has(path))
+            continue;
+        const expected = `git-blob:${entry.blobOid ?? ''}`;
+        if (entry.blobOid !== undefined && entry.digest === expected) {
+            identities.set(path, { mode: entry.mode, oid: entry.blobOid });
+        }
+        else if (entry.type !== 'missing') {
+            working.add(path);
+        }
+    }
+    for (const [path, entry] of index.untrackedEntries) {
+        if (!included(path))
+            continue;
+        if (entry.type === 'gitlink')
+            return undefined;
+        if (entry.type !== 'missing')
+            working.add(path);
+    }
+    for (const [path, entry] of index.dirtyEntries) {
+        if (!included(path))
+            continue;
+        if (entry.type === 'gitlink')
+            return undefined;
+        if (entry.type === 'missing')
+            continue;
+        if (!index.trackedEntries.has(path) && !index.untrackedEntries.has(path)) {
+            // git rm --cached leaves the file on disk without an index entry or an
+            // untracked status; only the legacy exclude-aware listing can decide visibility.
+            return undefined;
+        }
+        working.add(path);
+    }
+    const candidates = [...new Set([...identities.keys(), ...working])];
+    const existing = new Set();
+    let typeMismatch = false;
+    let cursor = 0;
+    let failure;
+    const probe = async () => {
+        for (;;) {
+            if (failure !== undefined)
+                return;
+            const current = cursor;
+            cursor += 1;
+            const path = candidates[current];
+            if (path === undefined)
+                return;
+            try {
+                const info = await lstat(resolve(root, path));
+                const identity = identities.get(path);
+                if (identity !== undefined) {
+                    const actual = info.isSymbolicLink() ? 'symlink' : info.isFile() ? 'file' : 'other';
+                    const expected = index.trackedEntries.get(path)?.type ?? 'missing';
+                    if (actual !== expected)
+                        typeMismatch = true;
+                }
+                existing.add(path);
+            }
+            catch (error) {
+                if (!isMissingPathError(error) && failure === undefined)
+                    failure = error;
+                if (failure !== undefined)
+                    return;
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(SNAPSHOT_COPY_CONCURRENCY, Math.max(1, candidates.length)) }, () => probe()));
+    if (failure !== undefined)
+        throw failure;
+    if (typeMismatch)
+        return undefined;
+    const env = { GIT_INDEX_FILE: scratch };
+    await rm(scratch, { force: true }).catch(() => undefined);
+    await mkdir(dirname(scratch), { recursive: true });
+    const identityLines = [...identities.entries()]
+        .filter(([path]) => existing.has(path))
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+        .map(([path, entry]) => `${entry.mode} ${entry.oid}\t${path}\0`);
+    if (identityLines.length > 0) {
+        await runGit(['update-index', '--add', '-z', '--index-info'], root, signal, env, identityLines.join(''));
+    }
+    const workingPaths = [...working]
+        .filter((path) => existing.has(path))
+        .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+    if (workingPaths.length > 0) {
+        await runGit(['update-index', '--add', '-z', '--stdin'], root, signal, env, `${workingPaths.join('\0')}\0`);
+    }
+    const tree = (await runGit(['write-tree'], root, signal, env)).toString('utf8').trim();
+    throwIfAborted(signal);
+    try {
+        // Reconcile Git status instead of trusting the warm identity fast path: a
+        // file created while the tree was assembled must invalidate the cached tree.
+        await index.refresh({ reconcile: true, signal });
+    }
+    catch (error) {
+        throwIfAborted(signal, error);
+        throw error;
+    }
+    const excludeAfter = await gitExcludeDigest(excludePath, signal);
+    if (excludeAfter !== captured.excludeDigest ||
+        !index.completeness ||
+        index.headOid !== captured.headOid ||
+        index.indexRevision !== captured.indexRevision ||
+        index.generation !== captured.generation ||
+        index.canonicalDigest() !== captured.digest) {
+        throw new Error('the reviewed worktree inputs changed while the input tree was being built');
+    }
+    let cache = inputTreeCache.get(index);
+    if (cache === undefined) {
+        cache = new Map();
+        inputTreeCache.set(index, cache);
+    }
+    cache.set(filtersKey, { ...captured, tree });
+    return tree;
+}
 /**
  * The git tree hash of the exact review input set: tracked files plus untracked
  * non-ignored files, minus the change directory (frozen separately). Shared by
@@ -695,9 +1039,13 @@ function ownedPathMatches(path, owned) {
  * unrelated commit cannot make a settled unit due again.
  */
 async function writeInputTree(root, relChange, runGit, signal, scratch, ownedPaths) {
+    const indexed = await writeIndexedInputTree(root, relChange, runGit, signal, scratch, ownedPaths);
+    if (indexed !== undefined)
+        return indexed;
     const env = { GIT_INDEX_FILE: scratch };
     const listed = (await runGit(['ls-files', '-z', '--cached', '--others', '--exclude-standard'], root, signal)).toString('utf8');
     const paths = [];
+    const candidates = [];
     for (const path of listed.split('\0')) {
         if (path === '' || ignoredForDigest(path))
             continue;
@@ -705,17 +1053,41 @@ async function writeInputTree(root, relChange, runGit, signal, scratch, ownedPat
             continue;
         if (ownedPaths !== undefined && !ownedPathMatches(path, ownedPaths))
             continue;
-        try {
-            await lstat(resolve(root, path));
+        candidates.push(path);
+    }
+    const included = new Array(candidates.length).fill(false);
+    let cursor = 0;
+    let failure;
+    const probe = async () => {
+        for (;;) {
+            if (failure !== undefined)
+                return;
+            const index = cursor;
+            cursor += 1;
+            const path = candidates[index];
+            if (path === undefined)
+                return;
+            try {
+                await lstat(resolve(root, path));
+                included[index] = true;
+            }
+            catch (error) {
+                // A tracked path deleted from the worktree is what a live review sees;
+                // any other read failure leaves the input set incomplete.
+                if (!isMissingPathError(error) && failure === undefined)
+                    failure = error;
+                if (failure !== undefined)
+                    return;
+            }
         }
-        catch (error) {
-            // A tracked path deleted from the worktree is what a live review sees;
-            // any other read failure leaves the input set incomplete.
-            if (isMissingPathError(error))
-                continue;
-            throw error;
-        }
-        paths.push(path);
+    };
+    const probes = Array.from({ length: Math.min(SNAPSHOT_COPY_CONCURRENCY, Math.max(1, candidates.length)) }, () => probe());
+    await Promise.all(probes);
+    if (failure !== undefined)
+        throw failure;
+    for (let index = 0; index < candidates.length; index += 1) {
+        if (included[index] === true)
+            paths.push(candidates[index]);
     }
     await mkdir(dirname(scratch), { recursive: true });
     if (paths.length > 0) {
@@ -733,12 +1105,13 @@ export async function reviewInputTree(cwd, change, runGit, signal) {
     const relChange = relative(await realpath(root), await realpath(change.dir))
         .split(sep)
         .join('/');
-    const scratch = resolve(cwd, SCRATCH_DIR, `current-${String(process.pid)}-${String(Date.now())}.index`);
+    const scratchDir = await mkdtemp(join(tmpdir(), 'dsh-workflows-review-'));
+    const scratch = join(scratchDir, 'input.index');
     try {
         return await writeInputTree(root, relChange, runGit, signal, scratch);
     }
     finally {
-        await unlink(scratch).catch(() => undefined);
+        await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined);
     }
 }
 /**
@@ -752,12 +1125,13 @@ export async function scopedReviewTree(cwd, changeDir, ownedPaths, runGit, signa
         const relChange = relative(await realpath(root), await realpath(changeDir))
             .split(sep)
             .join('/');
-        const scratch = resolve(cwd, SCRATCH_DIR, `scope-${String(process.pid)}-${String(Date.now())}.index`);
+        const scratchDir = await mkdtemp(join(tmpdir(), 'dsh-workflows-review-'));
+        const scratch = join(scratchDir, 'input.index');
         try {
             return await writeInputTree(root, relChange, runGit, signal, scratch, ownedPaths);
         }
         finally {
-            await unlink(scratch).catch(() => undefined);
+            await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined);
         }
     }
     catch {
@@ -860,26 +1234,239 @@ async function ensureScratchIgnored(root, cwd, runGit, signal) {
     }
     return ignored();
 }
+const SNAPSHOT_COPY_CONCURRENCY = 16;
+const snapshotCopyCounters = {
+    filesCopied: 0,
+    directoriesCreated: 0,
+    bytesCopied: 0,
+    copies: 0,
+    lastFilesCopied: 0,
+    lastDirectoriesCreated: 0,
+    lastBytesCopied: 0,
+    lastDurationMs: 0,
+};
+/** Cumulative manifest copy counters for the frozen snapshot change inputs. */
+export function snapshotCopyStats() {
+    return { ...snapshotCopyCounters, concurrency: SNAPSHOT_COPY_CONCURRENCY };
+}
+/** Reset cumulative copy counters without touching active snapshots. */
+export function resetSnapshotCopyStats() {
+    for (const key of Object.keys(snapshotCopyCounters)) {
+        snapshotCopyCounters[key] = 0;
+    }
+}
+/** Resolve one manifest path under a root, rejecting traversal and escapes. */
+function containedCopyPath(root, path) {
+    if (path === '' ||
+        path.includes('\0') ||
+        isAbsolute(path) ||
+        /^[A-Za-z]:/u.test(path) ||
+        path.split('/').some((segment) => segment === '' || segment === '.' || segment === '..')) {
+        throw new Error('the snapshot copy manifest contains an unsafe path');
+    }
+    const resolvedRoot = resolve(root);
+    const target = resolve(resolvedRoot, ...path.split('/'));
+    const rel = relative(resolvedRoot, target);
+    if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        throw new Error('the snapshot copy manifest path escapes its root');
+    }
+    return target;
+}
 /**
- * Copy only the change inputs the artifact digest covers. Harness state is
- * excluded by its path relative to the change root, so a workspace under a
- * scratch-named ancestor still freezes its change; a linked entry is skipped so
- * a junction cannot smuggle another unit's provider map into the checkout.
+ * Build the explicit copy manifest before touching the frozen checkout. Harness
+ * state is excluded relative to the change root, so a workspace under a
+ * scratch-named ancestor still freezes its change; linked entries are skipped
+ * so a junction cannot smuggle another unit's provider map into the checkout.
  */
-async function changeCopyFilter(changeDir, source) {
-    const rel = relative(changeDir, source);
-    if (rel === '')
-        return true;
-    if (containsHarnessState(rel))
-        return false;
-    try {
-        return !(await lstat(source)).isSymbolicLink();
+async function collectChangeCopyManifest(changeDir, signal) {
+    const root = resolve(changeDir);
+    const entries = [];
+    const visit = async (directory, prefix) => {
+        throwIfAborted(signal);
+        const children = await readdir(directory, { withFileTypes: true });
+        children.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+        for (const child of children) {
+            throwIfAborted(signal);
+            const rel = prefix === '' ? child.name : `${prefix}/${child.name}`;
+            if (containsHarnessState(rel))
+                continue;
+            const absolute = join(directory, child.name);
+            let info;
+            try {
+                info = await lstat(absolute);
+            }
+            catch (error) {
+                if (isMissingPathError(error))
+                    continue;
+                throw error;
+            }
+            // Never follow a link into another unit's provider map or outside the tree.
+            if (info.isSymbolicLink())
+                continue;
+            containedCopyPath(root, rel);
+            if (info.isDirectory()) {
+                // Engine-owned portable approvals are not reviewed input (specDigest excludes them).
+                if (prefix === '' && child.name === 'reviews')
+                    continue;
+                entries.push({ path: rel, kind: 'directory', mode: info.mode & 0o777, size: 0 });
+                await visit(absolute, rel);
+                continue;
+            }
+            if (info.isFile()) {
+                entries.push({ path: rel, kind: 'file', mode: info.mode & 0o777, size: info.size });
+            }
+        }
+    };
+    await visit(root, '');
+    return entries;
+}
+export const SNAPSHOT_CACHE_DIR = '.dsh/workflows/snapshot-cache';
+const reviewSnapshotCaches = new Map();
+/** One content-addressed immutable cache per workspace, shared by concurrent reviews. */
+export function reviewSnapshotCache(cwd) {
+    const cacheDir = resolve(cwd, SNAPSHOT_CACHE_DIR);
+    let cache = reviewSnapshotCaches.get(cacheDir);
+    if (cache === undefined) {
+        cache = new SnapshotCache(cacheDir);
+        reviewSnapshotCaches.set(cacheDir, cache);
     }
-    catch (error) {
-        if (!isMissingPathError(error))
+    return cache;
+}
+/** Build/hit/join counters for the workspace immutable snapshot cache. */
+export function reviewSnapshotCacheStats(cwd) {
+    return reviewSnapshotCache(cwd).stats;
+}
+/** Drop the in-process cache registry without touching on-disk snapshots. */
+export function clearReviewSnapshotCache(cwd) {
+    if (cwd === undefined) {
+        reviewSnapshotCaches.clear();
+        return;
+    }
+    reviewSnapshotCaches.delete(resolve(cwd, SNAPSHOT_CACHE_DIR));
+}
+/**
+ * Materialize the change artifacts through the immutable content-addressed
+ * cache into a private staging directory. A cold build verifies the live
+ * artifacts before publishing; every consumer rechecks the captured digest
+ * before copying, and tampered cache entries are evicted instead of served.
+ */
+async function materializeFrozenChange(cwd, changeDir, relChange, tree, headOid, signal, staging) {
+    const cache = reviewSnapshotCache(cwd);
+    // Identity is realpath-based so linked checkout paths share one cache key.
+    const identity = await realpath(resolve(cwd)).catch(() => resolve(cwd));
+    let lastStale;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+        throwIfAborted(signal);
+        if (attempt > 0) {
+            await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+            await mkdir(staging, { recursive: true });
+        }
+        const changeDigest = await specDigest(changeDir);
+        const entries = await collectChangeCopyManifest(changeDir, signal);
+        const keyInput = {
+            repositoryIdentity: identity,
+            worktreeIdentity: identity,
+            reviewScope: `change:${relChange}`,
+            headOid,
+            verifiedInputsDigest: tree,
+            changeDigest,
+            snapshotFormatVersion: SNAPSHOT_FORMAT_VERSION,
+        };
+        const key = snapshotCacheKey(keyInput);
+        try {
+            const snapshot = await cache.create({
+                ...keyInput,
+                generation: attempt,
+                signal,
+                sources: [
+                    {
+                        files: entries
+                            .filter((entry) => entry.kind === 'file')
+                            .map((entry) => ({
+                            source: containedCopyPath(resolve(changeDir), entry.path),
+                            path: entry.path,
+                        })),
+                    },
+                ],
+                verify: async (_captured, verifySignal) => {
+                    if (verifySignal.aborted)
+                        return false;
+                    try {
+                        return (await specDigest(changeDir)) === changeDigest;
+                    }
+                    catch {
+                        return false;
+                    }
+                },
+            });
+            // A hit or joined build did not run this consumer's verifier: prove the
+            // live artifacts still match this consumer's captured digest.
+            if ((await specDigest(changeDir)) !== changeDigest) {
+                throw new SnapshotStaleError(key, {
+                    generation: attempt,
+                    headOid,
+                    verifiedInputsDigest: tree,
+                });
+            }
+            throwIfAborted(signal);
+            await cache.materializeWritable(snapshot, staging);
+            throwIfAborted(signal);
+            const expectedFiles = new Map(entries.filter((entry) => entry.kind === 'file').map((entry) => [entry.path, entry]));
+            if (snapshot.manifest.files.length !== expectedFiles.size ||
+                snapshot.manifest.files.some((file) => !expectedFiles.has(file.path))) {
+                throw new SnapshotIntegrityError('the cached change snapshot does not match the captured input paths');
+            }
+            let bytesCopied = 0;
+            for (const file of snapshot.manifest.files) {
+                const captured = expectedFiles.get(file.path);
+                await chmod(containedCopyPath(staging, file.path), captured?.mode ?? 0o644);
+                bytesCopied += captured?.size ?? file.size;
+            }
+            for (const entry of entries) {
+                if (entry.kind !== 'directory')
+                    continue;
+                const target = containedCopyPath(staging, entry.path);
+                await mkdir(target, { recursive: true });
+                if (process.platform !== 'win32')
+                    await chmod(target, entry.mode);
+            }
+            return {
+                totals: {
+                    filesCopied: snapshot.manifest.files.length,
+                    directoriesCreated: entries.filter((entry) => entry.kind === 'directory').length,
+                    bytesCopied,
+                },
+                changeDigest,
+                cacheKey: key,
+            };
+        }
+        catch (error) {
+            if (signal.aborted)
+                throw signal.reason ?? error;
+            if (error instanceof SnapshotIntegrityError) {
+                // Never serve a tampered cache entry: evict it so the next preparation
+                // rebuilds from verified live inputs.
+                await cache.evict(key).catch(() => undefined);
+                throw error;
+            }
+            if (error instanceof SnapshotStaleError && attempt === 0) {
+                lastStale = error;
+                continue;
+            }
             throw error;
-        return false;
+        }
     }
+    throw lastStale ?? new Error('the frozen change artifacts could not be captured');
+}
+function recordSnapshotCopy(totals, durationMs) {
+    snapshotCopyCounters.filesCopied += totals.filesCopied;
+    snapshotCopyCounters.directoriesCreated += totals.directoriesCreated;
+    snapshotCopyCounters.bytesCopied += totals.bytesCopied;
+    snapshotCopyCounters.copies += 1;
+    snapshotCopyCounters.lastFilesCopied = totals.filesCopied;
+    snapshotCopyCounters.lastDirectoriesCreated = totals.directoriesCreated;
+    snapshotCopyCounters.lastBytesCopied = totals.bytesCopied;
+    snapshotCopyCounters.lastDurationMs = durationMs;
 }
 /**
  * Build the disposable review snapshot from the exact review input set. The
@@ -928,14 +1515,27 @@ export async function createReviewSnapshot(cwd, change, key, runGit, signal, aft
     if (!(await ensureScratchIgnored(root, cwd, runGit, signal))) {
         return unavailable('scratch-ignore');
     }
-    try {
-        if ((await runGit(['ls-files', '-u'], root, signal)).toString('utf8').trim() !== '') {
-            return unavailable('unmerged-index');
+    let indexProvesNoUnmerged = false;
+    const sharedIndex = worktreeIndexFor(root, runGit);
+    if (sharedIndex.completeness && sharedIndex.headOid !== undefined) {
+        try {
+            await sharedIndex.refresh({ signal });
+            indexProvesNoUnmerged = sharedIndex.completeness && sharedIndex.headOid !== undefined;
+        }
+        catch (error) {
+            throwIfAborted(signal, error);
         }
     }
-    catch (error) {
-        throwIfAborted(signal, error);
-        return unavailable('unmerged-index');
+    if (!indexProvesNoUnmerged) {
+        try {
+            if ((await runGit(['ls-files', '-u'], root, signal)).toString('utf8').trim() !== '') {
+                return unavailable('unmerged-index');
+            }
+        }
+        catch (error) {
+            throwIfAborted(signal, error);
+            return unavailable('unmerged-index');
+        }
     }
     const worktree = resolve(cwd, SNAPSHOT_DIR, name);
     const scratch = resolve(cwd, SCRATCH_DIR, `${name}.index`);
@@ -1010,16 +1610,29 @@ export async function createReviewSnapshot(cwd, change, key, runGit, signal, aft
             stage = 'artifact-copy';
             const frozenChange = resolve(worktree, relChange);
             await mkdir(dirname(frozenChange), { recursive: true });
-            await cp(change.dir, frozenChange, {
-                recursive: true,
-                force: true,
-                dereference: true,
-                filter: (source) => changeCopyFilter(change.dir, source),
-            });
+            const copyStarted = Date.now();
+            // Copy into a staging sibling and publish with one atomic rename.
+            const staging = await mkdtemp(join(dirname(frozenChange), '.dsh-copy-'));
+            let artifact;
+            try {
+                artifact = await materializeFrozenChange(cwd, change.dir, relChange, tree, parent ?? 'unborn', signal, staging);
+                throwIfAborted(signal);
+                await rename(staging, frozenChange);
+                recordSnapshotCopy(artifact.totals, Date.now() - copyStarted);
+            }
+            finally {
+                await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+            }
             if (afterCopy !== undefined)
                 await afterCopy();
             stage = 'digest';
             const frozenSpec = await specDigest(frozenChange);
+            if (frozenSpec !== artifact.changeDigest) {
+                await reviewSnapshotCache(cwd)
+                    .evict(artifact.cacheKey)
+                    .catch(() => undefined);
+                throw new Error('the frozen change artifacts do not match the captured digest');
+            }
             throwIfAborted(signal);
             return {
                 tree,

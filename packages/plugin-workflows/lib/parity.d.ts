@@ -132,7 +132,7 @@ interface PortableApproval {
  * invalid optional worktreeDigest can never approve a completion or archive.
  */
 export declare function strictPortableApprovalError(record: Record<string, unknown>): string | undefined;
-export declare function readPortableApproval(workspace: string, change: string, taskId: string): PortableApproval | undefined;
+export declare function readPortableApproval(workspace: string, change: string, taskId: string, changeDirectory?: string): PortableApproval | undefined;
 /** The marker's reviewer binding, its archive-gate settings, or its error. */
 export interface ReviewApprovalBinding {
     /** Every provider whose task-review verdicts this marker accepts. */
@@ -210,7 +210,7 @@ export interface PortableTaskReview {
  * declared. The completion coverage and the review row share this one
  * definition, so the row can never disagree with the gate.
  */
-export declare function portableTaskReview(workspace: string, change: string, task: TaskLine, rule: string, reviewer: ReviewApprovalBinding | undefined): PortableTaskReview;
+export declare function portableTaskReview(workspace: string, change: string, task: TaskLine, rule: string, reviewer: ReviewApprovalBinding | undefined, changeDirectory?: string): PortableTaskReview;
 /**
  * The portable completion/archive coverage: every checked task needs a portable
  * PASS for the given task-scoped rule (default the shipped `task-review`) and

@@ -4264,14 +4264,41 @@ window.__ModuleLoader__.load({
       const { row, t } = props;
       const updated = relativeLabel(row.modified, props.now);
       const purpose = row.why ?? row.summary;
+      const progress = changeProgress(row);
+      const units = reviewUnits(row.review, void 0, t, props.now).map(
+        (unit) => unit.action === void 0 ? unit : { label: unit.label, dot: unit.dot }
+      );
+      const head = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-card-head", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-card-title", children: row.name }),
+        updated === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-card-count", children: `${t("change.updated")} ${updated}` })
+      ] });
+      const purposeNode = summaryText(purpose) === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        "span",
+        {
+          className: "dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two",
+          title: purpose ?? void 0,
+          children: purpose
+        }
+      );
+      const facts = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-phase", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-dot", "data-phase": "archived", "aria-hidden": "true" }),
+          t("phase.archived")
+        ] }),
+        units.map((unit, index) => reviewUnit(unit, `${unit.label}-${String(index)}`))
+      ] });
+      const nav = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-nav", children: [
+        changeNav({ row, t, onOpenArtifact: props.onOpenArtifact }),
+        row.commit === void 0 || row.commit === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-card-tail", children: CommitFactView({ commit: row.commit }) })
+      ] });
       return (
         // biome-ignore lint/a11y/useSemanticElements: the card's own buttons cannot nest inside a <button>; the row keeps Enter/Space.
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           "div",
           {
             role: "button",
             tabIndex: 0,
-            className: "dsh-openspec-change-row dsh-openspec-change-row-progress dsh-openspec-card-archived",
+            className: `dsh-openspec-change-row dsh-openspec-change-row-progress dsh-openspec-card-archived${progress === null ? "" : " dsh-openspec-change-row-review"}`,
             onClick: () => props.onOpen(row.name),
             onKeyDown: (event) => {
               if (event.target !== event.currentTarget) return;
@@ -4279,7 +4306,7 @@ window.__ModuleLoader__.load({
               event.preventDefault();
               props.onOpen(row.name);
             },
-            children: [
+            children: progress === null ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
               /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-gutter", children: [
                 /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-percent", children: row.totalTasks > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
                   String(row.completedTasks),
@@ -4288,28 +4315,61 @@ window.__ModuleLoader__.load({
                 /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-gutter-label", children: t("change.tasks") })
               ] }),
               /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-body", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-card-head", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-card-title", children: row.name }),
-                  updated === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-card-count", children: `${t("change.updated")} ${updated}` })
-                ] }),
-                summaryText(purpose) === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                head,
+                purposeNode,
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-facts", children: facts }),
+                nav
+              ] })
+            ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-percent-cell", children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                "span",
+                {
+                  className: "dsh-openspec-change-percent",
+                  title: `${String(progress.implemented)}/${String(progress.total)} ${t("change.implemented")} \xB7 ${String(progress.reviewed)}/${String(progress.total)} ${t("change.reviewed")}`,
+                  children: [
+                    String(progress.percent),
+                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-percent-unit", children: "%" })
+                  ]
+                }
+              ) }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-gutter-line dsh-openspec-change-gutter-facts", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
                   "span",
                   {
-                    className: "dsh-openspec-purpose dsh-openspec-purpose-clamp dsh-openspec-purpose-two",
-                    title: purpose ?? void 0,
-                    children: purpose
+                    className: "dsh-openspec-change-state",
+                    "data-state": progress.implemented === progress.total ? "done" : "active"
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-facts", children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-phase", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-dot", "data-phase": "archived", "aria-hidden": "true" }),
-                  t("phase.archived")
-                ] }) }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-nav", children: [
-                  changeNav({ row, t, onOpenArtifact: props.onOpenArtifact }),
-                  row.commit === void 0 || row.commit === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-card-tail", children: CommitFactView({ commit: row.commit }) })
-                ] })
-              ] })
-            ]
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("b", { children: `${String(progress.implemented)}/${String(progress.total)}` }),
+                " ",
+                t("change.implemented")
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+                "span",
+                {
+                  className: "dsh-openspec-change-gutter-line dsh-openspec-change-gutter-nav",
+                  title: progress.missing.length === 0 ? void 0 : `${t("review.missingTooltip")} ${progress.missing.join(", ")}`,
+                  children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                      "span",
+                      {
+                        className: "dsh-openspec-change-state",
+                        "data-state": progress.reviewed === progress.total ? "done" : "active"
+                      }
+                    ),
+                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("b", { children: `${String(progress.reviewed)}/${String(progress.total)}` }),
+                    " ",
+                    t("change.reviewed")
+                  ]
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-card-top", children: [
+                head,
+                purposeNode
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-facts dsh-openspec-change-facts-cell", children: facts }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-nav-cell", children: nav })
+            ] })
           }
         )
       );

@@ -22,6 +22,13 @@ export interface AdoptionInput {
   readonly auth: HostAuth
   readonly questions?: HumanQuestionService
   readonly now?: number
+  /** Optional off-thread verification (the host passes its heavy-worker task). */
+  readonly verify?: (
+    workspace: string,
+    change: string,
+  ) => Promise<
+    { readonly ok: true; readonly digest: string } | { readonly ok: false; readonly reason: string }
+  >
 }
 
 export type AdoptionResult =
@@ -177,7 +184,8 @@ export async function verifyAdoptionEvidence(
  * and the current PASS record verify and the user answers yes.
  */
 export async function adoptChange(input: AdoptionInput): Promise<AdoptionResult> {
-  const verified = await verifyAdoptionEvidence(input.workspace, input.change)
+  const verify = input.verify ?? verifyAdoptionEvidence
+  const verified = await verify(input.workspace, input.change)
   if (!verified.ok) return verified
   if (input.questions === undefined) {
     return {
@@ -198,7 +206,7 @@ export async function adoptChange(input: AdoptionInput): Promise<AdoptionResult>
   }
   // The workspace may have changed while the question was open; only re-verified
   // evidence with the same digest may be signed.
-  const reconfirmed = await verifyAdoptionEvidence(input.workspace, input.change)
+  const reconfirmed = await verify(input.workspace, input.change)
   if (!reconfirmed.ok) {
     return {
       ok: false,
