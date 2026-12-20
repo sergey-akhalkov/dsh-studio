@@ -3837,7 +3837,7 @@ function latestCheckpointPlan(agent, settledTurn, workspace, epoch, exactTurn = 
                 : { bottleneckAction: input.bottleneck.action, bottleneckId: input.bottleneck.id }),
             ...(decisions.length === 0 ? {} : { decisions }),
             ...(decisionKeys.length === 0 ? {} : { decisionKeys }),
-            ...(receipt !== undefined && receipt.legacy ? { legacy: true } : {}),
+            ...(receipt?.legacy ? { legacy: true } : {}),
             recordedAt: last.time,
         };
     }

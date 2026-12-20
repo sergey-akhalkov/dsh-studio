@@ -263,7 +263,7 @@ export interface RuntimeDeps {
     readonly agent: Agent
     readonly proposal: Record<string, unknown>
     readonly goal: GoalView
-  }) => Promise<BlockerCheck> | BlockerCheck
+  }) => Promise<BlockerCheck | undefined> | BlockerCheck | undefined
   readonly now?: () => number
   readonly random?: () => number
   readonly nextId?: () => string
@@ -1178,7 +1178,11 @@ export class GoalControllerRuntime {
       const parsed = parseBlockerProposal(event.raw)
       if (parsed.ok) {
         try {
-          blockerCheck = await this.deps.blockerCheck({ agent, proposal: parsed.proposal, goal })
+          blockerCheck = await this.deps.blockerCheck({
+            agent,
+            proposal: parsed.proposal,
+            goal,
+          })
         } catch (error) {
           blockerCheck = {
             ok: false,
@@ -2350,11 +2354,9 @@ export function apply(ctx: Context, config?: Config): void {
         | { verify?: (value: unknown) => Promise<BlockerCheck> | BlockerCheck }
         | undefined
       if (checker?.verify === undefined) {
-        return {
-          ok: false,
-          reason:
-            'no independent blocker verifier is available; continue diagnosis and authorized work instead of waiting for the owner',
-        }
+        // The optional independent check is not mounted: structural proposal
+        // validation still applies without refusing every owner-only dependency.
+        return undefined
       }
       return checker.verify(input)
     },

@@ -1466,7 +1466,7 @@ export class ContinuousExecutionManager {
                         .map((unit) => unit.change)
                         .filter((change) => change !== undefined)),
                 ];
-                if (changeLeadCapability !== undefined && changeLeadCapability.managed) {
+                if (changeLeadCapability?.managed) {
                     for (const change of changeNames) {
                         await this.assignChangeLead(caller.workspace, {
                             rootSessionId: caller.sessionId,

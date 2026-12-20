@@ -1221,6 +1221,59 @@ describe('technical round ceiling', () => {
   })
 })
 
+describe('upgrade from legacy goal state', () => {
+  it('reconstructs active, blocked, paused, edited and completed goals without legacy holds', () => {
+    const active = decide({
+      goal: goal({ phase: 'active', revision: 2 }),
+      event: { kind: 'startup' },
+      options: options(T0),
+    })
+    expect(active.record?.state).toBe('RUNNING')
+    expect(active.startAttempt).toBe(true)
+
+    const legacyBlocked = decide({
+      goal: goal({
+        phase: 'blocked',
+        revision: 3,
+        blockedReason: { code: 'continuity-stopped', message: 'legacy hold' },
+      }),
+      event: { kind: 'startup' },
+      options: options(T0 + 1),
+    })
+    expect(legacyBlocked.record?.state).toBe('READY')
+    expect(legacyBlocked.goalAction).toEqual({ kind: 'resume' })
+    expect(legacyBlocked.startAttempt).toBe(false)
+
+    const paused = decide({
+      goal: goal({ phase: 'paused', revision: 2 }),
+      event: { kind: 'startup' },
+      options: options(T0 + 2),
+    })
+    expect(paused.record?.state).toBe('PAUSED')
+    expect(paused.startAttempt).toBe(false)
+
+    const completed = decide({
+      goal: goal({ phase: 'complete', revision: 4 }),
+      event: { kind: 'startup' },
+      options: options(T0 + 3),
+    })
+    expect(completed.record?.state).toBe('COMPLETED')
+    expect(completed.startAttempt).toBe(false)
+
+    const edited = decide({
+      goal: goal({ revision: 2, objective: 'Edited objective' }),
+      previous: start(),
+      event: { kind: 'goal-changed', operation: 'edit' },
+      options: options(T0 + 4),
+    })
+    expect(edited.record?.revision).toBe(2)
+    expect(edited.record?.objective).toBe('Edited objective')
+    expect(edited.record?.verification).toBeUndefined()
+    expect(edited.startAttempt).toBe(true)
+    expect(invariantViolations(paused.record as ExecutionRecord, T0 + 2)).toEqual([])
+  })
+})
+
 describe('read-only status projection', () => {
   it('projects all six states onto phases, next attempt, and required owner action without mutation', () => {
     const initial = createRecord('session-1', goal(), T0)

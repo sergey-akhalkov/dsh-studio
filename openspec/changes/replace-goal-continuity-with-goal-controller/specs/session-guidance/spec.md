@@ -4,7 +4,7 @@
 
 ### Requirement: Goal blocker and completion evidence
 
-The always-on working contract SHALL state that a blocker proposal requires evidence that every remaining path depends on one concrete action only the owner can perform. Eligible actions are payment or top-up, login or MFA, physical access, owner-held data or consent beyond an existing grant. Difficulty, uncertainty, technical choices, remaining work, failed checks, context loss, provider availability and internal limits MUST NOT establish a blocker. The contract SHALL require the agent to identify the action, its necessity, alternatives checked and dependent work. A `complete` proposal SHALL provide current structured evidence for every requirement of the accepted objective through `goal_controller_propose_completion`: workspace-relative non-empty `file` artifacts (optional sha256 digest) or Workflows `PASS` records under `.dsh/workflows/records/`; non-mechanical assessment requires the optional `goalControllerVerifier` service. Only the Goal Controller MAY validate a blocker or establish completion.
+The always-on working contract SHALL state that a blocker proposal requires evidence that every remaining path depends on one concrete action only the owner can perform. Eligible actions are payment or top-up, login or MFA, physical access, owner-held data or consent beyond an existing grant. Difficulty, uncertainty, technical choices, remaining work, failed checks, context loss, provider availability and internal limits MUST NOT establish a blocker. The contract SHALL require the agent to identify the action, its necessity, alternatives checked and dependent work. A `complete` proposal SHALL provide current evidence for every requirement of the accepted objective. Only the Goal Controller MAY validate a blocker or establish completion.
 
 #### Scenario: Premature blocker
 
@@ -14,7 +14,7 @@ The always-on working contract SHALL state that a blocker proposal requires evid
 #### Scenario: Completion audit
 
 - **WHEN** the agent considers proposing `complete`
-- **THEN** the contract requires current evidence for each accepted requirement, submission through `goal_controller_propose_completion` for controller verification and continued work on any returned gaps
+- **THEN** the contract requires current evidence for each accepted requirement, submission for controller verification and continued work on any returned gaps
 
 #### Scenario: Authorized means
 

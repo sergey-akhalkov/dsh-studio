@@ -4194,7 +4194,7 @@ export function apply(
         { workspace },
       )
       return { runs: result.runs as unknown as WorkflowRun[], complete: true }
-    } catch (error) {
+    } catch {
       const listing = await listAuthenticatedRunsReporting(workspace, auth, {
         ...(stopped === undefined ? {} : { stopped }),
       })

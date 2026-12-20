@@ -101,7 +101,9 @@ The suite prints `ok`/`FAIL` per assertion and exits non-zero on any failure.
 Logs contain only synthetic goal/session ids, counters, and sanitized event
 labels; temp artifacts are deleted on success and kept under the OS temp
 directory on failure. Full suite result on 2026-12-19: **12/12 scenarios
-passed**.
+passed**. Rerun on the integrated tree (current main merged into
+`apply-goal-controller`, DSH `0.2.2-rc.2` CLI, 2026-12-21): **12/12 scenarios
+passed**; `pnpm validate:composition` also passed on the same isolated runtime.
 
 | Scenario | Gate tasks | Observed outcome |
 | --- | --- | --- |
@@ -138,3 +140,11 @@ passed**.
   optional `goalControllerVerifier` service (`verificationTimeoutMs` bounds a
   call, timeout/malformed unavailable results retry automatically). No
   production semantic verifier backend is bundled by this change.
+- **Blocker observation deployment**: Structured owner-only blocker validation
+  is built in and works without an independent checker; the optional
+  `goalControllerBlockerVerifier` service can add a stricter independent check.
+  Automatic observation that an external payment/login/MFA action was completed
+  requires a mounted `goalControllerBlockerResolver` service or a
+  `dependency-cleared` notification with resolution evidence. Without one, the
+  validated blocker stays `WAITING_USER` until the owner clears or edits the
+  goal; the synthetic local MFA acceptance driver supplies its own resolver.

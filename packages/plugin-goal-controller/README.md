@@ -64,6 +64,12 @@ workspace-relative non-empty `file` artifacts (optional sha256 `digest`) and
 `workflow` records under `.dsh/workflows/records/` with verdict `PASS`.
 Checkpoint self-claims, stale revisions, failed artifacts, and malformed,
 unavailable, quota-exhausted, or timed-out verification never complete a goal.
+The optional `goalControllerBlockerVerifier` service adds an independent check
+to structured owner-only blocker proposals; without it the built-in structural
+validator still applies. The optional `goalControllerBlockerResolver` service
+reports observed dependency resolution, and `goalController.notify(...,
+{ kind: 'dependency-cleared', blockerResolved: true, evidence: [...] })` can
+report resolution from another plugin.
 The isolated real-Host acceptance suite is
 `scripts/goal-controller-acceptance.ts`; results are recorded in the change's
 `feasibility.md`. Its owner-only login/MFA scenario is synthetic/local per the

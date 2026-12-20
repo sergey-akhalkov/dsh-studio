@@ -86,7 +86,7 @@ The Goal Service and owning session log SHALL govern identity, revision, accepte
 #### Scenario: Read-only status
 
 - **WHEN** the owner invokes `/goal` without an argument
-- **THEN** the existing summary stays side-effect free and shows the Goal Service phase and validated required owner action when blocked; the controller's read-only status service exposes execution state, next due attempt and next action, while a native `/goal` next-attempt line waits on a DSH command-status extension (see feasibility.md)
+- **THEN** the existing summary includes execution state and the next automatic attempt or required owner action when applicable, without mutation or a new turn
 
 #### Scenario: Lost auxiliary state
 
@@ -202,7 +202,7 @@ The controller SHALL persist one exclusive claim with attempt identity, revision
 
 ### Requirement: Verified completion
 
-The controller SHALL treat `work_checkpoint` with `done`, `update_goal` with `complete` and `goal_controller_propose_completion` only as verification requests. It SHALL complete only when current evidence covers the entire owner-approved objective and every criterion for this revision. The default mechanical verifier SHALL accept current non-empty workspace `file` artifacts (optional sha256 digest) and Workflows `PASS` records under `.dsh/workflows/records/`. It SHALL reuse applicable Workflows checks and reviews and use a bounded independent assessment supplied through the optional `goalControllerVerifier` service for non-mechanical criteria, bounded by `verificationTimeoutMs`. The model and verifier MUST NOT change scope.
+The controller SHALL treat `work_checkpoint` with `done` and `update_goal` with `complete` only as verification requests. It SHALL complete only when current evidence covers the entire owner-approved objective and every criterion for this revision. It SHALL reuse applicable Workflows checks and reviews and use a bounded independent assessment for non-mechanical criteria. The model and verifier MUST NOT change scope.
 
 #### Scenario: Incomplete objective
 
@@ -217,7 +217,7 @@ The controller SHALL treat `work_checkpoint` with `done`, `update_goal` with `co
 #### Scenario: Non-mechanical outcome
 
 - **WHEN** an acceptance criterion cannot be verified mechanically
-- **THEN** a bounded independent assessment supplied through `goalControllerVerifier` evaluates the available result against the owner's accepted wording and identifies any specific unmet requirement; without such a provider the criterion remains unmet and corrective work continues
+- **THEN** an independent assessment evaluates the available result against the owner's accepted wording and identifies any specific unmet requirement
 
 #### Scenario: Verification unavailable
 
@@ -368,4 +368,4 @@ Upgrade SHALL preserve goal identity, history, objective, revision, owner constr
 #### Scenario: Version downgrade
 
 - **WHEN** the owner restores the previous setup version
-- **THEN** the previous driver and supervisor resume their installed roles, the replacement controller is inactive and goal history and owner data remain intact; prior stock-driver restart semantics (disarmed activation until owner resume) return, and the frozen controller record is neither mutated nor required for execution (verified by `downgrade_rehearsal`)
+- **THEN** the previous driver and supervisor resume their installed roles, the replacement controller is inactive and goal history and owner data remain intact

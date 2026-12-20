@@ -901,7 +901,11 @@ export class GoalControllerRuntime {
             const parsed = parseBlockerProposal(event.raw);
             if (parsed.ok) {
                 try {
-                    blockerCheck = await this.deps.blockerCheck({ agent, proposal: parsed.proposal, goal });
+                    blockerCheck = await this.deps.blockerCheck({
+                        agent,
+                        proposal: parsed.proposal,
+                        goal,
+                    });
                 }
                 catch (error) {
                     blockerCheck = {
@@ -1968,10 +1972,9 @@ export function apply(ctx, config) {
         blockerCheck: (input) => {
             const checker = ctx.get('goalControllerBlockerVerifier');
             if (checker?.verify === undefined) {
-                return {
-                    ok: false,
-                    reason: 'no independent blocker verifier is available; continue diagnosis and authorized work instead of waiting for the owner',
-                };
+                // The optional independent check is not mounted: structural proposal
+                // validation still applies without refusing every owner-only dependency.
+                return undefined;
             }
             return checker.verify(input);
         },

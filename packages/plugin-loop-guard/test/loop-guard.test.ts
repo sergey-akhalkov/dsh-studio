@@ -64,6 +64,10 @@ interface HarnessOptions {
   readonly subagent?: boolean
   readonly throwOnLookup?: boolean
   readonly onClose?: () => void
+  readonly goalController?: {
+    status(sessionId: string): { state?: string }
+    notify(sessionId: string, event: Record<string, unknown>): Promise<void>
+  }
 }
 
 interface Harness {
@@ -285,6 +289,9 @@ function createHarness(
       return agents.get(id)
     },
   } as unknown as AgentRegistry)
+  if (options.goalController !== undefined) {
+    ctx.provide('goalController', options.goalController)
+  }
   apply(ctx, resolved)
 
   let currentTurn: number | null = null
@@ -669,6 +676,55 @@ describe('loop guard stream', () => {
 })
 
 describe('loop guard step-end reset', () => {
+  it('routes a controlled goal reset to the Goal Controller without a competing follow-up', async () => {
+    const notifications: Array<{ sessionId: string; event: Record<string, unknown> }> = []
+    const harness = createHarness(
+      { maxInterventionsPerTurn: 1, maxResetsPerSession: 1 },
+      {
+        realSession: true,
+        goalController: {
+          status: () => ({ state: 'RUNNING' }),
+          notify: async (sessionId, event) => {
+            notifications.push({ sessionId, event })
+          },
+        },
+      },
+    )
+    await runStep(harness, 1, 1, repeatedReasoning(), false)
+    await runStep(harness, 1, 2, repeatedReasoning(), false)
+    await flushMicrotasks()
+    expect(harness.agent.cancels).toHaveLength(1)
+    expect(harness.agent.followups).toHaveLength(0)
+    expect(notifications).toHaveLength(1)
+    expect(notifications[0]?.sessionId).toBe(String(harness.agent.id))
+    expect(notifications[0]?.event.kind).toBe('guard-reset')
+    expect(String(notifications[0]?.event.detail)).toContain('loop-guard reset')
+  })
+
+  it('keeps the legacy reset follow-up for non-goal, paused, and completed goals', async () => {
+    for (const state of ['absent', 'PAUSED', 'COMPLETED']) {
+      let notified = 0
+      const harness = createHarness(
+        { maxInterventionsPerTurn: 1, maxResetsPerSession: 1 },
+        {
+          realSession: true,
+          goalController: {
+            status: () => ({ state }),
+            notify: async () => {
+              notified += 1
+            },
+          },
+        },
+      )
+      await runStep(harness, 1, 1, repeatedReasoning(), false)
+      await runStep(harness, 1, 2, repeatedReasoning(), false)
+      await flushMicrotasks()
+      expect(harness.agent.cancels).toHaveLength(1)
+      expect(harness.agent.followups).toHaveLength(1)
+      expect(notified).toBe(0)
+    }
+  })
+
   it('cancels at step end, removes its notice, keeps user steering, and starts one follow-up', async () => {
     const harness = createHarness(
       { maxInterventionsPerTurn: 2, maxResetsPerSession: 1 },

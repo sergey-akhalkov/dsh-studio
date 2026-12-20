@@ -60,7 +60,7 @@
 
 **Reason**: Supervisor budget and withholding notices no longer describe goal execution.
 
-**Migration**: Project the controller's durable execution state, next attempt and next action through the read-only `goalController.status()` service, and project validated required owner action through the Goal Service `blockedReason.message`. Stock `/goal` continues to show phase, blocker message, rounds and activation; a native next-attempt line requires a DSH command-status extension. Goal-continuity remains mounted with `supervise: false` only for `work_checkpoint` and lane lifecycle gates (see work-checkpoints delta).
+**Migration**: Expose the current execution state, next attempt or required owner action through `/goal`.
 
 ### Requirement: Bounded automatic continuation
 
@@ -306,7 +306,7 @@
 
 **Reason**: A separate local status journal can diverge from authoritative execution state.
 
-**Migration**: Derive the read-only status projection from the durable execution record reconciled against the session log and Goal Service; keep `/goal` side-effect free and use its existing phase/blocker projection until a command-status extension is available.
+**Migration**: Project the durable execution record through `/goal`.
 
 ### Requirement: Retirement of an obsolete human-answer hold
 

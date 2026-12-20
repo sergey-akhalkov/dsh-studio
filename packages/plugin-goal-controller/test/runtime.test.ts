@@ -547,6 +547,29 @@ describe('GoalControllerRuntime dispatch and fencing', () => {
     expect(record.lastFailureSignature).toContain('aborted-technical')
     expect(h.agent.messages).toHaveLength(1)
   })
+
+  it('admits one automatic starter across racing worker, guard, checkpoint, timer and round-end notifications', async () => {
+    const h = createHarness()
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    await Promise.all([
+      h.runtime.notify(h.agent.id, { kind: 'worker-event', detail: 'worker completed' }),
+      h.runtime.notify(h.agent.id, { kind: 'guard-reset', detail: 'guard reset' }),
+      h.runtime.notify(h.agent.id, { kind: 'checkpoint', detail: 'checkpoint recorded' }),
+      h.fireTimers(),
+      h.endTurn(1, { kind: 'completed' }),
+    ])
+    // A duplicate round-end for the settled attempt is stale and must not start another round.
+    await h.endTurn(1, { kind: 'completed' })
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RUNNING')
+    expect(record.attempt?.round).toBe(2)
+    expect(record.attempt?.status).toBe('queued')
+    expect(h.agent.messages).toHaveLength(2)
+    expect(h.agent.messages.map((message) => message.source.round)).toEqual([1, 2])
+  })
 })
 
 describe('GoalControllerRuntime tool mediation and verification', () => {
@@ -1421,6 +1444,16 @@ describe('goal-controller helpers', () => {
         data: { message: { content: [{ type: 'text', text: 'investigated the issue' }] } },
       },
     )
+    const attempt = {
+      id: 'a1',
+      messageId: 'other',
+      goalId: 'g',
+      revision: 1,
+      round: 1,
+      claimedAt: T0,
+      leaseExpiresAt: T0 + 100,
+      status: 'queued' as const,
+    }
     const record: ExecutionRecord = {
       v: 1,
       sessionId: 'session-1',
@@ -1429,16 +1462,7 @@ describe('goal-controller helpers', () => {
       objective: 'x',
       criteria: ['x'],
       state: 'RUNNING',
-      attempt: {
-        id: 'a1',
-        messageId: 'other',
-        goalId: 'g',
-        revision: 1,
-        round: 1,
-        claimedAt: T0,
-        leaseExpiresAt: T0 + 100,
-        status: 'queued',
-      },
+      attempt,
       lastDecision: { at: T0, code: 'x', reason: 'x' },
       corrections: [],
       progress: [],
@@ -1450,7 +1474,7 @@ describe('goal-controller helpers', () => {
     expect(
       inspectAttempt(h.agent as never, {
         ...record,
-        attempt: { ...record.attempt!, messageId: 'm1' },
+        attempt: { ...attempt, messageId: 'm1' },
       })?.state,
     ).toBe('admitted')
     expect(inspectProgress(h.agent as never, 0).join(' ')).toContain('investigated the issue')

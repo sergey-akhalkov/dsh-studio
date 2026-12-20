@@ -118,7 +118,7 @@ export interface RuntimeDeps {
         readonly agent: Agent;
         readonly proposal: Record<string, unknown>;
         readonly goal: GoalView;
-    }) => Promise<BlockerCheck> | BlockerCheck;
+    }) => Promise<BlockerCheck | undefined> | BlockerCheck | undefined;
     readonly now?: () => number;
     readonly random?: () => number;
     readonly nextId?: () => string;

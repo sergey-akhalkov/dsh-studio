@@ -134,7 +134,9 @@ function runScenario(
   timeoutMs = 60000,
 ): RunOutcome {
   const args = [`--profile`, `headless`, `--patch`, `"${env.patch}"`, `start`].join(' ')
-  const command = `"${env.cli.replace(/^"|"$/g, '')}" ${args}`
+  const cli = env.cli.replace(/^"|"$/g, '')
+  // Windows cmd treats a quoted multi-word command such as the `pnpm dlx` default as one path.
+  const command = `${/[\\/]/u.test(cli) ? `"${cli}"` : cli} ${args}`
   const result = spawnSync(command, {
     shell: true,
     cwd: env.workspace,

@@ -3114,7 +3114,7 @@ export function apply(ctx, config = {}, observers) {
             const result = await heavyTasks.run('verified-history/load', { workspace, hmacKeyHex: auth.runtimeJournalKey().toString('hex') }, { workspace });
             return { runs: result.runs, complete: true };
         }
-        catch (error) {
+        catch {
             const listing = await listAuthenticatedRunsReporting(workspace, auth, {
                 ...(stopped === undefined ? {} : { stopped }),
             });

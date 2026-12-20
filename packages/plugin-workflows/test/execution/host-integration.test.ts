@@ -316,6 +316,60 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<voi
   }
 }
 
+async function seedLeadReturnHost(workspace: string) {
+  await addChange(workspace, 'add-alpha')
+  const host = fakeHost(workspace)
+  enableHost(host)
+  const service = executionOf(host)
+  const intake = await service.recordOwnerEvent({
+    eventId: `lead-${workspace.slice(-8)}`,
+    sourceKind: 'direct_owner_event',
+    rootSessionId: 'session-1',
+    originTurn: 1,
+    workspaceId: workspace,
+    repositoryId: workspace,
+    scope: { kind: 'changes', changes: ['add-alpha'] },
+  })
+  expect(intake.status).toBe('authorized')
+  if (intake.status !== 'authorized') return undefined
+  const executionId = String(intake.executionId)
+  await mutateSignedState(workspace, (state) => {
+    const executions = state.executions as Record<
+      string,
+      { state: string; lanes: Array<Record<string, unknown>> }
+    >
+    const summary = executions[executionId]
+    if (summary === undefined) return
+    summary.state = 'running'
+    const lane = summary.lanes[0]
+    if (lane !== undefined) {
+      lane.state = 'running'
+      lane.worktree = workspace
+      state.assignments = {
+        'assignment-a': {
+          assignmentId: 'assignment-a',
+          executionId,
+          laneId: lane.id,
+          kind: 'activation',
+          attemptState: 'exited',
+          parentSessionId: 'session-1',
+          childId: 'child-a',
+          runId: 'run-a',
+          root: workspace,
+          fingerprint: lane.fingerprint,
+          tag: `lane-tag: ${String(lane.id)}`,
+          generation: 1,
+          startedAt: 1,
+          confirmedAt: 2,
+          endedAt: 3,
+        },
+      }
+    }
+  })
+  await host.emit('agent/created', { agent: host.agent })
+  return { host, service, executionId }
+}
+
 describe('continuous execution Host integration', () => {
   it('wires the managed completion guard into goal completion without task-review', async () => {
     const workspace = await tempWorkspace()
@@ -1449,61 +1503,8 @@ describe('continuous execution Host integration', () => {
   })
 
   it('routes worker completion to one lead return through idle, busy, stop and restart checks', async () => {
-    async function seededHost(workspace: string) {
-      await addChange(workspace, 'add-alpha')
-      const host = fakeHost(workspace)
-      enableHost(host)
-      const service = executionOf(host)
-      const intake = await service.recordOwnerEvent({
-        eventId: `lead-${workspace.slice(-8)}`,
-        sourceKind: 'direct_owner_event',
-        rootSessionId: 'session-1',
-        originTurn: 1,
-        workspaceId: workspace,
-        repositoryId: workspace,
-        scope: { kind: 'changes', changes: ['add-alpha'] },
-      })
-      expect(intake.status).toBe('authorized')
-      if (intake.status !== 'authorized') return undefined
-      const executionId = String(intake.executionId)
-      await mutateSignedState(workspace, (state) => {
-        const executions = state.executions as Record<
-          string,
-          { state: string; lanes: Array<Record<string, unknown>> }
-        >
-        const summary = executions[executionId]
-        if (summary === undefined) return
-        summary.state = 'running'
-        const lane = summary.lanes[0]
-        if (lane !== undefined) {
-          lane.state = 'running'
-          lane.worktree = workspace
-          state.assignments = {
-            'assignment-a': {
-              assignmentId: 'assignment-a',
-              executionId,
-              laneId: lane.id,
-              kind: 'activation',
-              attemptState: 'exited',
-              parentSessionId: 'session-1',
-              childId: 'child-a',
-              runId: 'run-a',
-              root: workspace,
-              fingerprint: lane.fingerprint,
-              tag: `lane-tag: ${String(lane.id)}`,
-              generation: 1,
-              startedAt: 1,
-              confirmedAt: 2,
-              endedAt: 3,
-            },
-          }
-        }
-      })
-      await host.emit('agent/created', { agent: host.agent })
-      return { host, service, executionId }
-    }
     const idleWorkspace = await tempWorkspace()
-    const idle = await seededHost(idleWorkspace)
+    const idle = await seedLeadReturnHost(idleWorkspace)
     expect(idle).toBeDefined()
     if (idle !== undefined) {
       await idle.host.emitAgent('subagent/end', {
@@ -1523,7 +1524,7 @@ describe('continuous execution Host integration', () => {
     }
 
     const busyWorkspace = await tempWorkspace()
-    const busy = await seededHost(busyWorkspace)
+    const busy = await seedLeadReturnHost(busyWorkspace)
     expect(busy).toBeDefined()
     if (busy !== undefined) {
       busy.host.setAgentStatus('running')
@@ -1545,7 +1546,7 @@ describe('continuous execution Host integration', () => {
     }
 
     const restartWorkspace = await tempWorkspace()
-    const beforeRestart = await seededHost(restartWorkspace)
+    const beforeRestart = await seedLeadReturnHost(restartWorkspace)
     expect(beforeRestart).toBeDefined()
     if (beforeRestart !== undefined) {
       beforeRestart.host.setAgentStatus('running')
@@ -1567,7 +1568,7 @@ describe('continuous execution Host integration', () => {
     }
 
     const stoppedWorkspace = await tempWorkspace()
-    const stopped = await seededHost(stoppedWorkspace)
+    const stopped = await seedLeadReturnHost(stoppedWorkspace)
     expect(stopped).toBeDefined()
     if (stopped !== undefined) {
       const stopResult = await stopped.service.stop(
@@ -1577,6 +1578,59 @@ describe('continuous execution Host integration', () => {
       expect(stopResult.ok).toBe(true)
       await stopped.service.deliverLeadReturns(stoppedWorkspace)
       expect(stopped.host.steered).toHaveLength(0)
+    }
+  })
+
+  it('routes live worker completion through the Goal Controller instead of a competing lead steer', async () => {
+    const workspace = await tempWorkspace()
+    const seeded = await seedLeadReturnHost(workspace)
+    expect(seeded).toBeDefined()
+    if (seeded === undefined) return
+    const notifications: Array<{ sessionId: string; event: Record<string, unknown> }> = []
+    seeded.host.provided.set('goalController', {
+      status: () => ({ state: 'RUNNING' }),
+      notify: async (sessionId: string, event: Record<string, unknown>) => {
+        notifications.push({ sessionId, event })
+      },
+    })
+    await seeded.host.emitAgent('subagent/end', {
+      id: 'child-a',
+      runId: 'run-a',
+      parentSessionId: 'session-1',
+      provider: 'spawn',
+      stopReason: 'completed',
+    })
+    await seeded.service.deliverLeadReturns(workspace)
+    expect(seeded.host.steered).toHaveLength(0)
+    expect(notifications).toHaveLength(1)
+    expect(notifications[0]?.sessionId).toBe('session-1')
+    expect(notifications[0]?.event.kind).toBe('worker-event')
+    expect(String(notifications[0]?.event.detail)).toContain('completed worker')
+  })
+
+  it('suppresses live worker lead returns while the controlled goal is paused or complete', async () => {
+    for (const state of ['PAUSED', 'COMPLETED']) {
+      const workspace = await tempWorkspace()
+      const seeded = await seedLeadReturnHost(workspace)
+      expect(seeded).toBeDefined()
+      if (seeded === undefined) continue
+      let notified = 0
+      seeded.host.provided.set('goalController', {
+        status: () => ({ state }),
+        notify: async () => {
+          notified += 1
+        },
+      })
+      await seeded.host.emitAgent('subagent/end', {
+        id: 'child-a',
+        runId: 'run-a',
+        parentSessionId: 'session-1',
+        provider: 'spawn',
+        stopReason: 'completed',
+      })
+      await seeded.service.deliverLeadReturns(workspace)
+      expect(seeded.host.steered).toHaveLength(0)
+      expect(notified).toBe(0)
     }
   })
 

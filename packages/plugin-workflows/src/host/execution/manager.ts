@@ -2009,7 +2009,7 @@ export class ContinuousExecutionManager implements ExecutionService {
               .filter((change): change is string => change !== undefined),
           ),
         ]
-        if (changeLeadCapability !== undefined && changeLeadCapability.managed) {
+        if (changeLeadCapability?.managed) {
           for (const change of changeNames) {
             await this.assignChangeLead(caller.workspace, {
               rootSessionId: caller.sessionId,
