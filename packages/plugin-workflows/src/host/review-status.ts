@@ -19,6 +19,7 @@ import {
   reviewDigest,
   reviewedRevisionError,
   scopedCurrentWorktreeDigest,
+  specDigest,
   workspaceFilePresence,
 } from './evidence.js'
 import { isInside } from './fs-change.js'
@@ -693,6 +694,7 @@ async function readIntegrationState(
   currentDigest: string | undefined,
   evidence: RecordEvidence,
   runGit: GitRunner,
+  archived = false,
 ): Promise<ReviewUnitState | null | undefined> {
   const context = { workspace, values: { name: change } }
   const rule = resolveEvidenceText(evidence.rule, context)
@@ -728,8 +730,10 @@ async function readIntegrationState(
   if (raw.scope !== 'whole') return undefined
   if (canonicalTimestamp(raw.time) === undefined) return undefined
   if (raw.reviewer !== undefined && nonEmpty(raw.reviewer) === undefined) return undefined
-  let current = false
-  if (raw.verdict === 'PASS' && rule.text === 'integration-review') {
+  let current = archived
+  if (archived) {
+    // An archived change is frozen history: its last recorded verdict is final.
+  } else if (raw.verdict === 'PASS' && rule.text === 'integration-review') {
     // The archive gate and managed merge share this decision: reviewer binding,
     // scoped or full digest, a verified clean base update, and any outstanding
     // review-required conflict resolution.
@@ -804,6 +808,7 @@ function taskCoverage(
   change: string,
   markdown: string,
   binding: ReviewApprovalBinding | undefined,
+  changeDirectory?: string,
 ): NonNullable<ChangeReviewSummary['tasks']> {
   const rule = binding?.taskRule ?? 'task-review'
   const tasks: TaskLine[] = checkedTaskLines(markdown)
@@ -815,7 +820,7 @@ function taskCoverage(
     checked += 1
     const match =
       binding?.invalid === undefined
-        ? portableTaskReview(workspace, change, task, rule, binding)
+        ? portableTaskReview(workspace, change, task, rule, binding, changeDirectory)
         : { mismatch: [binding.invalid] }
     if (match.mismatch.length === 0) {
       passed += 1
@@ -850,6 +855,8 @@ export interface ReviewSummaryOptions {
   readonly integration?: RecordEvidence
   /** Test seam for the reviewed-input tree digest; production uses the host. */
   readonly runGit?: GitRunner
+  /** Read the archived change directory instead of an active one. */
+  readonly archived?: boolean
 }
 
 /**
@@ -881,13 +888,17 @@ export async function reviewSummary(
   digestOf: (workspace: string, change: string) => Promise<string | undefined> = currentSpecDigest,
   options: ReviewSummaryOptions = {},
 ): Promise<ChangeReviewSummary | undefined> {
-  if (!CHANGE_NAME.test(change)) return undefined
+  const archived = options.archived === true
+  const recordChange = archived ? change.replace(/^\d{4}-\d{2}-\d{2}-/u, '') : change
+  if (!CHANGE_NAME.test(change) || !CHANGE_NAME.test(recordChange)) return undefined
   // A change directory that resolves outside the workspace is never a row: a
   // junction there would otherwise expose another tree's tasks to the card.
   const root = await realpath(workspace).catch(() => undefined)
-  const changeDirectory = await realpath(join(workspace, 'openspec', 'changes', change)).catch(
-    () => undefined,
-  )
+  const changeDirectory = await realpath(
+    archived
+      ? join(workspace, 'openspec', 'changes', 'archive', change)
+      : join(workspace, 'openspec', 'changes', change),
+  ).catch(() => undefined)
   if (root === undefined || changeDirectory === undefined || !isInside(root, changeDirectory)) {
     return undefined
   }
@@ -896,13 +907,21 @@ export async function reviewSummary(
   if (info?.isDirectory() !== true) return undefined
   const binding = reviewerBinding(workspace)
   // A failed digest read does not hide the change: it only makes `current` false.
-  const currentDigest = await digestOf(workspace, change).catch(() => undefined)
-  const spec = await readSpecState(workspace, change, currentDigest)
+  const currentDigest = archived
+    ? await specDigest(changeDirectory).catch(() => undefined)
+    : await digestOf(workspace, change).catch(() => undefined)
+  const spec = await readSpecState(workspace, recordChange, currentDigest)
   let tasks: ChangeReviewSummary['tasks'] = null
   let plan: string | undefined
   try {
-    plan = await readFile(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8')
-    tasks = taskCoverage(workspace, change, plan, binding)
+    plan = await readFile(join(changeDirectory, 'tasks.md'), 'utf8')
+    tasks = taskCoverage(
+      workspace,
+      recordChange,
+      plan,
+      binding,
+      archived ? changeDirectory : undefined,
+    )
   } catch {
     // An unreadable tasks file omits the task unit instead of claiming coverage.
     tasks = null
@@ -915,10 +934,11 @@ export async function reviewSummary(
     if (numbered.length > 0 && numbered.every((task) => task.checked)) {
       integration = await readIntegrationState(
         workspace,
-        change,
+        recordChange,
         currentDigest,
         options.integration,
         options.runGit ?? defaultGit,
+        archived,
       ).catch(() => undefined)
     }
   }
@@ -934,7 +954,12 @@ export async function summaries(
   const result: Record<string, ChangeReviewSummary> = {}
   for (const change of changes) {
     try {
-      const summary = await reviewSummary(workspace, change, currentSpecDigest, options)
+      const summary =
+        (await reviewSummary(workspace, change, currentSpecDigest, options)) ??
+        (await reviewSummary(workspace, change, currentSpecDigest, {
+          ...options,
+          archived: true,
+        }))
       if (summary !== undefined) result[change] = summary
     } catch {
       // One unreadable change never fails the list request.

@@ -299,6 +299,37 @@ describe('obligation engine live proxy', () => {
       handler: (invocation: unknown) => Promise<{ kind?: string; text?: string }>
     }> = []
     const steers: string[] = []
+    const transientText = (value: unknown): boolean => {
+      const candidates: unknown[] = [typeof value === 'string' ? value : undefined]
+      if (value !== null && typeof value === 'object') {
+        candidates.push((value as { reason?: unknown }).reason)
+        candidates.push((value as { text?: unknown }).text)
+      }
+      return candidates.some(
+        (candidate) =>
+          typeof candidate === 'string' &&
+          (candidate.includes('workflows state is being prepared') ||
+            candidate.includes('run history could not be read completely')),
+      )
+    }
+    const retryTransient = async <T>(operation: () => Promise<T>): Promise<T> => {
+      let outcome: T | undefined
+      for (let attempt = 0; attempt < 6000; attempt += 1) {
+        try {
+          outcome = await operation()
+        } catch (error) {
+          if (!transientText(error instanceof Error ? error.message : String(error))) throw error
+          await new Promise((resolve) => setTimeout(resolve, 5))
+          continue
+        }
+        if (!transientText(outcome)) return outcome
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      if (outcome === undefined) throw new Error('workflows state did not become ready')
+      return outcome
+    }
+    const isPendingSteer = (text: string): boolean =>
+      text.includes('workflows state is being prepared')
     const add = (name: string, listener: Listener): void => {
       const list = listeners.get(name) ?? []
       list.push(listener)
@@ -337,7 +368,11 @@ describe('obligation engine live proxy', () => {
         if (name === 'commands') {
           return {
             register: (command: unknown) => {
-              commands.push(command as never)
+              const registered = command as (typeof commands)[number]
+              commands.push({
+                ...registered,
+                handler: (invocation) => retryTransient(() => registered.handler(invocation)),
+              })
               return () => {}
             },
           }
@@ -386,23 +421,37 @@ describe('obligation engine live proxy', () => {
       },
     }
     const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
-      // A pre-execute dispatch is a waterfall: each listener's `next` continues
-      // into the next listener, and the outermost decision wins.
-      if (name === 'tools/pre-execute') {
-        const [payload, finalNext] = args
-        let next = finalNext as (...values: unknown[]) => unknown
-        for (const listener of [...(listeners.get(name) ?? [])].reverse()) {
-          const following = next
-          next = () => listener(payload, following)
+      const dispatch = async (): Promise<unknown> => {
+        // A pre-execute dispatch is a waterfall: each listener's `next` continues
+        // into the next listener, and the outermost decision wins.
+        if (name === 'tools/pre-execute') {
+          const [payload, finalNext] = args
+          let next = finalNext as (...values: unknown[]) => unknown
+          for (const listener of [...(listeners.get(name) ?? [])].reverse()) {
+            const following = next
+            next = () => listener(payload, following)
+          }
+          const outcome = await next()
+          notifySettlement()
+          return outcome
         }
-        const outcome = await next()
+        let result: unknown
+        for (const listener of listeners.get(name) ?? []) result = await listener(...args)
         notifySettlement()
-        return outcome
+        return result
       }
-      let result: unknown
-      for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-      notifySettlement()
-      return result
+      let outcome: unknown
+      for (let attempt = 0; attempt < 6000; attempt += 1) {
+        const steerStart = steers.length
+        outcome = await dispatch()
+        const addedPending = steers.slice(steerStart).some(isPendingSteer)
+        if (!addedPending && !transientText(outcome)) return outcome
+        for (let index = steers.length - 1; index >= steerStart; index -= 1) {
+          if (isPendingSteer(steers[index] ?? '')) steers.splice(index, 1)
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      return outcome
     }
     const route = (path: string): Route => {
       const found = routes.find((entry) => entry.path === path)
@@ -501,6 +550,10 @@ describe('obligation engine live proxy', () => {
     })
     expect(subagentStarted?.kind).toBe('success')
     await turnStop(2)
+    await waitFor(async () => {
+      const view = (await runViews()).find((entry) => entry.definition?.id === 'subagent-demo')
+      return view?.steps.find((step) => step.id === 'review')?.state === 'done'
+    })
     const subagentView = (await runViews()).find(
       (entry) => entry.definition?.id === 'subagent-demo',
     )

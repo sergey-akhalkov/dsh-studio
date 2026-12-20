@@ -305,9 +305,9 @@ function reviewStatusOf(ctx) {
     }
 }
 /**
- * Attach the engine's static review facts to the active rows. A host without
- * the workflows plugin, a failed summary, or an unknown row leaves the list
- * exactly as it was; archived rows never carry the field.
+ * Attach the engine's static review facts to the active and archived rows. A
+ * host without the workflows plugin, a failed summary, or an unknown row
+ * leaves the list exactly as it was.
  */
 function startReviewFacts(workspace, status, names) {
     if (status === undefined)
@@ -325,16 +325,18 @@ async function attachReviewFacts(list, status, facts) {
     if (status === undefined || facts === undefined)
         return list;
     const summaries = await facts;
+    const withReviews = (rows) => rows.map((row) => summaries?.[row.name] === undefined ? row : { ...row, review: summaries[row.name] });
     return {
         ...list,
         reviewAvailable: true,
-        changes: list.changes.map((row) => summaries?.[row.name] === undefined ? row : { ...row, review: summaries[row.name] }),
+        changes: withReviews(list.changes),
+        archived: withReviews(list.archived),
     };
 }
 async function withReviewFacts(list, workspace, status) {
     if (status === undefined)
         return list;
-    return attachReviewFacts(list, status, startReviewFacts(workspace, status, list.changes.map((row) => row.name)));
+    return attachReviewFacts(list, status, startReviewFacts(workspace, status, [...list.changes, ...list.archived].map((row) => row.name)));
 }
 /** A bounded one-line reason, never the whole request body. */
 function boundedReason(text) {
@@ -577,7 +579,7 @@ function registerRoutes(ctx) {
                             }, status, reviewFacts);
                             return {
                                 row: listed.changes[0] ?? null,
-                                ...(listed.reviewAvailable === true ? { reviewAvailable: true } : {}),
+                                ...(status === undefined ? {} : { reviewAvailable: true }),
                             };
                         }, 
                         // One active row's files changed; the archive tree and accepted
@@ -645,7 +647,7 @@ function registerRoutes(ctx) {
                             // own read keeps them off the active paint and the counters.
                             const all = await workspaceMembership(reads, workspace, fresh);
                             const capabilitiesKnown = reads.retained(workspace, 'capabilities');
-                            return {
+                            const list = {
                                 changes: [],
                                 archived: await enrichArchivedChanges(workspace, all.value.archived, 3),
                                 counts: {
@@ -656,6 +658,9 @@ function registerRoutes(ctx) {
                                         : { capabilities: capabilitiesKnown.value.length }),
                                 },
                                 pending: [],
+                            };
+                            return {
+                                ...(await withReviewFacts(list, workspace, reviewStatusOf(ctx))),
                                 preview: true,
                             };
                         }
@@ -664,7 +669,7 @@ function registerRoutes(ctx) {
                                 workspaceMembership(reads, workspace, fresh),
                                 workspaceCapabilities(reads, workspace, fresh),
                             ]);
-                            return {
+                            return withReviewFacts({
                                 changes: [],
                                 archived: await enrichArchivedChanges(workspace, rows.value.archived),
                                 counts: {
@@ -673,7 +678,7 @@ function registerRoutes(ctx) {
                                     capabilities: capabilities.value.length,
                                 },
                                 pending: [],
-                            };
+                            }, workspace, reviewStatusOf(ctx));
                         }
                         // Active paint: one active CLI list and active-row file facts. A
                         // known total is used as is; an unknown one is reported as pending

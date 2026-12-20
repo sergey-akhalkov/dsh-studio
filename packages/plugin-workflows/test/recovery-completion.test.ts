@@ -153,11 +153,13 @@ function fakeHost(
   const listeners = new Map<string, Listener[]>()
   const disposers: Array<() => void> = []
   const provided = new Map<string, unknown>(Object.entries(services))
+  const steers: unknown[] = []
   const agent = {
     id: 'session-1',
     session: { id: 'session-1', header: { origin: 'root' as const } },
     ctx: { on: () => () => {} },
-    steer: () => {
+    steer: (message: unknown) => {
+      steers.push(message)
       notifySettlement()
     },
     inbox: { remove: () => true },
@@ -206,12 +208,36 @@ function fakeHost(
       return () => {}
     },
   }
+  const isPendingCloseSteer = (message: unknown): boolean =>
+    JSON.stringify(message).includes('workflows state is being prepared')
+  const transientDecision = (outcome: unknown): boolean => {
+    const text =
+      typeof outcome === 'string'
+        ? outcome
+        : typeof outcome === 'object' && outcome !== null && 'reason' in outcome
+          ? String((outcome as { reason?: unknown }).reason ?? '')
+          : ''
+    return (
+      text.includes('workflows state is being prepared') ||
+      text.includes('run history could not be read completely')
+    )
+  }
   const host = {
     ctx,
     agent,
     emit: async (name: string, payload: unknown): Promise<void> => {
-      for (const listener of listeners.get(name) ?? []) await listener(payload)
-      notifySettlement()
+      for (let attempt = 0; attempt < 6000; attempt += 1) {
+        const steerStart = steers.length
+        let outcome: unknown
+        for (const listener of listeners.get(name) ?? []) outcome = await listener(payload)
+        notifySettlement()
+        const addedPending = steers.slice(steerStart).some(isPendingCloseSteer)
+        if (!addedPending && !transientDecision(outcome)) return
+        for (let index = steers.length - 1; index >= steerStart; index -= 1) {
+          if (isPendingCloseSteer(steers[index])) steers.splice(index, 1)
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
     },
     dispose(): void {
       for (let index = disposers.length - 1; index >= 0; index -= 1) {
@@ -1414,6 +1440,7 @@ describe('task review completion recovery', { timeout: 300_000 }, () => {
       session: { id: 'session-2', header: { origin: 'root' } },
     }
     await host.emit('agent/turn-stopping', { agent: closing, turn: 1 })
+    await waitForRunStatus(workspace, run.id, (current) => current.status === 'completed')
     const settled = await readAuthenticatedRun(workspace, run.id, auth)
     expect(settled?.status).toBe('completed')
     expect(settled?.steps.map((step) => step.state)).toEqual(['done', 'done'])
@@ -1495,6 +1522,7 @@ describe('task review completion recovery', { timeout: 300_000 }, () => {
     for (let attempt = 0; attempt < 3 && settled?.status !== 'completed'; attempt += 1) {
       if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 25))
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+      await waitForRunStatus(workspace, run.id, (current) => current.status === 'completed')
       settled = await readAuthenticatedRun(workspace, run.id, auth)
     }
     expect(settled?.status).toBe('completed')
