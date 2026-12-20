@@ -132,7 +132,6 @@ import {
 import {
   defaultGit,
   implementationFingerprint,
-  invalidateWorktreeDigest,
   resolveCommit,
   unmergedPaths,
   worktreeDigest,
@@ -293,6 +292,7 @@ import {
   createReviewSnapshot,
   discardReviewSnapshot,
   type InputSignature,
+  invalidatePreparedReviewInputs,
   mergeReviewThread,
   readReviewThreadSequenceStrict,
   reviewedInputs,
@@ -499,7 +499,7 @@ export function definitionEventsOf(
           ]
     case 'fs.change': {
       const path = event.subject
-      invalidateWorktreeDigest(workspace, [path])
+      invalidatePreparedReviewInputs(workspace, [path])
       // The path is carried raw; a trigger's `{name}` path segment captures the
       // change name, so the engine keeps no product path regex here.
       const events: DefinitionEvent[] = [
@@ -7332,7 +7332,7 @@ export function apply(
         workspace = workspaceFor(services, session)
         if (workspace === undefined) return
         if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
-          invalidateWorktreeDigest(workspace)
+          invalidatePreparedReviewInputs(workspace)
         }
         if (!ownedCalls.has(String(exec.callId))) {
           bumpExternalActivity(workspace, String(session.id))
