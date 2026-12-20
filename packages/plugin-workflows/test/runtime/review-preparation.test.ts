@@ -1850,6 +1850,81 @@ describe('indexed review snapshot input trees', () => {
       existsSync(join(dir, '.dsh', 'workflows', 'snapshots', 'indexed-concurrent.lease')),
     ).toBe(false)
   })
+
+  it('never includes a gitignored file left on disk after git rm --cached', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await writeFile(join(dir, 'src', 'clean.ts'), 'export const clean = 1\n')
+    await writeFile(join(dir, 'secret.txt'), 'top secret\n')
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+    await mkdir(join(dir, '.git', 'info'), { recursive: true })
+    await writeFile(join(dir, '.git', 'info', 'exclude'), 'secret.txt\n')
+    git(dir, ['rm', '--cached', 'secret.txt'])
+    expect(await readFile(join(dir, 'secret.txt'), 'utf8')).toBe('top secret\n')
+    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '- [ ] 1.1 Task\n')
+
+    clearPreparedReviewInputs()
+    const snapshot = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'indexed-rm-cached-secret',
+      defaultGit,
+      new AbortController().signal,
+    )
+    if (snapshot === undefined) throw new Error('expected a snapshot without the ignored secret')
+    expect(git(dir, ['ls-tree', '-r', '--name-only', snapshot.tree]).split(/\r?\n/u)).not.toContain(
+      'secret.txt',
+    )
+    expect(
+      (await readdir(snapshot.worktree, { recursive: true })).some((path) =>
+        path.includes('secret.txt'),
+      ),
+    ).toBe(false)
+    await expect(readFile(join(snapshot.worktree, 'secret.txt'))).rejects.toThrow()
+    expect(await readFile(join(snapshot.worktree, 'src', 'clean.ts'), 'utf8')).toBe(
+      'export const clean = 1\n',
+    )
+    expect(await readFile(join(dir, 'secret.txt'), 'utf8')).toBe('top secret\n')
+    await discardReviewSnapshot(dir, 'indexed-rm-cached-secret', defaultGit)
+  })
+
+  it('invalidates the cached input tree when .git/info/exclude changes visibility', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await writeFile(join(dir, 'src', 'clean.ts'), 'export const clean = 1\n')
+    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '- [ ] 1.1 Task\n')
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+    const visible = join(dir, 'src', 'visible.txt')
+    await writeFile(visible, 'visible\n')
+    const exclude = join(dir, '.git', 'info', 'exclude')
+    await writeFile(exclude, 'visible.txt\n')
+    clearPreparedReviewInputs()
+    const signal = new AbortController().signal
+    const treePaths = (tree: string): string[] =>
+      git(dir, ['ls-tree', '-r', '--name-only', tree]).split(/\r?\n/u).filter(Boolean)
+
+    const hidden = await reviewInputTree(dir, { dir: changeDir }, defaultGit, signal)
+    expect(treePaths(hidden)).toContain('src/clean.ts')
+    expect(treePaths(hidden)).not.toContain('src/visible.txt')
+
+    await writeFile(exclude, 'other.txt\n')
+    const revealed = await reviewInputTree(dir, { dir: changeDir }, defaultGit, signal)
+    expect(revealed).not.toBe(hidden)
+    expect(treePaths(revealed)).toContain('src/visible.txt')
+
+    await writeFile(exclude, 'visible.txt\n')
+    const hiddenAgain = await reviewInputTree(dir, { dir: changeDir }, defaultGit, signal)
+    expect(hiddenAgain).toBe(hidden)
+    expect(treePaths(hiddenAgain)).not.toContain('src/visible.txt')
+  })
 })
 
 function ignoredForDigest(path: string): boolean {
