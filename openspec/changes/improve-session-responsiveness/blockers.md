@@ -15,17 +15,10 @@ or the installed `node_modules/.pnpm` store.
 
 ## Task classification
 
-- **1.2 — blocked on DSH marks.** The bench harness can measure only plugin-owned history
-  verification and revision proofs. The five DSH-side intervals (Open/Stop click-to-frame,
-  Open-to-ready, `turn/start` to first `step/start`, request-to-first-chunk) are reported as
-  explicitly `unavailable` because the installed packages expose no interaction or paired phase
-  marks; `docs/bench-session-responsiveness.json:84-103` records the same. The task explicitly
-  leaves DSH-side intervals unavailable until a compatible DSH build supplies their marks (2.4).
-- **2.3 — blocked on DSH session-queue and step marks.** Holding a predecessor in the session
-  queue and attributing an unforced slow step to its dominant interval requires the DSH
-  `agent-loop` queue and paired step boundaries. Plugin-side `queue-wait`/`shared-wait` records
-  exist and are covered by plugin tests, but plugin code cannot observe or inject a hold into the
-  DSH session queue or emit the missing DSH preparation marks (2.4).
+- **2.3 — blocked on DSH session-queue and step marks.** Plugin-side held-predecessor
+  attribution to `queue-wait` is covered by `journal.test.ts`. Capturing an unforced slow DSH step
+  and identifying its dominant interval and owner requires the DSH `agent-loop` queue and paired
+  step boundaries (2.4); plugin code cannot emit the missing DSH preparation marks.
 - **2.4 — DSH-owned (`dsh-agent-loop`), blocked upstream.** No package contains the required
   paired boundaries for `turn/start` to first `step/start`, `tools.resolve()`,
   `systemPrompt.assemble()`, recorder return to `step/start`, request to first chunk, or client
@@ -89,13 +82,18 @@ or the installed `node_modules/.pnpm` store.
   history sizes and comparing click-to-frame, Open-to-ready, `turn/start` to first `step/start`
   and request-to-first-chunk p95 values requires the DSH marks and client feedback above. The
   bench currently reports only plugin-owned cold/warm history and revision-proof intervals and
-  marks the five DSH intervals `unavailable` (`docs/bench-session-responsiveness.json:84-103`).
+  marks the five DSH intervals `unavailable` (`docs/bench-session-responsiveness.json`).
 
 ## Plugin-owned status
 
-Checked plugin-owned tasks 1.1 and 2.1–2.2 and 3.1–3.3 were audited against the local task-review
-findings. The plugin-owned implementation and regression tests cover prepared-history revision
+Checked plugin-owned tasks 1.1, 1.2, 2.1–2.2 and 3.1–3.3 were audited against the local task-review
+findings. The isolated bench refreshed `docs/bench-session-responsiveness.json` with 15 samples at
+12 and 1,553 runs on revision `fb30f0ef4` (package 7.10.0), recording sample counts, median, p90,
+p95 and maximum for cold/warm verification and revision-proof intervals while keeping the five
+DSH-owned intervals explicitly `unavailable` until a compatible DSH build supplies their marks
+(2.4). The plugin-owned implementation and regression tests cover prepared-history revision
 freshness under shared admission (including the intent handler and turn-close review dispatch),
 cross-process admission locking, incomplete-history refusal, cancellable ordered pre-step queues,
-bounded phase spans, and Git abort propagation. Task 3.4 remains blocked by the DSH marks and
-compatible build above; unchecked tasks are intentionally not ticked.
+bounded phase spans, held-predecessor `queue-wait` attribution, legacy phase placeholders, and Git
+abort propagation. Task 3.4 remains blocked by the DSH marks and compatible build above; unchecked
+tasks are intentionally not ticked.
