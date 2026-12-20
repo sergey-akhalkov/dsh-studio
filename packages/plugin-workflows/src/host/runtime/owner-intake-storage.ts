@@ -1,14 +1,11 @@
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { mkdir, open, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { OwnerIntakeStorage, StoredOwnerIntakeRecord } from './owner-intake.js'
 
 const DOMAIN = 'workflows/runtime/owner-intake/v1'
 const VERSION = 1
 const HEX_SIGNATURE = /^[a-f0-9]{64}$/u
-const OWNER_FILE = 'owner.json'
-const SLEEP = (milliseconds: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, milliseconds))
 
 export interface OwnerIntakeFileStorageOptions {
   readonly workspaceId: string
@@ -25,24 +22,15 @@ export function ownerIntakeStateFile(workspace: string): string {
 export class OwnerIntakeFileStorage implements OwnerIntakeStorage {
   private readonly workspaceId: string
   private readonly file: string
-  private readonly ownerDir: string
   private readonly key: () => Buffer | Promise<Buffer>
-  private payloads = new Map<string, unknown>()
-  private ownerToken: string | undefined
-  private ownershipLost = false
-  private tail: Promise<void> = Promise.resolve()
+  private readonly payloads = new Map<string, unknown>()
 
   constructor(options: OwnerIntakeFileStorageOptions) {
-    if (
-      !boundedText(options.workspaceId) ||
-      typeof options.file !== 'string' ||
-      options.file === ''
-    ) {
+    if (!boundedText(options.workspaceId) || !boundedText(options.file)) {
       throw new TypeError('owner-intake storage needs a bounded workspaceId and file')
     }
     this.workspaceId = options.workspaceId
     this.file = options.file
-    this.ownerDir = `${options.file}.owner`
     this.key = options.key
   }
 
@@ -59,12 +47,7 @@ export class OwnerIntakeFileStorage implements OwnerIntakeStorage {
     this.payloads.delete(eventId)
   }
 
-  load(): Promise<readonly StoredOwnerIntakeRecord[]> {
-    return this.serialize(() => this.loadLocked())
-  }
-
-  private async loadLocked(): Promise<readonly StoredOwnerIntakeRecord[]> {
-    await this.ensureOwnership()
+  async load(): Promise<readonly StoredOwnerIntakeRecord[]> {
     const key = await this.resolveKey()
     let content: string
     try {
@@ -97,28 +80,12 @@ export class OwnerIntakeFileStorage implements OwnerIntakeStorage {
       }
       next.set(eventId, payload)
     }
-    // A remember() may arrive while the file load is in flight; keep it over loaded data.
-    for (const [eventId, payload] of this.payloads) next.set(eventId, payload)
-    this.payloads = next
+    this.payloads.clear()
+    for (const [eventId, payload] of next) this.payloads.set(eventId, payload)
     return raw.records as StoredOwnerIntakeRecord[]
   }
 
-  save(records: readonly StoredOwnerIntakeRecord[]): Promise<void> {
-    return this.serialize(() => this.saveLocked(records))
-  }
-
-  private async saveLocked(records: readonly StoredOwnerIntakeRecord[]): Promise<void> {
-    if (this.ownerToken === undefined) {
-      if (this.ownershipLost) {
-        throw new Error('owner-intake storage no longer owns the workspace queue')
-      }
-      await this.ensureOwnership()
-    }
-    if ((await this.readOwner())?.token !== this.ownerToken) {
-      this.ownerToken = undefined
-      this.ownershipLost = true
-      throw new Error('owner-intake storage no longer owns the workspace queue')
-    }
+  async save(records: readonly StoredOwnerIntakeRecord[]): Promise<void> {
     const key = await this.resolveKey()
     const ids = new Set(records.map((record) => record.eventId))
     const payloads: Record<string, unknown> = {}
@@ -150,118 +117,10 @@ export class OwnerIntakeFileStorage implements OwnerIntakeStorage {
     }
     try {
       await handle.close()
-      await this.renameWithRetry(temporary, this.file)
+      await rename(temporary, this.file)
     } catch (error) {
       await unlink(temporary).catch(() => undefined)
       throw error
-    }
-  }
-
-  /** Releases the workspace queue ownership; safe to call more than once. */
-  release(): Promise<void> {
-    return this.serialize(async () => {
-      const token = this.ownerToken
-      this.ownerToken = undefined
-      if (token === undefined) return
-      if ((await this.readOwner())?.token !== token) return
-      const stale = `${this.ownerDir}.released.${randomUUID()}`
-      try {
-        await rename(this.ownerDir, stale)
-      } catch {
-        return
-      }
-      await rm(stale, { recursive: true, force: true }).catch(() => undefined)
-    })
-  }
-
-  private serialize<T>(work: () => Promise<T>): Promise<T> {
-    const run = this.tail.then(work, work)
-    this.tail = run.then(
-      () => undefined,
-      () => undefined,
-    )
-    return run
-  }
-
-  private async ensureOwnership(): Promise<void> {
-    if (this.ownerToken !== undefined && (await this.readOwner())?.token === this.ownerToken) {
-      return
-    }
-    this.ownerToken = undefined
-    await mkdir(dirname(this.file), { recursive: true, mode: 0o700 })
-    const token = `${String(process.pid)}-${randomUUID()}`
-    const staged = `${this.ownerDir}.staged.${token}`
-    await mkdir(staged, { recursive: true, mode: 0o700 })
-    try {
-      await writeFile(
-        join(staged, OWNER_FILE),
-        `${JSON.stringify({ token, pid: process.pid, at: Date.now() })}\n`,
-        { encoding: 'utf8', mode: 0o600 },
-      )
-      for (let attempt = 0; attempt < 20; attempt += 1) {
-        try {
-          await rename(staged, this.ownerDir)
-          this.ownerToken = token
-          return
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code
-          if (code !== 'EEXIST' && code !== 'ENOTEMPTY' && code !== 'EPERM' && code !== 'EACCES') {
-            throw error
-          }
-          const owner = await this.readOwner()
-          if (owner === undefined) {
-            throw new Error('owner-intake queue ownership record is unreadable')
-          }
-          if (owner.pid === process.pid) {
-            // One host instance owns a workspace queue; a same-process replacement takes over.
-          } else if (processAlive(owner.pid)) {
-            throw new Error('owner-intake queue is owned by another live host process')
-          }
-          const stale = `${this.ownerDir}.stale.${randomUUID()}`
-          try {
-            await rename(this.ownerDir, stale)
-            await rm(stale, { recursive: true, force: true }).catch(() => undefined)
-          } catch (reclaimError) {
-            if ((reclaimError as NodeJS.ErrnoException).code !== 'ENOENT') {
-              await SLEEP(5)
-            }
-          }
-        }
-      }
-      throw new Error('owner-intake queue ownership could not be acquired')
-    } finally {
-      await rm(staged, { recursive: true, force: true }).catch(() => undefined)
-    }
-  }
-
-  private async readOwner(): Promise<{ readonly token: string; readonly pid: number } | undefined> {
-    let raw: unknown
-    try {
-      raw = JSON.parse(await readFile(join(this.ownerDir, OWNER_FILE), 'utf8'))
-    } catch {
-      return undefined
-    }
-    if (!isPlainRecord(raw) || typeof raw.token !== 'string' || raw.token.length === 0) {
-      return undefined
-    }
-    if (typeof raw.pid !== 'number' || !Number.isSafeInteger(raw.pid) || raw.pid <= 0) {
-      return undefined
-    }
-    return { token: raw.token, pid: raw.pid }
-  }
-
-  private async renameWithRetry(from: string, to: string): Promise<void> {
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        await rename(from, to)
-        return
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code
-        if (attempt >= 9 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) {
-          throw error
-        }
-        await SLEEP(5)
-      }
     }
   }
 
@@ -310,14 +169,4 @@ function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): 
 
 function boundedText(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 1024
-}
-
-function processAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
-  }
 }
