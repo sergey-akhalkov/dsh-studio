@@ -14099,7 +14099,6 @@ export function apply(
           await new Promise((resolve) => setTimeout(resolve, 10))
         }
         const revision = preExecuteStateRevision(workspace, sessionId)
-        const storeBefore = preExecuteStoreRevision(workspace)
         const result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }))
         if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration) return
         if (preExecuteStateRevision(workspace, sessionId) !== revision) return
@@ -14114,7 +14113,6 @@ export function apply(
                     : 'workflows refused the call; retry the call',
               }
             : { kind: 'continue' as const }
-        if (decision.kind === 'continue' && storeBefore !== storeRevision) return
         if (preExecutePrepared.size >= 512) {
           const oldest = preExecutePrepared.keys().next().value
           if (oldest !== undefined) preExecutePrepared.delete(oldest)
