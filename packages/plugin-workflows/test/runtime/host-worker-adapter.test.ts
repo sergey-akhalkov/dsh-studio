@@ -8,6 +8,7 @@ import { hashSpecArtifactFiles, reviewDigest, verifyEvidence } from '../../src/h
 import { EMPTY_EXECUTION_REGISTRY } from '../../src/host/execution/contracts.ts'
 import {
   reconcileAssessmentObligations,
+  recoverChangeLead,
   recoverExecution,
 } from '../../src/host/execution/recovery.ts'
 import { defaultGit, worktreeDigest } from '../../src/host/git.ts'
@@ -644,6 +645,36 @@ describe('HostWorkerAdapter', () => {
         assessmentInput as unknown as Parameters<typeof reconcileAssessmentObligations>[0],
       ),
     )
+
+    const changeLeadInput = {
+      assignment: {
+        assignmentId: 'assignment-1',
+        change: 'auth',
+        repositoryId: 'repo',
+        rootExecutionId: 'execution-1',
+        rootSessionId: 'root-session',
+        canonicalWorkspace: '/worktrees/auth',
+        branch: 'lane/auth',
+        generation: 1,
+        state: 'active',
+        phase: 'implementing',
+        writing: false,
+        createdAt: 1,
+        updatedAt: 2,
+        completedOperations: [],
+        obligations: [],
+        delivery: { milestone: 'implementing', outstanding: [] },
+      },
+      now: 1000,
+      runtime: [],
+      worktrees: {},
+    }
+    const expectedChangeLead = recoverChangeLead(
+      changeLeadInput as unknown as Parameters<typeof recoverChangeLead>[0],
+    )
+    await expect(
+      adapter.runTask('recovery/change-lead', { input: changeLeadInput }),
+    ).resolves.toEqual(expectedChangeLead)
   })
 
   it('reconstructs trigger dedupe callbacks from serializable keys and context data', async () => {

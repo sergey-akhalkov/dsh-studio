@@ -140,6 +140,7 @@ import {
   protectedExecFingerprintOf,
   workerLaneGuardIdentityKey,
 } from './handlers/guard-keys.js'
+import { PreparedDecisionCache } from './handlers/prepared-decisions.js'
 import {
   boundedToolResultMetadata,
   boundedToolResultText,
@@ -683,10 +684,15 @@ function hostServices(ctx: Context): HostServices | undefined {
  */
 function openSpecWorkspace(workspace: string): string {
   const start = resolve(workspace)
+  const cached = resolvedWorkspaceRoots.get(start)
+  if (cached !== undefined) return cached
   let current = start
   for (;;) {
     try {
-      if (statSync(join(current, 'openspec', 'changes')).isDirectory()) return current
+      if (statSync(join(current, 'openspec', 'changes')).isDirectory()) {
+        resolvedWorkspaceRoots.set(start, current)
+        return current
+      }
     } catch {
       // A missing or unreadable ancestor keeps walking up.
     }
@@ -695,6 +701,9 @@ function openSpecWorkspace(workspace: string): string {
     current = parent
   }
 }
+
+/** Positive OpenSpec root resolutions; an observed session warms them before handlers run. */
+const resolvedWorkspaceRoots = new Map<string, string>()
 
 /** The workspace one session's local files belong to, or undefined if it is gone. */
 function workspaceFor(services: HostServices, session: Session): string | undefined {
@@ -1494,6 +1503,7 @@ async function workerVerifyAdoptionFor(
   heavy: HostHeavyTasks,
   workspace: string,
   change: string,
+  allowLegacyFallback = true,
 ): Promise<
   { readonly ok: true; readonly digest: string } | { readonly ok: false; readonly reason: string }
 > {
@@ -1506,6 +1516,7 @@ async function workerVerifyAdoptionFor(
       | { readonly ok: false; readonly reason: string }
   } catch (error) {
     if (isHeavyFenceError(error)) throw error
+    if (!allowLegacyFallback) throw error
     return verifyAdoptionEvidence(workspace, change)
   }
 }
@@ -1536,6 +1547,8 @@ async function workerTriggerEvaluationFor(
     readonly conditionError?: string
     readonly dedupeKeys?: readonly string[]
     readonly signal?: AbortSignal
+    /** False under the zero-latency flag: the legacy direct evaluator is disabled. */
+    readonly legacyFallback?: boolean
   } = {},
 ): Promise<DefinitionEvaluation> {
   const context: Record<string, unknown> = {
@@ -1561,6 +1574,7 @@ async function workerTriggerEvaluationFor(
     )) as DefinitionEvaluation
   } catch (error) {
     if (isHeavyFenceError(error) || options.signal?.aborted === true) throw error
+    if (options.legacyFallback === false) throw error
     const keys = new Set(options.dedupeKeys ?? [])
     return evaluateDefinitionTrigger(definition, event, {
       ...(options.enabled === undefined ? {} : { enabled: options.enabled }),
@@ -1579,6 +1593,7 @@ async function workerIntentClassificationFor(
   workspace: string,
   text: string,
   signal?: AbortSignal,
+  allowLegacyFallback = true,
 ): Promise<ReturnType<typeof classifyIntent>> {
   try {
     return (await heavy.run(
@@ -1588,6 +1603,7 @@ async function workerIntentClassificationFor(
     )) as ReturnType<typeof classifyIntent>
   } catch (error) {
     if (isHeavyFenceError(error) || signal?.aborted === true) throw error
+    if (!allowLegacyFallback) throw error
     return classifyIntent(text)
   }
 }
@@ -1609,6 +1625,7 @@ async function workerIntentEvaluationFor(
   },
   dedupeKeys: readonly string[],
   signal?: AbortSignal,
+  allowLegacyFallback = true,
 ): Promise<DefinitionEvaluation> {
   const serialized = {
     ...(context.enabled === undefined ? {} : { enabled: context.enabled }),
@@ -1627,6 +1644,7 @@ async function workerIntentEvaluationFor(
     )) as DefinitionEvaluation
   } catch (error) {
     if (isHeavyFenceError(error) || signal?.aborted === true) throw error
+    if (!allowLegacyFallback) throw error
     const keys = new Set(dedupeKeys)
     return evaluateIntentDefinition(definition, classification, {
       ...serialized,
@@ -2158,6 +2176,11 @@ export interface WorkflowsConfig {
   readonly timeouts?: Readonly<Record<string, unknown>>
   /** Continuous execution settings; omitted fields take the documented defaults. */
   readonly continuousExecution?: Readonly<Partial<ContinuousExecutionConfig>>
+  /**
+   * Internal cutover flag: handlers consume prepared decisions instead of the
+   * legacy synchronous fallbacks. Disable only for rollback diagnostics.
+   */
+  readonly zeroLatencyPreparedHandlers?: boolean
 }
 
 /**
@@ -2301,6 +2324,7 @@ export function reviewAdmissionAllows(
 const configSchema: ReturnType<typeof z.object> = z.object({
   allowIntent: z.boolean().default(false),
   maxRuns: z.natural().default(DEFAULT_MAX_RUNS),
+  zeroLatencyPreparedHandlers: z.boolean().default(true),
   checkpointApplicability: z.any(),
   verify: z.any(),
   reviewers: z.any(),
@@ -2391,6 +2415,13 @@ export function apply(
   if (config.reviewAutostart !== undefined && typeof config.reviewAutostart !== 'boolean') {
     throw new Error('workflows reviewAutostart must be a boolean')
   }
+  if (
+    config.zeroLatencyPreparedHandlers !== undefined &&
+    typeof config.zeroLatencyPreparedHandlers !== 'boolean'
+  ) {
+    throw new Error('workflows zeroLatencyPreparedHandlers must be a boolean')
+  }
+  const zeroLatencyPreparedHandlers = config.zeroLatencyPreparedHandlers !== false
   const resolvedContinuousExecution = resolveContinuousExecutionSettings(config.continuousExecution)
   if (!resolvedContinuousExecution.ok) throw new Error(resolvedContinuousExecution.issue.message)
   const continuousExecutionConfig = resolvedContinuousExecution.config
@@ -3888,23 +3919,34 @@ export function apply(
   const promptRenderGenerations = new Map<string, number>()
   const sessionWorkspaces = new Map<string, string>()
   let promptWorkspace: string | undefined
-  /** Prompt run listing through the worker index when available, else the direct reader. */
-  const loadPromptRuns = async (
+  /** Run listing through the worker index when available, else the direct reader. */
+  const loadIndexedRuns = async (
     workspace: string,
     auth: HostAuth,
-  ): Promise<WorkflowRun[] | undefined> => {
+    stopped?: () => boolean,
+  ): Promise<{ readonly runs: readonly WorkflowRun[]; readonly complete: boolean }> => {
     try {
       const result = await heavyTasks.run(
         'verified-history/load',
         { workspace, hmacKeyHex: auth.runtimeJournalKey().toString('hex') },
         { workspace },
       )
-      return result.runs as unknown as WorkflowRun[]
+      return { runs: result.runs as unknown as WorkflowRun[], complete: true }
     } catch (error) {
-      if (isHeavyFenceError(error)) return undefined
-      const listing = await listAuthenticatedRunsReporting(workspace, auth)
-      return listing.complete ? listing.runs : undefined
+      if (isHeavyFenceError(error)) return { runs: [], complete: false }
+      const listing = await listAuthenticatedRunsReporting(workspace, auth, {
+        ...(stopped === undefined ? {} : { stopped }),
+      })
+      return { runs: listing.runs, complete: listing.complete }
     }
+  }
+  /** Prompt run listing through the worker index when available, else the direct reader. */
+  const loadPromptRuns = async (
+    workspace: string,
+    auth: HostAuth,
+  ): Promise<WorkflowRun[] | undefined> => {
+    const indexed = await loadIndexedRuns(workspace, auth)
+    return indexed.complete ? [...indexed.runs] : undefined
   }
   /** Render one listing's bounded prompt lines through the worker, per session and workspace-wide. */
   const renderPromptTexts = async (
@@ -5552,13 +5594,15 @@ export function apply(
   /** The checked task ids last seen per session and change, for the delta. */
   const checkedTasksSeen = new Map<string, ReadonlySet<string>>()
   /** Every newly-checked task id for a tasks.md change, newest last. */
-  const checkedTaskDelta = (
+  const checkedSeedBySession = new Map<string, Promise<void>>()
+  const checkedTaskDelta = async (
     workspace: string,
     session: string,
     change: string,
     path: string,
     created: boolean,
-  ): string[] => {
+  ): Promise<string[]> => {
+    await checkedSeedBySession.get(session)?.catch(() => undefined)
     try {
       const markdown = readFileSync(join(workspace, path), 'utf8')
       const ids = checkedTaskIds(markdown)
@@ -5578,29 +5622,39 @@ export function apply(
   /** The goal-continuity session key: a SHA-256 prefix of the session id. */
   const sessionHash = (session: string): string =>
     createHash('sha256').update(session).digest('hex').slice(0, 16)
-  /** Seed the checked-task baselines from the current workspace changes. */
+  /** Seed the checked-task baselines from the current workspace changes, off the listener. */
   const seedCheckedTasks = (workspace: string, session: string): void => {
-    let changes: string[]
-    try {
-      changes = readdirSync(join(workspace, 'openspec', 'changes'))
-    } catch {
-      // No readable change tree yet; the first event seeds the baseline.
-      return
-    }
-    for (const change of changes) {
-      // The archive collection is not an active change, and one incomplete
-      // change must not stop the remaining baselines from seeding.
-      if (!CHANGE_NAME.test(change) || change === 'archive') continue
+    const seed = (async (): Promise<void> => {
+      let changes: string[]
       try {
-        const markdown = readFileSync(
-          join(workspace, 'openspec', 'changes', change, 'tasks.md'),
-          'utf8',
-        )
-        checkedTasksSeen.set(`${session}\u0000${change}`, new Set(checkedTaskIds(markdown)))
+        changes = await readdir(join(workspace, 'openspec', 'changes'))
       } catch {
-        // An incomplete change has no tasks.md; keep seeding the rest.
+        // No readable change tree yet; the first event seeds the baseline.
+        return
       }
-    }
+      for (const change of changes) {
+        // The archive collection is not an active change, and one incomplete
+        // change must not stop the remaining baselines from seeding.
+        if (!CHANGE_NAME.test(change) || change === 'archive') continue
+        const key = `${session}\u0000${change}`
+        if (checkedTasksSeen.has(key)) continue
+        try {
+          const markdown = await readFile(
+            join(workspace, 'openspec', 'changes', change, 'tasks.md'),
+            'utf8',
+          )
+          if (!checkedTasksSeen.has(key)) {
+            checkedTasksSeen.set(key, new Set(checkedTaskIds(markdown)))
+          }
+        } catch {
+          // An incomplete change has no tasks.md; keep seeding the rest.
+        }
+      }
+    })()
+    checkedSeedBySession.set(session, seed)
+    void seed.finally(() => {
+      if (checkedSeedBySession.get(session) === seed) checkedSeedBySession.delete(session)
+    })
   }
   /** The session's current main-step owner; a second run waits for it to settle. */
   const mainStepOwners = new Map<string, string>()
@@ -6139,7 +6193,7 @@ export function apply(
       // delivery time; it is content, not proof this session made the edit.
       const taskReviewTaskIds =
         changedName !== undefined && /(?:^|\/)tasks\.md$/u.test(event.subject)
-          ? checkedTaskDelta(
+          ? await checkedTaskDelta(
               workspace,
               input.session,
               changedName,
@@ -7595,6 +7649,7 @@ export function apply(
                   activeWorkspace,
                   text,
                   intentSignal,
+                  !zeroLatencyPreparedHandlers,
                 )
               } catch {
                 return
@@ -7821,6 +7876,7 @@ export function apply(
                     },
                     [...sessionSeen.keys()],
                     intentSignal,
+                    !zeroLatencyPreparedHandlers,
                   )
                   if (intentAborted()) return
                   if (!row.matched) {
@@ -14046,9 +14102,9 @@ export function apply(
       }
       if (stopped?.() === true) return
       if (auth === undefined) throw new Error('the host key is unavailable')
-      const runs = await listAuthenticatedRunsReporting(workspace, auth, {
-        ...(stopped === undefined ? {} : { stopped }),
-      }).then((listing) => listing.runs)
+      const indexed = await loadIndexedRuns(workspace, auth, stopped)
+      if (!indexed.complete) throw new Error('the run history could not be read completely')
+      const runs = indexed.runs
       if (stopped?.() === true) return
       const map = seen.get(sessionId) ?? new Map<string, number>()
       seen.set(sessionId, map)
@@ -14261,6 +14317,7 @@ export function apply(
               {
                 ...(applicability === undefined ? {} : { applicability }),
                 dedupeKeys: [],
+                legacyFallback: !zeroLatencyPreparedHandlers,
               },
             ),
           }
@@ -14462,6 +14519,7 @@ export function apply(
               {
                 ...(applicability === undefined ? {} : { applicability }),
                 dedupeKeys: [...sessionSeen.keys()],
+                legacyFallback: !zeroLatencyPreparedHandlers,
               },
             )
             const row: TriggerEvaluationRecord = {
@@ -15114,19 +15172,19 @@ export function apply(
     }
   }
 
-  const preExecutePrepared = new Map<
-    string,
-    {
-      readonly revision: string
-      readonly storeRevision: string
-      readonly inputDigest?: string
-      /** Protected ALLOW is confirmed only after a background live-digest recheck. */
-      readonly confirmed?: boolean
-      readonly decision:
-        | { readonly kind: 'deny'; readonly reason: string }
-        | { readonly kind: 'continue' }
-    }
-  >()
+  const preExecutePrepared = new PreparedDecisionCache<{
+    readonly inputDigest?: string
+    /** Protected ALLOW is confirmed only after a background live-digest recheck. */
+    readonly confirmed?: boolean
+    readonly decision:
+      | { readonly kind: 'deny'; readonly reason: string }
+      | { readonly kind: 'continue' }
+  }>()
+  const preExecuteDecisionRevision = (
+    generation: number,
+    revision: string,
+    storeRevision: string,
+  ) => ({ generation, revision: `${revision}\u0000${storeRevision}` })
   const preExecutePreparing = new Set<string>()
   const protectedConfirming = new Set<string>()
   const preparedHostStates = new Set<string>()
@@ -15473,16 +15531,14 @@ export function apply(
                     : 'workflows refused the call; retry the call',
               }
             : { kind: 'continue' as const }
-        if (preExecutePrepared.size >= 512) {
-          const oldest = preExecutePrepared.keys().next().value
-          if (oldest !== undefined) preExecutePrepared.delete(oldest)
-        }
-        preExecutePrepared.set(operationKey, {
-          revision,
-          storeRevision,
-          ...(inputDigest === undefined ? {} : { inputDigest }),
-          decision,
-        })
+        preExecutePrepared.publish(
+          operationKey,
+          preExecuteDecisionRevision(requestedGeneration, revision, storeRevision),
+          {
+            ...(inputDigest === undefined ? {} : { inputDigest }),
+            decision,
+          },
+        )
         submitRuntimeEvent(
           workspace,
           'gate/requested',
@@ -15515,13 +15571,17 @@ export function apply(
     protectedConfirming.add(operationKey)
     backgroundTask(workspace, 'pre-execute-confirm', async () => {
       try {
-        const current = preExecutePrepared.get(operationKey)
+        const decisionRevision = preExecuteDecisionRevision(
+          requestedGeneration,
+          expected.revision,
+          expected.storeRevision,
+        )
+        const currentLookup = preExecutePrepared.lookup(operationKey, decisionRevision)
+        const current = currentLookup.status === 'ready' ? currentLookup.value : undefined
         if (
           current === undefined ||
           current.confirmed === true ||
           current.decision.kind !== 'continue' ||
-          current.revision !== expected.revision ||
-          current.storeRevision !== expected.storeRevision ||
           current.inputDigest !== expected.inputDigest
         ) {
           return
@@ -15543,11 +15603,10 @@ export function apply(
           )
           return
         }
-        const latest = preExecutePrepared.get(operationKey)
+        const latestLookup = preExecutePrepared.lookup(operationKey, decisionRevision)
+        const latest = latestLookup.status === 'ready' ? latestLookup.value : undefined
         if (
           latest === undefined ||
-          latest.revision !== expected.revision ||
-          latest.storeRevision !== expected.storeRevision ||
           latest.inputDigest !== expected.inputDigest ||
           latest.decision.kind !== 'continue'
         ) {
@@ -15565,7 +15624,7 @@ export function apply(
           )
           return
         }
-        preExecutePrepared.set(operationKey, { ...latest, confirmed: true })
+        preExecutePrepared.publish(operationKey, decisionRevision, { ...latest, confirmed: true })
       } finally {
         protectedConfirming.delete(operationKey)
       }
@@ -15755,14 +15814,14 @@ export function apply(
           const protectedInputs = archiveProtected || mergeProtected || goalComplete
           const revision = preExecuteStateRevision(workspace, sessionId)
           const storeRevision = preExecuteStoreRevision(workspace)
-          const cached = handlerLatency.measure('gate.lookup', () =>
-            preExecutePrepared.get(operationKey),
+          const cachedLookup = handlerLatency.measure('gate.lookup', () =>
+            preExecutePrepared.lookup(
+              operationKey,
+              preExecuteDecisionRevision(sessionGenerationAtEntry, revision, storeRevision),
+            ),
           )
-          if (
-            cached !== undefined &&
-            cached.revision === revision &&
-            cached.storeRevision === storeRevision
-          ) {
+          const cached = cachedLookup.status === 'ready' ? cachedLookup.value : undefined
+          if (cached !== undefined) {
             if (cached.decision.kind === 'deny') {
               preExecutePrepared.delete(operationKey)
               return { kind: 'deny', reason: cached.decision.reason }
@@ -15774,7 +15833,11 @@ export function apply(
                 sessionId,
                 operationKey,
                 sessionGenerationAtEntry,
-                cached,
+                {
+                  revision,
+                  storeRevision,
+                  ...(cached.inputDigest === undefined ? {} : { inputDigest: cached.inputDigest }),
+                },
               )
               return {
                 kind: 'deny',
@@ -15785,7 +15848,7 @@ export function apply(
             applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn)
             return await next()
           }
-          if (cached !== undefined) preExecutePrepared.delete(operationKey)
+          if (cachedLookup.status === 'stale') preExecutePrepared.delete(operationKey)
           schedulePreExecuteEvaluation(
             exec,
             workspace,
@@ -19714,8 +19777,8 @@ export function apply(
     }
   }
 
-  const preparedTurnCloses = new Map<string, PreparedClose>()
-  const preparingTurnCloses = new Map<string, string>()
+  const preparedTurnCloses = new PreparedDecisionCache<readonly string[]>()
+  const preparingTurnCloses = new Set<string>()
   const closeRequestGenerations = new Map<string, number>()
   const closeExternalRevision = (workspace: string, sessionId: string, turn: number): string => {
     const workspaceKey = workspaceStoreKey(workspace)
@@ -19813,8 +19876,13 @@ export function apply(
           { turn, generation },
           { sessionId, turnId: String(turn) },
         )
-        const prepared = preparedTurnCloses.get(baseKey)
-        if (prepared !== undefined) {
+        const closeRevision = { generation, revision: externalRevision }
+        const preparedEntry = preparedTurnCloses.lookup(baseKey, closeRevision)
+        if (preparedEntry.status === 'ready' && preparedEntry.value !== undefined) {
+          const prepared: PreparedClose = {
+            externalRevision,
+            steers: preparedEntry.value,
+          }
           preparedTurnCloses.delete(baseKey)
           const steers = preparedCloseSteers(prepared, {
             externalRevision,
@@ -19827,8 +19895,8 @@ export function apply(
             return
           }
         }
-        if (!preparingTurnCloses.has(baseKey)) {
-          preparingTurnCloses.set(baseKey, externalRevision)
+        if (preparedTurnCloses.begin(baseKey, closeRevision)) {
+          preparingTurnCloses.add(baseKey)
           backgroundTask(workspace, 'turn-close', async () => {
             try {
               const stopped = (): boolean =>
@@ -19855,16 +19923,14 @@ export function apply(
               )
               const finalExternal = closeExternalRevision(workspace, sessionId, turn)
               if (stopped() || finalExternal !== externalRevision) return
-              if (preparedTurnCloses.size >= 256) {
-                const oldest = preparedTurnCloses.keys().next().value
-                if (oldest !== undefined) preparedTurnCloses.delete(oldest)
-              }
-              preparedTurnCloses.set(baseKey, {
-                externalRevision: finalExternal,
-                steers: collected,
-              })
+              preparedTurnCloses.publish(
+                baseKey,
+                { generation, revision: finalExternal },
+                collected,
+              )
             } finally {
               preparingTurnCloses.delete(baseKey)
+              preparedTurnCloses.finish(baseKey)
             }
           })
         }
@@ -21293,7 +21359,12 @@ export function apply(
                     ...(questions === undefined ? {} : { questions }),
                     now: journal.time(),
                     verify: (targetWorkspace, change) =>
-                      workerVerifyAdoptionFor(heavyTasks, targetWorkspace, change),
+                      workerVerifyAdoptionFor(
+                        heavyTasks,
+                        targetWorkspace,
+                        change,
+                        !zeroLatencyPreparedHandlers,
+                      ),
                   })
                   return adopted.ok ? { ok: true } : { ok: false, reason: adopted.reason }
                 },
@@ -21356,7 +21427,11 @@ export function apply(
   }
 
   // The bounded active-run system-prompt context.
-  registerActiveRunsContext(ctx as never, activePromptRuns, preparedPromptText)
+  registerActiveRunsContext(
+    ctx as never,
+    zeroLatencyPreparedHandlers ? () => [] : activePromptRuns,
+    preparedPromptText,
+  )
 
   // The read-only API is optional at runtime but present on the Web host that
   // also carries the Client view; a host without Fetch keeps recording only.

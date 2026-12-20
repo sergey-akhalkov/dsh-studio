@@ -104,6 +104,38 @@ function demoDefinition() {
   }
 }
 
+function preExecuteDefinition() {
+  return {
+    v: 1,
+    id: 'pre-write',
+    name: 'Pre write',
+    version: 1,
+    trigger: {
+      kind: 'tool.pre-execute',
+      match: { tool: 'write_file' },
+      mode: 'shadow',
+      dedupe: 'callId',
+    },
+    settings: {
+      allowModelStart: false,
+      risk: 'low',
+      gateOwnership: 'own',
+      maxBlocks: 3,
+      allowIntent: false,
+    },
+    steps: [
+      {
+        id: 'observe',
+        title: 'Observe',
+        executor: 'main',
+        prompt: 'Write out.md.',
+        evidence: { kind: 'file', path: 'out.md' },
+        next: 'end',
+      },
+    ],
+  }
+}
+
 type Listener = (...args: unknown[]) => unknown
 
 function fakeHost(workspace: string) {
@@ -326,5 +358,117 @@ describe('cold-start and close live wiring', () => {
     const span = spans.filter((entry) => entry.handler === 'agent/turn-stopping').at(-1)
     expect(span).toMatchObject({ budgetMs: 15, exceeded: false })
     expect(span?.ownWorkMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(15)
+  })
+
+  it('seeds trigger identities through the worker history index after a handler request', async () => {
+    if (!existsSync(WORKER_ENTRY)) {
+      throw new Error('cold-start wiring tests need lib/runtime/worker-entry.js; run `pnpm build`')
+    }
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    await writeFile(
+      join(workspace, 'pre-write.json'),
+      `${JSON.stringify(preExecuteDefinition())}\n`,
+      'utf8',
+    )
+    await installDefinition(workspace, join(workspace, 'pre-write.json'), AUTH)
+    const runSpy = vi.spyOn(HostHeavyTasks.prototype, 'run')
+    const host = fakeHost(workspace)
+    applyHost(host.ctx as never, {}, { workerEntry: WORKER_ENTRY })
+    DISPOSERS.push(() => host.dispose())
+    await new Promise((done) => setTimeout(done, 200))
+    const historyCallsBefore = runSpy.mock.calls.filter(
+      (entry) => entry[0] === 'verified-history/load',
+    ).length
+    const preExecute = host.listeners.get('tools/pre-execute')?.at(0)
+    expect(preExecute).toBeDefined()
+    let nextCalls = 0
+    const next = async (): Promise<unknown> => {
+      nextCalls += 1
+      return { kind: 'continue' }
+    }
+    const exec = {
+      agent: host.agent,
+      callId: 'call-seed',
+      name: 'write_file',
+      arguments: { path: 'a.txt', content: 'x' },
+    }
+    const first = await preExecute?.(exec, next)
+    expect(first).toMatchObject({ kind: 'deny' })
+    await waitUntil(
+      () =>
+        runSpy.mock.calls.filter((entry) => entry[0] === 'verified-history/load').length >
+        historyCallsBefore,
+    )
+    await waitUntil(async () => {
+      const retry = await preExecute?.(exec, next)
+      return (retry as { kind?: string } | undefined)?.kind === 'continue'
+    })
+    expect(nextCalls).toBe(1)
+  })
+
+  it('never stalls a handler while the worker holds trigger-seeding history unresolved', async () => {
+    if (!existsSync(WORKER_ENTRY)) {
+      throw new Error('cold-start wiring tests need lib/runtime/worker-entry.js; run `pnpm build`')
+    }
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    await writeFile(
+      join(workspace, 'pre-write.json'),
+      `${JSON.stringify(preExecuteDefinition())}\n`,
+      'utf8',
+    )
+    await installDefinition(workspace, join(workspace, 'pre-write.json'), AUTH)
+    type HeavyRun = (
+      this: HostHeavyTasks,
+      task: string,
+      payload: unknown,
+      options?: unknown,
+    ) => Promise<unknown>
+    const originalRun = HostHeavyTasks.prototype.run as unknown as HeavyRun
+    let releaseGate!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    const runSpy = vi.spyOn(HostHeavyTasks.prototype, 'run').mockImplementation(function (
+      this: HostHeavyTasks,
+      task: string,
+      payload: unknown,
+      options?: unknown,
+    ): Promise<unknown> {
+      if (task === 'verified-history/load')
+        return gate.then(() => originalRun.call(this, task, payload, options))
+      return originalRun.call(this, task, payload, options)
+    } as never)
+    const host = fakeHost(workspace)
+    applyHost(host.ctx as never, {}, { workerEntry: WORKER_ENTRY })
+    DISPOSERS.push(() => host.dispose())
+    await new Promise((done) => setTimeout(done, 150))
+    const preExecute = host.listeners.get('tools/pre-execute')?.at(0)
+    expect(preExecute).toBeDefined()
+    let nextCalls = 0
+    const next = async (): Promise<unknown> => {
+      nextCalls += 1
+      return { kind: 'continue' }
+    }
+    const exec = {
+      agent: host.agent,
+      callId: 'call-held',
+      name: 'write_file',
+      arguments: { path: 'a.txt', content: 'x' },
+    }
+    const startedAt = performance.now()
+    const first = await preExecute?.(exec, next)
+    expect(first).toMatchObject({ kind: 'deny' })
+    expect(performance.now() - startedAt).toBeLessThan(500)
+    await waitUntil(
+      () => runSpy.mock.calls.filter((entry) => entry[0] === 'verified-history/load').length >= 1,
+    )
+    releaseGate()
+    await waitUntil(async () => {
+      const retry = await preExecute?.(exec, next)
+      return (retry as { kind?: string } | undefined)?.kind === 'continue'
+    }, 20_000)
+    expect(nextCalls).toBe(1)
   })
 })
