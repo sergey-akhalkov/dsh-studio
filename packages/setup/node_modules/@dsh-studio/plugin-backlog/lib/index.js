@@ -568,6 +568,9 @@ export function apply(ctx) {
             git: defaultCommandRunner,
             openspec: defaultCommandRunner,
             token,
+            sessions,
+            schedule: seams.schedule,
+            callerSessionId: callerSessionIdOf,
             reviews: () => {
                 try {
                     return ctx.get('workflowsReviewStatus');
@@ -587,6 +590,9 @@ export function apply(ctx) {
             reviews,
             mergeGate,
             receipts,
+            sessions,
+            schedule: seams.schedule,
+            callerSessionId: callerSessionIdOf,
             readConfig,
             now: () => Date.now(),
         }),

@@ -7,6 +7,7 @@ import { DEFAULT_CLAIM_TTL_MS, renewClaim } from './claim.js'
 import { type CommandRunner, commandInvocation } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
 import { appTokenEnv, type GithubAccount, isAppAccount, isAppLogin } from './github.js'
+import { deliverPublishedChange, type IssueSessionApi } from './issue-delivery.js'
 import {
   CLOSING_KEYWORD,
   githubHttpsUrl,
@@ -14,6 +15,7 @@ import {
   readIssueDiscussion,
 } from './proposal.js'
 import { attributedIssues, planReleaseWindow, type ReleaseBump } from './release.js'
+import type { ScheduleApi } from './schedule.js'
 import {
   type ArchiveRecord,
   appendJournalEntry,
@@ -6855,6 +6857,12 @@ export interface ImplementationToolDeps {
   readonly reviews: () => ReviewStatusApi | undefined
   readonly mergeGate?: () => MergeGateApi | undefined
   readonly receipts: () => AutomationReceiptApi | undefined
+  /** Delivers the published result to bound persistent issue sessions. */
+  readonly sessions?: () => IssueSessionApi | undefined
+  /** Establishes missing persistent issue tasks for the published issues. */
+  readonly schedule?: () => ScheduleApi | undefined
+  /** The calling Host session, so its own issue is not prompted twice. */
+  readonly callerSessionId?: (exec: ToolRunContext) => string | undefined
   readonly readConfig?: (root: string) => BacklogConfig
   readonly now?: () => number
 }
@@ -7122,10 +7130,11 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
           ...(deps.now === undefined ? {} : { clock: deps.now }),
           ...(signal === undefined ? {} : { signal }),
         })
-        return openImplementationPullRequest({
+        const change = typeof args.change === 'string' ? args.change : ''
+        const opened = await openImplementationPullRequest({
           root,
           config,
-          change: typeof args.change === 'string' ? args.change : '',
+          change,
           git: deps.git,
           gh: deps.gh,
           token: await token(),
@@ -7137,6 +7146,58 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
           ...(typeof args.body === 'string' ? { body: args.body } : {}),
           ...(signal === undefined ? {} : { signal }),
         })
+        const session = deps.sessions?.()
+        if (session === undefined) return opened
+        let repository: string
+        try {
+          repository = await expectedRepository({
+            config,
+            root,
+            git: deps.git,
+            ...(signal === undefined ? {} : { signal }),
+          })
+        } catch (error) {
+          return {
+            ...opened,
+            deliveryError: error instanceof Error ? error.message : String(error),
+          }
+        }
+        try {
+          const caller = deps.callerSessionId?.(exec)
+          const schedule = deps.schedule?.()
+          const delivered = await deliverPublishedChange({
+            root,
+            repository,
+            change,
+            issues: opened.issues,
+            ...(schedule === undefined ? {} : { schedule }),
+            stage: 'implementation-result',
+            participation: 'nightly',
+            event: `implementation-pull-request:${String(opened.number)}@${opened.head}`,
+            session,
+            promptForIssue: (binding) =>
+              `Implementation pull request #${String(opened.number)} (${opened.url}) was published for change "${change}", which covers issue #${String(binding.issue)}. The owner reviews the implementation on the pull request; wait for further requests.`,
+            ...(caller === undefined ? {} : { excludeSessionId: caller }),
+            ...(deps.now === undefined ? {} : { now: deps.now }),
+            ...(signal === undefined ? {} : { signal }),
+          })
+          return delivered.deliveries.length === 0 && delivered.errors.length === 0
+            ? opened
+            : {
+                ...opened,
+                deliveries: delivered.deliveries.map((entry) => ({
+                  issue: entry.issue,
+                  status: entry.result.status,
+                  repeated: entry.result.repeated,
+                })),
+                ...(delivered.errors.length === 0 ? {} : { bindingErrors: delivered.errors }),
+              }
+        } catch (error) {
+          return {
+            ...opened,
+            deliveryError: error instanceof Error ? error.message : String(error),
+          }
+        }
       }
       if (action === 'release') {
         return planRelease({

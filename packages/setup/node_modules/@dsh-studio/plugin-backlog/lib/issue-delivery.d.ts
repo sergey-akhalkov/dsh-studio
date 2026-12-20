@@ -177,6 +177,10 @@ export interface SharedDecisionInput {
     readonly event: string;
     readonly session: IssueSessionApi;
     readonly promptForIssue: (binding: IssueBinding) => string;
+    /** Explicit covered issues; without it every issue bound to the change receives it. */
+    readonly issues?: readonly number[];
+    /** The session that already handled the decision, when it must not receive the outcome again. */
+    readonly excludeSessionId?: string;
     readonly now?: () => number;
     readonly signal?: AbortSignal;
 }
@@ -191,6 +195,40 @@ export declare function deliverSharedDecision(input: SharedDecisionInput): Promi
     readonly coordinator: string | undefined;
     readonly result: IssueDeliveryResult;
 }[]>;
+export interface PublishedChangeInput {
+    readonly root: string;
+    readonly repository: string;
+    readonly change: string;
+    readonly issues: readonly number[];
+    readonly schedule?: ScheduleApi;
+    readonly session: IssueSessionApi;
+    readonly stage: string;
+    readonly event: string;
+    readonly promptForIssue: (binding: IssueBinding) => string;
+    readonly excludeSessionId?: string;
+    /** The completed stage recorded for every covered issue, when applicable. */
+    readonly stageRecord?: {
+        readonly stage: string;
+        readonly pullRequest?: number;
+    };
+    readonly participation?: string;
+    readonly now?: () => number;
+    readonly signal?: AbortSignal;
+}
+/**
+ * Record a published proposal or implementation pull request against every
+ * covered issue: establish missing persistent issue tasks, deliver the result
+ * into the covered issue sessions, record the change and stage history, and
+ * assign the shared change's coordinator once the covered sessions exist.
+ */
+export declare function deliverPublishedChange(input: PublishedChangeInput): Promise<{
+    readonly deliveries: readonly {
+        readonly issue: number;
+        readonly coordinator: string | undefined;
+        readonly result: IssueDeliveryResult;
+    }[];
+    readonly errors: readonly string[];
+}>;
 export interface IssueToolDeps {
     readonly resolveRoot: (exec: ToolRunContext) => string;
     readonly gh: CommandRunner;

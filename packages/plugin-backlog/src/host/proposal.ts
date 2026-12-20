@@ -5,8 +5,13 @@ import { samePath } from './checkout.js'
 import { type CommandRunner, commandInvocation } from './command.js'
 import { type BacklogConfig, jobById, readBacklogConfig, trackerBoundaryError } from './config.js'
 import { type AppAccount, appTokenEnv, type GithubAccount, isAppAccount } from './github.js'
-import { assignSharedChange } from './issue-delivery.js'
+import {
+  assignSharedChange,
+  deliverPublishedChange,
+  type IssueSessionApi,
+} from './issue-delivery.js'
 import { transitionIssueLabels } from './publisher.js'
+import type { ScheduleApi } from './schedule.js'
 import {
   type IdentityRecord,
   listIssueBindings,
@@ -1315,38 +1320,40 @@ async function finalizeProposalIssues(
         ...(input.signal === undefined ? {} : { signal: input.signal }),
       },
     )
-    if (viewed.exitCode !== 0) continue
     let labels: string[] = []
-    try {
-      const parsed = JSON.parse(viewed.stdout) as unknown
-      if (
-        typeof parsed === 'object' &&
-        parsed !== null &&
-        Array.isArray((parsed as { labels?: unknown }).labels)
-      ) {
-        labels = ((parsed as { labels: unknown[] }).labels ?? []).flatMap((entry) =>
-          typeof entry === 'string'
-            ? [entry]
-            : typeof entry === 'object' &&
-                entry !== null &&
-                typeof (entry as { name?: unknown }).name === 'string'
-              ? [(entry as { name: string }).name]
-              : [],
-        )
+    if (viewed.exitCode === 0) {
+      try {
+        const parsed = JSON.parse(viewed.stdout) as unknown
+        if (
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          Array.isArray((parsed as { labels?: unknown }).labels)
+        ) {
+          labels = ((parsed as { labels: unknown[] }).labels ?? []).flatMap((entry) =>
+            typeof entry === 'string'
+              ? [entry]
+              : typeof entry === 'object' &&
+                  entry !== null &&
+                  typeof (entry as { name?: unknown }).name === 'string'
+                ? [(entry as { name: string }).name]
+                : [],
+          )
+        }
+      } catch {
+        labels = []
       }
-    } catch {
-      continue
     }
-    if (!labels.includes(input.config.labels.propose)) continue
-    await transitionIssueLabels({
-      root: input.root,
-      issue,
-      add: [input.config.labels.proposeDone],
-      remove: [input.config.labels.propose],
-      token: input.token,
-      gh: input.gh,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    })
+    if (labels.includes(input.config.labels.propose)) {
+      await transitionIssueLabels({
+        root: input.root,
+        issue,
+        add: [input.config.labels.proposeDone],
+        remove: [input.config.labels.propose],
+        token: input.token,
+        gh: input.gh,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+    }
     const binding = await readIssueBinding(input.root, issue)
     if (binding !== undefined) {
       const at = new Date().toISOString()
@@ -1834,6 +1841,12 @@ export interface ProposalToolDeps {
   readonly openspec: CommandRunner
   readonly token: (root: string, signal?: AbortSignal) => Promise<string>
   readonly reviews: () => ReviewStatusApi | undefined
+  /** Delivers the published result to bound persistent issue sessions. */
+  readonly sessions?: () => IssueSessionApi | undefined
+  /** Establishes missing persistent issue tasks for the published issues. */
+  readonly schedule?: () => ScheduleApi | undefined
+  /** The calling Host session, so its own issue is not prompted twice. */
+  readonly callerSessionId?: (exec: ToolRunContext) => string | undefined
   /** Registry reader used by the tool; tests replace it. */
   readonly readConfig?: (root: string) => BacklogConfig
   readonly now?: () => number
@@ -1941,11 +1954,13 @@ export function buildProposalTool(deps: ProposalToolDeps): ToolDefinition {
       }
       const token = await deps.token(root, signal)
       const reviews = deps.reviews()
-      return openProposal({
+      const issues = stringArray(args.issues)
+      const name = typeof args.name === 'string' ? args.name : ''
+      const opened = await openProposal({
         root,
         config,
-        name: typeof args.name === 'string' ? args.name : '',
-        issues: stringArray(args.issues),
+        name,
+        issues,
         title: typeof args.title === 'string' ? args.title : '',
         ...(typeof args.body === 'string' ? { body: args.body } : {}),
         gh: deps.gh,
@@ -1957,6 +1972,49 @@ export function buildProposalTool(deps: ProposalToolDeps): ToolDefinition {
         ...(deps.now === undefined ? {} : { now: deps.now }),
         ...(signal === undefined ? {} : { signal }),
       })
+      const session = deps.sessions?.()
+      if (session === undefined) return opened
+      const repository = config.repository ?? (await repositoryFromOrigin(root, deps.git, signal))
+      if (repository === undefined) return opened
+      const schedule = deps.schedule?.()
+      try {
+        const delivered = await deliverPublishedChange({
+          root,
+          repository,
+          change: name,
+          issues,
+          ...(schedule === undefined ? {} : { schedule }),
+          stage: 'proposal-result',
+          stageRecord: { stage: 'propose', pullRequest: opened.number },
+          participation: 'nightly',
+          event: `proposal-pull-request:${String(opened.number)}@${opened.head}`,
+          session,
+          promptForIssue: (binding) =>
+            `Proposal pull request #${String(opened.number)} (${opened.url}) was published for change "${name}", which covers issue #${String(binding.issue)}. The owner reviews the plan on the pull request; wait for further requests.`,
+          ...(deps.callerSessionId?.(exec) === undefined
+            ? {}
+            : { excludeSessionId: deps.callerSessionId?.(exec) }),
+          ...(deps.now === undefined ? {} : { now: deps.now }),
+          ...(signal === undefined ? {} : { signal }),
+        })
+        const deliveries = delivered.deliveries
+        return deliveries.length === 0 && delivered.errors.length === 0
+          ? opened
+          : {
+              ...opened,
+              deliveries: deliveries.map((entry) => ({
+                issue: entry.issue,
+                status: entry.result.status,
+                repeated: entry.result.repeated,
+              })),
+              ...(delivered.errors.length === 0 ? {} : { bindingErrors: delivered.errors }),
+            }
+      } catch (error) {
+        return {
+          ...opened,
+          deliveryError: error instanceof Error ? error.message : String(error),
+        }
+      }
     },
   }
 }

@@ -2833,6 +2833,101 @@ describe('monitor reconciliation and protection', () => {
     expect((await readIssueBinding(current.root, 8))?.coordinator).toBe('session-7')
   })
 
+  it('delivers a confirmed shared-change reply outcome to the other participating session', async () => {
+    const remark = outstandingRemarks(
+      entry({
+        comments: [
+          {
+            id: 911,
+            login: 'owner',
+            createdAt: '2026-01-01T02:00:00.000Z',
+            body: 'shared change remark',
+          },
+        ],
+      }),
+      IDENTITY,
+    )[0]
+    if (remark === undefined) throw new Error('missing remark')
+    const current = await harness({
+      body: 'Refs #7\nRefs #8\n',
+      comments: [
+        {
+          id: 911,
+          user: { login: 'owner' },
+          created_at: '2026-01-01T02:00:00.000Z',
+          body: 'shared change remark',
+        },
+        {
+          id: 912,
+          in_reply_to_id: 911,
+          user: { login: IDENTITY.appLogin },
+          created_at: '2026-01-01T02:05:00.000Z',
+          body: `Adjusted the shared plan.\n\n${replyMarker(remark)}`,
+        },
+      ],
+    })
+    const binding = (issue: number, sessionId: string) => ({
+      version: 1 as const,
+      repository: 'owner/repo',
+      issue,
+      checkout: current.root,
+      taskId: `task-${String(issue)}`,
+      sessionId,
+      status: 'active' as const,
+      change: 'auth',
+      coordinator: 'session-7',
+      participation: 'label-driven',
+      stageHistory: [],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    await writeIssueBinding(current.root, binding(7, 'session-7'))
+    await writeIssueBinding(current.root, binding(8, 'session-8'))
+    const prompts: Array<{ sessionId: string; text: string }> = []
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: current.git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+      sessions: () => ({
+        prompt: (request) => {
+          prompts.push({
+            sessionId: request.sessionId,
+            text: request.content[0]?.text ?? '',
+          })
+          return Promise.resolve({ accepted: true })
+        },
+      }),
+    })
+    await tool.execute({ action: 'scan' }, EXEC)
+    expect(prompts.map((entry) => entry.sessionId)).toEqual(['session-7'])
+    const confirmed = (await tool.execute({ action: 'confirm-reply', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      confirmed: string[]
+    }
+    expect(confirmed).toMatchObject({ ok: true, confirmed: ['comment:911'] })
+    expect(prompts.map((entry) => entry.sessionId)).toEqual(['session-7', 'session-8'])
+    expect(prompts[1]?.text).toContain('Adjusted the shared plan.')
+    expect((await readIssueBinding(current.root, 8))?.deliveries).toHaveLength(1)
+    const replay = (await tool.execute({ action: 'confirm-reply', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      confirmed: string[]
+    }
+    expect(replay).toMatchObject({ ok: true, confirmed: [] })
+    expect(prompts).toHaveLength(2)
+  })
+
   it('leaves readiness labels pending after a failed merge or unconfirmed merged plan on the target', async () => {
     const failed = await harness({
       headRefName: 'automation/change/auth',
@@ -5669,6 +5764,198 @@ describe('monitor P0 regressions', () => {
       event: '21',
       status: 'requested',
       change: 'auth',
+    })
+  })
+
+  it('writes the Host-generated sessionId marker on the issue after confirming a stage delivery', async () => {
+    const events = [
+      {
+        id: 31,
+        event: 'labeled',
+        label: { name: 'openspec-explore' },
+        actor: { login: 'owner' },
+        issue: { number: 7 },
+        created_at: '2026-01-01T00:05:00.000Z',
+      },
+    ]
+    const body = 'Owner description\n\n<!-- keep this unrelated marker -->'
+    const current = await harness({
+      apiHandler: (method, path) => {
+        if (method === 'GET' && path.includes('/issues/events')) {
+          return { status: 200, data: events }
+        }
+        if (method === 'GET' && /\/issues\/7$/u.test(path)) {
+          return {
+            status: 200,
+            data: {
+              number: 7,
+              state: 'OPEN',
+              body,
+              labels: [{ name: 'openspec-explore' }],
+            },
+          }
+        }
+        return undefined
+      },
+    })
+    await writeIssueBinding(current.root, {
+      version: 1,
+      repository: 'owner/repo',
+      issue: 7,
+      checkout: current.root,
+      taskId: 'task-7',
+      sessionId: 'session-7',
+      status: 'active',
+      change: 'auth',
+      participation: 'label-driven',
+      stageHistory: [],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    const bodies = new Map<number, string>([[7, body]])
+    const original = current.gh.run.bind(current.gh)
+    current.gh.run = async (command, args) => {
+      if (
+        command === 'gh' &&
+        args[0] === 'issue' &&
+        args[1] === 'view' &&
+        args.includes('--json')
+      ) {
+        const issue = Number(args[2])
+        return ok(
+          JSON.stringify({
+            number: issue,
+            body: bodies.get(issue) ?? '',
+            labels: [],
+          }),
+        )
+      }
+      if (
+        command === 'gh' &&
+        args[0] === 'issue' &&
+        args[1] === 'edit' &&
+        args.includes('--body')
+      ) {
+        const index = args.indexOf('--body')
+        bodies.set(Number(args[2]), args[index + 1] ?? '')
+        return ok()
+      }
+      return original(command, args)
+    }
+    const prompts: string[] = []
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: current.git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+      sessions: () => ({
+        prompt: (request) => {
+          prompts.push(request.content[0]?.text ?? '')
+          return Promise.resolve({ accepted: true as const })
+        },
+      }),
+    })
+    const scanned = (await tool.execute({ action: 'scan' }, EXEC)) as {
+      deliveries: Array<Record<string, unknown>>
+    }
+    expect(scanned.deliveries).toMatchObject([
+      { issue: 7, stage: 'explore', status: 'confirmed', marker: { action: 'updated' } },
+    ])
+    expect(prompts).toHaveLength(1)
+    expect(bodies.get(7)).toContain('Owner description')
+    expect(bodies.get(7)).toContain('<!-- keep this unrelated marker -->')
+    expect(bodies.get(7)).toContain('<!-- dsh-studio:backlog-session sessionId=session-7 -->')
+  })
+
+  it('rejects a copied sessionId marker without prompting or replacing the original binding', async () => {
+    const events = [
+      {
+        id: 32,
+        event: 'labeled',
+        label: { name: 'openspec-explore' },
+        actor: { login: 'owner' },
+        issue: { number: 7 },
+        created_at: '2026-01-01T00:05:00.000Z',
+      },
+    ]
+    const current = await harness({
+      apiHandler: (method, path) => {
+        if (method === 'GET' && path.includes('/issues/events')) {
+          return { status: 200, data: events }
+        }
+        if (method === 'GET' && /\/issues\/7$/u.test(path)) {
+          return {
+            status: 200,
+            data: {
+              number: 7,
+              state: 'OPEN',
+              body: 'Owner description\n\n<!-- dsh-studio:backlog-session sessionId=session-other -->',
+              labels: [{ name: 'openspec-explore' }],
+            },
+          }
+        }
+        return undefined
+      },
+    })
+    await writeIssueBinding(current.root, {
+      version: 1,
+      repository: 'owner/repo',
+      issue: 7,
+      checkout: current.root,
+      taskId: 'task-7',
+      sessionId: 'session-7',
+      status: 'active',
+      change: 'auth',
+      participation: 'label-driven',
+      stageHistory: [],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    const prompts: string[] = []
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: current.git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+      sessions: () => ({
+        prompt: (request) => {
+          prompts.push(request.content[0]?.text ?? '')
+          return Promise.resolve({ accepted: true as const })
+        },
+      }),
+    })
+    const scanned = (await tool.execute({ action: 'scan' }, EXEC)) as {
+      deliveries: Array<Record<string, unknown>>
+    }
+    expect(prompts).toEqual([])
+    expect(String(scanned.deliveries[0]?.error)).toMatch(/sessionId marker/u)
+    const binding = await readIssueBinding(current.root, 7)
+    expect(binding).toMatchObject({
+      status: 'suspended',
+      sessionId: 'session-7',
+      taskId: 'task-7',
     })
   })
 

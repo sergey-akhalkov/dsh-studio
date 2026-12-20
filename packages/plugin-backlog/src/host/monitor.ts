@@ -29,11 +29,12 @@ import {
 } from './implementation.js'
 import {
   deliverIssueWork,
+  deliverSharedDecision,
   ensureIssueTask,
   type IssueSessionApi,
   recordIssueStage,
 } from './issue-delivery.js'
-import { transitionIssueLabels } from './publisher.js'
+import { transitionIssueLabels, writeIssueSessionMarker } from './publisher.js'
 import { attributedIssues } from './release.js'
 import { releaseMonitorDecision } from './release-monitor.js'
 import { readReleaseState } from './release-state.js'
@@ -44,6 +45,7 @@ import {
   acquireLease,
   appendJournalEntry,
   type IdentityRecord,
+  type IssueBinding,
   listIssueBindings,
   listMonitorRecords,
   type MonitorRecord,
@@ -236,6 +238,27 @@ function sameIssueSet(left: readonly number[], right: readonly number[]): boolea
   const a = [...new Set(left)].sort((x, y) => x - y)
   const b = [...new Set(right)].sort((x, y) => x - y)
   return a.length === b.length && a.every((value, index) => value === b[index])
+}
+
+/**
+ * The shared change all covered issue bindings participate in, when every
+ * binding names the same change and coordinating session.
+ */
+function sharedChangeOf(
+  bindings: readonly IssueBinding[],
+): { readonly change: string; readonly coordinator: string } | undefined {
+  const first = bindings[0]
+  if (
+    bindings.length <= 1 ||
+    first?.change === undefined ||
+    first.coordinator === undefined ||
+    !bindings.every(
+      (binding) => binding.change === first.change && binding.coordinator === first.coordinator,
+    )
+  ) {
+    return undefined
+  }
+  return { change: first.change, coordinator: first.coordinator }
 }
 
 /** Whether a GitHub account is the configured app for this monitor identity. */
@@ -2778,21 +2801,10 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                   ),
                 )
                 .filter((binding): binding is NonNullable<typeof binding> => binding !== undefined)
-              const sharedChange =
-                coveredBindings.length > 1 &&
-                coveredBindings.every(
-                  (binding) =>
-                    binding.change !== undefined &&
-                    binding.change === coveredBindings[0]?.change &&
-                    binding.coordinator !== undefined &&
-                    binding.coordinator === coveredBindings[0]?.coordinator,
-                )
-                  ? coveredBindings[0]?.change
-                  : undefined
-              const coordinatorSession = coveredBindings[0]?.coordinator
+              const shared = sharedChangeOf(coveredBindings)
               const targets =
-                sharedChange !== undefined
-                  ? coveredBindings.filter((binding) => binding.sessionId === coordinatorSession)
+                shared !== undefined
+                  ? coveredBindings.filter((binding) => binding.sessionId === shared.coordinator)
                   : coveredBindings
               for (const binding of targets) {
                 const issue = binding.issue
@@ -2877,7 +2889,10 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           for (const [issue, events] of [...eventsByIssue.entries()].sort(
             (left, right) => left[0] - right[0],
           )) {
-            const issueView = await deps.api.request<{ readonly labels?: unknown }>({
+            const issueView = await deps.api.request<{
+              readonly labels?: unknown
+              readonly body?: unknown
+            }>({
               method: 'GET',
               path: `/repos/${repository}/issues/${String(issue)}`,
               token,
@@ -2892,6 +2907,12 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                       isRecord(label) && typeof label.name === 'string' ? [label.name] : [],
                     ),
                   )
+                : undefined
+            const issueBody =
+              issueView.status === 200 &&
+              isRecord(issueView.data) &&
+              typeof issueView.data.body === 'string'
+                ? issueView.data.body
                 : undefined
             if (currentLabels === undefined) {
               deliveries.push({
@@ -3019,14 +3040,40 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                   event: chosen.eventId,
                   prompt,
                   session,
+                  ...(issueBody === undefined ? {} : { issueBody }),
                   ...(signal === undefined ? {} : { signal }),
                   now,
                 })
+                const bound = await readIssueBinding(root, issue)
+                let marker:
+                  | { readonly action: 'updated' | 'unchanged' }
+                  | { readonly error: string }
+                  | undefined
+                if (bound?.sessionId !== undefined) {
+                  try {
+                    marker = {
+                      action: (
+                        await writeIssueSessionMarker({
+                          root,
+                          issue,
+                          sessionId: bound.sessionId,
+                          token,
+                          gh: deps.gh,
+                          ...(signal === undefined ? {} : { signal }),
+                          now: new Date(now()).toISOString(),
+                        })
+                      ).action,
+                    }
+                  } catch (error) {
+                    marker = { error: error instanceof Error ? error.message : String(error) }
+                  }
+                }
                 deliveries.push({
                   issue: chosen.issue,
                   stage: chosen.stage,
                   eventId: chosen.eventId,
                   ...delivery,
+                  ...(marker === undefined ? {} : { marker }),
                 })
               }
               const binding = await readIssueBinding(root, issue)
@@ -3319,17 +3366,12 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           if (confirmed.length > 0) {
             const lostBeforeConfirm = await lostLease()
             if (lostBeforeConfirm !== undefined) return lostBeforeConfirm
-            await writeMonitorRecord(root, number, {
-              ...records,
-              processedRemarks: {
-                ...(records?.processedRemarks ?? {}),
-                ...Object.fromEntries(confirmed.map((remark) => [remark.id, remark.revision])),
-              },
-            })
             const coveredIssues = coveredIssuesOf(pullRequest.body)
+            const coveredBindings: IssueBinding[] = []
             for (const issue of coveredIssues) {
               const binding = await readIssueBinding(root, issue)
               if (binding === undefined) continue
+              coveredBindings.push(binding)
               const newReplies = confirmed.flatMap((remark) => {
                 const reply = replyForRemark(
                   live.entry,
@@ -3357,6 +3399,46 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                 }))
               }
             }
+            // The coordinator handled the remark once; the other participating
+            // sessions receive the confirmed outcome through their own delivery
+            // records, so a retry cannot prompt them twice.
+            const shared = sharedChangeOf(coveredBindings)
+            const outcomeSession = deps.sessions?.()
+            if (shared !== undefined && outcomeSession !== undefined) {
+              for (const remark of confirmed) {
+                const reply = replyForRemark(
+                  live.entry,
+                  remark,
+                  live.identity.appLogin,
+                  live.identity.appAccountId,
+                )
+                const outcome = (reply?.body ?? '').replace(replyMarker(remark), '').trim()
+                await deliverSharedDecision({
+                  root,
+                  repository,
+                  change: shared.change,
+                  stage: 'outcome',
+                  event: `${remark.id}@${remark.revision}`,
+                  session: outcomeSession,
+                  excludeSessionId: shared.coordinator,
+                  promptForIssue: (binding) =>
+                    `Confirmed outcome of the owner remark on pull request #${String(number)} for shared change "${shared.change}" (issue #${String(binding.issue)}): ${outcome === '' ? 'the app reply is confirmed' : outcome}`,
+                  now,
+                  ...(signal === undefined ? {} : { signal }),
+                })
+              }
+            }
+            // Record the confirmation only after every outcome delivery settled,
+            // so a failed delivery is retried instead of being hidden as processed.
+            const lostBeforeRecord = await lostLease()
+            if (lostBeforeRecord !== undefined) return lostBeforeRecord
+            await writeMonitorRecord(root, number, {
+              ...records,
+              processedRemarks: {
+                ...(records?.processedRemarks ?? {}),
+                ...Object.fromEntries(confirmed.map((remark) => [remark.id, remark.revision])),
+              },
+            })
           }
           return {
             ok: pending.length === 0,

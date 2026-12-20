@@ -765,6 +765,10 @@ export interface SharedDecisionInput {
   readonly event: string
   readonly session: IssueSessionApi
   readonly promptForIssue: (binding: IssueBinding) => string
+  /** Explicit covered issues; without it every issue bound to the change receives it. */
+  readonly issues?: readonly number[]
+  /** The session that already handled the decision, when it must not receive the outcome again. */
+  readonly excludeSessionId?: string
   readonly now?: () => number
   readonly signal?: AbortSignal
 }
@@ -785,13 +789,16 @@ export async function deliverSharedDecision(input: SharedDecisionInput): Promise
   const bindings = (await listIssueBindings(input.root))
     .filter(
       (binding) =>
-        binding.change === input.change &&
+        (input.issues === undefined
+          ? binding.change === input.change
+          : input.issues.includes(binding.issue)) &&
         binding.repository === input.repository &&
-        binding.status !== 'suspended',
+        binding.status !== 'suspended' &&
+        (input.excludeSessionId === undefined || binding.sessionId !== input.excludeSessionId),
     )
     .sort((left, right) => left.issue - right.issue)
   if (bindings.length === 0) {
-    throw new Error(`backlog: no issue bindings participate in shared change "${input.change}"`)
+    return []
   }
   const results: Array<{
     readonly issue: number
@@ -813,6 +820,133 @@ export async function deliverSharedDecision(input: SharedDecisionInput): Promise
     results.push({ issue: binding.issue, coordinator: binding.coordinator, result })
   }
   return results
+}
+
+export interface PublishedChangeInput {
+  readonly root: string
+  readonly repository: string
+  readonly change: string
+  readonly issues: readonly number[]
+  readonly schedule?: ScheduleApi
+  readonly session: IssueSessionApi
+  readonly stage: string
+  readonly event: string
+  readonly promptForIssue: (binding: IssueBinding) => string
+  readonly excludeSessionId?: string
+  /** The completed stage recorded for every covered issue, when applicable. */
+  readonly stageRecord?: {
+    readonly stage: string
+    readonly pullRequest?: number
+  }
+  readonly participation?: string
+  readonly now?: () => number
+  readonly signal?: AbortSignal
+}
+
+/**
+ * Record a published proposal or implementation pull request against every
+ * covered issue: establish missing persistent issue tasks, deliver the result
+ * into the covered issue sessions, record the change and stage history, and
+ * assign the shared change's coordinator once the covered sessions exist.
+ */
+export async function deliverPublishedChange(input: PublishedChangeInput): Promise<{
+  readonly deliveries: readonly {
+    readonly issue: number
+    readonly coordinator: string | undefined
+    readonly result: IssueDeliveryResult
+  }[]
+  readonly errors: readonly string[]
+}> {
+  const issues = [...new Set(input.issues)].sort((left, right) => left - right)
+  const errors: string[] = []
+  if (input.schedule !== undefined) {
+    for (const issue of issues) {
+      try {
+        await ensureIssueTask({
+          root: input.root,
+          registryRoot: input.root,
+          repository: input.repository,
+          issue,
+          schedule: input.schedule,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+          ...(input.now === undefined ? {} : { now: input.now }),
+        })
+      } catch (error) {
+        errors.push(
+          `issue #${String(issue)}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    }
+  }
+  const deliveries = await deliverSharedDecision({
+    root: input.root,
+    repository: input.repository,
+    change: input.change,
+    issues,
+    stage: input.stage,
+    event: input.event,
+    session: input.session,
+    promptForIssue: input.promptForIssue,
+    ...(input.excludeSessionId === undefined ? {} : { excludeSessionId: input.excludeSessionId }),
+    ...(input.now === undefined ? {} : { now: input.now }),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  const at = new Date((input.now ?? Date.now)()).toISOString()
+  for (const issue of issues) {
+    const binding = await readIssueBinding(input.root, issue)
+    if (binding === undefined) continue
+    await updateIssueBinding(input.root, issue, (current) => {
+      const event =
+        input.stageRecord === undefined
+          ? undefined
+          : `pull-request:${String(input.stageRecord.pullRequest ?? '')}`
+      const recorded =
+        event !== undefined &&
+        current.stageHistory.some(
+          (entry) => entry.stage === input.stageRecord?.stage && entry.event === event,
+        )
+      return {
+        ...current,
+        change: input.change,
+        ...(input.participation !== undefined && current.participation === undefined
+          ? { participation: input.participation }
+          : {}),
+        ...(input.stageRecord === undefined ? {} : { stage: input.stageRecord.stage }),
+        stageHistory:
+          event === undefined || recorded
+            ? current.stageHistory
+            : [
+                ...current.stageHistory,
+                {
+                  stage: input.stageRecord?.stage ?? input.stage,
+                  event,
+                  status: 'completed',
+                  at,
+                  change: input.change,
+                  ...(input.stageRecord?.pullRequest === undefined
+                    ? {}
+                    : { pullRequest: input.stageRecord.pullRequest }),
+                },
+              ],
+        updatedAt: at,
+      }
+    })
+  }
+  if (issues.length > 1) {
+    const bindings = await Promise.all(issues.map((issue) => readIssueBinding(input.root, issue)))
+    if (bindings.every((binding) => binding?.sessionId !== undefined)) {
+      const coordinatorIssue = issues[0]
+      if (coordinatorIssue !== undefined) {
+        await assignSharedChange({
+          root: input.root,
+          change: input.change,
+          issues,
+          coordinatorIssue,
+        })
+      }
+    }
+  }
+  return { deliveries, errors }
 }
 
 export interface IssueToolDeps {

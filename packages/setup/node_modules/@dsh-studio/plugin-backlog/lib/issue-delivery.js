@@ -534,12 +534,15 @@ export async function completeExploreRequest(input) {
  */
 export async function deliverSharedDecision(input) {
     const bindings = (await listIssueBindings(input.root))
-        .filter((binding) => binding.change === input.change &&
+        .filter((binding) => (input.issues === undefined
+        ? binding.change === input.change
+        : input.issues.includes(binding.issue)) &&
         binding.repository === input.repository &&
-        binding.status !== 'suspended')
+        binding.status !== 'suspended' &&
+        (input.excludeSessionId === undefined || binding.sessionId !== input.excludeSessionId))
         .sort((left, right) => left.issue - right.issue);
     if (bindings.length === 0) {
-        throw new Error(`backlog: no issue bindings participate in shared change "${input.change}"`);
+        return [];
     }
     const results = [];
     for (const binding of bindings) {
@@ -557,6 +560,99 @@ export async function deliverSharedDecision(input) {
         results.push({ issue: binding.issue, coordinator: binding.coordinator, result });
     }
     return results;
+}
+/**
+ * Record a published proposal or implementation pull request against every
+ * covered issue: establish missing persistent issue tasks, deliver the result
+ * into the covered issue sessions, record the change and stage history, and
+ * assign the shared change's coordinator once the covered sessions exist.
+ */
+export async function deliverPublishedChange(input) {
+    const issues = [...new Set(input.issues)].sort((left, right) => left - right);
+    const errors = [];
+    if (input.schedule !== undefined) {
+        for (const issue of issues) {
+            try {
+                await ensureIssueTask({
+                    root: input.root,
+                    registryRoot: input.root,
+                    repository: input.repository,
+                    issue,
+                    schedule: input.schedule,
+                    ...(input.signal === undefined ? {} : { signal: input.signal }),
+                    ...(input.now === undefined ? {} : { now: input.now }),
+                });
+            }
+            catch (error) {
+                errors.push(`issue #${String(issue)}: ${error instanceof Error ? error.message : String(error)}`);
+            }
+        }
+    }
+    const deliveries = await deliverSharedDecision({
+        root: input.root,
+        repository: input.repository,
+        change: input.change,
+        issues,
+        stage: input.stage,
+        event: input.event,
+        session: input.session,
+        promptForIssue: input.promptForIssue,
+        ...(input.excludeSessionId === undefined ? {} : { excludeSessionId: input.excludeSessionId }),
+        ...(input.now === undefined ? {} : { now: input.now }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    const at = new Date((input.now ?? Date.now)()).toISOString();
+    for (const issue of issues) {
+        const binding = await readIssueBinding(input.root, issue);
+        if (binding === undefined)
+            continue;
+        await updateIssueBinding(input.root, issue, (current) => {
+            const event = input.stageRecord === undefined
+                ? undefined
+                : `pull-request:${String(input.stageRecord.pullRequest ?? '')}`;
+            const recorded = event !== undefined &&
+                current.stageHistory.some((entry) => entry.stage === input.stageRecord?.stage && entry.event === event);
+            return {
+                ...current,
+                change: input.change,
+                ...(input.participation !== undefined && current.participation === undefined
+                    ? { participation: input.participation }
+                    : {}),
+                ...(input.stageRecord === undefined ? {} : { stage: input.stageRecord.stage }),
+                stageHistory: event === undefined || recorded
+                    ? current.stageHistory
+                    : [
+                        ...current.stageHistory,
+                        {
+                            stage: input.stageRecord?.stage ?? input.stage,
+                            event,
+                            status: 'completed',
+                            at,
+                            change: input.change,
+                            ...(input.stageRecord?.pullRequest === undefined
+                                ? {}
+                                : { pullRequest: input.stageRecord.pullRequest }),
+                        },
+                    ],
+                updatedAt: at,
+            };
+        });
+    }
+    if (issues.length > 1) {
+        const bindings = await Promise.all(issues.map((issue) => readIssueBinding(input.root, issue)));
+        if (bindings.every((binding) => binding?.sessionId !== undefined)) {
+            const coordinatorIssue = issues[0];
+            if (coordinatorIssue !== undefined) {
+                await assignSharedChange({
+                    root: input.root,
+                    change: input.change,
+                    issues,
+                    coordinatorIssue,
+                });
+            }
+        }
+    }
+    return { deliveries, errors };
 }
 const ISSUE_OUTPUT = {
     schema: { type: 'object', additionalProperties: true },

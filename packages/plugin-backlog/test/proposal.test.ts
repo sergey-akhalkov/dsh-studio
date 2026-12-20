@@ -19,6 +19,7 @@ import {
   repairProposalBacklink,
   selectProposalCandidates,
 } from '../src/host/proposal.ts'
+import type { ScheduleApi } from '../src/host/schedule.ts'
 import {
   checkoutLockFile,
   readIssueBinding,
@@ -1586,6 +1587,100 @@ describe('proposal pull request', () => {
         change: 'add-thing',
         coordinator: 'session-7',
       })
+    }
+  })
+
+  it('delivers an approved shared proposal to new persistent issue sessions and records their coordinator', async () => {
+    const directory = await lockedPlan({ candidates: [7, 8] })
+    await writeFile(
+      join(directory, 'openspec', 'changes', 'add-thing', 'proposal.md'),
+      'Fixes #7\nFixes #8\n',
+      'utf8',
+    )
+    const stub = openRunner({
+      issueLabels: ['approved for work'],
+      postedBody: 'Plan summary\n\nRefs #7\nRefs #8\n',
+    })
+    const tasks: Array<{
+      readonly id: string
+      readonly title: string
+      readonly prompt: string
+      readonly status: string
+    }> = []
+    const schedule: ScheduleApi = {
+      create: (request) => {
+        const task = {
+          id: `task-${String(tasks.length + 1)}`,
+          title: request.title,
+          prompt: request.prompt,
+          status: 'active',
+        }
+        tasks.push(task)
+        return Promise.resolve(task)
+      },
+      list: () => Promise.resolve({ items: tasks, total: tasks.length }),
+      edit: () => Promise.resolve(undefined),
+    }
+    const prompts: Array<{ sessionId: string; text: string }> = []
+    const created: Array<{ issue: number; text: string }> = []
+    const tool = buildProposalTool({
+      resolveRoot: () => directory,
+      gh: stub,
+      git: stub,
+      openspec: stub,
+      token: () => Promise.resolve('installation-token'),
+      reviews: () => passReviews(),
+      readConfig: () => configAt(directory),
+      now: () => NOW,
+      schedule: () => schedule,
+      sessions: () => ({
+        prompt: (request) => {
+          prompts.push({ sessionId: request.sessionId, text: request.content[0]?.text ?? '' })
+          return Promise.resolve({ accepted: true })
+        },
+        create: (request) => {
+          const issue = Number(request.requestId.split('/')[0])
+          created.push({ issue, text: request.content[0]?.text ?? '' })
+          return Promise.resolve({ sessionId: `session-${String(issue)}` })
+        },
+      }),
+    })
+    const opened = (await tool.execute(
+      {
+        action: 'open',
+        name: 'add-thing',
+        runId: 'run-1',
+        title: 'Proposal: add thing',
+        issues: [7, 8],
+      },
+      exec,
+    )) as { number: number; deliveries?: Array<{ issue: number; status: string }> }
+    expect(opened.number).toBe(12)
+    expect(opened.deliveries).toMatchObject([
+      { issue: 7, status: 'confirmed' },
+      { issue: 8, status: 'confirmed' },
+    ])
+    expect(tasks.map((task) => task.title)).toEqual(['Backlog issue #7', 'Backlog issue #8'])
+    expect(prompts).toEqual([])
+    expect(created.map((entry) => entry.issue)).toEqual([7, 8])
+    expect(created[0]?.text).toContain('pull request #12')
+    expect(created[1]?.text).toContain('pull request #12')
+    for (const issue of [7, 8]) {
+      const binding = await readIssueBinding(directory, issue)
+      expect(binding).toMatchObject({
+        sessionId: `session-${String(issue)}`,
+        change: 'add-thing',
+        coordinator: 'session-7',
+        participation: 'nightly',
+      })
+      expect(binding?.stageHistory).toContainEqual(
+        expect.objectContaining({
+          stage: 'propose',
+          status: 'completed',
+          change: 'add-thing',
+          pullRequest: 12,
+        }),
+      )
     }
   })
 

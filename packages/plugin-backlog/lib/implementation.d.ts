@@ -1,8 +1,10 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
+import { type IssueSessionApi } from './issue-delivery.js';
 import { type IssueDiscussionComment } from './proposal.js';
 import { type ReleaseBump } from './release.js';
+import type { ScheduleApi } from './schedule.js';
 import { type ArchiveRecord, type MonitorRecord, type PresentationRecord } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
@@ -598,6 +600,12 @@ export interface ImplementationToolDeps {
     readonly reviews: () => ReviewStatusApi | undefined;
     readonly mergeGate?: () => MergeGateApi | undefined;
     readonly receipts: () => AutomationReceiptApi | undefined;
+    /** Delivers the published result to bound persistent issue sessions. */
+    readonly sessions?: () => IssueSessionApi | undefined;
+    /** Establishes missing persistent issue tasks for the published issues. */
+    readonly schedule?: () => ScheduleApi | undefined;
+    /** The calling Host session, so its own issue is not prompted twice. */
+    readonly callerSessionId?: (exec: ToolRunContext) => string | undefined;
     readonly readConfig?: (root: string) => BacklogConfig;
     readonly now?: () => number;
 }
