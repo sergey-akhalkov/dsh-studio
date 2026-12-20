@@ -69,7 +69,7 @@ The always-on rule is a hard budget, not a preference. The package test measures
 | Working contract                     | 6,300 bytes | ~1.6k tokens        |
 | RTK routing rule                     | 884 bytes   | ~0.2k tokens        |
 | Serena code-surface trigger          | 733 bytes   | ~0.2k tokens        |
-| Answer-page trigger                  | 592 bytes   | ~0.15k tokens       |
+| Answer-page trigger                  | 599 bytes   | ~0.15k tokens       |
 | **All five, active**                 |             | **~2.8k tokens**    |
 
 The `rtk` skill body is 3,618 bytes and loads only when invoked, so it is not in the per-step table.
