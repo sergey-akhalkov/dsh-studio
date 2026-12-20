@@ -336,8 +336,7 @@ function statHint(info: BigIntStats): string {
 
 function expectedGitType(info: BigIntStats, mode: string): boolean {
   if (mode === '120000') return info.isSymbolicLink()
-  if (mode === '160000') return info.isDirectory()
-  return info.isFile()
+  return mode !== '160000' && info.isFile()
 }
 
 interface IndexRecord {
@@ -695,7 +694,11 @@ async function validateDigestEntry(
     if (state.kind === 'git') {
       // Unchanged tracked inputs are proven by Git identity; the stat hint only
       // detects a possible working-tree change without re-reading clean files.
-      if (!expectedGitType(info, state.mode) || statHint(info) !== state.hint) {
+      if (
+        state.mode === '160000' ||
+        !expectedGitType(info, state.mode) ||
+        statHint(info) !== state.hint
+      ) {
         valid = false
       }
       return
@@ -893,6 +896,7 @@ async function computeWorktreeDigest(
   runGit: GitRunner,
   signal: AbortSignal | undefined,
   options: WorktreeDigestOptions,
+  attempt = 0,
 ): Promise<string | undefined> {
   const preloadedEntries = options.preloadedEntries
   let headBytes: Buffer | undefined
@@ -1001,6 +1005,12 @@ async function computeWorktreeDigest(
       }
       const record = parsedIndex.records.get(path)
       if (record === undefined) {
+        cacheable = false
+        return
+      }
+      // A submodule's working-tree content and nested state can change without
+      // altering the superproject directory metadata; never cache around it.
+      if (record.mode === '160000') {
         cacheable = false
         return
       }
@@ -1209,6 +1219,31 @@ async function computeWorktreeDigest(
     return undefined
   }
   parts.push(diff)
+  if (options.preloadedStatus === undefined) {
+    // A file added between the first status and the Git/file walk would be
+    // cached without ever entering the digest. Re-read status before publishing
+    // and retry from scratch while it disagrees with the captured snapshot.
+    throwIfAbortedSignal(signal)
+    digestMetrics.statusCalls += 1
+    let verifiedStatus: Buffer
+    try {
+      verifiedStatus = await runGit(
+        ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
+        cwd,
+        signal,
+      )
+    } catch (error) {
+      rethrowIfAborted(error, signal)
+      return undefined
+    }
+    throwIfAbortedSignal(signal)
+    if (!verifiedStatus.equals(status)) {
+      if (attempt < 2) {
+        return computeWorktreeDigest(root, cwd, runGit, signal, options, attempt + 1)
+      }
+      cacheable = false
+    }
+  }
   const digest = hashParts(parts)
   if (
     signal?.aborted !== true &&

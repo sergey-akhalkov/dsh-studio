@@ -345,6 +345,50 @@ describe('WorktreeIndex', () => {
     expect(index.canonicalDigest()).not.toBe(before)
   })
 
+  it('detects submodule content and HEAD changes on refresh', async () => {
+    const origin = await repository()
+    await writeFile(join(origin, 'inner.txt'), 'one\n')
+    git(origin, ['add', '-A'])
+    git(origin, ['commit', '-qm', 'sub'])
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    await writeFile(join(dir, 'root.txt'), 'root\n')
+    git(dir, ['-c', 'protocol.file.allow=always', 'submodule', 'add', origin, 'mod'])
+    git(dir, ['commit', '-qm', 'base'])
+
+    const index = new WorktreeIndex(dir)
+    await index.refresh()
+    expect(index.completeness).toBe(true)
+    expect(index.trackedEntries.get('mod')).toMatchObject({ mode: '160000', type: 'gitlink' })
+    const clean = index.canonicalDigest()
+
+    const originalInner = await readFile(join(dir, 'mod', 'inner.txt'))
+    await writeFile(join(dir, 'mod', 'inner.txt'), 'two\n')
+    await index.refresh()
+    expect(index.dirtyEntries.has('mod')).toBe(true)
+    expect(index.canonicalDigest()).not.toBe(clean)
+
+    await writeFile(join(dir, 'mod', 'inner.txt'), originalInner)
+    await index.refresh()
+    expect(index.canonicalDigest()).toBe(clean)
+
+    git(join(dir, 'mod'), ['config', 'core.autocrlf', 'false'])
+    await writeFile(join(dir, 'mod', 'inner.txt'), 'three\n')
+    git(join(dir, 'mod'), ['add', '-A'])
+    git(join(dir, 'mod'), [
+      '-c',
+      'user.name=sub-test',
+      '-c',
+      'user.email=sub@example.test',
+      'commit',
+      '-qm',
+      'sub2',
+    ])
+    await index.refresh()
+    expect(index.dirtyEntries.has('mod')).toBe(true)
+    expect(index.canonicalDigest()).not.toBe(clean)
+  })
+
   it('marks completeness false when Git fails or the index is uncertain', async () => {
     const dir = await repository()
     await writeFile(join(dir, 'a.txt'), 'a\n')

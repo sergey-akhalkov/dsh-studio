@@ -256,7 +256,7 @@ describe('worktree digest incremental cache', () => {
     const digest = await worktreeDigest(dir, counter.runGit)
     expect(digest).toBe(await legacyWorktreeDigest(dir, dir))
     const cold = metricDelta(before, worktreeDigestMetrics())
-    expect(cold.statusCalls).toBe(1)
+    expect(cold.statusCalls).toBe(2)
     expect(cold.filesScanned).toBe(1)
     expect(cold.bytesHashed).toBe(0)
 
@@ -277,7 +277,7 @@ describe('worktree digest incremental cache', () => {
     expect(edited).not.toBe(digest)
     expect(edited).toBe(await legacyWorktreeDigest(dir, dir))
     const edit = metricDelta(editBefore, worktreeDigestMetrics())
-    expect(edit.statusCalls).toBe(1)
+    expect(edit.statusCalls).toBe(2)
     expect(edit.filesScanned).toBe(1)
     expect(edit.bytesHashed).toBe(0)
   })
@@ -315,9 +315,72 @@ describe('worktree digest incremental cache', () => {
     expect(edited).not.toBe(clean)
     expect(edited).toBe(await legacyWorktreeDigest(dir, dir))
     const delta = metricDelta(before, worktreeDigestMetrics())
-    expect(delta.statusCalls).toBe(1)
+    expect(delta.statusCalls).toBe(2)
     expect(delta.filesScanned).toBe(1)
     expect(delta.bytesHashed).toBe(0)
+  })
+
+  it('retries when a new untracked file appears between status and ls-files --others', async () => {
+    const { dir } = await committedRepository()
+    const racedPath = join(dir, 'src', 'raced.txt')
+    let injected = false
+    const runner: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (!injected && args[0] === 'ls-files' && args[1] === '-z' && args.includes('--others')) {
+        injected = true
+        await writeFile(racedPath, 'raced\n')
+      }
+      return defaultGit(args, cwd, signal, env, stdin)
+    }
+    clearWorktreeDigestCache()
+    resetWorktreeDigestMetrics()
+    const first = await worktreeDigest(dir, runner)
+    expect(injected).toBe(true)
+    expect(first).toBeDefined()
+    expect(first).toBe(await legacyWorktreeDigest(dir, dir))
+    // The warm entry matches the retried digest and still detects the new file.
+    expect(await worktreeDigest(dir, runner)).toBe(first)
+    expect(await worktreeDigest(dir, runner)).toBe(await legacyWorktreeDigest(dir, dir))
+  })
+
+  it('invalidates the digest when submodule content or HEAD changes', async () => {
+    const origin = await repository('wf-snapshot-sub-origin-')
+    await writeFile(join(origin, 'inner.txt'), 'one\n')
+    git(origin, ['add', '-A'])
+    git(origin, ['commit', '-qm', 'sub'])
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    await writeFile(join(dir, 'root.txt'), 'root\n')
+    git(dir, ['-c', 'protocol.file.allow=always', 'submodule', 'add', origin, 'mod'])
+    git(dir, ['commit', '-qm', 'base'])
+    clearWorktreeDigestCache()
+    resetWorktreeDigestMetrics()
+    const clean = await worktreeDigest(dir, defaultGit)
+    expect(clean).toBeDefined()
+    expect(clean).toBe(await legacyWorktreeDigest(dir, dir))
+
+    const originalInner = await readFile(join(dir, 'mod', 'inner.txt'))
+    await writeFile(join(dir, 'mod', 'inner.txt'), 'two\n')
+    const dirty = await worktreeDigest(dir, defaultGit)
+    expect(dirty).not.toBe(clean)
+    expect(dirty).toBe(await legacyWorktreeDigest(dir, dir))
+
+    await writeFile(join(dir, 'mod', 'inner.txt'), originalInner)
+    expect(await worktreeDigest(dir, defaultGit)).toBe(clean)
+    git(join(dir, 'mod'), ['config', 'core.autocrlf', 'false'])
+    await writeFile(join(dir, 'mod', 'inner.txt'), 'three\n')
+    git(join(dir, 'mod'), ['add', '-A'])
+    git(join(dir, 'mod'), [
+      '-c',
+      'user.name=sub-test',
+      '-c',
+      'user.email=sub@example.test',
+      'commit',
+      '-qm',
+      'sub2',
+    ])
+    const moved = await worktreeDigest(dir, defaultGit)
+    expect(moved).not.toBe(clean)
+    expect(moved).toBe(await legacyWorktreeDigest(dir, dir))
   })
 
   it('reuses verified content and detects size/mtime-preserving edits and new files', async () => {
@@ -336,7 +399,7 @@ describe('worktree digest incremental cache', () => {
     expect(first).toBe(await legacyWorktreeDigest(dir, dir))
     const cold = worktreeDigestMetrics()
     expect(cold.fullRecomputes).toBe(1)
-    expect(cold.statusCalls).toBe(1)
+    expect(cold.statusCalls).toBe(2)
     expect(cold.filesScanned).toBeGreaterThan(0)
     expect(cold.bytesHashed).toBeGreaterThan(0)
     expect(cold.cacheHits).toBe(0)
@@ -366,7 +429,7 @@ describe('worktree digest incremental cache', () => {
     expect(editedUntracked).toBe(await legacyWorktreeDigest(dir, dir))
     const afterUntrackedEdit = metricDelta(before, worktreeDigestMetrics())
     expect(afterUntrackedEdit.fullRecomputes).toBe(1)
-    expect(afterUntrackedEdit.statusCalls).toBe(1)
+    expect(afterUntrackedEdit.statusCalls).toBe(2)
 
     // A tracked working-tree edit with identical size and restored mtime invalidates too.
     await writeFile(trackedDirty, 'cccc')
@@ -440,21 +503,21 @@ describe('worktree digest incremental cache', () => {
     const counter = countingRunner()
     const digest = await worktreeDigest(dir, counter.runGit)
     expect(digest).toBe(await legacyWorktreeDigest(dir, dir))
-    expect(counter.statusCalls()).toBe(1)
+    expect(counter.statusCalls()).toBe(2)
 
     invalidateWorktreeDigest(dir, ['unrelated/none.txt'])
     expect(await worktreeDigest(dir, counter.runGit)).toBe(digest)
-    expect(counter.statusCalls()).toBe(1)
+    expect(counter.statusCalls()).toBe(2)
     expect(worktreeDigestMetrics().cacheHits).toBe(1)
 
     invalidateWorktreeDigest(dir, ['src/clean.ts'])
     expect(await worktreeDigest(dir, counter.runGit)).toBe(digest)
-    expect(counter.statusCalls()).toBe(2)
+    expect(counter.statusCalls()).toBe(4)
     expect(worktreeDigestMetrics().fullRecomputes).toBe(2)
 
     clearWorktreeDigestCache(dir)
     expect(await worktreeDigest(dir, counter.runGit)).toBe(digest)
-    expect(counter.statusCalls()).toBe(3)
+    expect(counter.statusCalls()).toBe(6)
   })
 
   it('single-flights concurrent Git status walks and serializes refreshes per worktree', async () => {
@@ -491,7 +554,7 @@ describe('worktree digest incremental cache', () => {
     const oracle = await legacyWorktreeDigest(dir, dir)
     const results = await Promise.all(Array.from({ length: 5 }, () => worktreeDigest(dir, slowGit)))
     expect(results.every((value) => value === oracle)).toBe(true)
-    expect(statusCalls).toBe(1)
+    expect(statusCalls).toBe(2)
     expect(maxActiveStatus).toBe(1)
     const concurrent = worktreeDigestMetrics()
     expect(concurrent.fullRecomputes).toBe(1)
@@ -505,7 +568,7 @@ describe('worktree digest incremental cache', () => {
     ])
     expect(refreshed[0]).toBe(oracle)
     expect(refreshed[1]).toBe(oracle)
-    expect(statusCalls).toBe(2)
+    expect(statusCalls).toBe(4)
     expect(maxActiveStatus).toBe(1)
   })
 
@@ -546,7 +609,7 @@ describe('worktree digest incremental cache', () => {
     controller.abort(new Error('one consumer cancelled'))
     await expect(cancelled).rejects.toThrow(/cancelled|aborted/u)
     await expect(survivor).resolves.toBe(oracle)
-    expect(calls).toBe(1)
+    expect(calls).toBe(2)
     expect(worktreeDigestMetrics().singleFlightJoins).toBeGreaterThanOrEqual(1)
   })
 })

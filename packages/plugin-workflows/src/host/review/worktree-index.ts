@@ -422,6 +422,7 @@ export class WorktreeIndex {
   >()
   private refreshQueue: Promise<void> = Promise.resolve()
   private hasState = false
+  private hasGitlinks = false
   private gitIdentityKey = ''
   private indexPath = ''
   private statHints = new Map<string, string>()
@@ -617,6 +618,7 @@ export class WorktreeIndex {
 
       if (
         !full &&
+        !this.hasGitlinks &&
         pendingInvalidations.size === 0 &&
         this.hasState &&
         identityKey !== '' &&
@@ -652,6 +654,7 @@ export class WorktreeIndex {
       const parsedIndex: ParsedIndex =
         indexRaw === undefined ? { records: [], complete: false } : parseIndex(indexRaw)
       if (!parsedIndex.complete) complete = false
+      const hasGitlinks = parsedIndex.records.some((record) => record.mode === '160000')
       const parsedStatus: ParsedStatus =
         statusRaw === undefined ? { records: [], complete: false } : parseStatus(statusRaw)
       if (!parsedStatus.complete) complete = false
@@ -811,6 +814,7 @@ export class WorktreeIndex {
       this.contentDigests = digests
       this.completeness = complete
       this.gitIdentityKey = identityKey
+      this.hasGitlinks = hasGitlinks
       this.statHints = statHints
       this.hasState = true
       this.canonicalCache = undefined
