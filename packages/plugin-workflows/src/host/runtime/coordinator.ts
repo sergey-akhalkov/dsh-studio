@@ -5,7 +5,7 @@ import {
   type RuntimeLease,
   type WorkflowEvent,
 } from './contracts.js'
-import { type EventInput, EventIntake, type EventSubmitResult } from './event-intake.js'
+import { type EventInput, EventIntake, type EventSubmitResult, eventArea } from './event-intake.js'
 import { type JournalAppendResult, RuntimeJournal } from './journal.js'
 import { LeaseManager, type LeaseManagerOptions } from './leases.js'
 import {
@@ -37,7 +37,7 @@ export interface CoordinatorOptions {
     readonly now?: () => number
   }
   /** Runs in the scheduler after durable persistence; rules/decisions live here. */
-  readonly onEvent?: (event: WorkflowEvent, queuedAt: number) => void | Promise<void>
+  readonly onEvent: (event: WorkflowEvent, queuedAt: number) => void | Promise<void>
 }
 
 export interface CoordinatorMetrics {
@@ -48,6 +48,12 @@ export interface CoordinatorMetrics {
   readonly failedEvents: number
   readonly pendingOutbox: number
   readonly projection: ReturnType<ProjectionStore['snapshot']>
+}
+
+interface PendingApply {
+  readonly event: WorkflowEvent
+  readonly area: string
+  readonly queuedAt: number
 }
 
 /**
@@ -65,20 +71,26 @@ export class RuntimeCoordinator {
   private startPromise: Promise<void> | undefined
   private disposed = false
   private drainChain: Promise<void> = Promise.resolve()
+  private drainTail: Promise<void> = Promise.resolve()
   private drainScheduled = false
   private retryTimer: ReturnType<typeof setTimeout> | undefined
   private retryAttempt = 0
   private persistedEvents = 0
   private failedEvents = 0
   private unresolvedEvents = new Set<string>()
-  private pendingApply = new Map<string, { event: WorkflowEvent; area: string; queuedAt: number }>()
-  private readonly onEvent?: CoordinatorOptions['onEvent']
+  private readonly applyQueues = new Map<string, PendingApply[]>()
+  private readonly applyQueued = new Set<string>()
+  private readonly appliedEvents = new Set<string>()
+  private readonly applyActive = new Set<string>()
+  private readonly retryBlocked = new Set<string>()
+  private applyJobSequence = 0
+  private readonly onEvent: CoordinatorOptions['onEvent'] | undefined
   private readonly startedAt: number
 
   constructor(options: CoordinatorOptions) {
     this.workspaceId = options.workspaceId
     this.areaDir = options.areaDir
-    this.onEvent = options.onEvent
+    this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : undefined
     this.startedAt = options.scheduler?.now?.() ?? options.intake?.now?.() ?? Date.now()
     this.projections = new ProjectionStore(options.projections)
     this.scheduler = new RuntimeScheduler(options.scheduler)
@@ -118,28 +130,21 @@ export class RuntimeCoordinator {
     return this.startPromise
   }
 
-  /** Reconcile durable journal records that have no applied watermark yet. */
+  /** Reconcile durable journal records that are not settled yet, in order per producer/area. */
   private async reconcilePersisted(): Promise<void> {
     try {
       const records = await this.journal.records()
-      const watermarks = await this.journal.watermarks()
+      const watermarks = this.journal.watermarks()
+      const keys = new Set<string>()
       for (const record of records) {
-        const area = record.event.sessionId
-          ? `${record.event.workspaceId}::${record.event.sessionId}`
-          : record.event.workspaceId
-        if (record.event.sequence <= (watermarks[area]?.appliedSequence ?? 0)) continue
-        const jobId = `replay:${record.event.eventId}`
-        const submitted = this.scheduler.submit({
-          id: jobId,
-          priority: PRIORITY.gateOrCancel,
-          workspaceId: record.event.workspaceId,
-          heavy: false,
-          run: async () => {
-            await this.applyPersisted(record.event, area, record.persistedAt)
-          },
-        })
-        if (submitted.ok) await submitted.promise
+        const event = record.event
+        const area = eventArea(event)
+        if (event.sequence <= (watermarks[area]?.settledSequence ?? 0)) continue
+        const key = this.enqueueApply({ event, area, queuedAt: record.persistedAt }, false)
+        keys.add(key)
       }
+      for (const key of keys) this.requestApply(key)
+      await this.scheduler.drain()
     } catch {
       // Corrupt journal requires explicit reconciliation; fail closed for protected operations.
       this.projections.poisonEvent(this.workspaceId, 'journal-unresolved')
@@ -190,11 +195,8 @@ export class RuntimeCoordinator {
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined
       if (this.disposed) return
-      const pending = [...this.pendingApply.values()]
-      this.pendingApply.clear()
-      for (const entry of pending) {
-        void this.applyPersisted(entry.event, entry.area, entry.queuedAt)
-      }
+      this.retryBlocked.clear()
+      for (const key of this.applyQueues.keys()) this.requestApply(key)
       this.scheduleDrain()
     }, delay)
     this.retryTimer.unref?.()
@@ -204,70 +206,172 @@ export class RuntimeCoordinator {
   async drainIntake(): Promise<number> {
     if (this.disposed) return 0
     await this.start()
-    let count = 0
-    for (const entry of this.intake.pendingForPersistence()) {
-      const event = entry.event
-      let appended: JournalAppendResult
-      try {
-        appended = await this.journal.append(event)
-      } catch {
-        this.failedEvents += 1
-        this.unresolvedEvents.add(event.eventId)
-        this.projections.poisonEvent(this.workspaceId, event.eventId)
-        this.scheduleRetry()
-        continue
+    return this.serializeDrain(async () => {
+      if (this.disposed) return 0
+      let count = 0
+      for (const entry of this.intake.pendingForPersistence()) {
+        const event = entry.event
+        let appended: JournalAppendResult
+        try {
+          appended = await this.journal.append(event)
+        } catch {
+          this.failedEvents += 1
+          this.unresolvedEvents.add(event.eventId)
+          this.projections.poisonEvent(this.workspaceId, event.eventId)
+          this.scheduleRetry()
+          continue
+        }
+        if (appended.status === 'gap') {
+          this.failedEvents += 1
+          this.unresolvedEvents.add(event.eventId)
+          this.projections.poisonEvent(this.workspaceId, event.eventId)
+          this.scheduleRetry()
+          continue
+        }
+        this.retryAttempt = 0
+        this.unresolvedEvents.delete(event.eventId)
+        this.projections.resolvePoisonEvent(this.workspaceId, event.eventId)
+        this.intake.markPersisted(entry.area, event.sequence)
+        this.persistedEvents += 1
+        count += 1
+        const key = this.enqueueApply(
+          { event, area: entry.area, queuedAt: entry.receivedAt },
+          false,
+        )
+        try {
+          await this.ensurePersistedMarks(entry.area, event.sequence)
+        } catch {
+          this.failedEvents += 1
+          this.unresolvedEvents.add(event.eventId)
+          this.projections.poisonEvent(this.workspaceId, event.eventId)
+          this.retryBlocked.add(key)
+          this.scheduleRetry()
+          continue
+        }
+        this.requestApply(key)
       }
-      if (appended.status === 'gap') {
-        this.failedEvents += 1
-        this.unresolvedEvents.add(event.eventId)
-        this.projections.poisonEvent(this.workspaceId, event.eventId)
-        this.scheduleRetry()
-        continue
-      }
-      this.retryAttempt = 0
-      this.unresolvedEvents.delete(event.eventId)
-      this.projections.resolvePoisonEvent(this.workspaceId, event.eventId)
-      this.intake.markPersisted(entry.area, event.sequence)
-      this.persistedEvents += 1
-      count += 1
-      const job = this.scheduler.submit({
-        id: `apply:${event.eventId}`,
-        priority: PRIORITY.gateOrCancel,
-        workspaceId: event.workspaceId,
-        heavy: false,
-        run: async () => {
-          await this.applyPersisted(event, entry.area, entry.receivedAt)
-        },
-      })
-      if (!job.ok) {
-        this.failedEvents += 1
-        this.projections.poisonEvent(this.workspaceId, event.eventId)
-      }
-    }
-    await this.scheduler.drain()
-    return count
+      await this.scheduler.drain()
+      return count
+    })
   }
 
-  private async applyPersisted(
-    event: WorkflowEvent,
-    area: string,
-    queuedAt: number,
-  ): Promise<void> {
+  private serializeDrain<T>(work: () => Promise<T>): Promise<T> {
+    const result = this.drainTail.then(work)
+    this.drainTail = result.then(
+      () => undefined,
+      () => undefined,
+    )
+    return result
+  }
+
+  private enqueueApply(entry: PendingApply, request: boolean): string {
+    const key = `${entry.event.producerId}\u0000${entry.area}`
+    if (!this.applyQueued.has(entry.event.eventId)) {
+      let queue = this.applyQueues.get(key)
+      if (queue === undefined) {
+        queue = []
+        this.applyQueues.set(key, queue)
+      }
+      queue.push(entry)
+      this.applyQueued.add(entry.event.eventId)
+    }
+    if (request) this.requestApply(key)
+    return key
+  }
+
+  private requestApply(key: string): void {
+    if (this.disposed || this.applyActive.has(key) || this.retryBlocked.has(key)) return
+    const queue = this.applyQueues.get(key)
+    if (queue === undefined || queue.length === 0) return
+    this.applyActive.add(key)
+    const submitted = this.scheduler.submit({
+      id: `apply:${++this.applyJobSequence}`,
+      priority: PRIORITY.gateOrCancel,
+      workspaceId: this.workspaceId,
+      heavy: false,
+      run: async () => {
+        await this.drainApplyQueue(key)
+      },
+    })
+    if (!submitted.ok) {
+      this.applyActive.delete(key)
+      const head = queue[0]
+      if (head !== undefined) {
+        this.failedEvents += 1
+        this.unresolvedEvents.add(head.event.eventId)
+        this.projections.poisonEvent(this.workspaceId, head.event.eventId)
+        this.retryBlocked.add(key)
+        this.scheduleRetry()
+      }
+      return
+    }
+    void submitted.promise.catch(() => {
+      this.applyActive.delete(key)
+      this.retryBlocked.add(key)
+      this.scheduleRetry()
+    })
+  }
+
+  private async drainApplyQueue(key: string): Promise<void> {
     try {
-      await this.onEvent?.(event, queuedAt)
-      await this.journal.advanceWatermark(area, 'applied', event.sequence)
-      this.intake.markApplied(area, event.sequence)
-      await this.journal.advanceWatermark(area, 'settled', event.sequence)
-      this.intake.markSettled(area, event.sequence)
+      while (!this.disposed) {
+        const queue = this.applyQueues.get(key)
+        const entry = queue?.[0]
+        if (queue === undefined || entry === undefined) {
+          this.applyQueues.delete(key)
+          return
+        }
+        const ok = await this.applyPersisted(key, entry)
+        if (!ok) return
+        queue.shift()
+        this.applyQueued.delete(entry.event.eventId)
+        if (queue.length === 0) this.applyQueues.delete(key)
+      }
+    } finally {
+      this.applyActive.delete(key)
+    }
+  }
+
+  private async ensurePersistedMarks(area: string, sequence: number): Promise<void> {
+    const marks = this.journal.watermarks()[area]
+    if ((marks?.observedSequence ?? 0) < sequence) {
+      await this.journal.advanceWatermark(area, 'observed', sequence)
+    }
+    if ((marks?.persistedSequence ?? 0) < sequence) {
+      await this.journal.advanceWatermark(area, 'persisted', sequence)
+    }
+  }
+
+  private async applyPersisted(key: string, entry: PendingApply): Promise<boolean> {
+    const { event, area, queuedAt } = entry
+    try {
+      await this.ensurePersistedMarks(area, event.sequence)
+      if (!this.appliedEvents.has(event.eventId)) {
+        if (this.onEvent === undefined) {
+          throw new Error('runtime coordinator has no event reducer')
+        }
+        await this.onEvent(event, queuedAt)
+        await this.journal.advanceWatermark(area, 'applied', event.sequence)
+        this.intake.markApplied(area, event.sequence)
+        this.appliedEvents.add(event.eventId)
+      }
+      const applied = this.journal.watermarks()[area]
+      if (event.sequence > (applied?.settledSequence ?? 0)) {
+        await this.journal.advanceWatermark(area, 'settled', event.sequence)
+        this.intake.markSettled(area, event.sequence)
+      }
       this.unresolvedEvents.delete(event.eventId)
       this.projections.resolvePoisonEvent(this.workspaceId, event.eventId)
-      this.pendingApply.delete(event.eventId)
+      this.retryBlocked.delete(key)
+      this.retryAttempt = 0
+      return true
     } catch {
       this.failedEvents += 1
       this.unresolvedEvents.add(event.eventId)
-      this.pendingApply.set(event.eventId, { event, area, queuedAt })
       this.projections.poisonEvent(this.workspaceId, event.eventId)
+      this.retryBlocked.add(key)
       this.scheduleRetry()
+      return false
     }
   }
 

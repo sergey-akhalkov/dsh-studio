@@ -16,6 +16,11 @@ export interface HostRuntimeBridgeOptions {
   readonly onEvent?: CoordinatorOptions['onEvent']
 }
 
+/** Refuse to settle events when no reducer was wired; an observational bridge must not claim rules applied. */
+const missingEventReducer: NonNullable<HostRuntimeBridgeOptions['onEvent']> = () => {
+  throw new Error('host runtime bridge has no event reducer')
+}
+
 /**
  * Host-side lazy map from DSH workspace paths to background RuntimeCoordinators.
  * Handler-facing methods are synchronous: they only touch in-memory intake/projections.
@@ -41,7 +46,7 @@ export class HostRuntimeBridge {
       workspaceId: workspace,
       ownerId: this.options.ownerId,
       hmacKey: this.options.hmacKey,
-      onEvent: this.options.onEvent,
+      onEvent: this.options.onEvent ?? missingEventReducer,
     })
     this.coordinators.set(workspace, coordinator)
     // Startup opens/replays the journal off the caller path.

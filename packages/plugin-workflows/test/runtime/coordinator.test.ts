@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { RuntimeCoordinator } from '../../src/host/runtime/coordinator.ts'
+import { type CoordinatorOptions, RuntimeCoordinator } from '../../src/host/runtime/coordinator.ts'
 import { RuntimeJournal } from '../../src/host/runtime/journal.ts'
 
 const dirs: string[] = []
@@ -49,6 +49,7 @@ describe('RuntimeCoordinator', () => {
       workspaceId: 'ws',
       ownerId: 'host-test',
       hmacKey: Buffer.alloc(32, 8),
+      onEvent: () => {},
     })
     const first = coordinator.submitObservation(
       'owner/milestone',
@@ -78,6 +79,7 @@ describe('RuntimeCoordinator', () => {
       workspaceId: 'ws',
       ownerId: 'host-test',
       hmacKey: Buffer.alloc(32, 9),
+      onEvent: () => {},
     })
     const original = coordinator.journal.append.bind(coordinator.journal)
     let failures = 1
@@ -190,5 +192,207 @@ describe('RuntimeCoordinator', () => {
     await restarted.scheduler.drain()
     expect(secondSeen).toEqual([])
     await restarted.dispose()
+  })
+
+  it('waits a later event behind a failed earlier apply and never advances watermarks past the gap', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-coordinator-'))
+    dirs.push(dir)
+    let failFirst = true
+    const seen: string[] = []
+    const coordinator = new RuntimeCoordinator({
+      areaDir: join(dir, 'runtime'),
+      workspaceId: 'ws',
+      ownerId: 'host-test',
+      hmacKey: Buffer.alloc(32, 12),
+      onEvent: (event) => {
+        if (event.eventId === 'evt-1' && failFirst) throw new Error('earlier apply failed')
+        seen.push(event.eventId)
+      },
+    })
+    expect(
+      coordinator.submit({
+        eventId: 'evt-1',
+        workspaceId: 'ws',
+        sessionId: 's1',
+        kind: 'owner/milestone',
+        payload: { kind: 'recovery' },
+      }).ok,
+    ).toBe(true)
+    expect(
+      coordinator.submit({
+        eventId: 'evt-2',
+        workspaceId: 'ws',
+        sessionId: 's1',
+        kind: 'owner/milestone',
+        payload: { kind: 'recovery' },
+      }).ok,
+    ).toBe(true)
+    await coordinator.flush()
+    expect(seen).toEqual([])
+    expect(coordinator.journal.watermarks()['ws::s1']).toEqual({
+      observedSequence: 2,
+      persistedSequence: 2,
+      appliedSequence: 0,
+      settledSequence: 0,
+    })
+    expect(coordinator.intake.watermarks('ws::s1')).toMatchObject({
+      persistedSequence: 2,
+      appliedSequence: 0,
+      settledSequence: 0,
+    })
+    expect(coordinator.metrics().failedEvents).toBeGreaterThanOrEqual(1)
+    failFirst = false
+    for (
+      let attempt = 0;
+      attempt < 100 && coordinator.journal.watermarks()['ws::s1']?.settledSequence !== 2;
+      attempt += 1
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    expect(seen).toEqual(['evt-1', 'evt-2'])
+    expect(coordinator.journal.watermarks()['ws::s1']).toEqual({
+      observedSequence: 2,
+      persistedSequence: 2,
+      appliedSequence: 2,
+      settledSequence: 2,
+    })
+    await coordinator.dispose()
+  })
+
+  it('replays the failed earlier event first after restart and applies the later event once', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-coordinator-'))
+    dirs.push(dir)
+    const areaDir = join(dir, 'runtime')
+    const key = Buffer.alloc(32, 13)
+    const blocked: string[] = []
+    const first = new RuntimeCoordinator({
+      areaDir,
+      workspaceId: 'ws',
+      ownerId: 'host-test',
+      hmacKey: key,
+      onEvent: (event) => {
+        if (event.eventId === 'evt-earlier') throw new Error('earlier apply failed')
+        blocked.push(event.eventId)
+      },
+    })
+    for (const eventId of ['evt-earlier', 'evt-later']) {
+      expect(
+        first.submit({
+          eventId,
+          workspaceId: 'ws',
+          sessionId: 's1',
+          kind: 'owner/milestone',
+          payload: { kind: 'recovery' },
+        }).ok,
+      ).toBe(true)
+    }
+    await first.flush()
+    expect(blocked).toEqual([])
+    expect(first.journal.watermarks()['ws::s1']?.appliedSequence).toBe(0)
+    await first.dispose()
+
+    const replayed: string[] = []
+    const second = new RuntimeCoordinator({
+      areaDir,
+      workspaceId: 'ws',
+      ownerId: 'host-test',
+      hmacKey: key,
+      onEvent: (event) => {
+        replayed.push(event.eventId)
+      },
+    })
+    await second.start()
+    await second.scheduler.drain()
+    expect(replayed).toEqual(['evt-earlier', 'evt-later'])
+    expect(second.journal.watermarks()['ws::s1']).toMatchObject({
+      appliedSequence: 2,
+      settledSequence: 2,
+    })
+    await second.dispose()
+
+    const thirdSeen: string[] = []
+    const third = new RuntimeCoordinator({
+      areaDir,
+      workspaceId: 'ws',
+      ownerId: 'host-test',
+      hmacKey: key,
+      onEvent: (event) => {
+        thirdSeen.push(event.eventId)
+      },
+    })
+    await third.start()
+    await third.scheduler.drain()
+    expect(thirdSeen).toEqual([])
+    await third.dispose()
+  })
+
+  it('fails closed without an event reducer and never reports applied or settled', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-coordinator-'))
+    dirs.push(dir)
+    const coordinator = new RuntimeCoordinator({
+      areaDir: join(dir, 'runtime'),
+      workspaceId: 'ws',
+      ownerId: 'host-test',
+      hmacKey: Buffer.alloc(32, 14),
+    } as unknown as CoordinatorOptions)
+    const submitted = coordinator.submitObservation(
+      'owner/milestone',
+      { kind: 'recovery' },
+      { sessionId: 's1' },
+    )
+    expect(submitted.ok).toBe(true)
+    await coordinator.flush()
+    expect(coordinator.journal.watermarks()['ws::s1']).toEqual({
+      observedSequence: 1,
+      persistedSequence: 1,
+      appliedSequence: 0,
+      settledSequence: 0,
+    })
+    expect(coordinator.intake.watermarks('ws::s1')).toMatchObject({
+      observedSequence: 1,
+      persistedSequence: 1,
+      appliedSequence: 0,
+      settledSequence: 0,
+    })
+    const metrics = coordinator.metrics()
+    expect(metrics.failedEvents).toBeGreaterThanOrEqual(1)
+    const workspace = metrics.projection.workspaces.find((entry) => entry.workspaceId === 'ws')
+    if (submitted.ok) {
+      expect(workspace?.poisonedEventIds ?? []).toContain(submitted.receipt.eventId)
+    }
+    await coordinator.dispose()
+  })
+
+  it('keeps per-area order when one producer interleaves sessions', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-coordinator-'))
+    dirs.push(dir)
+    const seen: string[] = []
+    const coordinator = new RuntimeCoordinator({
+      areaDir: join(dir, 'runtime'),
+      workspaceId: 'ws',
+      ownerId: 'host-test',
+      hmacKey: Buffer.alloc(32, 15),
+      onEvent: (event) => {
+        seen.push(`${event.sessionId ?? ''}:${String(event.sequence)}`)
+      },
+    })
+    for (const sessionId of ['s1', 's2', 's1']) {
+      expect(
+        coordinator.submitObservation('owner/milestone', { kind: 'recovery' }, { sessionId }).ok,
+      ).toBe(true)
+    }
+    await coordinator.flush()
+    expect(seen.indexOf('s1:1')).toBeGreaterThanOrEqual(0)
+    expect(seen.indexOf('s1:3')).toBeGreaterThan(seen.indexOf('s1:1'))
+    expect(seen).toContain('s2:2')
+    expect(coordinator.journal.watermarks()['ws::s1']).toMatchObject({
+      appliedSequence: 3,
+      settledSequence: 3,
+    })
+    expect(coordinator.journal.watermarks()['ws::s2']).toMatchObject({
+      appliedSequence: 2,
+      settledSequence: 2,
+    })
+    await coordinator.dispose()
   })
 })

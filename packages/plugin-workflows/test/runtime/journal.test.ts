@@ -397,9 +397,27 @@ describe('runtime journal', () => {
     const directory = await areaDir()
     const journal = await openJournal(directory)
     expect(journal.watermarks()).toEqual({})
+    await expect(journal.advanceWatermark('area/one', 'observed', 2)).rejects.toBeInstanceOf(
+      RangeError,
+    )
+    expect(await journal.advanceWatermark('area/one', 'observed', 1)).toEqual({
+      observedSequence: 1,
+      persistedSequence: 0,
+      appliedSequence: 0,
+      settledSequence: 0,
+    })
     expect(await journal.advanceWatermark('area/one', 'observed', 2)).toEqual({
       observedSequence: 2,
       persistedSequence: 0,
+      appliedSequence: 0,
+      settledSequence: 0,
+    })
+    await expect(journal.advanceWatermark('area/one', 'persisted', 2)).rejects.toBeInstanceOf(
+      RangeError,
+    )
+    expect(await journal.advanceWatermark('area/one', 'persisted', 1)).toEqual({
+      observedSequence: 2,
+      persistedSequence: 1,
       appliedSequence: 0,
       settledSequence: 0,
     })
@@ -418,9 +436,14 @@ describe('runtime journal', () => {
     await expect(journal.advanceWatermark('area/one', 'observed', 1)).rejects.toBeInstanceOf(
       RangeError,
     )
+    await expect(journal.advanceWatermark('area/two', 'applied', 1)).rejects.toBeInstanceOf(
+      RangeError,
+    )
+    await journal.advanceWatermark('area/two', 'observed', 1)
+    await journal.advanceWatermark('area/two', 'persisted', 1)
     expect(await journal.advanceWatermark('area/two', 'applied', 1)).toEqual({
-      observedSequence: 0,
-      persistedSequence: 0,
+      observedSequence: 1,
+      persistedSequence: 1,
       appliedSequence: 1,
       settledSequence: 0,
     })
@@ -433,8 +456,8 @@ describe('runtime journal', () => {
         settledSequence: 0,
       },
       'area/two': {
-        observedSequence: 0,
-        persistedSequence: 0,
+        observedSequence: 1,
+        persistedSequence: 1,
         appliedSequence: 1,
         settledSequence: 0,
       },
@@ -448,6 +471,48 @@ describe('runtime journal', () => {
       'utf8',
     )
     await expect(openJournal(directory)).rejects.toBeInstanceOf(JournalCorruptionError)
+  })
+
+  it('never advances watermarks across a persisted sequence gap or lifecycle stage', async () => {
+    const directory = await areaDir()
+    const journal = await openJournal(directory)
+    for (const sequence of [1, 2, 3]) {
+      expect((await journal.append(event({ eventId: `gap-${sequence}`, sequence }))).status).toBe(
+        'accepted',
+      )
+    }
+    const area = 'workspace-1::session-1'
+    await journal.advanceWatermark(area, 'observed', 1)
+    await expect(journal.advanceWatermark(area, 'observed', 3)).rejects.toBeInstanceOf(RangeError)
+    expect(journal.watermarks()[area]?.observedSequence).toBe(1)
+    await journal.advanceWatermark(area, 'persisted', 1)
+    await expect(journal.advanceWatermark(area, 'applied', 2)).rejects.toBeInstanceOf(RangeError)
+    await expect(journal.advanceWatermark(area, 'settled', 1)).rejects.toBeInstanceOf(RangeError)
+    await journal.advanceWatermark(area, 'applied', 1)
+    await journal.advanceWatermark(area, 'settled', 1)
+    await journal.advanceWatermark(area, 'observed', 2)
+    await journal.advanceWatermark(area, 'persisted', 2)
+    await journal.advanceWatermark(area, 'observed', 3)
+    await journal.advanceWatermark(area, 'persisted', 3)
+    await expect(journal.advanceWatermark(area, 'applied', 3)).rejects.toBeInstanceOf(RangeError)
+    expect(journal.watermarks()[area]).toEqual({
+      observedSequence: 3,
+      persistedSequence: 3,
+      appliedSequence: 1,
+      settledSequence: 1,
+    })
+    await journal.advanceWatermark(area, 'applied', 2)
+    await journal.advanceWatermark(area, 'settled', 2)
+    await journal.advanceWatermark(area, 'applied', 3)
+    await journal.advanceWatermark(area, 'settled', 3)
+    const complete = {
+      observedSequence: 3,
+      persistedSequence: 3,
+      appliedSequence: 3,
+      settledSequence: 3,
+    }
+    expect(journal.watermarks()[area]).toEqual(complete)
+    expect((await openJournal(directory)).watermarks()[area]).toEqual(complete)
   })
 
   it('serializes concurrent appends without sharing positions or losing records', async () => {

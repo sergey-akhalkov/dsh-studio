@@ -21,6 +21,7 @@ describe('HostRuntimeBridge', () => {
       hmacKey: Buffer.alloc(32, 5),
       runtimeRoot: (workspace) => join(workspace, '.runtime'),
       coordinator: { projections: { maxDecisionsPerWorkspace: 8 } },
+      onEvent: () => {},
     })
     expect(bridge.projection(workspaceA)).toBeUndefined()
     const result = bridge.submit(workspaceA, {
@@ -35,6 +36,39 @@ describe('HostRuntimeBridge', () => {
     await bridge.forWorkspace(workspaceA).flush()
     expect(bridge.pendingForPersistence(workspaceA)).toHaveLength(0)
     expect(bridge.projection(workspaceA)?.workspaceId).toBe(workspaceA)
+    await bridge.dispose()
+  })
+
+  it('fails closed when no event reducer is wired instead of reporting rules applied', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-bridge-'))
+    dirs.push(dir)
+    const workspace = join(dir, 'a')
+    const bridge = new HostRuntimeBridge({
+      ownerId: 'host-test',
+      hmacKey: Buffer.alloc(32, 6),
+      runtimeRoot: (root) => join(root, '.runtime'),
+    })
+    const submitted = bridge.submit(workspace, {
+      kind: 'tool/requested',
+      sessionId: 's1',
+      payload: { tool: 'read' },
+    })
+    expect(submitted.ok).toBe(true)
+    const coordinator = bridge.forWorkspace(workspace)
+    await coordinator.flush()
+    const area = `${workspace}::s1`
+    expect(coordinator.journal.watermarks()[area]).toEqual({
+      observedSequence: 1,
+      persistedSequence: 1,
+      appliedSequence: 0,
+      settledSequence: 0,
+    })
+    expect(coordinator.intake.watermarks(area)).toMatchObject({
+      persistedSequence: 1,
+      appliedSequence: 0,
+      settledSequence: 0,
+    })
+    expect(coordinator.metrics().failedEvents).toBeGreaterThanOrEqual(1)
     await bridge.dispose()
   })
 
