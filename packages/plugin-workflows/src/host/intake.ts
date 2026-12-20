@@ -25,8 +25,10 @@ import {
   concentratedClassText,
   concentratedFindingClasses,
   errorContractOf,
-  isTerminalReviewError,
+  isCyberPolicyRecord,
+  isTerminalReviewRecord,
   passContractOf,
+  policyRefusalGuidance,
   reviewFreshRoundCommand,
 } from './review.js'
 import { readUnitReviewRecord } from './review-restart.js'
@@ -136,7 +138,7 @@ async function unchangedTerminalError(
   if (
     record === undefined ||
     record.verdict !== 'ERROR' ||
-    !isTerminalReviewError(record.failureClass) ||
+    !isTerminalReviewRecord(record) ||
     record.digest !== stored.evidence.digest
   ) {
     return false
@@ -673,7 +675,7 @@ export async function advanceIntake(input: IntakeAdvanceInput): Promise<IntakeAd
           // state: a start, transport, or discarded-input ERROR carries no
           // verdict, so the review is retried before any finding is rendered.
           // The finding classes only shape the terminal ERROR's text.
-          if (isTerminalReviewError(record.failureClass)) {
+          if (isTerminalReviewRecord(record)) {
             const recordFindings = Array.isArray(record.findings)
               ? (record.findings as Array<{ class?: unknown }>)
               : []
@@ -700,7 +702,12 @@ export async function advanceIntake(input: IntakeAdvanceInput): Promise<IntakeAd
             }
             const failureClass =
               typeof record.failureClass === 'string' ? ` (${record.failureClass})` : ''
-            const detail = typeof record.error === 'string' ? `: ${record.error.slice(0, 160)}` : ''
+            const policy = isCyberPolicyRecord(record)
+            const detail = policy
+              ? `; ${policyRefusalGuidance(record as never, existingError.evidence.path)}`
+              : typeof record.error === 'string'
+                ? `: ${record.error.slice(0, 160)}`
+                : ''
             const remedy =
               change === undefined
                 ? 'start a fresh round'
@@ -711,7 +718,9 @@ export async function advanceIntake(input: IntakeAdvanceInput): Promise<IntakeAd
                     ...(section === undefined ? {} : { section }),
                     ...(recordId === undefined ? {} : { taskId: recordId }),
                   })
-            const reason = `the current review record is an ERROR${failureClass} at digest ${record.digest} (record ${existingError.evidence.path})${detail}${concentratedClassSuffix(recordFindings)}; ${remedy}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic retry starts at this digest`
+            const reason = policy
+              ? `the current review record is an ERROR${failureClass} at digest ${record.digest} (record ${existingError.evidence.path})${detail}; repeating the unchanged request is suspended; a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) can start a new round; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic or unchanged redispatch starts`
+              : `the current review record is an ERROR${failureClass} at digest ${record.digest} (record ${existingError.evidence.path})${detail}${concentratedClassSuffix(recordFindings)}; ${remedy}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic retry starts at this digest`
             const evidence = {
               kind: 'record' as const,
               path: existingError.evidence.path,

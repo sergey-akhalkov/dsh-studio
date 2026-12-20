@@ -271,6 +271,10 @@ import {
   type ReviewRunInput,
   type ReviewRunResult,
   type ReviewSubagentRunner,
+  isCyberPolicyRecord,
+  isTerminalReviewRecord,
+  policyRefusalFor,
+  policyRefusalGuidance,
   readSettledReviewRound,
   recordReviewFailure,
   resolveReviewer,
@@ -291,6 +295,11 @@ import {
 } from './review.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js'
+import {
+  createPolicyRecoveryStore,
+  type PolicyRecoveryBinding,
+  policyReviewerFingerprint,
+} from './review-policy.js'
 import {
   publishedReviewRunId,
   publishedReviewState,
@@ -4477,7 +4486,12 @@ export function apply(
         // older PASS cannot settle an intake that crashed before publishing.
         const namesRun = record.runId === run.id
         if (definition.settings.gate !== 'review' && !namesRun) return undefined
-        if (verdict === 'ERROR' && !isTerminalReviewError(record.failureClass)) {
+        if (
+          verdict === 'ERROR' &&
+          !isTerminalReviewRecord(
+            record as { verdict?: unknown; failureClass?: unknown; error?: unknown },
+          )
+        ) {
           // A start, transport, or discarded-input ERROR proves no attempt
           // outcome: it keeps the retry eligibility instead of reusing a stored
           // blocked settlement (a stale blocked step must not mask a retry).
@@ -4688,18 +4702,25 @@ export function apply(
             reason,
           )
         }
-        if (verdict === 'ERROR' && isTerminalReviewError(record.failureClass)) {
+        if (verdict === 'ERROR' && isTerminalReviewRecord(record)) {
           const recordFindings = Array.isArray(record.findings)
             ? (record.findings as Array<{ class?: unknown }>)
             : []
-          const detail = typeof record.error === 'string' ? `: ${record.error.slice(0, 160)}` : ''
-          const reason = `the review settled on ERROR (invalid-output) at digest ${digest ?? ''} (record ${recordPath})${detail}${concentratedClassSuffix(recordFindings)}; fix the findings so the reviewed digest moves, or start a fresh round with workflows(action: "start", definitionId: "${retryDefinition}", change: "${change}"${selector})`
+          const policy = isCyberPolicyRecord(record)
+          const detail = policy
+            ? `; ${policyRefusalGuidance(record as never, recordPath)}`
+            : typeof record.error === 'string'
+              ? `: ${record.error.slice(0, 160)}`
+              : ''
+          const reason = policy
+            ? `the review settled on ERROR (permission) under CYBER_POLICY at digest ${digest ?? ''} (record ${recordPath})${detail}; repeating the unchanged request is suspended; a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) can start a new round`
+            : `the review settled on ERROR (invalid-output) at digest ${digest ?? ''} (record ${recordPath})${detail}${concentratedClassSuffix(recordFindings)}; fix the findings so the reviewed digest moves, or start a fresh round with workflows(action: "start", definitionId: "${retryDefinition}", change: "${change}"${selector})`
           return setRunStatus(
             settleStep(run, reviewStep.id, 'blocked', {
               at: journal.time(),
               reason,
               evidence,
-              failureClass: 'invalid-output',
+              failureClass: policy ? 'permission' : 'invalid-output',
               settlement: {
                 verdict: 'ERROR',
                 findings: recordFindings.length,
@@ -10680,8 +10701,10 @@ export function apply(
           : Date.now(),
     })
   }
+  const policyRecovery = createPolicyRecoveryStore()
   /** Advance one run through its verified evidence; a deferred step never steers. */
   const reviewScheduler = new ReviewScheduler(reviewQueue, {
+    policyRecovery,
     // The live reference object, not a snapshot: its getters must survive so a
     // settings edit changes the next retry decision.
     readTimeoutMs: reviewTimeoutMs,
@@ -12421,6 +12444,9 @@ export function apply(
                     threadSequence: snapshot.threadSequence,
                     section: frozen,
                     ...(scopeDigest === undefined ? {} : { scopeDigest }),
+                    ...(scopeDigest === undefined
+                      ? { refusalInputDigest: sectionReviewDigest(frozen, snapshot.specDigest, snapshot.tree) }
+                      : {}),
                   },
                   digest: sectionReviewDigest(frozen, snapshot.specDigest, snapshot.tree),
                   liveDigest:
@@ -12460,6 +12486,17 @@ export function apply(
                       frozenChangeDir: snapshot.changeDir,
                       unit: { taskId: task.id },
                     })
+              const refusalInputDigest =
+                scopeDigest === undefined
+                  ? preparedReviewDigest(
+                      {
+                        specDigest: snapshot.specDigest,
+                        tree: snapshot.tree,
+                        artifactDigest: snapshot.specDigest,
+                      },
+                      step,
+                    )
+                  : undefined
               return {
                 prepared: {
                   specDigest: snapshot.specDigest,
@@ -12468,6 +12505,7 @@ export function apply(
                   reviewCwd: snapshot.worktree,
                   threadSequence: snapshot.threadSequence,
                   ...(scopeDigest === undefined ? {} : { scopeDigest }),
+                  ...(refusalInputDigest === undefined ? {} : { refusalInputDigest }),
                 },
                 digest: reviewDigest({
                   scope: 'task',
@@ -12489,6 +12527,15 @@ export function apply(
                 section: liveSection,
                 unit: { sectionKey: section.key },
               })
+              const contentTree =
+                scopeDigest === undefined
+                  ? await reviewInputTree(
+                      workspace,
+                      { dir: changeDir },
+                      defaultGit,
+                      AbortSignal.timeout(reviewTimeoutMs()),
+                    ).catch(() => undefined)
+                  : undefined
               return {
                 prepared: {
                   specDigest,
@@ -12499,6 +12546,9 @@ export function apply(
                   ...(await reviewThreadBaselineOption()),
                   section: liveSection,
                   ...(scopeDigest === undefined ? {} : { scopeDigest }),
+                  ...(contentTree === undefined
+                    ? {}
+                    : { refusalInputDigest: sectionReviewDigest(liveSection, specDigest, contentTree) }),
                 },
                 digest: sectionReviewDigest(liveSection, specDigest, liveTree),
                 liveDigest:
@@ -12521,6 +12571,26 @@ export function apply(
                     frozenChangeDir: changeDir,
                     unit: { taskId: task.id },
                   })
+            const contentTree =
+              scopeDigest === undefined
+                ? await reviewInputTree(
+                    workspace,
+                    { dir: changeDir },
+                    defaultGit,
+                    AbortSignal.timeout(reviewTimeoutMs()),
+                  ).catch(() => undefined)
+                : undefined
+            const refusalInputDigest =
+              contentTree === undefined
+                ? undefined
+                : preparedReviewDigest(
+                    {
+                      specDigest,
+                      tree: contentTree,
+                      artifactDigest: specDigest,
+                    },
+                    step,
+                  )
             return {
               prepared: {
                 specDigest,
@@ -12530,6 +12600,7 @@ export function apply(
                 liveCwd: liveAttemptCwd,
                 ...(await reviewThreadBaselineOption()),
                 ...(scopeDigest === undefined ? {} : { scopeDigest }),
+                ...(refusalInputDigest === undefined ? {} : { refusalInputDigest }),
               },
               digest: reviewDigest({
                 scope: 'task',
@@ -13538,6 +13609,71 @@ export function apply(
         }
       }
     }
+    {
+      const policyStep =
+        input.step?.executor === 'review'
+          ? input.step
+          : input.activationStep?.executor === 'review'
+            ? input.activationStep
+            : undefined
+      const policyChange = input.context.name
+      if (
+        policyStep?.review !== undefined &&
+        typeof policyChange === 'string' &&
+        CHANGE_NAME.test(policyChange)
+      ) {
+        const policyRecordId =
+          typeof input.context.taskId === 'string' ? input.context.taskId : undefined
+        const covered =
+          Array.isArray(input.context.taskIds)
+            ? input.context.taskIds.filter((id): id is string => typeof id === 'string')
+            : policyRecordId === undefined
+              ? undefined
+              : [policyRecordId]
+        const conflictAt =
+          policyStep.review.phase === 'integration'
+            ? await currentConflictAt(input.workspace, policyChange).catch(() => undefined)
+            : undefined
+        const refusal = await policyRefusalFor({
+          workspace: input.workspace,
+          definition: input.definition,
+          step: policyStep,
+          change: policyChange,
+          ...(policyRecordId === undefined ? {} : { recordId: policyRecordId }),
+          ...(policyStep.review.scope === 'task' && covered !== undefined ? { covered } : {}),
+          ...(conflictAt === undefined ? {} : { conflictAt }),
+        }).catch(() => undefined)
+        if (refusal?.blocked === true) {
+          const record = refusal.record
+          const resolvedReviewer = resolveReviewer(reviewers, policyStep.review.target)
+          const binding = {
+            workspace: input.workspace,
+            change: policyChange,
+            rule: reviewIdentityOf(input.definition, policyStep),
+            recordPath: refusal.recordPath,
+            recordDigest: record.digest,
+            recordError: record.error ?? '',
+            inputDigest: record.refusalInputDigest ?? record.scopeDigest ?? record.digest,
+            reviewerFingerprint: policyReviewerFingerprint(
+              resolvedReviewer.ok
+                ? resolvedReviewer.reviewer
+                : { id: policyStep.review.target, provider: 'unconfigured' },
+            ),
+          }
+          if (policyRecovery.match(binding)) {
+            // The operator confirmed one new activation; the scheduler consumes
+            // the single-use authorization at its dispatch boundary.
+          } else if (input.explicit) {
+            return {
+              kind: 'refused',
+              reason: policyRefusalGuidance(record, refusal.recordPath),
+            }
+          } else {
+            return { kind: 'skipped' }
+          }
+        }
+      }
+    }
     const entryGeneration = sessionGeneration(input.sessionId)
     const stoppedNow = (): boolean =>
       input.signal?.aborted === true ||
@@ -13631,8 +13767,26 @@ export function apply(
       const settled =
         verdict === 'PASS' ||
         verdict === 'FINDINGS' ||
-        (verdict === 'ERROR' && record.failureClass === 'invalid-output')
+        (verdict === 'ERROR' && isTerminalReviewRecord(record))
       if (!settled) return false
+      if (isCyberPolicyRecord(record)) {
+        const refusal = await policyRefusalFor({
+          workspace: input.workspace,
+          definition: input.definition,
+          step: reviewStep,
+          change: name,
+          ...(recordId === undefined ? {} : { recordId }),
+          ...(Array.isArray(record.taskIds)
+            ? { covered: record.taskIds.filter((id): id is string => typeof id === 'string') }
+            : {}),
+          ...(reviewStep.review.phase === 'integration'
+            ? await currentConflictAt(input.workspace, name).then((conflictAt) =>
+                conflictAt === undefined ? {} : { conflictAt },
+              )
+            : {}),
+        }).catch(() => undefined)
+        return refusal?.comparison !== 'changed'
+      }
       if (reviewStep.review.phase === 'integration') {
         const merge = await readMergeState(input.workspace, name).catch(() => undefined)
         if (merge === undefined || !merge.ok) return false
@@ -22082,6 +22236,114 @@ export function apply(
                 )
               }
               const questions = questionsFor(invocation.agent)
+              const policyRecoveryTarget = async (runId: string) => {
+                if (!/^[A-Za-z0-9._-]+$/u.test(runId) || runId.includes('..')) {
+                  return { ok: false as const, reason: 'the run id is not valid' }
+                }
+                const run = await readAuthenticatedRun(workspace, runId, auth).catch(
+                  () => undefined,
+                )
+                if (run === undefined) {
+                  return {
+                    ok: false as const,
+                    reason: 'the publishing run could not be authenticated in this workspace',
+                  }
+                }
+                const definition = definitions.find((entry) => entry.id === run.definition.id)
+                const step = definition?.steps.find((entry) => entry.executor === 'review')
+                const change = run.context.name
+                if (
+                  definition === undefined ||
+                  step?.review === undefined ||
+                  typeof change !== 'string' ||
+                  !CHANGE_NAME.test(change)
+                ) {
+                  return {
+                    ok: false as const,
+                    reason: 'the run does not identify a review definition and change',
+                  }
+                }
+                const recordId =
+                  typeof run.context.taskId === 'string' ? run.context.taskId : undefined
+                const covered = Array.isArray(run.context.taskIds)
+                  ? run.context.taskIds.filter((id): id is string => typeof id === 'string')
+                  : recordId === undefined
+                    ? undefined
+                    : [recordId]
+                const conflictAt =
+                  step.review.phase === 'integration'
+                    ? await currentConflictAt(workspace, change).catch(() => undefined)
+                    : undefined
+                const refusal = await policyRefusalFor({
+                  workspace,
+                  definition,
+                  step,
+                  change,
+                  ...(recordId === undefined ? {} : { recordId }),
+                  ...(step.review.scope === 'task' && covered !== undefined ? { covered } : {}),
+                  ...(conflictAt === undefined ? {} : { conflictAt }),
+                }).catch(() => undefined)
+                if (refusal === undefined) {
+                  return {
+                    ok: false as const,
+                    reason: 'the authoritative record is not a current CYBER_POLICY refusal for this run',
+                  }
+                }
+                if (refusal.record.runId !== runId) {
+                  return {
+                    ok: false as const,
+                    reason: 'the run is not the publisher of the current refusal record',
+                  }
+                }
+                if (refusal.comparison === 'changed') {
+                  return {
+                    ok: false as const,
+                    reason: 'the reviewed inputs changed; start an ordinary fresh review instead',
+                  }
+                }
+                if (refusal.comparison === 'unavailable') {
+                  return {
+                    ok: false as const,
+                    reason: `the refused reviewed inputs cannot be compared safely (${refusal.detail ?? 'unavailable evidence'})`,
+                  }
+                }
+                const resolvedReviewer = resolveReviewer(reviewers, step.review.target)
+                if (!resolvedReviewer.ok) {
+                  return { ok: false as const, reason: resolvedReviewer.error }
+                }
+                const reviewer = resolvedReviewer.reviewer
+                const unit =
+                  refusal.record.section !== undefined
+                    ? `section ${refusal.record.section}`
+                    : refusal.record.taskId !== undefined
+                      ? `task ${refusal.record.taskId}`
+                      : `phase ${refusal.record.phase}`
+                const binding = {
+                  workspace,
+                  change,
+                  rule: reviewIdentityOf(definition, step),
+                  recordPath: refusal.recordPath,
+                  recordDigest: refusal.record.digest,
+                  recordError: refusal.record.error ?? '',
+                  inputDigest:
+                    refusal.record.refusalInputDigest ??
+                    refusal.record.scopeDigest ??
+                    refusal.record.digest,
+                  reviewerFingerprint: policyReviewerFingerprint(reviewer),
+                }
+                return {
+                  ok: true as const,
+                  run,
+                  definition,
+                  step,
+                  change,
+                  unit,
+                  binding,
+                  digest: refusal.record.digest,
+                  reviewer: reviewer.id,
+                  question: `The provider refused review of ${change} ${unit} by reviewer "${reviewer.id}" under its cybersecurity policy (digest ${refusal.record.digest}). Has the underlying issue been addressed and do you authorize one new review of these unchanged inputs? Reply "yes" to authorize one reviewer activation attempt.`,
+                }
+              }
               const host: WorkflowCommandHost = {
                 workspace,
                 session: sessionId,
@@ -22154,6 +22416,62 @@ export function apply(
                       workerVerifyAdoptionFor(heavyTasks, targetWorkspace, change, true),
                   })
                   return adopted.ok ? { ok: true } : { ok: false, reason: adopted.reason }
+                },
+                retryPolicyQuestion: async (runId) => {
+                  const target = await policyRecoveryTarget(runId)
+                  return target.ok ? { question: target.question } : { error: target.reason }
+                },
+                retryPolicy: async (runId) => {
+                  const target = await withRunLock(workspace, runId, () =>
+                    policyRecoveryTarget(runId),
+                  )
+                  if (!target.ok) return { ok: false, reason: target.reason }
+                  policyRecovery.authorize(target.binding)
+                  try {
+                    const listing = await listAuthenticatedRunsReporting(workspace, auth).catch(
+                      () => undefined,
+                    )
+                    const runs = listing?.complete === true ? [...listing.runs] : []
+                    const context = { ...target.run.context, explicitReview: true }
+                    delete (context as { explicitReviewConsumed?: unknown }).explicitReviewConsumed
+                    const started = await startOrResumeReview({
+                      workspace,
+                      sessionId,
+                      auth,
+                      definition: target.definition,
+                      step: target.step,
+                      context,
+                      explicit: true,
+                      requestedAt: journal.time(),
+                      runs,
+                      historyComplete: listing?.complete === true,
+                      create: createRunFor(target.definition),
+                    })
+                    if (started.kind === 'started' || started.kind === 'live') {
+                      if (started.kind === 'started') {
+                        await steerPending(invocation.agent, started.run.id)
+                      }
+                      void refreshPromptRuns(workspace)
+                      return {
+                        ok: true,
+                        text: `one-review policy recovery authorized for ${target.change} ${target.unit} (digest ${target.digest}); ${started.kind === 'started' ? `run ${started.run.id} started` : `live run ${started.run.id} covers the round`}`,
+                      }
+                    }
+                    policyRecovery.revoke(target.binding)
+                    return {
+                      ok: false,
+                      reason:
+                        started.kind === 'refused' || started.kind === 'failed'
+                          ? started.reason
+                          : 'the confirmed review round could not be admitted',
+                    }
+                  } catch (error) {
+                    policyRecovery.revoke(target.binding)
+                    return {
+                      ok: false,
+                      reason: boundedError(error),
+                    }
+                  }
                 },
                 status: async () => {
                   await recoverIfNeeded(workspace)

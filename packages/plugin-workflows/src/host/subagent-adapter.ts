@@ -17,6 +17,7 @@ import type {
 import { exactStartTag } from './lanes.js'
 import { ConfigError, ProviderStartError, type ReviewSubagentRunner } from './review.js'
 import { buildReviewNotice, deliverReviewNotice } from './review-notice.js'
+import { cyberPolicyDiagnostic } from './review-policy.js'
 import {
   preserveReviewRoleThread,
   type ReviewRoleKey,
@@ -105,6 +106,138 @@ function textOf(
     .trim()
 }
 
+interface TurnEvidenceObserver {
+  /**
+   * The trusted native diagnostic of the turn that consumed `messageId` in
+   * `childId`, when its committed ending carries an explicit CYBER_POLICY code.
+   */
+  evidence(childId: string, messageId: string | undefined): string | undefined
+  dispose(): void
+}
+
+/**
+ * Request-scoped observation of the child's committed turn endings. It keeps
+ * only correlation ids (child, message, turn, residency epoch) and the bounded
+ * policy diagnostic; no prompt, output, command, or transcript content is read.
+ */
+function observeTurnEvidence(
+  ctx:
+    | { on(event: string, listener: (...args: any[]) => void): (() => boolean) | void }
+    | undefined,
+): TurnEvidenceObserver {
+  if (ctx === undefined || typeof ctx.on !== 'function') {
+    return { evidence: () => undefined, dispose: () => undefined }
+  }
+  const epochs = new Map<string, number>()
+  const claims: Array<{ childId: string; messageId: string; turn: number; epoch: number }> = []
+  const endings: Array<{ childId: string; turn: number; epoch: number; diagnostic: string }> = []
+  const disposers: Array<() => boolean | void> = []
+  const register = (event: string, listener: (...args: any[]) => void): void => {
+    const off = ctx.on(event, listener)
+    if (typeof off === 'function') disposers.push(off)
+  }
+  register('subagent/start', (info: { id?: unknown }) => {
+    const childId = String(info?.id ?? '')
+    if (childId === '') return
+    epochs.set(childId, (epochs.get(childId) ?? 0) + 1)
+    // Drop candidates of earlier residency epochs of this child.
+    for (let index = claims.length - 1; index >= 0; index -= 1) {
+      const claim = claims[index]
+      if (claim !== undefined && claim.childId === childId && claim.epoch !== epochs.get(childId)) {
+        claims.splice(index, 1)
+      }
+    }
+    for (let index = endings.length - 1; index >= 0; index -= 1) {
+      const ending = endings[index]
+      if (
+        ending !== undefined &&
+        ending.childId === childId &&
+        ending.epoch !== epochs.get(childId)
+      ) {
+        endings.splice(index, 1)
+      }
+    }
+  })
+  register(
+    'agent/inbox/claimed',
+    (payload: { agent?: { id?: unknown }; message?: { id?: unknown }; turn?: unknown }) => {
+      const childId = String(payload?.agent?.id ?? '')
+      const messageId =
+        typeof payload?.message?.id === 'string' ? payload.message.id : undefined
+      const turn = typeof payload?.turn === 'number' ? payload.turn : undefined
+      if (childId === '' || messageId === undefined || turn === undefined) return
+      claims.push({ childId, messageId, turn, epoch: epochs.get(childId) ?? 0 })
+      if (claims.length > 256) claims.shift()
+    },
+  )
+  register(
+    'session/event',
+    (
+      session: { id?: unknown },
+      event: {
+        type?: unknown
+        data?: {
+          turn?: unknown
+          reason?: { kind?: unknown; error?: { code?: unknown; status?: unknown } }
+        }
+      },
+    ) => {
+      if (event?.type !== 'turn/end' || event.data?.reason?.kind !== 'error') return
+      const code = event.data.reason.error?.code
+      if (code !== 'CYBER_POLICY') return
+      const childId = String(session?.id ?? '')
+      const turn = typeof event.data.turn === 'number' ? event.data.turn : undefined
+      if (childId === '' || turn === undefined) return
+      const diagnostic = cyberPolicyDiagnostic(code, event.data.reason.error?.status)
+      if (diagnostic === undefined) return
+      endings.push({ childId, turn, epoch: epochs.get(childId) ?? 0, diagnostic })
+      if (endings.length > 256) endings.shift()
+    },
+  )
+  return {
+    evidence(childId, messageId) {
+      if (messageId === undefined) return undefined
+      let claim: { turn: number; epoch: number } | undefined
+      for (let index = claims.length - 1; index >= 0; index -= 1) {
+        const candidate = claims[index]
+        if (
+          candidate !== undefined &&
+          candidate.childId === childId &&
+          candidate.messageId === messageId
+        ) {
+          claim = candidate
+          break
+        }
+      }
+      if (claim === undefined) return undefined
+      for (let index = endings.length - 1; index >= 0; index -= 1) {
+        const candidate = endings[index]
+        if (
+          candidate !== undefined &&
+          candidate.childId === childId &&
+          candidate.turn === claim.turn &&
+          candidate.epoch === claim.epoch
+        ) {
+          return candidate.diagnostic
+        }
+      }
+      return undefined
+    },
+    dispose() {
+      for (const off of disposers.splice(0)) {
+        try {
+          off()
+        } catch {
+          // Disposal is best effort; correlation state is discarded below.
+        }
+      }
+      claims.length = 0
+      endings.length = 0
+      epochs.clear()
+    },
+  }
+}
+
 export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): ReviewSubagentRunner {
   const pendingTeardowns: PendingTeardown[] = []
   let startState: 'idle' | 'started' | 'failed' = 'idle'
@@ -124,6 +257,10 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
     }
   })()
   const owner = String(rootAgent.id)
+  const agentCtx = (rootAgent as { ctx?: { root?: unknown } }).ctx
+  const eventRoot = (agentCtx?.root ?? agentCtx) as
+    | { on(event: string, listener: (...args: any[]) => void): (() => boolean) | void }
+    | undefined
 
   const settleStart = (error?: unknown): void => {
     startState = error === undefined ? 'started' : 'failed'
@@ -354,6 +491,9 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
       }
       pendingTeardowns.push(unresolved)
       void activationGate.catch(() => undefined)
+      // Request-scoped observation starts before activation so a fast failure
+      // committed before the activation receipt resolves is still correlated.
+      const evidence = observeTurnEvidence(eventRoot)
       try {
         activation = await runtime.startActivation({
           provider: request.provider,
@@ -372,6 +512,7 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
         resolveActivation(activation)
         unresolved.dispose = () => activation.dispose()
       } catch (error) {
+        evidence.dispose()
         rejectActivation(error)
         // Keep the untruncated provider cause for classification and the
         // public message bounded and actionable; the classifier honors a
@@ -454,12 +595,17 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
           .map((block) => block.text)
           .join('\n')
           .trim()
+        const messageId = activation.messageId === undefined ? undefined : String(activation.messageId)
+        const diagnostic =
+          result.stopReason === 'completed'
+            ? undefined
+            : (evidence.evidence(childId, messageId) ?? result.diagnostic)
         if (noticeIdentity !== undefined) {
           forward({
             ...noticeIdentity,
             stopReason: result.stopReason,
             ...(text === '' ? {} : { text }),
-            ...(result.diagnostic === undefined ? {} : { diagnostic: result.diagnostic }),
+            ...(diagnostic === undefined ? {} : { diagnostic }),
           })
         }
         return {
@@ -467,10 +613,11 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
           completed: result.stopReason === 'completed',
           ...(text === '' ? {} : { text }),
           ...(result.structured === undefined ? {} : { result: result.structured }),
-          ...(result.diagnostic === undefined ? {} : { error: result.diagnostic }),
+          ...(diagnostic === undefined ? {} : { error: diagnostic }),
           ...threadMetadataOf(result),
         }
       } finally {
+        evidence.dispose()
         controller.removeEventListener('abort', stop)
         if (role !== undefined) {
           // Keep the unit's provider thread before the disposable checkout is
@@ -494,6 +641,7 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
     childId: string
     completed: boolean
     text?: string
+    error?: string
     threadId?: string
     threadReuse?: 'resumed' | 'created'
   }> {
@@ -503,7 +651,11 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
     // The disposable checkout is rebuilt at the unit's stable path: put the
     // stored thread into it before the child resumes.
     if (before !== undefined) await restoreReviewRoleThread(role.cwd, before).catch(() => undefined)
+    // Register before sendMessage so claims and committed endings emitted before
+    // admission resolves are retained for correlation with the accepted message.
+    const evidence = observeTurnEvidence(eventRoot)
     if (stopped()) {
+      evidence.dispose()
       const error = stoppedBeforeDispatch(role.key.reviewer, provider)
       settleStart(error)
       throw error
@@ -556,11 +708,12 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
       admission = runtime.sendMessage(agent, target, [{ type: 'text', text: prompt }], {
         signal: controller,
       })
-      await admission
+      const delivered = await admission
       accepted = true
       settleStart()
       const ended = await end
       const text = textOf(ended.lastAssistantMessage)
+      const diagnostic = evidence.evidence(childId, String(delivered))
       // The settled turn already wrote its provider thread into the checkout.
       await preserveReviewRoleThread(role.workspace, role.key, childId, role.cwd).catch(
         () => undefined,
@@ -575,6 +728,7 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
         childId,
         completed: ended.stopReason === 'completed',
         ...(text === '' ? {} : { text }),
+        ...(diagnostic === undefined ? {} : { error: diagnostic }),
       }
     } catch (error) {
       // A pre-acceptance failure is an unusable stored child: the caller starts
@@ -588,6 +742,7 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
       settleStart(failure)
       throw failure
     } finally {
+      evidence.dispose()
       controller.removeEventListener('abort', stop)
       // A settled round needs no teardown wait; an accepted prompt that is
       // still running is held until its settlement confirms. Nothing else can

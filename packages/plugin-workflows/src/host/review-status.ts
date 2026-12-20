@@ -36,6 +36,7 @@ import {
   type TaskLine,
 } from './parity.js'
 import { localRecordError } from './projection.js'
+import { isCyberPolicyRecord } from './review-policy.js'
 import {
   concentratedFindingClasses,
   currentReviewUnitDigests,
@@ -181,6 +182,8 @@ export interface ReviewFindingClassCount {
 /** One settled review the header panel keeps until the owner clears it. */
 export interface ReviewSettledEntry extends Omit<ReviewLiveEntry, 'state' | 'prompt'> {
   readonly state: 'settled'
+  /** A validated canonical CYBER_POLICY refusal record (never arbitrary text). */
+  readonly policyRefusal?: true
   /** The installed definition's display name; the definition id when unknown. */
   readonly title: string
   /** The record store the settlement was published to; a gated producer writes it. */
@@ -411,8 +414,15 @@ export function settledReviewCovers(entry: ReviewSettledEntry, row: ReviewDueEnt
       return false
     }
   }
-  // A transport failure that delivered no verdict is not a settlement.
-  if (entry.verdict === 'ERROR' && entry.failureClass !== 'invalid-output') return false
+  // A transport failure that delivered no verdict is not a settlement; an
+  // explicit validated policy refusal is a terminal settled outcome.
+  if (
+    entry.verdict === 'ERROR' &&
+    entry.failureClass !== 'invalid-output' &&
+    entry.policyRefusal !== true
+  ) {
+    return false
+  }
   if (row.unit !== 'tasks') {
     return (
       row.digest !== undefined && (entry.digest === row.digest || entry.scopeDigest === row.digest)
@@ -2270,6 +2280,9 @@ export function mergeSettledReviews(
       ...(prior.failureClass === undefined && entry.failureClass !== undefined
         ? { failureClass: entry.failureClass }
         : {}),
+      ...(prior.policyRefusal === undefined && entry.policyRefusal !== undefined
+        ? { policyRefusal: entry.policyRefusal }
+        : {}),
       ...(prior.reviewMode === undefined && entry.reviewMode !== undefined
         ? { reviewMode: entry.reviewMode }
         : {}),
@@ -2652,6 +2665,7 @@ export async function settledFromRecords(
         ...(scopeDigest === undefined ? {} : { scopeDigest }),
         ...(conflictAt === undefined ? {} : { conflictAt }),
         ...(failureClass === undefined ? {} : { failureClass }),
+        ...(isCyberPolicyRecord(raw) ? { policyRefusal: true as const } : {}),
         title: producer?.name ?? definition?.name ?? key,
         state: 'settled',
         attempt,
