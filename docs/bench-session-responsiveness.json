@@ -17,10 +17,7 @@
   "workflowsExecutionSlo": {
     "gate": "pnpm exec vitest run packages/plugin-workflows/test/runtime/performance.test.ts packages/plugin-workflows/test/runtime/run-acceleration.test.ts packages/plugin-workflows/test/runtime/snapshot-performance.test.ts",
     "metricsSource": "packages/plugin-workflows/src/host/runtime/execution-metrics.ts",
-    "primaryMetrics": [
-      "trigger-to-actionable-result",
-      "sdlc-blocked-time"
-    ],
+    "primaryMetrics": ["trigger-to-actionable-result", "sdlc-blocked-time"],
     "engineWarmOverheadP95Ms": 1500,
     "engineWarmOverheadP99Ms": 4000,
     "handlerOwnWorkMaxMs": 10,
