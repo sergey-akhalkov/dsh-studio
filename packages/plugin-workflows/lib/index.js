@@ -2216,9 +2216,6 @@ export function apply(ctx, config = {}, observers) {
         });
         return authPromise;
     };
-    // execution/scope.ts returns this exact message for unsupported owner prose:
-    // the message is non-blocking intent noise, not invalid owner evidence.
-    const UNSUPPORTED_OWNER_TEXT_MESSAGE = 'the owner request is not a supported explicit scope or OpenSpec command; provide a structured scope, /openspec-apply-change <change>, or /openspec-archive-change <change>';
     /** One durable owner-intake queue per workspace, created on first observation. */
     const ownerIntakes = new Map();
     const ownerInputValue = (value) => {
@@ -2276,10 +2273,6 @@ export function apply(ctx, config = {}, observers) {
                         }
                         if (result.status === 'unresolved') {
                             storage.forget(observation.eventId);
-                            if (result.code === 'OWNER_DECISION_REQUIRED' &&
-                                result.message === UNSUPPORTED_OWNER_TEXT_MESSAGE) {
-                                return { status: 'applied' };
-                            }
                             return {
                                 status: 'unresolved',
                                 reason: typeof result.message === 'string' && result.message.length > 0
@@ -2316,13 +2309,10 @@ export function apply(ctx, config = {}, observers) {
         }
         return `the ${operation} is refused: the durable owner-intake state is not ready or is unreadable; retry the ${operation} after it loads, or repair the runtime store if the failure persists`;
     };
-    const ownerIntakeBlock = (workspace, sessionId, operation) => {
+    const ownerIntakeCheck = (workspace, sessionId, operation) => {
         const decision = ownerIntakeFor(workspace).intake.checkProtected(sessionId);
-        return decision.allowed
-            ? undefined
-            : { decision, reason: ownerIntakeRefusal(decision, operation) };
+        return decision.allowed ? undefined : ownerIntakeRefusal(decision, operation);
     };
-    const ownerIntakeCheck = (workspace, sessionId, operation) => ownerIntakeBlock(workspace, sessionId, operation)?.reason;
     const ownerIntakeRevision = (workspace, sessionId) => {
         const handle = ownerIntakes.get(workspace);
         if (handle === undefined)
@@ -3592,11 +3582,7 @@ export function apply(ctx, config = {}, observers) {
             health.dispose();
         healths.clear();
         for (const handle of ownerIntakes.values()) {
-            void handle.intake
-                .dispose()
-                .catch(() => undefined)
-                .then(() => handle.storage.release())
-                .catch(() => undefined);
+            void handle.intake.dispose().catch(() => undefined);
         }
         ownerIntakes.clear();
         for (const watcher of watchers.values())
@@ -13122,6 +13108,8 @@ export function apply(ctx, config = {}, observers) {
             // this listener; settle it so a run created by this stop is advanced now.
             await ensureAuth();
             const auth = storedAuth;
+            if (auth === undefined)
+                return;
             await ownerIntakeFor(workspace)
                 .intake.start()
                 .catch(() => undefined);
@@ -13130,10 +13118,6 @@ export function apply(ctx, config = {}, observers) {
             const intakeRefusal = ownerIntakeCheck(workspace, liveSessionId, 'close');
             if (intakeRefusal !== undefined) {
                 steer(intakeRefusal);
-                return;
-            }
-            if (auth === undefined) {
-                steer('the close is refused: the workflows host key is unavailable, so owner intake cannot be verified; retry the close after the host key is available');
                 return;
             }
             const definitions = await definitionsFor(workspace);
@@ -15310,21 +15294,6 @@ export function apply(ctx, config = {}, observers) {
                     });
                 },
                 integrateChange: async (input) => {
-                    const ownerSessionId = String(agent.session.id);
-                    const ownerIntakeFailure = (block) => ({
-                        ok: false,
-                        code: block.decision.reason === 'owner_intake_pending'
-                            ? 'OWNER_INTAKE_PENDING'
-                            : block.decision.reason === 'owner_intake_unresolved'
-                                ? 'OWNER_INTAKE_UNRESOLVED'
-                                : 'OWNER_INTAKE_UNAVAILABLE',
-                        reason: block.reason,
-                        returnedToLead: true,
-                        failedChange: input.change,
-                    });
-                    const initialOwnerIntake = ownerIntakeBlock(workspace, ownerSessionId, 'integration merge');
-                    if (initialOwnerIntake !== undefined)
-                        return ownerIntakeFailure(initialOwnerIntake);
                     if (workflowsMergeGateService === undefined) {
                         return {
                             ok: false,
@@ -15338,15 +15307,9 @@ export function apply(ctx, config = {}, observers) {
                     return await executionService.integrateQueuedChange(workspace, {
                         change: input.change,
                         base: input.base,
-                        ownerSessionId,
+                        ownerSessionId: String(agent.session.id),
                         ...(input.batchId === undefined ? {} : { batchId: input.batchId }),
-                        authorize: async (request) => {
-                            const liveOwnerIntake = ownerIntakeBlock(workspace, ownerSessionId, 'integration merge');
-                            if (liveOwnerIntake !== undefined) {
-                                return { ok: false, reason: liveOwnerIntake.reason };
-                            }
-                            return await gate.authorize(request);
-                        },
+                        authorize: async (request) => await gate.authorize(request),
                     });
                 },
             },
