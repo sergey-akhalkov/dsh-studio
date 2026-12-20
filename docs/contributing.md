@@ -160,6 +160,38 @@ outcomes (`evaluateCandidate` in `reviewer-efficiency.ts`). Any SLO regression, 
 trigger, partial snapshot, lost evidence or weakened review blocks acceptance; do not add skip
 markers to the gate.
 
+At HEAD this benchmark is a deterministic simulation: a fake clock, injected phase and held-lock
+delays, synthetic metrics and a synthetic manifest in a temp directory. It does not yet replay real
+handlers, Git, snapshot copies or held locks at the 5,901-file incident size; those runs and the
+full-lifecycle acceptance scenario are open tasks (1.4, 1.5, 5.1, 5.2). Do not cite the synthetic
+gate as full-lifecycle evidence. What the harness executes and what is still missing is recorded in
+[benchmarks/workflows-runtime.md](benchmarks/workflows-runtime.md).
+
+### Zero-latency runtime verification
+
+The runtime contract — handler own-work budgets, the stale/PENDING/DENY matrix, mutation receipts,
+protected two-phase execution and the full-lifecycle acceptance scenario — lives in
+[workflows.md](workflows.md#zero-latency-runtime-contract). At HEAD the modules under
+`packages/plugin-workflows/src/host/runtime/` are tested in isolation and handler spans are wired
+into the plugin, but the host rule reducer and mutation-receipt cutover are not wired:
+`submitRuntimeEvent` in `packages/plugin-workflows/src/host/index.ts` is a no-op and
+`HostRuntimeBridge` is imported only as a type. Treat unchecked tasks in
+`openspec/changes/zero-latency-workflows-runtime/tasks.md` as planned, not shipped.
+
+Focused runtime check (also part of `pnpm test` and `pnpm check`):
+
+```sh
+pnpm exec vitest run packages/plugin-workflows/test/runtime
+```
+
+That directory covers contracts, bounded intake and durable HMAC journal replay, projections and
+prepared decisions, scheduler priorities and bounds, leases, coordinator retries, single-flight,
+run-acceleration helpers, mutation receipts, the guarded protected executor, incremental worktree
+digest/snapshot units and the synthetic performance harness. A change touching Workflows handlers,
+gates or execution still needs the full-lifecycle responsiveness check below: multi-session replay
+with a large run store, held workspace locks, slow journal, storage and Git, and Stop. No
+single-hook test or synthetic metric fixture substitutes for that evidence.
+
 ### Cached Git fixtures in the dominant suites
 
 `routes` (82 cases, 81 before the new isolation case), `pane` (12), `acceptance` (8), `overview` (13), `diff` (16), and `review-host`
@@ -679,6 +711,12 @@ exercise pre-step, tool pre-execute, tool result, next step and turn close acros
 with a large run store, a held workspace lock, slow journal/storage and Stop. A narrow hook test or
 an old benchmark is not acceptance evidence. Develop and review Workflows with its live plugin off;
 a plugin-caused session freeze is a P0 requiring architectural review, not another isolated patch.
+The runtime change's complete acceptance scenario (0/2,149/10,000 synthetic incident-shaped runs,
+one-file and large-tree snapshots, slow Git, held locks, multi-session lifecycle, review/recovery
+and the SLO gate) is specified in
+[workflows.md](workflows.md#full-lifecycle-acceptance-scenario); its automated replay and fault
+matrix are still open (tasks 1.4, 1.5, 5.1, 5.2), so the synthetic harness is not accepted in
+their place.
 
 ## Windows Workflows-view acceptance with Computer use
 
@@ -881,20 +919,21 @@ Long interactive sessions slow down when the machine is busy. Measured on the ow
 
 ## Where to look
 
-| Need                                                   | File                                                                                                                                      |
-| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| Add/change a plugin, Client slots, HMR behavior        | [plugins.md](plugins.md), `packages/plugin-rust/**` (package shape)                                                                       |
-| How the setup patch/manifest/vendor tree are generated | [setup-composition.md](setup-composition.md), `scripts/lib/generate.ts`, `scripts/lib/fragments.ts`                                       |
-| Installer behavior, options, manual install            | [install.md](install.md), `install.ps1`                                                                                                   |
-| Owner-profile dogfood without touching the live state  | [install.md](install.md#dogfood-on-the-current-machine), `scripts/dogfood.ts`, `scripts/lib/dogfood.ts`                                   |
-| Release, Pages, version accumulation, DSH bump         | [releasing.md](releasing.md), `.github/workflows/release.yml`                                                                             |
-| Requirements and invariants                            | `openspec/specs/*/spec.md`, `openspec/changes/archive/2026-10-26-add-portable-dsh-setup/{proposal,design}.md`                             |
-| Supported versions and installer bundle lists          | `dsh.json`, `install.ps1`                                                                                                                 |
-| Build wrapper and client loader contract               | `scripts/build.ts`                                                                                                                        |
-| Market schema/pinning/merge                            | `scripts/lib/market.ts`, `scripts/generate-market.ts`                                                                                     |
-| Workflow reviews and installed-Codex fork              | [workflows.md](workflows.md), [codex-subagent.md](codex-subagent.md), `packages/plugin-workflows/**`, `packages/plugin-codex-subagent/**` |
-| Validation assertions                                  | `scripts/validate-repo.ts`, `scripts/validate-composition.ts`, `scripts/validate-installer.ts`                                            |
-| DSH API types                                          | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*` (pinned in `packages/plugin-*/package.json`)              |
+| Need                                                   | File                                                                                                                                                                            |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Add/change a plugin, Client slots, HMR behavior        | [plugins.md](plugins.md), `packages/plugin-rust/**` (package shape)                                                                                                             |
+| How the setup patch/manifest/vendor tree are generated | [setup-composition.md](setup-composition.md), `scripts/lib/generate.ts`, `scripts/lib/fragments.ts`                                                                             |
+| Installer behavior, options, manual install            | [install.md](install.md), `install.ps1`                                                                                                                                         |
+| Owner-profile dogfood without touching the live state  | [install.md](install.md#dogfood-on-the-current-machine), `scripts/dogfood.ts`, `scripts/lib/dogfood.ts`                                                                         |
+| Release, Pages, version accumulation, DSH bump         | [releasing.md](releasing.md), `.github/workflows/release.yml`                                                                                                                   |
+| Requirements and invariants                            | `openspec/specs/*/spec.md`, `openspec/changes/archive/2026-10-26-add-portable-dsh-setup/{proposal,design}.md`                                                                   |
+| Supported versions and installer bundle lists          | `dsh.json`, `install.ps1`                                                                                                                                                       |
+| Build wrapper and client loader contract               | `scripts/build.ts`                                                                                                                                                              |
+| Market schema/pinning/merge                            | `scripts/lib/market.ts`, `scripts/generate-market.ts`                                                                                                                           |
+| Workflow reviews and installed-Codex fork              | [workflows.md](workflows.md), [codex-subagent.md](codex-subagent.md), `packages/plugin-workflows/**`, `packages/plugin-codex-subagent/**`                                       |
+| Workflows runtime contract and benchmark               | [workflows.md](workflows.md#zero-latency-runtime-contract), [benchmarks/workflows-runtime.md](benchmarks/workflows-runtime.md), `packages/plugin-workflows/src/host/runtime/**` |
+| Validation assertions                                  | `scripts/validate-repo.ts`, `scripts/validate-composition.ts`, `scripts/validate-installer.ts`                                                                                  |
+| DSH API types                                          | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*` (pinned in `packages/plugin-*/package.json`)                                                    |
 
 ## Change branches, integration review, and managed merges
 
