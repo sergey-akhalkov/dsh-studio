@@ -6802,6 +6802,7 @@ export function apply(
   const executionGoalMilestoneSeen = new Map<string, string>()
   /** A direct user stop also stops every managed execution owned by the session. */
   const stopManagedExecution = (workspace: string, sessionId: string): void => {
+    revokePreparedProtected({ workspace, session: sessionId }, 'the managed execution was stopped')
     if (!executionService.enabled) return
     void executionService.stopSession(workspace, sessionId, 'owner_stop').catch(() => undefined)
   }
@@ -6834,14 +6835,11 @@ export function apply(
   const markStopped = (stopKey: string): void => {
     stoppedTurnKeys.add(stopKey)
     const separator = stopKey.indexOf('\u0000')
-    const stoppedWorkspace = sessionWorkspaces.get(
-      separator < 0 ? stopKey : stopKey.slice(0, separator),
-    )
+    const stoppedSessionId = separator < 0 ? stopKey : stopKey.slice(0, separator)
+    const stoppedWorkspace = sessionWorkspaces.get(stoppedSessionId)
     if (stoppedWorkspace !== undefined) heavyTasks.fence(stoppedWorkspace)
-    cancelSessionMutations(
-      separator < 0 ? stopKey : stopKey.slice(0, separator),
-      'the user stopped the turn',
-    )
+    revokePreparedProtected({ session: stoppedSessionId }, 'the user stopped the turn')
+    cancelSessionMutations(stoppedSessionId, 'the user stopped the turn')
     const waiters = stopWaiters.get(stopKey)
     if (waiters === undefined) return
     stopWaiters.delete(stopKey)
@@ -8837,6 +8835,7 @@ export function apply(
       // keeps the invalidation after a recreated agent clears the fence.
       endedSessionIds.add(String(agent.session.id))
       bumpSessionGeneration(String(agent.session.id))
+      revokePreparedProtected({ session: String(agent.session.id) }, 'the session was disposed')
       cancelSessionMutations(String(agent.session.id), 'the session was disposed')
       const disposedWorkspace = workspaceFor(services, agent.session)
       if (disposedWorkspace !== undefined) heavyTasks.fence(disposedWorkspace)
@@ -9105,11 +9104,22 @@ export function apply(
       ? normalize(workspace)
       : normalize(isAbsolute(declared) ? declared : join(workspace, declared))
   }
+  const expectedBranchRef = (branch: string): string =>
+    branch.startsWith('refs/') ? branch : `refs/heads/${branch.replace(/^refs\/heads\//u, '')}`
+  const symbolicHeadRef = async (workdir: string): Promise<string | undefined> => {
+    try {
+      const raw = await defaultGit(['symbolic-ref', '-q', 'HEAD'], workdir)
+      const text = typeof raw === 'string' ? raw : raw.toString('utf8')
+      const trimmed = text.trim()
+      return trimmed === '' ? undefined : trimmed
+    } catch {
+      return undefined
+    }
+  }
   const managedMergeCommandKey = (
     workspace: string,
     sessionId: string,
     generation: number,
-    callId: unknown,
     workdir: string,
     command: string,
   ): string =>
@@ -9117,7 +9127,6 @@ export function apply(
       workspaceStoreKey(workspace),
       sessionId,
       String(generation),
-      String(callId ?? ''),
       normalize(workdir),
       command.trim(),
     ].join('\u0000')
@@ -14677,7 +14686,7 @@ export function apply(
             session: sessionId,
             turn: String(entryTurn ?? 0),
             generation: sessionGenerationAtEntry,
-            callId: `archive:${String(exec.callId ?? archive.change)}`,
+            callId: protectedActualCallId(workspace, exec, command),
             operationFingerprint: protectedExecFingerprint(workspace, exec, command),
             definitions: protectedDefinitionsState(workspace),
             gate: () => ({ allow: true }),
@@ -14691,7 +14700,10 @@ export function apply(
               reason: `the archive is refused: ${preparedArchive.status} ${preparedArchive.code}: ${preparedArchive.reason}`,
             }
           }
-          rememberPreparedProtected(protectedCallKey(workspace, exec), preparedArchive.prepared)
+          rememberPreparedProtected(
+            protectedCallKey(workspace, exec, command),
+            preparedArchive.prepared,
+          )
         }
         if (parseMergeCommand(command, { base: 'main' }) !== undefined) {
           const workerRefusal = protectedWorkerRefusal('merge')
@@ -14811,7 +14823,7 @@ export function apply(
           session: sessionId,
           turn: String(entryTurn ?? 0),
           generation: sessionGenerationAtEntry,
-          callId: `goal:${String(exec.callId ?? sessionId)}`,
+          callId: protectedActualCallId(workspace, exec, command),
           operationFingerprint: protectedExecFingerprint(workspace, exec, command),
           definitions: protectedDefinitionsState(workspace),
           gate: () => ({ allow: true }),
@@ -14825,7 +14837,7 @@ export function apply(
             reason: `the goal completion is refused: ${preparedGoal.status} ${preparedGoal.code}: ${preparedGoal.reason}`,
           }
         }
-        rememberPreparedProtected(protectedCallKey(workspace, exec), preparedGoal.prepared)
+        rememberPreparedProtected(protectedCallKey(workspace, exec, command), preparedGoal.prepared)
       }
       if (pendingManagedMerge !== undefined) {
         const callKey = managedMergeCallKey(workspace, exec.callId)
@@ -14842,7 +14854,6 @@ export function apply(
               workspace,
               sessionId,
               sessionGenerationAtEntry,
-              exec.callId,
               workdir,
               command,
             ),
@@ -15004,23 +15015,7 @@ export function apply(
     workerHealth: () =>
       workerEntryConfigured && heavyTasks.health() === 'degraded' ? 'degraded' : 'ready',
   })
-  ctx.effect(() => () => {
-    protectedActions.dispose()
-  })
   const preparedProtectedByCall = new Map<string, PreparedProtectedAction>()
-  const protectedCallKey = (workspace: string, exec: Readonly<ToolExecution>): string =>
-    `${workspaceStoreKey(workspace)}\u0000${String(exec.agent?.session.id ?? '')}\u0000${String(exec.callId ?? '')}`
-  const rememberPreparedProtected = (key: string, prepared: PreparedProtectedAction): void => {
-    const previous = preparedProtectedByCall.get(key)
-    if (previous !== undefined) {
-      void protectedActions.abandonPrepared(previous).catch(() => undefined)
-    }
-    if (preparedProtectedByCall.size >= 256) {
-      const oldest = preparedProtectedByCall.keys().next().value
-      if (oldest !== undefined) preparedProtectedByCall.delete(oldest)
-    }
-    preparedProtectedByCall.set(key, prepared)
-  }
   const protectedExecFingerprint = (
     workspace: string,
     exec: Readonly<ToolExecution>,
@@ -15038,6 +15033,63 @@ export function apply(
       )
       .digest('hex')
   }
+  const protectedCallKey = (
+    workspace: string,
+    exec: Readonly<ToolExecution>,
+    command: string | undefined,
+  ): string =>
+    `${workspaceStoreKey(workspace)}\u0000${String(exec.agent?.session.id ?? '')}\u0000${protectedExecFingerprint(workspace, exec, command)}`
+  const protectedActualCallId = (
+    workspace: string,
+    exec: Readonly<ToolExecution>,
+    command: string | undefined,
+  ): string => {
+    const raw = exec.callId
+    return raw === undefined || String(raw) === ''
+      ? `call:${protectedExecFingerprint(workspace, exec, command).slice(0, 24)}`
+      : `call:${String(raw)}`
+  }
+  const revokePreparedProtected = (
+    match: { readonly workspace?: string; readonly session?: string },
+    reason: string,
+  ): void => {
+    for (const [key, prepared] of [...preparedProtectedByCall]) {
+      if (
+        match.workspace !== undefined &&
+        workspaceStoreKey(prepared.workspace) !== workspaceStoreKey(match.workspace)
+      ) {
+        continue
+      }
+      if (match.session !== undefined && prepared.binding.session !== match.session) continue
+      preparedProtectedByCall.delete(key)
+      void protectedActions.abandonPrepared(prepared, reason).catch(() => undefined)
+    }
+  }
+  const rememberPreparedProtected = (key: string, prepared: PreparedProtectedAction): void => {
+    const previous = preparedProtectedByCall.get(key)
+    if (previous !== undefined) {
+      void protectedActions
+        .abandonPrepared(previous, 'the prepared authorization was replaced')
+        .catch(() => undefined)
+    }
+    if (preparedProtectedByCall.size >= 256) {
+      const oldest = preparedProtectedByCall.keys().next().value
+      if (oldest !== undefined) {
+        const stale = preparedProtectedByCall.get(oldest)
+        preparedProtectedByCall.delete(oldest)
+        if (stale !== undefined) {
+          void protectedActions
+            .abandonPrepared(stale, 'the prepared authorization was evicted')
+            .catch(() => undefined)
+        }
+      }
+    }
+    preparedProtectedByCall.set(key, prepared)
+  }
+  ctx.effect(() => () => {
+    revokePreparedProtected({}, 'the workflows host was disposed')
+    protectedActions.dispose()
+  })
   const mutationProtectedOperation = (action: string): ProtectedOperation => {
     if (action === 'adopt') return 'workflows-adopt'
     if (action === 'note') return 'workflows-note'
@@ -15600,6 +15652,19 @@ export function apply(
       if (command === undefined) {
         return managedMergeFailure('workflows: the managed merge has no shell command')
       }
+      const mergeSessionId = String(agent.session.id)
+      const mergeGeneration = sessionGeneration(mergeSessionId)
+      const mergeTurn = turns.get(mergeSessionId) ?? recoveredTurns.get(mergeSessionId)
+      const mergeStopped = (): boolean =>
+        pluginDisposed ||
+        exec.signal?.aborted === true ||
+        sessionGeneration(mergeSessionId) !== mergeGeneration ||
+        turnCancelled(mergeSessionId, mergeTurn) ||
+        (mergeTurn !== undefined &&
+          stoppedTurnKeys.has(`${mergeSessionId}\u0000${String(mergeTurn)}`))
+      if (mergeStopped()) {
+        return managedMergeFailure('workflows: the call was stopped before execution')
+      }
       const declaredWorkdir = shellWorkdirOf(exec)
       const workdir =
         declaredWorkdir === undefined
@@ -15653,6 +15718,9 @@ export function apply(
             `the managed merge runs in "${workdir}", outside the session workspace "${normalize(workspace)}"`,
           )
         }
+        if (mergeStopped()) {
+          return managedMergeFailure('workflows: the call was stopped before execution')
+        }
         return (await next()) as ToolExecutionResult
       }
       if (!inside) {
@@ -15668,7 +15736,9 @@ export function apply(
       if (managed.kind === 'base-update') {
         const branchHead = await resolveCommit(workspace, managed.branch, defaultGit)
         const head = await resolveCommit(workspace, 'HEAD', defaultGit)
-        if (branchHead === undefined || head !== branchHead) {
+        const checkoutRef = await symbolicHeadRef(workspace)
+        const expectedRef = expectedBranchRef(managed.branch)
+        if (branchHead === undefined || head !== branchHead || checkoutRef !== expectedRef) {
           return managedMergeFailure(
             `the checkout is not at the change branch "${managed.branch}"; the managed base update runs nothing`,
           )
@@ -15688,6 +15758,12 @@ export function apply(
             await loadDefinitions(workspace)
           },
           gate: async () => {
+            if (mergeStopped()) {
+              return {
+                allow: false,
+                reason: 'the managed base update was stopped before execution',
+              }
+            }
             const workerRefusal = protectedWorkerRefusal('merge')
             if (workerRefusal !== undefined) {
               return {
@@ -15702,11 +15778,12 @@ export function apply(
             if (intakeRefusal !== undefined) {
               return { allow: false, reason: intakeRefusal }
             }
-            const [liveBranch, liveHeadNow] = await Promise.all([
+            const [liveBranch, liveHeadNow, liveCheckout] = await Promise.all([
               resolveCommit(workspace, managed.branch, defaultGit).catch(() => undefined),
               resolveCommit(workspace, 'HEAD', defaultGit).catch(() => undefined),
+              symbolicHeadRef(workspace),
             ])
-            if (liveBranch !== branchHead || liveHeadNow !== head) {
+            if (liveBranch !== branchHead || liveHeadNow !== head || liveCheckout !== expectedRef) {
               return {
                 allow: false,
                 reason: 'the checkout moved before the protected base update; retry',
@@ -15718,15 +15795,18 @@ export function apply(
             return { allow: true }
           },
           run: async () => {
-            const [liveBranch, liveHeadNow] = await Promise.all([
+            if (mergeStopped()) throw new Error('the call was stopped before execution')
+            const [liveBranch, liveHeadNow, liveCheckout] = await Promise.all([
               resolveCommit(workspace, managed.branch, defaultGit).catch(() => undefined),
               resolveCommit(workspace, 'HEAD', defaultGit).catch(() => undefined),
+              symbolicHeadRef(workspace),
             ])
-            if (liveBranch !== branchHead || liveHeadNow !== head) {
+            if (liveBranch !== branchHead || liveHeadNow !== head || liveCheckout !== expectedRef) {
               throw new Error(
                 'the checkout moved before the managed base update; no merge was executed',
               )
             }
+            if (mergeStopped()) throw new Error('the call was stopped before execution')
             return await mergeGate.baseUpdate({
               workspace,
               change: managed.change,
@@ -15769,7 +15849,9 @@ export function apply(
         )
       }
       const currentBase = await resolveCommit(workdir, 'HEAD', defaultGit)
-      if (currentBase !== pinnedBase) {
+      const targetRef = expectedBranchRef(managed.base)
+      const targetCheckout = await symbolicHeadRef(workdir)
+      if (currentBase !== pinnedBase || targetCheckout !== targetRef) {
         return managedMergeFailure(
           'the target checkout head does not match the checked base pair; recheck the live pair and retry',
         )
@@ -15804,6 +15886,9 @@ export function apply(
           await loadDefinitions(workspace)
         },
         gate: async () => {
+          if (mergeStopped()) {
+            return { allow: false, reason: 'the managed merge was stopped before execution' }
+          }
           const workerRefusal = protectedWorkerRefusal('merge')
           if (workerRefusal !== undefined) {
             return {
@@ -15819,20 +15904,24 @@ export function apply(
           return { allow: true }
         },
         run: async () => {
-          const [liveBranch, liveBase, liveHeadNow] = await Promise.all([
+          if (mergeStopped()) throw new Error('the call was stopped before execution')
+          const [liveBranch, liveBase, liveHeadNow, liveCheckout] = await Promise.all([
             resolveCommit(workspace, managed.branch, defaultGit).catch(() => undefined),
             resolveCommit(workdir, managed.base, defaultGit).catch(() => undefined),
             resolveCommit(workdir, 'HEAD', defaultGit).catch(() => undefined),
+            symbolicHeadRef(workdir),
           ])
           if (
             liveBranch !== pinnedBranch ||
             liveBase !== pinnedBase ||
-            liveHeadNow !== pinnedBase
+            liveHeadNow !== pinnedBase ||
+            liveCheckout !== targetRef
           ) {
             throw new Error(
-              'the source branch, target base or checkout head moved before the protected merge; no merge was executed',
+              'the source branch, target branch or checkout head moved before the protected merge; no merge was executed',
             )
           }
+          if (mergeStopped()) throw new Error('the call was stopped before execution')
           await defaultGit(['merge', '--no-ff', '--no-edit', pinnedBranch], workdir, exec.signal)
         },
       })
@@ -15892,7 +15981,24 @@ export function apply(
           protectedExecOperation = 'goal-completion'
         }
         if (protectedExecOperation !== undefined) {
-          const protectedKey = protectedCallKey(workspace, exec)
+          const protectedSessionId = String(agent.session.id)
+          const protectedGeneration = sessionGeneration(protectedSessionId)
+          const protectedTurn =
+            turns.get(protectedSessionId) ?? recoveredTurns.get(protectedSessionId)
+          const protectedStopped = (): boolean =>
+            pluginDisposed ||
+            exec.signal?.aborted === true ||
+            sessionGeneration(protectedSessionId) !== protectedGeneration ||
+            turnCancelled(protectedSessionId, protectedTurn) ||
+            (protectedTurn !== undefined &&
+              stoppedTurnKeys.has(`${protectedSessionId}\u0000${String(protectedTurn)}`))
+          const label = protectedExecOperation === 'archive' ? 'archive' : 'goal completion'
+          if (protectedStopped()) {
+            return Promise.resolve(
+              managedMergeFailure('workflows: the call was stopped before execution'),
+            )
+          }
+          const protectedKey = protectedCallKey(workspace, exec, command)
           const prepared = preparedProtectedByCall.get(protectedKey)
           preparedProtectedByCall.delete(protectedKey)
           if (prepared === undefined) {
@@ -15903,9 +16009,67 @@ export function apply(
             )
           }
           return runInBackground(workspace, 'protected-execute', async () => {
-            const outcome = await protectedActions.executeProtected(prepared, () => next())
+            if (protectedStopped()) {
+              await protectedActions
+                .abandonPrepared(prepared, 'the call was stopped before execution')
+                .catch(() => undefined)
+              return managedMergeFailure('workflows: the call was stopped before execution')
+            }
+            if (
+              prepared.binding.operation !== protectedExecOperation ||
+              prepared.binding.generation !== protectedGeneration ||
+              prepared.binding.turn !== String(protectedTurn ?? 0)
+            ) {
+              await protectedActions
+                .abandonPrepared(prepared, 'the protected authorization is stale')
+                .catch(() => undefined)
+              return managedMergeFailure(
+                'workflows state is being prepared; retry the call (PENDING defer-unavailable)',
+              )
+            }
+            let activePrepared = prepared
+            const actualCallId = protectedActualCallId(workspace, exec, command)
+            if (prepared.binding.callId !== actualCallId) {
+              await protectedActions
+                .abandonPrepared(
+                  prepared,
+                  'the protected authorization was rebound to the retried call',
+                )
+                .catch(() => undefined)
+              const rebound = await protectedActions.prepareProtected({
+                workspace,
+                operation: protectedExecOperation,
+                session: protectedSessionId,
+                turn: String(protectedTurn ?? 0),
+                generation: protectedGeneration,
+                callId: actualCallId,
+                operationFingerprint: prepared.binding.operationFingerprint,
+                definitions: protectedDefinitionsState(workspace),
+                gate: () => ({ allow: true }),
+                recovery: async () => {
+                  await loadDefinitions(workspace)
+                },
+              })
+              if (!rebound.ok) {
+                return managedMergeFailure(
+                  `the ${label} is refused: ${rebound.status} ${rebound.code}: ${rebound.reason}`,
+                )
+              }
+              activePrepared = rebound.prepared
+            }
+            if (protectedStopped()) {
+              await protectedActions
+                .abandonPrepared(activePrepared, 'the call was stopped before execution')
+                .catch(() => undefined)
+              return managedMergeFailure('workflows: the call was stopped before execution')
+            }
+            const outcome = await protectedActions.executeProtected(activePrepared, () => {
+              if (protectedStopped()) {
+                throw new Error('the call was stopped before execution')
+              }
+              return next()
+            })
             if (!outcome.ok) {
-              const label = protectedExecOperation === 'archive' ? 'archive' : 'goal completion'
               return managedMergeFailure(
                 `the ${label} is refused: ${outcome.status} ${outcome.code}${outcome.retryable ? ' (retryable)' : ''}: ${outcome.reason}`,
               )
@@ -15923,14 +16087,7 @@ export function apply(
         const sessionId = String(agent.session.id)
         const generation = sessionGeneration(sessionId)
         const workdir = managedMergeWorkdir(workspace, exec)
-        const key = managedMergeCommandKey(
-          workspace,
-          sessionId,
-          generation,
-          exec.callId,
-          workdir,
-          command,
-        )
+        const key = managedMergeCommandKey(workspace, sessionId, generation, workdir, command)
         const prepared = preparedManagedMerges.get(key)
         if (prepared === undefined) {
           if (!managedMergePreparing.has(key)) {
@@ -20446,9 +20603,12 @@ export function apply(
                     },
                     gate: () => {
                       if (
+                        pluginDisposed ||
                         exec.signal?.aborted === true ||
                         sessionGeneration(sessionIdAtEntry) !== sessionGenerationAtEntry ||
-                        turnCancelled(sessionIdAtEntry, entryTurn)
+                        turnCancelled(sessionIdAtEntry, entryTurn) ||
+                        (entryTurn !== undefined &&
+                          stoppedTurnKeys.has(`${sessionIdAtEntry}\u0000${String(entryTurn)}`))
                       ) {
                         return {
                           allow: false,
@@ -20475,7 +20635,19 @@ export function apply(
                       }
                       return { allow: true }
                     },
-                    run: async () => await executeWorkflowsTool(args, host, requestedAt),
+                    run: async () => {
+                      if (
+                        pluginDisposed ||
+                        exec.signal?.aborted === true ||
+                        sessionGeneration(sessionIdAtEntry) !== sessionGenerationAtEntry ||
+                        turnCancelled(sessionIdAtEntry, entryTurn) ||
+                        (entryTurn !== undefined &&
+                          stoppedTurnKeys.has(`${sessionIdAtEntry}\u0000${String(entryTurn)}`))
+                      ) {
+                        throw new Error('the workflow mutation was stopped before execution')
+                      }
+                      return await executeWorkflowsTool(args, host, requestedAt)
+                    },
                   })
                   if (!outcome.ok) {
                     return JSON.stringify({

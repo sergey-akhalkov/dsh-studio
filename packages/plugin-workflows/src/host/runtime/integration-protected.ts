@@ -162,8 +162,12 @@ export class ProtectedActionCoordinator {
   }
 
   async prepareProtected(request: ProtectedActionGate): Promise<ProtectedPrepareOutcome> {
+    if (this.disposed)
+      return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
     const decision = await this.evaluateGate(request)
     if (!decision.ok) return decision
+    if (this.disposed)
+      return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
     return await this.prepareAllowed(request)
   }
 
@@ -209,16 +213,22 @@ export class ProtectedActionCoordinator {
   }
 
   /** Revoke an unexecuted authorization and release its lease. */
-  async abandonPrepared(prepared: PreparedProtectedAction): Promise<void> {
+  async abandonPrepared(
+    prepared: PreparedProtectedAction,
+    reason = 'protected authorization abandoned',
+  ): Promise<void> {
     const context = this.contexts.get(prepared.workspace)
     if (context === undefined) return
-    context.host.revoke({
-      workspace: prepared.binding.workspace,
-      session: prepared.binding.session,
-      callId: prepared.binding.callId,
-      operation: prepared.binding.operation,
-      operationFingerprint: prepared.binding.operationFingerprint,
-    })
+    context.host.revoke(
+      {
+        workspace: prepared.binding.workspace,
+        session: prepared.binding.session,
+        callId: prepared.binding.callId,
+        operation: prepared.binding.operation,
+        operationFingerprint: prepared.binding.operationFingerprint,
+      },
+      reason,
+    )
     await context.leases.release(prepared.lease).catch(() => false)
   }
 
@@ -238,6 +248,9 @@ export class ProtectedActionCoordinator {
         false,
         `the protected gate failed: ${errorText(error)}`,
       )
+    }
+    if (this.disposed) {
+      return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
     }
     if (typeof decision !== 'object' || decision === null || typeof decision.allow !== 'boolean') {
       return refusal(
@@ -260,6 +273,8 @@ export class ProtectedActionCoordinator {
 
   private async prepareAllowed(request: ProtectedActionGate): Promise<ProtectedPrepareOutcome> {
     const workspace = request.workspace
+    if (this.disposed)
+      return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
     if (request.unresolved === true) {
       return pending('unresolved-authority', 'unresolved workflow events block protected authority')
     }
@@ -291,7 +306,12 @@ export class ProtectedActionCoordinator {
     if (auth === undefined) {
       return pending('store-unreadable', 'the workflows host key is unavailable; retry later')
     }
+    if (this.disposed)
+      return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
     const context = this.contextFor(workspace, auth)
+    if (context === undefined) {
+      return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
+    }
     let acquiredLease: Awaited<ReturnType<LeaseManager['acquire']>>
     let observedState: ProtectedObservation | undefined
     for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -301,6 +321,10 @@ export class ProtectedActionCoordinator {
       } catch {
         candidate = undefined
       }
+      if (this.disposed) {
+        if (candidate !== undefined) await context.leases.release(candidate).catch(() => false)
+        return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
+      }
       if (candidate === undefined) {
         const probe = await this.observeSafe(workspace)
         return probe === undefined
@@ -308,6 +332,10 @@ export class ProtectedActionCoordinator {
           : pending('lease-busy', 'the protected lease lock is busy; retry later')
       }
       const observed = await this.observeSafe(workspace)
+      if (this.disposed) {
+        await context.leases.release(candidate).catch(() => false)
+        return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
+      }
       if (observed === undefined) {
         await context.leases.release(candidate).catch(() => false)
         return pending('store-unreadable', 'the protected store could not be read; retry later')
@@ -328,6 +356,10 @@ export class ProtectedActionCoordinator {
     }
     const lease = acquiredLease
     const observation = observedState
+    if (this.disposed) {
+      await context.leases.release(lease).catch(() => false)
+      return refusal('DENY', 'disposed', false, 'protected coordinator is disposed')
+    }
     const release = async (): Promise<void> => {
       await context.leases.release(lease).catch(() => false)
     }
@@ -439,7 +471,8 @@ export class ProtectedActionCoordinator {
     }
   }
 
-  private contextFor(workspace: string, auth: ProtectedHostAuth): WorkspaceContext {
+  private contextFor(workspace: string, auth: ProtectedHostAuth): WorkspaceContext | undefined {
+    if (this.disposed) return undefined
     const existing = this.contexts.get(workspace)
     if (existing !== undefined) return existing
     const projections = new ProjectionStore()

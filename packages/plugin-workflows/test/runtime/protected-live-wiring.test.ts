@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -117,6 +118,33 @@ function fakeHost(workspace: string) {
 }
 
 describe('live protected action wiring', () => {
+  async function allowPreExecute(
+    host: ReturnType<typeof fakeHost>,
+    callId: string,
+    name: string,
+    args: Record<string, unknown>,
+    signal: AbortSignal = new AbortController().signal,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      let nextCalled = false
+      const result = await host.emit(
+        'tools/pre-execute',
+        { agent: host.agent, callId, name, arguments: args, signal },
+        async () => {
+          nextCalled = true
+          return { kind: 'continue' }
+        },
+      )
+      if (nextCalled || (isRecord(result) && result.kind === 'continue')) return
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    throw new Error('pre-execute did not allow the protected call in time')
+  }
+
+  function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+  }
+
   it('fails closed at tools/execute when update_goal or archive has no prepared one-time authorization', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
@@ -179,5 +207,191 @@ describe('live protected action wiring', () => {
     expect(existsSync(join(leaseDirectory, 'epoch.json'))).toBe(true)
     expect(existsSync(join(leaseDirectory, 'lease.json'))).toBe(false)
     expect(readdirSync(leaseDirectory).some((name) => name.endsWith('.lock'))).toBe(false)
+  })
+
+  it('executes a retried call with a new callId using the authorization prepared for the operation', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await allowPreExecute(host, 'call-original', 'update_goal', { action: 'complete' })
+    let nextCalls = 0
+    const result = await host.emit(
+      'tools/execute',
+      {
+        agent: host.agent,
+        callId: 'call-retried',
+        name: 'update_goal',
+        arguments: { action: 'complete' },
+        signal: new AbortController().signal,
+      },
+      async () => {
+        nextCalls += 1
+        return { isError: false }
+      },
+    )
+    expect(nextCalls).toBe(1)
+    expect(result).toMatchObject({ isError: false })
+    const replay = await host.emit(
+      'tools/execute',
+      {
+        agent: host.agent,
+        callId: 'call-retried',
+        name: 'update_goal',
+        arguments: { action: 'complete' },
+        signal: new AbortController().signal,
+      },
+      async () => {
+        nextCalls += 1
+        return { isError: false }
+      },
+    )
+    expect(nextCalls).toBe(1)
+    expect(replay).toMatchObject({ isError: true })
+  })
+
+  it('does not run a deferred next after Stop, turn stop or agent disposal and revokes prepared authority', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    let nextCalls = 0
+    const next = async (): Promise<unknown> => {
+      nextCalls += 1
+      return { isError: false }
+    }
+
+    await allowPreExecute(host, 'call-abort', 'update_goal', { action: 'complete' })
+    const controller = new AbortController()
+    const aborted = host.emit(
+      'tools/execute',
+      {
+        agent: host.agent,
+        callId: 'call-abort',
+        name: 'update_goal',
+        arguments: { action: 'complete' },
+        signal: controller.signal,
+      },
+      next,
+    )
+    controller.abort()
+    const abortedResult = await aborted
+    expect(abortedResult).toMatchObject({ isError: true })
+    expect(JSON.stringify(abortedResult)).toContain('stopped before execution')
+    expect(nextCalls).toBe(0)
+
+    await allowPreExecute(host, 'call-turn-stop', 'update_goal', { action: 'complete' })
+    await host.emit('agent/turn-stopping', {
+      agent: host.agent,
+      turn: 1,
+      signal: AbortSignal.abort(),
+    })
+    const turnStopped = await host.emit(
+      'tools/execute',
+      {
+        agent: host.agent,
+        callId: 'call-turn-stop',
+        name: 'update_goal',
+        arguments: { action: 'complete' },
+        signal: new AbortController().signal,
+      },
+      next,
+    )
+    expect(turnStopped).toMatchObject({ isError: true })
+    expect(nextCalls).toBe(0)
+  })
+
+  it('revokes prepared protected authority when the agent is disposed', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    let nextCalls = 0
+    const next = async (): Promise<unknown> => {
+      nextCalls += 1
+      return { isError: false }
+    }
+    await allowPreExecute(host, 'call-agent-dispose', 'update_goal', {
+      action: 'complete',
+    })
+    await host.emit('agent/disposed', { agent: host.agent })
+    const disposedResult = await host.emit(
+      'tools/execute',
+      {
+        agent: host.agent,
+        callId: 'call-agent-dispose',
+        name: 'update_goal',
+        arguments: { action: 'complete' },
+        signal: new AbortController().signal,
+      },
+      next,
+    )
+    expect(disposedResult).toMatchObject({ isError: true })
+    expect(nextCalls).toBe(0)
+  })
+
+  it('rejects a checkout branch switch with the same SHA and finds a managed merge prepared under another callId', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: workspace, encoding: 'utf8' }).trim()
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '- [ ] 1.1 Task\n',
+      'utf8',
+    )
+    git('add', '-A')
+    git('commit', '-m', 'init')
+    const initial = git('rev-parse', 'HEAD')
+    git('branch', 'lane/auth')
+    git('branch', 'other')
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const gate = host.provided.get('workflowsMergeGate') as {
+      authorize(input: unknown): Promise<{ ok: boolean; reason?: string }>
+    }
+    const original = gate.authorize
+    let authorizeCalls = 0
+    gate.authorize = async () => {
+      authorizeCalls += 1
+      if (authorizeCalls === 2) {
+        execFileSync('git', ['checkout', 'other'], { cwd: workspace, stdio: 'ignore' })
+      }
+      return { ok: true }
+    }
+    try {
+      const command = 'git merge lane/auth'
+      await allowPreExecute(host, 'call-merge-prepare', 'pwsh', { command })
+      let ordinary = false
+      const result = await host.emit(
+        'tools/execute',
+        {
+          agent: host.agent,
+          callId: 'call-merge-execute',
+          name: 'pwsh',
+          arguments: { command },
+          signal: new AbortController().signal,
+        },
+        async () => {
+          ordinary = true
+          return { isError: false }
+        },
+      )
+      expect(authorizeCalls).toBe(2)
+      expect(ordinary).toBe(false)
+      expect(result).toMatchObject({ isError: true })
+      expect(JSON.stringify(result)).toContain('managed merge is refused')
+      expect(git('symbolic-ref', '--short', 'HEAD')).toBe('other')
+      expect(git('rev-parse', 'refs/heads/main')).toBe(initial)
+      expect(git('rev-parse', 'refs/heads/other')).toBe(initial)
+      expect(git('rev-parse', 'refs/heads/lane/auth')).toBe(initial)
+    } finally {
+      gate.authorize = original
+    }
   })
 })

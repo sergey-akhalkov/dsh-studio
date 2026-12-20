@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -365,5 +366,53 @@ describe('protected action coordinator', () => {
       code: 'unresolved-authority',
       retryable: true,
     })
+  })
+
+  it('refuses a prepare that was waiting for auth when the coordinator is disposed', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'workflows-protected-dispose-'))
+    directories.push(workspace)
+    const leaseDirectory = join(workspace, '.dsh', 'workflows', 'runtime', 'lease')
+    let resolveAuth!: (auth: HostAuth | undefined) => void
+    const pendingAuth = new Promise<HostAuth | undefined>((resolve) => {
+      resolveAuth = resolve
+    })
+    let authRequested = false
+    const coordinator = new ProtectedActionCoordinator({
+      observe: async () => ({
+        storeRevision: 'store-1',
+        changeRevision: 'change-1',
+        evidenceRevision: 'evidence-1',
+        ownerFrontier: 0,
+        evaluatedThrough: 0,
+        head: SHA_A,
+        inputDigest: 'digest-1',
+      }),
+      storeRevision: () => 'store-1',
+      auth: async () => {
+        authRequested = true
+        return await pendingAuth
+      },
+      leaseDirectory: () => leaseDirectory,
+    })
+    coordinators.push(coordinator)
+    const preparing = coordinator.prepareProtected({
+      workspace,
+      operation: 'archive',
+      session: 'session-1',
+      turn: '1',
+      callId: 'call-1',
+      operationFingerprint: 'archive:dispose',
+      definitions: { state: 'ready', revision: 'defs-1' },
+      gate: () => ({ allow: true }),
+    })
+    for (let attempt = 0; attempt < 100 && !authRequested; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(authRequested).toBe(true)
+    coordinator.dispose()
+    resolveAuth(AUTH)
+    const outcome = await preparing
+    expect(outcome).toMatchObject({ ok: false, status: 'DENY', code: 'disposed' })
+    expect(existsSync(join(workspace, '.dsh'))).toBe(false)
   })
 })
