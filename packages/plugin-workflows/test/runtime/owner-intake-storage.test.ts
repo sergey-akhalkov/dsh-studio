@@ -1010,6 +1010,7 @@ if (mode === 'owner') {
       nextAttemptAt: 0,
       durable: true,
       lastError: 'invalid owner evidence: repository mismatch',
+      conflictScopes: ['scope-local'],
     })
     const blocked = {
       allowed: false,
@@ -1041,8 +1042,10 @@ if (mode === 'owner') {
       nextAttemptAt: 0,
       durable: true,
       lastError: 'invalid owner evidence: repository mismatch',
+      conflictScopes: ['scope-local'],
     })
     expect(restarted.checkProtected('scope-disk')).toEqual(blocked)
+    expect(restarted.checkProtected('scope-local')).toEqual(blocked)
     expect(restartedStorage.payloadOf('evt-dup')).toEqual({
       eventId: 'evt-dup',
       nested: { label: 'disk-payload' },
@@ -1059,6 +1062,7 @@ if (mode === 'owner') {
         attempts: 2,
         nextAttemptAt: 0,
         lastError: 'invalid owner evidence: repository mismatch',
+        conflictScopes: ['scope-local'],
       },
     ])
     expect(verify.payloadOf('evt-dup')).toEqual({

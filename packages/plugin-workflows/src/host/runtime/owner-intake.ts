@@ -33,6 +33,7 @@ export interface OwnerIntakeRecord {
   readonly nextAttemptAt: number
   readonly durable: boolean
   readonly lastError?: string
+  readonly conflictScopes?: readonly string[]
 }
 
 /** Durable retry metadata; the observation payload is resolved by the caller from its journal. */
@@ -43,6 +44,7 @@ export interface StoredOwnerIntakeRecord {
   readonly attempts: number
   readonly nextAttemptAt: number
   readonly lastError?: string
+  readonly conflictScopes?: readonly string[]
 }
 
 export interface OwnerIntakeStorage {
@@ -397,6 +399,9 @@ export class OwnerIntakeRetry {
               durable: true,
               revision: 0,
               ...(record.lastError === undefined ? {} : { lastError: record.lastError }),
+              ...(record.conflictScopes === undefined || record.conflictScopes.length === 0
+                ? {}
+                : { conflictScopes: new Set(record.conflictScopes) }),
             }
           : mergeLoadedDuplicate(local, record),
       )
@@ -564,6 +569,9 @@ export class OwnerIntakeRetry {
       nextAttemptAt: entry.nextAttemptAt,
       durable: entry.durable,
       ...(entry.lastError === undefined ? {} : { lastError: entry.lastError }),
+      ...(entry.conflictScopes === undefined || entry.conflictScopes.size === 0
+        ? {}
+        : { conflictScopes: Object.freeze([...entry.conflictScopes].sort()) }),
     })
   }
 
@@ -583,6 +591,9 @@ export class OwnerIntakeRetry {
         attempts: entry.attempts,
         nextAttemptAt: entry.nextAttemptAt,
         ...(entry.lastError === undefined ? {} : { lastError: entry.lastError }),
+        ...(entry.conflictScopes === undefined || entry.conflictScopes.size === 0
+          ? {}
+          : { conflictScopes: Object.freeze([...entry.conflictScopes].sort()) }),
       }),
     )
     return { records, captured }
@@ -644,7 +655,10 @@ function entryBlocksScope(entry: Entry, scopeId: string): boolean {
 
 /** Durable disk state wins; an unresolved or cross-scope duplicate never downgrades it. */
 function mergeLoadedDuplicate(local: Entry, record: StoredOwnerIntakeRecord): Entry {
-  const conflictScopes = new Set(local.conflictScopes ?? [])
+  const conflictScopes = new Set([
+    ...(record.conflictScopes ?? []),
+    ...(local.conflictScopes ?? []),
+  ])
   const scopeConflict = local.scopeId !== record.scopeId
   if (scopeConflict) conflictScopes.add(local.scopeId)
   let status: Entry['status'] =
@@ -661,7 +675,10 @@ function mergeLoadedDuplicate(local: Entry, record: StoredOwnerIntakeRecord): En
   } else if (status === 'unresolved' && lastError === undefined && record.status !== 'unresolved') {
     lastError = 'owner-intake unresolved'
   }
-  const changed = status !== record.status || lastError !== record.lastError
+  const changed =
+    status !== record.status ||
+    lastError !== record.lastError ||
+    !sameConflictScopes(conflictScopes, record.conflictScopes)
   return {
     eventId: record.eventId,
     scopeId: record.scopeId,
@@ -673,6 +690,20 @@ function mergeLoadedDuplicate(local: Entry, record: StoredOwnerIntakeRecord): En
     ...(lastError === undefined ? {} : { lastError }),
     ...(conflictScopes.size === 0 ? {} : { conflictScopes }),
   }
+}
+
+function sameConflictScopes(
+  scopes: ReadonlySet<string>,
+  stored: readonly string[] | undefined,
+): boolean {
+  const previous = stored ?? []
+  if (scopes.size !== previous.length) return false
+  const previousSet = new Set(previous)
+  if (previousSet.size !== previous.length) return false
+  for (const scope of scopes) {
+    if (!previousSet.has(scope)) return false
+  }
+  return true
 }
 
 function blocked(
@@ -718,7 +749,7 @@ function parseStoredRecords(
   const records: StoredOwnerIntakeRecord[] = []
   for (const raw of value) {
     if (!isRecord(raw)) return undefined
-    const { eventId, scopeId, status, attempts, nextAttemptAt, lastError } = raw
+    const { eventId, scopeId, status, attempts, nextAttemptAt, lastError, conflictScopes } = raw
     if (!isBoundedText(eventId) || !isBoundedText(scopeId)) return undefined
     if (status !== 'pending' && status !== 'unresolved') return undefined
     if (typeof attempts !== 'number' || !Number.isSafeInteger(attempts) || attempts < 0) {
@@ -726,6 +757,16 @@ function parseStoredRecords(
     }
     if (typeof nextAttemptAt !== 'number' || !Number.isFinite(nextAttemptAt)) return undefined
     if (lastError !== undefined && !isBoundedText(lastError)) return undefined
+    let storedConflictScopes: readonly string[] | undefined
+    if (conflictScopes !== undefined) {
+      if (!Array.isArray(conflictScopes) || conflictScopes.length > maxEntries) return undefined
+      const parsedScopes: string[] = []
+      for (const scope of conflictScopes) {
+        if (!isBoundedText(scope) || parsedScopes.includes(scope)) return undefined
+        parsedScopes.push(scope)
+      }
+      storedConflictScopes = Object.freeze(parsedScopes)
+    }
     if (seen.has(eventId)) return undefined
     seen.add(eventId)
     records.push(
@@ -736,6 +777,7 @@ function parseStoredRecords(
         attempts,
         nextAttemptAt,
         ...(lastError === undefined ? {} : { lastError }),
+        ...(storedConflictScopes === undefined ? {} : { conflictScopes: storedConflictScopes }),
       }),
     )
   }

@@ -1126,6 +1126,7 @@ describe('OwnerIntakeRetry', () => {
       nextAttemptAt: 0,
       durable: true,
       lastError: 'invalid owner evidence: repository mismatch',
+      conflictScopes: ['scope-local'],
     })
     const blocked = {
       allowed: false,
@@ -1136,7 +1137,7 @@ describe('OwnerIntakeRetry', () => {
     expect(intake.checkProtected('scope-disk')).toEqual(blocked)
     expect(intake.checkProtected('scope-local')).toEqual(blocked)
     expect(intake.checkProtected('scope-other')).toEqual({ allowed: true })
-    expect(storage.records).toEqual([durableRecord])
+    expect(storage.records).toEqual([{ ...durableRecord, conflictScopes: ['scope-local'] }])
     expect(await intake.submit({ eventId: 'evt-dup', scopeId: 'scope-local' })).toEqual({
       ok: true,
       duplicate: true,
@@ -1165,8 +1166,10 @@ describe('OwnerIntakeRetry', () => {
       attempts: 2,
       lastError: 'invalid owner evidence: repository mismatch',
       durable: true,
+      conflictScopes: ['scope-local'],
     })
     expect(restarted.intake.checkProtected('scope-disk')).toEqual(blocked)
+    expect(restarted.intake.checkProtected('scope-local')).toEqual(blocked)
     await restarted.intake.dispose()
   })
 
@@ -1228,6 +1231,7 @@ describe('OwnerIntakeRetry', () => {
       attempts: 1,
       lastError: 'owner-intake conflicting duplicate observation scope',
       durable: true,
+      conflictScopes: ['scope-c'],
     })
     expect(intake.checkProtected('scope-a')).toEqual({
       allowed: false,
@@ -1255,6 +1259,7 @@ describe('OwnerIntakeRetry', () => {
         attempts: 1,
         nextAttemptAt: 0,
         lastError: 'owner-intake conflicting duplicate observation scope',
+        conflictScopes: ['scope-c'],
       },
       {
         eventId: 'evt-same',
