@@ -2,6 +2,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { mkdir, open, readdir, readFile, rename, rm, rmdir, unlink, writeFile, } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { ownerIntakeWorkspaceKey, } from './owner-intake.js';
+import { OwnerIntakeIncomingJournal, } from './owner-intake-incoming.js';
 const DOMAIN = 'workflows/runtime/owner-intake/v1';
 const VERSION = 1;
 const HEX_SIGNATURE = /^[a-f0-9]{64}$/u;
@@ -26,6 +27,7 @@ export class OwnerIntakeFileStorage {
     file;
     ownerDir;
     key;
+    incoming;
     payloads = new Map();
     ownerToken;
     tail = Promise.resolve();
@@ -39,17 +41,33 @@ export class OwnerIntakeFileStorage {
         this.file = options.file;
         this.ownerDir = `${options.file}.owner`;
         this.key = options.key;
+        this.incoming = new OwnerIntakeIncomingJournal({
+            workspaceId: this.workspaceId,
+            file: options.incomingFile ?? join(dirname(options.file), 'incoming.json'),
+            key: options.key,
+        });
     }
     remember(eventId, payload) {
         if (!boundedText(eventId))
             throw new TypeError('owner-intake eventId must be a bounded string');
-        this.payloads.set(eventId, payload);
+        // Durable or already-journaled payload state wins over a duplicate local observation.
+        if (!this.payloads.has(eventId))
+            this.payloads.set(eventId, payload);
     }
     payloadOf(eventId) {
         return this.payloads.get(eventId);
     }
     forget(eventId) {
         this.payloads.delete(eventId);
+    }
+    enqueueIncoming(observation, payload) {
+        return this.incoming.enqueue(observation, payload);
+    }
+    pendingIncoming() {
+        return this.incoming.pending();
+    }
+    ackIncoming(eventIds) {
+        return this.incoming.acknowledge(eventIds);
     }
     load() {
         return this.serialize(() => this.loadLocked());

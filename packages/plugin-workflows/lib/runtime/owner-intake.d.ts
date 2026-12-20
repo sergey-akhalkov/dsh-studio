@@ -31,13 +31,27 @@ export interface StoredOwnerIntakeRecord {
     readonly lastError?: string;
     readonly conflictScopes?: readonly string[];
 }
+export interface OwnerIntakeIncomingRecord {
+    readonly eventId: string;
+    readonly scopeId: string;
+    readonly payload: unknown;
+    readonly enqueuedAt: number;
+}
 export interface OwnerIntakeStorage {
     load(): Promise<readonly StoredOwnerIntakeRecord[]> | readonly StoredOwnerIntakeRecord[];
     save(records: readonly StoredOwnerIntakeRecord[]): Promise<void> | void;
+    remember?(eventId: string, payload: unknown): void;
+    payloadOf?(eventId: string): unknown;
     /** Drop the replay payload of a settled or rejected observation. */
     forget?(eventId: string): void;
     /** Release workspace queue ownership held by this storage instance. */
     release?(): Promise<void> | void;
+    /** Durably journal an incoming observation before main queue ownership is available. */
+    enqueueIncoming?(observation: OwnerIntakeObservation, payload: unknown): Promise<OwnerIntakeIncomingRecord> | OwnerIntakeIncomingRecord;
+    /** Verified unconfirmed incoming observations from the shared outbox. */
+    pendingIncoming?(): Promise<readonly OwnerIntakeIncomingRecord[]> | readonly OwnerIntakeIncomingRecord[];
+    /** Confirm incoming observations once durably represented in the main queue. */
+    ackIncoming?(eventIds: readonly string[]): Promise<void> | void;
 }
 export type OwnerIntakeAttempt = {
     readonly status: 'applied';
@@ -102,9 +116,18 @@ export declare class OwnerIntakeRetry {
     private readonly maxEntries;
     private readonly entries;
     private readonly settled;
+    private readonly journaled;
+    private readonly mainEventIds;
+    private readonly pendingIncoming;
+    private readonly reservations;
+    private readonly deferredIncoming;
     private loadInFlight;
     private loadRetryTimer;
     private loadRetryAttempt;
+    private incomingPollTimer;
+    private incomingRefresh;
+    private incomingRetryTimer;
+    private incomingRetryAttempt;
     private loaded;
     private unavailable;
     private overflowBlocked;
@@ -120,11 +143,16 @@ export declare class OwnerIntakeRetry {
     start(): Promise<void>;
     /** Registers one owner observation; duplicate ids never reset attempts or reapply settled work. */
     submit(observation: OwnerIntakeObservation): Promise<OwnerIntakeSubmitResult>;
+    private submitAfterLoad;
+    private admitObservation;
+    /** Remembers an owner input and durably journals it before queue admission. */
+    rememberAndSubmit(observation: OwnerIntakeObservation, payload: unknown): Promise<OwnerIntakeSubmitResult>;
     /**
      * Fail-closed projection gate for protected operations (archive, merge, update_goal, close).
      * Pending/unresolved entries refuse only their own scope; unknown/overflow poisoning refuses all.
      */
     checkProtected(scopeId: string): OwnerIntakeGateDecision;
+    private pendingScopeEventIds;
     records(): readonly OwnerIntakeRecord[];
     /** Whether a local overflow currently forbids every protected operation. */
     get overflowed(): boolean;
@@ -133,6 +161,14 @@ export declare class OwnerIntakeRetry {
     dispose(): Promise<void>;
     private beginLoad;
     private attemptLoad;
+    private ingestIncoming;
+    private deferEvictedEntry;
+    private rememberIncomingPayload;
+    private armIncomingPoll;
+    private refreshIncoming;
+    private refreshIncomingLocked;
+    private scheduleIncomingRetry;
+    private flushPendingIncoming;
     private scheduleLoadRetry;
     private markUnavailable;
     private armTimer;
@@ -145,5 +181,6 @@ export declare class OwnerIntakeRetry {
     private publicRecord;
     private storedSnapshot;
     private persist;
+    private ackConfirmedIncoming;
     private schedulePersistRetry;
 }

@@ -36,7 +36,16 @@ export function defaultGit(args, cwd, signal, env, stdin) {
             if (stderr.length < 2_000)
                 stderr += chunk.toString('utf8');
         });
+        let abortError;
         child.on('error', (error) => {
+            const name = error.name;
+            const code = error.code;
+            if (name === 'AbortError' || code === 'ABORT_ERR') {
+                // The child may still finish a commit after the signal: wait for close
+                // so the actual HEAD/ref outcome can be inspected instead of guessing.
+                abortError = error;
+                return;
+            }
             failed(new GitError(`git ${args[0] ?? 'command'} failed: ${error.message}`));
         });
         child.on('close', (code) => {
@@ -46,6 +55,10 @@ export function defaultGit(args, cwd, signal, env, stdin) {
                     return;
                 }
                 failed(new GitError(`git ${args[0] ?? 'command'} could not receive stdin: ${stdinFailure.message}`));
+                return;
+            }
+            if (abortError !== undefined) {
+                failed(abortError);
                 return;
             }
             const detail = stderr.trim().replace(/\s+/g, ' ').slice(0, 300);

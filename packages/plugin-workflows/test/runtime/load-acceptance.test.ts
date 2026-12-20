@@ -423,7 +423,7 @@ describe('isolated load acceptance matrix', () => {
       sha256: sha256('first external content\n'),
     })
     const firstDigest = index.canonicalDigest()
-    expect(statusCalls).toBe(1)
+    expect(statusCalls).toBe(2)
 
     await writeFile(join(repo, 'external.txt'), 'second external content\n', 'utf8')
     index.invalidate(['external.txt'])
@@ -433,7 +433,7 @@ describe('isolated load acceptance matrix', () => {
       sha256('second external content\n'),
     )
     expect(index.canonicalDigest()).not.toBe(firstDigest)
-    expect(statusCalls).toBe(2)
+    expect(statusCalls).toBe(4)
   })
 
   it('keeps held-lock retries at lower priority on a fake clock and hands off expired leases without stale mutation', async () => {

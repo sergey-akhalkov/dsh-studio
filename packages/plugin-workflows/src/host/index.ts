@@ -8426,9 +8426,24 @@ export function apply(
         workspace = workspaceFor(services, session)
         if (workspace === undefined) return
         const activeWorkspace = workspace
+        const ownPendingKey = ownPendingRefusalKey(String(session.id), exec.callId)
+        const savedPendingRefusal = ownPendingRefusalCalls.delete(ownPendingKey)
+        const resultFailureText = isRecord(result)
+          ? [
+              isRecord(result.error) && typeof result.error.message === 'string'
+                ? result.error.message
+                : '',
+              ...(Array.isArray(result.content)
+                ? result.content.map((entry) =>
+                    isRecord(entry) && typeof entry.text === 'string' ? entry.text : '',
+                  )
+                : []),
+            ].join(' ')
+          : ''
         const ownPendingRefusal =
           result.isError === true &&
-          ownPendingRefusalCalls.delete(ownPendingRefusalKey(String(session.id), exec.callId))
+          savedPendingRefusal &&
+          isOwnPreparedRefusalText(resultFailureText)
         if (ownPendingRefusal) {
           pendingCallSeq.delete(String(exec.callId))
           const retryKey = ownPendingRetryKey(
@@ -15806,7 +15821,19 @@ export function apply(
           revision = preExecuteStateRevision(workspace, sessionId)
           inputDigest = protectedInputs ? await protectedInputFingerprint(workspace) : undefined
           if (protectedInputs && inputDigest === undefined) return
-          result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }))
+          for (let retry = 0; retry < 20; retry += 1) {
+            result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }))
+            const deniedReason =
+              isRecord(result) && result.kind === 'deny' && typeof result.reason === 'string'
+                ? result.reason
+                : ''
+            const transientHistory =
+              deniedReason.includes('the run history could not be read completely') ||
+              deniedReason.includes('run history changed while it was being verified')
+            if (!transientHistory) break
+            if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration) return
+            await new Promise((resolve) => setTimeout(resolve, 25))
+          }
           if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration) return
           if (preExecuteStateRevision(workspace, sessionId) !== revision) return
           storeRevision = preExecuteStoreRevision(workspace)

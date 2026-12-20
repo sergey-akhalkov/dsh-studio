@@ -19,6 +19,8 @@ export interface WorktreeIndexEntry extends WorktreeFileDigest {
 export interface WorktreeIndexRefreshOptions {
     /** Re-read every dirty/untracked entry even without an invalidation signal. */
     readonly full?: boolean;
+    /** Bypass the warm identity fast path and reconcile Git status before publishing state. */
+    readonly reconcile?: boolean;
     readonly signal?: AbortSignal;
 }
 export interface WorktreeSnapshotKeyInputs {
@@ -53,6 +55,7 @@ export declare class WorktreeIndex {
     private refreshQueue;
     private hasState;
     private hasGitlinks;
+    private lastStatus;
     private gitIdentityKey;
     private indexPath;
     private statHints;

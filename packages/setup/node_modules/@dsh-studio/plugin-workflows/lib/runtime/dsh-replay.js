@@ -32,11 +32,23 @@ export const DEFAULT_REPLAY_MAX_OUTBOX_ITEMS = 4096;
 const MAX_DRAFTS_PER_SESSION_EVENT = 32;
 const MAX_FINGERPRINT_LENGTH = 1024;
 const MAX_ERROR_LENGTH = 512;
+const MAX_WATERMARK_KEY_LENGTH = MAX_EVENT_TEXT_LENGTH + 64;
+const PRODUCER_WATERMARK_PREFIX = 'producer:';
 const CHECKPOINT_DOMAIN = 'workflows/runtime/dsh-replay/v1/checkpoint';
 const HEX_SIGNATURE = /^[a-f0-9]{64}$/u;
 const WORKFLOW_EVENT_KIND_SET = new Set(WORKFLOW_EVENT_KINDS);
 export function replayScopeId(sessionId) {
     return `session:${sessionId}`;
+}
+/**
+ * Watermark key for per-producer/epoch sequence state. Aggregate area watermarks cannot prove
+ * which producer advanced them when two producers/epochs share a session area. Host integration
+ * records progress under this key through the injected journal's watermark API; when the key is
+ * absent, area watermarks are trusted only when no competing producer/epoch event could have
+ * advanced them.
+ */
+export function producerWatermarkKey(producerId, producerEpoch) {
+    return `${PRODUCER_WATERMARK_PREFIX}${JSON.stringify([producerId, producerEpoch])}`;
 }
 class ReplayIntegrityError extends Error {
     name = 'ReplayIntegrityError';
@@ -63,12 +75,15 @@ export class DshSessionReplay {
     maxTriggerSeeds;
     maxOutboxItems;
     cursors = new Map();
+    /** Hints over maxScopes for the current pass; never persisted until they fit. */
+    excessSessionHints = new Map();
     due = new Map();
     triggers = new Map();
     promptRefreshedFrontier;
     promptRefreshedAt;
     scopeIssues = new Map();
     globalIssues = [];
+    capacityBlock;
     loaded = false;
     started = false;
     pendingStarts = 0;
@@ -132,8 +147,11 @@ export class DshSessionReplay {
     async runStart(hints) {
         const startedAt = this.now();
         this.started = false;
-        this.globalIssues = [];
+        // Capacity/overflow blocks stay sticky across failed, partial or unsaved passes; only a
+        // complete successful reconciliation plus durable save may clear them below.
+        this.globalIssues = this.capacityBlock === undefined ? [] : [this.capacityBlock];
         this.scopeIssues = new Map();
+        this.excessSessionHints = new Map();
         this.lastSaveError = undefined;
         if (!this.loaded) {
             const loadedState = await this.loadState();
@@ -152,15 +170,24 @@ export class DshSessionReplay {
         }
         this.mergeHints(hints);
         if (this.cursors.size > this.maxScopes) {
-            this.addGlobalIssue({
-                scopeId: '*',
-                code: 'replay_capacity_exceeded',
-                reason: `replay scopes exceed the ${this.maxScopes} limit`,
-                retryable: false,
-                clearableByReconciliation: false,
-            });
+            this.markCapacityBlocked(`replay scopes exceed the ${this.maxScopes} limit`);
+            // Never write an oversized cursor set; fail closed without touching the checkpoint.
             this.started = true;
-            return this.baseReport(startedAt, 'ok', 0, {});
+            return this.baseReport(startedAt, 'ok', 0, {
+                saved: false,
+                error: `replay cursors exceed the ${this.maxScopes} limit; checkpoint not written`,
+            });
+        }
+        if (this.excessSessionHints.size > 0) {
+            this.markCapacityBlocked(`replay scopes exceed the ${this.maxScopes} limit`);
+            // this.cursors remains the last valid bounded set; excess hints stay uncommitted.
+            const saved = await this.saveState();
+            const saveError = this.lastSaveError;
+            this.started = true;
+            return this.baseReport(startedAt, 'ok', 0, {
+                saved,
+                ...(saveError === undefined ? {} : { error: saveError }),
+            });
         }
         let snapshot;
         try {
@@ -179,31 +206,19 @@ export class DshSessionReplay {
             return this.baseReport(startedAt, failed ? 'failed' : 'unavailable', 0, {});
         }
         if (snapshot.outboxOverflow) {
-            this.addGlobalIssue({
-                scopeId: '*',
-                code: 'replay_capacity_exceeded',
-                reason: `pending outbox exceeds the ${this.maxOutboxItems} item limit`,
-                retryable: false,
-                clearableByReconciliation: false,
-            });
+            this.markCapacityBlocked(`pending outbox exceeds the ${this.maxOutboxItems} item limit`);
+            const saved = await this.saveState();
+            const saveError = this.lastSaveError;
             this.started = true;
-            return this.baseReport(startedAt, 'ok', snapshot.journalPosition, {});
+            return this.baseReport(startedAt, 'ok', snapshot.journalPosition, {
+                saved,
+                ...(saveError === undefined ? {} : { error: saveError }),
+            });
         }
         const live = {
             byId: new Map(snapshot.eventById),
             byProducerSeq: new Map(snapshot.eventByProducerSequence),
         };
-        for (const [area, marks] of Object.entries(snapshot.watermarks)) {
-            if (marks.observedSequence > marks.persistedSequence) {
-                this.addIssue({
-                    scopeId: scopeIdFromArea(area, this.workspaceId),
-                    code: 'replay_watermark_gap',
-                    reason: `observed sequence ${marks.observedSequence} exceeds persisted ${marks.persistedSequence} for ${area}`,
-                    retryable: true,
-                    clearableByReconciliation: true,
-                });
-            }
-        }
         const reconstructedEventIds = [];
         let duplicateEvents = 0;
         let totalReads = 0;
@@ -277,34 +292,139 @@ export class DshSessionReplay {
             });
         }
         const outboxOutcome = await this.replayOutbox(snapshot);
-        const frontierWatermarks = this.currentWatermarks(snapshot);
+        const liveProducerMaxSequence = new Map();
+        const areaProducerMinSequence = new Map();
+        const producerScopes = new Map();
+        const cursorScopesBySession = new Map();
+        for (const cursor of this.cursors.values()) {
+            let scopes = cursorScopesBySession.get(cursor.sessionId);
+            if (scopes === undefined) {
+                scopes = new Set();
+                cursorScopesBySession.set(cursor.sessionId, scopes);
+            }
+            scopes.add(cursor.scopeId);
+        }
+        const scopesForArea = (area) => {
+            const scopes = new Set();
+            scopes.add(scopeIdFromArea(area, this.workspaceId));
+            const prefix = `${this.workspaceId}::`;
+            if (area.startsWith(prefix)) {
+                const sessionId = area.slice(prefix.length);
+                for (const scopeId of cursorScopesBySession.get(sessionId) ?? [])
+                    scopes.add(scopeId);
+            }
+            return [...scopes];
+        };
+        for (const cursor of this.cursors.values()) {
+            const producerKey = producerWatermarkKey(cursor.producerId, cursor.producerEpoch);
+            let scopes = producerScopes.get(producerKey);
+            if (scopes === undefined) {
+                scopes = new Set();
+                producerScopes.set(producerKey, scopes);
+            }
+            for (const scopeId of scopesForArea(`${this.workspaceId}::${cursor.sessionId}`)) {
+                scopes.add(scopeId);
+            }
+            scopes.add(cursor.scopeId);
+        }
+        for (const event of live.byId.values()) {
+            const area = eventArea(event);
+            const producerKey = producerWatermarkKey(event.producerId, event.producerEpoch);
+            liveProducerMaxSequence.set(producerKey, Math.max(liveProducerMaxSequence.get(producerKey) ?? 0, event.sequence));
+            let scopes = producerScopes.get(producerKey);
+            if (scopes === undefined) {
+                scopes = new Set();
+                producerScopes.set(producerKey, scopes);
+            }
+            for (const scopeId of scopesForArea(area))
+                scopes.add(scopeId);
+            let producers = areaProducerMinSequence.get(area);
+            if (producers === undefined) {
+                producers = new Map();
+                areaProducerMinSequence.set(area, producers);
+            }
+            const known = producers.get(producerKey);
+            if (known === undefined || event.sequence < known) {
+                producers.set(producerKey, event.sequence);
+            }
+        }
+        const currentMarks = this.currentWatermarks(snapshot, liveProducerMaxSequence);
+        const frontierWatermarks = {
+            ...currentMarks.area,
+            ...currentMarks.producer,
+        };
+        for (const [area, marks] of Object.entries(currentMarks.area)) {
+            if (marks.observedSequence > marks.persistedSequence) {
+                for (const scopeId of scopesForArea(area)) {
+                    this.addIssue({
+                        scopeId,
+                        code: 'replay_watermark_gap',
+                        reason: `observed sequence ${marks.observedSequence} exceeds persisted ${marks.persistedSequence} for ${area}`,
+                        retryable: true,
+                        clearableByReconciliation: true,
+                    });
+                }
+            }
+        }
+        for (const [key, marks] of Object.entries(currentMarks.producer)) {
+            if (marks.observedSequence <= marks.persistedSequence)
+                continue;
+            const scopes = producerScopes.get(key);
+            const targets = scopes === undefined || scopes.size === 0 ? ['*'] : [...scopes];
+            for (const scopeId of targets) {
+                this.addIssue({
+                    scopeId,
+                    code: 'replay_watermark_gap',
+                    reason: `producer watermark observed sequence ${marks.observedSequence} exceeds persisted ${marks.persistedSequence} for ${key}`,
+                    retryable: true,
+                    clearableByReconciliation: true,
+                });
+            }
+        }
         const unsettledMandatory = new Map();
         for (const event of live.byId.values()) {
             if (event.mandatory !== true)
                 continue;
             const area = eventArea(event);
-            const marks = frontierWatermarks[area] ?? snapshot.watermarks[area];
-            const applied = marks?.appliedSequence ?? 0;
-            const settled = marks?.settledSequence ?? 0;
-            if (applied >= event.sequence && settled >= event.sequence)
+            const producerKey = producerWatermarkKey(event.producerId, event.producerEpoch);
+            const producerMarks = currentMarks.producer[producerKey];
+            const areaMarks = currentMarks.area[area] ?? snapshot.watermarks[area];
+            let applied = 0;
+            let settled = 0;
+            let confirmed = false;
+            if (producerMarks !== undefined) {
+                applied = producerMarks.appliedSequence;
+                settled = producerMarks.settledSequence;
+                confirmed = applied >= event.sequence && settled >= event.sequence;
+            }
+            else if (areaMarks !== undefined) {
+                applied = areaMarks.appliedSequence;
+                settled = areaMarks.settledSequence;
+                confirmed =
+                    applied >= event.sequence &&
+                        settled >= event.sequence &&
+                        aggregateAreaConfirms(areaProducerMinSequence.get(area), producerKey, settled);
+            }
+            if (confirmed)
                 continue;
-            const scopeId = scopeIdFromArea(area, this.workspaceId);
-            const existing = unsettledMandatory.get(scopeId);
-            if (existing === undefined || event.sequence > existing.sequence) {
-                unsettledMandatory.set(scopeId, {
-                    eventId: event.eventId,
-                    sequence: event.sequence,
-                    area,
-                    applied,
-                    settled,
-                });
+            for (const scopeId of scopesForArea(area)) {
+                const existing = unsettledMandatory.get(scopeId);
+                if (existing === undefined || event.sequence > existing.sequence) {
+                    unsettledMandatory.set(scopeId, {
+                        eventId: event.eventId,
+                        sequence: event.sequence,
+                        area,
+                        applied,
+                        settled,
+                    });
+                }
             }
         }
         for (const [scopeId, pending] of unsettledMandatory) {
             this.addIssue({
                 scopeId,
                 code: 'replay_unsettled_mandatory',
-                reason: `mandatory event ${pending.eventId} (${pending.area}#${pending.sequence}) is not applied and settled (applied ${pending.applied}, settled ${pending.settled})`,
+                reason: `mandatory event ${pending.eventId} (${pending.area}#${pending.sequence}) is not applied and settled for its producer/epoch (applied ${pending.applied}, settled ${pending.settled})`,
                 retryable: true,
                 clearableByReconciliation: false,
             });
@@ -330,6 +450,15 @@ export class DshSessionReplay {
             reconciliation = result.report;
             reconciliationProven = result.proven;
         }
+        const previousCapacityBlock = this.capacityBlock;
+        const recoveryCandidate = previousCapacityBlock !== undefined &&
+            reconciliationProven &&
+            reconciliation.complete === true;
+        if (recoveryCandidate) {
+            // Clear in memory for the durable write; restore if the write fails.
+            this.capacityBlock = undefined;
+            this.dirty = true;
+        }
         let saved = true;
         if (this.dirty) {
             saved = await this.saveState();
@@ -339,6 +468,15 @@ export class DshSessionReplay {
         const saveError = this.lastSaveError;
         if (!saved)
             reconciliation = { ...reconciliation, proven: false };
+        if (recoveryCandidate) {
+            if (saved) {
+                this.globalIssues = this.globalIssues.filter((issue) => issue.code !== 'replay_capacity_exceeded');
+            }
+            else {
+                this.capacityBlock = previousCapacityBlock;
+                this.dirty = true;
+            }
+        }
         if (reconciliationProven)
             this.clearClearableIssues();
         this.started = true;
@@ -478,6 +616,8 @@ export class DshSessionReplay {
                     break;
                 }
                 let handled = true;
+                const eventStartPersistedSequence = persistedSequence;
+                const eventStartLastEventId = lastEventId;
                 for (const draftRaw of draftsRaw) {
                     const draft = normalizeDraft(draftRaw);
                     if (draft === undefined) {
@@ -553,8 +693,14 @@ export class DshSessionReplay {
                     handled = false;
                     break;
                 }
-                if (!handled)
+                if (!handled) {
+                    // Drafts of one DSH event share a single cursor advance: a partial draft must never
+                    // leave a saved cursor ahead of retry, which would rebuild the first draft at a new
+                    // sequence and collide permanently with the already durable one.
+                    persistedSequence = eventStartPersistedSequence;
+                    lastEventId = eventStartLastEventId;
                     break;
+                }
                 nextSessionSeq = dshEvent.seq + 1;
                 expected += 1;
             }
@@ -702,6 +848,13 @@ export class DshSessionReplay {
             proven: false,
             frontier: computedFrontier,
         };
+        const blockCapacity = (error, complete = false, frontier = computedFrontier) => {
+            this.markCapacityBlocked(error);
+            return {
+                report: { ...base, complete, frontier, error },
+                proven: false,
+            };
+        };
         let factsRaw;
         try {
             factsRaw = await port.scan({
@@ -718,7 +871,7 @@ export class DshSessionReplay {
         }
         const facts = normalizeReconciliationFacts(factsRaw, this.maxDueRows, this.maxTriggerSeeds);
         if (!facts.ok) {
-            return { report: { ...base, error: facts.reason }, proven: false };
+            return blockCapacity(facts.reason);
         }
         const fact = facts.value;
         const complete = fact.complete === true;
@@ -770,6 +923,31 @@ export class DshSessionReplay {
                 };
             }
         }
+        if (newTriggers.length > this.maxTriggerSeeds) {
+            return blockCapacity(`trigger seeds exceed the ${this.maxTriggerSeeds} entry limit`, complete, effectiveFrontier);
+        }
+        if (!complete && this.triggers.size + newTriggers.length > this.maxTriggerSeeds) {
+            return blockCapacity('incomplete reconciliation cannot evict existing trigger obligations', complete, effectiveFrontier);
+        }
+        // Bound the persisted trigger cache before apply/persist so it always round-trips. Newly
+        // planned seeds are all kept; the oldest existing entries are evicted deterministically.
+        const keepExistingTriggers = Math.max(0, this.maxTriggerSeeds - newTriggers.length);
+        const keptExistingTriggers = [...this.triggers.values()]
+            .sort((left, right) => left.seededAt - right.seededAt ||
+            (left.key < right.key ? -1 : left.key > right.key ? 1 : 0))
+            .slice(Math.max(0, this.triggers.size - keepExistingTriggers));
+        const finalTriggerKeys = new Set(keptExistingTriggers.map((trigger) => trigger.key));
+        for (const seed of newTriggers)
+            finalTriggerKeys.add(seed.key);
+        if (finalTriggerKeys.size > this.maxTriggerSeeds) {
+            return blockCapacity(`trigger seeds exceed the ${this.maxTriggerSeeds} entry limit`, complete, effectiveFrontier);
+        }
+        const finalDueKeys = new Set([...this.due.keys()].filter((key) => !dueRemovedKeys.includes(key)));
+        for (const row of dueUpserts)
+            finalDueKeys.add(row.key);
+        if (finalDueKeys.size > this.maxDueRows) {
+            return blockCapacity(`due obligations exceed the ${this.maxDueRows} row limit`, complete, effectiveFrontier);
+        }
         const promptRefresh = fact.promptRefresh === true && this.promptRefreshedFrontier !== effectiveFrontier;
         const plan = {
             workspaceId: this.workspaceId,
@@ -806,6 +984,10 @@ export class DshSessionReplay {
                 this.due.set(row.key, row);
             for (const key of dueRemovedKeys)
                 this.due.delete(key);
+            for (const key of [...this.triggers.keys()]) {
+                if (!finalTriggerKeys.has(key))
+                    this.triggers.delete(key);
+            }
             for (const seed of newTriggers) {
                 this.triggers.set(seed.key, {
                     key: seed.key,
@@ -835,25 +1017,57 @@ export class DshSessionReplay {
             proven: complete,
         };
     }
-    currentWatermarks(snapshot) {
+    currentWatermarks(snapshot, liveProducerMaxSequence) {
+        const area = { ...snapshot.watermarks };
+        const producer = { ...snapshot.producerWatermarks };
         let raw;
         try {
             raw = this.journal.watermarks();
         }
         catch {
-            return snapshot.watermarks;
+            return { area, producer };
         }
         if (!isRecord(raw))
-            return snapshot.watermarks;
-        const merged = { ...snapshot.watermarks };
-        for (const [area, marks] of Object.entries(raw)) {
-            if (!isBoundedText(area) || !isRecord(marks))
+            return { area, producer };
+        for (const [key, marks] of Object.entries(raw)) {
+            if (!isRecord(marks)) {
+                this.noteWatermarkAnomaly(key, 'is not an object');
                 continue;
+            }
             const valid = validateAreaWatermarks(marks);
-            if (valid !== undefined)
-                merged[area] = valid;
+            if (valid === undefined) {
+                this.noteWatermarkAnomaly(key, 'is invalid');
+                continue;
+            }
+            if (key.startsWith(PRODUCER_WATERMARK_PREFIX)) {
+                if (parseProducerWatermarkKey(key) === undefined) {
+                    this.noteWatermarkAnomaly(key, 'has an invalid producer key');
+                    continue;
+                }
+                const maxSequence = Math.max(snapshot.producerMaxSequence.get(key) ?? 0, liveProducerMaxSequence?.get(key) ?? 0);
+                if (valid.persistedSequence > maxSequence) {
+                    this.noteWatermarkAnomaly(key, 'is ahead of durable records');
+                    continue;
+                }
+                producer[key] = valid;
+            }
+            else if (isBoundedText(key)) {
+                area[key] = valid;
+            }
+            else {
+                this.noteWatermarkAnomaly(key, 'has an invalid area key');
+            }
         }
-        return merged;
+        return { area, producer };
+    }
+    noteWatermarkAnomaly(key, detail) {
+        this.addIssue({
+            scopeId: '*',
+            code: 'replay_watermark_gap',
+            reason: `fresh watermark entry ${key} ${detail}`,
+            retryable: true,
+            clearableByReconciliation: false,
+        });
     }
     computeFrontier(snapshot, persistedThisPass, watermarksSource) {
         const cursors = this.sortedCursors().map((cursor) => [
@@ -897,6 +1111,7 @@ export class DshSessionReplay {
         const eventByProducerSequence = new Map();
         const producerState = new Map();
         const maxProducerEpoch = new Map();
+        const producerMaxSequence = new Map();
         const areaMaxSequence = new Map();
         let journalPosition = 0;
         for (let index = 0; index < rawRecords.length; index += 1) {
@@ -947,13 +1162,34 @@ export class DshSessionReplay {
             maxProducerEpoch.set(event.producerId, Math.max(maxProducerEpoch.get(event.producerId) ?? 0, event.producerEpoch));
             eventById.set(event.eventId, event);
             eventByProducerSequence.set(producerSequenceKey(event), event);
+            const producerKey = producerWatermarkKey(event.producerId, event.producerEpoch);
+            producerMaxSequence.set(producerKey, Math.max(producerMaxSequence.get(producerKey) ?? 0, event.sequence));
             const area = eventArea(event);
             areaMaxSequence.set(area, Math.max(areaMaxSequence.get(area) ?? 0, event.sequence));
             journalPosition = record.position;
         }
         const watermarks = {};
+        const producerWatermarks = {};
         for (const [area, rawMarks] of Object.entries(rawWatermarks)) {
-            if (!isBoundedText(area) || !isRecord(rawMarks)) {
+            if (!isRecord(rawMarks)) {
+                throw new ReplayIntegrityError('journal watermark area is invalid');
+            }
+            if (area.startsWith(PRODUCER_WATERMARK_PREFIX)) {
+                if (area.length > MAX_WATERMARK_KEY_LENGTH ||
+                    parseProducerWatermarkKey(area) === undefined) {
+                    throw new ReplayIntegrityError('journal producer watermark key is invalid');
+                }
+                const marks = validateAreaWatermarks(rawMarks);
+                if (marks === undefined) {
+                    throw new ReplayIntegrityError(`journal watermarks for ${area} are invalid`);
+                }
+                if (marks.persistedSequence > (producerMaxSequence.get(area) ?? 0)) {
+                    throw new ReplayIntegrityError(`journal producer watermarks for ${area} are ahead of records`);
+                }
+                producerWatermarks[area] = marks;
+                continue;
+            }
+            if (!isBoundedText(area)) {
                 throw new ReplayIntegrityError('journal watermark area is invalid');
             }
             const marks = validateAreaWatermarks(rawMarks);
@@ -986,6 +1222,8 @@ export class DshSessionReplay {
         return {
             records: rawRecords,
             watermarks: Object.freeze(watermarks),
+            producerWatermarks: Object.freeze(producerWatermarks),
+            producerMaxSequence,
             outbox,
             journalPosition,
             eventById,
@@ -1032,6 +1270,16 @@ export class DshSessionReplay {
             this.triggers.set(trigger.key, trigger);
         this.promptRefreshedFrontier = parsed.promptRefreshedFrontier;
         this.promptRefreshedAt = parsed.promptRefreshedAt;
+        if (parsed.capacityBlock !== undefined) {
+            this.capacityBlock = Object.freeze({
+                scopeId: '*',
+                code: 'replay_capacity_exceeded',
+                reason: parsed.capacityBlock,
+                retryable: false,
+                clearableByReconciliation: false,
+            });
+            this.addGlobalIssue(this.capacityBlock);
+        }
         return { ok: true };
     }
     buildState() {
@@ -1047,6 +1295,7 @@ export class DshSessionReplay {
             ...(this.promptRefreshedAt === undefined
                 ? {}
                 : { promptRefreshedAt: this.promptRefreshedAt }),
+            ...(this.capacityBlock === undefined ? {} : { capacityBlock: this.capacityBlock.reason }),
         };
         if (this.checkpointKey === undefined)
             return unsigned;
@@ -1056,6 +1305,10 @@ export class DshSessionReplay {
         return { ...unsigned, hmac };
     }
     async saveState() {
+        if (this.cursors.size > this.maxScopes) {
+            this.lastSaveError = `replay cursors exceed the ${this.maxScopes} limit; checkpoint not written`;
+            return false;
+        }
         if (this.storage === undefined) {
             this.dirty = false;
             return true;
@@ -1108,6 +1361,26 @@ export class DshSessionReplay {
                 }
                 continue;
             }
+            const pending = this.excessSessionHints.get(sessionId);
+            if (pending !== undefined) {
+                if (pending.scopeId !== scopeId ||
+                    pending.producerId !== producerId ||
+                    pending.producerEpoch !== producerEpoch) {
+                    throw new RangeError(`session hint for ${sessionId} conflicts with an uncommitted hint`);
+                }
+                continue;
+            }
+            if (this.cursors.size >= this.maxScopes) {
+                // Keep excess hints uncommitted so the persisted cursor set always round-trips.
+                this.excessSessionHints.set(sessionId, {
+                    sessionId,
+                    scopeId,
+                    producerId,
+                    producerEpoch,
+                    nextSessionSeq,
+                });
+                continue;
+            }
             this.cursors.set(sessionId, {
                 sessionId,
                 scopeId,
@@ -1132,6 +1405,17 @@ export class DshSessionReplay {
         const next = this.globalIssues.filter((entry) => entry.code !== issue.code);
         next.push(Object.freeze({ ...issue }));
         this.globalIssues = next;
+    }
+    markCapacityBlocked(reason) {
+        this.capacityBlock = Object.freeze({
+            scopeId: '*',
+            code: 'replay_capacity_exceeded',
+            reason,
+            retryable: false,
+            clearableByReconciliation: false,
+        });
+        this.addGlobalIssue(this.capacityBlock);
+        this.dirty = true;
     }
     clearClearableIssues() {
         const remaining = new Map();
@@ -1560,6 +1844,7 @@ function parseCheckpointState(raw, workspaceId, checkpointKey, limits) {
         'triggers',
         'promptRefreshedFrontier',
         'promptRefreshedAt',
+        'capacityBlock',
         'hmac',
     ])) {
         return undefined;
@@ -1629,6 +1914,9 @@ function parseCheckpointState(raw, workspaceId, checkpointKey, limits) {
     if (raw.promptRefreshedAt !== undefined && !isFiniteNumber(raw.promptRefreshedAt)) {
         return undefined;
     }
+    if (raw.capacityBlock !== undefined && !isBoundedText(raw.capacityBlock)) {
+        return undefined;
+    }
     return {
         v: DSH_REPLAY_VERSION,
         workspaceId,
@@ -1639,6 +1927,7 @@ function parseCheckpointState(raw, workspaceId, checkpointKey, limits) {
             ? {}
             : { promptRefreshedFrontier: raw.promptRefreshedFrontier }),
         ...(raw.promptRefreshedAt === undefined ? {} : { promptRefreshedAt: raw.promptRefreshedAt }),
+        ...(raw.capacityBlock === undefined ? {} : { capacityBlock: raw.capacityBlock }),
     };
 }
 function parseStoredCursor(value) {
@@ -1720,6 +2009,39 @@ function sameCursor(left, right) {
 }
 function producerSequenceKey(event) {
     return `${event.producerId}\u0000${event.producerEpoch}\u0000${event.sequence}`;
+}
+function parseProducerWatermarkKey(key) {
+    if (!key.startsWith(PRODUCER_WATERMARK_PREFIX))
+        return undefined;
+    let parsed;
+    try {
+        parsed = JSON.parse(key.slice(PRODUCER_WATERMARK_PREFIX.length));
+    }
+    catch {
+        return undefined;
+    }
+    if (!Array.isArray(parsed) || parsed.length !== 2)
+        return undefined;
+    const producerId = parsed[0];
+    const producerEpoch = parsed[1];
+    if (!isBoundedText(producerId) || !isNonNegativeInteger(producerEpoch))
+        return undefined;
+    return { producerId, producerEpoch };
+}
+/**
+ * Area watermarks only confirm a mandatory event when no other producer/epoch has an event at
+ * or below the settled frontier in that area, so one producer cannot settle another's sequence.
+ */
+function aggregateAreaConfirms(producers, ownProducerKey, settledSequence) {
+    if (producers === undefined)
+        return false;
+    for (const [producerKey, minSequence] of producers) {
+        if (producerKey === ownProducerKey)
+            continue;
+        if (minSequence <= settledSequence)
+            return false;
+    }
+    return true;
 }
 function canonicalJson(value) {
     if (value === null || typeof value !== 'object')

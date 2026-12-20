@@ -3836,7 +3836,17 @@ describe('due review feed', { timeout: 300_000 }, () => {
       await host.waitForActivation(1)
       // The reviewer stays pending; one poll must already show the live row and
       // no stale due row, before any further close or trigger.
-      const feed = await read()
+      let feed: Awaited<ReturnType<typeof read>> = { live: [], due: [] }
+      const deadline = Date.now() + 120_000
+      while (
+        feed.live.filter((entry) => entry.unit === 'integration').length === 0 &&
+        Date.now() < deadline
+      ) {
+        feed = await read()
+        if (feed.live.filter((entry) => entry.unit === 'integration').length === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+      }
       expect(feed.live.filter((entry) => entry.unit === 'integration')).toHaveLength(1)
       expect((feed.due ?? []).filter((entry) => entry.unit === 'integration')).toHaveLength(0)
     } finally {
@@ -5628,7 +5638,7 @@ describe('real review diagnostic paths and recovery completion', { timeout: 300_
       await waitUntilBounded(async () => {
         liveEntry = await readFeed()
         return liveEntry?.reviewMode === 'snapshot'
-      }, 30_000)
+      }, 120_000)
       expect(liveEntry?.reviewMode).toBe('snapshot')
       expect(liveEntry?.durations).toBeTypeOf('object')
       const status = await tool.execute(

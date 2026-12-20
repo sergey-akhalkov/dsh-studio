@@ -120,6 +120,8 @@ export interface ReplayCheckpointState {
     readonly triggers: readonly StoredTriggerSeed[];
     readonly promptRefreshedFrontier?: string;
     readonly promptRefreshedAt?: number;
+    /** Persisted capacity/overflow block; cleared only by a complete successful reconciliation save. */
+    readonly capacityBlock?: string;
     readonly hmac?: string;
 }
 /** Injected durable checkpoint storage; the module signs the state when `checkpointKey` is set. */
@@ -252,6 +254,14 @@ export interface DshSessionReplayOptions {
 }
 export declare function replayScopeId(sessionId: string): string;
 /**
+ * Watermark key for per-producer/epoch sequence state. Aggregate area watermarks cannot prove
+ * which producer advanced them when two producers/epochs share a session area. Host integration
+ * records progress under this key through the injected journal's watermark API; when the key is
+ * absent, area watermarks are trusted only when no competing producer/epoch event could have
+ * advanced them.
+ */
+export declare function producerWatermarkKey(producerId: string, producerEpoch: number): string;
+/**
  * Cold-start coordinator for one workspace. Call `start()` from a background worker job (never a
  * DSH handler), then consult `checkProtected(scopeId)` from the prepared-decision path.
  */
@@ -273,12 +283,15 @@ export declare class DshSessionReplay {
     private readonly maxTriggerSeeds;
     private readonly maxOutboxItems;
     private readonly cursors;
+    /** Hints over maxScopes for the current pass; never persisted until they fit. */
+    private excessSessionHints;
     private readonly due;
     private readonly triggers;
     private promptRefreshedFrontier;
     private promptRefreshedAt;
     private scopeIssues;
     private globalIssues;
+    private capacityBlock;
     private loaded;
     private started;
     private pendingStarts;
@@ -302,6 +315,7 @@ export declare class DshSessionReplay {
     private replayOutbox;
     private runReconciliation;
     private currentWatermarks;
+    private noteWatermarkAnomaly;
     private computeFrontier;
     private readJournalSnapshot;
     private loadState;
@@ -311,6 +325,7 @@ export declare class DshSessionReplay {
     private sortedCursors;
     private addIssue;
     private addGlobalIssue;
+    private markCapacityBlocked;
     private clearClearableIssues;
     private currentIssues;
     private baseReport;

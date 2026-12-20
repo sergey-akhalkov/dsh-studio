@@ -16,6 +16,14 @@ function pending(code, reason) {
 function errorText(error) {
     return bounded(error instanceof Error ? error.message : String(error));
 }
+function normalizeAuxiliaryWorkspaces(workspace, auxiliary) {
+    if (auxiliary === undefined)
+        return [];
+    return [...new Set(auxiliary.filter((entry) => entry !== '' && entry !== workspace))].sort();
+}
+function coordinatorContextKey(workspace, auxiliary) {
+    return [workspace, ...auxiliary].join('\u0000');
+}
 /**
  * Live two-phase guard for protected Workflows side effects.
  *
@@ -28,6 +36,7 @@ function errorText(error) {
 export class ProtectedActionCoordinator {
     options;
     contexts = new Map();
+    managers = new Map();
     ownerId;
     now;
     disposed = false;
@@ -46,6 +55,7 @@ export class ProtectedActionCoordinator {
         for (const context of this.contexts.values())
             context.host.dispose(reason);
         this.contexts.clear();
+        this.managers.clear();
     }
     async prepareProtected(request) {
         if (this.disposed)
@@ -58,7 +68,7 @@ export class ProtectedActionCoordinator {
         return await this.prepareAllowed(request);
     }
     async executeProtected(prepared, run, refTransition) {
-        const context = this.contexts.get(prepared.workspace);
+        const context = this.contexts.get(prepared.contextKey);
         if (context === undefined || this.disposed) {
             return refusal('DENY', 'disposed', false, 'protected coordinator is disposed');
         }
@@ -96,7 +106,7 @@ export class ProtectedActionCoordinator {
     }
     /** Revoke an unexecuted authorization and release its lease. */
     async abandonPrepared(prepared, reason = 'protected authorization abandoned') {
-        const context = this.contexts.get(prepared.workspace);
+        const context = this.contexts.get(prepared.contextKey);
         if (context === undefined)
             return;
         context.host.revoke({
@@ -167,7 +177,9 @@ export class ProtectedActionCoordinator {
         }
         if (this.disposed)
             return refusal('DENY', 'disposed', false, 'protected coordinator is disposed');
-        const context = this.contextFor(workspace, auth);
+        const auxiliaryWorkspaces = normalizeAuxiliaryWorkspaces(workspace, request.auxiliaryWorkspaces);
+        const contextKey = coordinatorContextKey(workspace, auxiliaryWorkspaces);
+        const context = this.contextFor(workspace, auth, auxiliaryWorkspaces);
         if (context === undefined) {
             return refusal('DENY', 'disposed', false, 'protected coordinator is disposed');
         }
@@ -187,12 +199,12 @@ export class ProtectedActionCoordinator {
                 return refusal('DENY', 'disposed', false, 'protected coordinator is disposed');
             }
             if (candidate === undefined) {
-                const probe = await this.observeSafe(workspace);
+                const probe = await this.observeSafe(workspace, auxiliaryWorkspaces);
                 return probe === undefined
                     ? pending('store-unreadable', 'the protected store could not be read; retry later')
                     : pending('lease-busy', 'the protected lease lock is busy; retry later');
             }
-            const observed = await this.observeSafe(workspace);
+            const observed = await this.observeSafe(workspace, auxiliaryWorkspaces);
             if (this.disposed) {
                 await context.leases.release(candidate).catch(() => false);
                 return refusal('DENY', 'disposed', false, 'protected coordinator is disposed');
@@ -224,6 +236,11 @@ export class ProtectedActionCoordinator {
         const release = async () => {
             await context.leases.release(lease).catch(() => false);
         };
+        if (request.expectedInputDigest !== undefined &&
+            observation.inputDigest !== request.expectedInputDigest) {
+            await release();
+            return pending('input-changed', 'the protected inputs changed before authorization; retry the call');
+        }
         const now = this.now();
         if (!Number.isFinite(now)) {
             await release();
@@ -312,6 +329,7 @@ export class ProtectedActionCoordinator {
             ok: true,
             prepared: {
                 workspace,
+                contextKey,
                 authorizationId: result.authorizationId,
                 binding,
                 authority,
@@ -321,19 +339,28 @@ export class ProtectedActionCoordinator {
             },
         };
     }
-    contextFor(workspace, auth) {
-        if (this.disposed)
-            return undefined;
-        const existing = this.contexts.get(workspace);
+    managerFor(workspace) {
+        const existing = this.managers.get(workspace);
         if (existing !== undefined)
             return existing;
-        const projections = new ProjectionStore();
         const leaseDirectory = this.options.leaseDirectory
             ? this.options.leaseDirectory(workspace)
             : join(workspace, '.dsh', 'workflows', 'runtime', 'lease');
         const leases = new LeaseManager(leaseDirectory, this.ownerId, {
             fence: () => this.options.storeRevision(workspace),
         });
+        this.managers.set(workspace, leases);
+        return leases;
+    }
+    contextFor(workspace, auth, auxiliaryWorkspaces) {
+        if (this.disposed)
+            return undefined;
+        const contextKey = coordinatorContextKey(workspace, auxiliaryWorkspaces);
+        const existing = this.contexts.get(contextKey);
+        if (existing !== undefined)
+            return existing;
+        const projections = new ProjectionStore();
+        const leases = this.managerFor(workspace);
         const host = new ProtectedExecutionHost({
             projections,
             leases,
@@ -341,7 +368,7 @@ export class ProtectedActionCoordinator {
             workerHealth: () => (this.workerReady() ? 'ready' : 'degraded'),
             now: this.now,
             readStore: async () => {
-                const observation = await this.observeSafe(workspace);
+                const observation = await this.observeSafe(workspace, auxiliaryWorkspaces);
                 if (observation === undefined)
                     return undefined;
                 const body = {
@@ -366,12 +393,12 @@ export class ProtectedActionCoordinator {
             },
         });
         const context = { projections, leases, host };
-        this.contexts.set(workspace, context);
+        this.contexts.set(contextKey, context);
         return context;
     }
-    async observeSafe(workspace) {
+    async observeSafe(workspace, auxiliaryWorkspaces = []) {
         try {
-            const observation = await this.options.observe(workspace);
+            const observation = await this.options.observe(workspace, auxiliaryWorkspaces);
             if (observation === undefined)
                 return undefined;
             if (typeof observation.storeRevision !== 'string' ||

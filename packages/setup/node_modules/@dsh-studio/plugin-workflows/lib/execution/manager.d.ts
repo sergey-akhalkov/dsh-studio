@@ -416,6 +416,7 @@ export interface IntegrateQueuedChangeInput {
         readonly ok: boolean;
         readonly reason?: string;
     }>;
+    readonly signal?: AbortSignal;
     readonly now?: number;
 }
 export interface AssignChangeLeadInput {

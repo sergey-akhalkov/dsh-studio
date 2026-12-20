@@ -63,6 +63,7 @@ import { ObservedOwnerIntakeRetry, OwnershipTrackingOwnerIntakeFileStorage, owne
 import { ProtectedActionCoordinator, } from './runtime/integration-protected.js';
 import { HostHeavyTasks } from './runtime/integration-worker.js';
 import { UNSUPPORTED_OWNER_TEXT_MESSAGE, } from './runtime/owner-intake.js';
+import { ownerIntakeIncomingDecisionSync, ownerIntakeIncomingFile, ownerIntakeIncomingReadOnlyDecision, readOwnerIntakeIncomingStateReadOnlySync, } from './runtime/owner-intake-incoming.js';
 import { ownerIntakeStateFile } from './runtime/owner-intake-storage.js';
 import { ProjectionStore } from './runtime/projections.js';
 import { HandlerLatencyRecorder, measuredCallback } from './runtime/spans.js';
@@ -1560,6 +1561,17 @@ export const Config = new Proxy(configSchema, {
         return Reflect.get(target, key, receiver);
     },
 });
+/** Whether a refusal reason is this plugin's own retryable PENDING refusal. */
+function isOwnPreparedRefusalText(text) {
+    return (text.includes('workflows state is being prepared') ||
+        text.includes('is being prepared; retry the call') ||
+        text.includes('managed merge decision is being prepared') ||
+        text.includes('PENDING defer-unavailable') ||
+        text.includes('is refused: PENDING ') ||
+        text.includes('is being prepared; retry') ||
+        text.includes('is still pending; retry') ||
+        text.includes('is not ready or is unreadable; retry'));
+}
 export function apply(ctx, config = {}, observers) {
     if (config.allowIntent !== undefined && typeof config.allowIntent !== 'boolean') {
         throw new Error('workflows allowIntent must be a boolean');
@@ -2384,6 +2396,23 @@ export function apply(ctx, config = {}, observers) {
     /** Monotonic significant external activity; synthetic pending-close steps do not bump it. */
     const externalActivityEpochs = new Map();
     const workspaceExternalActivityEpochs = new Map();
+    /** Turns whose next step is only retrying an own prepared PENDING refusal. */
+    const ownPendingRetryTurns = new Set();
+    const ownPendingRetryKey = (sessionId, turn) => `${sessionId}\u0000${String(turn ?? -1)}`;
+    /** Calls whose latest handler return was our own retryable PENDING refusal. */
+    const ownPendingRefusalCalls = new Set();
+    const ownPendingRefusalKey = (sessionId, callId) => `${sessionId}\u0000${String(callId ?? '')}`;
+    const rememberOwnPendingRefusal = (sessionId, callId, reason) => {
+        if (callId === undefined || String(callId) === '' || !isOwnPreparedRefusalText(reason)) {
+            return;
+        }
+        if (ownPendingRefusalCalls.size >= 512) {
+            const oldest = ownPendingRefusalCalls.values().next().value;
+            if (oldest !== undefined)
+                ownPendingRefusalCalls.delete(oldest);
+        }
+        ownPendingRefusalCalls.add(ownPendingRefusalKey(sessionId, callId));
+    };
     const PENDING_CLOSE_STEER = 'workflows state is being prepared; retry close';
     const bumpWorkspaceExternalActivity = (workspace) => {
         const workspaceKey = workspaceStoreKey(workspace);
@@ -2549,6 +2578,8 @@ export function apply(ctx, config = {}, observers) {
         return handle;
     };
     const ownerIntakeReadOnlyStates = new Map();
+    /** Monotonic signed processedOwnerEvents confirmations per workspace. */
+    const ownerIntakeProcessedEvents = new Map();
     const ownerIntakeReadOnlyRefreshes = new Map();
     /** Refresh the cross-process read-only queue view without taking ownership. */
     const refreshOwnerIntakeReadOnly = (workspace) => {
@@ -2558,51 +2589,163 @@ export function apply(ctx, config = {}, observers) {
             return inFlight;
         const run = (async () => {
             let state;
+            let incoming;
+            let processedOwnerEvents = new Set();
             try {
                 const auth = await ensureAuth();
-                state =
-                    auth === undefined
-                        ? { kind: 'invalid' }
-                        : await readOwnerIntakeStateReadOnly(workspace, auth.runtimeJournalKey());
+                if (auth === undefined) {
+                    state = { kind: 'invalid' };
+                    incoming = { kind: 'invalid' };
+                }
+                else {
+                    const journalKey = auth.runtimeJournalKey();
+                    incoming = readOwnerIntakeIncomingStateReadOnlySync(ownerIntakeIncomingFile(workspace), ownerIntakeKey(workspace), journalKey);
+                    state = await readOwnerIntakeStateReadOnly(workspace, journalKey);
+                    try {
+                        const managed = await executionService.snapshotState(workspace);
+                        const processed = isRecord(managed)
+                            ? managed.processedOwnerEvents
+                            : undefined;
+                        if (isRecord(processed)) {
+                            const ids = new Set();
+                            for (const eventKey of Object.keys(processed)) {
+                                if (eventKey.includes('\u0000'))
+                                    ids.add(eventKey);
+                            }
+                            processedOwnerEvents = ids;
+                            const confirmed = ownerIntakeProcessedEvents.get(key) ?? new Set();
+                            for (const id of ids)
+                                confirmed.add(id);
+                            ownerIntakeProcessedEvents.set(key, confirmed);
+                        }
+                    }
+                    catch {
+                        processedOwnerEvents = new Set();
+                    }
+                }
             }
             catch {
                 state = { kind: 'invalid' };
+                incoming = { kind: 'invalid' };
             }
-            ownerIntakeReadOnlyStates.set(key, { state, readAt: Date.now() });
+            ownerIntakeReadOnlyStates.set(key, {
+                state,
+                incoming,
+                processedOwnerEvents,
+                readAt: Date.now(),
+            });
         })().finally(() => {
             ownerIntakeReadOnlyRefreshes.delete(key);
         });
         ownerIntakeReadOnlyRefreshes.set(key, run);
         return run;
     };
+    const combineOwnerIntakeDecisions = (decisions) => {
+        if (decisions.some((decision) => !decision.allowed && decision.reason === 'owner_intake_unavailable')) {
+            return Object.freeze({
+                allowed: false,
+                reason: 'owner_intake_unavailable',
+                eventIds: Object.freeze([]),
+                retryable: false,
+            });
+        }
+        const blocked = decisions.filter((decision) => !decision.allowed);
+        if (blocked.length === 0)
+            return Object.freeze({ allowed: true });
+        const unresolved = blocked.some((decision) => decision.reason === 'owner_intake_unresolved');
+        return Object.freeze({
+            allowed: false,
+            reason: unresolved ? 'owner_intake_unresolved' : 'owner_intake_pending',
+            eventIds: Object.freeze([...new Set(blocked.flatMap((decision) => decision.eventIds))]),
+            retryable: !unresolved && blocked.every((decision) => decision.retryable),
+        });
+    };
     const ownerIntakeDecisionFor = (workspace, handle, sessionId) => {
         const local = handle.intake.checkProtected(sessionId);
-        if (local.allowed || local.reason !== 'owner_intake_unavailable')
-            return local;
+        if (local.allowed) {
+            const auth = storedAuth;
+            if (auth === undefined)
+                return local;
+            return combineOwnerIntakeDecisions([
+                local,
+                ownerIntakeIncomingDecisionSync(ownerIntakeIncomingFile(workspace), ownerIntakeKey(workspace), auth.runtimeJournalKey(), sessionId),
+            ]);
+        }
         const localBlocked = handle.intake
             .records()
             .filter((record) => record.scopeId === sessionId || record.conflictScopes?.includes(sessionId) === true);
-        const localBlock = localBlocked.length === 0
-            ? undefined
-            : Object.freeze({
-                allowed: false,
-                reason: localBlocked.some((record) => record.status === 'unresolved')
-                    ? 'owner_intake_unresolved'
-                    : 'owner_intake_pending',
-                eventIds: Object.freeze(localBlocked.map((record) => record.eventId)),
-                retryable: !localBlocked.some((record) => record.status === 'unresolved'),
-            });
-        if (!handle.storage.ownershipBusy)
-            return localBlock ?? local;
-        if (handle.intake.hasGlobalLocalBlock)
-            return localBlock ?? local;
         const key = ownerIntakeKey(workspace);
         const snapshot = ownerIntakeReadOnlyStates.get(key);
         const fresh = snapshot !== undefined && Date.now() - snapshot.readAt <= 1_000;
         if (!fresh) {
             void refreshOwnerIntakeReadOnly(workspace).catch(() => undefined);
         }
-        const remote = snapshot === undefined ? undefined : ownerIntakeReadOnlyDecision(snapshot.state, sessionId);
+        // Clear a local pending block only when the signed execution state proves
+        // this exact event was processed; an empty remote queue alone is not proof.
+        const confirmedProcessed = ownerIntakeProcessedEvents.get(key);
+        const localEventIds = [
+            ...new Set([
+                ...(local.allowed ? [] : local.eventIds),
+                ...localBlocked.map((record) => record.eventId),
+            ]),
+        ];
+        const localScopeById = new Map(localBlocked.map((record) => [record.eventId, record.scopeId]));
+        const isConfirmedProcessed = (eventId) => {
+            if (confirmedProcessed?.has(eventId) === true)
+                return true;
+            const scopes = new Set([sessionId]);
+            const recordScope = localScopeById.get(eventId);
+            if (recordScope !== undefined)
+                scopes.add(recordScope);
+            for (const scope of scopes) {
+                if (confirmedProcessed?.has(`${scope}\u0000${eventId}`) === true)
+                    return true;
+            }
+            return false;
+        };
+        const unconfirmedLocalIds = localEventIds.filter((eventId) => !isConfirmedProcessed(eventId));
+        const localBlock = unconfirmedLocalIds.length > 0
+            ? Object.freeze({
+                allowed: false,
+                reason: !local.allowed && local.reason === 'owner_intake_unresolved'
+                    ? 'owner_intake_unresolved'
+                    : 'owner_intake_pending',
+                eventIds: Object.freeze(unconfirmedLocalIds),
+                retryable: local.allowed || local.reason !== 'owner_intake_unresolved',
+            })
+            : undefined;
+        if (localBlock !== undefined)
+            return localBlock;
+        if (local.reason !== 'owner_intake_unavailable') {
+            if (localEventIds.length === 0)
+                return local;
+            // Every local blocker has signed processedOwnerEvents proof; verify the
+            // remaining signed queues immediately before allowing.
+            const auth = storedAuth;
+            if (auth === undefined) {
+                return Object.freeze({
+                    allowed: false,
+                    reason: 'owner_intake_unavailable',
+                    eventIds: Object.freeze([]),
+                    retryable: false,
+                });
+            }
+            const incomingDecision = ownerIntakeIncomingDecisionSync(ownerIntakeIncomingFile(workspace), ownerIntakeKey(workspace), auth.runtimeJournalKey(), sessionId);
+            const stateDecision = ownerIntakeReadOnlyDecision(readOwnerIntakeStateReadOnlySync(workspace, auth.runtimeJournalKey()), sessionId);
+            return combineOwnerIntakeDecisions([incomingDecision, stateDecision]);
+        }
+        else {
+            if (!handle.storage.ownershipBusy)
+                return local;
+            if (handle.intake.hasGlobalLocalBlock)
+                return local;
+        }
+        const remote = snapshot === undefined
+            ? undefined
+            : combineOwnerIntakeDecisions([
+                ownerIntakeReadOnlyDecision(snapshot.state, sessionId),
+                ownerIntakeIncomingReadOnlyDecision(snapshot.incoming, sessionId),
+            ]);
         const remoteBlock = remote !== undefined && !remote.allowed && remote.reason !== 'owner_intake_unavailable'
             ? remote
             : undefined;
@@ -2627,7 +2770,9 @@ export function apply(ctx, config = {}, observers) {
         const auth = storedAuth;
         if (auth === undefined)
             return local;
-        const authoritative = ownerIntakeReadOnlyDecision(readOwnerIntakeStateReadOnlySync(workspace, auth.runtimeJournalKey()), sessionId);
+        const incomingDecision = ownerIntakeIncomingDecisionSync(ownerIntakeIncomingFile(workspace), ownerIntakeKey(workspace), auth.runtimeJournalKey(), sessionId);
+        const stateDecision = ownerIntakeReadOnlyDecision(readOwnerIntakeStateReadOnlySync(workspace, auth.runtimeJournalKey()), sessionId);
+        const authoritative = combineOwnerIntakeDecisions([incomingDecision, stateDecision]);
         return authoritative;
     };
     const ownerIntakeRefusal = (decision, operation) => {
@@ -4102,6 +4247,47 @@ export function apply(ctx, config = {}, observers) {
     const laneChildKey = (session, handle) => `${session}\u0000${handle}`;
     /** Roots a permitted cold resume reacquired, consumed by its scoped start. */
     const pendingLaneResumes = new Map();
+    const rebindPendingLaneStart = (session, fromCallId, toCallId) => {
+        const queue = pendingLaneStarts.get(session) ?? [];
+        const previous = queue.find((entry) => entry.callId === fromCallId);
+        if (previous === undefined)
+            return undefined;
+        if (fromCallId === toCallId)
+            return previous;
+        const rebound = {
+            ...previous,
+            callId: toCallId,
+            reservationCallId: previous.reservationCallId ?? fromCallId,
+        };
+        pendingLaneStarts.set(session, [
+            ...queue.filter((entry) => entry.callId !== fromCallId && entry.callId !== toCallId),
+            rebound,
+        ]);
+        for (const map of [laneStartResults, laneStartReceipts]) {
+            const fromKey = `${session}\u0000${fromCallId}`;
+            const toKey = `${session}\u0000${toCallId}`;
+            const value = map.get(fromKey);
+            if (value === undefined)
+                continue;
+            map.delete(fromKey);
+            if (!map.has(toKey))
+                map.set(toKey, value);
+        }
+        return rebound;
+    };
+    /** Find the pending start for this operation identity, rebinding a retried callId safely. */
+    const pendingLaneStartFor = (session, callId, operationKey) => {
+        const queue = pendingLaneStarts.get(session) ?? [];
+        const direct = queue.find((entry) => entry.callId === callId);
+        if (direct !== undefined)
+            return direct;
+        if (operationKey === undefined)
+            return undefined;
+        const previous = queue.find((entry) => entry.operationKey === operationKey);
+        return previous === undefined
+            ? undefined
+            : rebindPendingLaneStart(session, previous.callId, callId);
+    };
     /** Bind one tagged call to its returned child handle and publish the assignment. */
     const completeLaneStart = (session, pending, handle, workspace) => {
         cancelledLaneStarts.delete(`${session}\u0000${pending.callId}`);
@@ -4117,6 +4303,9 @@ export function apply(ctx, config = {}, observers) {
         laneRootChildren.set(laneChildKey(session, handle), {
             callId: pending.callId,
             session,
+            ...(pending.reservationCallId === undefined
+                ? {}
+                : { reservationCallId: pending.reservationCallId }),
             ...(pending.store === undefined ? {} : { store: pending.store }),
             ...(pending.root === undefined ? {} : { root: pending.root }),
             ...(pending.change === '' ? {} : { change: pending.change }),
@@ -4134,7 +4323,7 @@ export function apply(ctx, config = {}, observers) {
             ...(pending.root === undefined ? {} : { root: pending.root }),
         });
         if (pending.mode === 'write') {
-            void markLaneRootLive(workspace, pending.callId, handle, session, pending.store).catch(() => undefined);
+            void markLaneRootLive(workspace, pending.reservationCallId ?? pending.callId, handle, session, pending.store).catch(() => undefined);
             if (pending.change !== '') {
                 void recordLaneDispatch(workspace, pending.change, pending.planTag ?? pending.laneKey, handle).catch(() => undefined);
             }
@@ -5954,8 +6143,13 @@ export function apply(ctx, config = {}, observers) {
                 const previousTurn = turns.get(sessionId);
                 turns.set(sessionId, payload.turn);
                 const incomingText = lastUserText(payload.messages);
-                const syntheticPendingStep = previousTurn === payload.turn &&
-                    (incomingText === undefined || incomingText === PENDING_CLOSE_STEER);
+                const pendingRetryKey = ownPendingRetryKey(sessionId, payload.turn);
+                const retryingOwnPendingRefusal = previousTurn === payload.turn && ownPendingRetryTurns.has(pendingRetryKey);
+                const syntheticPendingStep = retryingOwnPendingRefusal ||
+                    (previousTurn === payload.turn &&
+                        (incomingText === undefined || incomingText === PENDING_CLOSE_STEER));
+                if (retryingOwnPendingRefusal)
+                    ownPendingRetryTurns.delete(pendingRetryKey);
                 if (syntheticPendingStep) {
                     const stepEpochKey = closeStepEpochKey(activeWorkspace, sessionId, payload.turn);
                     pendingCloseStepEpochs.set(stepEpochKey, (pendingCloseStepEpochs.get(stepEpochKey) ?? 0) + 1);
@@ -6589,6 +6783,32 @@ export function apply(ctx, config = {}, observers) {
             if (workspace === undefined)
                 return;
             const activeWorkspace = workspace;
+            const ownPendingKey = ownPendingRefusalKey(String(session.id), exec.callId);
+            const savedPendingRefusal = ownPendingRefusalCalls.delete(ownPendingKey);
+            const resultFailureText = isRecord(result)
+                ? [
+                    isRecord(result.error) && typeof result.error.message === 'string'
+                        ? result.error.message
+                        : '',
+                    ...(Array.isArray(result.content)
+                        ? result.content.map((entry) => isRecord(entry) && typeof entry.text === 'string' ? entry.text : '')
+                        : []),
+                ].join(' ')
+                : '';
+            const ownPendingRefusal = result.isError === true &&
+                savedPendingRefusal &&
+                isOwnPreparedRefusalText(resultFailureText);
+            if (ownPendingRefusal) {
+                pendingCallSeq.delete(String(exec.callId));
+                const retryKey = ownPendingRetryKey(String(session.id), turns.get(String(session.id)) ?? recoveredTurns.get(String(session.id)));
+                if (ownPendingRetryTurns.size >= 512) {
+                    const oldest = ownPendingRetryTurns.values().next().value;
+                    if (oldest !== undefined)
+                        ownPendingRetryTurns.delete(oldest);
+                }
+                ownPendingRetryTurns.add(retryKey);
+                return;
+            }
             if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
                 invalidatePreparedReviewInputs(workspace);
                 invalidateHostReviewPreparation(workspace);
@@ -6657,7 +6877,7 @@ export function apply(ctx, config = {}, observers) {
                 // Only a call the lane module knows can hold a reservation; an
                 // unrelated failed tool call must not touch the lane store.
                 if (affected && !started) {
-                    void releaseLaneRoot(workspace, callId, sessionId, failedPending?.store).catch(() => undefined);
+                    void releaseLaneRoot(workspace, failedPending?.reservationCallId ?? callId, sessionId, failedPending?.store).catch(() => undefined);
                 }
             }
             // A successful worker receipt names an activation, not the child
@@ -6696,7 +6916,7 @@ export function apply(ctx, config = {}, observers) {
                                     ? false
                                     : await rememberRetiredRoot(await laneRootStoreRoot(workspace), retiredHandle, pendingRoot, sessionId);
                                 if (saved) {
-                                    await releaseLaneRoot(workspace, callId, sessionId, pending.store).catch(() => undefined);
+                                    await releaseLaneRoot(workspace, pending.reservationCallId ?? callId, sessionId, pending.store).catch(() => undefined);
                                 }
                             })().catch(() => undefined);
                         }
@@ -6757,7 +6977,7 @@ export function apply(ctx, config = {}, observers) {
                                     ? false
                                     : await rememberRetiredRoot(storeRoot, retiredHandle, current.root, sessionId);
                                 if (saved) {
-                                    await releaseLaneRoot(workspace, callId, sessionId, current.store).catch(() => undefined);
+                                    await releaseLaneRoot(workspace, current.reservationCallId ?? callId, sessionId, current.store).catch(() => undefined);
                                 }
                             }
                             return;
@@ -6777,7 +6997,7 @@ export function apply(ctx, config = {}, observers) {
                                 const storeRoot = await laneRootStoreRoot(workspace);
                                 const saved = await rememberRetiredRoot(storeRoot, observed.handle, current.root, sessionId);
                                 if (saved) {
-                                    await releaseLaneRoot(workspace, callId, sessionId, current.store).catch(() => undefined);
+                                    await releaseLaneRoot(workspace, current.reservationCallId ?? callId, sessionId, current.store).catch(() => undefined);
                                 }
                             }
                             else {
@@ -7251,8 +7471,9 @@ export function apply(ctx, config = {}, observers) {
                             if (!saved)
                                 return;
                             if (reserved !== undefined) {
-                                cancelledLaneStarts.add(`${reserved.session}\u0000${reserved.callId}`);
-                                await releaseLaneRoot(workspace, reserved.callId, reserved.session, reserved.store);
+                                const releaseCallId = reserved.reservationCallId ?? reserved.callId;
+                                cancelledLaneStarts.add(`${reserved.session}\u0000${releaseCallId}`);
+                                await releaseLaneRoot(workspace, releaseCallId, reserved.session, reserved.store);
                             }
                             else {
                                 if (durable?.callId !== undefined) {
@@ -7287,7 +7508,7 @@ export function apply(ctx, config = {}, observers) {
                         laneStartResults.delete(key);
                         laneStartReceipts.delete(key);
                         if (workspace !== undefined && pending.root !== undefined) {
-                            void releaseLaneRoot(workspace, pending.callId, session, pending.store).catch(() => undefined);
+                            void releaseLaneRoot(workspace, pending.reservationCallId ?? pending.callId, session, pending.store).catch(() => undefined);
                         }
                     }
                     for (const [change, lanes] of [...(laneAssignments.get(session) ?? [])]) {
@@ -11687,6 +11908,63 @@ export function apply(ctx, config = {}, observers) {
         }
         return undefined;
     };
+    /** Shared update_goal/complete gate used by pre-execute and protected retries. */
+    const goalCompletionGateRefusal = async (workspace, sessionId, entryTurn, exec, definitions) => {
+        const completionGoalEpoch = (() => {
+            try {
+                const continuity = optionalService('goalContinuityStatus');
+                const rawEpoch = continuity?.epochFor?.(exec.agent);
+                if (isRecord(rawEpoch) &&
+                    typeof rawEpoch.goalId === 'string' &&
+                    typeof rawEpoch.objectiveDigest === 'string' &&
+                    typeof rawEpoch.materialCounter === 'number') {
+                    return `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`;
+                }
+            }
+            catch {
+                // Absence of a goal epoch leaves the session-linked execution guard active.
+            }
+            return undefined;
+        })();
+        if (exec.name === 'update_goal') {
+            if (isRecord(exec.arguments) && exec.arguments.action === 'complete') {
+                const workerRefusal = protectedWorkerRefusal('goal completion');
+                if (workerRefusal !== undefined)
+                    return workerRefusal;
+                const intakeRefusal = ownerIntakeCheck(workspace, sessionId, 'goal completion');
+                if (intakeRefusal !== undefined)
+                    return intakeRefusal;
+            }
+            await awaitObservations(workspace, sessionId);
+        }
+        return await goalCompletionRefusal({
+            workspace,
+            definitions,
+            involved: async () => {
+                const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId));
+                return snapshot.complete ? snapshot.changes : undefined;
+            },
+            managedCompletion: async () => {
+                const turn = entryTurn ?? turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0;
+                return executionService.completionRefusal({
+                    workspace,
+                    sessionId,
+                    turn,
+                    checkpointId: checkpointIdFor(sessionId, turn),
+                    callId: String(exec.callId ?? ''),
+                    outcome: 'done',
+                    arguments: isRecord(exec.arguments) ? exec.arguments : {},
+                    legacyAutomation: config.checkpoint
+                        ?.automation === true,
+                    ...(completionGoalEpoch === undefined ? {} : { goalEpoch: completionGoalEpoch }),
+                });
+            },
+            exec: {
+                name: exec.name,
+                ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),
+            },
+        });
+    };
     const evaluatePreExecuteRules = async (exec, next) => {
         try {
             const agent = exec.agent;
@@ -12453,60 +12731,7 @@ export function apply(ctx, config = {}, observers) {
             }
             // The goal must not complete while an involved change's checked task
             // has no portable PASS; another session's change never decides this goal.
-            const completionGoalEpoch = (() => {
-                try {
-                    const continuity = optionalService('goalContinuityStatus');
-                    const rawEpoch = continuity?.epochFor?.(agent);
-                    if (isRecord(rawEpoch) &&
-                        typeof rawEpoch.goalId === 'string' &&
-                        typeof rawEpoch.objectiveDigest === 'string' &&
-                        typeof rawEpoch.materialCounter === 'number') {
-                        return `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`;
-                    }
-                }
-                catch {
-                    // Absence of a goal epoch leaves the session-linked execution guard active.
-                }
-                return undefined;
-            })();
-            if (exec.name === 'update_goal') {
-                if (isRecord(exec.arguments) && exec.arguments.action === 'complete') {
-                    const workerRefusal = protectedWorkerRefusal('goal completion');
-                    if (workerRefusal !== undefined)
-                        return { kind: 'deny', reason: workerRefusal };
-                    const intakeRefusal = ownerIntakeCheck(workspace, sessionId, 'goal completion');
-                    if (intakeRefusal !== undefined)
-                        return { kind: 'deny', reason: intakeRefusal };
-                }
-                await awaitObservations(workspace, sessionId);
-            }
-            const goalRefusal = await goalCompletionRefusal({
-                workspace,
-                definitions,
-                involved: async () => {
-                    const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId));
-                    return snapshot.complete ? snapshot.changes : undefined;
-                },
-                managedCompletion: async () => {
-                    const turn = entryTurn ?? turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0;
-                    return executionService.completionRefusal({
-                        workspace,
-                        sessionId,
-                        turn,
-                        checkpointId: checkpointIdFor(sessionId, turn),
-                        callId: String(exec.callId ?? ''),
-                        outcome: 'done',
-                        arguments: isRecord(exec.arguments) ? exec.arguments : {},
-                        legacyAutomation: config.checkpoint
-                            ?.automation === true,
-                        ...(completionGoalEpoch === undefined ? {} : { goalEpoch: completionGoalEpoch }),
-                    });
-                },
-                exec: {
-                    name: exec.name,
-                    ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),
-                },
-            });
+            const goalRefusal = await goalCompletionGateRefusal(workspace, sessionId, entryTurn, exec, definitions);
             if (goalRefusal !== undefined)
                 return { kind: 'deny', reason: goalRefusal };
             const writeDecision = authorizationWriteDecision({
@@ -12582,7 +12807,6 @@ export function apply(ctx, config = {}, observers) {
             workspaceExternalActivityEpochs.get(workspaceKey) ?? 0,
             mutationEpochs.get(workspace) ?? 0,
             turns.get(sessionId) ?? -1,
-            turnSteps.get(sessionId) ?? -1,
             calls.length,
             calls.at(-1)?.seq ?? 0,
             metrics?.turn ?? -1,
@@ -12642,43 +12866,39 @@ export function apply(ctx, config = {}, observers) {
         }
         return { state: 'loading', revision };
     };
-    const protectedObservationDigest = async (workspace) => {
-        const hash = createHash('sha256');
-        const walk = async (directory, prefix) => {
-            const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
-            for (const entry of [...entries].sort((left, right) => left.name.localeCompare(right.name))) {
-                const relativePath = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
-                const fullPath = join(directory, entry.name);
-                if (entry.isDirectory()) {
-                    await walk(fullPath, relativePath);
-                }
-                else if (entry.isFile()) {
-                    hash.update(relativePath).update('\u0000');
-                    hash.update(await readFile(fullPath).catch(() => Buffer.alloc(0))).update('\u0000');
-                }
-            }
-        };
-        await walk(join(workspace, 'openspec', 'changes'), 'openspec/changes');
-        await walk(join(workspace, '.dsh', 'workflows', 'records'), '.dsh/workflows/records');
-        await walk(join(workspace, '.dsh', 'workflows', 'notes'), '.dsh/workflows/notes');
-        await walk(join(workspace, '.dsh', 'workflows', 'receipts'), '.dsh/workflows/receipts');
-        await walk(join(workspace, '.dsh', 'workflows', 'runs'), '.dsh/workflows/runs');
-        return hash.digest('hex');
+    const protectedCombinedInputDigest = async (workspace, auxiliaryWorkspaces = []) => {
+        const fingerprint = await protectedInputFingerprint(workspace).catch(() => undefined);
+        if (fingerprint === undefined)
+            return undefined;
+        const auxiliary = [
+            ...new Set(auxiliaryWorkspaces.filter((entry) => entry !== '' && entry !== workspace)),
+        ].sort();
+        if (auxiliary.length === 0)
+            return fingerprint;
+        const entries = [[workspaceStoreKey(workspace), fingerprint]];
+        for (const auxiliaryWorkspace of auxiliary) {
+            const auxiliaryDigest = await protectedInputFingerprint(auxiliaryWorkspace).catch(() => undefined);
+            if (auxiliaryDigest === undefined)
+                return undefined;
+            entries.push([workspaceStoreKey(auxiliaryWorkspace), auxiliaryDigest]);
+        }
+        entries.sort(([left], [right]) => left.localeCompare(right));
+        return `multi:${createHash('sha256')
+            .update(entries.map(([key, digest]) => `${key}\u0000${digest}`).join('\n'))
+            .digest('hex')}`;
     };
-    const protectedObservationFor = async (workspace) => {
+    const protectedObservationFor = async (workspace, auxiliaryWorkspaces = []) => {
         try {
-            const changeRevision = await protectedObservationDigest(workspace);
+            const inputDigest = await protectedCombinedInputDigest(workspace, auxiliaryWorkspaces);
+            if (inputDigest === undefined)
+                return undefined;
             const head = (await resolveCommit(workspace, 'HEAD', defaultGit).catch(() => undefined)) ??
                 `nogit:${workspaceStoreKey(workspace)}`;
             const refs = { HEAD: head };
-            const inputDigest = `fs:${changeRevision}:${head}:${Object.entries(refs)
-                .sort(([left], [right]) => left.localeCompare(right))
-                .map(([ref, sha]) => `${ref}=${sha}`)
-                .join(',')}`;
             return {
                 storeRevision: protectedStoreRevision(workspace),
-                changeRevision,
-                evidenceRevision: changeRevision,
+                changeRevision: inputDigest,
+                evidenceRevision: inputDigest,
                 ownerFrontier: 0,
                 evaluatedThrough: 0,
                 head,
@@ -12849,7 +13069,19 @@ export function apply(ctx, config = {}, observers) {
                     inputDigest = protectedInputs ? await protectedInputFingerprint(workspace) : undefined;
                     if (protectedInputs && inputDigest === undefined)
                         return;
-                    result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }));
+                    for (let retry = 0; retry < 20; retry += 1) {
+                        result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }));
+                        const deniedReason = isRecord(result) && result.kind === 'deny' && typeof result.reason === 'string'
+                            ? result.reason
+                            : '';
+                        const transientHistory = deniedReason.includes('the run history could not be read completely') ||
+                            deniedReason.includes('run history changed while it was being verified');
+                        if (!transientHistory)
+                            break;
+                        if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration)
+                            return;
+                        await new Promise((resolve) => setTimeout(resolve, 25));
+                    }
                     if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration)
                         return;
                     if (preExecuteStateRevision(workspace, sessionId) !== revision)
@@ -12909,18 +13141,26 @@ export function apply(ctx, config = {}, observers) {
                     return;
                 if (preExecuteStateRevision(workspace, sessionId) !== expected.revision ||
                     preExecuteStoreRevision(workspace) !== expected.storeRevision) {
+                    revokePreparedProtected({ workspace, session: sessionId }, 'the protected state changed after confirmation');
                     preExecutePrepared.delete(operationKey);
                     schedulePreExecuteEvaluation(exec, workspace, sessionId, operationKey, requestedGeneration, true);
                     return;
                 }
                 const latestLookup = preExecutePrepared.lookup(operationKey, decisionRevision);
                 const latest = latestLookup.status === 'ready' ? latestLookup.value : undefined;
+                if (latest !== undefined && latest.inputDigest !== expected.inputDigest) {
+                    revokePreparedProtected({ workspace, session: sessionId }, 'the protected inputs changed after confirmation');
+                    preExecutePrepared.delete(operationKey);
+                    schedulePreExecuteEvaluation(exec, workspace, sessionId, operationKey, requestedGeneration, true);
+                    return;
+                }
                 if (latest === undefined ||
                     latest.inputDigest !== expected.inputDigest ||
                     latest.decision.kind !== 'continue') {
                     return;
                 }
                 if (liveDigest === undefined || liveDigest !== expected.inputDigest) {
+                    revokePreparedProtected({ workspace, session: sessionId }, 'the protected inputs changed after confirmation');
                     preExecutePrepared.delete(operationKey);
                     schedulePreExecuteEvaluation(exec, workspace, sessionId, operationKey, requestedGeneration, true);
                     return;
@@ -12969,6 +13209,10 @@ export function apply(ctx, config = {}, observers) {
             const sessionId = String(agent.session.id);
             const sessionGenerationAtEntry = sessionGeneration(sessionId);
             const entryTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
+            const pendingDeny = (reason) => {
+                rememberOwnPendingRefusal(sessionId, exec.callId, reason);
+                return { kind: 'deny', reason };
+            };
             const cancelled = () => exec.signal?.aborted === true ||
                 sessionGeneration(sessionId) !== sessionGenerationAtEntry ||
                 turnCancelled(sessionId, entryTurn);
@@ -13004,10 +13248,7 @@ export function apply(ctx, config = {}, observers) {
                 // Any tool can be a configured tool.pre-execute trigger, so a cold
                 // catalog must not silently skip rule evaluation. Fail closed and
                 // prepare the catalog in the background; the caller retries immediately.
-                return {
-                    kind: 'deny',
-                    reason: 'workflows state is being prepared; retry the call',
-                };
+                return pendingDeny('workflows state is being prepared; retry the call');
             }
             const observed = {
                 kind: 'tool.pre-execute',
@@ -13101,7 +13342,7 @@ export function apply(ctx, config = {}, observers) {
                 if (cached !== undefined) {
                     if (cached.decision.kind === 'deny') {
                         preExecutePrepared.delete(operationKey);
-                        return { kind: 'deny', reason: cached.decision.reason };
+                        return pendingDeny(cached.decision.reason);
                     }
                     if (protectedInputs && cached.confirmed !== true) {
                         scheduleProtectedConfirmation(exec, workspace, sessionId, operationKey, sessionGenerationAtEntry, {
@@ -13109,10 +13350,7 @@ export function apply(ctx, config = {}, observers) {
                             storeRevision,
                             ...(cached.inputDigest === undefined ? {} : { inputDigest: cached.inputDigest }),
                         });
-                        return {
-                            kind: 'deny',
-                            reason: 'workflows state is being prepared; retry the call',
-                        };
+                        return pendingDeny('workflows state is being prepared; retry the call');
                     }
                     preExecutePrepared.delete(operationKey);
                     applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn);
@@ -13121,10 +13359,7 @@ export function apply(ctx, config = {}, observers) {
                 if (cachedLookup.status === 'stale')
                     preExecutePrepared.delete(operationKey);
                 schedulePreExecuteEvaluation(exec, workspace, sessionId, operationKey, sessionGenerationAtEntry, protectedInputs);
-                return {
-                    kind: 'deny',
-                    reason: 'workflows state is being prepared; retry the call',
-                };
+                return pendingDeny('workflows state is being prepared; retry the call');
             }
             if (workflowsMutation) {
                 const key = hostStateKey(workspace, sessionId);
@@ -13133,10 +13368,7 @@ export function apply(ctx, config = {}, observers) {
                     definitionsReady(workspace) === undefined ||
                     !recoveriesSettled.has(workspace)) {
                     prepareHostState(workspace, sessionId);
-                    return {
-                        kind: 'deny',
-                        reason: 'workflows state is being prepared; retry the call',
-                    };
+                    return pendingDeny('workflows state is being prepared; retry the call');
                 }
             }
             if (!couldAct && !statusRead && definitions !== undefined) {
@@ -13183,6 +13415,7 @@ export function apply(ctx, config = {}, observers) {
                 return managedMergeFailure('workflows: the managed merge has no shell command');
             }
             const mergeSessionId = String(agent.session.id);
+            const rememberMergePending = (reason) => rememberOwnPendingRefusal(mergeSessionId, exec.callId, reason);
             const mergeGeneration = sessionGeneration(mergeSessionId);
             const mergeTurn = turns.get(mergeSessionId) ?? recoveredTurns.get(mergeSessionId);
             const mergeStopped = () => pluginDisposed ||
@@ -13255,6 +13488,10 @@ export function apply(ctx, config = {}, observers) {
                 }
                 const mergeGate = workflowsMergeGateService;
                 const actorSession = String(agent.session.id);
+                const baseInputDigest = await protectedInputFingerprint(workspace).catch(() => undefined);
+                if (baseInputDigest === undefined) {
+                    return managedMergeFailure('the protected inputs could not be read; no managed base update was executed');
+                }
                 const protectedBase = await protectedActions.runProtected({
                     workspace,
                     operation: 'managed-merge',
@@ -13263,6 +13500,7 @@ export function apply(ctx, config = {}, observers) {
                     generation: sessionGeneration(actorSession),
                     callId: `base-update:${String(exec.callId ?? managed.change)}`,
                     operationFingerprint: protectedExecFingerprint(workspace, exec, command),
+                    expectedInputDigest: baseInputDigest,
                     definitions: protectedDefinitionsState(workspace),
                     recovery: async () => {
                         await loadDefinitions(workspace);
@@ -13288,6 +13526,16 @@ export function apply(ctx, config = {}, observers) {
                         if (intakeRefusal !== undefined) {
                             return { allow: false, reason: intakeRefusal };
                         }
+                        const liveDigest = await protectedInputFingerprint(workspace).catch(() => undefined);
+                        if (liveDigest === undefined || liveDigest !== baseInputDigest) {
+                            return {
+                                allow: false,
+                                reason: 'the protected inputs changed before the managed base update; retry',
+                                status: 'PENDING',
+                                code: 'input-changed',
+                                retryable: true,
+                            };
+                        }
                         const [liveBranch, liveHeadNow, liveCheckout] = await Promise.all([
                             resolveCommit(workspace, managed.branch, defaultGit).catch(() => undefined),
                             resolveCommit(workspace, 'HEAD', defaultGit).catch(() => undefined),
@@ -13307,6 +13555,9 @@ export function apply(ctx, config = {}, observers) {
                     run: async () => {
                         if (mergeStopped())
                             throw new Error('the call was stopped before execution');
+                        const liveIntake = ownerIntakeCheck(workspace, actorSession, 'merge');
+                        if (liveIntake !== undefined)
+                            throw new Error(liveIntake);
                         const [liveBranch, liveHeadNow, liveCheckout] = await Promise.all([
                             resolveCommit(workspace, managed.branch, defaultGit).catch(() => undefined),
                             resolveCommit(workspace, 'HEAD', defaultGit).catch(() => undefined),
@@ -13315,6 +13566,9 @@ export function apply(ctx, config = {}, observers) {
                         if (liveBranch !== branchHead || liveHeadNow !== head || liveCheckout !== expectedRef) {
                             throw new Error('the checkout moved before the managed base update; no merge was executed');
                         }
+                        const lateIntake = ownerIntakeCheck(workspace, actorSession, 'merge');
+                        if (lateIntake !== undefined)
+                            throw new Error(lateIntake);
                         if (mergeStopped())
                             throw new Error('the call was stopped before execution');
                         return await mergeGate.baseUpdate({
@@ -13327,6 +13581,9 @@ export function apply(ctx, config = {}, observers) {
                     },
                 });
                 if (!protectedBase.ok) {
+                    if (protectedBase.status === 'PENDING') {
+                        rememberMergePending(`${protectedBase.status} ${protectedBase.code}: ${protectedBase.reason}`);
+                    }
                     return managedMergeFailure(`the managed base update is refused: ${protectedBase.status} ${protectedBase.code}: ${protectedBase.reason}`);
                 }
                 const result = protectedBase.value;
@@ -13354,6 +13611,13 @@ export function apply(ctx, config = {}, observers) {
             if (currentBase !== pinnedBase || targetCheckout !== targetRef) {
                 return managedMergeFailure('the target checkout head does not match the checked base pair; recheck the live pair and retry');
             }
+            const mergeAuxiliaryWorkspaces = sameWorkspace(managed.changeWorkspace, workspace)
+                ? []
+                : [managed.changeWorkspace];
+            const mergeInputDigest = await protectedCombinedInputDigest(workspace, mergeAuxiliaryWorkspaces);
+            if (mergeInputDigest === undefined) {
+                return managedMergeFailure('the protected inputs could not be read; no managed merge was executed');
+            }
             const authorized = await workflowsMergeGateService.authorize({
                 workspace: managed.changeWorkspace,
                 change: managed.change,
@@ -13378,6 +13642,8 @@ export function apply(ctx, config = {}, observers) {
                 generation: sessionGeneration(mergeActorSession),
                 callId: `merge:${String(exec.callId ?? managed.change)}`,
                 operationFingerprint: protectedExecFingerprint(workspace, exec, command),
+                auxiliaryWorkspaces: mergeAuxiliaryWorkspaces,
+                expectedInputDigest: mergeInputDigest,
                 definitions: protectedDefinitionsState(workspace),
                 recovery: async () => {
                     await loadDefinitions(workspace);
@@ -13399,11 +13665,24 @@ export function apply(ctx, config = {}, observers) {
                     const intakeRefusal = ownerIntakeCheck(workspace, mergeActorSession, 'merge');
                     if (intakeRefusal !== undefined)
                         return { allow: false, reason: intakeRefusal };
+                    const liveDigest = await protectedCombinedInputDigest(workspace, mergeAuxiliaryWorkspaces);
+                    if (liveDigest === undefined || liveDigest !== mergeInputDigest) {
+                        return {
+                            allow: false,
+                            reason: 'the protected inputs changed before the managed merge; retry',
+                            status: 'PENDING',
+                            code: 'input-changed',
+                            retryable: true,
+                        };
+                    }
                     return { allow: true };
                 },
                 run: async () => {
                     if (mergeStopped())
                         throw new Error('the call was stopped before execution');
+                    const liveIntake = ownerIntakeCheck(workspace, mergeActorSession, 'merge');
+                    if (liveIntake !== undefined)
+                        throw new Error(liveIntake);
                     const [liveBranch, liveBase, liveHeadNow, liveCheckout] = await Promise.all([
                         resolveCommit(workspace, managed.branch, defaultGit).catch(() => undefined),
                         resolveCommit(workdir, managed.base, defaultGit).catch(() => undefined),
@@ -13416,12 +13695,107 @@ export function apply(ctx, config = {}, observers) {
                         liveCheckout !== targetRef) {
                         throw new Error('the source branch, target branch or checkout head moved before the protected merge; no merge was executed');
                     }
+                    const cleanupSignal = new AbortController().signal;
+                    const cleanupGit = (args, cwd, _signal) => defaultGit(args, cwd, cleanupSignal);
+                    const readPendingMergeHead = async () => {
+                        try {
+                            const raw = (await defaultGit(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], workdir, cleanupSignal))
+                                .toString('utf8')
+                                .trim();
+                            return raw === '' ? { readable: true } : { readable: true, head: raw };
+                        }
+                        catch (error) {
+                            const exitCode = error.exitCode;
+                            return exitCode === 1 ? { readable: true } : { readable: false };
+                        }
+                    };
+                    const pendingBefore = await readPendingMergeHead();
+                    if (!pendingBefore.readable) {
+                        throw new Error('the target worktree merge state could not be read; no merge was executed');
+                    }
+                    if (pendingBefore.head !== undefined) {
+                        throw new Error('the target worktree already has an unfinished merge; the pre-existing merge was left untouched');
+                    }
+                    // Re-check intake and Stop synchronously immediately before spawning
+                    // git: no await may sit between these checks and the merge call.
+                    const finalIntake = ownerIntakeCheck(workspace, mergeActorSession, 'merge');
+                    if (finalIntake !== undefined)
+                        throw new Error(finalIntake);
                     if (mergeStopped())
                         throw new Error('the call was stopped before execution');
-                    await defaultGit(['merge', '--no-ff', '--no-edit', pinnedBranch], workdir, exec.signal);
+                    let mergeError;
+                    try {
+                        await defaultGit(['merge', '--no-ff', '--no-edit', pinnedBranch], workdir, exec.signal);
+                    }
+                    catch (error) {
+                        mergeError = error;
+                    }
+                    if (mergeError !== undefined) {
+                        const pendingOnError = await readPendingMergeHead();
+                        // Never abort a foreign or unreadable merge state; only the merge
+                        // this operation started (MERGE_HEAD === pinnedBranch) is ours.
+                        if (!pendingOnError.readable) {
+                            throw new Error('RESULT_UNVERIFIED: the target worktree merge state could not be read after a failed merge; no merge state was aborted');
+                        }
+                        if (pendingOnError.head !== undefined && pendingOnError.head !== pinnedBranch) {
+                            throw new Error('RESULT_UNVERIFIED: the target worktree has a foreign unfinished merge; it was left untouched');
+                        }
+                        if (pendingOnError.head === pinnedBranch) {
+                            try {
+                                await defaultGit(['merge', '--abort'], workdir, cleanupSignal);
+                            }
+                            catch (abortError) {
+                                throw new Error(`RESULT_UNVERIFIED: the managed merge abort failed: ${boundedError(abortError)}`);
+                            }
+                        }
+                    }
+                    const pendingAfter = await readPendingMergeHead();
+                    const headAfter = await resolveCommit(workdir, 'HEAD', cleanupGit).catch(() => undefined);
+                    const symbolicAfter = await symbolicHeadRef(workdir);
+                    const branchAfter = await resolveCommit(workspace, managed.branch, cleanupGit).catch(() => undefined);
+                    const baseAfter = await resolveCommit(workdir, managed.base, cleanupGit).catch(() => undefined);
+                    const parentsAfter = headAfter === undefined
+                        ? undefined
+                        : await defaultGit(['rev-list', '--parents', '-n', '1', headAfter], workdir, cleanupSignal)
+                            .then((raw) => raw.toString('utf8').trim().split(/\s+/u))
+                            .catch(() => undefined);
+                    const confirmedMerged = headAfter !== undefined &&
+                        headAfter !== pinnedBase &&
+                        symbolicAfter === targetRef &&
+                        branchAfter === pinnedBranch &&
+                        baseAfter === headAfter &&
+                        pendingAfter.readable &&
+                        pendingAfter.head === undefined &&
+                        parentsAfter?.[0] === headAfter &&
+                        parentsAfter?.[1] === pinnedBase &&
+                        parentsAfter?.includes(pinnedBranch) === true;
+                    if (!confirmedMerged) {
+                        if (!pendingAfter.readable) {
+                            throw new Error('RESULT_UNVERIFIED: the target worktree merge state could not be verified; no merge state was aborted');
+                        }
+                        if (pendingAfter.head !== undefined) {
+                            throw new Error('RESULT_UNVERIFIED: an unfinished merge remains in the target worktree; the merge outcome is not verified');
+                        }
+                        const confirmedOriginalState = headAfter === pinnedBase &&
+                            symbolicAfter === targetRef &&
+                            branchAfter === pinnedBranch &&
+                            baseAfter === pinnedBase;
+                        if (!confirmedOriginalState) {
+                            throw new Error('RESULT_UNVERIFIED: the managed merge could not be verified as committed or as an unchanged original checkout');
+                        }
+                        if (mergeStopped()) {
+                            throw new Error('CANCELLED: the managed merge was stopped before commit');
+                        }
+                        if (mergeError !== undefined)
+                            throw mergeError;
+                        throw new Error('RESULT_UNVERIFIED: the managed merge outcome could not be verified after completion');
+                    }
                 },
             });
             if (!protectedMerge.ok) {
+                if (protectedMerge.status === 'PENDING') {
+                    rememberMergePending(`${protectedMerge.status} ${protectedMerge.code}: ${protectedMerge.reason}`);
+                }
                 return managedMergeFailure(`the managed merge is refused: ${protectedMerge.status} ${protectedMerge.code}: ${protectedMerge.reason}`);
             }
             const mergedHead = await resolveCommit(workdir, 'HEAD', defaultGit);
@@ -13482,6 +13856,7 @@ export function apply(ctx, config = {}, observers) {
                 const prepared = preparedProtectedByCall.get(protectedKey);
                 preparedProtectedByCall.delete(protectedKey);
                 if (prepared === undefined) {
+                    rememberOwnPendingRefusal(protectedSessionId, exec.callId, 'workflows state is being prepared; retry the call (PENDING defer-unavailable)');
                     return Promise.resolve(managedMergeFailure('workflows state is being prepared; retry the call (PENDING defer-unavailable)'));
                 }
                 return runInBackground(workspace, 'protected-execute', async () => {
@@ -13497,10 +13872,12 @@ export function apply(ctx, config = {}, observers) {
                         await protectedActions
                             .abandonPrepared(prepared, 'the protected authorization is stale')
                             .catch(() => undefined);
+                        rememberOwnPendingRefusal(protectedSessionId, exec.callId, 'workflows state is being prepared; retry the call (PENDING defer-unavailable)');
                         return managedMergeFailure('workflows state is being prepared; retry the call (PENDING defer-unavailable)');
                     }
                     let activePrepared = prepared;
                     const actualCallId = protectedActualCallId(workspace, exec, command);
+                    const originalInputDigest = prepared.binding.inputDigest;
                     if (prepared.binding.callId !== actualCallId) {
                         await protectedActions
                             .abandonPrepared(prepared, 'the protected authorization was rebound to the retried call')
@@ -13513,14 +13890,89 @@ export function apply(ctx, config = {}, observers) {
                             generation: protectedGeneration,
                             callId: actualCallId,
                             operationFingerprint: prepared.binding.operationFingerprint,
+                            expectedInputDigest: originalInputDigest,
                             definitions: protectedDefinitionsState(workspace),
-                            gate: () => ({ allow: true }),
+                            gate: async () => {
+                                const liveDigest = await protectedInputFingerprint(workspace).catch(() => undefined);
+                                if (liveDigest === undefined || liveDigest !== originalInputDigest) {
+                                    return {
+                                        allow: false,
+                                        reason: 'the protected inputs changed after confirmation; retry the call',
+                                        status: 'PENDING',
+                                        code: 'input-changed',
+                                        retryable: true,
+                                    };
+                                }
+                                if (protectedStopped()) {
+                                    return {
+                                        allow: false,
+                                        reason: 'the protected call was stopped before execution',
+                                    };
+                                }
+                                const workerRefusal = protectedWorkerRefusal(label);
+                                if (workerRefusal !== undefined) {
+                                    return {
+                                        allow: false,
+                                        reason: workerRefusal,
+                                        status: 'PENDING',
+                                        code: 'worker-degraded',
+                                        retryable: true,
+                                    };
+                                }
+                                const definitions = definitionsReady(workspace) ?? (await definitionsFor(workspace));
+                                if (protectedExecOperation === 'archive') {
+                                    const archive = command === undefined ? undefined : parseArchiveCommand(command, workspace);
+                                    if (archive?.kind !== 'archive') {
+                                        return {
+                                            allow: false,
+                                            reason: 'the archive command cannot be re-authorized; retry the call',
+                                            status: 'DENY',
+                                        };
+                                    }
+                                    const auth = storedAuth ?? (await ensureAuth());
+                                    const decision = await decideArchiveAuthorization(workspace, archive.change, {
+                                        ...(auth === undefined ? {} : { auth }),
+                                        definitions,
+                                    });
+                                    if (decision.kind === 'deny') {
+                                        return { allow: false, reason: decision.reason, status: 'DENY' };
+                                    }
+                                    const integrationRefusal = await integrationArchiveRefusal(workspace, archive.change, definitions);
+                                    if (integrationRefusal !== undefined) {
+                                        return { allow: false, reason: integrationRefusal, status: 'DENY' };
+                                    }
+                                }
+                                else if (protectedExecOperation === 'goal-completion') {
+                                    const goalRefusal = await goalCompletionGateRefusal(workspace, protectedSessionId, protectedTurn, exec, definitions);
+                                    if (goalRefusal !== undefined) {
+                                        return { allow: false, reason: goalRefusal, status: 'DENY' };
+                                    }
+                                }
+                                else {
+                                    return {
+                                        allow: false,
+                                        reason: 'the protected operation cannot be re-authorized; retry the call',
+                                        status: 'DENY',
+                                    };
+                                }
+                                return { allow: true };
+                            },
                             recovery: async () => {
                                 await loadDefinitions(workspace);
                             },
                         });
                         if (!rebound.ok) {
+                            if (rebound.status === 'PENDING') {
+                                rememberOwnPendingRefusal(protectedSessionId, exec.callId, `${rebound.status} ${rebound.code}: ${rebound.reason}`);
+                            }
                             return managedMergeFailure(`the ${label} is refused: ${rebound.status} ${rebound.code}: ${rebound.reason}`);
+                        }
+                        if (rebound.prepared.binding.inputDigest !== originalInputDigest) {
+                            await protectedActions
+                                .abandonPrepared(rebound.prepared, 'the protected inputs changed after confirmation')
+                                .catch(() => undefined);
+                            rememberOwnPendingRefusal(protectedSessionId, exec.callId, 'PENDING input-changed: the protected inputs changed after confirmation; retry the call');
+                            return managedMergeFailure(`the ${label} is refused: PENDING input-changed: the protected inputs changed after confirmation; retry the call`);
                         }
                         activePrepared = rebound.prepared;
                     }
@@ -13534,9 +13986,20 @@ export function apply(ctx, config = {}, observers) {
                         if (protectedStopped()) {
                             throw new Error('the call was stopped before execution');
                         }
+                        // A new owner observation can arrive after authorization; check
+                        // the durable/read-only intake under the lease lock immediately
+                        // before the side effect.
+                        const liveIntake = ownerIntakeCheck(workspace, protectedSessionId, label);
+                        if (liveIntake !== undefined) {
+                            rememberOwnPendingRefusal(protectedSessionId, exec.callId, liveIntake);
+                            return managedMergeFailure(liveIntake);
+                        }
                         return next();
                     });
                     if (!outcome.ok) {
+                        if (outcome.status === 'PENDING') {
+                            rememberOwnPendingRefusal(protectedSessionId, exec.callId, `${outcome.status} ${outcome.code}: ${outcome.reason}`);
+                        }
                         return managedMergeFailure(`the ${label} is refused: ${outcome.status} ${outcome.code}${outcome.retryable ? ' (retryable)' : ''}: ${outcome.reason}`);
                     }
                     return outcome.value;
@@ -13576,6 +14039,7 @@ export function apply(ctx, config = {}, observers) {
                         }
                     });
                 }
+                rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows: the managed merge decision is being prepared; retry the call');
                 return Promise.resolve(managedMergeFailure('workflows: the managed merge decision is being prepared; retry the call'));
             }
             preparedManagedMerges.delete(key);
@@ -13640,6 +14104,7 @@ export function apply(ctx, config = {}, observers) {
             const proof = changeLeadProofs.get(proofKey);
             if (proof === undefined) {
                 prepareChangeLeadProof(workspace, sessionId, generation, proofKey);
+                rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows: the Change Lead write guard is being prepared; retry the call');
                 return Promise.resolve(managedMergeFailure('workflows: the Change Lead write guard is being prepared; retry the call'));
             }
             changeLeadProofs.delete(proofKey);
@@ -13942,7 +14407,7 @@ export function apply(ctx, config = {}, observers) {
             }
         });
     };
-    const rememberPendingLaneStart = (session, callId, target, root, store) => {
+    const rememberPendingLaneStart = (session, callId, target, root, store, operationKey) => {
         // Read the current queue at insertion time: concurrent starts on
         // different roots must not overwrite each other.
         const current = pendingLaneStarts.get(session) ?? [];
@@ -13953,6 +14418,7 @@ export function apply(ctx, config = {}, observers) {
                 callId,
                 ...(root === undefined ? {} : { root }),
                 ...(store === undefined ? {} : { store }),
+                ...(operationKey === undefined ? {} : { operationKey }),
             },
         ]);
     };
@@ -14037,7 +14503,7 @@ export function apply(ctx, config = {}, observers) {
                                         };
                                     }
                                     else {
-                                        rememberPendingLaneStart(session, callId, target, checked.root, reserved.store);
+                                        rememberPendingLaneStart(session, callId, target, checked.root, reserved.store, key);
                                         outcome = {
                                             identityKey,
                                             kind: 'continue',
@@ -14099,11 +14565,11 @@ export function apply(ctx, config = {}, observers) {
                 const retryTargetReal = await canonicalLanePath(resolve(effectiveCwd, cwd));
                 if (pluginDisposed || sessionGeneration(session) !== requestedGeneration)
                     return;
+                const pending = (pendingLaneStarts.get(session) ?? []).find((entry) => entry.callId === callId || entry.operationKey === key);
                 if (retryEffectiveReal !== undefined &&
                     retryEffectiveReal === prepared.effectiveCwdReal &&
                     retryTargetReal !== undefined &&
                     retryTargetReal === prepared.verifiedRoot) {
-                    const pending = (pendingLaneStarts.get(session) ?? []).find((entry) => entry.callId === callId);
                     if (pending !== undefined &&
                         pending.root === prepared.verifiedRoot &&
                         pending.store === prepared.verifiedStore &&
@@ -14117,8 +14583,10 @@ export function apply(ctx, config = {}, observers) {
                         return;
                     }
                 }
-                forgetPendingLaneStart(session, callId);
-                prepareWorkerLaneRoot(workspace, session, requestedGeneration, key, target, callId, effectiveCwd, cwd, identityKey);
+                workerLaneGuards.delete(key);
+                const reservationCallId = pending?.callId ?? callId;
+                forgetPendingLaneStart(session, reservationCallId);
+                prepareWorkerLaneRoot(workspace, session, requestedGeneration, key, target, reservationCallId, effectiveCwd, cwd, identityKey);
             }
             finally {
                 workerLaneGuardRevalidating.delete(key);
@@ -14165,6 +14633,7 @@ export function apply(ctx, config = {}, observers) {
                     return await next();
                 }
                 prepareSendMessageLaneGuard(exec, agent, activeWorkspace, sessionId, generation, key);
+                rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows state is being prepared; retry the call');
                 return {
                     kind: 'deny',
                     reason: 'workflows state is being prepared; retry the call',
@@ -14193,79 +14662,93 @@ export function apply(ctx, config = {}, observers) {
             const checkpointRoot = agent.session.header.cwd ?? workspace;
             const callId = String(exec.callId);
             const generation = sessionGeneration(session);
-            const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${callId}`;
             const identity = laneArgsIdentity(exec, sessionTurn, checkpointRoot);
+            const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${identity}`;
             const preparedTarget = workerLaneStartTargets.get(key);
             if (preparedTarget === undefined || preparedTarget.identity !== identity) {
                 if (preparedTarget !== undefined)
                     workerLaneStartTargets.delete(key);
                 prepareWorkerLaneTarget(workspace, session, sessionTurn, exec.arguments, checkpointRoot, generation, key, identity, callId, effectiveCwd);
+                rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
                 return {
                     kind: 'deny',
                     reason: 'workflows state is being prepared; retry the call',
                 };
             }
-            workerLaneStartTargets.delete(key);
             if (preparedTarget.denyReason !== undefined) {
+                workerLaneStartTargets.delete(key);
                 return { kind: 'deny', reason: preparedTarget.denyReason };
             }
             const target = preparedTarget.target;
-            if (target === undefined)
+            if (target === undefined) {
+                workerLaneStartTargets.delete(key);
                 return await next();
+            }
             if (target.mode !== 'write') {
-                rememberPendingLaneStart(session, callId, target);
+                workerLaneStartTargets.delete(key);
+                rememberPendingLaneStart(session, callId, target, undefined, undefined, key);
                 return await next();
             }
             if (target.cwd === undefined) {
+                workerLaneStartTargets.delete(key);
                 return {
                     kind: 'deny',
                     reason: `lane root guard: lane "${target.laneKey}" runs in write mode and needs a cwd that resolves to its own sibling checkout; the lead root stays reserved for read lanes. Nothing was started.`,
                 };
             }
             const identityKey = workerLaneGuardIdentityKey(effectiveCwd, target.cwd, target);
+            const pendingForCall = pendingLaneStartFor(session, callId, key);
             const prepared = workerLaneGuards.get(key);
-            if (prepared !== undefined) {
-                workerLaneGuards.delete(key);
-                if (prepared.identityKey === identityKey) {
-                    if (prepared.kind === 'deny') {
-                        return {
-                            kind: 'deny',
-                            reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
-                        };
-                    }
-                    if (prepared.revalidated === true) {
-                        const pending = (pendingLaneStarts.get(session) ?? []).find((entry) => entry.callId === callId);
-                        if (pending !== undefined &&
-                            pending.root === prepared.verifiedRoot &&
-                            pending.store === prepared.verifiedStore &&
-                            pending.laneKey === target.laneKey &&
-                            pending.fingerprint === target.fingerprint &&
-                            pending.mode === target.mode &&
-                            pending.change === target.change &&
-                            pending.planTag === target.planTag &&
-                            pending.cwd === target.cwd) {
-                            return await next();
-                        }
-                    }
-                    else if (prepared.verifiedRoot !== undefined &&
-                        prepared.effectiveCwdReal !== undefined) {
-                        // Re-resolve the canonical paths in the background at retry: a
-                        // junction/symlink retarget leaves the argument string unchanged
-                        // while the actual checkout moves, so only the canonical root
-                        // may authorize launch.
-                        revalidateWorkerLaneGuard(workspace, session, generation, key, target, callId, effectiveCwd, target.cwd, identityKey, prepared);
-                        return {
-                            kind: 'deny',
-                            reason: 'workflows state is being prepared; retry the call',
-                        };
+            if (prepared !== undefined && prepared.identityKey === identityKey) {
+                if (prepared.kind === 'deny') {
+                    workerLaneStartTargets.delete(key);
+                    workerLaneGuards.delete(key);
+                    return {
+                        kind: 'deny',
+                        reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
+                    };
+                }
+                if (prepared.revalidated === true) {
+                    const pending = pendingForCall ?? pendingLaneStartFor(session, callId, key);
+                    if (pending !== undefined &&
+                        pending.root === prepared.verifiedRoot &&
+                        pending.store === prepared.verifiedStore &&
+                        pending.laneKey === target.laneKey &&
+                        pending.fingerprint === target.fingerprint &&
+                        pending.mode === target.mode &&
+                        pending.change === target.change &&
+                        pending.planTag === target.planTag &&
+                        pending.cwd === target.cwd) {
+                        workerLaneStartTargets.delete(key);
+                        workerLaneGuards.delete(key);
+                        return await next();
                     }
                 }
+                else if (prepared.verifiedRoot !== undefined &&
+                    prepared.effectiveCwdReal !== undefined) {
+                    // Re-resolve the canonical paths in the background at retry: a
+                    // junction/symlink retarget leaves the argument string unchanged
+                    // while the actual checkout moves, so only the canonical root
+                    // may authorize launch. Keep the prepared guard while the recheck
+                    // runs so another retry never re-reserves the occupied root.
+                    revalidateWorkerLaneGuard(workspace, session, generation, key, target, callId, effectiveCwd, target.cwd, identityKey, prepared);
+                    rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
+                    return {
+                        kind: 'deny',
+                        reason: 'workflows state is being prepared; retry the call',
+                    };
+                }
+            }
+            if (prepared !== undefined) {
                 // The prepared allow is bound to a verified root and exact destination:
                 // a replay with another cwd/lane identity or a retargeted canonical root
                 // is discarded, never allowed; a missing verified root fails closed too.
-                forgetPendingLaneStart(session, callId);
+                workerLaneGuards.delete(key);
+                forgetPendingLaneStart(session, pendingForCall?.reservationCallId ?? callId);
             }
-            prepareWorkerLaneRoot(workspace, session, generation, key, target, callId, effectiveCwd, target.cwd, identityKey);
+            const reservationCallId = pendingForCall?.reservationCallId ?? pendingForCall?.callId ?? callId;
+            prepareWorkerLaneRoot(workspace, session, generation, key, target, reservationCallId, effectiveCwd, target.cwd, identityKey);
+            rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
             return {
                 kind: 'deny',
                 reason: 'workflows state is being prepared; retry the call',
@@ -16678,7 +17161,14 @@ export function apply(ctx, config = {}, observers) {
                         base: input.base,
                         ownerSessionId,
                         ...(input.batchId === undefined ? {} : { batchId: input.batchId }),
+                        ...(entrySignal === undefined ? {} : { signal: entrySignal }),
                         authorize: async (request) => {
+                            if (request.signal?.aborted === true || entryStopped()) {
+                                return {
+                                    ok: false,
+                                    reason: 'the integration merge was stopped; no merge was executed',
+                                };
+                            }
                             const workerRefusal = protectedWorkerRefusal('integration merge');
                             if (workerRefusal !== undefined) {
                                 return { ok: false, reason: workerRefusal };
@@ -16687,7 +17177,11 @@ export function apply(ctx, config = {}, observers) {
                             if (liveOwnerIntake !== undefined) {
                                 return { ok: false, reason: liveOwnerIntake.reason };
                             }
-                            return await gate.authorize(request);
+                            const signal = request.signal ?? entrySignal;
+                            return await gate.authorize({
+                                ...request,
+                                ...(signal === undefined ? {} : { signal }),
+                            });
                         },
                     });
                 },
@@ -17530,6 +18024,9 @@ export function apply(ctx, config = {}, observers) {
                                             stoppedTurnKeys.has(`${sessionIdAtEntry}\u0000${String(entryTurn)}`))) {
                                         throw new Error('the workflow mutation was stopped before execution');
                                     }
+                                    const liveIntake = ownerIntakeCheck(workspace, sessionIdAtEntry, 'workflows mutation');
+                                    if (liveIntake !== undefined)
+                                        throw new Error(liveIntake);
                                     return await executeWorkflowsTool(args, host, requestedAt);
                                 },
                             });

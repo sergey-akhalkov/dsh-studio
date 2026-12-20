@@ -32,6 +32,10 @@ export interface ProtectedActionGate {
     readonly generation?: number;
     readonly scopeId?: string;
     readonly operationFingerprint: string;
+    /** Extra worktrees whose input digests must be bound and revalidated together. */
+    readonly auxiliaryWorkspaces?: readonly string[];
+    /** When set, prepare refuses PENDING if the freshly observed input digest differs. */
+    readonly expectedInputDigest?: string;
     readonly definitions?: DefinitionsState;
     readonly unresolved?: boolean;
     readonly canDefer?: boolean;
@@ -50,6 +54,7 @@ export type ProtectedActionRunRequest<T> = ProtectedActionGate & {
 };
 export interface PreparedProtectedAction {
     readonly workspace: string;
+    readonly contextKey: string;
     readonly authorizationId: string;
     readonly binding: ProtectedBinding;
     readonly authority: ProtectedAuthority;
@@ -66,7 +71,7 @@ export type ProtectedActionOutcome<T> = {
     readonly value: T;
 } | ProtectedHostRefusal;
 export interface ProtectedActionCoordinatorOptions {
-    readonly observe: (workspace: string) => Promise<ProtectedObservation | undefined>;
+    readonly observe: (workspace: string, auxiliaryWorkspaces?: readonly string[]) => Promise<ProtectedObservation | undefined>;
     readonly storeRevision: (workspace: string) => string | Promise<string>;
     readonly auth: () => Promise<ProtectedHostAuth | undefined>;
     readonly workerHealth?: () => 'ready' | 'degraded';
@@ -87,6 +92,7 @@ export interface ProtectedActionCoordinatorOptions {
 export declare class ProtectedActionCoordinator {
     private readonly options;
     private readonly contexts;
+    private readonly managers;
     private readonly ownerId;
     private readonly now;
     private disposed;
@@ -99,6 +105,7 @@ export declare class ProtectedActionCoordinator {
     abandonPrepared(prepared: PreparedProtectedAction, reason?: string): Promise<void>;
     private evaluateGate;
     private prepareAllowed;
+    private managerFor;
     private contextFor;
     private observeSafe;
     private workerReady;

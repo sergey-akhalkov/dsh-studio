@@ -40,9 +40,18 @@ export class OwnerIntakeRetry {
     maxEntries;
     entries = new Map();
     settled = new Set();
+    journaled = new Set();
+    mainEventIds = new Set();
+    pendingIncoming = new Map();
+    reservations = new Map();
+    deferredIncoming = new Map();
     loadInFlight;
     loadRetryTimer;
     loadRetryAttempt = 0;
+    incomingPollTimer;
+    incomingRefresh;
+    incomingRetryTimer;
+    incomingRetryAttempt = 0;
     loaded = false;
     unavailable = false;
     overflowBlocked = false;
@@ -88,15 +97,26 @@ export class OwnerIntakeRetry {
         return this.beginLoad();
     }
     /** Registers one owner observation; duplicate ids never reset attempts or reapply settled work. */
-    async submit(observation) {
+    submit(observation) {
         if (!isValidObservation(observation)) {
-            return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false });
+            return Promise.resolve(Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false }));
         }
-        const { eventId, scopeId } = observation;
+        if (this.unavailable || this.disposed) {
+            return Promise.resolve(Object.freeze({ ok: false, reason: 'owner_intake_unavailable', retryable: true }));
+        }
+        if (this.loaded)
+            return this.admitObservation(observation);
+        return this.submitAfterLoad(observation);
+    }
+    async submitAfterLoad(observation) {
         await this.start();
         if (this.unavailable || this.disposed) {
             return Object.freeze({ ok: false, reason: 'owner_intake_unavailable', retryable: true });
         }
+        return this.admitObservation(observation);
+    }
+    async admitObservation(observation) {
+        const { eventId, scopeId } = observation;
         const existing = this.entries.get(eventId);
         if (existing !== undefined) {
             if (!entryBlocksScope(existing, scopeId)) {
@@ -114,13 +134,33 @@ export class OwnerIntakeRetry {
                 ok: true,
                 duplicate: true,
                 status: existing.status,
-                durable: existing.durable,
+                durable: existing.durable || this.journaled.has(eventId),
             });
         }
         if (this.settled.has(eventId)) {
             return Object.freeze({ ok: true, duplicate: true, status: 'applied', durable: true });
         }
-        if (this.entries.size >= this.maxEntries) {
+        const deferredScope = this.deferredIncoming.get(eventId);
+        if (deferredScope !== undefined) {
+            if (deferredScope !== scopeId) {
+                return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false });
+            }
+            return Object.freeze({
+                ok: true,
+                duplicate: true,
+                status: 'pending',
+                durable: this.journaled.has(eventId),
+            });
+        }
+        const inFlight = this.reservations.get(eventId);
+        if (inFlight !== undefined) {
+            await inFlight.promise;
+            if (this.unavailable || this.disposed) {
+                return Object.freeze({ ok: false, reason: 'owner_intake_unavailable', retryable: true });
+            }
+            return this.submit(observation);
+        }
+        if (this.entries.size + this.reservations.size >= this.maxEntries) {
             // Unknown poison ids fail closed globally until this event is accepted and settles.
             // Publish the prohibition synchronously before the returned promise settles:
             // protected gates gate on this field and must never see a stale allow.
@@ -128,44 +168,142 @@ export class OwnerIntakeRetry {
             this.projections.poisonEvent(this.workspaceId, eventId);
             return Object.freeze({ ok: false, reason: 'retry_queue_full', retryable: true });
         }
-        const now = this.now();
-        const entry = {
-            eventId,
-            scopeId,
-            status: 'pending',
-            attempts: 0,
-            nextAttemptAt: now,
-            durable: this.storage === undefined,
-            revision: 1,
-        };
-        this.entries.set(eventId, entry);
-        this.projections.poisonEvent(this.workspaceId, eventId);
-        if (this.storage !== undefined && this.loaded) {
-            try {
-                await this.persist();
-            }
-            catch {
-                // Persistence retry is already scheduled; the receipt reports the actual durable flag.
-            }
-        }
-        if (!this.disposed && entry.durable)
-            this.armTimer();
-        return Object.freeze({
-            ok: true,
-            duplicate: false,
-            status: entry.status,
-            durable: entry.durable,
+        let resolveReservation;
+        const reservationPromise = new Promise((resolve) => {
+            resolveReservation = resolve;
         });
+        let held = true;
+        const releaseReservation = () => {
+            if (!held)
+                return;
+            held = false;
+            this.reservations.delete(eventId);
+            resolveReservation?.();
+        };
+        this.reservations.set(eventId, {
+            scopeId,
+            promise: reservationPromise,
+            release: releaseReservation,
+        });
+        this.projections.poisonEvent(this.workspaceId, eventId);
+        try {
+            if (this.storage?.enqueueIncoming !== undefined && !this.journaled.has(eventId)) {
+                const payload = this.storage.payloadOf?.(eventId);
+                try {
+                    await this.storage.enqueueIncoming(observation, payload);
+                    this.journaled.add(eventId);
+                    this.pendingIncoming.delete(eventId);
+                }
+                catch (error) {
+                    if (isIncomingFullError(error)) {
+                        this.overflowBlocked = true;
+                        this.projections.poisonEvent(this.workspaceId, eventId);
+                        return Object.freeze({ ok: false, reason: 'retry_queue_full', retryable: true });
+                    }
+                    if (isIncomingConflictError(error) || error instanceof TypeError) {
+                        if (error instanceof TypeError) {
+                            this.projections.resolvePoisonEvent(this.workspaceId, eventId);
+                        }
+                        return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false });
+                    }
+                    if (isRetryableStorageError(error)) {
+                        this.pendingIncoming.set(eventId, { observation, payload });
+                        this.scheduleIncomingRetry();
+                    }
+                    else {
+                        this.markUnavailable();
+                        return Object.freeze({ ok: false, reason: 'owner_intake_unavailable', retryable: true });
+                    }
+                }
+            }
+            if (this.unavailable || this.disposed) {
+                return Object.freeze({ ok: false, reason: 'owner_intake_unavailable', retryable: true });
+            }
+            const loadedExisting = this.entries.get(eventId);
+            if (loadedExisting !== undefined) {
+                if (!entryBlocksScope(loadedExisting, scopeId)) {
+                    return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false });
+                }
+                if (!loadedExisting.durable && !this.disposed && this.loaded) {
+                    try {
+                        await this.persist();
+                    }
+                    catch {
+                        // Persistence retry is already scheduled; the receipt reports the actual state.
+                    }
+                }
+                return Object.freeze({
+                    ok: true,
+                    duplicate: true,
+                    status: loadedExisting.status,
+                    durable: loadedExisting.durable || this.journaled.has(eventId),
+                });
+            }
+            if (this.settled.has(eventId)) {
+                return Object.freeze({ ok: true, duplicate: true, status: 'applied', durable: true });
+            }
+            if (this.entries.size + this.reservations.size - 1 >= this.maxEntries) {
+                this.overflowBlocked = true;
+                this.projections.poisonEvent(this.workspaceId, eventId);
+                return Object.freeze({ ok: false, reason: 'retry_queue_full', retryable: true });
+            }
+            releaseReservation();
+            const now = this.now();
+            const entry = {
+                eventId,
+                scopeId,
+                status: 'pending',
+                attempts: 0,
+                nextAttemptAt: now,
+                durable: this.storage === undefined,
+                revision: 1,
+            };
+            this.entries.set(eventId, entry);
+            this.projections.poisonEvent(this.workspaceId, eventId);
+            if (this.storage !== undefined && this.loaded) {
+                try {
+                    await this.persist();
+                }
+                catch {
+                    // Persistence retry is already scheduled; the receipt reports the actual durable flag.
+                }
+            }
+            if (!this.disposed && entry.durable)
+                this.armTimer();
+            return Object.freeze({
+                ok: true,
+                duplicate: false,
+                status: entry.status,
+                durable: entry.durable || this.journaled.has(eventId),
+            });
+        }
+        finally {
+            releaseReservation();
+        }
+    }
+    /** Remembers an owner input and durably journals it before queue admission. */
+    async rememberAndSubmit(observation, payload) {
+        if (!isValidObservation(observation)) {
+            return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false });
+        }
+        this.storage?.remember?.(observation.eventId, payload);
+        return this.submit(observation);
     }
     /**
      * Fail-closed projection gate for protected operations (archive, merge, update_goal, close).
      * Pending/unresolved entries refuse only their own scope; unknown/overflow poisoning refuses all.
      */
     checkProtected(scopeId) {
-        if (!this.loaded || this.unavailable)
+        if (this.unavailable)
             return blocked('owner_intake_unavailable', [], true);
         if (!isBoundedText(scopeId))
             return blocked('owner_intake_unavailable', [], false);
+        if (!this.loaded) {
+            const reserved = this.pendingScopeEventIds(scopeId);
+            return reserved.length === 0
+                ? blocked('owner_intake_unavailable', [], true)
+                : blocked('owner_intake_pending', reserved, true);
+        }
         // Snapshot limits are resolved internally; only the poisoned event list is needed here.
         const snapshot = this.projections.snapshot(this.workspaceId, {
             decisions: 1,
@@ -180,8 +318,11 @@ export class OwnerIntakeRetry {
         const matched = [];
         for (const eventId of snapshot.poisonedEventIds) {
             const entry = this.entries.get(eventId);
-            if (entry === undefined)
+            if (entry === undefined) {
+                if (this.reservations.has(eventId) || this.deferredIncoming.has(eventId))
+                    continue;
                 return blocked('owner_intake_unavailable', [eventId], true);
+            }
             if (!entryBlocksScope(entry, scopeId) || matched.includes(eventId))
                 continue;
             matched.push(eventId);
@@ -193,10 +334,26 @@ export class OwnerIntakeRetry {
                 matched.push(entry.eventId);
             }
         }
+        for (const eventId of this.pendingScopeEventIds(scopeId)) {
+            if (!matched.includes(eventId))
+                matched.push(eventId);
+        }
         if (matched.length === 0)
             return Object.freeze({ allowed: true });
         const unresolved = matched.some((eventId) => this.entries.get(eventId)?.status === 'unresolved');
         return blocked(unresolved ? 'owner_intake_unresolved' : 'owner_intake_pending', matched, !unresolved);
+    }
+    pendingScopeEventIds(scopeId) {
+        const ids = [];
+        for (const [eventId, reservation] of this.reservations) {
+            if (reservation.scopeId === scopeId)
+                ids.push(eventId);
+        }
+        for (const [eventId, deferredScope] of this.deferredIncoming) {
+            if (deferredScope === scopeId && !ids.includes(eventId))
+                ids.push(eventId);
+        }
+        return ids;
     }
     records() {
         return Object.freeze([...this.entries.values()].map((entry) => this.publicRecord(entry)));
@@ -230,9 +387,19 @@ export class OwnerIntakeRetry {
             this.timers.clearTimeout(this.loadRetryTimer);
             this.loadRetryTimer = undefined;
         }
+        if (this.incomingPollTimer !== undefined) {
+            this.timers.clearTimeout(this.incomingPollTimer);
+            this.incomingPollTimer = undefined;
+        }
+        if (this.incomingRetryTimer !== undefined) {
+            this.timers.clearTimeout(this.incomingRetryTimer);
+            this.incomingRetryTimer = undefined;
+        }
         if (this.persistDirty)
             await this.persist().catch(() => undefined);
         await this.persistChain;
+        if (this.incomingRefresh !== undefined)
+            await this.incomingRefresh.catch(() => undefined);
         try {
             await this.storage?.release?.();
         }
@@ -281,6 +448,23 @@ export class OwnerIntakeRetry {
             this.markUnavailable();
             return;
         }
+        this.mainEventIds.clear();
+        const diskRecordIds = new Set();
+        for (const record of records) {
+            if (record.status === 'unresolved' && record.lastError === UNSUPPORTED_OWNER_TEXT_MESSAGE) {
+                continue;
+            }
+            diskRecordIds.add(record.eventId);
+        }
+        const localOnly = [...this.entries.values()].filter((entry) => !diskRecordIds.has(entry.eventId));
+        const localSlots = Math.max(0, this.maxEntries - diskRecordIds.size);
+        for (let index = localSlots; index < localOnly.length; index += 1) {
+            const evicted = localOnly[index];
+            if (evicted === undefined)
+                continue;
+            this.entries.delete(evicted.eventId);
+            this.deferEvictedEntry(evicted);
+        }
         let droppedLegacy = false;
         for (const record of records) {
             if (record.status === 'unresolved' && record.lastError === UNSUPPORTED_OWNER_TEXT_MESSAGE) {
@@ -292,6 +476,7 @@ export class OwnerIntakeRetry {
                 this.markSettled(record.eventId);
                 continue;
             }
+            this.mainEventIds.add(record.eventId);
             const local = this.entries.get(record.eventId);
             this.entries.set(record.eventId, local === undefined
                 ? {
@@ -310,6 +495,33 @@ export class OwnerIntakeRetry {
                 : mergeLoadedDuplicate(local, record));
             this.projections.poisonEvent(this.workspaceId, record.eventId);
         }
+        let incomingEntries = [];
+        let incomingChanged = false;
+        if (storage.pendingIncoming !== undefined) {
+            try {
+                incomingEntries = await storage.pendingIncoming();
+            }
+            catch (error) {
+                if (this.disposed)
+                    return;
+                if (isRetryableStorageError(error)) {
+                    this.scheduleLoadRetry();
+                    return;
+                }
+                this.markUnavailable();
+                return;
+            }
+            if (this.disposed || this.unavailable)
+                return;
+            for (const incoming of incomingEntries) {
+                if (this.ingestIncoming(incoming))
+                    incomingChanged = true;
+            }
+        }
+        if (this.entries.size > this.maxEntries) {
+            this.markUnavailable();
+            return;
+        }
         this.loaded = true;
         this.overflowBlocked = false;
         this.loadRetryAttempt = 0;
@@ -318,7 +530,7 @@ export class OwnerIntakeRetry {
             this.loadRetryTimer = undefined;
         }
         const queuedLocally = [...this.entries.values()].some((entry) => !entry.durable);
-        if (droppedLegacy || queuedLocally) {
+        if (droppedLegacy || queuedLocally || incomingChanged) {
             try {
                 await this.persist();
             }
@@ -329,6 +541,204 @@ export class OwnerIntakeRetry {
         if (this.disposed)
             return;
         this.armTimer();
+        this.armIncomingPoll();
+    }
+    ingestIncoming(incoming) {
+        if (this.disposed || this.unavailable)
+            return false;
+        if (!isBoundedText(incoming.eventId) || !isBoundedText(incoming.scopeId)) {
+            this.markUnavailable();
+            return false;
+        }
+        this.journaled.add(incoming.eventId);
+        const existing = this.entries.get(incoming.eventId);
+        if (existing !== undefined) {
+            this.deferredIncoming.delete(incoming.eventId);
+            const mainDurable = this.mainEventIds.has(incoming.eventId);
+            const merged = mergeIncomingDuplicate(existing, incoming);
+            this.entries.set(incoming.eventId, merged);
+            if (!mainDurable)
+                this.rememberIncomingPayload(incoming);
+            this.projections.poisonEvent(this.workspaceId, incoming.eventId);
+            return true;
+        }
+        if (this.settled.has(incoming.eventId)) {
+            this.deferredIncoming.delete(incoming.eventId);
+            return true;
+        }
+        if (this.entries.size >= this.maxEntries) {
+            this.deferredIncoming.set(incoming.eventId, incoming.scopeId);
+            this.projections.poisonEvent(this.workspaceId, incoming.eventId);
+            return false;
+        }
+        this.deferredIncoming.delete(incoming.eventId);
+        this.rememberIncomingPayload(incoming);
+        this.entries.set(incoming.eventId, {
+            eventId: incoming.eventId,
+            scopeId: incoming.scopeId,
+            status: 'pending',
+            attempts: 0,
+            nextAttemptAt: this.now(),
+            durable: false,
+            revision: 1,
+        });
+        this.projections.poisonEvent(this.workspaceId, incoming.eventId);
+        return true;
+    }
+    deferEvictedEntry(entry) {
+        this.deferredIncoming.set(entry.eventId, entry.scopeId);
+        this.projections.poisonEvent(this.workspaceId, entry.eventId);
+        if (this.journaled.has(entry.eventId) || this.pendingIncoming.has(entry.eventId))
+            return;
+        if (this.storage?.enqueueIncoming === undefined)
+            return;
+        this.pendingIncoming.set(entry.eventId, {
+            observation: { eventId: entry.eventId, scopeId: entry.scopeId },
+            payload: this.storage.payloadOf?.(entry.eventId),
+        });
+        this.scheduleIncomingRetry();
+    }
+    rememberIncomingPayload(incoming) {
+        if (!isRecord(incoming.payload))
+            return;
+        if (this.storage?.remember === undefined)
+            return;
+        if (this.storage.payloadOf?.(incoming.eventId) !== undefined)
+            return;
+        this.storage.remember(incoming.eventId, incoming.payload);
+    }
+    armIncomingPoll() {
+        if (this.disposed ||
+            this.unavailable ||
+            !this.loaded ||
+            this.storage?.pendingIncoming === undefined) {
+            return;
+        }
+        if (this.incomingPollTimer !== undefined)
+            return;
+        this.incomingPollTimer = this.timers.setTimeout(() => {
+            this.incomingPollTimer = undefined;
+            if (this.disposed || this.unavailable || !this.loaded)
+                return;
+            void this.refreshIncoming()
+                .catch(() => undefined)
+                .finally(() => {
+                if (!this.disposed)
+                    this.armIncomingPoll();
+            });
+        }, this.baseDelayMs);
+    }
+    refreshIncoming() {
+        if (this.disposed ||
+            this.unavailable ||
+            !this.loaded ||
+            this.storage?.pendingIncoming === undefined) {
+            return Promise.resolve();
+        }
+        if (this.incomingRefresh !== undefined)
+            return this.incomingRefresh;
+        const run = this.refreshIncomingLocked();
+        this.incomingRefresh = run;
+        const clear = () => {
+            if (this.incomingRefresh === run)
+                this.incomingRefresh = undefined;
+        };
+        void run.then(clear, clear);
+        return run;
+    }
+    async refreshIncomingLocked() {
+        const storage = this.storage;
+        if (storage?.pendingIncoming === undefined)
+            return;
+        let incoming;
+        try {
+            incoming = await storage.pendingIncoming();
+        }
+        catch (error) {
+            if (this.disposed)
+                return;
+            if (isRetryableStorageError(error))
+                return;
+            this.markUnavailable();
+            return;
+        }
+        if (this.disposed || this.unavailable || incoming.length === 0)
+            return;
+        let changed = false;
+        for (const entry of incoming) {
+            if (this.ingestIncoming(entry))
+                changed = true;
+        }
+        if (this.disposed || this.unavailable || !changed)
+            return;
+        try {
+            await this.persist();
+        }
+        catch {
+            // Persistence retry retains the outbox entries and local queue state.
+        }
+    }
+    scheduleIncomingRetry() {
+        if (this.disposed ||
+            this.unavailable ||
+            this.storage?.enqueueIncoming === undefined ||
+            this.incomingRetryTimer !== undefined) {
+            return;
+        }
+        this.incomingRetryAttempt += 1;
+        const delay = this.delayFor(this.incomingRetryAttempt);
+        this.incomingRetryTimer = this.timers.setTimeout(() => {
+            this.incomingRetryTimer = undefined;
+            if (this.disposed || this.unavailable)
+                return;
+            void this.flushPendingIncoming().catch(() => undefined);
+        }, delay);
+    }
+    async flushPendingIncoming() {
+        const enqueue = this.storage?.enqueueIncoming;
+        if (enqueue === undefined || this.storage === undefined || this.disposed || this.unavailable) {
+            return;
+        }
+        let changed = false;
+        for (const [eventId, item] of [...this.pendingIncoming]) {
+            try {
+                await enqueue.call(this.storage, item.observation, item.payload);
+                this.pendingIncoming.delete(eventId);
+                this.journaled.add(eventId);
+                changed = true;
+            }
+            catch (error) {
+                if (isIncomingFullError(error)) {
+                    this.pendingIncoming.delete(eventId);
+                    this.overflowBlocked = true;
+                    this.projections.poisonEvent(this.workspaceId, eventId);
+                    continue;
+                }
+                if (isIncomingConflictError(error)) {
+                    this.pendingIncoming.delete(eventId);
+                    continue;
+                }
+                if (isRetryableStorageError(error)) {
+                    this.scheduleIncomingRetry();
+                    break;
+                }
+                this.markUnavailable();
+                return;
+            }
+        }
+        if (this.pendingIncoming.size === 0)
+            this.incomingRetryAttempt = 0;
+        if (changed && this.loaded && !this.disposed) {
+            try {
+                await this.persist();
+            }
+            catch {
+                // Persistence retry covers both main state and outbox acknowledgement.
+            }
+            if (this.deferredIncoming.size > 0) {
+                void this.refreshIncoming().catch(() => undefined);
+            }
+        }
     }
     scheduleLoadRetry() {
         if (this.disposed || this.unavailable || this.loaded || this.loadRetryTimer !== undefined)
@@ -440,6 +850,9 @@ export class OwnerIntakeRetry {
         }
         this.armTimer();
         void this.persist().catch(() => undefined);
+        if (this.deferredIncoming.size > 0) {
+            void this.refreshIncoming().catch(() => undefined);
+        }
     }
     forgetPayload(eventId) {
         this.storage?.forget?.(eventId);
@@ -506,6 +919,10 @@ export class OwnerIntakeRetry {
                 return;
             this.persistDirty = false;
             const snapshot = this.storedSnapshot();
+            if (snapshot.records.length > this.maxEntries) {
+                this.markUnavailable();
+                throw new Error('owner-intake queue state exceeds maxEntries');
+            }
             try {
                 await storage.save(snapshot.records);
                 for (const item of snapshot.captured) {
@@ -514,6 +931,7 @@ export class OwnerIntakeRetry {
                         item.entry.durable = true;
                     }
                 }
+                await this.ackConfirmedIncoming(snapshot.records);
                 this.persistRetryAttempt = 0;
                 if (this.persistRetryTimer !== undefined) {
                     this.timers.clearTimeout(this.persistRetryTimer);
@@ -522,6 +940,10 @@ export class OwnerIntakeRetry {
                 this.armTimer();
             }
             catch (error) {
+                if (isIncomingCorruptionError(error)) {
+                    this.markUnavailable();
+                    throw error;
+                }
                 this.persistDirty = true;
                 this.schedulePersistRetry();
                 throw error;
@@ -530,9 +952,25 @@ export class OwnerIntakeRetry {
         this.persistChain = run.then(() => undefined, () => undefined);
         return run;
     }
-    schedulePersistRetry() {
-        if (this.disposed || this.storage === undefined || this.persistRetryTimer !== undefined)
+    async ackConfirmedIncoming(records) {
+        const ack = this.storage?.ackIncoming;
+        if (ack === undefined || this.storage === undefined || this.journaled.size === 0)
             return;
+        const saved = new Set(records.map((record) => record.eventId));
+        const confirmed = [...this.journaled].filter((eventId) => saved.has(eventId) || this.settled.has(eventId));
+        if (confirmed.length === 0)
+            return;
+        await ack.call(this.storage, confirmed);
+        for (const eventId of confirmed)
+            this.journaled.delete(eventId);
+    }
+    schedulePersistRetry() {
+        if (this.disposed ||
+            this.unavailable ||
+            this.storage === undefined ||
+            this.persistRetryTimer !== undefined) {
+            return;
+        }
         this.persistRetryAttempt += 1;
         const delay = this.delayFor(this.persistRetryAttempt);
         this.persistRetryTimer = this.timers.setTimeout(() => {
@@ -595,6 +1033,56 @@ function sameConflictScopes(scopes, stored) {
             return false;
     }
     return true;
+}
+function mergeIncomingDuplicate(existing, incoming) {
+    if (existing.status === 'applying')
+        return existing;
+    const conflictScopes = new Set(existing.conflictScopes ?? []);
+    const scopeConflict = existing.scopeId !== incoming.scopeId;
+    if (scopeConflict)
+        conflictScopes.add(incoming.scopeId);
+    const scopesChanged = !sameScopeSet(existing.conflictScopes, conflictScopes);
+    let status = existing.status;
+    let lastError = existing.lastError;
+    let changed = scopesChanged;
+    if (scopeConflict && status !== 'unresolved') {
+        status = 'unresolved';
+        lastError = 'owner-intake conflicting duplicate observation scope';
+        changed = true;
+    }
+    if (!changed)
+        return existing;
+    return {
+        eventId: existing.eventId,
+        scopeId: existing.scopeId,
+        status,
+        attempts: existing.attempts,
+        nextAttemptAt: existing.nextAttemptAt,
+        durable: false,
+        revision: existing.revision + 1,
+        ...(lastError === undefined ? {} : { lastError }),
+        ...(conflictScopes.size === 0 ? {} : { conflictScopes }),
+    };
+}
+function sameScopeSet(left, right) {
+    if ((left?.size ?? 0) !== right.size)
+        return false;
+    if (left === undefined)
+        return right.size === 0;
+    for (const scope of right) {
+        if (!left.has(scope))
+            return false;
+    }
+    return true;
+}
+function isIncomingCorruptionError(error) {
+    return isRecord(error) && error.code === 'owner_intake_incoming_corrupt';
+}
+function isIncomingFullError(error) {
+    return isRecord(error) && error.code === 'owner_intake_incoming_full';
+}
+function isIncomingConflictError(error) {
+    return isRecord(error) && error.code === 'owner_intake_incoming_conflict';
 }
 function blocked(reason, eventIds, retryable) {
     return Object.freeze({

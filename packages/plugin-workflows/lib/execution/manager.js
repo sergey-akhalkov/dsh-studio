@@ -5390,6 +5390,7 @@ export class ContinuousExecutionManager {
             dependenciesSatisfied,
             authorize: input.authorize,
             runGit: defaultGit,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
         if (!result.ok) {
             if (result.returnedToLead) {
