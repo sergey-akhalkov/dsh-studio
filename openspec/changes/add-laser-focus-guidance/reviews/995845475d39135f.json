@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-laser-focus-guidance",
+  "scope": "task",
+  "taskId": "995845475d39135f",
+  "digest": "d145706707e2d5d022f5559300860c97226ebe5b997c580a13935ae18ada81a1",
+  "worktreeDigest": "741a5394a4ac9a00693e210ffd6d58c8ccdf199c386fab4b544debdf60d6bad2",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-20T22:15:01.948Z"
+}
