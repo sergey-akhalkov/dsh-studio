@@ -1,0 +1,1707 @@
+/**
+ * DSH session-event replay and startup workspace/due reconciliation.
+ *
+ * Verified DSH surface (stage-1 probe, design D2/D9): `Session.snapshotEvents(fromSeq, toSeqExclusive)`
+ * is deprecated for new code and `SessionStore` exposes no plugin-facing durable replay cursor.
+ * This module therefore never calls DSH: it is a pure, injectable orchestrator over
+ *  - a verified durable journal/outbox reader (`RuntimeJournal` satisfies it structurally),
+ *  - an optional bounded `DshSessionSnapshotReader` adapter, and
+ *  - an optional workspace reconciliation port (due rows, trigger seeds, prompt refresh).
+ *
+ * Fallback when no snapshot reader is injected: the plugin runtime journal/outbox checkpoints are
+ * replayed and every registered session scope stays blocked (PENDING) until the workspace/due
+ * reconciliation completes with `complete: true` and its plan is durably applied. Damaged or
+ * tampered journal/checkpoint state stays blocked even after reconciliation and is never rewritten.
+ *
+ * Exactly-once contract for integration: projected event ids must be deterministic for a given DSH
+ * session event, the sink must durably persist before returning `persisted`, and the same
+ * producer/event identity must be used by live handlers for session-derived events. The module
+ * performs no filesystem or profile writes; checkpoint storage and sinks are injected.
+ */
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_TEXT_LENGTH, RUNTIME_CONTRACT_VERSION, validateWorkflowEvent, } from './contracts.js';
+import { eventArea, WORKFLOW_EVENT_KINDS } from './event-intake.js';
+import { JournalCorruptionError } from './journal.js';
+export const DSH_REPLAY_VERSION = 1;
+export const DEFAULT_REPLAY_MAX_EVENTS_PER_READ = 128;
+export const DEFAULT_REPLAY_MAX_READS_PER_SESSION = 16;
+export const DEFAULT_REPLAY_MAX_SCOPES = 4096;
+export const DEFAULT_REPLAY_MAX_DUE_ROWS = 4096;
+export const DEFAULT_REPLAY_MAX_TRIGGER_SEEDS = 4096;
+export const DEFAULT_REPLAY_MAX_OUTBOX_ITEMS = 4096;
+const MAX_DRAFTS_PER_SESSION_EVENT = 32;
+const MAX_FINGERPRINT_LENGTH = 1024;
+const MAX_ERROR_LENGTH = 512;
+const CHECKPOINT_DOMAIN = 'workflows/runtime/dsh-replay/v1/checkpoint';
+const HEX_SIGNATURE = /^[a-f0-9]{64}$/u;
+const WORKFLOW_EVENT_KIND_SET = new Set(WORKFLOW_EVENT_KINDS);
+export function replayScopeId(sessionId) {
+    return `session:${sessionId}`;
+}
+class ReplayIntegrityError extends Error {
+    name = 'ReplayIntegrityError';
+}
+/**
+ * Cold-start coordinator for one workspace. Call `start()` from a background worker job (never a
+ * DSH handler), then consult `checkProtected(scopeId)` from the prepared-decision path.
+ */
+export class DshSessionReplay {
+    workspaceId;
+    journal;
+    project;
+    snapshots;
+    storage;
+    applyEvent;
+    deliverOutbox;
+    reconciliation;
+    checkpointKey;
+    now;
+    maxEventsPerRead;
+    maxReadsPerSession;
+    maxScopes;
+    maxDueRows;
+    maxTriggerSeeds;
+    maxOutboxItems;
+    cursors = new Map();
+    due = new Map();
+    triggers = new Map();
+    promptRefreshedFrontier;
+    promptRefreshedAt;
+    scopeIssues = new Map();
+    globalIssues = [];
+    loaded = false;
+    started = false;
+    dirty = false;
+    lastSaveError;
+    constructor(options) {
+        if (!isBoundedText(options.workspaceId)) {
+            throw new RangeError('workspaceId must be a non-empty bounded string');
+        }
+        if (typeof options.journal !== 'object' ||
+            options.journal === null ||
+            typeof options.journal.records !== 'function' ||
+            typeof options.journal.watermarks !== 'function') {
+            throw new TypeError('journal reader must provide records() and watermarks()');
+        }
+        if (typeof options.project !== 'function') {
+            throw new TypeError('project must be a DSH session event projector function');
+        }
+        if (options.checkpointKey !== undefined &&
+            (!Buffer.isBuffer(options.checkpointKey) || options.checkpointKey.length < 32)) {
+            throw new TypeError('checkpointKey must be a Buffer of at least 32 bytes');
+        }
+        this.workspaceId = options.workspaceId;
+        this.journal = options.journal;
+        this.project = options.project;
+        this.snapshots = options.snapshots;
+        this.storage = options.storage;
+        this.applyEvent = options.applyEvent;
+        this.deliverOutbox = options.deliverOutbox;
+        this.reconciliation = options.reconciliation;
+        this.checkpointKey =
+            options.checkpointKey === undefined ? undefined : Buffer.from(options.checkpointKey);
+        this.now = options.now ?? (() => Date.now());
+        this.maxEventsPerRead = positiveIntegerOption(options.maxEventsPerRead, DEFAULT_REPLAY_MAX_EVENTS_PER_READ, 'maxEventsPerRead');
+        this.maxReadsPerSession = positiveIntegerOption(options.maxReadsPerSession, DEFAULT_REPLAY_MAX_READS_PER_SESSION, 'maxReadsPerSession');
+        this.maxScopes = positiveIntegerOption(options.maxScopes, DEFAULT_REPLAY_MAX_SCOPES, 'maxScopes');
+        this.maxDueRows = positiveIntegerOption(options.maxDueRows, DEFAULT_REPLAY_MAX_DUE_ROWS, 'maxDueRows');
+        this.maxTriggerSeeds = positiveIntegerOption(options.maxTriggerSeeds, DEFAULT_REPLAY_MAX_TRIGGER_SEEDS, 'maxTriggerSeeds');
+        this.maxOutboxItems = positiveIntegerOption(options.maxOutboxItems, DEFAULT_REPLAY_MAX_OUTBOX_ITEMS, 'maxOutboxItems');
+    }
+    /**
+     * Runs one bounded startup pass: validates journal/outbox/checkpoint, replays registered
+     * sessions from their saved cursors, delivers pending outbox items, runs one coalesced
+     * workspace due/trigger/prompt reconciliation, and publishes scope gate decisions.
+     */
+    async start(hints = []) {
+        const startedAt = this.now();
+        this.globalIssues = [];
+        this.scopeIssues = new Map();
+        this.lastSaveError = undefined;
+        if (!this.loaded) {
+            const loadedState = await this.loadState();
+            if (!loadedState.ok) {
+                this.started = true;
+                this.addGlobalIssue({
+                    scopeId: '*',
+                    code: loadedState.code,
+                    reason: loadedState.reason,
+                    retryable: loadedState.retryable,
+                    clearableByReconciliation: false,
+                });
+                return this.baseReport(startedAt, loadedState.retryable ? 'unavailable' : 'failed', 0, {});
+            }
+            this.loaded = true;
+        }
+        this.mergeHints(hints);
+        if (this.cursors.size > this.maxScopes) {
+            this.addGlobalIssue({
+                scopeId: '*',
+                code: 'replay_capacity_exceeded',
+                reason: `replay scopes exceed the ${this.maxScopes} limit`,
+                retryable: false,
+                clearableByReconciliation: false,
+            });
+            this.started = true;
+            return this.baseReport(startedAt, 'ok', 0, {});
+        }
+        let snapshot;
+        try {
+            snapshot = await this.readJournalSnapshot();
+        }
+        catch (error) {
+            const failed = error instanceof ReplayIntegrityError || error instanceof JournalCorruptionError;
+            this.addGlobalIssue({
+                scopeId: '*',
+                code: failed ? 'journal_integrity_failed' : 'journal_unavailable',
+                reason: errorText(error),
+                retryable: !failed,
+                clearableByReconciliation: false,
+            });
+            this.started = true;
+            return this.baseReport(startedAt, failed ? 'failed' : 'unavailable', 0, {});
+        }
+        if (snapshot.outboxOverflow) {
+            this.addGlobalIssue({
+                scopeId: '*',
+                code: 'replay_capacity_exceeded',
+                reason: `pending outbox exceeds the ${this.maxOutboxItems} item limit`,
+                retryable: false,
+                clearableByReconciliation: false,
+            });
+            this.started = true;
+            return this.baseReport(startedAt, 'ok', snapshot.journalPosition, {});
+        }
+        const live = {
+            byId: new Map(snapshot.eventById),
+            byProducerSeq: new Map(snapshot.eventByProducerSequence),
+        };
+        for (const [area, marks] of Object.entries(snapshot.watermarks)) {
+            if (marks.observedSequence > marks.persistedSequence) {
+                this.addIssue({
+                    scopeId: scopeIdFromArea(area, this.workspaceId),
+                    code: 'replay_watermark_gap',
+                    reason: `observed sequence ${marks.observedSequence} exceeds persisted ${marks.persistedSequence} for ${area}`,
+                    retryable: true,
+                    clearableByReconciliation: true,
+                });
+            }
+        }
+        const reconstructedEventIds = [];
+        let duplicateEvents = 0;
+        let totalReads = 0;
+        const sessionReports = [];
+        for (const cursor of this.sortedCursors()) {
+            const mismatch = cursorJournalMismatch(cursor, snapshot);
+            if (mismatch !== undefined) {
+                const issue = {
+                    scopeId: cursor.scopeId,
+                    code: 'replay_cursor_mismatch',
+                    reason: mismatch,
+                    retryable: false,
+                    clearableByReconciliation: false,
+                };
+                this.addIssue(issue);
+                sessionReports.push({
+                    sessionId: cursor.sessionId,
+                    scopeId: cursor.scopeId,
+                    fromSeq: cursor.nextSessionSeq,
+                    toSeq: cursor.nextSessionSeq,
+                    reads: 0,
+                    projectedEvents: 0,
+                    persistedEvents: 0,
+                    duplicateEvents: 0,
+                    issue,
+                });
+                continue;
+            }
+            if (this.snapshots === undefined) {
+                const issue = {
+                    scopeId: cursor.scopeId,
+                    code: 'replay_fallback_reconciliation',
+                    reason: 'no DSH session snapshot reader; workspace reconciliation proof required',
+                    retryable: true,
+                    clearableByReconciliation: true,
+                };
+                this.addIssue(issue);
+                sessionReports.push({
+                    sessionId: cursor.sessionId,
+                    scopeId: cursor.scopeId,
+                    fromSeq: cursor.nextSessionSeq,
+                    toSeq: cursor.nextSessionSeq,
+                    reads: 0,
+                    projectedEvents: 0,
+                    persistedEvents: 0,
+                    duplicateEvents: 0,
+                    issue,
+                });
+                continue;
+            }
+            const outcome = await this.replaySession(cursor, this.snapshots, live, reconstructedEventIds);
+            totalReads += outcome.reads;
+            duplicateEvents += outcome.duplicateEvents;
+            if (outcome.issue !== undefined)
+                this.addIssue(outcome.issue);
+            if (!sameCursor(cursor, outcome.cursor)) {
+                this.cursors.set(cursor.sessionId, outcome.cursor);
+                this.dirty = true;
+            }
+            sessionReports.push({
+                sessionId: cursor.sessionId,
+                scopeId: cursor.scopeId,
+                fromSeq: cursor.nextSessionSeq,
+                toSeq: outcome.cursor.nextSessionSeq,
+                ...(outcome.headSeq === undefined ? {} : { headSeq: outcome.headSeq }),
+                reads: outcome.reads,
+                projectedEvents: outcome.projectedEvents,
+                persistedEvents: outcome.persistedEvents,
+                duplicateEvents: outcome.duplicateEvents,
+                ...(outcome.issue === undefined ? {} : { issue: outcome.issue }),
+            });
+        }
+        const outboxOutcome = await this.replayOutbox(snapshot);
+        let frontierWatermarks = snapshot.watermarks;
+        try {
+            const currentWatermarks = this.journal.watermarks();
+            if (isRecord(currentWatermarks)) {
+                frontierWatermarks = currentWatermarks;
+            }
+        }
+        catch {
+            // A reader that cannot re-expose hydrated watermarks keeps the validated snapshot.
+        }
+        const frontier = this.computeFrontier(snapshot, reconstructedEventIds.length, frontierWatermarks);
+        const replayIssue = sessionReports.some((session) => session.issue !== undefined) ||
+            [...this.scopeIssues.values()].some((issues) => issues.some((issue) => issue.code === 'replay_watermark_gap'));
+        const reason = this.snapshots === undefined ? 'fallback' : replayIssue ? 'replay-gap' : 'startup';
+        let reconciliation = {
+            scanned: false,
+            complete: false,
+            applied: false,
+            dueUpserts: 0,
+            dueRemoved: 0,
+            newTriggers: 0,
+            promptRefresh: false,
+            proven: false,
+            frontier,
+        };
+        let reconciliationProven = false;
+        if (this.reconciliation !== undefined) {
+            const result = await this.runReconciliation(frontier, snapshot, sessionReports, outboxOutcome.pendingIds, reason);
+            reconciliation = result.report;
+            reconciliationProven = result.proven;
+        }
+        let saved = true;
+        if (this.dirty) {
+            saved = await this.saveState();
+            if (!saved)
+                reconciliationProven = false;
+        }
+        const saveError = this.lastSaveError;
+        if (!saved)
+            reconciliation = { ...reconciliation, proven: false };
+        if (reconciliationProven)
+            this.clearClearableIssues();
+        this.started = true;
+        return this.baseReport(startedAt, 'ok', snapshot.journalPosition, {
+            reads: totalReads,
+            reconstructedEventIds,
+            duplicateEvents,
+            sessions: sessionReports,
+            outbox: outboxOutcome.reports,
+            reconciliation,
+            issues: this.currentIssues(),
+            saved,
+            ...(saveError === undefined ? {} : { error: saveError }),
+        });
+    }
+    /**
+     * Fail-closed gate for protected authority of one scope. Scope `*` asks for all scopes.
+     * Pending replay/reconciliation yields PENDING; gaps, conflicts and damaged state yield DENY.
+     */
+    checkProtected(scopeId) {
+        if (!isBoundedText(scopeId)) {
+            return Object.freeze({
+                allowed: false,
+                verdict: 'DENY',
+                scopeId: '*',
+                code: 'replay_scope_invalid',
+                reason: 'replay scope id is invalid',
+                retryable: false,
+            });
+        }
+        if (!this.started) {
+            return blockedDecision(scopeId, {
+                scopeId,
+                code: 'replay_not_ready',
+                reason: 'replay state has not completed a startup pass',
+                retryable: true,
+                clearableByReconciliation: false,
+            });
+        }
+        const candidates = [...this.globalIssues];
+        if (scopeId === '*') {
+            for (const issues of this.scopeIssues.values())
+                candidates.push(...issues);
+        }
+        else {
+            candidates.push(...(this.scopeIssues.get('*') ?? []));
+            candidates.push(...(this.scopeIssues.get(scopeId) ?? []));
+        }
+        if (candidates.length === 0) {
+            return Object.freeze({ allowed: true, verdict: 'ALLOW' });
+        }
+        const sorted = [...candidates].sort((left, right) => Number(left.retryable) - Number(right.retryable) ||
+            (left.code < right.code ? -1 : left.code > right.code ? 1 : 0));
+        const chosen = sorted[0];
+        if (chosen === undefined)
+            return Object.freeze({ allowed: true, verdict: 'ALLOW' });
+        return blockedDecision(scopeId, chosen);
+    }
+    async replaySession(cursor, snapshots, live, reconstructedEventIds) {
+        let nextSessionSeq = cursor.nextSessionSeq;
+        let persistedSequence = cursor.persistedSequence;
+        let lastEventId = cursor.lastEventId;
+        let reads = 0;
+        let projectedEvents = 0;
+        let persistedEvents = 0;
+        let duplicateEvents = 0;
+        let headSeq;
+        let issue;
+        let stopped = false;
+        const makeIssue = (code, reason, retryable, clearableByReconciliation) => ({
+            scopeId: cursor.scopeId,
+            code,
+            reason,
+            retryable,
+            clearableByReconciliation,
+        });
+        while (!stopped && reads < this.maxReadsPerSession) {
+            const fromSeq = nextSessionSeq;
+            const toSeqExclusive = fromSeq + this.maxEventsPerRead;
+            reads += 1;
+            let rawRange;
+            try {
+                rawRange = await snapshots.readRange({
+                    workspaceId: this.workspaceId,
+                    sessionId: cursor.sessionId,
+                    fromSeq,
+                    toSeqExclusive,
+                    maxEvents: this.maxEventsPerRead,
+                });
+            }
+            catch (error) {
+                issue = makeIssue('replay_reader_unavailable', errorText(error), true, true);
+                break;
+            }
+            const range = validateSessionRange(rawRange, fromSeq, toSeqExclusive, this.maxEventsPerRead);
+            if (!range.ok) {
+                issue = makeIssue('replay_range_invalid', range.reason, false, false);
+                break;
+            }
+            if (range.headSeq < fromSeq) {
+                issue = makeIssue('replay_gap', `DSH session head ${range.headSeq} is behind replay cursor ${fromSeq}`, false, true);
+                break;
+            }
+            if (headSeq !== undefined && range.headSeq < headSeq) {
+                issue = makeIssue('replay_range_invalid', 'DSH session head regressed between bounded reads', false, false);
+                break;
+            }
+            headSeq = range.headSeq;
+            if (range.events.length === 0) {
+                if (nextSessionSeq < headSeq) {
+                    issue = makeIssue('replay_gap', `DSH session head ${headSeq} has no events in range [${fromSeq}, ${toSeqExclusive})`, false, true);
+                }
+                break;
+            }
+            let expected = fromSeq;
+            for (const dshEvent of range.events) {
+                if (dshEvent.seq !== expected) {
+                    issue = makeIssue('replay_gap', `DSH session sequence gap: expected ${expected}, received ${dshEvent.seq}`, false, true);
+                    break;
+                }
+                let draftsRaw;
+                try {
+                    draftsRaw = this.project(dshEvent, {
+                        workspaceId: this.workspaceId,
+                        sessionId: cursor.sessionId,
+                        scopeId: cursor.scopeId,
+                    });
+                }
+                catch (error) {
+                    issue = makeIssue('replay_projection_invalid', errorText(error), false, true);
+                    stopped = true;
+                    break;
+                }
+                if (!Array.isArray(draftsRaw) || draftsRaw.length > MAX_DRAFTS_PER_SESSION_EVENT) {
+                    issue = makeIssue('replay_projection_invalid', `projector returned an invalid draft list for DSH seq ${dshEvent.seq}`, false, true);
+                    stopped = true;
+                    break;
+                }
+                let handled = true;
+                for (const draftRaw of draftsRaw) {
+                    const draft = normalizeDraft(draftRaw);
+                    if (draft === undefined) {
+                        issue = makeIssue('replay_projection_invalid', `invalid replay draft for DSH seq ${dshEvent.seq}`, false, true);
+                        stopped = true;
+                        handled = false;
+                        break;
+                    }
+                    projectedEvents += 1;
+                    const event = buildReplayEvent(this.workspaceId, cursor, draft, dshEvent, persistedSequence + 1);
+                    if (event === undefined) {
+                        issue = makeIssue('replay_projection_invalid', `draft for DSH seq ${dshEvent.seq} is not a compact workflow event`, false, true);
+                        stopped = true;
+                        handled = false;
+                        break;
+                    }
+                    const existingById = live.byId.get(event.eventId);
+                    if (existingById !== undefined) {
+                        if (canonicalJson(existingById) !== canonicalJson(event)) {
+                            issue = makeIssue('replay_event_conflict', `event ${event.eventId} conflicts with durable journal content`, false, false);
+                            stopped = true;
+                            handled = false;
+                            break;
+                        }
+                        duplicateEvents += 1;
+                        persistedSequence = event.sequence;
+                        lastEventId = event.eventId;
+                        continue;
+                    }
+                    const sequenceKey = producerSequenceKey(event);
+                    const existingBySequence = live.byProducerSeq.get(sequenceKey);
+                    if (existingBySequence !== undefined) {
+                        issue = makeIssue('replay_event_conflict', `producer sequence ${event.sequence} is already used by ${existingBySequence.eventId}`, false, false);
+                        stopped = true;
+                        handled = false;
+                        break;
+                    }
+                    if (this.applyEvent === undefined) {
+                        issue = makeIssue('replay_apply_retry', 'no durable replay sink is wired', true, true);
+                        stopped = true;
+                        handled = false;
+                        break;
+                    }
+                    let outcomeRaw;
+                    try {
+                        outcomeRaw = await this.applyEvent(event);
+                    }
+                    catch (error) {
+                        outcomeRaw = { status: 'retry', reason: errorText(error) };
+                    }
+                    const outcome = normalizeApplyResult(outcomeRaw);
+                    if (outcome.status === 'persisted' || outcome.status === 'duplicate') {
+                        live.byId.set(event.eventId, event);
+                        live.byProducerSeq.set(sequenceKey, event);
+                        persistedSequence = event.sequence;
+                        lastEventId = event.eventId;
+                        if (outcome.status === 'persisted') {
+                            persistedEvents += 1;
+                            reconstructedEventIds.push(event.eventId);
+                        }
+                        else {
+                            duplicateEvents += 1;
+                        }
+                        continue;
+                    }
+                    if (outcome.status === 'retry') {
+                        issue = makeIssue('replay_apply_retry', outcome.reason ?? 'durable replay sink requested retry', true, true);
+                    }
+                    else {
+                        issue = makeIssue('replay_apply_unresolved', outcome.reason ?? 'durable replay sink reported unresolved', false, false);
+                    }
+                    stopped = true;
+                    handled = false;
+                    break;
+                }
+                if (!handled)
+                    break;
+                nextSessionSeq = dshEvent.seq + 1;
+                expected += 1;
+            }
+            if (issue !== undefined || stopped)
+                break;
+            if (headSeq !== undefined && nextSessionSeq >= headSeq)
+                break;
+        }
+        if (issue === undefined && headSeq !== undefined && nextSessionSeq < headSeq) {
+            issue = makeIssue('replay_pending', `bounded replay reached DSH seq ${nextSessionSeq} of ${headSeq}`, true, true);
+        }
+        const nextCursor = {
+            sessionId: cursor.sessionId,
+            scopeId: cursor.scopeId,
+            producerId: cursor.producerId,
+            producerEpoch: cursor.producerEpoch,
+            nextSessionSeq,
+            persistedSequence,
+            ...(lastEventId === undefined ? {} : { lastEventId }),
+        };
+        return {
+            cursor: nextCursor,
+            reads,
+            headSeq,
+            projectedEvents,
+            persistedEvents,
+            duplicateEvents,
+            issue,
+        };
+    }
+    async replayOutbox(snapshot) {
+        const reports = [];
+        const pendingIds = [];
+        const entries = [...snapshot.outbox].sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+        for (const entry of entries) {
+            const scopeId = outboxScopeId(entry);
+            if (this.deliverOutbox === undefined) {
+                const issue = {
+                    scopeId,
+                    code: 'replay_outbox_pending',
+                    reason: `outbox item ${entry.id} has no injected deliverer`,
+                    retryable: true,
+                    clearableByReconciliation: false,
+                };
+                this.addIssue(issue);
+                pendingIds.push(entry.id);
+                reports.push({
+                    id: entry.id,
+                    scopeId,
+                    status: scopeId === '*' ? 'unbound' : 'deferred',
+                    acknowledged: false,
+                    issue,
+                });
+                continue;
+            }
+            let resultRaw;
+            try {
+                resultRaw = await this.deliverOutbox(entry);
+            }
+            catch (error) {
+                resultRaw = { status: 'retry', reason: errorText(error) };
+            }
+            const result = normalizeOutboxResult(resultRaw);
+            if (result.status === 'delivered' || result.status === 'duplicate') {
+                let acknowledged = true;
+                let ackError;
+                if (this.journal.ackOutbox !== undefined) {
+                    try {
+                        await this.journal.ackOutbox(entry.id);
+                    }
+                    catch (error) {
+                        acknowledged = false;
+                        ackError = errorText(error);
+                    }
+                }
+                if (acknowledged) {
+                    reports.push({ id: entry.id, scopeId, status: result.status, acknowledged: true });
+                    continue;
+                }
+                const issue = {
+                    scopeId,
+                    code: 'replay_outbox_pending',
+                    reason: ackError ?? `outbox item ${entry.id} was not acknowledged`,
+                    retryable: true,
+                    clearableByReconciliation: false,
+                };
+                this.addIssue(issue);
+                pendingIds.push(entry.id);
+                reports.push({
+                    id: entry.id,
+                    scopeId,
+                    status: result.status,
+                    acknowledged: false,
+                    issue,
+                });
+                continue;
+            }
+            const unresolved = result.status === 'unresolved';
+            const issue = {
+                scopeId,
+                code: unresolved ? 'replay_outbox_unresolved' : 'replay_outbox_pending',
+                reason: result.reason ??
+                    (unresolved ? `outbox item ${entry.id} is unresolved` : `outbox item ${entry.id} retry`),
+                retryable: !unresolved,
+                clearableByReconciliation: false,
+            };
+            this.addIssue(issue);
+            pendingIds.push(entry.id);
+            reports.push({
+                id: entry.id,
+                scopeId,
+                status: unresolved ? 'unresolved' : 'retry',
+                acknowledged: false,
+                issue,
+            });
+        }
+        return { reports, pendingIds };
+    }
+    async runReconciliation(computedFrontier, snapshot, sessionReports, pendingOutboxIds, reason) {
+        const port = this.reconciliation;
+        if (port === undefined) {
+            return {
+                report: {
+                    scanned: false,
+                    complete: false,
+                    applied: false,
+                    dueUpserts: 0,
+                    dueRemoved: 0,
+                    newTriggers: 0,
+                    promptRefresh: false,
+                    proven: false,
+                    frontier: computedFrontier,
+                },
+                proven: false,
+            };
+        }
+        const base = {
+            scanned: true,
+            complete: false,
+            applied: false,
+            dueUpserts: 0,
+            dueRemoved: 0,
+            newTriggers: 0,
+            promptRefresh: false,
+            proven: false,
+            frontier: computedFrontier,
+        };
+        let factsRaw;
+        try {
+            factsRaw = await port.scan({
+                workspaceId: this.workspaceId,
+                frontier: computedFrontier,
+                journalPosition: snapshot.journalPosition,
+                sessionCount: sessionReports.length,
+                pendingOutboxIds: [...pendingOutboxIds],
+                reason,
+            });
+        }
+        catch (error) {
+            return { report: { ...base, error: errorText(error) }, proven: false };
+        }
+        const facts = normalizeReconciliationFacts(factsRaw, this.maxDueRows, this.maxTriggerSeeds);
+        if (!facts.ok) {
+            return { report: { ...base, error: facts.reason }, proven: false };
+        }
+        const fact = facts.value;
+        const effectiveFrontier = fact.frontier ?? computedFrontier;
+        const now = this.now();
+        const dueUpserts = [];
+        const seenDue = new Set();
+        for (const row of fact.due ?? []) {
+            seenDue.add(row.key);
+            const existing = this.due.get(row.key);
+            if (existing === undefined || existing.fingerprint !== row.fingerprint) {
+                dueUpserts.push({
+                    key: row.key,
+                    fingerprint: row.fingerprint,
+                    since: now,
+                    sessions: row.sessionId === undefined ? [] : [row.sessionId],
+                });
+            }
+            else if (row.sessionId !== undefined && !existing.sessions.includes(row.sessionId)) {
+                dueUpserts.push({
+                    ...existing,
+                    sessions: [...existing.sessions, row.sessionId].sort(),
+                });
+            }
+        }
+        const dueRemovedKeys = [...this.due.keys()].filter((key) => !seenDue.has(key)).sort();
+        const newTriggers = [];
+        for (const seed of fact.triggerSeeds ?? []) {
+            const existing = this.triggers.get(seed.key);
+            if (existing === undefined) {
+                newTriggers.push(seed);
+                continue;
+            }
+            if (existing.fingerprint !== undefined &&
+                seed.fingerprint !== undefined &&
+                existing.fingerprint !== seed.fingerprint) {
+                return {
+                    report: {
+                        ...base,
+                        complete: fact.complete,
+                        frontier: effectiveFrontier,
+                        error: `trigger seed ${seed.key} changed its fingerprint`,
+                    },
+                    proven: false,
+                };
+            }
+        }
+        const promptRefresh = fact.promptRefresh === true && this.promptRefreshedFrontier !== effectiveFrontier;
+        const plan = {
+            workspaceId: this.workspaceId,
+            frontier: effectiveFrontier,
+            dueUpserts,
+            dueRemovedKeys,
+            newTriggers,
+            promptRefresh,
+        };
+        const hasWork = dueUpserts.length > 0 || dueRemovedKeys.length > 0 || newTriggers.length > 0 || promptRefresh;
+        let applied = false;
+        if (hasWork) {
+            try {
+                const response = await port.apply(plan);
+                if (response === false)
+                    throw new Error('reconciliation apply refused');
+            }
+            catch (error) {
+                return {
+                    report: {
+                        ...base,
+                        complete: fact.complete,
+                        dueUpserts: dueUpserts.length,
+                        dueRemoved: dueRemovedKeys.length,
+                        newTriggers: newTriggers.length,
+                        promptRefresh,
+                        frontier: effectiveFrontier,
+                        error: errorText(error),
+                    },
+                    proven: false,
+                };
+            }
+            for (const row of dueUpserts)
+                this.due.set(row.key, row);
+            for (const key of dueRemovedKeys)
+                this.due.delete(key);
+            for (const seed of newTriggers) {
+                this.triggers.set(seed.key, {
+                    key: seed.key,
+                    ...(seed.fingerprint === undefined ? {} : { fingerprint: seed.fingerprint }),
+                    seededAt: now,
+                });
+            }
+            if (promptRefresh) {
+                this.promptRefreshedFrontier = effectiveFrontier;
+                this.promptRefreshedAt = now;
+            }
+            this.dirty = true;
+            applied = true;
+        }
+        const complete = fact.complete === true;
+        return {
+            report: {
+                scanned: true,
+                complete,
+                applied,
+                dueUpserts: dueUpserts.length,
+                dueRemoved: dueRemovedKeys.length,
+                newTriggers: newTriggers.length,
+                promptRefresh,
+                proven: complete,
+                frontier: effectiveFrontier,
+            },
+            proven: complete,
+        };
+    }
+    computeFrontier(snapshot, persistedThisPass, watermarksSource) {
+        const cursors = this.sortedCursors().map((cursor) => [
+            cursor.sessionId,
+            cursor.nextSessionSeq,
+            cursor.persistedSequence,
+            cursor.producerEpoch,
+            cursor.lastEventId ?? null,
+        ]);
+        const watermarks = Object.entries(watermarksSource)
+            .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+            .map(([area, marks]) => [
+            area,
+            marks.observedSequence,
+            marks.persistedSequence,
+            marks.appliedSequence,
+            marks.settledSequence,
+        ]);
+        return createHash('sha256')
+            .update(canonicalJson({
+            v: DSH_REPLAY_VERSION,
+            workspaceId: this.workspaceId,
+            journalPosition: snapshot.journalPosition + persistedThisPass,
+            cursors,
+            watermarks,
+        }))
+            .digest('hex');
+    }
+    async readJournalSnapshot() {
+        const rawRecords = await this.journal.records();
+        const rawWatermarks = this.journal.watermarks();
+        const rawOutbox = this.journal.pendingOutbox === undefined ? [] : await this.journal.pendingOutbox();
+        const rawCheckpoint = this.journal.loadCheckpoint === undefined ? undefined : await this.journal.loadCheckpoint();
+        if (!Array.isArray(rawRecords))
+            throw new ReplayIntegrityError('journal records are invalid');
+        if (!isRecord(rawWatermarks))
+            throw new ReplayIntegrityError('journal watermarks are invalid');
+        if (!Array.isArray(rawOutbox))
+            throw new ReplayIntegrityError('journal outbox is invalid');
+        const eventById = new Map();
+        const eventByProducerSequence = new Map();
+        const producerState = new Map();
+        const maxProducerEpoch = new Map();
+        const areaMaxSequence = new Map();
+        let journalPosition = 0;
+        for (let index = 0; index < rawRecords.length; index += 1) {
+            const record = rawRecords[index];
+            if (!isRecord(record))
+                throw new ReplayIntegrityError('journal record is invalid');
+            if (!hasOnlyKeys(record, ['position', 'event', 'persistedAt', 'checksum']) ||
+                !isPositiveInteger(record.position) ||
+                record.position !== index + 1 ||
+                !isFiniteNumber(record.persistedAt)) {
+                throw new ReplayIntegrityError('journal record envelope or position is invalid');
+            }
+            const event = validateReplayEvent(record.event);
+            if (event === undefined) {
+                throw new ReplayIntegrityError(`journal record ${record.position} has an invalid event`);
+            }
+            if (event.workspaceId !== this.workspaceId) {
+                throw new ReplayIntegrityError('journal record belongs to another workspace');
+            }
+            if (eventById.has(event.eventId)) {
+                throw new ReplayIntegrityError(`duplicate journal event id ${event.eventId}`);
+            }
+            const knownProducer = producerState.get(event.producerId);
+            if (knownProducer === undefined) {
+                producerState.set(event.producerId, {
+                    epoch: event.producerEpoch,
+                    sequence: event.sequence,
+                });
+            }
+            else if (event.producerEpoch < knownProducer.epoch) {
+                throw new ReplayIntegrityError(`producer ${event.producerId} epoch regressed`);
+            }
+            else if (event.producerEpoch > knownProducer.epoch) {
+                producerState.set(event.producerId, {
+                    epoch: event.producerEpoch,
+                    sequence: event.sequence,
+                });
+            }
+            else if (event.sequence !== knownProducer.sequence + 1) {
+                throw new ReplayIntegrityError(`producer ${event.producerId} sequence is not contiguous at ${event.sequence}`);
+            }
+            else {
+                producerState.set(event.producerId, {
+                    epoch: knownProducer.epoch,
+                    sequence: event.sequence,
+                });
+            }
+            maxProducerEpoch.set(event.producerId, Math.max(maxProducerEpoch.get(event.producerId) ?? 0, event.producerEpoch));
+            eventById.set(event.eventId, event);
+            eventByProducerSequence.set(producerSequenceKey(event), event);
+            const area = eventArea(event);
+            areaMaxSequence.set(area, Math.max(areaMaxSequence.get(area) ?? 0, event.sequence));
+            journalPosition = record.position;
+        }
+        const watermarks = {};
+        for (const [area, rawMarks] of Object.entries(rawWatermarks)) {
+            if (!isBoundedText(area) || !isRecord(rawMarks)) {
+                throw new ReplayIntegrityError('journal watermark area is invalid');
+            }
+            const marks = validateAreaWatermarks(rawMarks);
+            if (marks === undefined) {
+                throw new ReplayIntegrityError(`journal watermarks for ${area} are invalid`);
+            }
+            if (marks.persistedSequence > (areaMaxSequence.get(area) ?? 0)) {
+                throw new ReplayIntegrityError(`journal watermarks for ${area} are ahead of records`);
+            }
+            watermarks[area] = marks;
+        }
+        if (rawCheckpoint !== undefined)
+            validateCheckpoint(rawCheckpoint, journalPosition);
+        let outboxOverflow = false;
+        const outbox = [];
+        if (rawOutbox.length > this.maxOutboxItems) {
+            outboxOverflow = true;
+        }
+        else {
+            const seen = new Set();
+            for (const rawEntry of rawOutbox) {
+                const entry = validateOutboxEntry(rawEntry);
+                if (entry === undefined || seen.has(entry.id)) {
+                    throw new ReplayIntegrityError('journal outbox entry is invalid or duplicated');
+                }
+                seen.add(entry.id);
+                outbox.push(entry);
+            }
+        }
+        return {
+            records: rawRecords,
+            watermarks: Object.freeze(watermarks),
+            outbox,
+            journalPosition,
+            eventById,
+            eventByProducerSequence,
+            maxProducerEpoch,
+            outboxOverflow,
+        };
+    }
+    async loadState() {
+        if (this.storage === undefined)
+            return { ok: true };
+        let raw;
+        try {
+            raw = await this.storage.load();
+        }
+        catch (error) {
+            return {
+                ok: false,
+                code: 'replay_checkpoint_unavailable',
+                reason: errorText(error),
+                retryable: true,
+            };
+        }
+        if (raw === undefined || raw === null)
+            return { ok: true };
+        const parsed = parseCheckpointState(raw, this.workspaceId, this.checkpointKey, {
+            maxScopes: this.maxScopes,
+            maxDueRows: this.maxDueRows,
+            maxTriggerSeeds: this.maxTriggerSeeds,
+        });
+        if (parsed === undefined) {
+            return {
+                ok: false,
+                code: 'replay_checkpoint_invalid',
+                reason: 'replay checkpoint is corrupt or tampered',
+                retryable: false,
+            };
+        }
+        for (const cursor of parsed.cursors)
+            this.cursors.set(cursor.sessionId, cursor);
+        for (const row of parsed.due)
+            this.due.set(row.key, row);
+        for (const trigger of parsed.triggers)
+            this.triggers.set(trigger.key, trigger);
+        this.promptRefreshedFrontier = parsed.promptRefreshedFrontier;
+        this.promptRefreshedAt = parsed.promptRefreshedAt;
+        return { ok: true };
+    }
+    buildState() {
+        const unsigned = {
+            v: DSH_REPLAY_VERSION,
+            workspaceId: this.workspaceId,
+            cursors: this.sortedCursors(),
+            due: [...this.due.values()].sort((left, right) => left.key < right.key ? -1 : left.key > right.key ? 1 : 0),
+            triggers: [...this.triggers.values()].sort((left, right) => left.key < right.key ? -1 : left.key > right.key ? 1 : 0),
+            ...(this.promptRefreshedFrontier === undefined
+                ? {}
+                : { promptRefreshedFrontier: this.promptRefreshedFrontier }),
+            ...(this.promptRefreshedAt === undefined
+                ? {}
+                : { promptRefreshedAt: this.promptRefreshedAt }),
+        };
+        if (this.checkpointKey === undefined)
+            return unsigned;
+        const hmac = createHmac('sha256', this.checkpointKey)
+            .update(`${CHECKPOINT_DOMAIN}\n${canonicalJson(unsigned)}`)
+            .digest('hex');
+        return { ...unsigned, hmac };
+    }
+    async saveState() {
+        if (this.storage === undefined) {
+            this.dirty = false;
+            return true;
+        }
+        try {
+            await this.storage.save(this.buildState());
+            this.dirty = false;
+            return true;
+        }
+        catch (error) {
+            this.lastSaveError = errorText(error);
+            return false;
+        }
+    }
+    mergeHints(hints) {
+        if (!Array.isArray(hints))
+            throw new TypeError('session hints must be an array');
+        for (const hint of hints) {
+            if (!isRecord(hint) || !isBoundedText(hint.sessionId)) {
+                throw new RangeError('session hint requires a bounded sessionId');
+            }
+            if (!hasOnlyKeys(hint, [
+                'sessionId',
+                'scopeId',
+                'producerId',
+                'producerEpoch',
+                'nextSessionSeq',
+            ])) {
+                throw new RangeError('session hint has unknown fields');
+            }
+            const sessionId = hint.sessionId;
+            const scopeId = hint.scopeId ?? replayScopeId(sessionId);
+            const producerId = hint.producerId ?? `replay:${sessionId}`;
+            const producerEpoch = hint.producerEpoch ?? 1;
+            const nextSessionSeq = hint.nextSessionSeq ?? 0;
+            if (!isBoundedText(scopeId) || !isBoundedText(producerId)) {
+                throw new RangeError('session hint scopeId and producerId must be non-empty bounded strings');
+            }
+            if (!isNonNegativeInteger(producerEpoch) ||
+                !isNonNegativeInteger(nextSessionSeq) ||
+                producerEpoch < 0) {
+                throw new RangeError('session hint producerEpoch and nextSessionSeq must be integers');
+            }
+            const existing = this.cursors.get(sessionId);
+            if (existing !== undefined) {
+                if (existing.scopeId !== scopeId ||
+                    existing.producerId !== producerId ||
+                    existing.producerEpoch !== producerEpoch) {
+                    throw new RangeError(`session hint for ${sessionId} conflicts with stored cursor`);
+                }
+                continue;
+            }
+            this.cursors.set(sessionId, {
+                sessionId,
+                scopeId,
+                producerId,
+                producerEpoch,
+                nextSessionSeq,
+                persistedSequence: 0,
+            });
+            this.dirty = true;
+        }
+    }
+    sortedCursors() {
+        return [...this.cursors.values()].sort((left, right) => left.sessionId < right.sessionId ? -1 : left.sessionId > right.sessionId ? 1 : 0);
+    }
+    addIssue(issue) {
+        const existing = this.scopeIssues.get(issue.scopeId) ?? [];
+        const next = existing.filter((entry) => entry.code !== issue.code);
+        next.push(Object.freeze({ ...issue }));
+        this.scopeIssues.set(issue.scopeId, next);
+    }
+    addGlobalIssue(issue) {
+        const next = this.globalIssues.filter((entry) => entry.code !== issue.code);
+        next.push(Object.freeze({ ...issue }));
+        this.globalIssues = next;
+    }
+    clearClearableIssues() {
+        const remaining = new Map();
+        for (const [scopeId, issues] of this.scopeIssues) {
+            const kept = issues.filter((issue) => !issue.clearableByReconciliation);
+            if (kept.length > 0)
+                remaining.set(scopeId, kept);
+        }
+        this.scopeIssues = remaining;
+    }
+    currentIssues() {
+        const collected = [...this.globalIssues];
+        for (const issues of this.scopeIssues.values())
+            collected.push(...issues);
+        return collected.sort((left, right) => (left.scopeId < right.scopeId ? -1 : left.scopeId > right.scopeId ? 1 : 0) ||
+            (left.code < right.code ? -1 : left.code > right.code ? 1 : 0));
+    }
+    baseReport(startedAt, integrity, journalPosition, overrides) {
+        return Object.freeze({
+            workspaceId: this.workspaceId,
+            integrity,
+            journalPosition,
+            reads: 0,
+            reconstructedEventIds: [],
+            duplicateEvents: 0,
+            sessions: [],
+            outbox: [],
+            reconciliation: {
+                scanned: false,
+                complete: false,
+                applied: false,
+                dueUpserts: 0,
+                dueRemoved: 0,
+                newTriggers: 0,
+                promptRefresh: false,
+                proven: false,
+                frontier: '',
+            },
+            issues: this.currentIssues(),
+            saved: false,
+            durationMs: Math.max(0, this.now() - startedAt),
+            ...overrides,
+        });
+    }
+}
+function blockedDecision(scopeId, issue) {
+    return Object.freeze({
+        allowed: false,
+        verdict: issue.retryable ? 'PENDING' : 'DENY',
+        scopeId,
+        code: issue.code,
+        reason: issue.reason,
+        retryable: issue.retryable,
+    });
+}
+function scopeIdFromArea(area, workspaceId) {
+    const prefix = `${workspaceId}::`;
+    if (area.startsWith(prefix)) {
+        const sessionId = area.slice(prefix.length);
+        if (isBoundedText(sessionId))
+            return replayScopeId(sessionId);
+    }
+    return area === workspaceId ? '*' : area;
+}
+function outboxScopeId(entry) {
+    const scopeId = entry.payload.scopeId;
+    if (typeof scopeId === 'string' && isBoundedText(scopeId))
+        return scopeId;
+    const sessionId = entry.payload.sessionId;
+    if (typeof sessionId === 'string' && isBoundedText(sessionId))
+        return replayScopeId(sessionId);
+    return '*';
+}
+function cursorJournalMismatch(cursor, snapshot) {
+    const maxEpoch = snapshot.maxProducerEpoch.get(cursor.producerId);
+    if (maxEpoch !== undefined && cursor.producerEpoch < maxEpoch) {
+        return `cursor epoch ${cursor.producerEpoch} is behind journal epoch ${maxEpoch} for ${cursor.producerId}`;
+    }
+    if (cursor.persistedSequence === 0)
+        return undefined;
+    if (cursor.lastEventId === undefined) {
+        return 'cursor has a persisted sequence without lastEventId';
+    }
+    const event = snapshot.eventByProducerSequence.get(`${cursor.producerId}\u0000${cursor.producerEpoch}\u0000${cursor.persistedSequence}`);
+    if (event === undefined) {
+        return `journal has no event ${cursor.producerId}#${cursor.producerEpoch}:${cursor.persistedSequence}`;
+    }
+    if (event.eventId !== cursor.lastEventId) {
+        return `journal frontier event is ${event.eventId}, checkpoint claims ${cursor.lastEventId}`;
+    }
+    return undefined;
+}
+function validateSessionRange(value, fromSeq, toSeqExclusive, maxEvents) {
+    if (!isRecord(value) || !Array.isArray(value.events) || !isNonNegativeInteger(value.headSeq)) {
+        return { ok: false, reason: 'session reader returned an invalid range' };
+    }
+    const rawEvents = value.events;
+    if (rawEvents.length > maxEvents || rawEvents.length > toSeqExclusive - fromSeq) {
+        return { ok: false, reason: 'session reader exceeded the requested bounded range' };
+    }
+    const bySeq = new Map();
+    for (const rawEvent of rawEvents) {
+        if (!isRecord(rawEvent)) {
+            return { ok: false, reason: 'session reader returned a non-object event' };
+        }
+        const { seq, type, time, data, ignorable } = rawEvent;
+        if (!isNonNegativeInteger(seq) ||
+            seq < fromSeq ||
+            seq >= toSeqExclusive ||
+            !isBoundedText(type) ||
+            !isFiniteNumber(time) ||
+            (ignorable !== undefined && ignorable !== true)) {
+            return { ok: false, reason: 'session event is malformed or outside the requested range' };
+        }
+        const event = {
+            seq,
+            type,
+            time,
+            ...(data === undefined ? {} : { data }),
+            ...(ignorable === true ? { ignorable: true } : {}),
+        };
+        const existing = bySeq.get(seq);
+        if (existing !== undefined) {
+            if (canonicalJson(existing) !== canonicalJson(event)) {
+                return { ok: false, reason: `session reader returned conflicting duplicates at seq ${seq}` };
+            }
+            continue;
+        }
+        bySeq.set(seq, event);
+    }
+    const events = [...bySeq.values()].sort((left, right) => left.seq - right.seq);
+    return { ok: true, events, headSeq: value.headSeq };
+}
+function validateAreaWatermarks(value) {
+    if (!hasOnlyKeys(value, [
+        'observedSequence',
+        'persistedSequence',
+        'appliedSequence',
+        'settledSequence',
+    ]) ||
+        !isNonNegativeInteger(value.observedSequence) ||
+        !isNonNegativeInteger(value.persistedSequence) ||
+        !isNonNegativeInteger(value.appliedSequence) ||
+        !isNonNegativeInteger(value.settledSequence)) {
+        return undefined;
+    }
+    if (value.observedSequence < value.persistedSequence ||
+        value.persistedSequence < value.appliedSequence ||
+        value.appliedSequence < value.settledSequence) {
+        return undefined;
+    }
+    return {
+        observedSequence: value.observedSequence,
+        persistedSequence: value.persistedSequence,
+        appliedSequence: value.appliedSequence,
+        settledSequence: value.settledSequence,
+    };
+}
+function validateCheckpoint(value, journalPosition) {
+    if (!isRecord(value))
+        throw new ReplayIntegrityError('journal checkpoint is invalid');
+    if (!isBoundedText(value.area) ||
+        !isNonNegativeInteger(value.throughSequence) ||
+        !isNonNegativeInteger(value.position) ||
+        !isFiniteNumber(value.savedAt) ||
+        !isRecord(value.appliedThrough)) {
+        throw new ReplayIntegrityError('journal checkpoint fields are invalid');
+    }
+    if (value.position > journalPosition) {
+        throw new ReplayIntegrityError('journal checkpoint references missing journal records');
+    }
+    for (const [key, sequence] of Object.entries(value.appliedThrough)) {
+        if (!isBoundedText(key) || !isNonNegativeInteger(sequence)) {
+            throw new ReplayIntegrityError('journal checkpoint appliedThrough is invalid');
+        }
+    }
+}
+function validateOutboxEntry(value) {
+    if (!isRecord(value))
+        return undefined;
+    if (!hasOnlyKeys(value, [
+        'id',
+        'kind',
+        'payload',
+        'createdAt',
+        'attempts',
+        'notBefore',
+        'lastError',
+    ])) {
+        return undefined;
+    }
+    const { id, kind, payload, createdAt, attempts, notBefore, lastError } = value;
+    if (!isBoundedText(id) ||
+        !isBoundedText(kind) ||
+        !isCompactPayload(payload) ||
+        !isFiniteNumber(createdAt) ||
+        !isNonNegativeInteger(attempts) ||
+        (notBefore !== undefined && !isFiniteNumber(notBefore)) ||
+        (lastError !== undefined && !isBoundedText(lastError, 4096))) {
+        return undefined;
+    }
+    return {
+        id,
+        kind,
+        payload,
+        createdAt,
+        attempts,
+        ...(notBefore === undefined ? {} : { notBefore }),
+        ...(lastError === undefined ? {} : { lastError }),
+    };
+}
+function isCompactPayload(value) {
+    if (!isRecord(value))
+        return false;
+    for (const [key, entry] of Object.entries(value)) {
+        if (key.length === 0 || key.length > 128)
+            return false;
+        if (Array.isArray(entry)) {
+            if (entry.length > 128 || !entry.every(isCompactPrimitive))
+                return false;
+        }
+        else if (!isCompactPrimitive(entry)) {
+            return false;
+        }
+    }
+    return Buffer.byteLength(JSON.stringify(value), 'utf8') <= MAX_EVENT_PAYLOAD_BYTES;
+}
+function isCompactPrimitive(value) {
+    if (value === null || typeof value === 'boolean')
+        return true;
+    if (typeof value === 'number')
+        return Number.isFinite(value);
+    return typeof value === 'string' && value.length <= MAX_EVENT_TEXT_LENGTH;
+}
+function validateReplayEvent(value) {
+    const event = validateWorkflowEvent(value);
+    if (event === undefined)
+        return undefined;
+    if (!WORKFLOW_EVENT_KIND_SET.has(event.kind))
+        return undefined;
+    if (!Number.isSafeInteger(event.producerEpoch) || !Number.isSafeInteger(event.sequence)) {
+        return undefined;
+    }
+    if (event.mandatory !== undefined && typeof event.mandatory !== 'boolean')
+        return undefined;
+    if (!isCompactPayload(event.payload))
+        return undefined;
+    return event;
+}
+function normalizeDraft(value) {
+    if (!isRecord(value))
+        return undefined;
+    if (!hasOnlyKeys(value, ['eventId', 'kind', 'payload', 'observedAt', 'mandatory', 'dedupeKey'])) {
+        return undefined;
+    }
+    const { eventId, kind, payload, observedAt, mandatory, dedupeKey } = value;
+    if (!isBoundedText(eventId) ||
+        typeof kind !== 'string' ||
+        !isRecord(payload) ||
+        (observedAt !== undefined && !isFiniteNumber(observedAt)) ||
+        (mandatory !== undefined && typeof mandatory !== 'boolean') ||
+        (dedupeKey !== undefined && !isBoundedText(dedupeKey))) {
+        return undefined;
+    }
+    return {
+        eventId,
+        kind: kind,
+        payload: payload,
+        ...(observedAt === undefined ? {} : { observedAt }),
+        ...(mandatory === undefined ? {} : { mandatory }),
+        ...(dedupeKey === undefined ? {} : { dedupeKey }),
+    };
+}
+function buildReplayEvent(workspaceId, cursor, draft, dshEvent, sequence) {
+    const candidate = {
+        v: RUNTIME_CONTRACT_VERSION,
+        eventId: draft.eventId,
+        producerId: cursor.producerId,
+        producerEpoch: cursor.producerEpoch,
+        sequence,
+        workspaceId,
+        sessionId: cursor.sessionId,
+        kind: draft.kind,
+        observedAt: draft.observedAt ?? dshEvent.time,
+        payload: draft.payload,
+        ...(draft.mandatory === undefined ? {} : { mandatory: draft.mandatory }),
+        ...(draft.dedupeKey === undefined ? {} : { dedupeKey: draft.dedupeKey }),
+    };
+    return validateReplayEvent(candidate);
+}
+function normalizeApplyResult(value) {
+    if (isRecord(value)) {
+        if (value.status === 'persisted' || value.status === 'duplicate') {
+            return { status: value.status };
+        }
+        if (value.status === 'retry') {
+            return {
+                status: 'retry',
+                ...(typeof value.reason === 'string' && value.reason.length > 0
+                    ? { reason: boundedError(value.reason) }
+                    : {}),
+            };
+        }
+        if (value.status === 'unresolved') {
+            return {
+                status: 'unresolved',
+                reason: typeof value.reason === 'string' && value.reason.length > 0
+                    ? boundedError(value.reason)
+                    : 'durable replay sink reported unresolved',
+            };
+        }
+    }
+    return { status: 'unresolved', reason: 'durable replay sink returned an invalid result' };
+}
+function normalizeOutboxResult(value) {
+    if (isRecord(value)) {
+        if (value.status === 'delivered' || value.status === 'duplicate') {
+            return { status: value.status };
+        }
+        if (value.status === 'retry') {
+            return {
+                status: 'retry',
+                ...(typeof value.reason === 'string' && value.reason.length > 0
+                    ? { reason: boundedError(value.reason) }
+                    : {}),
+            };
+        }
+        if (value.status === 'unresolved') {
+            return {
+                status: 'unresolved',
+                reason: typeof value.reason === 'string' && value.reason.length > 0
+                    ? boundedError(value.reason)
+                    : 'outbox delivery reported unresolved',
+            };
+        }
+    }
+    return { status: 'unresolved', reason: 'outbox deliverer returned an invalid result' };
+}
+function normalizeReconciliationFacts(value, maxDueRows, maxTriggerSeeds) {
+    if (!isRecord(value) ||
+        !hasOnlyKeys(value, ['complete', 'due', 'triggerSeeds', 'promptRefresh', 'frontier'])) {
+        return { ok: false, reason: 'reconciliation facts are invalid' };
+    }
+    if (typeof value.complete !== 'boolean') {
+        return { ok: false, reason: 'reconciliation facts require a boolean complete' };
+    }
+    if (value.promptRefresh !== undefined && typeof value.promptRefresh !== 'boolean') {
+        return { ok: false, reason: 'reconciliation promptRefresh must be boolean' };
+    }
+    if (value.frontier !== undefined && !isBoundedText(value.frontier)) {
+        return { ok: false, reason: 'reconciliation frontier must be a bounded string' };
+    }
+    if (value.due !== undefined && !Array.isArray(value.due)) {
+        return { ok: false, reason: 'reconciliation due is invalid' };
+    }
+    const rawDue = value.due ?? [];
+    if (rawDue.length > maxDueRows) {
+        return { ok: false, reason: 'reconciliation due rows exceed the configured bound' };
+    }
+    const due = [];
+    const seenDue = new Set();
+    for (const rawRow of rawDue) {
+        if (!isRecord(rawRow) || !hasOnlyKeys(rawRow, ['key', 'fingerprint', 'sessionId'])) {
+            return { ok: false, reason: 'reconciliation due row is invalid' };
+        }
+        const { key, fingerprint, sessionId } = rawRow;
+        if (!isBoundedText(key) ||
+            typeof fingerprint !== 'string' ||
+            fingerprint.length > MAX_FINGERPRINT_LENGTH ||
+            (sessionId !== undefined && !isBoundedText(sessionId)) ||
+            seenDue.has(key)) {
+            return { ok: false, reason: 'reconciliation due row is invalid or duplicated' };
+        }
+        seenDue.add(key);
+        due.push({
+            key,
+            fingerprint,
+            ...(sessionId === undefined ? {} : { sessionId }),
+        });
+    }
+    if (value.triggerSeeds !== undefined && !Array.isArray(value.triggerSeeds)) {
+        return { ok: false, reason: 'reconciliation triggerSeeds is invalid' };
+    }
+    const rawSeeds = value.triggerSeeds ?? [];
+    if (rawSeeds.length > maxTriggerSeeds) {
+        return { ok: false, reason: 'reconciliation trigger seeds exceed the configured bound' };
+    }
+    const triggerSeeds = [];
+    const seenSeeds = new Set();
+    for (const rawSeed of rawSeeds) {
+        if (!isRecord(rawSeed) || !hasOnlyKeys(rawSeed, ['key', 'fingerprint'])) {
+            return { ok: false, reason: 'reconciliation trigger seed is invalid' };
+        }
+        const { key, fingerprint } = rawSeed;
+        if (!isBoundedText(key) ||
+            (fingerprint !== undefined &&
+                (typeof fingerprint !== 'string' || fingerprint.length > MAX_FINGERPRINT_LENGTH)) ||
+            seenSeeds.has(key)) {
+            return { ok: false, reason: 'reconciliation trigger seed is invalid or duplicated' };
+        }
+        seenSeeds.add(key);
+        triggerSeeds.push({
+            key,
+            ...(fingerprint === undefined ? {} : { fingerprint }),
+        });
+    }
+    return {
+        ok: true,
+        value: {
+            complete: value.complete,
+            due,
+            triggerSeeds,
+            promptRefresh: value.promptRefresh === true,
+            ...(value.frontier === undefined ? {} : { frontier: value.frontier }),
+        },
+    };
+}
+function parseCheckpointState(raw, workspaceId, checkpointKey, limits) {
+    if (!isRecord(raw))
+        return undefined;
+    if (!hasOnlyKeys(raw, [
+        'v',
+        'workspaceId',
+        'cursors',
+        'due',
+        'triggers',
+        'promptRefreshedFrontier',
+        'promptRefreshedAt',
+        'hmac',
+    ])) {
+        return undefined;
+    }
+    const { hmac } = raw;
+    if (hmac !== undefined) {
+        if (typeof hmac !== 'string' || !HEX_SIGNATURE.test(hmac))
+            return undefined;
+    }
+    if (checkpointKey !== undefined) {
+        if (typeof hmac !== 'string')
+            return undefined;
+        const unsigned = {};
+        for (const [key, value] of Object.entries(raw)) {
+            if (key !== 'hmac')
+                unsigned[key] = value;
+        }
+        const expected = Buffer.from(createHmac('sha256', checkpointKey)
+            .update(`${CHECKPOINT_DOMAIN}\n${canonicalJson(unsigned)}`)
+            .digest('hex'), 'hex');
+        const actual = Buffer.from(hmac, 'hex');
+        if (expected.length !== actual.length || !timingSafeEqual(expected, actual))
+            return undefined;
+    }
+    else if (hmac !== undefined) {
+        return undefined;
+    }
+    if (raw.v !== DSH_REPLAY_VERSION || raw.workspaceId !== workspaceId)
+        return undefined;
+    if (!Array.isArray(raw.cursors) || raw.cursors.length > limits.maxScopes)
+        return undefined;
+    if (!Array.isArray(raw.due) || raw.due.length > limits.maxDueRows)
+        return undefined;
+    if (!Array.isArray(raw.triggers) || raw.triggers.length > limits.maxTriggerSeeds) {
+        return undefined;
+    }
+    const cursors = [];
+    const seenSessions = new Set();
+    for (const rawCursor of raw.cursors) {
+        const cursor = parseStoredCursor(rawCursor);
+        if (cursor === undefined || seenSessions.has(cursor.sessionId))
+            return undefined;
+        seenSessions.add(cursor.sessionId);
+        cursors.push(cursor);
+    }
+    const due = [];
+    const seenDue = new Set();
+    for (const rawRow of raw.due) {
+        const row = parseStoredDueRow(rawRow);
+        if (row === undefined || seenDue.has(row.key))
+            return undefined;
+        seenDue.add(row.key);
+        due.push(row);
+    }
+    const triggers = [];
+    const seenTriggers = new Set();
+    for (const rawTrigger of raw.triggers) {
+        const trigger = parseStoredTrigger(rawTrigger);
+        if (trigger === undefined || seenTriggers.has(trigger.key))
+            return undefined;
+        seenTriggers.add(trigger.key);
+        triggers.push(trigger);
+    }
+    if (raw.promptRefreshedFrontier !== undefined && !isBoundedText(raw.promptRefreshedFrontier)) {
+        return undefined;
+    }
+    if (raw.promptRefreshedAt !== undefined && !isFiniteNumber(raw.promptRefreshedAt)) {
+        return undefined;
+    }
+    return {
+        v: DSH_REPLAY_VERSION,
+        workspaceId,
+        cursors,
+        due,
+        triggers,
+        ...(raw.promptRefreshedFrontier === undefined
+            ? {}
+            : { promptRefreshedFrontier: raw.promptRefreshedFrontier }),
+        ...(raw.promptRefreshedAt === undefined ? {} : { promptRefreshedAt: raw.promptRefreshedAt }),
+    };
+}
+function parseStoredCursor(value) {
+    if (!isRecord(value))
+        return undefined;
+    if (!hasOnlyKeys(value, [
+        'sessionId',
+        'scopeId',
+        'producerId',
+        'producerEpoch',
+        'nextSessionSeq',
+        'persistedSequence',
+        'lastEventId',
+    ])) {
+        return undefined;
+    }
+    const { sessionId, scopeId, producerId, producerEpoch, nextSessionSeq, persistedSequence, lastEventId, } = value;
+    if (!isBoundedText(sessionId) ||
+        !isBoundedText(scopeId) ||
+        !isBoundedText(producerId) ||
+        !isNonNegativeInteger(producerEpoch) ||
+        !isNonNegativeInteger(nextSessionSeq) ||
+        !isNonNegativeInteger(persistedSequence) ||
+        (lastEventId !== undefined && !isBoundedText(lastEventId))) {
+        return undefined;
+    }
+    if (persistedSequence > 0 && lastEventId === undefined)
+        return undefined;
+    if (persistedSequence === 0 && lastEventId !== undefined)
+        return undefined;
+    return {
+        sessionId,
+        scopeId,
+        producerId,
+        producerEpoch,
+        nextSessionSeq,
+        persistedSequence,
+        ...(lastEventId === undefined ? {} : { lastEventId }),
+    };
+}
+function parseStoredDueRow(value) {
+    if (!isRecord(value) || !hasOnlyKeys(value, ['key', 'fingerprint', 'since', 'sessions'])) {
+        return undefined;
+    }
+    const { key, fingerprint, since, sessions } = value;
+    if (!isBoundedText(key) ||
+        typeof fingerprint !== 'string' ||
+        fingerprint.length > MAX_FINGERPRINT_LENGTH ||
+        !isFiniteNumber(since) ||
+        !Array.isArray(sessions) ||
+        sessions.length > DEFAULT_REPLAY_MAX_SCOPES) {
+        return undefined;
+    }
+    const parsedSessions = [];
+    for (const session of sessions) {
+        if (!isBoundedText(session) || parsedSessions.includes(session))
+            return undefined;
+        parsedSessions.push(session);
+    }
+    return { key, fingerprint, since, sessions: parsedSessions };
+}
+function parseStoredTrigger(value) {
+    if (!isRecord(value) || !hasOnlyKeys(value, ['key', 'fingerprint', 'seededAt'])) {
+        return undefined;
+    }
+    const { key, fingerprint, seededAt } = value;
+    if (!isBoundedText(key) ||
+        (fingerprint !== undefined &&
+            (typeof fingerprint !== 'string' || fingerprint.length > MAX_FINGERPRINT_LENGTH)) ||
+        !isFiniteNumber(seededAt)) {
+        return undefined;
+    }
+    return { key, ...(fingerprint === undefined ? {} : { fingerprint }), seededAt };
+}
+function sameCursor(left, right) {
+    return (left.nextSessionSeq === right.nextSessionSeq &&
+        left.persistedSequence === right.persistedSequence &&
+        left.lastEventId === right.lastEventId);
+}
+function producerSequenceKey(event) {
+    return `${event.producerId}\u0000${event.producerEpoch}\u0000${event.sequence}`;
+}
+function canonicalJson(value) {
+    if (value === null || typeof value !== 'object')
+        return JSON.stringify(value) ?? 'null';
+    if (Array.isArray(value))
+        return `[${value.map((entry) => canonicalJson(entry)).join(',')}]`;
+    const entries = Object.entries(value)
+        .filter(([, entry]) => entry !== undefined)
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+    return `{${entries
+        .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`)
+        .join(',')}}`;
+}
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function hasOnlyKeys(record, allowed) {
+    return Object.keys(record).every((key) => allowed.includes(key));
+}
+function isFiniteNumber(value) {
+    return typeof value === 'number' && Number.isFinite(value);
+}
+function isNonNegativeInteger(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+function isPositiveInteger(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+function isBoundedText(value, maximum = MAX_EVENT_TEXT_LENGTH) {
+    return typeof value === 'string' && value.length > 0 && value.length <= maximum;
+}
+function positiveIntegerOption(value, fallback, name) {
+    const resolved = value ?? fallback;
+    if (!isPositiveInteger(resolved))
+        throw new RangeError(`${name} must be a positive integer`);
+    return resolved;
+}
+function errorText(error) {
+    const raw = error instanceof Error
+        ? error.message
+        : typeof error === 'string'
+            ? error
+            : 'unknown replay error';
+    return boundedError(raw.length === 0 ? 'unknown replay error' : raw);
+}
+function boundedError(value) {
+    return value.length <= MAX_ERROR_LENGTH ? value : value.slice(0, MAX_ERROR_LENGTH);
+}

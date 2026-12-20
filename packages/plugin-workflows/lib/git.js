@@ -186,6 +186,52 @@ const DIGEST_MAX_ENTRY_RAW_BYTES = 64 * 1024 * 1024;
 const DIGEST_MAX_TOTAL_RAW_BYTES = 96 * 1024 * 1024;
 const DIGEST_MAX_ENTRIES = 16;
 const SHA256_HEX = /^[0-9a-f]{64}$/u;
+const INDEX_OID = /^[0-9a-f]{40,64}$/u;
+const INDEX_MODES = new Set(['100644', '100755', '120000', '160000']);
+function statHint(info) {
+    // Stat fields are only a change detector: a mismatch forces a Git/content
+    // recheck, a match never proves content is unchanged.
+    return `${String(info.mode)}:${String(info.size)}:${String(info.mtimeNs)}:${String(info.ctimeNs)}:${String(info.ino)}:${String(info.dev)}`;
+}
+function expectedGitType(info, mode) {
+    if (mode === '120000')
+        return info.isSymbolicLink();
+    if (mode === '160000')
+        return info.isDirectory();
+    return info.isFile();
+}
+function parseIndexRecords(raw) {
+    const records = new Map();
+    let cacheable = true;
+    for (const token of raw.toString('utf8').split('\0')) {
+        if (token === '')
+            continue;
+        const tab = token.indexOf('\t');
+        if (tab < 0) {
+            cacheable = false;
+            continue;
+        }
+        const meta = token.slice(0, tab).split(' ');
+        const [mode, oid, stage] = meta;
+        const path = token.slice(tab + 1);
+        if (meta.length !== 3 ||
+            mode === undefined ||
+            oid === undefined ||
+            stage === undefined ||
+            !INDEX_MODES.has(mode) ||
+            !INDEX_OID.test(oid) ||
+            !/^[0-3]$/u.test(stage) ||
+            path === '') {
+            cacheable = false;
+            continue;
+        }
+        if (stage !== '0' || records.has(path))
+            cacheable = false;
+        if (!records.has(path))
+            records.set(path, { path, mode, oid, stage });
+    }
+    return { records, cacheable };
+}
 const digestMetrics = {
     filesScanned: 0,
     bytesHashed: 0,
@@ -476,7 +522,7 @@ async function validateDigestEntry(entry, runGit, signal, preloadedEntries) {
         }
         let info;
         try {
-            info = await lstat(absolute);
+            info = await lstat(absolute, { bigint: true });
         }
         catch (error) {
             if (signal.aborted)
@@ -493,8 +539,16 @@ async function validateDigestEntry(entry, runGit, signal, preloadedEntries) {
             valid = false;
             return;
         }
+        if (state.kind === 'git') {
+            // Unchanged tracked inputs are proven by Git identity; the stat hint only
+            // detects a possible working-tree change without re-reading clean files.
+            if (!expectedGitType(info, state.mode) || statHint(info) !== state.hint) {
+                valid = false;
+            }
+            return;
+        }
         if (info.isSymbolicLink()) {
-            if (state.kind !== 'symlink' || (info.mode & 0o777) !== state.mode) {
+            if (state.kind !== 'symlink' || Number(info.mode & 511n) !== state.mode) {
                 valid = false;
                 return;
             }
@@ -515,7 +569,7 @@ async function validateDigestEntry(entry, runGit, signal, preloadedEntries) {
                 valid = false;
             return;
         }
-        if (!info.isFile() || state.kind !== 'file' || (info.mode & 0o777) !== state.mode) {
+        if (!info.isFile() || state.kind !== 'file' || Number(info.mode & 511n) !== state.mode) {
             valid = false;
             return;
         }
@@ -695,6 +749,27 @@ async function computeWorktreeDigest(root, cwd, runGit, signal, options) {
         headBytes = undefined;
     }
     throwIfAbortedSignal(signal);
+    let status;
+    if (options.preloadedStatus !== undefined) {
+        status = Buffer.isBuffer(options.preloadedStatus)
+            ? options.preloadedStatus
+            : Buffer.from(options.preloadedStatus, 'utf8');
+    }
+    else {
+        digestMetrics.statusCalls += 1;
+        try {
+            status = await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], cwd, signal);
+        }
+        catch (error) {
+            rethrowIfAborted(error, signal);
+            return undefined;
+        }
+    }
+    throwIfAbortedSignal(signal);
+    const entries = parseStatus(status);
+    const dirtyPaths = new Set(entries
+        .filter((entry) => entry.code !== '??' && entry.code !== '!!')
+        .map((entry) => entry.path));
     let cacheable = true;
     const rawBudget = { remaining: DIGEST_MAX_ENTRY_RAW_BYTES };
     const trackedStates = new Map();
@@ -726,10 +801,13 @@ async function computeWorktreeDigest(root, cwd, runGit, signal, options) {
         if (indexDigest === 'missing' || excludeDigest === 'missing')
             cacheable = false;
         throwIfAbortedSignal(signal);
-        const trackedRaw = (await runGit(['ls-files', '-z', '--cached'], root, signal)).toString('utf8');
+        const trackedRaw = await runGit(['ls-files', '-s', '-z', '--cached'], root, signal);
         const otherRaw = (await runGit(['ls-files', '-z', '--others', '--exclude-standard'], root, signal)).toString('utf8');
         throwIfAbortedSignal(signal);
-        const trackedPaths = [...new Set(trackedRaw.split('\0').filter((path) => path !== ''))];
+        const parsedIndex = parseIndexRecords(trackedRaw);
+        if (!parsedIndex.cacheable)
+            cacheable = false;
+        const trackedPaths = [...parsedIndex.records.keys()];
         const untrackedCandidatePaths = [
             ...new Set(otherRaw.split('\0').filter((path) => path !== '' && !ignoredForDigest(path))),
         ];
@@ -764,9 +842,49 @@ async function computeWorktreeDigest(root, cwd, runGit, signal, options) {
                 cacheable = false;
                 return;
             }
+            const record = parsedIndex.records.get(path);
+            if (record === undefined) {
+                cacheable = false;
+                return;
+            }
+            if (!dirtyPaths.has(path)) {
+                // Clean tracked inputs rely on Git's immutable index identity. Only a
+                // stat hint is retained so an external edit can invalidate the cache
+                // without re-reading or hashing every clean tracked file.
+                let info;
+                try {
+                    info = await lstat(absolute, { bigint: true });
+                }
+                catch (error) {
+                    if (signal?.aborted === true)
+                        throw error;
+                    if (isMissingPathError(error)) {
+                        trackedStates.set(path, {
+                            kind: 'git',
+                            mode: record.mode,
+                            oid: record.oid,
+                            hint: 'missing',
+                        });
+                        return;
+                    }
+                    cacheable = false;
+                    return;
+                }
+                if (!expectedGitType(info, record.mode)) {
+                    cacheable = false;
+                    return;
+                }
+                trackedStates.set(path, {
+                    kind: 'git',
+                    mode: record.mode,
+                    oid: record.oid,
+                    hint: statHint(info),
+                });
+                return;
+            }
             let info;
             try {
-                info = await lstat(absolute);
+                info = await lstat(absolute, { bigint: true });
             }
             catch (error) {
                 if (signal?.aborted === true)
@@ -792,7 +910,7 @@ async function computeWorktreeDigest(root, cwd, runGit, signal, options) {
                 const bytes = Buffer.from(target, 'utf8');
                 trackedStates.set(path, {
                     kind: 'symlink',
-                    mode: info.mode & 0o777,
+                    mode: Number(info.mode & 511n),
                     content: bytes,
                     size: bytes.length,
                 });
@@ -808,15 +926,15 @@ async function computeWorktreeDigest(root, cwd, runGit, signal, options) {
                 const state = makeContentState(preloaded.content, rawBudget, (bytes) => {
                     digestMetrics.bytesHashed += bytes;
                 });
-                trackedStates.set(path, { kind: 'file', mode: info.mode & 0o777, ...state });
+                trackedStates.set(path, { kind: 'file', mode: Number(info.mode & 511n), ...state });
                 return;
             }
             if (preloaded?.sha256 !== undefined) {
                 trackedStates.set(path, {
                     kind: 'file',
-                    mode: info.mode & 0o777,
+                    mode: Number(info.mode & 511n),
                     sha256: preloaded.sha256,
-                    size: info.size,
+                    size: Number(info.size),
                 });
                 return;
             }
@@ -834,7 +952,7 @@ async function computeWorktreeDigest(root, cwd, runGit, signal, options) {
             const state = makeContentState(buffer, rawBudget, (bytes) => {
                 digestMetrics.bytesHashed += bytes;
             });
-            trackedStates.set(path, { kind: 'file', mode: info.mode & 0o777, ...state });
+            trackedStates.set(path, { kind: 'file', mode: Number(info.mode & 511n), ...state });
         });
         await forEachLimited(untrackedCandidatePaths, DIGEST_CONCURRENCY, async (path) => {
             throwIfAbortedSignal(signal);
@@ -895,24 +1013,6 @@ async function computeWorktreeDigest(root, cwd, runGit, signal, options) {
         cacheable = false;
     }
     throwIfAbortedSignal(signal);
-    let status;
-    if (options.preloadedStatus !== undefined) {
-        status = Buffer.isBuffer(options.preloadedStatus)
-            ? options.preloadedStatus
-            : Buffer.from(options.preloadedStatus, 'utf8');
-    }
-    else {
-        digestMetrics.statusCalls += 1;
-        try {
-            status = await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], cwd, signal);
-        }
-        catch (error) {
-            rethrowIfAborted(error, signal);
-            return undefined;
-        }
-    }
-    throwIfAbortedSignal(signal);
-    const entries = parseStatus(status);
     const visible = entries.filter((entry) => !ignoredForDigest(entry.path));
     const sorted = [...visible].sort((left, right) => left.path.localeCompare(right.path));
     const untrackedContent = new Map();

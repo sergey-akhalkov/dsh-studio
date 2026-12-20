@@ -1,5 +1,5 @@
 import { eventArea } from './runtime/event-intake.js';
-import { compareShadowOutcomes, } from './runtime/shadow.js';
+import { compareShadowOutcomes, normalizeShadowOutcome, } from './runtime/shadow.js';
 /**
  * Host-facing shadow differential observation and downgrade readiness.
  * Evaluators are injected pure functions; this module performs no I/O, never
@@ -26,12 +26,18 @@ export class ShadowObserver {
         this.capacity = Number.isFinite(requested) ? Math.max(1, Math.floor(requested)) : 256;
         this.now = options.now ?? (() => Date.now());
     }
-    observe(event, evaluators) {
+    observe(event, evaluators, point) {
         const failures = [];
         const evaluate = (side, evaluator) => {
             try {
+                if (typeof evaluator !== 'function') {
+                    failures.push({ side, message: 'shadow evaluator must be a function' });
+                    return EMPTY_OUTCOME;
+                }
                 const outcome = evaluator(event);
                 if (isThenable(outcome)) {
+                    // Contain a rejected thenable so an async evaluator never becomes an unhandled rejection.
+                    void Promise.resolve(outcome).catch(() => undefined);
                     failures.push({ side, message: 'shadow evaluators must be synchronous' });
                     return EMPTY_OUTCOME;
                 }
@@ -39,22 +45,31 @@ export class ShadowObserver {
                     failures.push({ side, message: 'evaluator returned an invalid shadow outcome' });
                     return EMPTY_OUTCOME;
                 }
-                return outcome;
+                return normalizeShadowOutcome(outcome);
             }
             catch (error) {
                 failures.push({ side, message: failureMessage(error) });
                 return EMPTY_OUTCOME;
             }
         };
-        const legacy = evaluate('legacy', evaluators.legacy);
-        const runtime = evaluate('runtime', evaluators.runtime);
-        const comparison = compareShadowOutcomes(event.eventId, legacy, runtime);
+        const supplied = typeof evaluators === 'object' && evaluators !== null ? evaluators : {};
+        const legacy = evaluate('legacy', supplied.legacy);
+        const runtime = evaluate('runtime', supplied.runtime);
+        const eventId = readEventId(event);
+        const comparison = compareShadowOutcomes(eventId, legacy, runtime);
+        const normalizedPoint = point !== undefined &&
+            (point.kind === 'trigger' || point.kind === 'decision') &&
+            typeof point.id === 'string' &&
+            point.id.length > 0
+            ? Object.freeze({ kind: point.kind, id: point.id })
+            : undefined;
         const record = Object.freeze({
-            eventId: event.eventId,
+            eventId,
             observedAt: this.now(),
             equal: comparison.equal && failures.length === 0,
             comparison,
             failures: Object.freeze(failures),
+            ...(normalizedPoint === undefined ? {} : { point: normalizedPoint }),
         });
         if (this.entries.length >= this.capacity)
             this.entries.shift();
@@ -161,4 +176,12 @@ function isStringRecord(value) {
 function failureMessage(error) {
     const raw = error instanceof Error ? error.message : String(error);
     return raw.length <= MAX_FAILURE_MESSAGE ? raw : `${raw.slice(0, MAX_FAILURE_MESSAGE - 1)}…`;
+}
+function readEventId(value) {
+    if (typeof value === 'object' && value !== null) {
+        const eventId = value.eventId;
+        if (typeof eventId === 'string' && eventId.length > 0)
+            return eventId;
+    }
+    return '<invalid-event>';
 }

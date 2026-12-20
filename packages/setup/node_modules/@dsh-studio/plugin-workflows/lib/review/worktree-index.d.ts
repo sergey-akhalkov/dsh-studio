@@ -51,6 +51,11 @@ export declare class WorktreeIndex {
     private readonly gitDigestCache;
     private readonly identityPromises;
     private refreshQueue;
+    private hasState;
+    private gitIdentityKey;
+    private indexPath;
+    private statHints;
+    private canonicalCache;
     constructor(root: string, runGit?: GitRunner);
     /** Mark paths as possibly changed. Content is verified by the next refresh. */
     invalidate(paths: readonly string[]): void;
@@ -62,5 +67,6 @@ export declare class WorktreeIndex {
     private identity;
     private gitDigest;
     private runRefresh;
+    private statHintsMatch;
     private workingDigest;
 }

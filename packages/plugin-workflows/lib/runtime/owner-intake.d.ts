@@ -2,6 +2,10 @@ import type { ProjectionStore } from './projections.js';
 export declare const DEFAULT_OWNER_INTAKE_MAX_ENTRIES = 1024;
 export declare const DEFAULT_OWNER_INTAKE_BASE_DELAY_MS = 100;
 export declare const DEFAULT_OWNER_INTAKE_MAX_DELAY_MS = 30000;
+/** execution/scope.ts returns this exact reason for unsupported owner prose. */
+export declare const UNSUPPORTED_OWNER_TEXT_MESSAGE = "the owner request is not a supported explicit scope or OpenSpec command; provide a structured scope, /openspec-apply-change <change>, or /openspec-archive-change <change>";
+/** Canonical key for one workspace queue; Windows paths differ only by case or separators. */
+export declare function ownerIntakeWorkspaceKey(value: string): string;
 export interface OwnerIntakeObservation {
     readonly eventId: string;
     readonly scopeId: string;
@@ -28,6 +32,10 @@ export interface StoredOwnerIntakeRecord {
 export interface OwnerIntakeStorage {
     load(): Promise<readonly StoredOwnerIntakeRecord[]> | readonly StoredOwnerIntakeRecord[];
     save(records: readonly StoredOwnerIntakeRecord[]): Promise<void> | void;
+    /** Drop the replay payload of a settled or rejected observation. */
+    forget?(eventId: string): void;
+    /** Release workspace queue ownership held by this storage instance. */
+    release?(): Promise<void> | void;
 }
 export type OwnerIntakeAttempt = {
     readonly status: 'applied';
@@ -92,7 +100,9 @@ export declare class OwnerIntakeRetry {
     private readonly maxEntries;
     private readonly entries;
     private readonly settled;
-    private startPromise;
+    private loadInFlight;
+    private loadRetryTimer;
+    private loadRetryAttempt;
     private loaded;
     private unavailable;
     private disposed;
@@ -116,11 +126,14 @@ export declare class OwnerIntakeRetry {
     inspect(eventId: string): OwnerIntakeRecord | undefined;
     flush(): Promise<void>;
     dispose(): Promise<void>;
-    private loadState;
+    private beginLoad;
+    private attemptLoad;
+    private scheduleLoadRetry;
     private markUnavailable;
     private armTimer;
     private runDue;
     private runAttempt;
+    private forgetPayload;
     private markSettled;
     private delayFor;
     private touch;

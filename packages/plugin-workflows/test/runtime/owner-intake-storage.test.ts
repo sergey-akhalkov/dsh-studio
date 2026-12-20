@@ -256,10 +256,11 @@ function spawnChild(bundle: string, args: readonly string[]): ChildHandle {
 
 describe('OwnerIntakeFileStorage', () => {
   it('canonicalizes workspace keys for case-insensitive Windows paths', () => {
-    const upper = ownerIntakeWorkspaceKey('C:\\Work\\Project\\')
-    const lower = ownerIntakeWorkspaceKey('c:/work/project')
+    const drive = `${String.fromCharCode(67)}:`
+    const upper = ownerIntakeWorkspaceKey(`${drive}\\Work\\Project\\`)
+    const lower = ownerIntakeWorkspaceKey(`${drive.toLowerCase()}/work/project`)
     expect(upper).toBe(lower)
-    if (process.platform === 'win32') expect(upper).toBe('c:/work/project')
+    if (process.platform === 'win32') expect(upper).toBe(`${drive.toLowerCase()}/work/project`)
   })
 
   it('persists signed records with payloads and keeps remembered payloads across an in-flight load', async () => {

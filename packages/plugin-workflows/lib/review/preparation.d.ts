@@ -21,6 +21,13 @@ export interface PreparedReviewInputs {
     readonly changed: readonly WorktreeIndexEntry[];
     readonly snapshotKeyInputs: WorktreeSnapshotKeyInputs;
 }
+/** Default period for full background reconciliation of tracked worktrees. */
+export declare const WORKTREE_RECONCILIATION_INTERVAL_MS = 60000;
+export interface WorktreeReconciliationOptions {
+    readonly intervalMs?: number;
+    readonly signal?: AbortSignal;
+    readonly onError?: (error: unknown) => void;
+}
 /** The shared incremental index for one worktree (and Git runner). */
 export declare function worktreeIndexFor(worktree: string, runGit?: GitRunner): WorktreeIndex;
 /**
@@ -35,3 +42,10 @@ export declare function prepareReviewInputs(worktree: string, runGit?: GitRunner
 export declare function invalidatePreparedReviewInputs(worktree: string, paths?: readonly string[]): void;
 /** Drop cached indexes (all worktrees, or one) without touching working trees. */
 export declare function clearPreparedReviewInputs(worktree?: string): void;
+/**
+ * Background periodic full reconciliation: re-reads dirty/untracked inputs and
+ * re-runs the Git status walk even without a watcher/tool invalidation signal.
+ * Consumers sharing the same worktree/runner/period share one timer. Returns an
+ * idempotent stop function; the last stop aborts an in-flight refresh.
+ */
+export declare function startWorktreeReconciliation(worktree: string, runGit?: GitRunner, options?: WorktreeReconciliationOptions): () => void;

@@ -2,21 +2,27 @@ import { resolve } from 'node:path';
 import { defaultGit } from '../git.js';
 import { RuntimeScheduler } from '../runtime/scheduler.js';
 import { ReviewPreparationOrchestrator, } from './dependency-preparation.js';
+import { startWorktreeReconciliation, WORKTREE_RECONCILIATION_INTERVAL_MS } from './preparation.js';
 export class HostReviewPreparation {
     orchestrator = new ReviewPreparationOrchestrator(new RuntimeScheduler());
     scopes = new Map();
     generations = new Map();
+    reconcileIntervalMs;
+    reconcilers = new Map();
+    constructor(options = {}) {
+        this.reconcileIntervalMs = options.reconcileIntervalMs ?? WORKTREE_RECONCILIATION_INTERVAL_MS;
+    }
     generationOf(workspace) {
         return this.generations.get(keyOf(workspace)) ?? 0;
     }
     async prepare(input, signal) {
         const request = this.requestFor(input);
-        this.track(input.workspace, input.scopeId);
+        this.track(input);
         return this.orchestrator.prepare(request, signal);
     }
     async prewarm(input) {
         const request = this.requestFor(input);
-        this.track(input.workspace, input.scopeId);
+        this.track(input);
         await this.orchestrator.prewarm(request);
     }
     invalidate(workspace, _paths) {
@@ -34,14 +40,33 @@ export class HostReviewPreparation {
         return invalidated;
     }
     dispose() {
+        for (const stop of this.reconcilers.values())
+            stop();
+        this.reconcilers.clear();
         for (const workspace of [...this.scopes.keys()])
             this.invalidate(workspace);
     }
-    track(workspace, scopeId) {
+    track(input) {
+        const workspace = input.workspace;
+        const scopeId = input.scopeId;
         const key = keyOf(workspace);
         const scopeIds = this.scopes.get(key) ?? new Set();
         scopeIds.add(scopeId);
         this.scopes.set(key, scopeIds);
+        this.startReconciliation(input);
+    }
+    startReconciliation(input) {
+        if (!(this.reconcileIntervalMs > 0))
+            return;
+        const worktree = resolve(input.worktree ?? input.workspace);
+        const runGit = input.runGit ?? defaultGit;
+        const key = `${keyOf(input.workspace)}\u0000${worktree}\u0000${String(this.reconcileIntervalMs)}`;
+        if (this.reconcilers.has(key))
+            return;
+        const stop = startWorktreeReconciliation(worktree, runGit, {
+            intervalMs: this.reconcileIntervalMs,
+        });
+        this.reconcilers.set(key, stop);
     }
     requestFor(input) {
         const workspaceId = keyOf(input.workspace);

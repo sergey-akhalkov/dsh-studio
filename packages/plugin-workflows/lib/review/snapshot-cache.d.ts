@@ -23,9 +23,17 @@ export interface SnapshotManifestFile {
     readonly mode: SnapshotFileMode;
     readonly type: SnapshotFileType;
 }
+export interface SnapshotBaseReference {
+    readonly key: string;
+    readonly manifestSha256: string;
+}
 export interface SnapshotManifest {
     readonly version: 1;
     readonly files: readonly SnapshotManifestFile[];
+    /** Shared base snapshot whose unchanged files this snapshot inherits. */
+    readonly base?: SnapshotBaseReference;
+    /** Files physically stored in this snapshot directory when `base` is used. */
+    readonly stored?: readonly string[];
 }
 export interface ImmutableSnapshot {
     readonly key: string;
@@ -91,6 +99,9 @@ export interface SnapshotCacheStats {
     readonly cancels: number;
     readonly stale: number;
     readonly evictions: number;
+    readonly sharedBases: number;
+    readonly filesCopied: number;
+    readonly filesInherited: number;
 }
 export interface SnapshotCacheOptions {
     readonly cacheDir: string;
@@ -128,6 +139,8 @@ export declare class SnapshotCache {
     readonly leasesDir: string;
     private readonly entries;
     private readonly pendingCleanup;
+    private readonly latestByScope;
+    private latestScanned;
     private readonly counters;
     constructor(options: string | SnapshotCacheOptions);
     get stats(): SnapshotCacheStats;
@@ -138,6 +151,8 @@ export declare class SnapshotCache {
     publish(input: SnapshotPublishInput): Promise<ImmutableSnapshot>;
     open(scopeIdentity: string, input: SnapshotOpenInput): Promise<SnapshotLease>;
     evict(target: string | ImmutableSnapshot): Promise<void>;
+    /** A target plus every snapshot whose base chain descends from it. */
+    private evictKeysOf;
     private oneShot;
     private initializeEntry;
     private startBuild;
@@ -148,5 +163,11 @@ export declare class SnapshotCache {
     private leaseFilePath;
     private trackCleanup;
     private waitForCleanup;
+    private scopeKeyOf;
+    private recordLatest;
+    private forgetLatest;
+    private ensureLatestScanned;
+    /** Reuse the latest verified same-scope snapshot as an immutable base. */
+    private findBase;
     private buildSnapshot;
 }

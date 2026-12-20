@@ -24,16 +24,24 @@ export interface HostReviewPreparationInput<TSnapshot> {
     readonly lookupChangedFiles?: (context: PreparationStageContext) => readonly ReviewPreparationChangedFile[] | Promise<readonly ReviewPreparationChangedFile[]>;
     readonly verifyFreshness: (captured: PreventivePreparation, prepared: PreparedReviewPreparation<TSnapshot>) => boolean | Promise<boolean>;
 }
+export interface HostReviewPreparationOptions {
+    /** Background full-reconciliation period per tracked worktree; 0 disables it. */
+    readonly reconcileIntervalMs?: number;
+}
 export declare class HostReviewPreparation<TSnapshot> {
     private readonly orchestrator;
     private readonly scopes;
     private readonly generations;
+    private readonly reconcileIntervalMs;
+    private readonly reconcilers;
+    constructor(options?: HostReviewPreparationOptions);
     generationOf(workspace: string): number;
     prepare(input: HostReviewPreparationInput<TSnapshot>, signal?: AbortSignal): Promise<PreparedReviewPreparation<TSnapshot>>;
     prewarm(input: HostReviewPreparationInput<TSnapshot>): Promise<void>;
     invalidate(workspace: string, _paths?: readonly string[]): boolean;
     dispose(): void;
     private track;
+    private startReconciliation;
     private requestFor;
 }
 export interface HostPreparationInvalidator {

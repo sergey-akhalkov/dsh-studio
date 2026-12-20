@@ -3,13 +3,13 @@ export function normalizeShadowOutcome(outcome) {
         const result = {};
         for (const key of Object.keys(record).sort())
             result[key] = String(record[key]);
-        return result;
+        return Object.freeze(result);
     };
-    return {
+    return Object.freeze({
         triggers: sorted(outcome.triggers),
         decisions: sorted(outcome.decisions),
-        obligations: [...new Set(outcome.obligations.map(String))].sort(),
-    };
+        obligations: Object.freeze([...new Set(outcome.obligations.map(String))].sort()),
+    });
 }
 export function compareShadowOutcomes(eventId, legacy, runtime) {
     const left = normalizeShadowOutcome(legacy);
@@ -43,13 +43,20 @@ export function compareShadowOutcomes(eventId, legacy, runtime) {
             });
         }
     }
-    return { eventId, equal: differences.length === 0, differences, legacy: left, runtime: right };
+    return Object.freeze({
+        eventId,
+        equal: differences.length === 0,
+        differences: Object.freeze(differences.map((difference) => Object.freeze(difference))),
+        legacy: left,
+        runtime: right,
+    });
 }
 export class ShadowComparisonRecorder {
     entries = [];
     capacity;
     constructor(options = {}) {
-        this.capacity = Math.max(1, options.capacity ?? 256);
+        const requested = options.capacity ?? 256;
+        this.capacity = Number.isFinite(requested) ? Math.max(1, Math.floor(requested)) : 256;
     }
     /** Compare pure outcomes; never executes legacy or runtime effects. */
     observe(eventId, legacy, runtime) {

@@ -2,6 +2,37 @@ import { Worker } from 'node:worker_threads';
 export const DEFAULT_MAX_HEAVY_WORKERS = 2;
 export const DEFAULT_MAX_HEAVY_QUEUE_ITEMS = 1024;
 export const DEFAULT_MAX_ACTOR_QUEUE_ITEMS = 1024;
+export const HEAVY_TASK_NAMES = [
+    'echo',
+    'sha256',
+    'wait',
+    'recovery/execution',
+    'recovery/change-lead',
+    'reconciliation/assessments',
+    'adoption/verify',
+    'trigger/evaluate',
+    'trigger/classify-intent',
+    'trigger/evaluate-intent',
+    'prompt/active-runs',
+    'retention/plan',
+    'runtime/cold-start-replay',
+    'projection/verify',
+    'review/context',
+    'review/prepare-inputs',
+    'review/worktree-digest',
+    'review/input-signature',
+    'review/changed-inputs',
+    'review/snapshot-key',
+    'review/snapshot-verify',
+    'evidence/verify',
+    'evidence/spec-digest',
+    'evidence/review-digest',
+    'evidence/hash-spec-artifacts',
+];
+const HEAVY_TASK_NAME_SET = new Set(HEAVY_TASK_NAMES);
+export function isHeavyTaskName(value) {
+    return typeof value === 'string' && HEAVY_TASK_NAME_SET.has(value);
+}
 export class RuntimeWorkerError extends Error {
     name = 'RuntimeWorkerError';
     code;
@@ -50,7 +81,7 @@ function isHostAction(value) {
         typeof action.name === 'string' &&
         typeof action.at === 'number');
 }
-class HeavyWorkerPool {
+export class HeavyWorkerPool {
     entry;
     maxWorkers;
     maxQueueItems;
@@ -94,8 +125,31 @@ class HeavyWorkerPool {
                 continue;
             entry.current = undefined;
             entry.retired = true;
+            entry.cancelled = true;
             void entry.worker.terminate().catch(() => undefined);
         }
+    }
+    /** Cancel one queued or running job; caller settles its promise. */
+    cancelJob(jobId) {
+        let cancelled = false;
+        for (let index = this.queue.length - 1; index >= 0; index -= 1) {
+            const job = this.queue[index];
+            if (job !== undefined && job.jobId === jobId) {
+                this.queue.splice(index, 1);
+                cancelled = true;
+            }
+        }
+        for (const entry of this.workers) {
+            const job = entry.current;
+            if (job === undefined || job.jobId !== jobId)
+                continue;
+            entry.current = undefined;
+            entry.retired = true;
+            entry.cancelled = true;
+            cancelled = true;
+            void entry.worker.terminate().catch(() => undefined);
+        }
+        return cancelled;
     }
     dispose() {
         if (this.disposePromise !== undefined)
@@ -144,7 +198,13 @@ class HeavyWorkerPool {
         const worker = new Worker(this.entry, {
             workerData: { role: 'heavy' },
         });
-        const entry = { worker, current: undefined, retired: false, ready: false };
+        const entry = {
+            worker,
+            current: undefined,
+            retired: false,
+            cancelled: false,
+            ready: false,
+        };
         this.workers.add(entry);
         worker.on('message', (raw) => this.handleMessage(entry, raw));
         worker.on('error', (error) => this.handleError(entry, error));
@@ -209,7 +269,7 @@ class HeavyWorkerPool {
         }
         if (this.disposed)
             return;
-        if (!entry.ready) {
+        if (!entry.ready && !entry.cancelled) {
             // A worker that failed to boot must not respawn forever; fail queued work instead.
             const failed = this.queue.splice(0);
             for (const queued of failed) {

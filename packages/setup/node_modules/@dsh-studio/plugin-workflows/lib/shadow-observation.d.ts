@@ -11,12 +11,19 @@ export interface ShadowEvaluators<E> {
     readonly legacy: (event: Readonly<E>) => ShadowOutcome;
     readonly runtime: (event: Readonly<E>) => ShadowOutcome;
 }
+export type ShadowObservationPointKind = 'trigger' | 'decision';
+export interface ShadowObservationPoint {
+    readonly kind: ShadowObservationPointKind;
+    /** The host trigger or decision point id that produced this observation. */
+    readonly id: string;
+}
 export interface ShadowObservationRecord {
     readonly eventId: string;
     readonly observedAt: number;
     readonly equal: boolean;
     readonly comparison: ShadowComparison;
     readonly failures: readonly ShadowEvaluatorFailure[];
+    readonly point?: ShadowObservationPoint;
 }
 export interface ShadowObservationReport extends ShadowParityReport {
     readonly failed: number;
@@ -40,7 +47,7 @@ export declare class ShadowObserver {
     constructor(options?: ShadowObserverOptions);
     observe<E extends {
         readonly eventId: string;
-    }>(event: E, evaluators: ShadowEvaluators<E>): ShadowObservationRecord;
+    }>(event: E, evaluators: ShadowEvaluators<E>, point?: ShadowObservationPoint): ShadowObservationRecord;
     records(): readonly ShadowObservationRecord[];
     report(): ShadowObservationReport;
     clear(): void;
