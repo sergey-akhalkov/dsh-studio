@@ -20945,19 +20945,20 @@ export function apply(
                           : 'workflows mutation',
                       )
                       if (intakeBlock !== undefined) {
+                        const intakeCode =
+                          intakeBlock.decision.reason === 'owner_intake_pending'
+                            ? 'OWNER_INTAKE_PENDING'
+                            : intakeBlock.decision.reason === 'owner_intake_unresolved'
+                              ? 'OWNER_INTAKE_UNRESOLVED'
+                              : 'OWNER_INTAKE_UNAVAILABLE'
                         return {
                           allow: false,
-                          reason: intakeBlock.reason,
+                          reason: `${intakeCode}: ${intakeBlock.reason}`,
                           status:
                             intakeBlock.decision.reason === 'owner_intake_pending'
                               ? 'PENDING'
                               : 'DENY',
-                          code:
-                            intakeBlock.decision.reason === 'owner_intake_pending'
-                              ? 'OWNER_INTAKE_PENDING'
-                              : intakeBlock.decision.reason === 'owner_intake_unresolved'
-                                ? 'OWNER_INTAKE_UNRESOLVED'
-                                : 'OWNER_INTAKE_UNAVAILABLE',
+                          code: 'decision-denied',
                           retryable: intakeBlock.decision.retryable,
                         }
                       }
