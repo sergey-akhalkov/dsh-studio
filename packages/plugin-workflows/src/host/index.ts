@@ -362,8 +362,8 @@ import {
   writeRun,
   writeRunSync,
 } from './runs.js'
-import { type HandlerSpan, PRIORITY } from './runtime/contracts.js'
-import { HostRuntimeBridge } from './runtime/host-bridge.js'
+import type { HandlerSpan } from './runtime/contracts.js'
+import type { HostRuntimeBridge } from './runtime/host-bridge.js'
 import { HandlerLatencyRecorder, type MeasuredHandler, measuredCallback } from './runtime/spans.js'
 import {
   hostSubagentRunner as buildSubagentRunner,
@@ -2676,36 +2676,13 @@ export function apply(
   const definitionsByWorkspace = new WorkspaceKeyedMap<readonly Definition[]>()
   let storedAuth: HostAuth | undefined
   let authPromise: Promise<HostAuth | undefined> | undefined
-  let runtimeBridge: HostRuntimeBridge | undefined
-  /** Lazily start the background runtime once the host key is available. */
-  const runtimeFor = (): HostRuntimeBridge | undefined => {
-    if (runtimeBridge !== undefined) return runtimeBridge
-    if (storedAuth === undefined) return undefined
-    runtimeBridge = new HostRuntimeBridge({
-      ownerId: `host-${String(process.pid)}`,
-      hmacKey: storedAuth.runtimeJournalKey(),
-      runtimeRoot: (workspace) => join(workspace, '.dsh', 'workflows', 'runtime'),
-    })
-    return runtimeBridge
-  }
   const runInBackground = <T>(
     workspace: string,
     label: string,
     work: () => Promise<T>,
   ): Promise<T> => {
-    const bridge = runtimeFor()
-    if (bridge !== undefined) {
-      const submitted = bridge.enqueue(workspace, {
-        id: `${label}:${randomUUID()}`,
-        priority: PRIORITY.gateOrCancel,
-        workspaceId: workspace,
-        // Prepared close/gate/record work is coordinator work, not a CPU-heavy
-        // worker slot; long-lived barriers must not starve unrelated sessions.
-        heavy: false,
-        run: work,
-      })
-      if (submitted.ok) return submitted.promise
-    }
+    void workspace
+    void label
     return new Promise<T>((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
         void Promise.resolve().then(work).then(resolvePromise, rejectPromise)
@@ -2733,43 +2710,82 @@ export function apply(
       'workspaceId' | 'kind' | 'payload'
     > = {},
   ): void => {
-    const bridge = runtimeFor()
-    if (bridge === undefined) return
-    try {
-      bridge.submit(workspace, { kind, payload, ...context })
-    } catch {
-      // Runtime intake is observational; a rejected compact event never fails a handler.
-    }
+    // The reducer-backed runtime is not wired until its host rule reducer exists;
+    // persisting events without one would leave them permanently unapplied.
+    void workspace
+    void kind
+    void payload
+    void context
   }
-  /** Monotonic external activity per session; handler events bump it, own dispatches do not. */
+  /** Monotonic significant external activity; synthetic pending-close steps do not bump it. */
   const externalActivityEpochs = new Map<string, number>()
-  const bumpExternalActivity = (sessionId: string): void => {
+  const workspaceExternalActivityEpochs = new Map<string, number>()
+  const PENDING_CLOSE_STEER = 'workflows state is being prepared; retry close'
+  const bumpWorkspaceExternalActivity = (workspace: string): void => {
+    const workspaceKey = workspaceStoreKey(workspace)
+    workspaceExternalActivityEpochs.set(
+      workspaceKey,
+      (workspaceExternalActivityEpochs.get(workspaceKey) ?? 0) + 1,
+    )
+  }
+  const bumpExternalActivity = (workspace: string, sessionId: string): void => {
     externalActivityEpochs.set(sessionId, (externalActivityEpochs.get(sessionId) ?? 0) + 1)
+    bumpWorkspaceExternalActivity(workspace)
   }
   const recordedTurnStopPayloads = new WeakSet<object>()
+  const pendingCloseStepEpochs = new Map<string, number>()
+  const closeStepEpochKey = (workspace: string, sessionId: string, turn: number): string =>
+    `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`
   type ChangeLeadAssignment = Awaited<
     ReturnType<typeof executionService.resolveChangeLeadBySession>
   >
-  const changeLeadAssignments = new Map<string, { readonly assignment: ChangeLeadAssignment }>()
-  const changeLeadRefreshing = new Set<string>()
-  const changeLeadKey = (workspace: string, sessionId: string): string =>
-    `${workspaceStoreKey(workspace)}\u0000${sessionId}`
-  const refreshChangeLeadAssignment = (workspace: string, sessionId: string): void => {
+  type ActiveChangeLeadAssignment = NonNullable<ChangeLeadAssignment>
+  type ChangeLeadProof =
+    | {
+        readonly status: 'assigned'
+        readonly assignment: ActiveChangeLeadAssignment
+        readonly registryGeneration: number
+      }
+    | { readonly status: 'unassigned'; readonly registryGeneration: number }
+    | { readonly status: 'unavailable'; readonly reason: string }
+  const changeLeadProofs = new Map<string, ChangeLeadProof>()
+  const changeLeadProofPreparing = new Set<string>()
+  const prepareChangeLeadProof = (
+    workspace: string,
+    sessionId: string,
+    generation: number,
+    proofKey: string,
+  ): void => {
     if (!executionService.enabled || pluginDisposed) return
-    const key = changeLeadKey(workspace, sessionId)
-    if (changeLeadRefreshing.has(key)) return
-    const generation = sessionGeneration(sessionId)
-    changeLeadRefreshing.add(key)
+    if (changeLeadProofPreparing.has(proofKey)) return
+    changeLeadProofPreparing.add(proofKey)
     backgroundTask(workspace, 'change-lead-state', async () => {
       try {
-        const assignment = await executionService
-          .resolveChangeLeadBySession(workspace, sessionId)
-          .catch(() => null)
-        if (assignment === null) return
+        let proof: ChangeLeadProof
+        try {
+          const state = await executionService.snapshotState(workspace)
+          const assignment = Object.values(state.changeLeads ?? {}).find(
+            (entry) => entry.state === 'active' && entry.leadSessionId === sessionId,
+          )
+          proof =
+            assignment === undefined
+              ? { status: 'unassigned', registryGeneration: state.generation }
+              : { status: 'assigned', assignment, registryGeneration: state.generation }
+        } catch (error) {
+          proof = {
+            status: 'unavailable',
+            reason:
+              error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300),
+          }
+        }
         if (pluginDisposed || sessionGeneration(sessionId) !== generation) return
-        changeLeadAssignments.set(key, { assignment })
+        if (changeLeadProofs.size >= 256) {
+          const oldest = changeLeadProofs.keys().next().value
+          if (oldest !== undefined) changeLeadProofs.delete(oldest)
+        }
+        changeLeadProofs.set(proofKey, proof)
       } finally {
-        changeLeadRefreshing.delete(key)
+        changeLeadProofPreparing.delete(proofKey)
       }
     })
   }
@@ -4197,7 +4213,6 @@ export function apply(
         watchChanges(workspace)
         void loadDefinitions(workspace)
         recoverIfNeeded(workspace)
-        refreshChangeLeadAssignment(workspace, String(session.id))
       }
     } catch {
       // A session without a usable workspace keeps the rest of the host working.
@@ -4205,11 +4220,6 @@ export function apply(
   }
   ctx.effect(() => () => {
     pluginDisposed = true
-    if (runtimeBridge !== undefined) {
-      const bridge = runtimeBridge
-      runtimeBridge = undefined
-      void bridge.dispose().catch(() => undefined)
-    }
     for (const health of healths.values()) health.dispose()
     healths.clear()
     for (const watcher of watchers.values()) void watcher.dispose()
@@ -6334,6 +6344,9 @@ export function apply(
         // An approval is a review output, not a reviewed input; it must not
         // invalidate the live review that published it.
         const changedPath = event.path.replaceAll('\\\\', '/')
+        const workflowStatePath =
+          changedPath.startsWith('.dsh/workflows/') || changedPath.includes('/.dsh/workflows/')
+        if (!workflowStatePath) bumpWorkspaceExternalActivity(workspace)
         const approvalChange = /^openspec\/changes\/([^/]+)\/reviews\//u.exec(changedPath)?.[1]
         if (approvalChange === undefined) {
           mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1)
@@ -6478,20 +6491,22 @@ export function apply(
           beforeOperation = trace.begin(listenerBeforePhase('agent/pre-step'))
           const previousTurn = turns.get(sessionId)
           turns.set(sessionId, payload.turn)
-          bumpExternalActivity(sessionId)
-          recoveredTurns.delete(sessionId)
+          const incomingText = lastUserText(payload.messages as readonly unknown[])
+          const syntheticPendingStep =
+            previousTurn === payload.turn &&
+            (incomingText === undefined || incomingText === PENDING_CLOSE_STEER)
+          if (syntheticPendingStep) {
+            const stepEpochKey = closeStepEpochKey(activeWorkspace, sessionId, payload.turn)
+            pendingCloseStepEpochs.set(
+              stepEpochKey,
+              (pendingCloseStepEpochs.get(stepEpochKey) ?? 0) + 1,
+            )
+          }
+          if (!syntheticPendingStep) bumpExternalActivity(activeWorkspace, sessionId)
           recoveredTurns.delete(sessionId)
           turnSteps.set(sessionId, payload.step)
           metricsFor(sessionId, payload.turn)
           const origin = session.header.origin === 'subagent' ? 'subagent' : 'root'
-          void runtimeFor()?.submit(activeWorkspace, {
-            kind: 'turn/started',
-            sessionId,
-            turnId: String(payload.turn),
-            stepId: String(payload.step),
-            payload: { origin: origin === 'root' ? 'root' : 'subagent', step: payload.step },
-          })
-          refreshChangeLeadAssignment(activeWorkspace, sessionId)
           if (origin === 'root' && executionService.enabled) {
             const observationDeadline = Date.now() + 150
             const observe = (work: Promise<unknown>): Promise<void> =>
@@ -7197,7 +7212,9 @@ export function apply(
         if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
           invalidateWorktreeDigest(workspace)
         }
-        if (!ownedCalls.has(String(exec.callId))) bumpExternalActivity(String(session.id))
+        if (!ownedCalls.has(String(exec.callId))) {
+          bumpExternalActivity(workspace, String(session.id))
+        }
         const resultBaseline = implementationBaseline.get(String(session.id))
         if (resultBaseline?.pending !== undefined) resultBaseline.tainted = true
         const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments)
@@ -7515,7 +7532,6 @@ export function apply(
         }
         if (observed.length > 100) observed.shift()
         sessionToolCalls.set(sessionId, observed)
-        refreshChangeLeadAssignment(workspace, sessionId)
         pendingCallSeq.delete(String(exec.callId))
         if (
           observation.ok &&
@@ -8342,10 +8358,37 @@ export function apply(
     }
   }
   const managedMergeDecisions = new Map<string, { readonly key: string }>()
-  const preparedManagedMerges = new Map<string, { readonly decision: ManagedMergeDecision }>()
+  const preparedManagedMerges = new Map<
+    string,
+    {
+      readonly decision: ManagedMergeDecision
+      readonly head: string | undefined
+      readonly workdir: string
+    }
+  >()
   const managedMergePreparing = new Set<string>()
-  const managedMergeCommandKey = (workspace: string, command: string): string =>
-    `${workspaceStoreKey(workspace)}\u0000${command.trim()}`
+  const managedMergeWorkdir = (workspace: string, exec: Readonly<ToolExecution>): string => {
+    const declared = shellWorkdirOf(exec)
+    return declared === undefined
+      ? normalize(workspace)
+      : normalize(isAbsolute(declared) ? declared : join(workspace, declared))
+  }
+  const managedMergeCommandKey = (
+    workspace: string,
+    sessionId: string,
+    generation: number,
+    callId: unknown,
+    workdir: string,
+    command: string,
+  ): string =>
+    [
+      workspaceStoreKey(workspace),
+      sessionId,
+      String(generation),
+      String(callId ?? ''),
+      normalize(workdir),
+      command.trim(),
+    ].join('\u0000')
   const managedMergeCallKey = (workspace: string, callId: unknown): string | undefined =>
     callId === undefined || String(callId) === ''
       ? undefined
@@ -13868,9 +13911,19 @@ export function apply(
           })
         }
         if (command !== undefined) {
-          preparedManagedMerges.set(managedMergeCommandKey(workspace, command), {
-            decision: pendingManagedMerge,
-          })
+          const workdir = managedMergeWorkdir(workspace, exec)
+          const head = await resolveCommit(workdir, 'HEAD', defaultGit).catch(() => undefined)
+          preparedManagedMerges.set(
+            managedMergeCommandKey(
+              workspace,
+              sessionId,
+              sessionGenerationAtEntry,
+              exec.callId,
+              workdir,
+              command,
+            ),
+            { decision: pendingManagedMerge, head, workdir },
+          )
         }
       }
       return await next()
@@ -13886,6 +13939,7 @@ export function apply(
     string,
     {
       readonly revision: string
+      readonly storeRevision: string
       readonly decision:
         | { readonly kind: 'deny'; readonly reason: string }
         | { readonly kind: 'continue' }
@@ -13899,8 +13953,15 @@ export function apply(
   const preExecuteStateRevision = (workspace: string, sessionId: string): string => {
     const calls = sessionToolCalls.get(sessionId) ?? []
     const metrics = turnMetrics.get(sessionId)
+    const workspaceKey = workspaceStoreKey(workspace)
+    const ownerKey = observationKey(workspace, sessionId)
     return [
       sessionGeneration(sessionId),
+      externalActivityEpochs.get(sessionId) ?? 0,
+      workspaceExternalActivityEpochs.get(workspaceKey) ?? 0,
+      mutationEpochs.get(workspace) ?? 0,
+      turns.get(sessionId) ?? -1,
+      turnSteps.get(sessionId) ?? -1,
       calls.length,
       calls.at(-1)?.seq ?? 0,
       metrics?.turn ?? -1,
@@ -13914,8 +13975,13 @@ export function apply(
       definitionLoadFailed.get(workspace) === true ? 1 : 0,
       definitionsReady(workspace) === undefined ? 0 : 1,
       sessionShellResults.get(sessionId)?.length ?? 0,
+      pendingOwnerEvents.get(ownerKey)?.size ?? 0,
+      poisonedOwnerEvents.get(ownerKey)?.size ?? 0,
+      pendingObservations.get(ownerKey)?.size ?? 0,
+      involvedChangesBySession.get(`${workspace}\u0000${sessionId}`)?.size ?? 0,
     ].join('|')
   }
+  const preExecuteStoreRevision = (workspace: string): string => String(runStoreRevision(workspace))
   const preExecuteOperationKey = (
     workspace: string,
     sessionId: string,
@@ -14032,8 +14098,12 @@ export function apply(
           }
           await new Promise((resolve) => setTimeout(resolve, 10))
         }
+        const revision = preExecuteStateRevision(workspace, sessionId)
+        const storeBefore = preExecuteStoreRevision(workspace)
         const result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }))
         if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration) return
+        if (preExecuteStateRevision(workspace, sessionId) !== revision) return
+        const storeRevision = preExecuteStoreRevision(workspace)
         const decision =
           isRecord(result) && result.kind === 'deny'
             ? {
@@ -14044,12 +14114,12 @@ export function apply(
                     : 'workflows refused the call; retry the call',
               }
             : { kind: 'continue' as const }
-        const revision = preExecuteStateRevision(workspace, sessionId)
+        if (decision.kind === 'continue' && storeBefore !== storeRevision) return
         if (preExecutePrepared.size >= 512) {
           const oldest = preExecutePrepared.keys().next().value
           if (oldest !== undefined) preExecutePrepared.delete(oldest)
         }
-        preExecutePrepared.set(operationKey, { revision, decision })
+        preExecutePrepared.set(operationKey, { revision, storeRevision, decision })
         submitRuntimeEvent(
           workspace,
           'gate/requested',
@@ -14207,10 +14277,15 @@ export function apply(
         ) {
           const operationKey = preExecuteOperationKey(workspace, sessionId, exec, command)
           const revision = preExecuteStateRevision(workspace, sessionId)
+          const storeRevision = preExecuteStoreRevision(workspace)
           const cached = handlerLatency.measure('gate.lookup', () =>
             preExecutePrepared.get(operationKey),
           )
-          if (cached !== undefined && cached.revision === revision) {
+          if (
+            cached !== undefined &&
+            cached.revision === revision &&
+            cached.storeRevision === storeRevision
+          ) {
             preExecutePrepared.delete(operationKey)
             if (cached.decision.kind === 'deny') {
               return { kind: 'deny', reason: cached.decision.reason }
@@ -14218,6 +14293,7 @@ export function apply(
             applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn)
             return await next()
           }
+          if (cached !== undefined) preExecutePrepared.delete(operationKey)
           schedulePreExecuteEvaluation(
             exec,
             workspace,
@@ -14290,6 +14366,13 @@ export function apply(
   const executeManagedMergeNow = async (
     exec: Readonly<ToolExecution>,
     expectedKey: string | undefined,
+    next: () => Promise<unknown>,
+    expectedBinding?: {
+      readonly sessionId: string
+      readonly generation: number
+      readonly head: string | undefined
+      readonly workdir: string
+    },
   ): Promise<ToolExecutionResult> => {
     try {
       const agent = exec.agent
@@ -14319,29 +14402,41 @@ export function apply(
           !relWorkdir.startsWith(`..${sep}`) &&
           !relWorkdir.startsWith('../') &&
           !relWorkdir.startsWith('..\\'))
+      if (expectedBinding !== undefined) {
+        const liveSessionId = String(agent.session.id)
+        if (
+          liveSessionId !== expectedBinding.sessionId ||
+          sessionGeneration(liveSessionId) !== expectedBinding.generation ||
+          normalize(workdir) !== normalize(expectedBinding.workdir)
+        ) {
+          return managedMergeFailure(
+            'the managed merge owner or checkout changed before execution; no merge was executed',
+          )
+        }
+      }
       const managed = await managedMergeDecision(workspace, command)
       if (expectedKey !== undefined && managedMergeDecisionKey(managed) !== expectedKey) {
         return managedMergeFailure(
           'the managed change merge classification changed before execution; no merge was executed',
         )
       }
-      const callKey = managedMergeCallKey(workspace, exec.callId)
-      if (callKey !== undefined) {
-        const initial = managedMergeDecisions.get(callKey)
-        if (initial !== undefined) {
-          managedMergeDecisions.delete(callKey)
-          if (initial.key !== managedMergeDecisionKey(managed)) {
-            return managedMergeFailure(
-              'the managed change merge classification changed before execution; no merge was executed',
-            )
-          }
-        }
+      const liveHead = await resolveCommit(workdir, 'HEAD', defaultGit).catch(() => undefined)
+      if (
+        expectedBinding !== undefined &&
+        (expectedBinding.head === undefined || liveHead !== expectedBinding.head)
+      ) {
+        return managedMergeFailure(
+          'the managed merge checkout head changed before execution; no merge was executed',
+        )
       }
       if (managed.kind === 'deny') return managedMergeFailure(managed.reason)
       if (managed.kind === 'ignore' || managed.kind === 'lane-assembly') {
-        return managedMergeFailure(
-          'the managed change merge classification is no longer executable; no merge was executed',
-        )
+        if (!inside) {
+          return managedMergeFailure(
+            `the managed merge runs in "${workdir}", outside the session workspace "${normalize(workspace)}"`,
+          )
+        }
+        return (await next()) as ToolExecutionResult
       }
       if (!inside) {
         return managedMergeFailure(
@@ -14454,22 +14549,17 @@ export function apply(
         if (command === undefined) return next()
         const shape = parseMergeCommand(command, { base: 'main' })
         if (shape === undefined || shape.kind === 'merge-control') return next()
-        const declaredWorkdir = shellWorkdirOf(exec)
-        const workdir =
-          declaredWorkdir === undefined
-            ? normalize(workspace)
-            : normalize(
-                isAbsolute(declaredWorkdir) ? declaredWorkdir : join(workspace, declaredWorkdir),
-              )
-        const relWorkdir = relative(normalize(workspace), workdir)
-        const inside =
-          relWorkdir === '' ||
-          (!isAbsolute(relWorkdir) &&
-            relWorkdir !== '..' &&
-            !relWorkdir.startsWith(`..${sep}`) &&
-            !relWorkdir.startsWith('../') &&
-            !relWorkdir.startsWith('..\\'))
-        const key = managedMergeCommandKey(workspace, command)
+        const sessionId = String(agent.session.id)
+        const generation = sessionGeneration(sessionId)
+        const workdir = managedMergeWorkdir(workspace, exec)
+        const key = managedMergeCommandKey(
+          workspace,
+          sessionId,
+          generation,
+          exec.callId,
+          workdir,
+          command,
+        )
         const prepared = preparedManagedMerges.get(key)
         if (prepared === undefined) {
           if (!managedMergePreparing.has(key)) {
@@ -14482,11 +14572,13 @@ export function apply(
                     reason: `the managed merge cannot be classified: ${boundedError(error)}`,
                   }),
                 )
+                const head = await resolveCommit(workdir, 'HEAD', defaultGit).catch(() => undefined)
+                if (pluginDisposed || sessionGeneration(sessionId) !== generation) return
                 if (preparedManagedMerges.size >= 128) {
                   const oldest = preparedManagedMerges.keys().next().value
                   if (oldest !== undefined) preparedManagedMerges.delete(oldest)
                 }
-                preparedManagedMerges.set(key, { decision })
+                preparedManagedMerges.set(key, { decision, head, workdir })
               } finally {
                 managedMergePreparing.delete(key)
               }
@@ -14499,25 +14591,13 @@ export function apply(
           )
         }
         preparedManagedMerges.delete(key)
-        const managed = prepared.decision
-        if (managed.kind === 'deny') return Promise.resolve(managedMergeFailure(managed.reason))
-        if (managed.kind === 'ignore' || managed.kind === 'lane-assembly') return next()
-        if (!inside) {
-          return Promise.resolve(
-            managedMergeFailure(
-              `the managed merge runs in "${workdir}", outside the session workspace "${normalize(workspace)}"`,
-            ),
-          )
-        }
-        if (workflowsMergeGateService === undefined) {
-          return Promise.resolve(
-            managedMergeFailure(
-              'the managed merge gate service is unavailable; no merge was executed',
-            ),
-          )
-        }
         return runInBackground(workspace, 'managed-merge', () =>
-          executeManagedMergeNow(exec, managedMergeDecisionKey(managed)),
+          executeManagedMergeNow(exec, managedMergeDecisionKey(prepared.decision), next, {
+            sessionId,
+            generation,
+            head: prepared.head,
+            workdir: prepared.workdir,
+          }),
         ).catch((error: unknown) =>
           managedMergeFailure(
             `workflows: the managed merge wrapper failed internally (${boundedError(error)}); no merge was executed`,
@@ -14572,43 +14652,70 @@ export function apply(
         for (const path of shell.paths) writePaths.add(path)
         if (writePaths.size === 0 && !shell.escaped) return next()
         if (!executionService.enabled) return next()
-        const key = changeLeadKey(workspace, sessionId)
-        const cached = changeLeadAssignments.get(key)
-        if (cached === undefined) {
-          refreshChangeLeadAssignment(workspace, sessionId)
+        const generation = sessionGeneration(sessionId)
+        const callId = String(exec.callId ?? `${sessionId}:change-lead-write`)
+        const paths = [...writePaths].sort()
+        const proofKey = [
+          workspaceStoreKey(workspace),
+          sessionId,
+          String(generation),
+          callId,
+          exec.name,
+          paths.join(','),
+          shell.escaped ? 'escaped' : '',
+        ].join('\u0000')
+        const proof = changeLeadProofs.get(proofKey)
+        if (proof === undefined) {
+          prepareChangeLeadProof(workspace, sessionId, generation, proofKey)
           return Promise.resolve(
             managedMergeFailure(
               'workflows: the Change Lead write guard is being prepared; retry the call',
             ),
           )
         }
-        const assignment = cached.assignment
-        if (assignment === undefined) {
-          refreshChangeLeadAssignment(workspace, sessionId)
-          return next()
-        }
-        if (shell.escaped) {
+        changeLeadProofs.delete(proofKey)
+        if (proof.status === 'unavailable') {
           return Promise.resolve(
             managedMergeFailure(
-              'workflows: the Change Lead shell write target escapes its canonical workspace; nothing was written',
+              `workflows: the Change Lead assignment cannot be verified (${proof.reason}); nothing was written`,
             ),
           )
         }
-        const fold = (value: string): string => {
-          const normalized = normalize(resolve(value)).replaceAll('\\', '/').replace(/\/+$/u, '')
-          return process.platform === 'win32' ? normalized.toLowerCase() : normalized
-        }
-        if (fold(workspace) !== fold(assignment.canonicalWorkspace)) {
-          return Promise.resolve(
-            managedMergeFailure(
-              'workflows: a Change Lead may write only inside its canonical change workspace; nothing was written',
-            ),
-          )
-        }
-        const callId = String(exec.callId ?? `${sessionId}:change-lead-write`)
-        const paths = [...writePaths].sort()
         return runInBackground(workspace, 'change-lead-write', async () => {
           try {
+            let state: Awaited<ReturnType<typeof executionService.snapshotState>>
+            try {
+              state = await executionService.snapshotState(workspace)
+            } catch (error) {
+              return managedMergeFailure(
+                `workflows: the Change Lead assignment cannot be verified (${boundedError(error)}); nothing was written`,
+              )
+            }
+            if (sessionGeneration(sessionId) !== generation) {
+              return managedMergeFailure(
+                'workflows: the session changed before the Change Lead write; nothing was written',
+              )
+            }
+            const assignment = Object.values(state.changeLeads ?? {}).find(
+              (entry) => entry.state === 'active' && entry.leadSessionId === sessionId,
+            )
+            if (assignment === undefined) return await next()
+            if (shell.escaped) {
+              return managedMergeFailure(
+                'workflows: the Change Lead shell write target escapes its canonical workspace; nothing was written',
+              )
+            }
+            const fold = (value: string): string => {
+              const normalized = normalize(resolve(value))
+                .replaceAll('\\', '/')
+                .replace(/\/+$/u, '')
+              return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+            }
+            if (fold(workspace) !== fold(assignment.canonicalWorkspace)) {
+              return managedMergeFailure(
+                'workflows: a Change Lead may write only inside its canonical change workspace; nothing was written',
+              )
+            }
             const admitted = await executionService.admitChangeLeadWrite(workspace, {
               change: assignment.change,
               leadSessionId: sessionId,
@@ -17366,15 +17473,18 @@ export function apply(
   const preparedTurnCloses = new Map<string, PreparedTurnClose>()
   const preparingTurnCloses = new Map<string, string>()
   const closeRequestGenerations = new Map<string, number>()
+  const pendingCloseRetries = new Map<string, { readonly epoch: number; readonly count: number }>()
+  const MAX_PENDING_CLOSE_RETRIES = 3
   const closeExternalRevision = (workspace: string, sessionId: string, turn: number): string => {
+    const workspaceKey = workspaceStoreKey(workspace)
     return [
       sessionGeneration(sessionId),
       externalActivityEpochs.get(sessionId) ?? 0,
+      workspaceExternalActivityEpochs.get(workspaceKey) ?? 0,
       turn,
       turns.get(sessionId) ?? -1,
-      turnSteps.get(sessionId) ?? -1,
-      definitionLoadRevisions.get(workspace) ?? -1,
       definitionsRegistry.revision,
+      definitionLoadFailed.get(workspace) === true ? 1 : 0,
     ].join('|')
   }
   const deliverTurnCloseSteers = (
@@ -17453,6 +17563,8 @@ export function apply(
           if (oldest !== undefined) closeRequestGenerations.delete(oldest)
         }
         const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`
+        const stepEpoch =
+          pendingCloseStepEpochs.get(closeStepEpochKey(workspace, sessionId, turn)) ?? 0
         const externalRevision = closeExternalRevision(workspace, sessionId, turn)
         const closeRecord = recordQueues.get(sessionId)
         submitRuntimeEvent(
@@ -17470,6 +17582,7 @@ export function apply(
             generation === sessionGeneration(sessionId) &&
             !pluginDisposed
           ) {
+            pendingCloseRetries.delete(baseKey)
             deliverTurnCloseSteers(payload.agent, stopSignal, prepared.steers)
             return
           }
@@ -17515,9 +17628,22 @@ export function apply(
             }
           })
         }
-        deliverTurnCloseSteers(payload.agent, stopSignal, [
-          'workflows state is being prepared; retry close',
-        ])
+        const retry = pendingCloseRetries.get(baseKey)
+        if (retry === undefined || retry.epoch !== stepEpoch) {
+          const count = (retry?.count ?? 0) + 1
+          if (count <= MAX_PENDING_CLOSE_RETRIES) {
+            if (pendingCloseRetries.size > 1024) {
+              const oldest = pendingCloseRetries.keys().next().value
+              if (oldest !== undefined) pendingCloseRetries.delete(oldest)
+            }
+            pendingCloseRetries.set(baseKey, { epoch: stepEpoch, count })
+            deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER])
+          }
+        } else {
+          // Repeated delivery within one DSH step is transport retry, not a new
+          // model step; keep the single preparation pending until it settles.
+          deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER])
+        }
       } catch (error) {
         publishListenerError(workspaceFor(services, payload.agent.session), error)
       }
