@@ -1,4 +1,9 @@
 import type { OwnerIntakeStorage, StoredOwnerIntakeRecord } from './owner-intake.js';
+/** Another live host owns this workspace queue; the caller may retry later. */
+export declare class OwnerIntakeOwnershipBusyError extends Error {
+    readonly name = "OwnerIntakeOwnershipBusyError";
+    readonly retryable = true;
+}
 export interface OwnerIntakeFileStorageOptions {
     readonly workspaceId: string;
     readonly file: string;
@@ -28,7 +33,8 @@ export declare class OwnerIntakeFileStorage implements OwnerIntakeStorage {
     release(): Promise<void>;
     private serialize;
     private ensureOwnership;
-    private readOwner;
+    private hasMarker;
+    private inspectOwner;
     private renameWithRetry;
     private resolveKey;
     private verify;

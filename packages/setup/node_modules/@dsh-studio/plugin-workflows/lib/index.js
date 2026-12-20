@@ -54,7 +54,7 @@ import { ReviewScheduler, } from './review-scheduler.js';
 import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, invalidatePreparedReviewInputs, mergeReviewThread, readReviewThreadSequenceStrict, reviewedInputs, reviewInputTree, SNAPSHOT_DIR, scopedReviewTree, signatureHash, specInputs, } from './review-snapshot.js';
 import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, assignmentReviewStatus as reviewStatusAssignmentStatus, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
 import { addViolation, clearReviewOutcomePhases, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, sameWorkspace, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
-import { OwnerIntakeRetry } from './runtime/owner-intake.js';
+import { OwnerIntakeRetry, UNSUPPORTED_OWNER_TEXT_MESSAGE, } from './runtime/owner-intake.js';
 import { OwnerIntakeFileStorage, ownerIntakeStateFile } from './runtime/owner-intake-storage.js';
 import { ProjectionStore } from './runtime/projections.js';
 import { HandlerLatencyRecorder, measuredCallback } from './runtime/spans.js';
@@ -2216,9 +2216,6 @@ export function apply(ctx, config = {}, observers) {
         });
         return authPromise;
     };
-    // execution/scope.ts returns this exact message for unsupported owner prose:
-    // the message is non-blocking intent noise, not invalid owner evidence.
-    const UNSUPPORTED_OWNER_TEXT_MESSAGE = 'the owner request is not a supported explicit scope or OpenSpec command; provide a structured scope, /openspec-apply-change <change>, or /openspec-archive-change <change>';
     /** One durable owner-intake queue per workspace, created on first observation. */
     const ownerIntakes = new Map();
     const ownerInputValue = (value) => {

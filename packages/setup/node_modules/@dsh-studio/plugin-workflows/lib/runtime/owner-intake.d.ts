@@ -2,6 +2,8 @@ import type { ProjectionStore } from './projections.js';
 export declare const DEFAULT_OWNER_INTAKE_MAX_ENTRIES = 1024;
 export declare const DEFAULT_OWNER_INTAKE_BASE_DELAY_MS = 100;
 export declare const DEFAULT_OWNER_INTAKE_MAX_DELAY_MS = 30000;
+/** execution/scope.ts returns this exact reason for unsupported owner prose. */
+export declare const UNSUPPORTED_OWNER_TEXT_MESSAGE = "the owner request is not a supported explicit scope or OpenSpec command; provide a structured scope, /openspec-apply-change <change>, or /openspec-archive-change <change>";
 export interface OwnerIntakeObservation {
     readonly eventId: string;
     readonly scopeId: string;
@@ -102,6 +104,8 @@ export declare class OwnerIntakeRetry {
     private persistRetryAttempt;
     private persistDirty;
     private persistChain;
+    private loadRetryTimer;
+    private loadRetryDue;
     constructor(options: OwnerIntakeOptions);
     /** Loads durable retry metadata, re-poisons its events, and arms due retries without a host event. */
     start(): Promise<void>;
@@ -117,6 +121,7 @@ export declare class OwnerIntakeRetry {
     flush(): Promise<void>;
     dispose(): Promise<void>;
     private loadState;
+    private waitForLoadRetry;
     private markUnavailable;
     private armTimer;
     private runDue;

@@ -1,11 +1,16 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdir, open, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rename, rm, rmdir, unlink, writeFile, } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 const DOMAIN = 'workflows/runtime/owner-intake/v1';
 const VERSION = 1;
 const HEX_SIGNATURE = /^[a-f0-9]{64}$/u;
-const OWNER_FILE = 'owner.json';
+const OWNER_MARKER = /^owner\.[A-Za-z0-9_-]+\.json$/u;
 const SLEEP = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+/** Another live host owns this workspace queue; the caller may retry later. */
+export class OwnerIntakeOwnershipBusyError extends Error {
+    name = 'OwnerIntakeOwnershipBusyError';
+    retryable = true;
+}
 /** Signed retry metadata plus the owner input needed to replay a pending attempt. */
 export function ownerIntakeStateFile(workspace) {
     return join(workspace, '.dsh', 'workflows', 'runtime', 'owner-intake', 'state.json');
@@ -95,7 +100,8 @@ export class OwnerIntakeFileStorage {
             }
             await this.ensureOwnership();
         }
-        if ((await this.readOwner())?.token !== this.ownerToken) {
+        const token = this.ownerToken;
+        if (token === undefined || !(await this.hasMarker(token))) {
             this.ownerToken = undefined;
             this.ownershipLost = true;
             throw new Error('owner-intake storage no longer owns the workspace queue');
@@ -133,6 +139,12 @@ export class OwnerIntakeFileStorage {
         }
         try {
             await handle.close();
+            if (!(await this.hasMarker(token))) {
+                this.ownerToken = undefined;
+                this.ownershipLost = true;
+                await unlink(temporary).catch(() => undefined);
+                throw new Error('owner-intake storage no longer owns the workspace queue');
+            }
             await this.renameWithRetry(temporary, this.file);
         }
         catch (error) {
@@ -147,16 +159,8 @@ export class OwnerIntakeFileStorage {
             this.ownerToken = undefined;
             if (token === undefined)
                 return;
-            if ((await this.readOwner())?.token !== token)
-                return;
-            const stale = `${this.ownerDir}.released.${randomUUID()}`;
-            try {
-                await rename(this.ownerDir, stale);
-            }
-            catch {
-                return;
-            }
-            await rm(stale, { recursive: true, force: true }).catch(() => undefined);
+            await unlink(join(this.ownerDir, markerName(token))).catch(() => undefined);
+            await rmdir(this.ownerDir).catch(() => undefined);
         });
     }
     serialize(work) {
@@ -165,17 +169,18 @@ export class OwnerIntakeFileStorage {
         return run;
     }
     async ensureOwnership() {
-        if (this.ownerToken !== undefined && (await this.readOwner())?.token === this.ownerToken) {
+        if (this.ownerToken !== undefined && (await this.hasMarker(this.ownerToken))) {
             return;
         }
         this.ownerToken = undefined;
+        this.ownershipLost = false;
         await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
         const token = `${String(process.pid)}-${randomUUID()}`;
         const staged = `${this.ownerDir}.staged.${token}`;
         await mkdir(staged, { recursive: true, mode: 0o700 });
         try {
-            await writeFile(join(staged, OWNER_FILE), `${JSON.stringify({ token, pid: process.pid, at: Date.now() })}\n`, { encoding: 'utf8', mode: 0o600 });
-            for (let attempt = 0; attempt < 20; attempt += 1) {
+            await writeFile(join(staged, markerName(token)), `${JSON.stringify({ token, pid: process.pid, at: Date.now() })}\n`, { encoding: 'utf8', mode: 0o600 });
+            for (let attempt = 0; attempt < 50; attempt += 1) {
                 try {
                     await rename(staged, this.ownerDir);
                     this.ownerToken = token;
@@ -186,49 +191,84 @@ export class OwnerIntakeFileStorage {
                     if (code !== 'EEXIST' && code !== 'ENOTEMPTY' && code !== 'EPERM' && code !== 'EACCES') {
                         throw error;
                     }
-                    const owner = await this.readOwner();
-                    if (owner === undefined) {
+                    const inspection = await this.inspectOwner();
+                    if (inspection.kind === 'empty') {
+                        await rmdir(this.ownerDir).catch(() => undefined);
+                        await SLEEP(2);
+                        continue;
+                    }
+                    if (inspection.kind === 'unreadable') {
                         throw new Error('owner-intake queue ownership record is unreadable');
                     }
-                    if (owner.pid === process.pid) {
-                        // One host instance owns a workspace queue; a same-process replacement takes over.
+                    if (inspection.pid !== process.pid && processAlive(inspection.pid)) {
+                        throw new OwnerIntakeOwnershipBusyError('owner-intake queue is owned by another live host process');
                     }
-                    else if (processAlive(owner.pid)) {
-                        throw new Error('owner-intake queue is owned by another live host process');
-                    }
-                    const stale = `${this.ownerDir}.stale.${randomUUID()}`;
+                    // Remove only the stale marker that was inspected; never rename the
+                    // live owner's directory. A concurrent winner leaves a new marker,
+                    // so rmdir fails and the next loop sees that live owner as busy.
                     try {
-                        await rename(this.ownerDir, stale);
-                        await rm(stale, { recursive: true, force: true }).catch(() => undefined);
+                        await unlink(join(this.ownerDir, inspection.entry));
                     }
-                    catch (reclaimError) {
-                        if (reclaimError.code !== 'ENOENT') {
-                            await SLEEP(5);
-                        }
+                    catch {
+                        // Another contender already removed the same stale marker.
                     }
+                    try {
+                        await rmdir(this.ownerDir);
+                    }
+                    catch {
+                        // A new owner marker appeared; the next pass inspects it.
+                    }
+                    await SLEEP(2);
                 }
             }
-            throw new Error('owner-intake queue ownership could not be acquired');
+            throw new OwnerIntakeOwnershipBusyError('owner-intake queue ownership is contended');
         }
         finally {
             await rm(staged, { recursive: true, force: true }).catch(() => undefined);
         }
     }
-    async readOwner() {
-        let raw;
+    async hasMarker(token) {
         try {
-            raw = JSON.parse(await readFile(join(this.ownerDir, OWNER_FILE), 'utf8'));
+            await readFile(join(this.ownerDir, markerName(token)), 'utf8');
+            return true;
         }
         catch {
-            return undefined;
+            return false;
         }
-        if (!isPlainRecord(raw) || typeof raw.token !== 'string' || raw.token.length === 0) {
-            return undefined;
+    }
+    async inspectOwner() {
+        let entries;
+        try {
+            entries = await readdir(this.ownerDir);
         }
-        if (typeof raw.pid !== 'number' || !Number.isSafeInteger(raw.pid) || raw.pid <= 0) {
-            return undefined;
+        catch (error) {
+            return error.code === 'ENOENT'
+                ? { kind: 'empty' }
+                : { kind: 'unreadable' };
         }
-        return { token: raw.token, pid: raw.pid };
+        if (entries.length === 0)
+            return { kind: 'empty' };
+        if (entries.length !== 1)
+            return { kind: 'unreadable' };
+        const entry = entries[0];
+        if (entry === undefined || !OWNER_MARKER.test(entry))
+            return { kind: 'unreadable' };
+        let raw;
+        try {
+            raw = JSON.parse(await readFile(join(this.ownerDir, entry), 'utf8'));
+        }
+        catch {
+            return { kind: 'unreadable' };
+        }
+        if (!isPlainRecord(raw) ||
+            typeof raw.token !== 'string' ||
+            markerName(raw.token) !== entry ||
+            typeof raw.pid !== 'number' ||
+            !Number.isSafeInteger(raw.pid) ||
+            raw.pid <= 0) {
+            return { kind: 'unreadable' };
+        }
+        return { kind: 'owner', entry, token: raw.token, pid: raw.pid };
     }
     async renameWithRetry(from, to) {
         for (let attempt = 0;; attempt += 1) {
@@ -299,4 +339,7 @@ function processAlive(pid) {
     catch (error) {
         return error.code === 'EPERM';
     }
+}
+function markerName(token) {
+    return `owner.${token}.json`;
 }

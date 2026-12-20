@@ -5,6 +5,8 @@ export const DEFAULT_OWNER_INTAKE_MAX_DELAY_MS = 30_000;
 const MAX_LAST_ERROR_LENGTH = 512;
 const MAX_GATE_POISON_IDS = 100_000;
 const OWNER_INTAKE_UNAVAILABLE_EVENT_ID = 'owner-intake-unavailable';
+/** execution/scope.ts returns this exact reason for unsupported owner prose. */
+export const UNSUPPORTED_OWNER_TEXT_MESSAGE = 'the owner request is not a supported explicit scope or OpenSpec command; provide a structured scope, /openspec-apply-change <change>, or /openspec-archive-change <change>';
 const DEFAULT_TIMERS = {
     setTimeout(callback, delayMs) {
         const handle = setTimeout(callback, delayMs);
@@ -43,6 +45,8 @@ export class OwnerIntakeRetry {
     persistRetryAttempt = 0;
     persistDirty = false;
     persistChain = Promise.resolve();
+    loadRetryTimer;
+    loadRetryDue;
     constructor(options) {
         if (!isBoundedText(options.workspaceId)) {
             throw new RangeError('workspaceId must be a non-empty bounded string');
@@ -194,6 +198,13 @@ export class OwnerIntakeRetry {
             this.timers.clearTimeout(this.persistRetryTimer);
             this.persistRetryTimer = undefined;
         }
+        if (this.loadRetryTimer !== undefined) {
+            this.timers.clearTimeout(this.loadRetryTimer);
+            this.loadRetryTimer = undefined;
+        }
+        const loadRetryDue = this.loadRetryDue;
+        this.loadRetryDue = undefined;
+        loadRetryDue?.();
         if (this.persistDirty)
             await this.persist().catch(() => undefined);
         await this.persistChain;
@@ -205,20 +216,43 @@ export class OwnerIntakeRetry {
             this.armTimer();
             return;
         }
+        let loadAttempts = 0;
         let raw;
-        try {
-            raw = await storage.load();
-        }
-        catch {
-            this.markUnavailable();
-            return;
+        for (;;) {
+            if (this.disposed) {
+                this.markUnavailable();
+                return;
+            }
+            try {
+                raw = await storage.load();
+                break;
+            }
+            catch (error) {
+                if (this.disposed) {
+                    this.markUnavailable();
+                    return;
+                }
+                if (!isRetryableStorageError(error)) {
+                    this.markUnavailable();
+                    return;
+                }
+                loadAttempts += 1;
+                await this.waitForLoadRetry(loadAttempts);
+            }
         }
         const records = parseStoredRecords(raw, this.maxEntries);
         if (records === undefined) {
             this.markUnavailable();
             return;
         }
+        let droppedLegacy = false;
         for (const record of records) {
+            if (record.status === 'unresolved' && record.lastError === UNSUPPORTED_OWNER_TEXT_MESSAGE) {
+                droppedLegacy = true;
+                storage.forget?.(record.eventId);
+                this.markSettled(record.eventId);
+                continue;
+            }
             this.entries.set(record.eventId, {
                 eventId: record.eventId,
                 scopeId: record.scopeId,
@@ -232,7 +266,21 @@ export class OwnerIntakeRetry {
             this.projections.poisonEvent(this.workspaceId, record.eventId);
         }
         this.loaded = true;
+        if (droppedLegacy)
+            await this.persist().catch(() => undefined);
         this.armTimer();
+    }
+    waitForLoadRetry(attempt) {
+        return new Promise((resolve) => {
+            this.loadRetryDue = resolve;
+            const delay = this.delayFor(attempt);
+            this.loadRetryTimer = this.timers.setTimeout(() => {
+                this.loadRetryTimer = undefined;
+                const due = this.loadRetryDue;
+                this.loadRetryDue = undefined;
+                due?.();
+            }, delay);
+        });
     }
     markUnavailable() {
         this.unavailable = true;
@@ -300,10 +348,17 @@ export class OwnerIntakeRetry {
             this.markSettled(entry.eventId);
         }
         else if (outcome.status === 'unresolved') {
-            entry.status = 'unresolved';
-            entry.lastError = boundedError(outcome.reason);
-            this.touch(entry);
-            this.projections.poisonEvent(this.workspaceId, entry.eventId);
+            if (outcome.reason === UNSUPPORTED_OWNER_TEXT_MESSAGE) {
+                this.entries.delete(entry.eventId);
+                this.projections.resolvePoisonEvent(this.workspaceId, entry.eventId);
+                this.markSettled(entry.eventId);
+            }
+            else {
+                entry.status = 'unresolved';
+                entry.lastError = boundedError(outcome.reason);
+                this.touch(entry);
+                this.projections.poisonEvent(this.workspaceId, entry.eventId);
+            }
         }
         else {
             entry.status = 'pending';
@@ -473,6 +528,9 @@ function isValidObservation(value) {
 }
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function isRetryableStorageError(error) {
+    return isRecord(error) && error.retryable === true;
 }
 function isBoundedText(value) {
     return typeof value === 'string' && value.length > 0 && value.length <= MAX_EVENT_TEXT_LENGTH;
