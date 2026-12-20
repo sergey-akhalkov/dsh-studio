@@ -11,7 +11,7 @@ import {
   readReleaseState,
   updateReleaseState,
 } from '../src/host/release-state.ts'
-import { acquireCheckoutLock, releaseCheckoutLock } from '../src/host/state.ts'
+import { acquireCheckoutLock, readCheckoutLock, releaseCheckoutLock } from '../src/host/state.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -215,6 +215,76 @@ describe('isolated release preparation preflight', () => {
     expect(result.reason).toContain('lock is busy')
     expect(git.calls).toEqual([])
     await releaseCheckoutLock(root, 'other-run', 'implementation', held.lock.attempt)
+  })
+
+  it('stops before switching the checkout when the release lock is lost during planning', async () => {
+    const root = await tempRoot()
+    const head = 'a1'.repeat(20)
+    const base = 'b0'.repeat(20)
+    const direct = 'c1'.repeat(20)
+    const calls: Call[] = []
+    const baseGit = new Stub((command, args) => {
+      if (command !== 'git') return failed(`unexpected ${command}`)
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return ok('main\n')
+      if (args[0] === 'status') return ok('')
+      if (args[0] === 'fetch') return ok()
+      if (args[0] === 'rev-parse' && args[1] === 'origin/main') return ok(`${head}\n`)
+      if (args[0] === 'tag') return ok('v1.2.3\n')
+      if (args[0] === 'rev-parse' && (args[1] ?? '').startsWith('refs/tags/')) {
+        return ok(`${base}\n`)
+      }
+      if (args[0] === 'merge-base') return ok()
+      if (args[0] === 'show') {
+        const spec = args[1] ?? ''
+        const path = spec.slice(spec.indexOf(':') + 1)
+        if (path === 'package.json' || path === 'packages/setup/package.json') {
+          return ok(JSON.stringify({ version: '1.2.3' }))
+        }
+        return failed('missing')
+      }
+      if (args[0] === 'log') {
+        if (args.includes('--diff-filter=A')) return ok('')
+        if ((args[1] ?? '').includes('%b')) return ok(`${direct}\x1f\x1e\n`)
+        return ok(`${direct}\x1fdocs: describe the release\x1e\n`)
+      }
+      if (args[0] === 'diff') return ok('docs/releasing.md\n')
+      if (args[0] === 'ls-tree') return ok('')
+      return ok()
+    })
+    const git: CommandRunner = {
+      async run(command, args, options) {
+        if (command === 'git') calls.push({ command, args: [...args] })
+        if (command === 'git' && args[0] === 'fetch') {
+          const held = await readCheckoutLock(root)
+          if (held !== undefined) {
+            await releaseCheckoutLock(root, held.runId, held.job, held.attempt)
+          }
+        }
+        return baseGit.run(command, args, options)
+      },
+    }
+    const runner = new Stub((command, args) => {
+      if (command === process.execPath && (args[0] ?? '').endsWith('release-window.ts')) {
+        return ok(JSON.stringify({ from: 'v1.2.3', to: head, changes: [], issues: [] }))
+      }
+      return failed('later steps must not run')
+    })
+    const result = await prepareRelease({
+      root,
+      git,
+      runner,
+      token: 'token',
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'release-run',
+      summary: 'Documents the release flow.',
+      lockWaitMs: 0,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.reason).toMatch(/checkout lock/u)
+    expect(calls.some((call) => call.args[0] === 'switch')).toBe(false)
+    expect(calls.some((call) => call.args[0] === 'commit')).toBe(false)
   })
 
   it('defers when a live review would be interrupted before any build', async () => {

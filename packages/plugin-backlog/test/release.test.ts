@@ -1,5 +1,7 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import {
   classifyChangeText,
@@ -7,6 +9,7 @@ import {
   nextVersion,
   planReleaseWindow,
 } from '../src/host/release.ts'
+import { writeIdentity } from '../src/host/state.ts'
 
 const TAG_COMMIT = 'a1'.repeat(20)
 const HEAD = 'b2'.repeat(20)
@@ -16,6 +19,14 @@ const AUTOMATION = 'e5'.repeat(20)
 const LOCAL = 'f6'.repeat(20)
 const ROOT = '/fixture/automation'
 const SCRIPT = join(ROOT, 'scripts', 'release-window.ts')
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup !== undefined) await cleanup()
+  }
+})
 
 function ok(stdout = ''): CommandResult {
   return { exitCode: 0, stdout, stderr: '' }
@@ -60,6 +71,7 @@ interface ArchivedFixture {
 }
 
 interface Scenario {
+  readonly root?: string
   readonly tag?: string
   readonly tagVersion?: string
   readonly headVersion?: string
@@ -96,6 +108,8 @@ function scenarioFixture(input: Scenario): {
   tag: string
 } {
   const tag = input.tag ?? 'v6.1.0'
+  const root = input.root ?? ROOT
+  const script = join(root, 'scripts', 'release-window.ts')
   const head = input.headEqualsTag === true ? TAG_COMMIT : HEAD
   const commits = input.commits ?? []
   const archived = input.archived ?? []
@@ -246,7 +260,7 @@ function scenarioFixture(input: Scenario): {
   }
   const runner = new Stub((command, args) => {
     if (command !== process.execPath) return failed(`unexpected command ${command}`)
-    if (args[0] !== SCRIPT) return failed(`unexpected script ${args[0] ?? ''}`)
+    if (args[0] !== script) return failed(`unexpected script ${args[0] ?? ''}`)
     return input.script ?? ok(JSON.stringify(window))
   })
   return { git, gh, runner, head, tag }
@@ -370,6 +384,54 @@ describe('release window planning', () => {
     // The archived delta adds a requirement, so the window is a feature.
     expect(plan.bump).toBe('minor')
     expect(plan.version).toBe('6.2.0')
+  })
+
+  it('resolves the stored installed app identity for release selection', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'backlog-release-identity-'))
+    cleanups.push(async () => {
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    })
+    await writeIdentity(root, {
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      ownerLogin: 'owner',
+      monitorLogin: 'app/dsh-agent',
+    })
+    const fixture = scenarioFixture({
+      root,
+      commits: [{ sha: AUTOMATION, subject: 'Implement alpha' }],
+      merged: [
+        {
+          number: 42,
+          headRefName: 'automation/impl/alpha',
+          mergeCommit: { oid: AUTOMATION },
+          title: 'Implement alpha',
+          body: 'Refs #7\n',
+        },
+      ],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #7\n',
+          fixes: [7],
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- a requirement\n' },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      root,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision, plan.reason).toBe('planned')
+    expect(plan.commits).toEqual([
+      { sha: AUTOMATION, subject: 'Implement alpha', path: 'automation' },
+    ])
+    expect(plan.pullRequests).toEqual([
+      { number: 42, title: 'Implement alpha', automation: true, change: 'alpha' },
+    ])
   })
 
   it('does not classify a dependency-only merge as release content', async () => {

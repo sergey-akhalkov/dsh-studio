@@ -10,7 +10,7 @@ import {
   readReleaseState,
   updateReleaseState,
 } from '../src/host/release-state.ts'
-import { readCheckoutLock } from '../src/host/state.ts'
+import { readCheckoutLock, releaseCheckoutLock } from '../src/host/state.ts'
 
 const NOW = Date.parse('2026-12-14T06:15:00.000Z')
 const HEAD = 'a1'.repeat(20)
@@ -218,6 +218,42 @@ describe('guarded release publication', () => {
     expect(treeResult.ok).toBe(false)
     expect(treeResult.reason).toContain('validated tree')
     expect(pushCalls(changedTree.calls)).toEqual([])
+  })
+
+  it('refuses publication when the checkout lock is lost before push', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const { git, calls: gitCalls } = gitStub()
+    let released = false
+    const lockAware: CommandRunner = {
+      async run(command, args, options) {
+        if (
+          !released &&
+          command === 'git' &&
+          args[0] === 'ls-remote' &&
+          args[2] === 'refs/heads/main'
+        ) {
+          const held = await readCheckoutLock(root)
+          if (held !== undefined) {
+            await releaseCheckoutLock(root, held.runId, held.job, held.attempt)
+            released = true
+          }
+        }
+        return git.run(command, args, options)
+      },
+    }
+    const result = await publishPreparedRelease({
+      root,
+      git: lockAware,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(released).toBe(true)
+    expect(result.ok).toBe(false)
+    expect(result.reason).toMatch(/checkout lock/u)
+    expect(pushCalls(gitCalls)).toEqual([])
   })
 
   it('refuses when remote main advanced past the planned head and requires a new plan', async () => {

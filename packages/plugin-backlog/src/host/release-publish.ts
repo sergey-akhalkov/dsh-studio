@@ -10,7 +10,12 @@ import {
   updateReleaseState,
   writeReleaseReport,
 } from './release-state.js'
-import { acquireCheckoutLock, holdCheckoutLock, releaseCheckoutLock } from './state.js'
+import {
+  acquireCheckoutLock,
+  holdCheckoutLock,
+  releaseCheckoutLock,
+  verifyCheckoutLock,
+} from './state.js'
 
 /**
  * Guarded publication of one prepared release commit through the GitHub App
@@ -335,6 +340,17 @@ export async function publishPreparedRelease(
     undefined,
     input.signal,
   )
+  const ownsCheckoutLock = async (): Promise<boolean> =>
+    (
+      await verifyCheckoutLock({
+        root: input.root,
+        runId,
+        job: 'release',
+        attempt: acquired.lock.attempt,
+        git: input.git,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+    ).owned
   try {
     if (!releaseJobEnabled(getConfig())) {
       return {
@@ -522,6 +538,15 @@ export async function publishPreparedRelease(
           'the release job was disabled immediately before publication; no release commit was published',
       }
     }
+    if (!(await ownsCheckoutLock())) {
+      return {
+        ok: false,
+        phase: state.phase,
+        commit,
+        reason: 'the checkout lock was lost before publication; no release commit was published',
+        state,
+      }
+    }
     const nowIso = new Date(nowMs).toISOString()
     const pendingState = withPhase(state, 'push_pending', nowIso, { pushedAt: nowIso })
     let saved = await persistState(input.root, pendingState)
@@ -556,6 +581,24 @@ export async function publishPreparedRelease(
           'the release job was disabled immediately before push; no release commit was published',
         state: saved,
       }
+    }
+    if (!(await ownsCheckoutLock())) {
+      const reason =
+        'the checkout lock was lost immediately before push; no release commit was published'
+      saved = await persistState(
+        input.root,
+        withPhase(saved, 'failed', new Date(nowMs + 1).toISOString(), {
+          lastErrorStage: 'checkout-lock',
+          lastError: reason,
+        }),
+      )
+      await writeReleaseReport(input.root, `${runId}-publish`, {
+        action: 'publish',
+        phase: 'failed',
+        stage: 'checkout-lock',
+        reason,
+      })
+      return { ok: false, phase: 'failed', commit, reason, state: saved }
     }
     const pushed = await input.git.run(
       'git',
