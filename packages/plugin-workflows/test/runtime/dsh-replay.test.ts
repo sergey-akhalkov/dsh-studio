@@ -1926,6 +1926,74 @@ describe('startup workspace reconciliation', () => {
     expect(afterReport.issues).toEqual([])
     expect(restartedAfter.checkProtected('session:any').allowed).toBe(true)
   })
+
+  it('keeps the cursor set bounded across maxScopes overflow restarts', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    const store = new MemoryCheckpointStore()
+    const reconciliation = new FakeReconciliation()
+    const hints = [{ sessionId: 's1' }, { sessionId: 's2', scopeId: 'change:beta' }]
+    const replay = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxScopes: 1,
+    })
+    const firstReport = await replay.start(hints)
+    expect(firstReport.integrity).toBe('ok')
+    expect(firstReport.issues).toMatchObject([{ scopeId: '*', code: 'replay_capacity_exceeded' }])
+    expect(store.snapshot().cursors.map((cursor) => cursor.sessionId)).toEqual(['s1'])
+    expect(store.snapshot().capacityBlock).toContain('scopes exceed')
+    expect(replay.checkProtected('session:s1')).toMatchObject({
+      allowed: false,
+      verdict: 'DENY',
+      code: 'replay_capacity_exceeded',
+    })
+    expect(replay.checkProtected('change:beta').allowed).toBe(false)
+
+    const repeatedReport = await replay.start(hints)
+    expect(repeatedReport.issues).toMatchObject([
+      { scopeId: '*', code: 'replay_capacity_exceeded' },
+    ])
+    expect(store.snapshot().cursors.map((cursor) => cursor.sessionId)).toEqual(['s1'])
+
+    const restartedReplay = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxScopes: 1,
+    })
+    const restartedReport = await restartedReplay.start(hints)
+    expect(restartedReport.integrity).toBe('ok')
+    expect(restartedReport.issues).toMatchObject([
+      { scopeId: '*', code: 'replay_capacity_exceeded' },
+    ])
+    expect(store.snapshot().cursors.map((cursor) => cursor.sessionId)).toEqual(['s1'])
+
+    const recoveredReplay = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxScopes: 1,
+    })
+    const recoveredReport = await recoveredReplay.start([{ sessionId: 's1' }])
+    expect(recoveredReport.issues).toEqual([])
+    expect(recoveredReport.saved).toBe(true)
+    expect(store.snapshot().cursors.map((cursor) => cursor.sessionId)).toEqual(['s1'])
+    expect(store.snapshot().capacityBlock).toBeUndefined()
+    expect(recoveredReplay.checkProtected('session:s1').allowed).toBe(true)
+
+    const afterRestart = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxScopes: 1,
+    })
+    const afterReport = await afterRestart.start([{ sessionId: 's1' }])
+    expect(afterReport.integrity).toBe('ok')
+    expect(afterReport.issues).toEqual([])
+    expect(afterRestart.checkProtected('session:s1').allowed).toBe(true)
+  })
 })
 
 describe('replay safety boundaries', () => {

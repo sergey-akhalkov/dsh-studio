@@ -424,6 +424,8 @@ export class DshSessionReplay {
   private readonly maxTriggerSeeds: number
   private readonly maxOutboxItems: number
   private readonly cursors = new Map<string, ReplaySessionCursor>()
+  /** Hints over maxScopes for the current pass; never persisted until they fit. */
+  private excessSessionHints = new Map<string, ReplaySessionHint>()
   private readonly due = new Map<string, StoredDueReconciliationRow>()
   private readonly triggers = new Map<string, StoredTriggerSeed>()
   private promptRefreshedFrontier: string | undefined
@@ -531,6 +533,7 @@ export class DshSessionReplay {
     // complete successful reconciliation plus durable save may clear them below.
     this.globalIssues = this.capacityBlock === undefined ? [] : [this.capacityBlock]
     this.scopeIssues = new Map()
+    this.excessSessionHints = new Map()
     this.lastSaveError = undefined
 
     if (!this.loaded) {
@@ -549,19 +552,21 @@ export class DshSessionReplay {
       this.loaded = true
     }
 
-    const cursorsBeforeHints = new Map(this.cursors)
     this.mergeHints(hints)
     if (this.cursors.size > this.maxScopes) {
       this.markCapacityBlocked(`replay scopes exceed the ${this.maxScopes} limit`)
-      // Persist the block with a round-trippable cursor set; the oversized hints stay in memory.
-      const overflowedCursors = new Map(this.cursors)
-      this.cursors.clear()
-      for (const [sessionId, cursor] of cursorsBeforeHints) this.cursors.set(sessionId, cursor)
+      // Never write an oversized cursor set; fail closed without touching the checkpoint.
+      this.started = true
+      return this.baseReport(startedAt, 'ok', 0, {
+        saved: false,
+        error: `replay cursors exceed the ${this.maxScopes} limit; checkpoint not written`,
+      })
+    }
+    if (this.excessSessionHints.size > 0) {
+      this.markCapacityBlocked(`replay scopes exceed the ${this.maxScopes} limit`)
+      // this.cursors remains the last valid bounded set; excess hints stay uncommitted.
       const saved = await this.saveState()
       const saveError = this.lastSaveError
-      this.cursors.clear()
-      for (const [sessionId, cursor] of overflowedCursors) this.cursors.set(sessionId, cursor)
-      this.dirty = true
       this.started = true
       return this.baseReport(startedAt, 'ok', 0, {
         saved,
@@ -1845,6 +1850,10 @@ export class DshSessionReplay {
   }
 
   private async saveState(): Promise<boolean> {
+    if (this.cursors.size > this.maxScopes) {
+      this.lastSaveError = `replay cursors exceed the ${this.maxScopes} limit; checkpoint not written`
+      return false
+    }
     if (this.storage === undefined) {
       this.dirty = false
       return true
@@ -1902,6 +1911,28 @@ export class DshSessionReplay {
         ) {
           throw new RangeError(`session hint for ${sessionId} conflicts with stored cursor`)
         }
+        continue
+      }
+      const pending = this.excessSessionHints.get(sessionId)
+      if (pending !== undefined) {
+        if (
+          pending.scopeId !== scopeId ||
+          pending.producerId !== producerId ||
+          pending.producerEpoch !== producerEpoch
+        ) {
+          throw new RangeError(`session hint for ${sessionId} conflicts with an uncommitted hint`)
+        }
+        continue
+      }
+      if (this.cursors.size >= this.maxScopes) {
+        // Keep excess hints uncommitted so the persisted cursor set always round-trips.
+        this.excessSessionHints.set(sessionId, {
+          sessionId,
+          scopeId,
+          producerId,
+          producerEpoch,
+          nextSessionSeq,
+        })
         continue
       }
       this.cursors.set(sessionId, {
