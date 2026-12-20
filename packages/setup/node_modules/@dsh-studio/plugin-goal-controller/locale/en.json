@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Goal Controller",
+    "description": "One durable Goal Controller owns automatic goal rounds, ordered recovery, verified completion, and owner controls"
+  }
+}

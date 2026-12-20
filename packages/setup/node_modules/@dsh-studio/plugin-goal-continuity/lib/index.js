@@ -52,6 +52,7 @@ export const DEFAULT_CHECKPOINT_CONFIG = Object.freeze({
 /** Documented defaults; the composition fragment repeats them for the generated patch. */
 export const DEFAULT_CONFIG = Object.freeze({
     enabled: true,
+    supervise: true,
     resumeAfterRestart: 'unattended',
     resumeAfterUserStop: 'never',
     autoGoal: 'substantial',
@@ -340,6 +341,7 @@ export function resolveConfig(raw) {
     boolean('defaultOnPending');
     return Object.freeze({
         enabled: boolean('enabled'),
+        supervise: boolean('supervise'),
         resumeAfterRestart,
         resumeAfterUserStop,
         autoGoal,
@@ -400,6 +402,7 @@ function boundedInteger(field) {
 }
 const configSchema = z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.enabled),
+    supervise: z.boolean().default(DEFAULT_CONFIG.supervise),
     resumeAfterRestart: z.any(),
     resumeAfterUserStop: z.any(),
     autoGoal: z.any(),
@@ -3834,7 +3837,7 @@ function latestCheckpointPlan(agent, settledTurn, workspace, epoch, exactTurn = 
                 : { bottleneckAction: input.bottleneck.action, bottleneckId: input.bottleneck.id }),
             ...(decisions.length === 0 ? {} : { decisions }),
             ...(decisionKeys.length === 0 ? {} : { decisionKeys }),
-            ...(receipt !== undefined && receipt.legacy ? { legacy: true } : {}),
+            ...(receipt?.legacy ? { legacy: true } : {}),
             recordedAt: last.time,
         };
     }
@@ -9184,7 +9187,7 @@ export function apply(ctx, config) {
     let reviewerPresetAvailable = true;
     /** The assumption policy is effective only when a usable reviewer runtime exists. */
     function effectiveDefaultOnPending() {
-        if (!resolved.enabled || !resolved.defaultOnPending)
+        if (!resolved.enabled || !resolved.supervise || !resolved.defaultOnPending)
             return false;
         if (!checkpointToolInstalled)
             return false;
@@ -9331,10 +9334,12 @@ export function apply(ctx, config) {
     });
     if (!resolved.enabled)
         return;
-    if (resolved.blockReview.enabled) {
-        installReviewerScope(ctx, resolved.blockReview.reviewerPreset);
-    }
-    installBlockReview(ctx, resolved.blockReview);
+    // The read-only reviewer preset remains mounted for Workflows evidence, so its
+    // child tool allowlist and hidden roster entry stay enforced even when the
+    // legacy supervisor runs in checkpoint-only mode.
+    installReviewerScope(ctx, resolved.blockReview.reviewerPreset);
+    if (resolved.supervise)
+        installBlockReview(ctx, resolved.blockReview);
     ctx.inject(['agentPresets'], (scope) => {
         const service = scope.get('agentPresets');
         if (service === undefined || typeof service.remoteExportList !== 'function')
@@ -9358,6 +9363,10 @@ export function apply(ctx, config) {
         installLaneLifecycle(ctx, stateFor);
         installLaneRootGuard(ctx, stateFor);
     }
+    // Checkpoint-only retirement for an external Goal Controller: no legacy
+    // continuation, recovery, assumption, or blocker-review policy is installed.
+    if (!resolved.supervise)
+        return;
     function stateFor(agent) {
         let state = states.get(agent);
         if (state === undefined) {

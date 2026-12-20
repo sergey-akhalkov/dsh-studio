@@ -84,6 +84,19 @@
             name: "@deepseek-ai/dsh-tool-fs-search"
             config:
               sampleOverCapGlobResults: false
+    - id: dsh-studio-goal-controller
+      name: "@dsh-studio/plugin-goal-controller"
+      config:
+        enabled: true
+        retryDelaysMs:
+          - 5000
+          - 15000
+          - 60000
+          - 300000
+          - 900000
+        leaseMs: 120000
+        reconcileIntervalMs: 30000
+        roundCeilingIncrement: 1000
     - id: dsh-studio-hindsight
       name: "@dsh-studio/plugin-hindsight"
       config:
@@ -407,9 +420,12 @@
     idleMinutes: 120
     consecutiveFailures: 2
     answerMinutes: 30
+- id: goal-round-driver
+  disabled: true
 - id: dsh-studio-goal-continuity
   config:
     enabled: true
+    supervise: false
     resumeAfterRestart: unattended
     resumeAfterUserStop: never
     autoGoal: substantial

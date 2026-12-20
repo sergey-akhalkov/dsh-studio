@@ -340,6 +340,12 @@ export interface ContinuousExecutionManagerOptions {
     workspace: string,
     rootSessionId: string,
   ) => Promise<boolean> | boolean
+  readonly goalController?: (sessionId: string) =>
+    | {
+        suppress?: boolean
+        notify?: (sessionId: string, event: Record<string, unknown>) => Promise<void>
+      }
+    | undefined
 }
 
 class ManagerStateError extends Error {
@@ -2003,7 +2009,7 @@ export class ContinuousExecutionManager implements ExecutionService {
               .filter((change): change is string => change !== undefined),
           ),
         ]
-        if (changeLeadCapability !== undefined && changeLeadCapability.managed) {
+        if (changeLeadCapability?.managed) {
           for (const change of changeNames) {
             await this.assignChangeLead(caller.workspace, {
               rootSessionId: caller.sessionId,
@@ -2537,8 +2543,20 @@ export class ContinuousExecutionManager implements ExecutionService {
             source: { kind: 'workflows-lead-return' },
           }
           try {
-            if (typeof liveAgent.steer !== 'function') throw new Error('the lead cannot be steered')
-            liveAgent.steer(message as never)
+            const controller = this.options.goalController?.(liveRecipient)
+            if (controller?.suppress === true) {
+              return { state: base, changed: false, result: undefined }
+            }
+            if (typeof controller?.notify === 'function') {
+              await controller.notify(liveRecipient, {
+                kind: 'worker-event',
+                detail: message.content[0]?.text ?? 'workflows worker event',
+              })
+            } else {
+              if (typeof liveAgent.steer !== 'function')
+                throw new Error('the lead cannot be steered')
+              liveAgent.steer(message as never)
+            }
           } catch (error) {
             return {
               state: {

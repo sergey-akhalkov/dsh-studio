@@ -60,36 +60,36 @@ function assemble(prompt: FakePrompt, value: string): string {
 }
 
 describe('effective defaultOnPending in the working contract', () => {
-  it('registers the variable instead of a literal section', () => {
+  it('registers the policy variable for compatibility and keeps the goal-controller policy', () => {
     const { ctx, prompt } = fakeContext(true)
     apply(ctx)
     const section = prompt.sections[0] as PromptSection
-    expect(section.text).toContain(`{{${DEFAULT_ON_PENDING_VARIABLE}}}`)
     expect(section.interpolate).not.toBe(false)
     expect(prompt.variables.has(DEFAULT_ON_PENDING_VARIABLE)).toBe(true)
+    expect(section.text).toContain('Goal Controller sets `waiting-user`')
+    expect(section.text).toContain('goal_controller_propose_completion')
   })
 
-  it('renders the enabled policy with its assumption policy, or disabled', () => {
+  it('renders every policy configuration without legacy assumption rules', () => {
     const operational = fakeContext(true, 'operational')
     apply(operational.ctx)
     const operationalPrompt = assemble(operational.prompt, 'enabled').replace(/\s+/gu, ' ')
-    expect(operationalPrompt).toContain('enabled (operational)')
+    expect(operationalPrompt).toContain('Goal Controller sets `waiting-user`')
 
     const reversible = fakeContext(true, 'reversible')
     apply(reversible.ctx)
     const reversiblePrompt = assemble(reversible.prompt, 'enabled').replace(/\s+/gu, ' ')
-    expect(reversiblePrompt).toContain('enabled (reversible)')
+    expect(reversiblePrompt).toContain('Goal Controller sets `waiting-user`')
 
     const disabled = fakeContext(false)
     apply(disabled.ctx)
     const disabledPrompt = assemble(disabled.prompt, 'disabled').replace(/\s+/gu, ' ')
-    expect(disabledPrompt).toContain('assumptionPolicy`: disabled')
-    expect(disabledPrompt).toContain('off `timeout: -1`')
+    expect(disabledPrompt).toContain('Goal Controller sets `waiting-user`')
 
     const absent = fakeContext(undefined)
     apply(absent.ctx)
     const absentPrompt = assemble(absent.prompt, 'disabled').replace(/\s+/gu, ' ')
-    expect(absentPrompt).toContain('assumptionPolicy`: disabled')
+    expect(absentPrompt).toContain('Goal Controller sets `waiting-user`')
   })
 
   it('keeps the policy and adoption clauses inside the assembled prompt', () => {
@@ -97,21 +97,13 @@ describe('effective defaultOnPending in the working contract', () => {
     apply(reversible.ctx)
     const normalized = assemble(reversible.prompt, 'enabled (reversible)').replace(/\s+/gu, ' ')
     expect(normalized).toContain('Reversible defaults: `(Recommended)`')
-    expect(normalized).toContain('reversible, restore grants after use')
-    expect(normalized).toContain('Timed `pending`: host confirmation')
-    expect(normalized).toContain('reuse ask/outcome')
-    expect(normalized).toContain('late answer supersedes')
-    expect(normalized).toContain('never repeat pending/assumed decisions')
-    expect(normalized).toContain(
-      'Direct turn, no goal, failed write, multi-question ask: no confirmation',
-    )
-    expect(normalized).toContain('independent work continues, dependent waits')
-    expect(normalized).toContain('No reversible default (even enabled)')
+    expect(normalized).toContain('silence is not consent')
+    expect(normalized).toContain('why owner-only')
+    expect(normalized).toContain('resolution re-evaluates without resume')
     expect(normalized).toContain('`timeout: -1`, block')
     expect(normalized).toContain('`workspace` under either policy')
     expect(normalized).toContain('`granted` fixture only under `reversible`')
-    expect(normalized).toContain('restore grants after use')
-    expect(normalized).toContain('decisions never end a turn while independent work continues')
+    expect(normalized).toContain('Decisions never end a turn while independent work continues')
     expect(normalized).toContain('`continue` checkpoint adopts one')
     expect(normalized).toContain('`continue` checkpoint adopts one on eligible root turn')
     expect(normalized).toContain('substantial turn adopts only with configured tool-call minimum')
@@ -129,8 +121,8 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(normalized).toContain('lifecycle/acceptance scenario')
     expect(normalized).toContain('Pick tests for agreed result')
     expect(normalized).toContain('Do not edit in plan mode')
-    expect(normalized).toContain('Named scoped grant: no new approval')
-    expect(normalized).toContain("execute reviewer's next action")
+    expect(normalized).toContain('legacy `.dsh/goal-continuity`')
+    expect(normalized).toContain('Completion and blockers are proposals')
     expect(normalized).toContain('with authorized route')
     expect(normalized).toContain('Verify tools, commands, inputs first')
     expect(normalized).toContain('tracked files/output')

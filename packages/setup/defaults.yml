@@ -312,12 +312,21 @@
     consecutiveFailures: 2
     answerMinutes: 30
 
+# Goal execution has one owner in the setup: the Goal Controller. The stock
+# driver is disabled and the legacy supervisor runs in checkpoint-only mode
+# (`supervise: false`), retaining work_checkpoint and its close gates without
+# continuation, assumption, or blocker-review policy. Rollback is a version
+# downgrade to the previous setup, which restores both prior owners.
+- id: goal-round-driver
+  disabled: true
+
 # The retired gates are switched off only for the setup bundle; standalone
 # plugin installs keep their legacy enforcement. The notice-only `periodic`
 # switch keeps the bounded mid-turn request under the workflows close gate.
 - id: dsh-studio-goal-continuity
   config:
     enabled: true
+    supervise: false
     resumeAfterRestart: unattended
     resumeAfterUserStop: never
     autoGoal: substantial
