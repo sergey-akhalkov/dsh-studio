@@ -105,6 +105,11 @@ export interface WorkflowsConfig {
     readonly timeouts?: Readonly<Record<string, unknown>>;
     /** Continuous execution settings; omitted fields take the documented defaults. */
     readonly continuousExecution?: Readonly<Partial<ContinuousExecutionConfig>>;
+    /**
+     * Internal cutover flag: handlers consume prepared decisions instead of the
+     * legacy synchronous fallbacks. Disable only for rollback diagnostics.
+     */
+    readonly zeroLatencyPreparedHandlers?: boolean;
 }
 /**
  * Optional test-only observation hooks. Production passes none; a throwing

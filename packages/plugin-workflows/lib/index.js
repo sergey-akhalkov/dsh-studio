@@ -4,7 +4,7 @@ import { mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import z from '@deepseek-ai/schemastery';
 import { AdmissionLockError, acquireFileLock } from './admission-lock.js';
-import { adoptChange } from './adoption.js';
+import { adoptChange, verifyAdoptionEvidence } from './adoption.js';
 import { registerWorkflowRoutes } from './api.js';
 import { installDefinition, loadApprovedDefinitions } from './approval-store.js';
 import { authorizeUserArchive, decideArchiveAuthorization, } from './archive-authorization.js';
@@ -28,6 +28,8 @@ import { isInside, startFsChangeWatcher, } from './fs-change.js';
 import { authorizationWriteDecision, evaluateIntakeGate, evaluateTurnClose, isSoftSettled, recognizeFileWrite, reviewDeliveryFor, runReplaceable, workspaceRelativePath, } from './gates.js';
 import { defaultGit, implementationFingerprint, resolveCommit, unmergedPaths } from './git.js';
 import { preparedCloseSteers, turnCloseRevision, } from './handlers/close-state.js';
+import { canonicalLaneRoot, preExecuteOperationKeyOf, protectedExecFingerprintOf, workerLaneGuardIdentityKey, } from './handlers/guard-keys.js';
+import { PreparedDecisionCache } from './handlers/prepared-decisions.js';
 import { boundedToolResultMetadata, boundedToolResultText, boundedWorkerReceiptText, toolResultByteLength, } from './handlers/tool-result.js';
 import { evidenceContextPayload } from './handlers/worker-payload.js';
 import { WorkflowHealth } from './health.js';
@@ -43,7 +45,7 @@ import { WorkflowMutationQueue, } from './mutation-receipts.js';
 import { writeProgressNote } from './notes.js';
 import { bindingAcceptsProvider, checkpointGateIssue, checkpointRecordDigest, parityLoadIssues, portableTaskReview, readCheckpointRecord, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
 import { listenerAfterPhase, listenerBeforePhase, PhaseTrace } from './phases.js';
-import { registerActiveRunsContext } from './prompt.js';
+import { registerActiveRunsContext, renderActiveRunsContext } from './prompt.js';
 import { issueCompletionReceipt, listReceipts } from './receipts.js';
 import { definitionsRegistry } from './registry.js';
 import { cancelRun, INTERRUPTED_REASON, pendingStep, recoverRuns, resumableStep, resumeRun, } from './resume.js';
@@ -64,6 +66,7 @@ import { UNSUPPORTED_OWNER_TEXT_MESSAGE, } from './runtime/owner-intake.js';
 import { ownerIntakeStateFile } from './runtime/owner-intake-storage.js';
 import { ProjectionStore } from './runtime/projections.js';
 import { HandlerLatencyRecorder, measuredCallback } from './runtime/spans.js';
+import { RuntimeWorkerError } from './runtime/worker-runtime.js';
 import { hostSubagentRunner as buildSubagentRunner, capturedAssignmentIdForChild, isContinuableProvider, } from './subagent-adapter.js';
 import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewedUnitCurrent, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
 import { executeWorkflowsTool, } from './tools.js';
@@ -240,11 +243,16 @@ function hostServices(ctx) {
  */
 function openSpecWorkspace(workspace) {
     const start = resolve(workspace);
+    const cached = resolvedWorkspaceRoots.get(start);
+    if (cached !== undefined)
+        return cached;
     let current = start;
     for (;;) {
         try {
-            if (statSync(join(current, 'openspec', 'changes')).isDirectory())
+            if (statSync(join(current, 'openspec', 'changes')).isDirectory()) {
+                resolvedWorkspaceRoots.set(start, current);
                 return current;
+            }
         }
         catch {
             // A missing or unreadable ancestor keeps walking up.
@@ -255,6 +263,8 @@ function openSpecWorkspace(workspace) {
         current = parent;
     }
 }
+/** Positive OpenSpec root resolutions; an observed session warms them before handlers run. */
+const resolvedWorkspaceRoots = new Map();
 /** The workspace one session's local files belong to, or undefined if it is gone. */
 function workspaceFor(services, session) {
     try {
@@ -882,6 +892,105 @@ async function workerVerifyEvidenceFor(heavy, evidence, context, item) {
         ...(item === undefined ? {} : { item }),
     }, { workspace: context.workspace }));
 }
+/** Adoption evidence verification on the heavy worker; only an unavailable worker falls back. */
+async function workerVerifyAdoptionFor(heavy, workspace, change, allowLegacyFallback = true) {
+    try {
+        return (await heavy.run('adoption/verify', { workspace, change }, { workspace }));
+    }
+    catch (error) {
+        if (isHeavyFenceError(error))
+            throw error;
+        if (!allowLegacyFallback)
+            throw error;
+        return verifyAdoptionEvidence(workspace, change);
+    }
+}
+/** Fence/stop errors must propagate; only an unavailable worker falls back locally. */
+function isHeavyFenceError(error) {
+    return (error instanceof RuntimeWorkerError &&
+        (error.code === 'cancelled' || error.code === 'stale-generation' || error.code === 'disposed'));
+}
+/**
+ * Trigger evaluation on the bounded heavy worker with an exact in-process
+ * fallback. Dedupe keys travel as plain data so the worker rebuilds the same
+ * predicate; a stale fence never falls back.
+ */
+async function workerTriggerEvaluationFor(heavy, workspace, definition, event, options = {}) {
+    const context = {
+        ...(options.enabled === undefined ? {} : { enabled: options.enabled }),
+        ...(options.ready === undefined ? {} : { ready: options.ready }),
+        ...(options.applicability === undefined ? {} : { applicability: options.applicability }),
+        ...(options.conditions === undefined ? {} : { conditions: new Map(options.conditions) }),
+        ...(options.conditionError === undefined ? {} : { conditionError: options.conditionError }),
+    };
+    try {
+        return (await heavy.run('trigger/evaluate', {
+            definition,
+            event,
+            context,
+            ...(options.dedupeKeys === undefined ? {} : { dedupeKeys: [...options.dedupeKeys] }),
+        }, {
+            workspace,
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+        }));
+    }
+    catch (error) {
+        if (isHeavyFenceError(error) || options.signal?.aborted === true)
+            throw error;
+        if (options.legacyFallback === false)
+            throw error;
+        const keys = new Set(options.dedupeKeys ?? []);
+        return evaluateDefinitionTrigger(definition, event, {
+            ...(options.enabled === undefined ? {} : { enabled: options.enabled }),
+            ...(options.ready === undefined ? {} : { ready: options.ready }),
+            ...(options.applicability === undefined ? {} : { applicability: options.applicability }),
+            ...(options.conditions === undefined ? {} : { conditions: options.conditions }),
+            ...(options.conditionError === undefined ? {} : { conditionError: options.conditionError }),
+            isDuplicate: (key) => keys.has(key),
+        });
+    }
+}
+/** Intent classification on the heavy worker; classifier rules stay pure. */
+async function workerIntentClassificationFor(heavy, workspace, text, signal, allowLegacyFallback = true) {
+    try {
+        return (await heavy.run('trigger/classify-intent', { text }, { workspace, ...(signal === undefined ? {} : { signal }) }));
+    }
+    catch (error) {
+        if (isHeavyFenceError(error) || signal?.aborted === true)
+            throw error;
+        if (!allowLegacyFallback)
+            throw error;
+        return classifyIntent(text);
+    }
+}
+/** Intent trigger evaluation on the heavy worker with the same dedupe data. */
+async function workerIntentEvaluationFor(heavy, workspace, definition, classification, context, dedupeKeys, signal, allowLegacyFallback = true) {
+    const serialized = {
+        ...(context.enabled === undefined ? {} : { enabled: context.enabled }),
+        ...(context.ready === undefined ? {} : { ready: context.ready }),
+        ...(context.allowIntent === undefined ? {} : { allowIntent: context.allowIntent }),
+        ...(context.confirmed === undefined ? {} : { confirmed: context.confirmed }),
+        ...(context.session === undefined ? {} : { session: context.session }),
+        ...(context.workspace === undefined ? {} : { workspace: context.workspace }),
+        ...(context.turn === undefined ? {} : { turn: context.turn }),
+    };
+    try {
+        return (await heavy.run('trigger/evaluate-intent', { definition, classification, context: serialized, dedupeKeys: [...dedupeKeys] }, { workspace, ...(signal === undefined ? {} : { signal }) }));
+    }
+    catch (error) {
+        if (isHeavyFenceError(error) || signal?.aborted === true)
+            throw error;
+        if (!allowLegacyFallback)
+            throw error;
+        const keys = new Set(dedupeKeys);
+        return evaluateIntentDefinition(definition, classification, {
+            ...serialized,
+            allowIntent: context.allowIntent ?? false,
+            confirmed: context.confirmed ?? false,
+            isDuplicate: (key) => keys.has(key),
+        });
+    }
+}
 /** Worker-backed change digest for module-level helpers outside one plugin closure. */
 function workerSpecDigest(workspace, change) {
     return workerSpecDigestFor(heavyTasksForWorkspace(workspace), workspace, change);
@@ -1377,6 +1486,7 @@ export function reviewAdmissionAllows(activated, explicit, autostart) {
 const configSchema = z.object({
     allowIntent: z.boolean().default(false),
     maxRuns: z.natural().default(DEFAULT_MAX_RUNS),
+    zeroLatencyPreparedHandlers: z.boolean().default(true),
     checkpointApplicability: z.any(),
     verify: z.any(),
     reviewers: z.any(),
@@ -1460,6 +1570,11 @@ export function apply(ctx, config = {}, observers) {
     if (config.reviewAutostart !== undefined && typeof config.reviewAutostart !== 'boolean') {
         throw new Error('workflows reviewAutostart must be a boolean');
     }
+    if (config.zeroLatencyPreparedHandlers !== undefined &&
+        typeof config.zeroLatencyPreparedHandlers !== 'boolean') {
+        throw new Error('workflows zeroLatencyPreparedHandlers must be a boolean');
+    }
+    const zeroLatencyPreparedHandlers = config.zeroLatencyPreparedHandlers !== false;
     const resolvedContinuousExecution = resolveContinuousExecutionSettings(config.continuousExecution);
     if (!resolvedContinuousExecution.ok)
         throw new Error(resolvedContinuousExecution.issue.message);
@@ -2769,19 +2884,87 @@ export function apply(ctx, config = {}, observers) {
     };
     /** The prompt's active runs per workspace, refreshed after every transition. */
     const promptRunsByWorkspace = new WorkspaceKeyedMap();
+    /** Worker-rendered prompt text per workspace and session ('' is workspace-wide). */
+    const promptTextByWorkspace = new WorkspaceKeyedMap();
+    const promptRenderGenerations = new Map();
     const sessionWorkspaces = new Map();
     let promptWorkspace;
+    /** Run listing through the worker index when available, else the direct reader. */
+    const loadIndexedRuns = async (workspace, auth, stopped) => {
+        try {
+            const result = await heavyTasks.run('verified-history/load', { workspace, hmacKeyHex: auth.runtimeJournalKey().toString('hex') }, { workspace });
+            return { runs: result.runs, complete: true };
+        }
+        catch (error) {
+            if (isHeavyFenceError(error))
+                return { runs: [], complete: false };
+            const listing = await listAuthenticatedRunsReporting(workspace, auth, {
+                ...(stopped === undefined ? {} : { stopped }),
+            });
+            return { runs: listing.runs, complete: listing.complete };
+        }
+    };
+    /** Prompt run listing through the worker index when available, else the direct reader. */
+    const loadPromptRuns = async (workspace, auth) => {
+        const indexed = await loadIndexedRuns(workspace, auth);
+        return indexed.complete ? [...indexed.runs] : undefined;
+    };
+    /** Render one listing's bounded prompt lines through the worker, per session and workspace-wide. */
+    const renderPromptTexts = async (workspace, runs) => {
+        const sessions = new Set(['']);
+        for (const run of runs) {
+            if (typeof run.session === 'string' && run.session !== '')
+                sessions.add(run.session);
+        }
+        const texts = new Map();
+        for (const session of sessions) {
+            const selected = session === '' ? runs : runs.filter((run) => run.session === session);
+            const summaries = selected.map((run) => ({
+                id: run.id,
+                status: run.status,
+                definition: { id: run.definition.id },
+                steps: run.steps.map((step) => ({ id: step.id, state: step.state })),
+                ...(run.branchPath === undefined ? {} : { branchPath: run.branchPath }),
+                ...(run.nextStep === undefined ? {} : { nextStep: run.nextStep }),
+            }));
+            try {
+                const result = await heavyTasks.run('prompt/active-runs', { runs: summaries }, { workspace });
+                texts.set(session, result.text);
+            }
+            catch (error) {
+                if (isHeavyFenceError(error))
+                    throw error;
+                texts.set(session, renderActiveRunsContext(selected));
+            }
+        }
+        return texts;
+    };
     const refreshPromptRuns = async (workspace) => {
         const auth = storedAuth;
         if (auth === undefined)
             return;
         try {
-            const listing = await listAuthenticatedRunsReporting(workspace, auth);
-            if (!listing.complete)
+            const runs = await loadPromptRuns(workspace, auth);
+            if (runs === undefined)
                 return;
-            const runs = listing.runs;
-            promptRunsByWorkspace.set(workspace, runs.filter((run) => run.status === 'running' || run.status === 'blocked' || run.status === 'interrupted'));
+            const active = runs.filter((run) => run.status === 'running' || run.status === 'blocked' || run.status === 'interrupted');
+            promptRunsByWorkspace.set(workspace, active);
             promptWorkspace = workspace;
+            const key = workspaceStoreKey(workspace);
+            const generation = (promptRenderGenerations.get(key) ?? 0) + 1;
+            promptRenderGenerations.set(key, generation);
+            void runInBackground(workspace, 'prompt-render', async () => {
+                try {
+                    const texts = await renderPromptTexts(workspace, active);
+                    if (pluginDisposed || promptRenderGenerations.get(key) !== generation)
+                        return;
+                    promptTextByWorkspace.set(workspace, texts);
+                }
+                catch (error) {
+                    if (!isHeavyFenceError(error))
+                        publishListenerError(workspace, error);
+                }
+            }).catch(() => undefined);
         }
         catch {
             // Keep the last good prompt when a refresh cannot read the store.
@@ -2810,6 +2993,14 @@ export function apply(ctx, config = {}, observers) {
         // Another session's run is viewable in the UI but is not this session's
         // obligation; an unknown scope keeps the workspace-scoped list.
         return session === undefined ? runs : runs.filter((run) => run.session === session);
+    };
+    /** Precomputed worker-rendered prompt text; undefined keeps the synchronous fallback. */
+    const preparedPromptText = (context) => {
+        const session = scopeSession(context?.scope);
+        const workspace = session === undefined ? promptWorkspace : (sessionWorkspaces.get(session) ?? promptWorkspace);
+        if (workspace === undefined)
+            return undefined;
+        return promptTextByWorkspace.get(workspace)?.get(session ?? '');
     };
     /**
      * A task-review record the crash never wrote: when publication was interrupted
@@ -3851,26 +4042,6 @@ export function apply(ctx, config = {}, observers) {
         }
     };
     const observationsPending = (workspace, session) => (pendingObservations.get(observationKey(workspace, session))?.size ?? 0) > 0;
-    /**
-     * Give an observation write one millisecond-scale window on the handler path;
-     * if its file lock is busy, the write keeps going in the background and the
-     * session never waits seconds for execution bookkeeping.
-     */
-    const awaitBriefly = async (work, budgetMs = 150) => {
-        let timer;
-        try {
-            await Promise.race([
-                work,
-                new Promise((resolve) => {
-                    timer = setTimeout(resolve, budgetMs);
-                }),
-            ]);
-        }
-        finally {
-            if (timer !== undefined)
-                clearTimeout(timer);
-        }
-    };
     const nextObservationSeq = (session) => {
         const next = observationSeq.get(session) ?? 0;
         observationSeq.set(session, next + 1);
@@ -3976,13 +4147,13 @@ export function apply(ctx, config = {}, observers) {
         return true;
     };
     /** One ad-hoc lane of the checkpoint record the tag names, as the guard sees it. */
-    const goalCheckpointLane = (workspace, session, turn, tag, checkpointRoot = workspace) => {
+    const goalCheckpointLane = async (workspace, session, turn, tag, checkpointRoot = workspace) => {
         if (tag.laneId === undefined || PLAN_LANE_ID.test(tag.laneId))
             return undefined;
         const directory = join(checkpointRoot, '.dsh', 'work-checkpoints', sessionHash(session));
         let names;
         try {
-            names = readdirSync(directory);
+            names = await readdir(directory);
         }
         catch {
             return undefined;
@@ -3995,7 +4166,7 @@ export function apply(ctx, config = {}, observers) {
         if (candidate === undefined)
             return undefined;
         try {
-            const raw = JSON.parse(readFileSync(join(directory, `${String(candidate)}.json`), 'utf8'));
+            const raw = JSON.parse(await readFile(join(directory, `${String(candidate)}.json`), 'utf8'));
             if (typeof raw !== 'object' || raw === null)
                 return undefined;
             const record = raw;
@@ -4113,7 +4284,7 @@ export function apply(ctx, config = {}, observers) {
             const change = tag.change ?? '';
             let plan;
             try {
-                plan = readFileSync(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8');
+                plan = await readFile(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8');
             }
             catch {
                 return undefined;
@@ -4134,7 +4305,7 @@ export function apply(ctx, config = {}, observers) {
                 ...(cwd === undefined ? {} : { cwd }),
             };
         }
-        const lane = goalCheckpointLane(workspace, session, turn, tag, checkpointRoot);
+        const lane = await goalCheckpointLane(workspace, session, turn, tag, checkpointRoot);
         if (lane === undefined)
             return undefined;
         return {
@@ -4152,7 +4323,9 @@ export function apply(ctx, config = {}, observers) {
     /** The checked task ids last seen per session and change, for the delta. */
     const checkedTasksSeen = new Map();
     /** Every newly-checked task id for a tasks.md change, newest last. */
-    const checkedTaskDelta = (workspace, session, change, path, created) => {
+    const checkedSeedBySession = new Map();
+    const checkedTaskDelta = async (workspace, session, change, path, created) => {
+        await checkedSeedBySession.get(session)?.catch(() => undefined);
         try {
             const markdown = readFileSync(join(workspace, path), 'utf8');
             const ids = checkedTaskIds(markdown);
@@ -4173,29 +4346,41 @@ export function apply(ctx, config = {}, observers) {
     };
     /** The goal-continuity session key: a SHA-256 prefix of the session id. */
     const sessionHash = (session) => createHash('sha256').update(session).digest('hex').slice(0, 16);
-    /** Seed the checked-task baselines from the current workspace changes. */
+    /** Seed the checked-task baselines from the current workspace changes, off the listener. */
     const seedCheckedTasks = (workspace, session) => {
-        let changes;
-        try {
-            changes = readdirSync(join(workspace, 'openspec', 'changes'));
-        }
-        catch {
-            // No readable change tree yet; the first event seeds the baseline.
-            return;
-        }
-        for (const change of changes) {
-            // The archive collection is not an active change, and one incomplete
-            // change must not stop the remaining baselines from seeding.
-            if (!CHANGE_NAME.test(change) || change === 'archive')
-                continue;
+        const seed = (async () => {
+            let changes;
             try {
-                const markdown = readFileSync(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8');
-                checkedTasksSeen.set(`${session}\u0000${change}`, new Set(checkedTaskIds(markdown)));
+                changes = await readdir(join(workspace, 'openspec', 'changes'));
             }
             catch {
-                // An incomplete change has no tasks.md; keep seeding the rest.
+                // No readable change tree yet; the first event seeds the baseline.
+                return;
             }
-        }
+            for (const change of changes) {
+                // The archive collection is not an active change, and one incomplete
+                // change must not stop the remaining baselines from seeding.
+                if (!CHANGE_NAME.test(change) || change === 'archive')
+                    continue;
+                const key = `${session}\u0000${change}`;
+                if (checkedTasksSeen.has(key))
+                    continue;
+                try {
+                    const markdown = await readFile(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8');
+                    if (!checkedTasksSeen.has(key)) {
+                        checkedTasksSeen.set(key, new Set(checkedTaskIds(markdown)));
+                    }
+                }
+                catch {
+                    // An incomplete change has no tasks.md; keep seeding the rest.
+                }
+            }
+        })();
+        checkedSeedBySession.set(session, seed);
+        void seed.finally(() => {
+            if (checkedSeedBySession.get(session) === seed)
+                checkedSeedBySession.delete(session);
+        });
     };
     /** The session's current main-step owner; a second run waits for it to settle. */
     const mainStepOwners = new Map();
@@ -4694,7 +4879,7 @@ export function apply(ctx, config = {}, observers) {
             // A watcher notification is attributed to whichever session is active at
             // delivery time; it is content, not proof this session made the edit.
             const taskReviewTaskIds = changedName !== undefined && /(?:^|\/)tasks\.md$/u.test(event.subject)
-                ? checkedTaskDelta(workspace, input.session, changedName, event.subject, event.change === 'created')
+                ? await checkedTaskDelta(workspace, input.session, changedName, event.subject, event.change === 'created')
                 : [];
             // Lane-first selection over every checked task of the change: every
             // checked task of a resolvable section without a current PASS is one unit
@@ -5780,16 +5965,12 @@ export function apply(ctx, config = {}, observers) {
                 metricsFor(sessionId, payload.turn);
                 const origin = session.header.origin === 'subagent' ? 'subagent' : 'root';
                 if (origin === 'root' && executionService.enabled) {
-                    const observationDeadline = Date.now() + 150;
-                    const observe = (work) => awaitBriefly(work, Math.max(0, observationDeadline - Date.now()));
                     try {
                         executionService.registerWorkspace(activeWorkspace);
                         const recoveryKey = `${activeWorkspace}\u0000${sessionId}`;
                         if (!executionRecoveryChecked.has(recoveryKey)) {
                             executionRecoveryChecked.add(recoveryKey);
-                            void observe(executionService
-                                .recordRecovery(activeWorkspace, sessionId)
-                                .catch(() => undefined));
+                            void runInBackground(activeWorkspace, 'execution-recovery', () => executionService.recordRecovery(activeWorkspace, sessionId)).catch(() => undefined);
                         }
                         let goalEpochValue;
                         try {
@@ -5858,9 +6039,7 @@ export function apply(ctx, config = {}, observers) {
                             if (latestGoalChange !== undefined &&
                                 executionGoalMilestoneSeen.get(sessionId) !== latestGoalChange) {
                                 executionGoalMilestoneSeen.set(sessionId, latestGoalChange);
-                                void observe(executionService
-                                    .recordSessionMilestone(activeWorkspace, sessionId, 'goal_change', undefined, `goal:${latestGoalChange}`)
-                                    .catch(() => undefined));
+                                void runInBackground(activeWorkspace, 'execution-milestone', () => executionService.recordSessionMilestone(activeWorkspace, sessionId, 'goal_change', undefined, `goal:${latestGoalChange}`)).catch(() => undefined);
                             }
                         }
                     }
@@ -5874,7 +6053,7 @@ export function apply(ctx, config = {}, observers) {
                 if (previousTurn !== payload.turn ||
                     implementationBaseline.get(sessionId)?.turn !== payload.turn) {
                     if (origin === 'root') {
-                        const pending = Promise.resolve().then(() => implementationFingerprint(activeWorkspace, defaultGit, payload.signal));
+                        const pending = runInBackground(activeWorkspace, 'implementation-baseline', () => implementationFingerprint(activeWorkspace, defaultGit, payload.signal));
                         implementationBaseline.set(sessionId, {
                             turn: payload.turn,
                             pending,
@@ -5943,7 +6122,15 @@ export function apply(ctx, config = {}, observers) {
                             intentGeneration !== sessionGeneration(sessionId) ||
                             intentSignal?.aborted === true ||
                             turnCancelled(sessionId, intentTurn);
-                        const classification = classifyIntent(text);
+                        let classification;
+                        try {
+                            classification = await workerIntentClassificationFor(heavyTasks, activeWorkspace, text, intentSignal, !zeroLatencyPreparedHandlers);
+                        }
+                        catch {
+                            return;
+                        }
+                        if (intentAborted())
+                            return;
                         if (classification !== undefined) {
                             submitRuntimeEvent(activeWorkspace, 'owner/intent', {
                                 intent: classification.intent,
@@ -6124,7 +6311,17 @@ export function apply(ctx, config = {}, observers) {
                             };
                             const rows = [];
                             for (const definition of intentDefinitions) {
-                                const row = evaluateIntentDefinition(definition, classification, intentContext);
+                                const row = await workerIntentEvaluationFor(heavyTasks, activeWorkspace, definition, classification, {
+                                    allowIntent: intentContext.allowIntent,
+                                    confirmed: intentContext.confirmed,
+                                    enabled: intentContext.enabled,
+                                    ready: intentContext.ready,
+                                    session: intentContext.session,
+                                    workspace: intentContext.workspace,
+                                    turn: intentContext.turn,
+                                }, [...sessionSeen.keys()], intentSignal, !zeroLatencyPreparedHandlers);
+                                if (intentAborted())
+                                    return;
                                 if (!row.matched) {
                                     rows.push(row);
                                     continue;
@@ -11386,9 +11583,10 @@ export function apply(ctx, config = {}, observers) {
                 return;
             if (auth === undefined)
                 throw new Error('the host key is unavailable');
-            const runs = await listAuthenticatedRunsReporting(workspace, auth, {
-                ...(stopped === undefined ? {} : { stopped }),
-            }).then((listing) => listing.runs);
+            const indexed = await loadIndexedRuns(workspace, auth, stopped);
+            if (!indexed.complete)
+                throw new Error('the run history could not be read completely');
+            const runs = indexed.runs;
             if (stopped?.() === true)
                 return;
             const map = seen.get(sessionId) ?? new Map();
@@ -11563,7 +11761,7 @@ export function apply(ctx, config = {}, observers) {
                 ...(command === undefined ? {} : { command }),
             };
             const previewMetrics = turnMetrics.get(sessionId);
-            const previews = definitions.map((definition) => {
+            const previews = await Promise.all(definitions.map(async (definition) => {
                 const applicability = definition.trigger.applicability === 'checkpoint-required'
                     ? checkpointRequired({
                         toolCalls: previewMetrics?.toolCalls ?? 0,
@@ -11579,12 +11777,13 @@ export function apply(ctx, config = {}, observers) {
                     : undefined;
                 return {
                     definition,
-                    evaluation: evaluateDefinitionTrigger(definition, observed, {
+                    evaluation: await workerTriggerEvaluationFor(heavyTasks, workspace, definition, observed, {
                         ...(applicability === undefined ? {} : { applicability }),
-                        isDuplicate: () => false,
+                        dedupeKeys: [],
+                        legacyFallback: !zeroLatencyPreparedHandlers,
                     }),
                 };
-            });
+            }));
             const couldAct = previews.some(({ evaluation }) => evaluation.matched);
             if (cancelled()) {
                 return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
@@ -11761,9 +11960,10 @@ export function apply(ctx, config = {}, observers) {
                                 workers: currentMetrics?.workers ?? 0,
                             })
                             : undefined;
-                        const evaluation = evaluateDefinitionTrigger(definition, observed, {
+                        const evaluation = await workerTriggerEvaluationFor(heavyTasks, workspace, definition, observed, {
                             ...(applicability === undefined ? {} : { applicability }),
-                            isDuplicate: (key) => sessionSeen.has(key),
+                            dedupeKeys: [...sessionSeen.keys()],
+                            legacyFallback: !zeroLatencyPreparedHandlers,
                         });
                         const row = {
                             id: `definition:${definition.id}`,
@@ -12351,7 +12551,8 @@ export function apply(ctx, config = {}, observers) {
             };
         }
     };
-    const preExecutePrepared = new Map();
+    const preExecutePrepared = new PreparedDecisionCache();
+    const preExecuteDecisionRevision = (generation, revision, storeRevision) => ({ generation, revision: `${revision}\u0000${storeRevision}` });
     const preExecutePreparing = new Set();
     const protectedConfirming = new Set();
     const preparedHostStates = new Set();
@@ -12483,18 +12684,7 @@ export function apply(ctx, config = {}, observers) {
         workerHealth: () => workerEntryConfigured && heavyTasks.health() === 'degraded' ? 'degraded' : 'ready',
     });
     const preparedProtectedByCall = new Map();
-    const protectedExecFingerprint = (workspace, exec, command) => {
-        let args = '';
-        try {
-            args = JSON.stringify(exec.arguments ?? null) ?? '';
-        }
-        catch {
-            args = String(exec.callId ?? exec.name);
-        }
-        return createHash('sha256')
-            .update(`${workspaceStoreKey(workspace)}\u0000${exec.name}\u0000${command ?? ''}\u0000${args}`)
-            .digest('hex');
-    };
+    const protectedExecFingerprint = (workspace, exec, command) => protectedExecFingerprintOf(workspaceStoreKey(workspace), exec, command);
     const protectedCallKey = (workspace, exec, command) => `${workspaceStoreKey(workspace)}\u0000${String(exec.agent?.session.id ?? '')}\u0000${protectedExecFingerprint(workspace, exec, command)}`;
     const protectedActualCallId = (workspace, exec, command) => {
         const raw = exec.callId;
@@ -12551,19 +12741,7 @@ export function apply(ctx, config = {}, observers) {
         }
         return 'workflows-update';
     };
-    const preExecuteOperationKey = (workspace, sessionId, exec, command) => {
-        const operation = command !== undefined
-            ? `${shellWorkdirOf(exec) ?? ''}\u0000${command}`
-            : (() => {
-                try {
-                    return JSON.stringify(exec.arguments ?? null);
-                }
-                catch {
-                    return String(exec.callId ?? exec.name);
-                }
-            })();
-        return `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${exec.name}\u0000${operation}`;
-    };
+    const preExecuteOperationKey = (workspace, sessionId, exec, command) => preExecuteOperationKeyOf(workspaceStoreKey(workspace), sessionId, exec.name, exec, command, shellWorkdirOf(exec));
     const applyPreExecuteSideEffects = (exec, workspace, sessionId, entryTurn) => {
         pendingCallSeq.set(String(exec.callId), nextObservationSeq(sessionId));
         const preExecuteBaseline = implementationBaseline.get(sessionId);
@@ -12682,14 +12860,7 @@ export function apply(ctx, config = {}, observers) {
                             : 'workflows refused the call; retry the call',
                     }
                     : { kind: 'continue' };
-                if (preExecutePrepared.size >= 512) {
-                    const oldest = preExecutePrepared.keys().next().value;
-                    if (oldest !== undefined)
-                        preExecutePrepared.delete(oldest);
-                }
-                preExecutePrepared.set(operationKey, {
-                    revision,
-                    storeRevision,
+                preExecutePrepared.publish(operationKey, preExecuteDecisionRevision(requestedGeneration, revision, storeRevision), {
                     ...(inputDigest === undefined ? {} : { inputDigest }),
                     decision,
                 });
@@ -12711,12 +12882,12 @@ export function apply(ctx, config = {}, observers) {
         protectedConfirming.add(operationKey);
         backgroundTask(workspace, 'pre-execute-confirm', async () => {
             try {
-                const current = preExecutePrepared.get(operationKey);
+                const decisionRevision = preExecuteDecisionRevision(requestedGeneration, expected.revision, expected.storeRevision);
+                const currentLookup = preExecutePrepared.lookup(operationKey, decisionRevision);
+                const current = currentLookup.status === 'ready' ? currentLookup.value : undefined;
                 if (current === undefined ||
                     current.confirmed === true ||
                     current.decision.kind !== 'continue' ||
-                    current.revision !== expected.revision ||
-                    current.storeRevision !== expected.storeRevision ||
                     current.inputDigest !== expected.inputDigest) {
                     return;
                 }
@@ -12729,10 +12900,9 @@ export function apply(ctx, config = {}, observers) {
                     schedulePreExecuteEvaluation(exec, workspace, sessionId, operationKey, requestedGeneration, true);
                     return;
                 }
-                const latest = preExecutePrepared.get(operationKey);
+                const latestLookup = preExecutePrepared.lookup(operationKey, decisionRevision);
+                const latest = latestLookup.status === 'ready' ? latestLookup.value : undefined;
                 if (latest === undefined ||
-                    latest.revision !== expected.revision ||
-                    latest.storeRevision !== expected.storeRevision ||
                     latest.inputDigest !== expected.inputDigest ||
                     latest.decision.kind !== 'continue') {
                     return;
@@ -12742,7 +12912,7 @@ export function apply(ctx, config = {}, observers) {
                     schedulePreExecuteEvaluation(exec, workspace, sessionId, operationKey, requestedGeneration, true);
                     return;
                 }
-                preExecutePrepared.set(operationKey, { ...latest, confirmed: true });
+                preExecutePrepared.publish(operationKey, decisionRevision, { ...latest, confirmed: true });
             }
             finally {
                 protectedConfirming.delete(operationKey);
@@ -12913,16 +13083,19 @@ export function apply(ctx, config = {}, observers) {
                 const protectedInputs = archiveProtected || mergeProtected || goalComplete;
                 const revision = preExecuteStateRevision(workspace, sessionId);
                 const storeRevision = preExecuteStoreRevision(workspace);
-                const cached = handlerLatency.measure('gate.lookup', () => preExecutePrepared.get(operationKey));
-                if (cached !== undefined &&
-                    cached.revision === revision &&
-                    cached.storeRevision === storeRevision) {
+                const cachedLookup = handlerLatency.measure('gate.lookup', () => preExecutePrepared.lookup(operationKey, preExecuteDecisionRevision(sessionGenerationAtEntry, revision, storeRevision)));
+                const cached = cachedLookup.status === 'ready' ? cachedLookup.value : undefined;
+                if (cached !== undefined) {
                     if (cached.decision.kind === 'deny') {
                         preExecutePrepared.delete(operationKey);
                         return { kind: 'deny', reason: cached.decision.reason };
                     }
                     if (protectedInputs && cached.confirmed !== true) {
-                        scheduleProtectedConfirmation(exec, workspace, sessionId, operationKey, sessionGenerationAtEntry, cached);
+                        scheduleProtectedConfirmation(exec, workspace, sessionId, operationKey, sessionGenerationAtEntry, {
+                            revision,
+                            storeRevision,
+                            ...(cached.inputDigest === undefined ? {} : { inputDigest: cached.inputDigest }),
+                        });
                         return {
                             kind: 'deny',
                             reason: 'workflows state is being prepared; retry the call',
@@ -12932,7 +13105,7 @@ export function apply(ctx, config = {}, observers) {
                     applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn);
                     return await next();
                 }
-                if (cached !== undefined)
+                if (cachedLookup.status === 'stale')
                     preExecutePrepared.delete(operationKey);
                 schedulePreExecuteEvaluation(exec, workspace, sessionId, operationKey, sessionGenerationAtEntry, protectedInputs);
                 return {
@@ -13676,10 +13849,9 @@ export function apply(ctx, config = {}, observers) {
     };
     const workerLaneGuards = new Map();
     const workerLaneGuardPreparing = new Set();
-    const canonicalLaneRoot = (value) => {
-        const unified = resolve(value).replaceAll('\\', '/').replace(/\/+$/u, '');
-        return process.platform === 'win32' ? unified.toLowerCase() : unified;
-    };
+    const workerLaneGuardRevalidating = new Set();
+    const workerLaneStartTargets = new Map();
+    const workerLaneStartTargetPreparing = new Set();
     const canonicalLanePath = async (value) => {
         try {
             return canonicalLaneRoot(await realpath(value));
@@ -13688,17 +13860,75 @@ export function apply(ctx, config = {}, observers) {
             return undefined;
         }
     };
-    const workerLaneGuardIdentityKey = (effectiveCwd, cwd, target) => [
-        effectiveCwd,
-        cwd,
-        target.laneKey,
-        target.fingerprint,
-        target.mode,
-        target.change,
-        target.planTag ?? '',
-        target.root ?? '',
-        target.store ?? '',
-    ].join('\u0000');
+    const storeWorkerLaneGuard = (key, outcome) => {
+        if (workerLaneGuards.size >= 512) {
+            const oldest = workerLaneGuards.keys().next().value;
+            if (oldest !== undefined)
+                workerLaneGuards.delete(oldest);
+        }
+        workerLaneGuards.set(key, outcome);
+    };
+    const laneArgsIdentity = (exec, turn, checkpointRoot) => {
+        let args = '';
+        try {
+            args = JSON.stringify(exec.arguments ?? null) ?? '';
+        }
+        catch {
+            args = String(exec.callId ?? exec.name);
+        }
+        return createHash('sha256')
+            .update(`${exec.name}\u0000${String(turn ?? '')}\u0000${checkpointRoot}\u0000${args}`)
+            .digest('hex');
+    };
+    /**
+     * Resolve the tagged lane start in the background: execution-service reads,
+     * plan-file reads and checkpoint scans never run inside the handler.
+     */
+    const prepareWorkerLaneTarget = (workspace, session, turn, args, checkpointRoot, requestedGeneration, key, identity, callId, effectiveCwd) => {
+        if (workerLaneStartTargetPreparing.has(key) || pluginDisposed)
+            return;
+        workerLaneStartTargetPreparing.add(key);
+        backgroundTask(workspace, 'worker-lane-target', async () => {
+            try {
+                let outcome;
+                try {
+                    outcome = {
+                        identity,
+                        target: await laneStartTarget(workspace, session, turn, args, checkpointRoot),
+                    };
+                }
+                catch (error) {
+                    outcome =
+                        error instanceof LaneRootStoreError
+                            ? {
+                                identity,
+                                target: undefined,
+                                denyReason: `lane root guard: the root reservation could not be verified or committed (${error.message}); the write start was not launched.`,
+                            }
+                            : { identity, target: undefined };
+                }
+                if (pluginDisposed || sessionGeneration(session) !== requestedGeneration)
+                    return;
+                if (workerLaneStartTargets.size >= 512) {
+                    const oldest = workerLaneStartTargets.keys().next().value;
+                    if (oldest !== undefined)
+                        workerLaneStartTargets.delete(oldest);
+                }
+                workerLaneStartTargets.set(key, outcome);
+                // A write lane reserves its verified root without waiting for the retry.
+                const target = outcome.target;
+                if (target !== undefined &&
+                    target.mode === 'write' &&
+                    target.cwd !== undefined &&
+                    sessionGeneration(session) === requestedGeneration) {
+                    prepareWorkerLaneRoot(workspace, session, requestedGeneration, key, target, callId, effectiveCwd, target.cwd, workerLaneGuardIdentityKey(effectiveCwd, target.cwd, target));
+                }
+            }
+            finally {
+                workerLaneStartTargetPreparing.delete(key);
+            }
+        });
+    };
     const rememberPendingLaneStart = (session, callId, target, root, store) => {
         // Read the current queue at insertion time: concurrent starts on
         // different roots must not overwrite each other.
@@ -13812,15 +14042,51 @@ export function apply(ctx, config = {}, observers) {
                 }
                 if (pluginDisposed || sessionGeneration(session) !== requestedGeneration)
                     return;
-                if (workerLaneGuards.size >= 512) {
-                    const oldest = workerLaneGuards.keys().next().value;
-                    if (oldest !== undefined)
-                        workerLaneGuards.delete(oldest);
-                }
-                workerLaneGuards.set(key, outcome);
+                storeWorkerLaneGuard(key, outcome);
             }
             finally {
                 workerLaneGuardPreparing.delete(key);
+            }
+        });
+    };
+    /**
+     * Recheck a prepared allow against the live canonical paths in the
+     * background: a junction/symlink retarget between preparation and retry must
+     * never reuse the earlier allow.
+     */
+    const revalidateWorkerLaneGuard = (workspace, session, requestedGeneration, key, target, callId, effectiveCwd, cwd, identityKey, prepared) => {
+        if (workerLaneGuardRevalidating.has(key) || pluginDisposed)
+            return;
+        workerLaneGuardRevalidating.add(key);
+        backgroundTask(workspace, 'worker-lane-recheck', async () => {
+            try {
+                const retryEffectiveReal = await canonicalLanePath(effectiveCwd);
+                const retryTargetReal = await canonicalLanePath(resolve(effectiveCwd, cwd));
+                if (pluginDisposed || sessionGeneration(session) !== requestedGeneration)
+                    return;
+                if (retryEffectiveReal !== undefined &&
+                    retryEffectiveReal === prepared.effectiveCwdReal &&
+                    retryTargetReal !== undefined &&
+                    retryTargetReal === prepared.verifiedRoot) {
+                    const pending = (pendingLaneStarts.get(session) ?? []).find((entry) => entry.callId === callId);
+                    if (pending !== undefined &&
+                        pending.root === prepared.verifiedRoot &&
+                        pending.store === prepared.verifiedStore &&
+                        pending.laneKey === target.laneKey &&
+                        pending.fingerprint === target.fingerprint &&
+                        pending.mode === target.mode &&
+                        pending.change === target.change &&
+                        pending.planTag === target.planTag &&
+                        pending.cwd === target.cwd) {
+                        storeWorkerLaneGuard(key, { ...prepared, revalidated: true });
+                        return;
+                    }
+                }
+                forgetPendingLaneStart(session, callId);
+                prepareWorkerLaneRoot(workspace, session, requestedGeneration, key, target, callId, effectiveCwd, cwd, identityKey);
+            }
+            finally {
+                workerLaneGuardRevalidating.delete(key);
             }
         });
     };
@@ -13888,10 +14154,29 @@ export function apply(ctx, config = {}, observers) {
                 return await next();
             const session = String(agent.session.id);
             const effectiveCwd = sessionCwd(services, agent.session);
-            const target = await laneStartTarget(workspace, session, turns.get(session), exec.arguments, agent.session.header.cwd ?? workspace);
+            const sessionTurn = turns.get(session);
+            const checkpointRoot = agent.session.header.cwd ?? workspace;
+            const callId = String(exec.callId);
+            const generation = sessionGeneration(session);
+            const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${callId}`;
+            const identity = laneArgsIdentity(exec, sessionTurn, checkpointRoot);
+            const preparedTarget = workerLaneStartTargets.get(key);
+            if (preparedTarget === undefined || preparedTarget.identity !== identity) {
+                if (preparedTarget !== undefined)
+                    workerLaneStartTargets.delete(key);
+                prepareWorkerLaneTarget(workspace, session, sessionTurn, exec.arguments, checkpointRoot, generation, key, identity, callId, effectiveCwd);
+                return {
+                    kind: 'deny',
+                    reason: 'workflows state is being prepared; retry the call',
+                };
+            }
+            workerLaneStartTargets.delete(key);
+            if (preparedTarget.denyReason !== undefined) {
+                return { kind: 'deny', reason: preparedTarget.denyReason };
+            }
+            const target = preparedTarget.target;
             if (target === undefined)
                 return await next();
-            const callId = String(exec.callId);
             if (target.mode !== 'write') {
                 rememberPendingLaneStart(session, callId, target);
                 return await next();
@@ -13902,8 +14187,6 @@ export function apply(ctx, config = {}, observers) {
                     reason: `lane root guard: lane "${target.laneKey}" runs in write mode and needs a cwd that resolves to its own sibling checkout; the lead root stays reserved for read lanes. Nothing was started.`,
                 };
             }
-            const generation = sessionGeneration(session);
-            const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${callId}`;
             const identityKey = workerLaneGuardIdentityKey(effectiveCwd, target.cwd, target);
             const prepared = workerLaneGuards.get(key);
             if (prepared !== undefined) {
@@ -13915,27 +14198,31 @@ export function apply(ctx, config = {}, observers) {
                             reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
                         };
                     }
-                    if (prepared.verifiedRoot !== undefined && prepared.effectiveCwdReal !== undefined) {
-                        // Re-resolve the canonical paths at retry: a junction/symlink
-                        // retarget leaves the argument string unchanged while the actual
-                        // checkout moves, so only the canonical root may authorize launch.
-                        const retryEffectiveReal = await canonicalLanePath(effectiveCwd);
-                        const retryTargetReal = await canonicalLanePath(resolve(effectiveCwd, target.cwd));
-                        if (retryEffectiveReal === prepared.effectiveCwdReal &&
-                            retryTargetReal === prepared.verifiedRoot) {
-                            const pending = (pendingLaneStarts.get(session) ?? []).find((entry) => entry.callId === callId);
-                            if (pending !== undefined &&
-                                pending.root === prepared.verifiedRoot &&
-                                pending.store === prepared.verifiedStore &&
-                                pending.laneKey === target.laneKey &&
-                                pending.fingerprint === target.fingerprint &&
-                                pending.mode === target.mode &&
-                                pending.change === target.change &&
-                                pending.planTag === target.planTag &&
-                                pending.cwd === target.cwd) {
-                                return await next();
-                            }
+                    if (prepared.revalidated === true) {
+                        const pending = (pendingLaneStarts.get(session) ?? []).find((entry) => entry.callId === callId);
+                        if (pending !== undefined &&
+                            pending.root === prepared.verifiedRoot &&
+                            pending.store === prepared.verifiedStore &&
+                            pending.laneKey === target.laneKey &&
+                            pending.fingerprint === target.fingerprint &&
+                            pending.mode === target.mode &&
+                            pending.change === target.change &&
+                            pending.planTag === target.planTag &&
+                            pending.cwd === target.cwd) {
+                            return await next();
                         }
+                    }
+                    else if (prepared.verifiedRoot !== undefined &&
+                        prepared.effectiveCwdReal !== undefined) {
+                        // Re-resolve the canonical paths in the background at retry: a
+                        // junction/symlink retarget leaves the argument string unchanged
+                        // while the actual checkout moves, so only the canonical root
+                        // may authorize launch.
+                        revalidateWorkerLaneGuard(workspace, session, generation, key, target, callId, effectiveCwd, target.cwd, identityKey, prepared);
+                        return {
+                            kind: 'deny',
+                            reason: 'workflows state is being prepared; retry the call',
+                        };
                     }
                 }
                 // The prepared allow is bound to a verified root and exact destination:
@@ -16001,8 +16288,8 @@ export function apply(ctx, config = {}, observers) {
             publishListenerError(workspaceFor(services, payload.agent.session), error);
         }
     };
-    const preparedTurnCloses = new Map();
-    const preparingTurnCloses = new Map();
+    const preparedTurnCloses = new PreparedDecisionCache();
+    const preparingTurnCloses = new Set();
     const closeRequestGenerations = new Map();
     const closeExternalRevision = (workspace, sessionId, turn) => {
         const workspaceKey = workspaceStoreKey(workspace);
@@ -16099,8 +16386,13 @@ export function apply(ctx, config = {}, observers) {
             const externalRevision = closeExternalRevision(workspace, sessionId, turn);
             const closeRecord = recordQueues.get(sessionId);
             submitRuntimeEvent(workspace, 'turn/stopping', { turn, generation }, { sessionId, turnId: String(turn) });
-            const prepared = preparedTurnCloses.get(baseKey);
-            if (prepared !== undefined) {
+            const closeRevision = { generation, revision: externalRevision };
+            const preparedEntry = preparedTurnCloses.lookup(baseKey, closeRevision);
+            if (preparedEntry.status === 'ready' && preparedEntry.value !== undefined) {
+                const prepared = {
+                    externalRevision,
+                    steers: preparedEntry.value,
+                };
                 preparedTurnCloses.delete(baseKey);
                 const steers = preparedCloseSteers(prepared, {
                     externalRevision,
@@ -16113,8 +16405,8 @@ export function apply(ctx, config = {}, observers) {
                     return;
                 }
             }
-            if (!preparingTurnCloses.has(baseKey)) {
-                preparingTurnCloses.set(baseKey, externalRevision);
+            if (preparedTurnCloses.begin(baseKey, closeRevision)) {
+                preparingTurnCloses.add(baseKey);
                 backgroundTask(workspace, 'turn-close', async () => {
                     try {
                         const stopped = () => pluginDisposed ||
@@ -16140,18 +16432,11 @@ export function apply(ctx, config = {}, observers) {
                         const finalExternal = closeExternalRevision(workspace, sessionId, turn);
                         if (stopped() || finalExternal !== externalRevision)
                             return;
-                        if (preparedTurnCloses.size >= 256) {
-                            const oldest = preparedTurnCloses.keys().next().value;
-                            if (oldest !== undefined)
-                                preparedTurnCloses.delete(oldest);
-                        }
-                        preparedTurnCloses.set(baseKey, {
-                            externalRevision: finalExternal,
-                            steers: collected,
-                        });
+                        preparedTurnCloses.publish(baseKey, { generation, revision: finalExternal }, collected);
                     }
                     finally {
                         preparingTurnCloses.delete(baseKey);
+                        preparedTurnCloses.finish(baseKey);
                     }
                 });
             }
@@ -16857,7 +17142,7 @@ export function apply(ctx, config = {}, observers) {
                 // workflows tool and the host event loop independent of snapshot/Git
                 // duration. The run id/first step remain the synchronous contract.
                 const legacyState = legacySignalState();
-                void advanceRun(workspace, run, definition, agent, auth, legacyState.installed, legacyState.enabled, startTurn ?? 1, undefined, undefined, entrySignal, cancelled)
+                void runInBackground(workspace, 'advance-run', () => advanceRun(workspace, run, definition, agent, auth, legacyState.installed, legacyState.enabled, startTurn ?? 1, undefined, undefined, entrySignal, cancelled))
                     .catch(() => undefined)
                     .finally(() => {
                     if (admitsReview)
@@ -17180,9 +17465,24 @@ export function apply(ctx, config = {}, observers) {
                                             retryable: true,
                                         };
                                     }
-                                    const intakeRefusal = ownerIntakeCheck(workspace, sessionIdAtEntry, 'workflows mutation');
-                                    if (intakeRefusal !== undefined) {
-                                        return { allow: false, reason: intakeRefusal };
+                                    const intakeBlock = ownerIntakeBlock(workspace, sessionIdAtEntry, action === 'integration_integrate'
+                                        ? 'integration merge'
+                                        : 'workflows mutation');
+                                    if (intakeBlock !== undefined) {
+                                        const intakeCode = intakeBlock.decision.reason === 'owner_intake_pending'
+                                            ? 'OWNER_INTAKE_PENDING'
+                                            : intakeBlock.decision.reason === 'owner_intake_unresolved'
+                                                ? 'OWNER_INTAKE_UNRESOLVED'
+                                                : 'OWNER_INTAKE_UNAVAILABLE';
+                                        return {
+                                            allow: false,
+                                            reason: `${intakeCode}: ${intakeBlock.reason}`,
+                                            status: intakeBlock.decision.reason === 'owner_intake_pending'
+                                                ? 'PENDING'
+                                                : 'DENY',
+                                            code: 'decision-denied',
+                                            retryable: intakeBlock.decision.retryable,
+                                        };
                                     }
                                     return { allow: true };
                                 },
@@ -17375,6 +17675,7 @@ export function apply(ctx, config = {}, observers) {
                                 auth,
                                 ...(questions === undefined ? {} : { questions }),
                                 now: journal.time(),
+                                verify: (targetWorkspace, change) => workerVerifyAdoptionFor(heavyTasks, targetWorkspace, change, !zeroLatencyPreparedHandlers),
                             });
                             return adopted.ok ? { ok: true } : { ok: false, reason: adopted.reason };
                         },
@@ -17428,7 +17729,7 @@ export function apply(ctx, config = {}, observers) {
         }));
     }
     // The bounded active-run system-prompt context.
-    registerActiveRunsContext(ctx, activePromptRuns);
+    registerActiveRunsContext(ctx, zeroLatencyPreparedHandlers ? () => [] : activePromptRuns, preparedPromptText);
     // The read-only API is optional at runtime but present on the Web host that
     // also carries the Client view; a host without Fetch keeps recording only.
     // The routes resolve the same OpenSpec workspace the host uses, so a nested
