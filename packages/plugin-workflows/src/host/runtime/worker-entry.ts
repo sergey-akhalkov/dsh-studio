@@ -5,6 +5,7 @@ import type {
   HeavyToMainMessage,
   MainToCoordinatorMessage,
   MainToHeavyMessage,
+  PromptRunSummary,
   RuntimeErrorCode,
   WorkerInitData,
 } from './worker-runtime.js'
@@ -14,7 +15,7 @@ interface PendingHeavyJob {
   readonly task: string
 }
 
-class HeavyTaskError extends Error {
+export class HeavyTaskError extends Error {
   readonly code: RuntimeErrorCode
 
   constructor(code: RuntimeErrorCode, message: string) {
@@ -140,6 +141,86 @@ function startCoordinator(port: MessagePort, workspaceId: string, initialGenerat
   })
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function expectPayload(payload: unknown, task: string): Record<string, unknown> {
+  if (!isRecord(payload)) {
+    throw new HeavyTaskError('invalid-request', `${task} payload must be an object`)
+  }
+  return payload
+}
+
+function expectRecordValue(value: unknown, label: string): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw new HeavyTaskError('invalid-request', `${label} must be an object`)
+  }
+  return value
+}
+
+function requireString(record: Record<string, unknown>, key: string, task: string): string {
+  const value = record[key]
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new HeavyTaskError('invalid-request', `${task}.${key} must be a non-empty string`)
+  }
+  return value
+}
+
+function optionalBoolean(
+  record: Record<string, unknown>,
+  key: string,
+  task: string,
+): boolean | undefined {
+  const value = record[key]
+  if (value === undefined) return undefined
+  if (typeof value !== 'boolean') {
+    throw new HeavyTaskError('invalid-request', `${task}.${key} must be a boolean`)
+  }
+  return value
+}
+
+function requireFiniteNumber(record: Record<string, unknown>, key: string, task: string): number {
+  const value = record[key]
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new HeavyTaskError('invalid-request', `${task}.${key} must be a finite number`)
+  }
+  return value
+}
+
+function optionalNonNegativeNumber(
+  record: Record<string, unknown>,
+  key: string,
+  task: string,
+): number | undefined {
+  const value = record[key]
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new HeavyTaskError(
+      'invalid-request',
+      `${task}.${key} must be a non-negative finite number`,
+    )
+  }
+  return value
+}
+
+function requireHmacKey(value: unknown, task: string): Buffer {
+  if (typeof value !== 'string' || !/^[a-fA-F0-9]+$/u.test(value) || value.length % 2 !== 0) {
+    throw new HeavyTaskError('invalid-request', `${task}.hmacKeyHex must be a hex string`)
+  }
+  const key = Buffer.from(value, 'hex')
+  if (key.length < 32) {
+    throw new HeavyTaskError('invalid-request', `${task}.hmacKeyHex must encode at least 32 bytes`)
+  }
+  return key
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted !== true) return
+  if (signal.reason instanceof Error) throw signal.reason
+  throw new HeavyTaskError('cancelled', 'task was aborted')
+}
+
 function waitOnShared(payload: unknown): { readonly result: string; readonly value: number } {
   if (typeof payload !== 'object' || payload === null) {
     throw new HeavyTaskError('invalid-request', 'wait payload must be an object')
@@ -180,7 +261,191 @@ function waitOnShared(payload: unknown): { readonly result: string; readonly val
   return { result, value: Atomics.load(view, index) }
 }
 
-function executeTask(task: string, payload: unknown): unknown {
+// shortcut: mirrors host/prompt.ts renderActiveRunsContext for serializable summaries;
+// upgrade by importing prompt.ts once its pendingStep helper stops loading the run store.
+function oneLine(value: string): string {
+  return value.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ')
+}
+
+function boundedPromptValue(value: string): string {
+  return oneLine(value).slice(0, 80)
+}
+
+function pendingPromptStep(run: PromptRunSummary): string | undefined {
+  if (run.branchPath !== undefined && run.branchPath.length > 0) {
+    for (const id of run.branchPath) {
+      const step = run.steps.find((entry) => entry.id === id)
+      if (step !== undefined && (step.state === 'open' || step.state === 'blocked')) return step.id
+    }
+  }
+  if (run.nextStep !== undefined) {
+    const selected = run.steps.find(
+      (step) => step.id === run.nextStep && (step.state === 'open' || step.state === 'blocked'),
+    )
+    if (selected !== undefined) return selected.id
+  }
+  return run.steps.find((step) => step.state === 'open' || step.state === 'blocked')?.id
+}
+
+function renderPromptRuns(runs: readonly PromptRunSummary[]): string {
+  const active = runs.filter(
+    (run) => run.status === 'running' || run.status === 'blocked' || run.status === 'interrupted',
+  )
+  if (active.length === 0) return ''
+  const listed = active.length > 5 ? active.slice(0, 4) : active
+  const lines = listed.map((run) => {
+    const pending = pendingPromptStep(run)
+    const line = `- ${boundedPromptValue(run.definition.id)}: step ${boundedPromptValue(pending ?? 'end')} (${run.status}) run ${boundedPromptValue(run.id)}`
+    return oneLine(line).slice(0, 240)
+  })
+  if (active.length > 5) lines.push(oneLine(`- ${String(active.length - 4)} more active run(s)`))
+  return lines.join('\n')
+}
+
+function readPromptRuns(record: Record<string, unknown>, task: string): PromptRunSummary[] {
+  const rawRuns = record.runs
+  if (!Array.isArray(rawRuns)) {
+    throw new HeavyTaskError('invalid-request', `${task}.runs must be an array`)
+  }
+  return rawRuns.map((rawRun, runIndex) => {
+    const run = expectRecordValue(rawRun, `${task}.runs[${String(runIndex)}]`)
+    const id = requireString(run, 'id', `${task}.runs[${String(runIndex)}]`)
+    const status = requireString(run, 'status', `${task}.runs[${String(runIndex)}]`)
+    const definition = expectRecordValue(
+      run.definition,
+      `${task}.runs[${String(runIndex)}].definition`,
+    )
+    const definitionId = requireString(
+      definition,
+      'id',
+      `${task}.runs[${String(runIndex)}].definition`,
+    )
+    if (!Array.isArray(run.steps)) {
+      throw new HeavyTaskError(
+        'invalid-request',
+        `${task}.runs[${String(runIndex)}].steps must be an array`,
+      )
+    }
+    const steps = run.steps.map((rawStep, stepIndex) => {
+      const step = expectRecordValue(
+        rawStep,
+        `${task}.runs[${String(runIndex)}].steps[${String(stepIndex)}]`,
+      )
+      return {
+        id: requireString(step, 'id', `${task}.runs[${String(runIndex)}].steps`),
+        state: requireString(step, 'state', `${task}.runs[${String(runIndex)}].steps`),
+      }
+    })
+    const branchPath = run.branchPath
+    if (
+      branchPath !== undefined &&
+      (!Array.isArray(branchPath) || !branchPath.every((entry) => typeof entry === 'string'))
+    ) {
+      throw new HeavyTaskError(
+        'invalid-request',
+        `${task}.runs[${String(runIndex)}].branchPath must be a string array`,
+      )
+    }
+    if (run.nextStep !== undefined && typeof run.nextStep !== 'string') {
+      throw new HeavyTaskError(
+        'invalid-request',
+        `${task}.runs[${String(runIndex)}].nextStep must be a string`,
+      )
+    }
+    return {
+      id,
+      status,
+      definition: { id: definitionId },
+      steps,
+      ...(branchPath === undefined ? {} : { branchPath: branchPath as readonly string[] }),
+      ...(run.nextStep === undefined ? {} : { nextStep: run.nextStep as string }),
+    }
+  })
+}
+
+function planRetention(
+  payload: Record<string, unknown>,
+  task: string,
+): {
+  readonly remove: readonly string[]
+  readonly kept: readonly {
+    readonly name: string
+    readonly size: number
+    readonly mtimeMs: number
+  }[]
+  readonly keptBytes: number
+} {
+  const rawFiles = payload.files
+  if (!Array.isArray(rawFiles)) {
+    throw new HeavyTaskError('invalid-request', `${task}.files must be an array`)
+  }
+  const files = rawFiles.map((rawFile, index) => {
+    const file = expectRecordValue(rawFile, `${task}.files[${String(index)}]`)
+    return {
+      name: requireString(file, 'name', `${task}.files[${String(index)}]`),
+      size: requireFiniteNumber(file, 'size', `${task}.files[${String(index)}]`),
+      mtimeMs: requireFiniteNumber(file, 'mtimeMs', `${task}.files[${String(index)}]`),
+    }
+  })
+  if (files.some((file) => file.size < 0)) {
+    throw new HeavyTaskError('invalid-request', `${task}.files sizes must be non-negative`)
+  }
+  const now = requireFiniteNumber(payload, 'now', task)
+  // Defaults mirror host/journal.ts MAX_WORKSPACE_BYTES and RETENTION_MS.
+  const retentionMs =
+    optionalNonNegativeNumber(payload, 'retentionMs', task) ?? 30 * 24 * 60 * 60 * 1000
+  const maxWorkspaceBytes =
+    optionalNonNegativeNumber(payload, 'maxWorkspaceBytes', task) ?? 50 * 1024 * 1024
+  const cutoff = now - retentionMs
+  const journalFiles = files.filter((file) => /\.jsonl(?:\.1)?$/u.test(file.name))
+  const remove: string[] = []
+  for (const file of journalFiles) {
+    if (file.mtimeMs < cutoff) remove.push(file.name)
+  }
+  const retained = journalFiles.filter((file) => file.mtimeMs >= cutoff)
+  let total = retained.reduce((sum, file) => sum + file.size, 0)
+  for (const file of [...retained].sort((left, right) => left.mtimeMs - right.mtimeMs)) {
+    if (total <= maxWorkspaceBytes) break
+    remove.push(file.name)
+    total -= file.size
+  }
+  const removed = new Set(remove)
+  const kept = journalFiles.filter((file) => !removed.has(file.name))
+  return {
+    remove,
+    kept,
+    keptBytes: kept.reduce((sum, file) => sum + file.size, 0),
+  }
+}
+
+function readSignaturePayload(
+  value: unknown,
+  label: string,
+): { readonly root: string; readonly entries: readonly (readonly [string, string])[] } {
+  const record = expectRecordValue(value, label)
+  const root = requireString(record, 'root', label)
+  const rawEntries = record.entries
+  if (!Array.isArray(rawEntries)) {
+    throw new HeavyTaskError('invalid-request', `${label}.entries must be an array`)
+  }
+  const entries = rawEntries.map((rawEntry, index) => {
+    if (
+      !Array.isArray(rawEntry) ||
+      rawEntry.length !== 2 ||
+      typeof rawEntry[0] !== 'string' ||
+      typeof rawEntry[1] !== 'string'
+    ) {
+      throw new HeavyTaskError(
+        'invalid-request',
+        `${label}.entries[${String(index)}] must be [path, stat]`,
+      )
+    }
+    return [rawEntry[0], rawEntry[1]] as const
+  })
+  return { root, entries }
+}
+
+async function executeTask(task: string, payload: unknown, signal?: AbortSignal): Promise<unknown> {
   switch (task) {
     case 'echo':
       return payload
@@ -192,9 +457,278 @@ function executeTask(task: string, payload: unknown): unknown {
     }
     case 'wait':
       return waitOnShared(payload)
+    case 'recovery/execution': {
+      const record = expectPayload(payload, task)
+      const input = expectRecordValue(record.input, `${task}.input`)
+      const { recoverExecution } = await import('../execution/recovery.js')
+      return recoverExecution(input as unknown as Parameters<typeof recoverExecution>[0])
+    }
+    case 'recovery/change-lead': {
+      const record = expectPayload(payload, task)
+      const input = expectRecordValue(record.input, `${task}.input`)
+      const { recoverChangeLead } = await import('../execution/recovery.js')
+      return recoverChangeLead(input as unknown as Parameters<typeof recoverChangeLead>[0])
+    }
+    case 'reconciliation/assessments': {
+      const record = expectPayload(payload, task)
+      const input = expectRecordValue(record.input, `${task}.input`)
+      const { reconcileAssessmentObligations } = await import('../execution/recovery.js')
+      return reconcileAssessmentObligations(
+        input as unknown as Parameters<typeof reconcileAssessmentObligations>[0],
+      )
+    }
+    case 'adoption/verify': {
+      const record = expectPayload(payload, task)
+      const workspace = requireString(record, 'workspace', task)
+      const change = requireString(record, 'change', task)
+      const { verifyAdoptionEvidence } = await import('../adoption.js')
+      return verifyAdoptionEvidence(workspace, change)
+    }
+    case 'trigger/evaluate': {
+      const record = expectPayload(payload, task)
+      const definition = expectRecordValue(record.definition, `${task}.definition`)
+      const event = expectRecordValue(record.event, `${task}.event`)
+      const context = expectRecordValue(record.context, `${task}.context`)
+      const { evaluateDefinitionTrigger } = await import('../triggers.js')
+      return evaluateDefinitionTrigger(
+        definition as unknown as Parameters<typeof evaluateDefinitionTrigger>[0],
+        event as unknown as Parameters<typeof evaluateDefinitionTrigger>[1],
+        context as unknown as Parameters<typeof evaluateDefinitionTrigger>[2],
+      )
+    }
+    case 'trigger/classify-intent': {
+      const record = expectPayload(payload, task)
+      const text = requireString(record, 'text', task)
+      const { classifyIntent } = await import('../triggers.js')
+      return classifyIntent(text)
+    }
+    case 'trigger/evaluate-intent': {
+      const record = expectPayload(payload, task)
+      const definition = expectRecordValue(record.definition, `${task}.definition`)
+      const classification = expectRecordValue(record.classification, `${task}.classification`)
+      const context = expectRecordValue(record.context, `${task}.context`)
+      const { evaluateIntentDefinition } = await import('../triggers.js')
+      return evaluateIntentDefinition(
+        definition as unknown as Parameters<typeof evaluateIntentDefinition>[0],
+        classification as unknown as Parameters<typeof evaluateIntentDefinition>[1],
+        context as unknown as Parameters<typeof evaluateIntentDefinition>[2],
+      )
+    }
+    case 'prompt/active-runs': {
+      const record = expectPayload(payload, task)
+      return { text: renderPromptRuns(readPromptRuns(record, task)) }
+    }
+    case 'retention/plan': {
+      const record = expectPayload(payload, task)
+      return planRetention(record, task)
+    }
+    case 'runtime/cold-start-replay': {
+      const record = expectPayload(payload, task)
+      const areaDir = requireString(record, 'areaDir', task)
+      const hmacKey = requireHmacKey(record.hmacKeyHex, task)
+      const rawMax = record.maxSegmentBytes
+      if (
+        rawMax !== undefined &&
+        (typeof rawMax !== 'number' || !Number.isSafeInteger(rawMax) || rawMax <= 0)
+      ) {
+        throw new HeavyTaskError(
+          'invalid-request',
+          `${task}.maxSegmentBytes must be a positive integer`,
+        )
+      }
+      const { RuntimeJournal } = await import('./journal.js')
+      const journal = new RuntimeJournal(
+        areaDir,
+        hmacKey,
+        rawMax === undefined ? {} : { maxSegmentBytes: rawMax },
+      )
+      const checkpoint = await journal.open()
+      throwIfAborted(signal)
+      const records = await journal.records()
+      const watermarks = journal.watermarks()
+      const outbox = await journal.pendingOutbox()
+      return { checkpoint, records, watermarks, outbox }
+    }
+    case 'projection/verify': {
+      const record = expectPayload(payload, task)
+      const hmacKey = requireHmacKey(record.hmacKeyHex, task)
+      const { verifySignedProjection } = await import('./projection-exchange.js')
+      return verifySignedProjection(record.document, hmacKey)
+    }
+    case 'review/context': {
+      const record = expectPayload(payload, task)
+      const input = expectRecordValue(record.input, `${task}.input`)
+      if (
+        !Array.isArray(input.changedFiles) ||
+        !Array.isArray(input.evidence) ||
+        !Array.isArray(input.mandatoryPaths) ||
+        !Array.isArray(input.mandatoryEvidenceIds)
+      ) {
+        throw new HeavyTaskError(
+          'invalid-request',
+          `${task}.input must carry changedFiles, evidence, mandatoryPaths and mandatoryEvidenceIds arrays`,
+        )
+      }
+      const { ReviewContextPlanner } = await import('../review/reviewer-efficiency.js')
+      const planner = new ReviewContextPlanner()
+      return planner.plan(input as unknown as Parameters<typeof planner.plan>[0])
+    }
+    case 'review/prepare-inputs': {
+      const record = expectPayload(payload, task)
+      const worktree = requireString(record, 'worktree', task)
+      const full = optionalBoolean(record, 'full', task)
+      const [{ prepareReviewInputs }, { defaultGit }] = await Promise.all([
+        import('../review/preparation.js'),
+        import('../git.js'),
+      ])
+      const prepared = await prepareReviewInputs(worktree, defaultGit, {
+        ...(full === undefined ? {} : { full }),
+        ...(signal === undefined ? {} : { signal }),
+      })
+      return {
+        root: prepared.root,
+        completeness: prepared.completeness,
+        headOid: prepared.headOid,
+        repositoryIdentity: prepared.repositoryIdentity,
+        worktreeIdentity: prepared.worktreeIdentity,
+        verifiedInputsDigest: prepared.verifiedInputsDigest,
+        generation: prepared.generation,
+        changedPaths: [...prepared.changedPaths],
+        changed: prepared.changed.map((entry) => ({ ...entry })),
+        snapshotKeyInputs: { ...prepared.snapshotKeyInputs },
+      }
+    }
+    case 'review/worktree-digest': {
+      const record = expectPayload(payload, task)
+      const worktree = requireString(record, 'worktree', task)
+      const refresh = optionalBoolean(record, 'refresh', task)
+      const { defaultGit, worktreeDigest } = await import('../git.js')
+      const digest = await worktreeDigest(
+        worktree,
+        defaultGit,
+        signal,
+        refresh === true ? { refresh: true } : undefined,
+      )
+      return { digest }
+    }
+    case 'review/input-signature': {
+      const record = expectPayload(payload, task)
+      const kind = requireString(record, 'kind', task)
+      if (kind !== 'spec' && kind !== 'reviewed') {
+        throw new HeavyTaskError('invalid-request', `${task}.kind must be "spec" or "reviewed"`)
+      }
+      const changeDir = requireString(record, 'changeDir', task)
+      const [{ defaultGit }, { reviewedInputs, signatureHash, specInputs }] = await Promise.all([
+        import('../git.js'),
+        import('../review-snapshot.js'),
+      ])
+      let signature: Awaited<ReturnType<typeof specInputs>>
+      if (kind === 'spec') {
+        signature = await specInputs(changeDir)
+      } else {
+        const cwd = requireString(record, 'cwd', task)
+        signature = await reviewedInputs(cwd, changeDir, defaultGit, signal)
+      }
+      const entries = [...signature.entries].sort(([left], [right]) =>
+        left < right ? -1 : left > right ? 1 : 0,
+      )
+      return { root: signature.root, entries, signatureHash: signatureHash(signature) }
+    }
+    case 'review/changed-inputs': {
+      const record = expectPayload(payload, task)
+      const previous = readSignaturePayload(record.previous, `${task}.previous`)
+      const current = readSignaturePayload(record.current, `${task}.current`)
+      const { changedInputPaths } = await import('../review-snapshot.js')
+      return {
+        paths: changedInputPaths(
+          { root: previous.root, entries: new Map(previous.entries) },
+          { root: current.root, entries: new Map(current.entries) },
+        ),
+      }
+    }
+    case 'review/snapshot-key': {
+      const record = expectPayload(payload, task)
+      const input = expectRecordValue(record.input, `${task}.input`)
+      const { snapshotKey } = await import('../review/snapshot-cache.js')
+      return { key: snapshotKey(input as unknown as Parameters<typeof snapshotKey>[0]) }
+    }
+    case 'review/snapshot-verify': {
+      const record = expectPayload(payload, task)
+      const directory = requireString(record, 'directory', task)
+      const { verifyManifest } = await import('../review/snapshot-cache.js')
+      const manifest =
+        record.manifest === undefined
+          ? undefined
+          : (record.manifest as unknown as Parameters<typeof verifyManifest>[1])
+      return verifyManifest(directory, manifest)
+    }
+    case 'evidence/verify': {
+      const record = expectPayload(payload, task)
+      const evidence = expectRecordValue(record.evidence, `${task}.evidence`)
+      const context = expectRecordValue(record.context, `${task}.context`)
+      const item = record.item
+      if (item !== undefined && typeof item !== 'string') {
+        throw new HeavyTaskError('invalid-request', `${task}.item must be a string`)
+      }
+      const { verifyEvidence } = await import('../evidence.js')
+      return verifyEvidence(
+        evidence as unknown as Parameters<typeof verifyEvidence>[0],
+        context as unknown as Parameters<typeof verifyEvidence>[1],
+        item,
+      )
+    }
+    case 'evidence/spec-digest': {
+      const record = expectPayload(payload, task)
+      const changeDir = requireString(record, 'changeDir', task)
+      const { specDigest } = await import('../evidence.js')
+      return { digest: await specDigest(changeDir) }
+    }
+    case 'evidence/review-digest': {
+      const record = expectPayload(payload, task)
+      const input = expectRecordValue(record.input, `${task}.input`)
+      const { reviewDigest } = await import('../evidence.js')
+      return { digest: reviewDigest(input as unknown as Parameters<typeof reviewDigest>[0]) }
+    }
+    case 'evidence/hash-spec-artifacts': {
+      const record = expectPayload(payload, task)
+      const rawFiles = record.files
+      if (!Array.isArray(rawFiles)) {
+        throw new HeavyTaskError('invalid-request', `${task}.files must be an array`)
+      }
+      const files = new Map<string, string>()
+      for (const [index, rawFile] of rawFiles.entries()) {
+        if (
+          !Array.isArray(rawFile) ||
+          rawFile.length !== 2 ||
+          typeof rawFile[0] !== 'string' ||
+          typeof rawFile[1] !== 'string'
+        ) {
+          throw new HeavyTaskError(
+            'invalid-request',
+            `${task}.files[${String(index)}] must be [name, content]`,
+          )
+        }
+        files.set(rawFile[0], rawFile[1])
+      }
+      const skipSpecs = optionalBoolean(record, 'skipSpecs', task) ?? false
+      const { hashSpecArtifactFiles } = await import('../evidence.js')
+      return { digest: hashSpecArtifactFiles(files, skipSpecs) }
+    }
     default:
       throw new HeavyTaskError('unknown-task', `unknown heavy task: ${task}`)
   }
+}
+
+/** Execute one pure serializable heavy task off-thread or on the fallback path. */
+export async function executeHeavyTask(
+  task: string,
+  payload: unknown,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  throwIfAborted(signal)
+  const value = await executeTask(task, payload, signal)
+  throwIfAborted(signal)
+  return value
 }
 
 function startHeavyWorker(port: MessagePort): void {
@@ -211,18 +745,25 @@ function startHeavyWorker(port: MessagePort): void {
       return
     }
     if (message.type !== 'heavy/execute') return
-    try {
-      const value = executeTask(message.task, message.payload)
-      post({ type: 'heavy/result', jobId: message.jobId, ok: true, value })
-    } catch (error) {
-      const code: RuntimeErrorCode = error instanceof HeavyTaskError ? error.code : 'task-failed'
-      post({
-        type: 'heavy/result',
-        jobId: message.jobId,
-        ok: false,
-        error: { code, message: errorMessage(error) },
-      })
-    }
+    void executeHeavyTask(message.task, message.payload).then(
+      (value) => {
+        post({ type: 'heavy/result', jobId: message.jobId, ok: true, value })
+      },
+      (error: unknown) => {
+        const code: RuntimeErrorCode =
+          error instanceof HeavyTaskError
+            ? error.code
+            : error instanceof TypeError
+              ? 'invalid-request'
+              : 'task-failed'
+        post({
+          type: 'heavy/result',
+          jobId: message.jobId,
+          ok: false,
+          error: { code, message: errorMessage(error) },
+        })
+      },
+    )
   })
 }
 

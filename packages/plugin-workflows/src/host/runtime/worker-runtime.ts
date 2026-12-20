@@ -1,4 +1,6 @@
 import { Worker } from 'node:worker_threads'
+import type { AreaWatermarks, JournalCheckpoint, JournalRecord } from './contracts.js'
+import type { OutboxEntry } from './journal.js'
 
 export const DEFAULT_MAX_HEAVY_WORKERS = 2
 export const DEFAULT_MAX_HEAVY_QUEUE_ITEMS = 1024
@@ -23,6 +25,257 @@ export interface HeavyTask {
   readonly task: string
   readonly payload?: unknown
 }
+
+export interface WaitTaskPayload {
+  readonly shared: SharedArrayBuffer
+  readonly started?: SharedArrayBuffer
+  readonly index?: number
+  readonly expected?: number
+  readonly timeoutMs?: number
+}
+
+export interface WaitTaskResult {
+  readonly result: string
+  readonly value: number
+}
+
+export interface ReviewContextInputPayload {
+  readonly changedFiles: readonly {
+    readonly path: string
+    readonly diff: string
+    readonly relevant?: boolean
+  }[]
+  readonly evidence: readonly {
+    readonly id: string
+    readonly text: string
+    readonly relevant?: boolean
+  }[]
+  readonly mandatoryPaths: readonly string[]
+  readonly mandatoryEvidenceIds: readonly string[]
+}
+
+export interface ReviewContextResult {
+  readonly files: Readonly<Record<string, string>>
+  readonly evidence: Readonly<Record<string, string>>
+  readonly prompt: string
+  readonly sizeBytes: number
+  readonly estimatedTokens: number
+}
+
+export interface SnapshotKeyPayload {
+  readonly repositoryIdentity: string
+  readonly worktreeIdentity: string
+  readonly reviewScope: string
+  readonly headOid: string
+  readonly verifiedInputsDigest: string
+  readonly changeDigest: string
+  readonly snapshotFormatVersion: number
+}
+
+export interface ReviewInputSignaturePayload {
+  readonly root: string
+  readonly entries: readonly (readonly [string, string])[]
+}
+
+export interface ReviewInputSignatureResult extends ReviewInputSignaturePayload {
+  readonly signatureHash: string
+}
+
+export interface ReviewChangedEntry {
+  readonly path: string
+  readonly mode: string
+  readonly type: string
+  readonly digest: string
+  readonly sha256?: string
+  readonly size?: number
+  readonly blobOid?: string
+  readonly status?: string
+  readonly originalPath?: string
+}
+
+export interface PreparedReviewInputsResult {
+  readonly root: string
+  readonly completeness: boolean
+  readonly headOid: string | undefined
+  readonly repositoryIdentity: string
+  readonly worktreeIdentity: string
+  readonly verifiedInputsDigest: string
+  readonly generation: number
+  readonly changedPaths: readonly string[]
+  readonly changed: readonly ReviewChangedEntry[]
+  readonly snapshotKeyInputs: {
+    readonly repositoryIdentity: string
+    readonly worktreeIdentity: string
+    readonly headOid: string | undefined
+    readonly verifiedInputsDigest: string
+    readonly completeness: boolean
+  }
+}
+
+export interface PromptRunSummary {
+  readonly id: string
+  readonly status: string
+  readonly definition: { readonly id: string }
+  readonly steps: readonly { readonly id: string; readonly state: string }[]
+  readonly branchPath?: readonly string[]
+  readonly nextStep?: string
+}
+
+export interface RetentionFileInfo {
+  readonly name: string
+  readonly size: number
+  readonly mtimeMs: number
+}
+
+export interface RetentionPlanInput {
+  readonly files: readonly RetentionFileInfo[]
+  readonly now: number
+  readonly retentionMs?: number
+  readonly maxWorkspaceBytes?: number
+}
+
+export interface RetentionPlanResult {
+  readonly remove: readonly string[]
+  readonly kept: readonly RetentionFileInfo[]
+  readonly keptBytes: number
+}
+
+export interface ColdStartReplayResult {
+  readonly checkpoint: JournalCheckpoint | undefined
+  readonly records: readonly JournalRecord[]
+  readonly watermarks: Readonly<Record<string, AreaWatermarks>>
+  readonly outbox: readonly OutboxEntry[]
+}
+
+export const HEAVY_TASK_NAMES = [
+  'echo',
+  'sha256',
+  'wait',
+  'recovery/execution',
+  'recovery/change-lead',
+  'reconciliation/assessments',
+  'adoption/verify',
+  'trigger/evaluate',
+  'trigger/classify-intent',
+  'trigger/evaluate-intent',
+  'prompt/active-runs',
+  'retention/plan',
+  'runtime/cold-start-replay',
+  'projection/verify',
+  'review/context',
+  'review/prepare-inputs',
+  'review/worktree-digest',
+  'review/input-signature',
+  'review/changed-inputs',
+  'review/snapshot-key',
+  'review/snapshot-verify',
+  'evidence/verify',
+  'evidence/spec-digest',
+  'evidence/review-digest',
+  'evidence/hash-spec-artifacts',
+] as const
+
+export type HeavyTaskName = (typeof HEAVY_TASK_NAMES)[number]
+
+const HEAVY_TASK_NAME_SET: ReadonlySet<string> = new Set(HEAVY_TASK_NAMES)
+
+export function isHeavyTaskName(value: unknown): value is HeavyTaskName {
+  return typeof value === 'string' && HEAVY_TASK_NAME_SET.has(value)
+}
+
+export interface HeavyTaskPayloads {
+  readonly echo: unknown
+  readonly sha256: string
+  readonly wait: WaitTaskPayload
+  readonly 'recovery/execution': { readonly input: unknown }
+  readonly 'recovery/change-lead': { readonly input: unknown }
+  readonly 'reconciliation/assessments': { readonly input: unknown }
+  readonly 'adoption/verify': { readonly workspace: string; readonly change: string }
+  readonly 'trigger/evaluate': {
+    readonly definition: unknown
+    readonly event: unknown
+    readonly context: unknown
+  }
+  readonly 'trigger/classify-intent': { readonly text: string }
+  readonly 'trigger/evaluate-intent': {
+    readonly definition: unknown
+    readonly classification: unknown
+    readonly context: unknown
+  }
+  readonly 'prompt/active-runs': { readonly runs: readonly PromptRunSummary[] }
+  readonly 'retention/plan': RetentionPlanInput
+  readonly 'runtime/cold-start-replay': {
+    readonly areaDir: string
+    readonly hmacKeyHex: string
+    readonly maxSegmentBytes?: number
+  }
+  readonly 'projection/verify': { readonly document: unknown; readonly hmacKeyHex: string }
+  readonly 'review/context': { readonly input: ReviewContextInputPayload }
+  readonly 'review/prepare-inputs': { readonly worktree: string; readonly full?: boolean }
+  readonly 'review/worktree-digest': { readonly worktree: string; readonly refresh?: boolean }
+  readonly 'review/input-signature': {
+    readonly kind: 'spec' | 'reviewed'
+    readonly changeDir: string
+    readonly cwd?: string
+  }
+  readonly 'review/changed-inputs': {
+    readonly previous: ReviewInputSignaturePayload
+    readonly current: ReviewInputSignaturePayload
+  }
+  readonly 'review/snapshot-key': { readonly input: SnapshotKeyPayload }
+  readonly 'review/snapshot-verify': { readonly directory: string; readonly manifest?: unknown }
+  readonly 'evidence/verify': {
+    readonly evidence: unknown
+    readonly context: unknown
+    readonly item?: string
+  }
+  readonly 'evidence/spec-digest': { readonly changeDir: string }
+  readonly 'evidence/review-digest': {
+    readonly input: {
+      readonly scope: 'whole' | 'task'
+      readonly specDigest: string
+      readonly tree?: string
+      readonly artifactDigest?: string
+    }
+  }
+  readonly 'evidence/hash-spec-artifacts': {
+    readonly files: readonly (readonly [string, string])[]
+    readonly skipSpecs: boolean
+  }
+}
+
+export interface HeavyTaskResults {
+  readonly echo: unknown
+  readonly sha256: string
+  readonly wait: WaitTaskResult
+  readonly 'recovery/execution': unknown
+  readonly 'recovery/change-lead': unknown
+  readonly 'reconciliation/assessments': unknown
+  readonly 'adoption/verify':
+    | { readonly ok: true; readonly digest: string }
+    | { readonly ok: false; readonly reason: string }
+  readonly 'trigger/evaluate': unknown
+  readonly 'trigger/classify-intent': unknown
+  readonly 'trigger/evaluate-intent': unknown
+  readonly 'prompt/active-runs': { readonly text: string }
+  readonly 'retention/plan': RetentionPlanResult
+  readonly 'runtime/cold-start-replay': ColdStartReplayResult
+  readonly 'projection/verify': unknown
+  readonly 'review/context': ReviewContextResult
+  readonly 'review/prepare-inputs': PreparedReviewInputsResult
+  readonly 'review/worktree-digest': { readonly digest: string | undefined }
+  readonly 'review/input-signature': ReviewInputSignatureResult
+  readonly 'review/changed-inputs': { readonly paths: readonly string[] }
+  readonly 'review/snapshot-key': { readonly key: string }
+  readonly 'review/snapshot-verify': unknown
+  readonly 'evidence/verify': unknown
+  readonly 'evidence/spec-digest': { readonly digest: string }
+  readonly 'evidence/review-digest': { readonly digest: string }
+  readonly 'evidence/hash-spec-artifacts': { readonly digest: string }
+}
+
+export type HeavyTaskPayload<K extends HeavyTaskName> = HeavyTaskPayloads[K]
+export type HeavyTaskResult<K extends HeavyTaskName> = HeavyTaskResults[K]
 
 export type RuntimeErrorCode =
   | 'invalid-request'
@@ -211,7 +464,7 @@ interface JobRecord {
   settled: boolean
 }
 
-interface PoolJobInput {
+export interface PoolJobInput {
   readonly jobId: string
   readonly workspaceId: string
   readonly generation: number
@@ -219,22 +472,24 @@ interface PoolJobInput {
   readonly payload: unknown
 }
 
-type PoolJob = PoolJobInput
+export type PoolJob = PoolJobInput
 
 interface PoolWorker {
   readonly worker: Worker
   current: PoolJob | undefined
   retired: boolean
+  /** True when the pool retired this worker on purpose (cancel/fence). */
+  cancelled: boolean
   ready: boolean
 }
 
-interface PoolStats {
+export interface PoolStats {
   readonly workers: number
   readonly active: number
   readonly queued: number
 }
 
-type PoolSubmitResult =
+export type PoolSubmitResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: 'disposed' | 'queue-items-overflow' }
 
@@ -283,7 +538,7 @@ function isHostAction(value: unknown): value is HostAction {
   )
 }
 
-class HeavyWorkerPool {
+export class HeavyWorkerPool {
   private readonly entry: URL | string
   private readonly maxWorkers: number
   private readonly maxQueueItems: number
@@ -331,8 +586,31 @@ class HeavyWorkerPool {
       if (job === undefined || !predicate(job)) continue
       entry.current = undefined
       entry.retired = true
+      entry.cancelled = true
       void entry.worker.terminate().catch(() => undefined)
     }
+  }
+
+  /** Cancel one queued or running job; caller settles its promise. */
+  cancelJob(jobId: string): boolean {
+    let cancelled = false
+    for (let index = this.queue.length - 1; index >= 0; index -= 1) {
+      const job = this.queue[index]
+      if (job !== undefined && job.jobId === jobId) {
+        this.queue.splice(index, 1)
+        cancelled = true
+      }
+    }
+    for (const entry of this.workers) {
+      const job = entry.current
+      if (job === undefined || job.jobId !== jobId) continue
+      entry.current = undefined
+      entry.retired = true
+      entry.cancelled = true
+      cancelled = true
+      void entry.worker.terminate().catch(() => undefined)
+    }
+    return cancelled
   }
 
   dispose(): Promise<void> {
@@ -381,7 +659,13 @@ class HeavyWorkerPool {
     const worker = new Worker(this.entry, {
       workerData: { role: 'heavy' } satisfies WorkerInitData,
     })
-    const entry: PoolWorker = { worker, current: undefined, retired: false, ready: false }
+    const entry: PoolWorker = {
+      worker,
+      current: undefined,
+      retired: false,
+      cancelled: false,
+      ready: false,
+    }
     this.workers.add(entry)
     worker.on('message', (raw: unknown) => this.handleMessage(entry, raw))
     worker.on('error', (error: unknown) => this.handleError(entry, error))
@@ -448,7 +732,7 @@ class HeavyWorkerPool {
       })
     }
     if (this.disposed) return
-    if (!entry.ready) {
+    if (!entry.ready && !entry.cancelled) {
       // A worker that failed to boot must not respawn forever; fail queued work instead.
       const failed = this.queue.splice(0)
       for (const queued of failed) {

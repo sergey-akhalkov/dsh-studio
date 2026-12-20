@@ -7,6 +7,23 @@ import * as ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 
 const RUNTIME_DIR = resolve(fileURLToPath(new URL('../../src/host/runtime', import.meta.url)))
+const WORKER_ENTRY = resolve(RUNTIME_DIR, 'worker-entry.ts')
+
+// The heavy worker is the one deliberate boundary that may load pure host
+// kernels (recovery, adoption verification, trigger evaluation, Git/digest,
+// evidence and review input preparation). Host handlers, the plugin index,
+// tools, registries, run/host storage and authority modules stay forbidden.
+const WORKER_PURE_HOST_IMPORTS = new Set([
+  '../execution/recovery.js',
+  '../adoption.js',
+  '../triggers.js',
+  '../git.js',
+  '../evidence.js',
+  '../review-snapshot.js',
+  '../review/reviewer-efficiency.js',
+  '../review/preparation.js',
+  '../review/snapshot-cache.js',
+])
 
 const REQUIRED_RUNTIME_MODULES = [
   'contracts.ts',
@@ -98,6 +115,12 @@ function boundaryViolation(importer: string, reference: ModuleReference): string
   }
   const target = resolve(dirname(importer), specifier)
   const sourceTarget = specifier.endsWith('.js') ? `${target.slice(0, -3)}.ts` : target
+  if (importer === WORKER_ENTRY && WORKER_PURE_HOST_IMPORTS.has(specifier)) {
+    if (!existsSync(sourceTarget) || !statSync(sourceTarget).isFile()) {
+      return `${location} imports unresolved pure host module '${specifier}'`
+    }
+    return undefined
+  }
   if (!sourceTarget.startsWith(`${RUNTIME_DIR}${sep}`)) {
     return `${location} imports outside runtime: '${specifier}'`
   }
@@ -108,7 +131,7 @@ function boundaryViolation(importer: string, reference: ModuleReference): string
 }
 
 describe('runtime import boundary', () => {
-  it('keeps every runtime source on Node builtins and runtime-local modules', () => {
+  it('keeps runtime sources on Node builtins and runtime-local modules, except pure worker-entry host kernels', () => {
     const files = collectRuntimeSources(RUNTIME_DIR)
     const names = files.map((file) => relative(RUNTIME_DIR, file).split(sep).join('/'))
     for (const required of REQUIRED_RUNTIME_MODULES) expect(names).toContain(required)
@@ -142,6 +165,40 @@ describe('runtime import boundary', () => {
       "sample.ts:5 imports outside runtime: '../index.js'",
       "sample.ts:6 imports non-builtin module 'yaml'",
       "sample.ts:7 imports non-builtin module '<computed>'",
+    ])
+  })
+
+  it('lets worker-entry load only pure heavy-task host modules and refuses handlers, registries, storage and authority', () => {
+    const workerSource = [
+      "import { recoverExecution } from '../execution/recovery.js'",
+      "import { worktreeDigest } from '../git.js'",
+      "import { open } from './journal.js'",
+      "const adoption = import('../adoption.js')",
+      "import { handler } from '../index.js'",
+      "import { tool } from '../tools.js'",
+      "import { registry } from '../execution/registry.js'",
+      "import { writeRun } from '../runs.js'",
+      "import { HostAuth } from '../host-auth.js'",
+      "import { approve } from '../approval-store.js'",
+      "import { authorizeMerge } from '../merge-authorization.js'",
+      "import { issueAdoptionReceipt } from '../receipts.js'",
+      "const dynamic = import('../execution/manager.js')",
+      'const computed = import(specifier)',
+    ].join('\n')
+    const violations = moduleReferences(workerSource, WORKER_ENTRY)
+      .map((reference) => boundaryViolation(WORKER_ENTRY, reference))
+      .filter((violation): violation is string => violation !== undefined)
+    expect(violations).toEqual([
+      "worker-entry.ts:5 imports outside runtime: '../index.js'",
+      "worker-entry.ts:6 imports outside runtime: '../tools.js'",
+      "worker-entry.ts:7 imports outside runtime: '../execution/registry.js'",
+      "worker-entry.ts:8 imports outside runtime: '../runs.js'",
+      "worker-entry.ts:9 imports outside runtime: '../host-auth.js'",
+      "worker-entry.ts:10 imports outside runtime: '../approval-store.js'",
+      "worker-entry.ts:11 imports outside runtime: '../merge-authorization.js'",
+      "worker-entry.ts:12 imports outside runtime: '../receipts.js'",
+      "worker-entry.ts:13 imports outside runtime: '../execution/manager.js'",
+      "worker-entry.ts:14 imports non-builtin module '<computed>'",
     ])
   })
 
