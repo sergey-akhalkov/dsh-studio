@@ -27,32 +27,60 @@
     "change": "zero-latency-workflows-runtime",
     "state": "in-progress",
     "tasks": {
-      "complete": 17,
-      "total": 48
+      "complete": 26,
+      "total": 48,
+      "remaining": [
+        "1.1",
+        "1.4",
+        "1.5",
+        "2.3",
+        "2.5",
+        "2.6",
+        "2.7",
+        "3.2",
+        "3.3",
+        "3.4",
+        "3.5",
+        "3.6",
+        "3.7",
+        "3.8",
+        "4.2",
+        "4.3",
+        "4.6",
+        "5.1",
+        "5.2",
+        "5.4",
+        "6.2",
+        "6.3"
+      ]
     },
     "fullCheck": {
       "command": "pnpm check",
       "status": "green",
-      "testFiles": 421,
-      "tests": 8930
+      "revision": "61d595cbb7737f3cd7a073ecf4c54216f2f771a1",
+      "testFiles": 425,
+      "tests": 8949
     },
     "codexStaticReview": {
       "verdict": "PASS",
-      "revision": "e6cd9f7935b152c98a19632d64af2af7a70db676"
+      "revision": "61d595cbb7737f3cd7a073ecf4c54216f2f771a1"
     },
     "delivered": [
       "handler own-work spans",
       "runtime contracts, event intake, HMAC journal, projections and scheduler",
-      "worker-thread runtime pool, multi-process leases and signed projection exchange",
-      "queued submitted receipts for workflows start/resume/cancel",
+      "worker-thread runtime pool and module-level multi-process leases and signed projection exchange",
+      "queued submitted receipts for workflows start/resume/cancel; receipt API route and client helpers exist but UI is not mounted",
+      "host review-preparation orchestrator wired with fallback freshness and low-priority prewarm",
+      "shadow differential observation, parity and downgrade assessment helpers (module-level, not wired into live triggers)",
+      "durable owner-intake retry and duplicate-start/cancellation helpers (module-level; owner-intake host wiring reverted after P0 review findings)",
       "immutable snapshot cache and incremental worktree index helpers",
       "execution SLO metrics, quality gate and regression harness"
     ],
     "pending": [
-      "worker reducer wiring",
-      "shadow integration",
-      "protected executor and owner-intake host call sites",
-      "dependency-graph and prewarm wiring",
+      "host rule reducer and runtime event wiring",
+      "live shadow, protected executor and owner-intake protected-gate integration",
+      "mutation receipt UI mounting and phase projections",
+      "incremental index/digest engine and snapshot cache integration into review preparation",
       "full load and crash acceptance matrix",
       "archive and release"
     ],

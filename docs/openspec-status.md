@@ -1785,42 +1785,62 @@ together.
 
 ## zero-latency-workflows-runtime (in progress)
 
-The `zero-latency-workflows-runtime` change is active and unarchived: 17 of 48 tasks are checked
-and 31 remain open. The full `pnpm check` is green with 421 test files and 8,930 tests, and a Codex
-static review returned PASS on `e6cd9f793`; no portable task, whole-spec or integration review
-records are committed, no tasks were ticked by this documentation pass, and archive and release are
-not done.
+The `zero-latency-workflows-runtime` change is active and unarchived: 26 of 48 tasks are checked
+and 22 remain open: 1.1, 1.4, 1.5, 2.3, 2.5, 2.6, 2.7, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 4.2, 4.3,
+4.6, 5.1, 5.2, 5.4, 6.2, 6.3. The full `pnpm check` is green on the known-good source revision
+`61d595cbb7737f3cd7a073ecf4c54216f2f771a1` (425 test files, 8,949 tests), and a Codex static review
+returned PASS on `61d595c`; the source at HEAD matches that revision, and the only other changes
+are `tasks.md` checkboxes and documentation. No portable task, whole-spec or integration review
+records are committed, no tasks were ticked by this documentation pass, and archive and release
+are not done.
 
 Checked work covers the runtime foundations and documentation: handler own-work spans (1.2), the
-DSH replay/action API probe and fallbacks (1.3), the runtime contract docs (1.7), the worker-thread
-runtime pool with coordinator/heavy workers and fences (2.1), synchronous event intake with the
-durable HMAC journal, checkpoints and outbox (2.2), compact host projections and prepared decisions
-(2.4), the bounded P0–P4 scheduler (2.9), multi-process leases/fencing with signed projection
-exchange (2.10), the `agent/pre-step` cut (3.1), the queued submitted receipt path for `workflows`
-`start`/`resume`/`cancel` (4.1), the immutable snapshot manifest/cache (4.4), phase metrics and the
-incident baseline (6.1), review batching/suppression (6.8), reviewer-efficiency measurement (6.9),
-the model-equivalence quality gate (6.10), the end-to-end SLO regression gate (6.11) and its
+DSH replay/action API probe and fallbacks (1.3), shadow differential observation and downgrade
+assessment helpers (1.6), the runtime contract docs (1.7), the worker-thread runtime pool with
+coordinator/heavy workers and fences (2.1), synchronous event intake with the durable HMAC journal,
+checkpoints and outbox (2.2), compact host projections and prepared decisions (2.4), durable
+owner-intake retry helpers (2.8), the bounded P0–P4 scheduler (2.9), multi-process leases/fencing
+with signed projection exchange (2.10), the `agent/pre-step` cut (3.1), the queued submitted
+receipt path for `workflows` `start`/`resume`/`cancel` (4.1), the immutable snapshot manifest/cache
+(4.4), duplicate-start and cancellation hardening (4.5), shadow parity/downgrade verification (5.3),
+the runtime documentation (5.5), phase metrics and the incident baseline (6.1), shared
+dependency-graph review preparation (6.4, 6.5), predictive prewarm (6.6), critical-path priority
+boosts (6.7), review batching/suppression (6.8), reviewer-efficiency measurement (6.9), the
+model-equivalence quality gate (6.10), the end-to-end SLO regression gate (6.11) and its
 documentation (6.12).
 
-Delivered module-level pieces that are not yet on the live path: `OwnerIntakeRetry`
-(`runtime/owner-intake.ts`) has no host call sites; `ShadowObserver` (`host/shadow-observation.ts`)
-is not integrated into trigger evaluation; `ProtectedExecutor` (`host/protected-execution.ts`) and
-the lease/projection-exchange layer are not consumed by live gates; and
-`ReviewPreparationOrchestrator` plus the dependency-graph/prewarm helpers
-(`host/review/dependency-preparation.ts`, `runtime/run-acceleration.ts`) are not called from the
-live review-start path. The host rule reducer is still absent: `submitRuntimeEvent` in
+Live host wiring now includes the review-preparation orchestrator: `review/host-preparation.ts`
+adapts `ReviewPreparationOrchestrator`, and the live review-start path in `src/host/index.ts`
+prepares through the dependency graph, re-verifies fallback freshness (mutation epoch and current
+change digest) before accepting a fallback, and awaits cancellation cleanup. Observing a checked
+task schedules a low-priority prewarm of shared index/history only; prewarm creates no snapshot,
+lease, authorization or evidence and is invalidated on edits. The mutation receipt API route
+`/api/workflows/mutation-receipts` and client helpers (`client/mutation-client.ts`, pure projection
+`host/mutation-status.ts` and view `client/mutation-status-view.tsx`) exist and are tested, but the
+UI view is not imported or mounted, so the new phases are not rendered yet.
+
+Several ticks are module-level rather than live wiring: `OwnerIntakeRetry`
+(`runtime/owner-intake.ts`) has durable retry, poison isolation and protected-gate checks with unit
+tests, but live protected-gate wiring was attempted and reverted after P0 review findings, so the
+module remains isolated with no live host call site. `ShadowObserver` (`host/shadow-observation.ts`,
+including parity and `assessDowngrade`) is not integrated into trigger evaluation or rollback
+paths. `ProtectedExecutor` (`host/protected-execution.ts`) and the lease/projection-exchange layer
+are not consumed by live gates. The host rule reducer is still absent: `submitRuntimeEvent` in
 `src/host/index.ts` is a no-op and `HostRuntimeBridge` is imported only as a type, so runtime
 events, durable projections and runtime guarded execution do not drive live gates yet. The live
 `workflows` tool returns the submitted receipt through the host `WorkflowMutationQueue` and admits
 on a background timer using the synchronous start/resume/cancel paths; background preparation,
-reviewer activation and status remain on the plugin host path.
+reviewer activation and status remain on the plugin host path, and receipts and retry identities
+are not persisted across host restarts.
 
-Still open (31 tasks): 1.1, 1.4, 1.5, 1.6; 2.3, 2.5–2.8; 3.2–3.8; 4.2, 4.3, 4.5, 4.6; 5.1–5.5;
-6.2–6.7. These include the contract and import-boundary task 1.1, the load/fault harness and
-failing-first lifecycle tests, DSH replay/reconciliation, single-flight verified history and worker
-migration of recovery/reconciliation/retention, durable owner-intake call sites, the remaining
-handler cuts and two-phase protected execution, asynchronous `advanceRun`/input/snapshot
-preparation and cancellation-phase hardening, the full crash/restart and isolated load acceptance
-matrix, shadow parity/rollback, the release gate and archive/spec sync, and wiring the delivered
-dependency-graph and prewarm review preparation. Task 5.5 is itself still open: this page and the
-linked docs record the current partial state, not a finished migration.
+The 22 open tasks are the contract and import-boundary task 1.1, the load/fault harness and
+failing-first lifecycle tests (1.4, 1.5), DSH replay/reconciliation (2.3), single-flight verified
+history/projection and worker migration of recovery/reconciliation/retention (2.5–2.7), the
+remaining handler cuts including `tools/result`, `tools/pre-execute`, `tools/execute`, prepared
+decisions and `agent/turn-stopping`, plus two-phase guarded execution and runtime fail-closed paths
+(3.2–3.8), asynchronous `advanceRun`/input/snapshot preparation and incremental index integration
+(4.2, 4.3), mounted phase UI projections (4.6), the full crash/restart and isolated load acceptance
+matrix and release validation (5.1, 5.2, 5.4), and integrating the incremental worktree index/digest
+engine and content-addressed snapshot pipeline into review preparation (6.2, 6.3). Task 5.5 is
+checked for the runtime docs; this page and the linked docs record the current partial state, not a
+finished migration.

@@ -160,8 +160,11 @@ outcomes (`evaluateCandidate` in `reviewer-efficiency.ts`). Any SLO regression, 
 trigger, partial snapshot, lost evidence or weakened review blocks acceptance; do not add skip
 markers to the gate. At HEAD the incremental worktree index and immutable snapshot cache are
 integrated into the review-preparation helpers and tested on small temporary repositories; the
-dependency-graph/prewarm orchestrator (`review/dependency-preparation.ts`) is module-tested only
-and is not called from the live review-start path (tasks 6.2–6.7 open).
+dependency-graph/prewarm orchestrator (`review/dependency-preparation.ts`, adapted by
+`review/host-preparation.ts`) is wired into the live review-start path with fallback freshness
+rechecks and awaited cancellation cleanup, and a checked task triggers low-priority prewarm of
+shared index/history only (tasks 6.4–6.7 checked). Integrating the incremental index/digest engine
+and content-addressed snapshot pipeline into review preparation remains open (tasks 6.2, 6.3).
 
 At HEAD the focused gate above is a deterministic simulation: a fake clock, injected phase and
 held-lock delays, synthetic metrics and a synthetic manifest in a temp directory. The real-host
@@ -184,20 +187,27 @@ evidence. What each executes and what is still missing is recorded in
 
 The runtime contract — handler own-work budgets, the stale/PENDING/DENY matrix, mutation receipts,
 protected two-phase execution and the full-lifecycle acceptance scenario — lives in
-[workflows.md](workflows.md#zero-latency-runtime-contract). The change is in progress at HEAD: 17 of
-48 tasks are checked, the full `pnpm check` is green (421 test files, 8,930 tests), and a Codex
-static review returned PASS on `e6cd9f793`; no portable task, spec or integration review records
-are committed yet, no tasks were ticked by the documentation pass, and archive/release are not
-done. The modules under `packages/plugin-workflows/src/host/runtime/` and the host-side helper
-modules are tested in isolation (including multiprocess lease and projection-exchange tests).
-Handler own-work spans, prepared review-input invalidation and the queued submitted receipt path
-for `workflows start/resume/cancel` are wired into the plugin; the host provides
-`enqueueWorkflowsMutation` and admits on a background timer. The host rule reducer is not wired:
-`submitRuntimeEvent` in `packages/plugin-workflows/src/host/index.ts` is a no-op and
-`HostRuntimeBridge` is imported only as a type. The shadow observer, owner-intake retry queue,
-protected executor and dependency-graph/prewarm review-preparation orchestrator have no live host
-call sites, and the full load/fault/crash acceptance matrix is open. Treat unchecked tasks in
-`openspec/changes/zero-latency-workflows-runtime/tasks.md` as planned, not shipped.
+[workflows.md](workflows.md#zero-latency-runtime-contract). The change is in progress at HEAD: 26 of
+48 tasks are checked, with 22 open: 1.1, 1.4, 1.5, 2.3, 2.5, 2.6, 2.7, 3.2–3.8, 4.2, 4.3, 4.6, 5.1,
+5.2, 5.4, 6.2, 6.3. The full `pnpm check` is green on the known-good source revision
+`61d595cbb7737f3cd7a073ecf4c54216f2f771a1` (425 test files, 8,949 tests), and a Codex static review
+returned PASS on `61d595c`; the source at HEAD matches that revision, and the only other changes
+are `tasks.md` checkboxes and documentation. No portable task, spec or integration review records
+are committed yet, no tasks were ticked by this documentation pass, and archive/release are not
+done. The modules under
+`packages/plugin-workflows/src/host/runtime/` and the host-side helper modules are tested in
+isolation (including multiprocess lease and projection-exchange tests). Handler own-work spans,
+prepared review-input invalidation, the host review-preparation orchestrator with fallback freshness
+and low-priority prewarm, and the queued submitted receipt path for `workflows start/resume/cancel`
+are wired into the plugin; the host provides `enqueueWorkflowsMutation` and admits on a background
+timer. The mutation receipt API route and client helpers/view projection exist, but the UI view is
+not mounted. The host rule reducer is not wired: `submitRuntimeEvent` in
+`packages/plugin-workflows/src/host/index.ts` is a no-op and `HostRuntimeBridge` is imported only as
+a type. The shadow observer, protected executor and owner-intake retry queue have no live host call
+sites: live owner-intake protected-gate wiring was attempted and reverted after P0 review findings,
+so the module remains isolated. The full load/fault/crash acceptance matrix is open. Treat
+unchecked tasks in `openspec/changes/zero-latency-workflows-runtime/tasks.md` as planned, not
+shipped.
 
 Focused runtime check (also part of `pnpm test` and `pnpm check`):
 

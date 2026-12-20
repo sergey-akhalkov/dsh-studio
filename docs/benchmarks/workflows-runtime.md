@@ -3,9 +3,10 @@
 This page records the benchmark for the `zero-latency-workflows-runtime` execution SLOs and the
 full-lifecycle acceptance scenario required by the `workflows` capability. It separates what the
 source at HEAD executes from what is still planned; the OpenSpec change remains the authority for
-requirements. At HEAD 17 of 48 tasks are checked; the full `pnpm check` is green (421 test files,
-8,930 tests), a Codex static review returned PASS on `e6cd9f793`, and archive/release remain
-undone.
+requirements. At HEAD 26 of 48 tasks are checked; the full `pnpm check` is green on the known-good
+source revision `61d595cbb7737f3cd7a073ecf4c54216f2f771a1` (425 test files, 8,949 tests), and a Codex
+static review returned PASS on `61d595c`. The source at HEAD matches that revision, and the only
+other changes are `tasks.md` checkboxes and documentation; archive/release remain undone.
 
 ## What the benchmark measures
 
@@ -126,11 +127,21 @@ What is not executed at HEAD (full acceptance remains open: tasks 1.4, 1.5, 5.1,
 - The runtime modules are not wired into the host: `submitRuntimeEvent` is a no-op, the host rule
   reducer is absent and `HostRuntimeBridge` is imported only as a type, so runtime events, durable
   projections, runtime guarded execution and lease-epoch fencing do not drive live gates. The shadow
-  observer, owner-intake retry queue and protected executor have no live host call sites. The
-  incremental worktree index and immutable snapshot cache are integrated into review-preparation
-  helpers and tested on small temporary repositories; the dependency-graph/prewarm orchestrator
-  (`host/review/dependency-preparation.ts`) is module-tested only and not on the live review-start
-  path, and tasks 6.2–6.7 remain open.
+  observer, owner-intake retry queue and protected executor have no live host call sites: live
+  owner-intake protected-gate wiring was attempted and reverted after P0 review findings, so the
+  module remains isolated. The mutation receipt API route and client helpers/view projection exist,
+  but the UI view is not mounted. The shadow differential observer and fail-closed downgrade
+  assessment (tasks 1.6, 5.3), multi-process leases (2.10), durable owner-intake retry (2.8) and
+  duplicate-start/cancellation hardening (4.5) are verified at module, queue or host-test level,
+  not as part of this benchmark.
+- The incremental worktree index and immutable snapshot cache are integrated into review-preparation
+  helpers and tested on small temporary repositories. The dependency-graph/prewarm orchestrator
+  (`host/review/dependency-preparation.ts`, adapted by `host/review/host-preparation.ts`) is wired
+  into the live review-start path with fallback freshness rechecks and awaited cancellation cleanup,
+  and a checked task triggers low-priority prewarm of shared index/history only (tasks 6.4–6.7
+  checked). Integrating the incremental index/digest engine and content-addressed snapshot pipeline
+  into review preparation remains open (tasks 6.2, 6.3). The host-preparation wiring test exercises
+  this path in a real host fixture, not the full acceptance matrix.
 - The synthetic gate and the real-host lifecycle benchmark run inside `pnpm test`, but neither is
   evidence for the full-lifecycle acceptance scenario; do not mark that scenario passed from them.
 
