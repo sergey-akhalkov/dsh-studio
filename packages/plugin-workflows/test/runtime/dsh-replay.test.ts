@@ -865,6 +865,97 @@ describe('DSH session-event replay', () => {
     expect(caughtUpReport.issues).toEqual([])
     expect(caughtUp.checkProtected('session:s1').allowed).toBe(true)
   })
+
+  it('blocks registered isolated and derived scopes for watermark gaps and mandatory events', async () => {
+    const { journal } = await openJournal()
+    const completed: WorkflowEvent = {
+      v: 1,
+      eventId: 'evt-a-1',
+      producerId: 'producer-a',
+      producerEpoch: 1,
+      sequence: 1,
+      workspaceId: WORKSPACE,
+      sessionId: 's1',
+      kind: 'tool/completed',
+      observedAt: 100,
+      payload: { ok: true },
+    }
+    const mandatory: WorkflowEvent = {
+      v: 1,
+      eventId: 'evt-b-1',
+      producerId: 'producer-b',
+      producerEpoch: 1,
+      sequence: 1,
+      workspaceId: WORKSPACE,
+      sessionId: 's1',
+      kind: 'record/submitted',
+      observedAt: 101,
+      payload: { change: 'alpha' },
+      mandatory: true,
+    }
+    expect((await journal.append(completed)).status).toBe('accepted')
+    expect((await journal.append(mandatory)).status).toBe('accepted')
+    const snapshots = new FakeSnapshots()
+    const store = new MemoryCheckpointStore()
+    const hints = [{ sessionId: 's1', scopeId: 'change:alpha' }]
+    const replay = createReplay(journal, { snapshots, storage: store })
+
+    const mandatoryReport = await replay.start(hints)
+    expect(mandatoryReport.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ scopeId: 'session:s1', code: 'replay_unsettled_mandatory' }),
+        expect.objectContaining({ scopeId: 'change:alpha', code: 'replay_unsettled_mandatory' }),
+      ]),
+    )
+    expect(replay.checkProtected('change:alpha')).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      code: 'replay_unsettled_mandatory',
+    })
+    expect(replay.checkProtected('session:s1').allowed).toBe(false)
+    expect(replay.checkProtected('change:beta').allowed).toBe(true)
+
+    const producerBKey = producerWatermarkKey('producer-b', 1)
+    for (const stage of ['observed', 'persisted', 'applied', 'settled'] as const) {
+      await journal.advanceWatermark(producerBKey, stage, 1)
+    }
+    const area = `${WORKSPACE}::s1`
+    await journal.advanceWatermark(area, 'observed', 1)
+    const areaGapReplay = createReplay(journal, { snapshots, storage: store })
+    const areaGapReport = await areaGapReplay.start(hints)
+    expect(areaGapReport.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ scopeId: 'session:s1', code: 'replay_watermark_gap' }),
+        expect.objectContaining({ scopeId: 'change:alpha', code: 'replay_watermark_gap' }),
+      ]),
+    )
+    expect(areaGapReplay.checkProtected('change:alpha')).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      code: 'replay_watermark_gap',
+    })
+    expect(areaGapReplay.checkProtected('change:beta').allowed).toBe(true)
+
+    for (const stage of ['persisted', 'applied', 'settled'] as const) {
+      await journal.advanceWatermark(area, stage, 1)
+    }
+    const producerAKey = producerWatermarkKey('producer-a', 1)
+    await journal.advanceWatermark(producerAKey, 'observed', 1)
+    const producerGapReplay = createReplay(journal, { snapshots, storage: store })
+    const producerGapReport = await producerGapReplay.start(hints)
+    expect(producerGapReport.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ scopeId: 'session:s1', code: 'replay_watermark_gap' }),
+        expect.objectContaining({ scopeId: 'change:alpha', code: 'replay_watermark_gap' }),
+      ]),
+    )
+    expect(producerGapReplay.checkProtected('change:alpha')).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      code: 'replay_watermark_gap',
+    })
+    expect(producerGapReplay.checkProtected('change:beta').allowed).toBe(true)
+  })
 })
 
 describe('startup workspace reconciliation', () => {
@@ -1520,6 +1611,181 @@ describe('startup workspace reconciliation', () => {
     expect(dueRecoveredReport.issues).toEqual([])
     expect(dueRecovered.checkProtected('change:any').allowed).toBe(true)
     expect(store.snapshot().due.map((row) => row.key)).toEqual(['d-a', 'd-c'])
+  })
+
+  it('blocks globally when reconciliation facts exceed normalization bounds', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    const store = new MemoryCheckpointStore()
+    const reconciliation = new FakeReconciliation()
+    reconciliation.facts = {
+      complete: true,
+      due: [
+        { key: 'd-a', fingerprint: 'fa' },
+        { key: 'd-b', fingerprint: 'fb' },
+        { key: 'd-c', fingerprint: 'fc' },
+      ],
+      triggerSeeds: [],
+      promptRefresh: false,
+    }
+    const replay = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxDueRows: 2,
+      maxTriggerSeeds: 2,
+    })
+    const report = await replay.start()
+    expect(report.reconciliation).toMatchObject({
+      scanned: true,
+      complete: false,
+      applied: false,
+      proven: false,
+    })
+    expect(report.reconciliation.error).toContain('due rows exceed')
+    expect(report.issues).toMatchObject([
+      { scopeId: '*', code: 'replay_capacity_exceeded', retryable: false },
+    ])
+    expect(replay.checkProtected('session:any')).toMatchObject({
+      allowed: false,
+      verdict: 'DENY',
+      code: 'replay_capacity_exceeded',
+    })
+    expect(reconciliation.applied).toHaveLength(0)
+    expect(store.saves).toBe(0)
+
+    reconciliation.facts = {
+      complete: true,
+      due: [{ key: 'd-a', fingerprint: 'fa' }],
+      triggerSeeds: [],
+      promptRefresh: false,
+    }
+    const recoveredReport = await replay.start()
+    expect(recoveredReport.issues).toEqual([])
+    expect(replay.checkProtected('session:any').allowed).toBe(true)
+    expect(store.snapshot().due.map((row) => row.key)).toEqual(['d-a'])
+
+    reconciliation.facts = {
+      complete: true,
+      due: [],
+      triggerSeeds: [
+        { key: 't-a', fingerprint: 'a' },
+        { key: 't-b', fingerprint: 'b' },
+        { key: 't-c', fingerprint: 'c' },
+      ],
+      promptRefresh: false,
+    }
+    const appliesBefore = reconciliation.applied.length
+    const triggerOverflow = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxDueRows: 2,
+      maxTriggerSeeds: 2,
+    })
+    const triggerReport = await triggerOverflow.start()
+    expect(triggerReport.reconciliation.error).toContain('trigger seeds exceed')
+    expect(triggerReport.issues).toMatchObject([{ scopeId: '*', code: 'replay_capacity_exceeded' }])
+    expect(triggerOverflow.checkProtected('change:any')).toMatchObject({
+      allowed: false,
+      verdict: 'DENY',
+      code: 'replay_capacity_exceeded',
+    })
+    expect(reconciliation.applied).toHaveLength(appliesBefore)
+  })
+
+  it('retains the capacity block across failed restarts until complete reconciliation saves', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    const store = new MemoryCheckpointStore()
+    const reconciliation = new FakeReconciliation()
+    reconciliation.facts = {
+      complete: true,
+      due: [],
+      triggerSeeds: [
+        { key: 't-a', fingerprint: 'a' },
+        { key: 't-b', fingerprint: 'b' },
+      ],
+      promptRefresh: false,
+    }
+    const replay = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 2,
+    })
+    await replay.start()
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['t-a', 't-b'])
+
+    reconciliation.facts = {
+      complete: false,
+      due: [],
+      triggerSeeds: [
+        { key: 't-a', fingerprint: 'a' },
+        { key: 't-c', fingerprint: 'c' },
+      ],
+      promptRefresh: false,
+    }
+    const overflowReport = await replay.start()
+    expect(overflowReport.issues).toMatchObject([
+      { scopeId: '*', code: 'replay_capacity_exceeded' },
+    ])
+    expect(replay.checkProtected('session:any')).toMatchObject({
+      allowed: false,
+      code: 'replay_capacity_exceeded',
+    })
+
+    reconciliation.failScan = true
+    const scanFailedReport = await replay.start()
+    expect(scanFailedReport.reconciliation).toMatchObject({ proven: false })
+    expect(scanFailedReport.reconciliation.error).toContain('workspace scan unavailable')
+    expect(scanFailedReport.issues).toMatchObject([
+      { scopeId: '*', code: 'replay_capacity_exceeded' },
+    ])
+    expect(replay.checkProtected('session:any')).toMatchObject({
+      allowed: false,
+      verdict: 'DENY',
+      code: 'replay_capacity_exceeded',
+    })
+
+    reconciliation.failScan = false
+    reconciliation.facts = {
+      complete: false,
+      due: [],
+      triggerSeeds: [{ key: 't-a', fingerprint: 'a' }],
+      promptRefresh: false,
+    }
+    const partialReport = await replay.start()
+    expect(partialReport.reconciliation).toMatchObject({ complete: false, proven: false })
+    expect(partialReport.issues).toMatchObject([{ scopeId: '*', code: 'replay_capacity_exceeded' }])
+    expect(replay.checkProtected('session:any').allowed).toBe(false)
+
+    reconciliation.facts = {
+      complete: true,
+      due: [],
+      triggerSeeds: [
+        { key: 't-b', fingerprint: 'b' },
+        { key: 't-c', fingerprint: 'c' },
+      ],
+      promptRefresh: false,
+    }
+    store.failSave = true
+    const saveFailedReport = await replay.start()
+    expect(saveFailedReport.saved).toBe(false)
+    expect(saveFailedReport.issues).toMatchObject([
+      { scopeId: '*', code: 'replay_capacity_exceeded' },
+    ])
+    expect(replay.checkProtected('session:any')).toMatchObject({
+      allowed: false,
+      code: 'replay_capacity_exceeded',
+    })
+
+    store.failSave = false
+    const recoveredReport = await replay.start()
+    expect(recoveredReport.issues).toEqual([])
+    expect(recoveredReport.reconciliation.proven).toBe(true)
+    expect(replay.checkProtected('session:any').allowed).toBe(true)
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['t-b', 't-c'])
   })
 })
 

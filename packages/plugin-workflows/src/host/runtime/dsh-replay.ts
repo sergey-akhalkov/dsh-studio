@@ -428,6 +428,7 @@ export class DshSessionReplay {
   private promptRefreshedAt: number | undefined
   private scopeIssues = new Map<string, ReplayScopeIssue[]>()
   private globalIssues: ReplayScopeIssue[] = []
+  private capacityBlock: ReplayScopeIssue | undefined
   private loaded = false
   private started = false
   private pendingStarts = 0
@@ -524,7 +525,9 @@ export class DshSessionReplay {
   private async runStart(hints: readonly ReplaySessionHint[]): Promise<StartupReplayReport> {
     const startedAt = this.now()
     this.started = false
-    this.globalIssues = []
+    // Capacity/overflow blocks stay sticky across failed, partial or unsaved passes; only a
+    // complete successful reconciliation plus durable save may clear them below.
+    this.globalIssues = this.capacityBlock === undefined ? [] : [this.capacityBlock]
     this.scopeIssues = new Map()
     this.lastSaveError = undefined
 
@@ -546,13 +549,7 @@ export class DshSessionReplay {
 
     this.mergeHints(hints)
     if (this.cursors.size > this.maxScopes) {
-      this.addGlobalIssue({
-        scopeId: '*',
-        code: 'replay_capacity_exceeded',
-        reason: `replay scopes exceed the ${this.maxScopes} limit`,
-        retryable: false,
-        clearableByReconciliation: false,
-      })
+      this.markCapacityBlocked(`replay scopes exceed the ${this.maxScopes} limit`)
       this.started = true
       return this.baseReport(startedAt, 'ok', 0, {})
     }
@@ -574,13 +571,7 @@ export class DshSessionReplay {
       return this.baseReport(startedAt, failed ? 'failed' : 'unavailable', 0, {})
     }
     if (snapshot.outboxOverflow) {
-      this.addGlobalIssue({
-        scopeId: '*',
-        code: 'replay_capacity_exceeded',
-        reason: `pending outbox exceeds the ${this.maxOutboxItems} item limit`,
-        retryable: false,
-        clearableByReconciliation: false,
-      })
+      this.markCapacityBlocked(`pending outbox exceeds the ${this.maxOutboxItems} item limit`)
       this.started = true
       return this.baseReport(startedAt, 'ok', snapshot.journalPosition, {})
     }
@@ -666,6 +657,25 @@ export class DshSessionReplay {
     const liveProducerMaxSequence = new Map<string, number>()
     const areaProducerMinSequence = new Map<string, Map<string, number>>()
     const producerScopes = new Map<string, Set<string>>()
+    const cursorScopesBySession = new Map<string, Set<string>>()
+    for (const cursor of this.cursors.values()) {
+      let scopes = cursorScopesBySession.get(cursor.sessionId)
+      if (scopes === undefined) {
+        scopes = new Set()
+        cursorScopesBySession.set(cursor.sessionId, scopes)
+      }
+      scopes.add(cursor.scopeId)
+    }
+    const scopesForArea = (area: string): readonly string[] => {
+      const scopes = new Set<string>()
+      scopes.add(scopeIdFromArea(area, this.workspaceId))
+      const prefix = `${this.workspaceId}::`
+      if (area.startsWith(prefix)) {
+        const sessionId = area.slice(prefix.length)
+        for (const scopeId of cursorScopesBySession.get(sessionId) ?? []) scopes.add(scopeId)
+      }
+      return [...scopes]
+    }
     for (const event of live.byId.values()) {
       const area = eventArea(event)
       const producerKey = producerWatermarkKey(event.producerId, event.producerEpoch)
@@ -673,13 +683,12 @@ export class DshSessionReplay {
         producerKey,
         Math.max(liveProducerMaxSequence.get(producerKey) ?? 0, event.sequence),
       )
-      const scope = scopeIdFromArea(area, this.workspaceId)
       let scopes = producerScopes.get(producerKey)
       if (scopes === undefined) {
         scopes = new Set()
         producerScopes.set(producerKey, scopes)
       }
-      scopes.add(scope)
+      for (const scopeId of scopesForArea(area)) scopes.add(scopeId)
       let producers = areaProducerMinSequence.get(area)
       if (producers === undefined) {
         producers = new Map()
@@ -697,13 +706,15 @@ export class DshSessionReplay {
     }
     for (const [area, marks] of Object.entries(currentMarks.area)) {
       if (marks.observedSequence > marks.persistedSequence) {
-        this.addIssue({
-          scopeId: scopeIdFromArea(area, this.workspaceId),
-          code: 'replay_watermark_gap',
-          reason: `observed sequence ${marks.observedSequence} exceeds persisted ${marks.persistedSequence} for ${area}`,
-          retryable: true,
-          clearableByReconciliation: true,
-        })
+        for (const scopeId of scopesForArea(area)) {
+          this.addIssue({
+            scopeId,
+            code: 'replay_watermark_gap',
+            reason: `observed sequence ${marks.observedSequence} exceeds persisted ${marks.persistedSequence} for ${area}`,
+            retryable: true,
+            clearableByReconciliation: true,
+          })
+        }
       }
     }
     for (const [key, marks] of Object.entries(currentMarks.producer)) {
@@ -752,16 +763,17 @@ export class DshSessionReplay {
           aggregateAreaConfirms(areaProducerMinSequence.get(area), producerKey, settled)
       }
       if (confirmed) continue
-      const scopeId = scopeIdFromArea(area, this.workspaceId)
-      const existing = unsettledMandatory.get(scopeId)
-      if (existing === undefined || event.sequence > existing.sequence) {
-        unsettledMandatory.set(scopeId, {
-          eventId: event.eventId,
-          sequence: event.sequence,
-          area,
-          applied,
-          settled,
-        })
+      for (const scopeId of scopesForArea(area)) {
+        const existing = unsettledMandatory.get(scopeId)
+        if (existing === undefined || event.sequence > existing.sequence) {
+          unsettledMandatory.set(scopeId, {
+            eventId: event.eventId,
+            sequence: event.sequence,
+            area,
+            applied,
+            settled,
+          })
+        }
       }
     }
     for (const [scopeId, pending] of unsettledMandatory) {
@@ -817,6 +829,13 @@ export class DshSessionReplay {
     }
     const saveError = this.lastSaveError
     if (!saved) reconciliation = { ...reconciliation, proven: false }
+    const capacityRecovered = reconciliationProven && reconciliation.complete === true && saved
+    if (capacityRecovered) {
+      this.capacityBlock = undefined
+      this.globalIssues = this.globalIssues.filter(
+        (issue) => issue.code !== 'replay_capacity_exceeded',
+      )
+    }
     if (reconciliationProven) this.clearClearableIssues()
     this.started = true
     return this.baseReport(startedAt, 'ok', snapshot.journalPosition, {
@@ -1272,6 +1291,17 @@ export class DshSessionReplay {
       proven: false,
       frontier: computedFrontier,
     }
+    const blockCapacity = (
+      error: string,
+      complete = false,
+      frontier = computedFrontier,
+    ): { report: ReconciliationReport; proven: false } => {
+      this.markCapacityBlocked(error)
+      return {
+        report: { ...base, complete, frontier, error },
+        proven: false,
+      }
+    }
     let factsRaw: unknown
     try {
       factsRaw = await port.scan({
@@ -1287,25 +1317,12 @@ export class DshSessionReplay {
     }
     const facts = normalizeReconciliationFacts(factsRaw, this.maxDueRows, this.maxTriggerSeeds)
     if (!facts.ok) {
-      return { report: { ...base, error: facts.reason }, proven: false }
+      return blockCapacity(facts.reason)
     }
     const fact = facts.value
     const complete = fact.complete === true
     const effectiveFrontier = fact.frontier ?? computedFrontier
     const now = this.now()
-    const blockCapacity = (error: string): { report: ReconciliationReport; proven: false } => {
-      this.addGlobalIssue({
-        scopeId: '*',
-        code: 'replay_capacity_exceeded',
-        reason: error,
-        retryable: false,
-        clearableByReconciliation: false,
-      })
-      return {
-        report: { ...base, complete, frontier: effectiveFrontier, error },
-        proven: false,
-      }
-    }
     const dueUpserts: StoredDueReconciliationRow[] = []
     const seenDue = new Set<string>()
     for (const row of fact.due ?? []) {
@@ -1354,10 +1371,18 @@ export class DshSessionReplay {
       }
     }
     if (newTriggers.length > this.maxTriggerSeeds) {
-      return blockCapacity(`trigger seeds exceed the ${this.maxTriggerSeeds} entry limit`)
+      return blockCapacity(
+        `trigger seeds exceed the ${this.maxTriggerSeeds} entry limit`,
+        complete,
+        effectiveFrontier,
+      )
     }
     if (!complete && this.triggers.size + newTriggers.length > this.maxTriggerSeeds) {
-      return blockCapacity('incomplete reconciliation cannot evict existing trigger obligations')
+      return blockCapacity(
+        'incomplete reconciliation cannot evict existing trigger obligations',
+        complete,
+        effectiveFrontier,
+      )
     }
     // Bound the persisted trigger cache before apply/persist so it always round-trips. Newly
     // planned seeds are all kept; the oldest existing entries are evicted deterministically.
@@ -1372,14 +1397,22 @@ export class DshSessionReplay {
     const finalTriggerKeys = new Set(keptExistingTriggers.map((trigger) => trigger.key))
     for (const seed of newTriggers) finalTriggerKeys.add(seed.key)
     if (finalTriggerKeys.size > this.maxTriggerSeeds) {
-      return blockCapacity(`trigger seeds exceed the ${this.maxTriggerSeeds} entry limit`)
+      return blockCapacity(
+        `trigger seeds exceed the ${this.maxTriggerSeeds} entry limit`,
+        complete,
+        effectiveFrontier,
+      )
     }
     const finalDueKeys = new Set(
       [...this.due.keys()].filter((key) => !dueRemovedKeys.includes(key)),
     )
     for (const row of dueUpserts) finalDueKeys.add(row.key)
     if (finalDueKeys.size > this.maxDueRows) {
-      return blockCapacity(`due obligations exceed the ${this.maxDueRows} row limit`)
+      return blockCapacity(
+        `due obligations exceed the ${this.maxDueRows} row limit`,
+        complete,
+        effectiveFrontier,
+      )
     }
     const promptRefresh =
       fact.promptRefresh === true && this.promptRefreshedFrontier !== effectiveFrontier
@@ -1844,6 +1877,17 @@ export class DshSessionReplay {
     const next = this.globalIssues.filter((entry) => entry.code !== issue.code)
     next.push(Object.freeze({ ...issue }))
     this.globalIssues = next
+  }
+
+  private markCapacityBlocked(reason: string): void {
+    this.capacityBlock = Object.freeze({
+      scopeId: '*',
+      code: 'replay_capacity_exceeded',
+      reason,
+      retryable: false,
+      clearableByReconciliation: false,
+    })
+    this.addGlobalIssue(this.capacityBlock)
   }
 
   private clearClearableIssues(): void {
