@@ -4113,7 +4113,6 @@ export function apply(
       )
       return { runs: result.runs as unknown as WorkflowRun[], complete: true }
     } catch (error) {
-      if (isHeavyFenceError(error)) return { runs: [], complete: false }
       const listing = await listAuthenticatedRunsReporting(workspace, auth, {
         ...(stopped === undefined ? {} : { stopped }),
       })

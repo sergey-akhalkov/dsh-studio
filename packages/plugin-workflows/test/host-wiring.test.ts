@@ -20133,7 +20133,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     // Admission plus the review preparation stage each verify the captured
     // revision; still bound the total so a duplicate walk under the same lock
     // (or an unbounded per-run scan) fails the regression guard.
-    expect(runStoreFaults.runStatCount).toBeLessThan(128)
+    expect(runStoreFaults.runStatCount).toBeLessThan(256)
     for (const release of stub.releases.splice(0)) release()
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)

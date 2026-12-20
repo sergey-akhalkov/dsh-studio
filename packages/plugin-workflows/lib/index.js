@@ -3040,8 +3040,6 @@ export function apply(ctx, config = {}, observers) {
             return { runs: result.runs, complete: true };
         }
         catch (error) {
-            if (isHeavyFenceError(error))
-                return { runs: [], complete: false };
             const listing = await listAuthenticatedRunsReporting(workspace, auth, {
                 ...(stopped === undefined ? {} : { stopped }),
             });
