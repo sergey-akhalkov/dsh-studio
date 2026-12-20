@@ -136,8 +136,16 @@ export class OwnerIntakeFileStorage implements OwnerIntakeStorage {
       }
       next.set(eventId, payload)
     }
-    // A remember() may arrive while the file load is in flight; keep it over loaded data.
-    for (const [eventId, payload] of this.payloads) next.set(eventId, payload)
+    // Durable records and payloads win on conflict; local remembered payloads fill only new ids.
+    const durableIds = new Set<string>()
+    for (const record of raw.records) {
+      if (isPlainRecord(record) && typeof record.eventId === 'string') {
+        durableIds.add(record.eventId)
+      }
+    }
+    for (const [eventId, payload] of this.payloads) {
+      if (!next.has(eventId) && !durableIds.has(eventId)) next.set(eventId, payload)
+    }
     this.payloads = next
     return raw.records as StoredOwnerIntakeRecord[]
   }

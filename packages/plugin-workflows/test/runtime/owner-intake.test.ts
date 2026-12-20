@@ -1084,4 +1084,187 @@ describe('OwnerIntakeRetry', () => {
     expect(loads).toBe(1)
     await intake.dispose()
   })
+
+  it('keeps a durable unresolved record over a local duplicate after ownership change and blocks both scopes', async () => {
+    const timers = new FakeTimers()
+    const projections = new ProjectionStore()
+    const durableRecord: StoredOwnerIntakeRecord = {
+      eventId: 'evt-dup',
+      scopeId: 'scope-disk',
+      status: 'unresolved',
+      attempts: 2,
+      nextAttemptAt: 0,
+      lastError: 'invalid owner evidence: repository mismatch',
+    }
+    const storage = new BusyLoadStorage([durableRecord])
+    const applied: string[] = []
+    const { intake } = createIntake({
+      timers,
+      projections,
+      storage,
+      random: () => 0,
+      apply: (observation) => {
+        applied.push(observation.eventId)
+        return { status: 'applied' }
+      },
+    })
+    await intake.start()
+    expect(await intake.submit({ eventId: 'evt-dup', scopeId: 'scope-local' })).toEqual({
+      ok: true,
+      duplicate: false,
+      status: 'pending',
+      durable: false,
+    })
+    storage.available = true
+    await timers.advance(50)
+    expect(applied).toEqual([])
+    expect(intake.inspect('evt-dup')).toEqual({
+      eventId: 'evt-dup',
+      scopeId: 'scope-disk',
+      status: 'unresolved',
+      attempts: 2,
+      nextAttemptAt: 0,
+      durable: true,
+      lastError: 'invalid owner evidence: repository mismatch',
+    })
+    const blocked = {
+      allowed: false,
+      reason: 'owner_intake_unresolved',
+      eventIds: ['evt-dup'],
+      retryable: false,
+    }
+    expect(intake.checkProtected('scope-disk')).toEqual(blocked)
+    expect(intake.checkProtected('scope-local')).toEqual(blocked)
+    expect(intake.checkProtected('scope-other')).toEqual({ allowed: true })
+    expect(storage.records).toEqual([durableRecord])
+    expect(await intake.submit({ eventId: 'evt-dup', scopeId: 'scope-local' })).toEqual({
+      ok: true,
+      duplicate: true,
+      status: 'unresolved',
+      durable: true,
+    })
+    expect(await intake.submit({ eventId: 'evt-dup', scopeId: 'scope-other' })).toEqual({
+      ok: false,
+      reason: 'invalid_observation',
+      retryable: false,
+    })
+    await intake.dispose()
+
+    const restartTimers = new FakeTimers()
+    const restartProjections = new ProjectionStore()
+    const restarted = createIntake({
+      timers: restartTimers,
+      projections: restartProjections,
+      storage: new MemoryStorage(storage.records),
+      apply: () => ({ status: 'applied' }),
+    })
+    await restarted.intake.start()
+    expect(restarted.intake.inspect('evt-dup')).toMatchObject({
+      scopeId: 'scope-disk',
+      status: 'unresolved',
+      attempts: 2,
+      lastError: 'invalid owner evidence: repository mismatch',
+      durable: true,
+    })
+    expect(restarted.intake.checkProtected('scope-disk')).toEqual(blocked)
+    await restarted.intake.dispose()
+  })
+
+  it('keeps durable pending retry state and fails a cross-scope duplicate closed as unresolved', async () => {
+    const timers = new FakeTimers()
+    const storage = new BusyLoadStorage([
+      {
+        eventId: 'evt-same',
+        scopeId: 'scope-a',
+        status: 'pending',
+        attempts: 3,
+        nextAttemptAt: 900,
+        lastError: 'execution-state lock timeout',
+      },
+      {
+        eventId: 'evt-cross',
+        scopeId: 'scope-b',
+        status: 'pending',
+        attempts: 1,
+        nextAttemptAt: 0,
+        lastError: 'execution-state lock timeout',
+      },
+    ])
+    const applied: string[] = []
+    const { intake } = createIntake({
+      timers,
+      storage,
+      random: () => 0,
+      apply: (observation) => {
+        applied.push(observation.eventId)
+        return { status: 'retry', reason: 'still busy' }
+      },
+    })
+    await intake.start()
+    expect(await intake.submit({ eventId: 'evt-same', scopeId: 'scope-a' })).toMatchObject({
+      ok: true,
+      duplicate: false,
+      durable: false,
+    })
+    expect(await intake.submit({ eventId: 'evt-cross', scopeId: 'scope-c' })).toMatchObject({
+      ok: true,
+      duplicate: false,
+      durable: false,
+    })
+    storage.available = true
+    await timers.advance(50)
+    expect(applied).toEqual([])
+    expect(intake.inspect('evt-same')).toMatchObject({
+      scopeId: 'scope-a',
+      status: 'pending',
+      attempts: 3,
+      nextAttemptAt: 900,
+      lastError: 'execution-state lock timeout',
+      durable: true,
+    })
+    expect(intake.inspect('evt-cross')).toMatchObject({
+      scopeId: 'scope-b',
+      status: 'unresolved',
+      attempts: 1,
+      lastError: 'owner-intake conflicting duplicate observation scope',
+      durable: true,
+    })
+    expect(intake.checkProtected('scope-a')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_pending',
+      eventIds: ['evt-same'],
+      retryable: true,
+    })
+    expect(intake.checkProtected('scope-b')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_unresolved',
+      eventIds: ['evt-cross'],
+      retryable: false,
+    })
+    expect(intake.checkProtected('scope-c')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_unresolved',
+      eventIds: ['evt-cross'],
+      retryable: false,
+    })
+    expect(storage.records).toEqual([
+      {
+        eventId: 'evt-cross',
+        scopeId: 'scope-b',
+        status: 'unresolved',
+        attempts: 1,
+        nextAttemptAt: 0,
+        lastError: 'owner-intake conflicting duplicate observation scope',
+      },
+      {
+        eventId: 'evt-same',
+        scopeId: 'scope-a',
+        status: 'pending',
+        attempts: 3,
+        nextAttemptAt: 900,
+        lastError: 'execution-state lock timeout',
+      },
+    ])
+    await intake.dispose()
+  })
 })

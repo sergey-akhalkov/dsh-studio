@@ -117,6 +117,7 @@ interface Entry {
   durable: boolean
   revision: number
   lastError?: string
+  conflictScopes?: Set<string>
 }
 
 const DEFAULT_TIMERS: OwnerIntakeTimers = {
@@ -206,7 +207,7 @@ export class OwnerIntakeRetry {
     }
     const existing = this.entries.get(eventId)
     if (existing !== undefined) {
-      if (existing.scopeId !== scopeId) {
+      if (!entryBlocksScope(existing, scopeId)) {
         return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
       }
       if (!existing.durable && !this.disposed && this.loaded) {
@@ -281,11 +282,13 @@ export class OwnerIntakeRetry {
     for (const eventId of snapshot.poisonedEventIds) {
       const entry = this.entries.get(eventId)
       if (entry === undefined) return blocked('owner_intake_unavailable', [eventId], true)
-      if (entry.scopeId !== scopeId || matched.includes(eventId)) continue
+      if (!entryBlocksScope(entry, scopeId) || matched.includes(eventId)) continue
       matched.push(eventId)
     }
     for (const entry of this.entries.values()) {
-      if (entry.scopeId === scopeId && !matched.includes(entry.eventId)) matched.push(entry.eventId)
+      if (entryBlocksScope(entry, scopeId) && !matched.includes(entry.eventId)) {
+        matched.push(entry.eventId)
+      }
     }
     if (matched.length === 0) return Object.freeze({ allowed: true })
     const unresolved = matched.some((eventId) => this.entries.get(eventId)?.status === 'unresolved')
@@ -375,20 +378,28 @@ export class OwnerIntakeRetry {
       if (record.status === 'unresolved' && record.lastError === UNSUPPORTED_OWNER_TEXT_MESSAGE) {
         droppedLegacy = true
         this.forgetPayload(record.eventId)
+        if (this.entries.delete(record.eventId)) {
+          this.projections.resolvePoisonEvent(this.workspaceId, record.eventId)
+        }
         this.markSettled(record.eventId)
         continue
       }
-      if (this.entries.has(record.eventId)) continue
-      this.entries.set(record.eventId, {
-        eventId: record.eventId,
-        scopeId: record.scopeId,
-        status: record.status,
-        attempts: record.attempts,
-        nextAttemptAt: record.nextAttemptAt,
-        durable: true,
-        revision: 0,
-        ...(record.lastError === undefined ? {} : { lastError: record.lastError }),
-      })
+      const local = this.entries.get(record.eventId)
+      this.entries.set(
+        record.eventId,
+        local === undefined
+          ? {
+              eventId: record.eventId,
+              scopeId: record.scopeId,
+              status: record.status,
+              attempts: record.attempts,
+              nextAttemptAt: record.nextAttemptAt,
+              durable: true,
+              revision: 0,
+              ...(record.lastError === undefined ? {} : { lastError: record.lastError }),
+            }
+          : mergeLoadedDuplicate(local, record),
+      )
       this.projections.poisonEvent(this.workspaceId, record.eventId)
     }
     this.loaded = true
@@ -624,6 +635,43 @@ export class OwnerIntakeRetry {
       if (this.disposed) return
       void this.persist().catch(() => undefined)
     }, delay)
+  }
+}
+
+function entryBlocksScope(entry: Entry, scopeId: string): boolean {
+  return entry.scopeId === scopeId || entry.conflictScopes?.has(scopeId) === true
+}
+
+/** Durable disk state wins; an unresolved or cross-scope duplicate never downgrades it. */
+function mergeLoadedDuplicate(local: Entry, record: StoredOwnerIntakeRecord): Entry {
+  const conflictScopes = new Set(local.conflictScopes ?? [])
+  const scopeConflict = local.scopeId !== record.scopeId
+  if (scopeConflict) conflictScopes.add(local.scopeId)
+  let status: Entry['status'] =
+    record.status === 'unresolved' || local.status === 'unresolved' ? 'unresolved' : record.status
+  let lastError =
+    status === 'unresolved'
+      ? record.status === 'unresolved'
+        ? (record.lastError ?? local.lastError)
+        : (local.lastError ?? record.lastError)
+      : (record.lastError ?? local.lastError)
+  if (scopeConflict && status !== 'unresolved') {
+    status = 'unresolved'
+    lastError = 'owner-intake conflicting duplicate observation scope'
+  } else if (status === 'unresolved' && lastError === undefined && record.status !== 'unresolved') {
+    lastError = 'owner-intake unresolved'
+  }
+  const changed = status !== record.status || lastError !== record.lastError
+  return {
+    eventId: record.eventId,
+    scopeId: record.scopeId,
+    status,
+    attempts: Math.max(record.attempts, local.attempts),
+    nextAttemptAt: record.nextAttemptAt,
+    durable: !changed,
+    revision: changed ? 1 : 0,
+    ...(lastError === undefined ? {} : { lastError }),
+    ...(conflictScopes.size === 0 ? {} : { conflictScopes }),
   }
 }
 

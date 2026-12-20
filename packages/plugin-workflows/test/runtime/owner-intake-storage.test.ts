@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { buildSync } from 'esbuild'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  OwnerIntakeRetry,
   ownerIntakeWorkspaceKey,
   type StoredOwnerIntakeRecord,
 } from '../../src/host/runtime/owner-intake.ts'
@@ -13,6 +14,7 @@ import {
   OwnerIntakeFileStorage,
   ownerIntakeStateFile,
 } from '../../src/host/runtime/owner-intake-storage.ts'
+import { ProjectionStore } from '../../src/host/runtime/projections.ts'
 
 const fsFaults = vi.hoisted(() => ({
   beforeOwnerRead: undefined as ((path: string) => Promise<void> | void) | undefined,
@@ -303,6 +305,34 @@ describe('OwnerIntakeFileStorage', () => {
     await third.release()
   })
 
+  it('keeps durable payloads over locally remembered duplicates while preserving new local payloads', async () => {
+    const workspace = await tempDirectory()
+    const durable = storageFor(workspace)
+    durable.remember('evt-shared', payload('disk-shared'))
+    await durable.save([pendingRecord('evt-shared')])
+    await durable.release()
+
+    const next = storageFor(workspace)
+    next.remember('evt-shared', payload('local-duplicate'))
+    next.remember('evt-local-only', payload('local-only'))
+    const records = await next.load()
+    expect(records.map((record) => record.eventId)).toEqual(['evt-shared'])
+    expect(next.payloadOf('evt-shared')).toEqual(payload('disk-shared'))
+    expect(next.payloadOf('evt-local-only')).toEqual(payload('local-only'))
+    await next.save([...records, pendingRecord('evt-local-only')])
+    await next.release()
+
+    const verify = storageFor(workspace)
+    const reloaded = await verify.load()
+    expect(reloaded.map((record) => record.eventId).sort()).toEqual([
+      'evt-local-only',
+      'evt-shared',
+    ])
+    expect(verify.payloadOf('evt-shared')).toEqual(payload('disk-shared'))
+    expect(verify.payloadOf('evt-local-only')).toEqual(payload('local-only'))
+    await verify.release()
+  })
+
   it('supports legacy owner.json markers without evicting a live PID and reclaims dead markers cleanly', async () => {
     const workspace = await tempDirectory()
     const file = ownerIntakeStateFile(workspace)
@@ -418,15 +448,21 @@ if (mode === 'owner') {
   })
   setInterval(() => {}, 1000)
 } else {
-  const intake = new OwnerIntakeRetry({
+  let intake
+  intake = new OwnerIntakeRetry({
     workspaceId,
     projections: new ProjectionStore(),
     storage,
     baseDelayMs: 20,
     maxDelayMs: 40,
     random: () => 0,
-    apply: async (observation) => {
-      await send({ type: 'applied', eventId: observation.eventId })
+    apply: (observation) => {
+      const eventId = observation.eventId
+      const timer = setInterval(() => {
+        if (intake.inspect(eventId) !== undefined) return
+        clearInterval(timer)
+        void send({ type: 'applied', eventId })
+      }, 5)
       return { status: 'applied' }
     },
   })
@@ -593,15 +629,21 @@ if (mode === 'legacy-owner') {
   } catch (error) {
     await send({ type: 'probe', blocked: true, retryable: error?.retryable === true, name: error?.name, message: error instanceof Error ? error.message : String(error) })
   }
-  const intake = new OwnerIntakeRetry({
+  let intake
+  intake = new OwnerIntakeRetry({
     workspaceId,
     projections: new ProjectionStore(),
     storage,
     baseDelayMs: 20,
     maxDelayMs: 40,
     random: () => 0,
-    apply: async (observation) => {
-      await send({ type: 'applied', eventId: observation.eventId })
+    apply: (observation) => {
+      const eventId = observation.eventId
+      const timer = setInterval(() => {
+        if (intake.inspect(eventId) !== undefined) return
+        clearInterval(timer)
+        void send({ type: 'applied', eventId })
+      }, 5)
       return { status: 'applied' }
     },
   })
@@ -870,4 +912,160 @@ process.exit(0)
     expect(await readFile(file, 'utf8')).toBe(corrupted)
     expect(await absent(`${file}.owner`)).toBe(true)
   }, 50_000)
+
+  it('keeps a saved unresolved record over a conflicting local duplicate across ownership change and restart', async () => {
+    const workspace = await tempDirectory()
+    const file = ownerIntakeStateFile(workspace)
+    const bundle = await buildBundle(`
+import { OwnerIntakeFileStorage } from '../../src/host/runtime/owner-intake-storage.ts'
+import { OwnerIntakeRetry } from '../../src/host/runtime/owner-intake.ts'
+import { ProjectionStore } from '../../src/host/runtime/projections.ts'
+const [mode, file, workspaceId, keyHex] = process.argv.slice(2)
+const send = (message) => process.send === undefined ? undefined : new Promise((resolve) => process.send(message, () => resolve(undefined)))
+const storage = new OwnerIntakeFileStorage({ workspaceId, file, key: () => Buffer.from(keyHex ?? '', 'hex') })
+if (mode === 'owner') {
+  await storage.load()
+  storage.remember('evt-dup', { eventId: 'evt-dup', nested: { label: 'disk-payload' } })
+  await storage.save([{ eventId: 'evt-dup', scopeId: 'scope-disk', status: 'unresolved', attempts: 2, nextAttemptAt: 0, lastError: 'invalid owner evidence: repository mismatch' }])
+  await send({ type: 'ready', pid: process.pid })
+  process.on('message', async (message) => {
+    if (message?.type === 'release') {
+      await storage.release()
+      await send({ type: 'released' })
+      process.exit(0)
+    }
+  })
+  setInterval(() => {}, 1000)
+} else {
+  const applied = []
+  const intake = new OwnerIntakeRetry({
+    workspaceId,
+    projections: new ProjectionStore(),
+    storage,
+    baseDelayMs: 20,
+    maxDelayMs: 40,
+    random: () => 0,
+    apply: async (observation) => {
+      applied.push(observation.eventId)
+      await send({ type: 'applied', eventId: observation.eventId })
+      return { status: 'applied' }
+    },
+  })
+  void intake.start()
+  storage.remember('evt-dup', { eventId: 'evt-dup', nested: { label: 'local-duplicate-payload' } })
+  const dupResult = await intake.submit({ eventId: 'evt-dup', scopeId: 'scope-local' })
+  storage.remember('evt-other', { eventId: 'evt-other', nested: { label: 'other-payload' } })
+  const otherResult = await intake.submit({ eventId: 'evt-other', scopeId: 'scope-other' })
+  await send({ type: 'submitted', dupResult, otherResult })
+  const poll = setInterval(async () => {
+    const dup = intake.inspect('evt-dup')
+    if (dup?.durable !== true || dup.scopeId !== 'scope-disk' || intake.inspect('evt-other') !== undefined) return
+    clearInterval(poll)
+    await send({
+      type: 'merged',
+      dup,
+      diskGate: intake.checkProtected('scope-disk'),
+      localGate: intake.checkProtected('scope-local'),
+      otherGate: intake.checkProtected('scope-other'),
+      applied: [...applied],
+    })
+  }, 10)
+  process.on('message', async (message) => {
+    if (message?.type === 'finish') {
+      clearInterval(poll)
+      await intake.dispose()
+      await storage.release()
+      await send({ type: 'released' })
+      process.exit(0)
+    }
+  })
+}
+`)
+    const args = [file, ownerIntakeWorkspaceKey(workspace), KEY_HEX]
+    const owner = spawnChild(bundle, ['owner', ...args])
+    await owner.waitFor('ready')
+    const contender = spawnChild(bundle, ['contender', ...args])
+    const submitted = await contender.waitFor('submitted')
+    expect(submitted.dupResult).toEqual({
+      ok: true,
+      duplicate: false,
+      status: 'pending',
+      durable: false,
+    })
+    expect(submitted.otherResult).toEqual({
+      ok: true,
+      duplicate: false,
+      status: 'pending',
+      durable: false,
+    })
+    owner.send({ type: 'release' })
+    await owner.waitFor('released')
+    await owner.waitExit()
+    const merged = await contender.waitFor('merged', 30_000)
+    expect(merged.dup).toEqual({
+      eventId: 'evt-dup',
+      scopeId: 'scope-disk',
+      status: 'unresolved',
+      attempts: 2,
+      nextAttemptAt: 0,
+      durable: true,
+      lastError: 'invalid owner evidence: repository mismatch',
+    })
+    const blocked = {
+      allowed: false,
+      reason: 'owner_intake_unresolved',
+      eventIds: ['evt-dup'],
+      retryable: false,
+    }
+    expect(merged.diskGate).toEqual(blocked)
+    expect(merged.localGate).toEqual(blocked)
+    expect(merged.otherGate).toEqual({ allowed: true })
+    expect(merged.applied).toEqual(['evt-other'])
+    contender.send({ type: 'finish' })
+    await contender.waitFor('released')
+    await contender.waitExit()
+
+    const restartedStorage = storageFor(workspace)
+    const restarted = new OwnerIntakeRetry({
+      workspaceId: ownerIntakeWorkspaceKey(workspace),
+      projections: new ProjectionStore(),
+      storage: restartedStorage,
+      apply: () => ({ status: 'applied' }),
+    })
+    await restarted.start()
+    expect(restarted.inspect('evt-dup')).toEqual({
+      eventId: 'evt-dup',
+      scopeId: 'scope-disk',
+      status: 'unresolved',
+      attempts: 2,
+      nextAttemptAt: 0,
+      durable: true,
+      lastError: 'invalid owner evidence: repository mismatch',
+    })
+    expect(restarted.checkProtected('scope-disk')).toEqual(blocked)
+    expect(restartedStorage.payloadOf('evt-dup')).toEqual({
+      eventId: 'evt-dup',
+      nested: { label: 'disk-payload' },
+    })
+    expect(restartedStorage.payloadOf('evt-other')).toBeUndefined()
+    await restarted.dispose()
+
+    const verify = storageFor(workspace)
+    expect(await verify.load()).toEqual([
+      {
+        eventId: 'evt-dup',
+        scopeId: 'scope-disk',
+        status: 'unresolved',
+        attempts: 2,
+        nextAttemptAt: 0,
+        lastError: 'invalid owner evidence: repository mismatch',
+      },
+    ])
+    expect(verify.payloadOf('evt-dup')).toEqual({
+      eventId: 'evt-dup',
+      nested: { label: 'disk-payload' },
+    })
+    await verify.release()
+    expect(await absent(`${file}.owner`)).toBe(true)
+  }, 60_000)
 })
