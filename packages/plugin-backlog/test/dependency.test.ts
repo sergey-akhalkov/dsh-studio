@@ -6,7 +6,7 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import type { CommandRunner } from '../src/host/command.ts'
-import { parseBacklogConfig } from '../src/host/config.ts'
+import { CONFIG_RELATIVE_PATH, readBacklogConfig } from '../src/host/config.ts'
 import {
   buildDependencyTool,
   type CheckedRow,
@@ -411,6 +411,7 @@ interface Harness {
   readonly ghEnvs: (NodeJS.ProcessEnv | undefined)[]
   readonly gitEnvs: (NodeJS.ProcessEnv | undefined)[]
   readonly checkCalls: unknown[]
+  readonly tokenCalls: string[]
   readonly setHead: (sha: string) => void
 }
 
@@ -445,6 +446,7 @@ function harness(root: string, options: HarnessOptions): Harness {
   const ghEnvs: (NodeJS.ProcessEnv | undefined)[] = []
   const gitEnvs: (NodeJS.ProcessEnv | undefined)[] = []
   const checkCalls: unknown[] = []
+  const tokenCalls: string[] = []
   const heads = options.heads ?? [SHA]
   let headIndex = 0
   let currentBranch = options.branch ?? 'main'
@@ -655,8 +657,11 @@ function harness(root: string, options: HarnessOptions): Harness {
     git,
     gh,
     run,
-    token: async () => 'app-token',
-    readConfig: (configRoot) => parseBacklogConfig(undefined, configRoot),
+    token: async (root) => {
+      tokenCalls.push(root)
+      return 'app-token'
+    },
+    readConfig: (configRoot) => readBacklogConfig(configRoot),
     check(input) {
       checkCalls.push(input)
       return Promise.resolve({
@@ -675,6 +680,7 @@ function harness(root: string, options: HarnessOptions): Harness {
     ghEnvs,
     gitEnvs,
     checkCalls,
+    tokenCalls,
     setHead: (sha: string) => {
       overrideHead = sha
     },
@@ -1158,6 +1164,7 @@ describe('dependency write boundary', () => {
       expect(opened).toMatchObject({ ok: false, reason: 'binding' })
 
       expect(harnessed.checkCalls).toHaveLength(0)
+      expect(harnessed.tokenCalls).toHaveLength(0)
       expect(existsSync(dependencyReportFile(root))).toBe(false)
       expect(await readLease(root, JOB, () => NOW)).toBeUndefined()
       expect(changedFiles(before, await snapshot(root))).toEqual([])
@@ -1197,6 +1204,11 @@ describe('dependency run ownership', () => {
       active: true,
       lease: { runId: 'run-1' },
     })
+
+    const competingOpen = await call(tool, { action: 'open', runId: 'run-2' })
+    expect(competingOpen).toMatchObject({ ok: false, reason: 'lease' })
+    expect(String(competingOpen.remedy)).toMatch(/held by run "run-1"/u)
+    expect(harnessed.ghCalls).toHaveLength(0)
 
     expect(await call(tool, { action: 'open', runId: 'run-1' })).toMatchObject({
       ok: true,
@@ -1240,6 +1252,10 @@ describe('dependency run ownership', () => {
       ok: true,
       sha: SHA,
     })
+    const leases = (await journalEntries(root))
+      .filter((entry) => entry.kind === 'lease' && entry.runId === 'run-1')
+      .map((entry) => entry.phase)
+    expect(leases.indexOf('expired')).toBeLessThan(leases.indexOf('consumed'))
     const batches = (await journalEntries(root)).filter((entry) => entry.kind === 'batch')
     expect(batches).toMatchObject([
       { key: `run-1/${SHA}`, phase: 'confirmed', runId: 'run-1' },
@@ -1694,11 +1710,18 @@ describe('dependency publication guards', () => {
     expect(harnessed.ghCalls).toHaveLength(0)
   })
 
-  it('refuses an already-open dependency pull request', async () => {
+  it('refuses an already-open dependency pull request after the configured label changes', async () => {
     const testCase = ROW_CASES[0] as RowCase
     const root = await tempRoot()
     const rows: FixtureRow[] = [{ id: testCase.id, shape: 'release', pinned: testCase.current }]
     await writeCheckout(root, { fixtures: testCase.fixtures, rows })
+    await mkdir(dirname(join(root, CONFIG_RELATIVE_PATH)), { recursive: true })
+    await writeFile(
+      join(root, CONFIG_RELATIVE_PATH),
+      JSON.stringify({ labels: { dependencies: 'renamed-dependencies' } }),
+      'utf8',
+    )
+    expect(readBacklogConfig(root).labels.dependencies).toBe('renamed-dependencies')
     const harnessed = harness(root, {
       rows: [
         {
@@ -2357,6 +2380,82 @@ describe('dependency re-check state', () => {
     expect(stale).toMatchObject({ ok: false, reason: 'edit' })
     expect(String(stale.remedy)).toMatch(/no longer carries/u)
     expect(harnessed.calls).toHaveLength(6)
+  })
+
+  it('carries machine and owner actions across a re-check and clears them on pin drift', async () => {
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: { 'install.ps1': "$ToolVersion = '1.1.0'\n$ApiVersion = '1.1.0'\n" },
+      rows: [
+        { id: 'hindsight-embed', shape: 'release', pinned: '1.1.0' },
+        { id: 'uv', shape: 'presence', pinned: null },
+      ],
+    })
+    const rows: CheckedRow[] = [
+      {
+        id: 'hindsight-embed',
+        state: 'update',
+        current: '1.1.0',
+        target: '1.2.0',
+        latest: '1.2.0',
+        detail: 'Update.',
+        releaseAvailable: true,
+      },
+      {
+        id: 'uv',
+        state: 'update',
+        current: '0.1.0',
+        target: '0.2.0',
+        latest: '0.2.0',
+        detail: 'Update.',
+        releaseAvailable: true,
+      },
+    ]
+    const harnessed = harness(root, { rows })
+    const tool = buildDependencyTool(harnessed.seams)
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [
+          assessment('hindsight-embed', '1.1.0', '1.2.0'),
+          assessment('uv', '0.1.0', '0.2.0'),
+        ],
+      }),
+    ).toMatchObject({
+      ok: true,
+      applied: [{ row: 'hindsight-embed' }, { row: 'uv' }],
+    })
+    const prepared = await reportOf(root)
+    expect(prepared.machineActions).toMatchObject([
+      { row: 'uv', command: 'uv self update', exitCode: 0 },
+    ])
+    expect(prepared.ownerActions).toMatchObject([{ row: 'hindsight-embed' }])
+    expect(prepared.gates.length).toBeGreaterThan(0)
+
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    const carried = await reportOf(root)
+    expect(carried.procedures.map((procedure) => procedure.row).sort()).toEqual([
+      'hindsight-embed',
+      'uv',
+    ])
+    expect(carried.assessments).toHaveLength(2)
+    expect(carried.gates).toEqual(prepared.gates)
+    expect(carried.machineActions).toEqual(prepared.machineActions)
+    expect(carried.ownerActions).toEqual(prepared.ownerActions)
+
+    // Editing a prepared pin without moving HEAD invalidates the evidence and
+    // the actions recorded for the revision it verified.
+    const install = await readFile(join(root, 'install.ps1'), 'utf8')
+    await writeFile(join(root, 'install.ps1'), install.replace('1.2.0', '9.9.9'), 'utf8')
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    const drifted = await reportOf(root)
+    expect(drifted.procedures.map((procedure) => procedure.row)).toEqual(['uv'])
+    expect(drifted.assessments.map((record) => record.row)).toEqual(['uv'])
+    expect(drifted.gates).toEqual([])
+    expect(drifted.machineActions).toEqual([])
+    expect(drifted.ownerActions).toEqual([])
   })
 })
 
