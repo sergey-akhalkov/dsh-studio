@@ -20,12 +20,23 @@ export interface HostSessionLike {
         readonly id?: unknown;
     }[];
 }
+/** The accessible pending inbox queues of a live Agent. */
+export interface HostInboxLike {
+    readonly nextStep?: readonly {
+        readonly id?: unknown;
+    }[];
+    readonly nextTurn?: readonly {
+        readonly id?: unknown;
+    }[];
+}
 /** The Agent members the coordinator drives. */
 export interface HostAgentLike {
     readonly session: HostSessionLike;
     readonly status: 'idle' | 'running';
     /** The Agent's own scope, when the Host exposes it to a resumed Session. */
     readonly ctx?: CoordinatorScope;
+    /** Pending input accepted into the Agent but not yet in its Session log. */
+    readonly inbox?: HostInboxLike;
     followup(message: UserMessage): unknown;
     inject(message: UserMessage): unknown;
 }

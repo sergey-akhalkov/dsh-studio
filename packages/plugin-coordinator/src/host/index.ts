@@ -199,7 +199,7 @@ export function coordinatorToolDefinition(coordinator: Coordinator): Coordinator
   return {
     name: COORDINATOR_TOOL,
     description:
-      'Workspace coordination. `escalate` asks the workspace coordinator to settle a coordination question with the other live roots in this workspace: pass the question and an optional resource name, and continue working; the outcome arrives later as a coordination notice. `decide` is the coordinator publishing one recorded outcome for an open topic: pass the topicId, an optional holder for a disputed resource, and a short outcome. Decisions are advisory except the lease table and never authorize a destructive action.',
+      'Workspace coordination. `escalate` asks the workspace coordinator to settle a coordination question with the other running roots in the same workspace and Host; only those roots qualify as peers, and coordinator managers are excluded. Escalation returns `no peers` when no other running root qualifies. Pass the question and an optional resource name, and continue working; the outcome arrives later as a coordination notice. `decide` is the coordinator publishing one recorded outcome for an open topic: pass the topicId, an optional holder for a disputed resource, and a short outcome. Decisions are advisory except the lease table and never authorize a destructive action.',
     parameters: {
       type: 'object',
       properties: {

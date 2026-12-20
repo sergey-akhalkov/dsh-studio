@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest'
+import { boardDomainName } from '../src/host/board.ts'
+import { deliveryNoticeId } from '../src/host/notices.ts'
 import type { Harness } from './host-harness.ts'
-import { createHarness, FakeAgent, START, WORKSPACE } from './host-harness.ts'
+import {
+  createHarness,
+  FakeAgent,
+  FakeStorageDomain,
+  OTHER_WORKSPACE,
+  START,
+  WORKSPACE,
+} from './host-harness.ts'
 
 /**
  * The close races and recovery: one topic closes once under the workspace lock,
@@ -31,7 +40,41 @@ interface Opened {
 async function openParserTopic(): Promise<Opened> {
   const harness = await createHarness()
   const a = harness.root('root-a')
-  harness.root('root-b')
+  harness.root('root-b', { status: 'running' })
+  const outcome = await harness.escalate(a, 'Who builds the parser?', 'parser')
+  if (outcome.coordinator === undefined || outcome.topicId === undefined) {
+    throw new Error('the escalation did not open a topic')
+  }
+  const manager = harness.agents.get(outcome.coordinator)
+  if (manager === undefined) throw new Error('the coordinator agent is not live')
+  return { harness, manager, topicId: outcome.topicId }
+}
+
+interface DecisionTopic extends Opened {
+  readonly a: FakeAgent
+  readonly b: FakeAgent
+}
+
+/** Open one topic and consume the peer's transient opening notice. */
+async function openDecisionTopic(options: {
+  readonly asker: 'idle' | 'running'
+  readonly peerAtDecision: 'idle' | 'running'
+}): Promise<DecisionTopic> {
+  const harness = await createHarness()
+  const a = harness.root('root-a', { status: options.asker })
+  const b = harness.root('root-b', { status: 'running' })
+  const opened = await openDecisionTopicOn(harness, a, b)
+  b.drainInbox()
+  b.injections.length = 0
+  b.followups.length = 0
+  a.injections.length = 0
+  a.followups.length = 0
+  b.status = options.peerAtDecision
+  return { ...opened, a, b }
+}
+
+async function openDecisionTopicOn(harness: Harness, a: FakeAgent, b: FakeAgent): Promise<Opened> {
+  void b
   const outcome = await harness.escalate(a, 'Who builds the parser?', 'parser')
   if (outcome.coordinator === undefined || outcome.topicId === undefined) {
     throw new Error('the escalation did not open a topic')
@@ -74,8 +117,8 @@ describe('serialized topic close', () => {
 
   it('keeps both claims from two concurrent first escalations, after reopening the board', async () => {
     const harness = await createHarness()
-    const a = harness.root('root-a')
-    const b = harness.root('root-b')
+    const a = harness.root('root-a', { status: 'running' })
+    const b = harness.root('root-b', { status: 'running' })
     const [first, second] = await Promise.all([
       harness.escalate(a, 'Who builds the parser?', 'parser'),
       harness.escalate(b, 'Who reviews the parser?', 'parser'),
@@ -210,8 +253,8 @@ describe('recoverable close', () => {
 
   it('does not let an older recovered decision take a newer holder lease', async () => {
     const harness = await createHarness()
-    const a = harness.root('root-a')
-    const b = harness.root('root-b')
+    const a = harness.root('root-a', { status: 'running' })
+    const b = harness.root('root-b', { status: 'running' })
     const first = await harness.escalate(a, 'Who builds the parser?', 'parser')
     const second = await harness.escalate(b, 'Who reviews the parser?', 'parser')
     const manager = harness.agents.get(first.coordinator ?? '')
@@ -261,7 +304,7 @@ describe('recoverable escalation publication', () => {
   it('leaves no claim or generation change when the escalation record cannot be written', async () => {
     const harness = await createHarness()
     const a = harness.root('root-a')
-    harness.root('root-b')
+    harness.root('root-b', { status: 'running' })
     harness.storage.failPutOnce('topics')
     await expect(harness.escalate(a, 'Who builds the parser?', 'parser')).rejects.toThrow(
       'interrupted',
@@ -282,7 +325,7 @@ describe('recoverable escalation publication', () => {
     ] as const) {
       const harness = await createHarness()
       const a = harness.root('root-a')
-      harness.root('root-b')
+      harness.root('root-b', { status: 'running' })
       harness.storage.failPutOnce(table, occurrence)
       await expect(harness.escalate(a, 'Who builds the parser?', 'parser')).rejects.toThrow(
         'interrupted',
@@ -362,7 +405,9 @@ describe('durable outcome delivery', () => {
     const a = harness.agents.get('root-a')
     const b = harness.agents.get('root-b')
     if (a === undefined || b === undefined) throw new Error('the participants are not live')
+    b.drainInbox()
     a.followups.length = 0
+    b.injections.length = 0
     b.followups.length = 0
 
     // The two pending markers are written before the sends; the first send's
@@ -376,7 +421,7 @@ describe('durable outcome delivery', () => {
     expect(harness.board.delivery(topicId, 'root-a')?.deliveredAt).toBeUndefined()
     expect(harness.board.delivery(topicId, 'root-b')?.deliveredAt).toBeDefined()
 
-    // The retry finds the stable notice identity in the Session log and only
+    // The retry finds the stable notice identity in the inbox queue and only
     // completes the marker, never sending the same outcome twice.
     await harness.coordinator.evaluate()
     expect(a.notices()).toHaveLength(1)
@@ -412,4 +457,360 @@ describe('durable outcome delivery', () => {
     await harness.coordinator.evaluate()
     expect(a.notices()).toHaveLength(1)
   })
+
+  it('keeps an idle peer outcome pending across evaluations and adoption, then injects once on resumption', async () => {
+    const { harness, manager, topicId, a, b } = await openDecisionTopic({
+      asker: 'idle',
+      peerAtDecision: 'idle',
+    })
+    const decided = await harness.decide(manager, topicId, {
+      holder: 'root-a',
+      outcome: 'root-a builds the parser',
+    })
+    expect(decided.settled).toBe(true)
+    // The idle asker is woken for its requested outcome.
+    expect(a.followups).toHaveLength(1)
+    expect(a.injections).toHaveLength(0)
+    expect(textOf(a.followups[0])).toContain('root-a builds the parser')
+    // The idle non-asker stays pending with no send or deliveredAt.
+    expect(b.notices()).toHaveLength(0)
+    expect(harness.board.delivery(topicId, 'root-b')?.deliveredAt).toBeUndefined()
+    await harness.coordinator.evaluate()
+    await harness.coordinator.evaluate()
+    await harness.coordinator.adopt(b)
+    expect(b.notices()).toHaveLength(0)
+    expect(harness.board.delivery(topicId, 'root-b')?.deliveredAt).toBeUndefined()
+
+    b.status = 'running'
+    await harness.coordinator.evaluate()
+    expect(b.injections).toHaveLength(1)
+    expect(b.followups).toHaveLength(0)
+    expect(b.injections[0]?.id).toBe(deliveryNoticeId(topicId, 'root-b'))
+    expect(textOf(b.injections[0])).toContain('root-a builds the parser')
+    expect(harness.board.delivery(topicId, 'root-b')?.deliveredAt).toBeDefined()
+    await harness.coordinator.evaluate()
+    await harness.coordinator.adopt(b)
+    expect(b.notices()).toHaveLength(1)
+  })
+
+  it('keeps a rejected injected outcome pending and retryable without a wake', async () => {
+    const { harness, manager, topicId, b } = await openDecisionTopic({
+      asker: 'running',
+      peerAtDecision: 'running',
+    })
+    b.injectFailure = 'the queue rejected the context'
+    const decided = await harness.decide(manager, topicId, {
+      holder: 'root-a',
+      outcome: 'root-a builds the parser',
+    })
+    expect(decided.settled).toBe(true)
+    expect(b.injections).toHaveLength(0)
+    expect(b.followups).toHaveLength(0)
+    expect(harness.board.delivery(topicId, 'root-b')?.deliveredAt).toBeUndefined()
+    b.injectFailure = undefined
+    await harness.coordinator.evaluate()
+    expect(b.injections).toHaveLength(1)
+    expect(b.followups).toHaveLength(0)
+    expect(b.injections[0]?.id).toBe(deliveryNoticeId(topicId, 'root-b'))
+    expect(harness.board.delivery(topicId, 'root-b')?.deliveredAt).toBeDefined()
+  })
+
+  for (const retry of ['evaluate', 'adopt'] as const) {
+    it(`repairs a missing marker from the nextStep queue via ${retry} without resending`, async () => {
+      const { harness, manager, topicId, b } = await openDecisionTopic({
+        asker: 'running',
+        peerAtDecision: 'running',
+      })
+      harness.storage.failPutOnce('deliveries', 4)
+      const decided = await harness.decide(manager, topicId, {
+        holder: 'root-a',
+        outcome: 'root-a builds the parser',
+      })
+      expect(decided.settled).toBe(true)
+      const noticeId = deliveryNoticeId(topicId, 'root-b')
+      expect(harness.board.delivery(topicId, 'root-b')?.deliveredAt).toBeUndefined()
+      expect(b.inbox.nextStep.map((message) => message.id)).toEqual([noticeId])
+      expect(b.session.deriveMessages().map((message) => message.id)).not.toContain(noticeId)
+      expect(b.injections).toHaveLength(1)
+      expect(b.followups).toHaveLength(0)
+      expect(harness.board.delivery(topicId, 'root-a')?.deliveredAt).toBeDefined()
+
+      harness.clock.advance(60_000)
+      if (retry === 'evaluate') await harness.coordinator.evaluate()
+      else await harness.coordinator.adopt(b)
+      expect(harness.board.delivery(topicId, 'root-b')?.deliveredAt).toBeDefined()
+      expect(b.injections).toHaveLength(1)
+      expect(b.followups).toHaveLength(0)
+      expect(b.inbox.nextStep.filter((message) => message.id === noticeId)).toHaveLength(1)
+      await harness.coordinator.evaluate()
+      await harness.coordinator.adopt(b)
+      expect(b.injections).toHaveLength(1)
+      expect(b.inbox.nextStep).toHaveLength(1)
+    })
+
+    it(`repairs a missing marker from the nextTurn queue via ${retry} without resending`, async () => {
+      const { harness, manager, topicId, a } = await openDecisionTopic({
+        asker: 'idle',
+        peerAtDecision: 'running',
+      })
+      harness.storage.failPutOnce('deliveries', 3)
+      const decided = await harness.decide(manager, topicId, {
+        holder: 'root-a',
+        outcome: 'root-a builds the parser',
+      })
+      expect(decided.settled).toBe(true)
+      const noticeId = deliveryNoticeId(topicId, 'root-a')
+      expect(harness.board.delivery(topicId, 'root-a')?.deliveredAt).toBeUndefined()
+      expect(a.inbox.nextTurn.map((message) => message.id)).toEqual([noticeId])
+      expect(a.session.deriveMessages().map((message) => message.id)).not.toContain(noticeId)
+      expect(a.followups).toHaveLength(1)
+      expect(a.injections).toHaveLength(0)
+
+      harness.clock.advance(60_000)
+      if (retry === 'evaluate') await harness.coordinator.evaluate()
+      else await harness.coordinator.adopt(a)
+      expect(harness.board.delivery(topicId, 'root-a')?.deliveredAt).toBeDefined()
+      expect(a.followups).toHaveLength(1)
+      expect(a.injections).toHaveLength(0)
+      expect(a.inbox.nextTurn.filter((message) => message.id === noticeId)).toHaveLength(1)
+      await harness.coordinator.evaluate()
+      await harness.coordinator.adopt(a)
+      expect(a.followups).toHaveLength(1)
+      expect(a.inbox.nextTurn).toHaveLength(1)
+    })
+  }
+
+  it('repairs a missing marker from Session history after the queue drains', async () => {
+    const { harness, manager, topicId, b } = await openDecisionTopic({
+      asker: 'running',
+      peerAtDecision: 'running',
+    })
+    harness.storage.failPutOnce('deliveries', 4)
+    await harness.decide(manager, topicId, {
+      holder: 'root-a',
+      outcome: 'root-a builds the parser',
+    })
+    const noticeId = deliveryNoticeId(topicId, 'root-b')
+    expect(b.inbox.nextStep.map((message) => message.id)).toEqual([noticeId])
+    b.drainInbox()
+    expect(b.inbox.nextStep).toHaveLength(0)
+    expect(b.session.deriveMessages().map((message) => message.id)).toContain(noticeId)
+    await harness.coordinator.evaluate()
+    expect(harness.board.delivery(topicId, 'root-b')?.deliveredAt).toBeDefined()
+    expect(b.injections).toHaveLength(1)
+    expect(b.followups).toHaveLength(0)
+    expect(b.session.deriveMessages().filter((message) => message.id === noticeId)).toHaveLength(1)
+    await harness.coordinator.adopt(b)
+    expect(b.injections).toHaveLength(1)
+  })
+
+  it('keeps a persisted historical topic pending for an idle peer across restart', async () => {
+    const storage = new FakeStorageDomain()
+    const topicId = 'topic-legacy'
+    const outcome = 'root-a builds the legacy parser'
+    storage.seed(boardDomainName('test-host'), {
+      owner: 'test-host',
+      managers: [
+        {
+          sessionId: 'coordinator-old',
+          workspace: WORKSPACE,
+          number: 1,
+          status: 'current',
+          roots: ['root-a', 'root-b'],
+          generation: 1,
+          openedAt: START,
+          lastActivityAt: START,
+          failures: 0,
+          rotationPending: false,
+        },
+      ],
+      topics: [
+        {
+          id: topicId,
+          workspace: WORKSPACE,
+          asker: 'root-a',
+          question: 'Who builds the legacy parser?',
+          participants: ['root-a', 'root-b'],
+          openedAt: START,
+          status: 'closed',
+          reason: 'decision',
+          outcome,
+          holder: 'root-a',
+          decidedBy: 'coordinator-old',
+          closedAt: START,
+        },
+      ],
+      decisions: [
+        {
+          id: 'decision-legacy',
+          topicId,
+          workspace: WORKSPACE,
+          decidedBy: 'coordinator',
+          reason: 'decision',
+          coordinator: 'coordinator-old',
+          holder: 'root-a',
+          outcome,
+          at: START,
+        },
+      ],
+      deliveries: [
+        { topicId, sessionId: 'root-a', workspace: WORKSPACE, at: START },
+        { topicId, sessionId: 'root-b', workspace: WORKSPACE, at: START },
+      ],
+    })
+    const harness = await createHarness({ storage })
+    const a = harness.root('root-a')
+    const b = harness.root('root-b')
+    await harness.coordinator.adopt(a)
+    expect(a.followups).toHaveLength(1)
+    expect(textOf(a.followups[0])).toContain(outcome)
+    expect(harness.board.delivery(topicId, 'root-a')?.deliveredAt).toBeDefined()
+    await harness.coordinator.adopt(b)
+    await harness.coordinator.evaluate()
+    await harness.coordinator.adopt(b)
+    expect(b.notices()).toHaveLength(0)
+    expect(harness.board.delivery(topicId, 'root-b')?.deliveredAt).toBeUndefined()
+    expect(harness.board.topic(topicId)).toMatchObject({
+      participants: ['root-a', 'root-b'],
+      status: 'closed',
+      outcome,
+    })
+
+    const restarted = await harness.restart()
+    expect(restarted.board.topic(topicId)?.participants).toEqual(['root-a', 'root-b'])
+    expect(restarted.board.delivery(topicId, 'root-b')?.deliveredAt).toBeUndefined()
+    const resumed = restarted.root('root-b', { status: 'running' })
+    await restarted.coordinator.evaluate()
+    expect(resumed.injections).toHaveLength(1)
+    expect(resumed.injections[0]?.id).toBe(deliveryNoticeId(topicId, 'root-b'))
+    expect(textOf(resumed.injections[0])).toContain(outcome)
+    expect(restarted.board.delivery(topicId, 'root-b')?.deliveredAt).toBeDefined()
+    await restarted.coordinator.evaluate()
+    expect(resumed.injections).toHaveLength(1)
+  })
+
+  it('resolves the live recipient by Session ID under the delivery lock after agent replacement', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a', { status: 'running' })
+    const b = harness.root('root-b', { status: 'running' })
+    const first = await harness.escalate(a, 'First question', 'parser')
+    const second = await harness.escalate(a, 'Second question', 'build')
+    const manager = harness.agents.get(first.coordinator ?? '')
+    if (manager === undefined) throw new Error('the coordinator agent is not live')
+    b.drainInbox()
+    b.injections.length = 0
+    b.followups.length = 0
+    b.status = 'idle'
+
+    const topic1 = first.topicId ?? ''
+    const topic2 = second.topicId ?? ''
+    await harness.decide(manager, topic1, { outcome: 'first settled' })
+    await harness.decide(manager, topic2, { outcome: 'second settled' })
+    expect(harness.board.delivery(topic1, 'root-b')?.deliveredAt).toBeUndefined()
+    expect(harness.board.delivery(topic2, 'root-b')?.deliveredAt).toBeUndefined()
+
+    b.status = 'running'
+    const gate = harness.storage.pausePutOnce('deliveries')
+    const adoption = harness.coordinator.adopt(b)
+    await gate.reached
+    const replacement = new FakeAgent('root-b', 'idle')
+    harness.agents.add(replacement)
+    gate.release()
+    await adoption
+
+    expect(b.injections).toHaveLength(1)
+    expect(replacement.notices()).toHaveLength(0)
+    expect(harness.board.delivery(topic1, 'root-b')?.deliveredAt).toBeDefined()
+    expect(harness.board.delivery(topic2, 'root-b')?.deliveredAt).toBeUndefined()
+
+    replacement.status = 'running'
+    await harness.coordinator.evaluate()
+    expect(replacement.injections).toHaveLength(1)
+    expect(replacement.followups).toHaveLength(0)
+    expect(textOf(replacement.injections[0])).toContain('second settled')
+    expect(harness.board.delivery(topic2, 'root-b')?.deliveredAt).toBeDefined()
+    expect(b.injections).toHaveLength(1)
+  })
+
+  for (const mode of ['before-evaluate', 'during-publication'] as const) {
+    it(`repairs an interrupted prior publication before a moved manager closes its topics (${mode})`, async () => {
+      const harness = await createHarness()
+      const a = harness.root('root-a', { status: 'running' })
+      const b = harness.root('root-b', { status: 'running' })
+      harness.storage.failPutOnce('claims')
+      await expect(harness.escalate(a, 'Who builds the parser?', 'parser')).rejects.toThrow(
+        'interrupted',
+      )
+      const interrupted = harness.board
+        .topics(WORKSPACE)
+        .find((entry) => entry.question === 'Who builds the parser?')
+      if (interrupted === undefined) throw new Error('the interrupted topic was not recorded')
+      expect(interrupted.status).toBe('open')
+      expect(harness.board.claim(WORKSPACE, 'parser')).toBeUndefined()
+      expect(
+        harness.board.messagesFor(interrupted.id).filter((message) => message.kind === 'question'),
+      ).toHaveLength(0)
+      const managerId = harness.board.currentManager(WORKSPACE)?.sessionId ?? ''
+      expect(managerId).not.toBe('')
+
+      let second: Awaited<ReturnType<typeof harness.escalate>>
+      if (mode === 'before-evaluate') {
+        harness.workingDirectory.set(managerId, OTHER_WORKSPACE)
+        second = await harness.escalate(b, 'Who reviews the build?', 'build')
+      } else {
+        const gate = harness.storage.pausePutOnce('topics')
+        const pending = harness.escalate(b, 'Who reviews the build?', 'build')
+        await gate.reached
+        harness.workingDirectory.set(managerId, OTHER_WORKSPACE)
+        gate.release()
+        second = await pending
+      }
+      expect(second.kind).toBe('escalated')
+      expect(second.coordinator).not.toBe(managerId)
+      expect(harness.board.managerOf(managerId)?.status).toBe('retired')
+      expect(harness.board.topic(interrupted.id)).toMatchObject({
+        status: 'closed',
+        reason: 'unavailable',
+      })
+      expect(harness.board.claim(WORKSPACE, 'parser')?.claims.map((entry) => entry.root)).toEqual([
+        'root-a',
+      ])
+      expect(
+        harness.board.messagesFor(interrupted.id).filter((message) => message.kind === 'question'),
+      ).toHaveLength(1)
+      expect(harness.board.messagesFor(interrupted.id).map((message) => message.kind)).toEqual([
+        'question',
+        'outcome',
+      ])
+      expect(
+        harness.board.decisions().filter((entry) => entry.topicId === interrupted.id),
+      ).toHaveLength(1)
+
+      const restarted = await harness.restart(START + 1000)
+      expect(restarted.board.claim(WORKSPACE, 'parser')?.claims.map((entry) => entry.root)).toEqual(
+        ['root-a'],
+      )
+      expect(
+        restarted.board
+          .messagesFor(interrupted.id)
+          .filter((message) => message.kind === 'question'),
+      ).toHaveLength(1)
+      expect(restarted.board.topic(interrupted.id)).toMatchObject({
+        status: 'closed',
+        reason: 'unavailable',
+      })
+      await restarted.coordinator.evaluate()
+      expect(
+        restarted.board
+          .messagesFor(interrupted.id)
+          .filter((message) => message.kind === 'question'),
+      ).toHaveLength(1)
+      expect(
+        restarted.board.decisions().filter((entry) => entry.topicId === interrupted.id),
+      ).toHaveLength(1)
+      expect(restarted.board.claim(WORKSPACE, 'parser')?.claims.map((entry) => entry.root)).toEqual(
+        ['root-a'],
+      )
+    })
+  }
 })

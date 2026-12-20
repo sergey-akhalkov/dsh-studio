@@ -70,6 +70,11 @@ export class FakeAgent implements HostAgentLike {
   ctx?: FakeScope
   readonly followups: UserMessage[] = []
   readonly injections: UserMessage[] = []
+  /** Accepted input waiting for the next step or turn, before it enters Session history. */
+  readonly inbox = {
+    nextStep: [] as UserMessage[],
+    nextTurn: [] as UserMessage[],
+  }
   /** When set, every follow-up send rejects with this message. */
   followupFailure: string | undefined
   /** When set, every injected send rejects with this message. */
@@ -89,7 +94,7 @@ export class FakeAgent implements HostAgentLike {
       return Promise.reject(new Error(this.followupFailure))
     }
     this.followups.push(message)
-    this.session.append(message)
+    this.inbox.nextTurn.push(message)
   }
 
   inject(message: UserMessage): unknown {
@@ -97,7 +102,13 @@ export class FakeAgent implements HostAgentLike {
       return Promise.reject(new Error(this.injectFailure))
     }
     this.injections.push(message)
-    this.session.append(message)
+    this.inbox.nextStep.push(message)
+  }
+
+  /** Claim pending inbox input into the Session log, as the next step or turn does. */
+  drainInbox(): void {
+    for (const message of this.inbox.nextStep.splice(0)) this.session.append(message)
+    for (const message of this.inbox.nextTurn.splice(0)) this.session.append(message)
   }
 
   /** One user-authored chat message, as the stock chat delivers it to the next turn. */
@@ -168,6 +179,8 @@ export class FakeAgents {
   createFailure: string | undefined
   resumeFailure: string | undefined
   nextStatus: 'idle' | 'running' = 'idle'
+  /** Test seam that runs after a newly created Agent is registered. */
+  afterCreate: ((agent: FakeAgent) => void) | undefined
 
   add(agent: FakeAgent): FakeAgent {
     this.live.set(agent.session.id, agent)
@@ -203,6 +216,7 @@ export class FakeAgents {
     }
     this.live.set(options.sessionId, agent)
     this.created.push({ agent, setup, meta: options.meta, agentOptions: options.agentOptions })
+    this.afterCreate?.(agent)
     return { agent }
   }
 

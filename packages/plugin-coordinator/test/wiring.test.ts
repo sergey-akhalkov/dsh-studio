@@ -124,7 +124,7 @@ function textOf(message: { content: readonly unknown[] } | undefined): string {
 
 async function firstCoordinator(mounted: Mounted): Promise<FakeAgent> {
   const a = mounted.agents.add(new FakeAgent('root-a'))
-  mounted.agents.add(new FakeAgent('root-b'))
+  mounted.agents.add(new FakeAgent('root-b', 'running'))
   await mounted.tool?.execute(
     { action: 'escalate', question: 'Who builds?', resource: 'parser' },
     { agent: a, signal: new AbortController().signal },
@@ -234,24 +234,78 @@ describe('coordinator Host wiring', () => {
   it('keeps the question and settles it unavailable when no coordinator can be created', async () => {
     const mounted = await mount()
     const a = mounted.agents.add(new FakeAgent('root-a'))
-    mounted.agents.add(new FakeAgent('root-b'))
+    const b = mounted.agents.add(new FakeAgent('root-b', 'running'))
     mounted.agents.createFailure = 'the coordinator route is gone'
     const result = (await mounted.tool?.execute(
       { action: 'escalate', question: 'Who builds the parser?', resource: 'parser' },
       { agent: a, signal: new AbortController().signal },
     )) as { text: string } | undefined
+    expect(result).toBeDefined()
+    expect(Object.keys(result ?? {})).toEqual(['text'])
     expect(result?.text).toContain('unavailable')
+    expect(mounted.agents.created).toHaveLength(0)
     const topics = [...mounted.storage.units.values()].flatMap((unit) => [
       ...(unit.tables.get('topics')?.values() ?? []),
     ])
     expect(topics).toHaveLength(1)
     expect(topics[0]).toMatchObject({
       question: 'Who builds the parser?',
+      participants: ['root-a', 'root-b'],
       status: 'closed',
       reason: 'unavailable',
     })
-    expect(a.followups.length).toBeGreaterThan(0)
-    expect(textOf(a.followups.at(-1))).toContain('unavailable')
+    const topicId = (topics[0] as { id: string }).id
+    expect(result?.text).toContain(topicId)
+    expect(a.injections).toHaveLength(0)
+    expect(a.followups).toHaveLength(1)
+    expect(textOf(a.followups[0])).toContain('settled by fallback')
+    expect(textOf(a.followups[0])).toContain('unavailable')
+    expect(b.followups).toHaveLength(0)
+    expect(b.injections).toHaveLength(1)
+    expect(textOf(b.injections[0])).toContain('settled by fallback')
+    expect(textOf(b.injections[0])).toContain('unavailable')
+    expect(textOf(b.injections[0])).not.toContain('opened for')
+  })
+
+  it('keeps an idle peer fallback outcome pending without a wake or deliveredAt', async () => {
+    const mounted = await mount()
+    const a = mounted.agents.add(new FakeAgent('root-a'))
+    const b = mounted.agents.add(new FakeAgent('root-b', 'running'))
+    mounted.agents.createFailure = 'the coordinator route is gone'
+    const gate = mounted.storage.pausePutOnce('topics')
+    const pending = mounted.tool?.execute(
+      { action: 'escalate', question: 'Who builds the parser?', resource: 'parser' },
+      { agent: a, signal: new AbortController().signal },
+    ) as Promise<{ text: string }> | undefined
+    await gate.reached
+    b.status = 'idle'
+    gate.release()
+    const result = await pending
+    expect(result?.text).toContain('unavailable')
+    const topics = [...mounted.storage.units.values()].flatMap((unit) => [
+      ...(unit.tables.get('topics')?.values() ?? []),
+    ]) as Array<{ id: string; participants: string[]; status: string; reason?: string }>
+    expect(topics).toHaveLength(1)
+    expect(topics[0]).toMatchObject({
+      participants: ['root-a', 'root-b'],
+      status: 'closed',
+      reason: 'unavailable',
+    })
+    const topicId = topics[0]?.id ?? ''
+    expect(result?.text).toContain(topicId)
+    const deliveries = [...mounted.storage.units.values()].flatMap((unit) => [
+      ...(unit.tables.get('deliveries')?.values() ?? []),
+    ]) as Array<{ topicId: string; sessionId: string; deliveredAt?: number }>
+    const peerDelivery = deliveries.find(
+      (delivery) => delivery.topicId === topicId && delivery.sessionId === 'root-b',
+    )
+    expect(peerDelivery).toBeDefined()
+    expect(peerDelivery?.deliveredAt).toBeUndefined()
+    expect(b.injections).toHaveLength(0)
+    expect(b.followups).toHaveLength(0)
+    expect(b.notices()).toHaveLength(0)
+    expect(a.followups).toHaveLength(1)
+    expect(textOf(a.followups[0])).toContain('settled by fallback')
   })
 
   it('stays inert without the durable-board service', async () => {
