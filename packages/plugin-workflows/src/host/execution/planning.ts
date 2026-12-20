@@ -551,6 +551,7 @@ export interface AssessmentRunnerRequest {
   readonly delivery: 'caller'
   readonly readOnly: true
   readonly reviewAuthority: false
+  readonly delegation: 'none'
   readonly bounds: typeof ASSESSMENT_BOUNDS
   readonly model?: string
   readonly reasoningEffort?: string
@@ -598,6 +599,7 @@ export function buildAssessmentLaunch(request: AssessmentRequest): AssessmentRun
     delivery: 'caller',
     readOnly: true,
     reviewAuthority: false,
+    delegation: 'none',
     bounds: request.bounds,
     ...(effectiveModel === undefined ? {} : { model: effectiveModel }),
     ...(effectiveReasoningEffort === undefined
@@ -2751,9 +2753,9 @@ export interface CaptureAssessmentOutcome {
 }
 
 /**
- * Freeze all triggers recorded before this snapshot, plus a due quiet-interval
- * expiry. A distinct initiation moves the next quiet deadline one interval
- * forward, anchored to the due time for expiries so polling cannot push it back.
+ * Freeze every event-driven trigger recorded before this snapshot. The legacy
+ * quiet-interval timer never fires a periodic expiry; Session Execution Review
+ * owns the unified periodic schedule.
  */
 export function captureAssessmentInputs(
   schedule: AssessmentSchedule,
@@ -2763,17 +2765,7 @@ export function captureAssessmentInputs(
   if (schedule.terminal !== null || schedule.suspended !== null) {
     return { schedule, capture: null, triggers: [] }
   }
-  let next = schedule
-  let expiryDueAt: number | null = null
-  if (next.nextAssessmentAt !== null && now >= next.nextAssessmentAt) {
-    expiryDueAt = next.nextAssessmentAt
-    const expiryId = uniqueTriggerId(
-      next,
-      `${next.executionId}:progress_expiry:${String(next.expiryCount + 1)}`,
-    )
-    next = appendTrigger(next, 'progress_expiry', expiryDueAt, expiryId)
-    next = { ...next, expiryCount: next.expiryCount + 1 }
-  }
+  const next = schedule.nextAssessmentAt === null ? schedule : { ...schedule, nextAssessmentAt: null }
   if (next.pendingTriggerIds.length === 0) {
     return { schedule: next, capture: null, triggers: [] }
   }
@@ -2789,16 +2781,15 @@ export function captureAssessmentInputs(
     capturedAt: now,
     inputDigest: input.inputDigest,
   }
-  const anchor = expiryDueAt ?? now
-  next = {
+  const captured: AssessmentSchedule = {
     ...next,
     initiatedCount: next.initiatedCount + 1,
     lastInitiatedAt: now,
-    nextAssessmentAt: anchor + next.intervalSeconds * 1_000,
+    nextAssessmentAt: null,
     pendingTriggerIds: [],
     captured: [...next.captured, capture],
   }
-  return { schedule: next, capture, triggers }
+  return { schedule: captured, capture, triggers }
 }
 
 /** Clear captured trigger debt only when the assessment validated. */
@@ -3076,8 +3067,8 @@ export function evaluateAssessmentStatus(
     executionId: schedule.executionId,
     uncoveredTriggerIds,
     oldestUncoveredAt,
-    nextAssessmentAt: schedule.nextAssessmentAt,
-    nextReviewAt: schedule.nextAssessmentAt,
+    nextAssessmentAt: null,
+    nextReviewAt: null,
     overdue,
     suspension: null,
     initiatedCount: schedule.initiatedCount,
@@ -3102,10 +3093,7 @@ export function assessmentSummaryFields(
       (trigger) => !schedule.coveredTriggerIds.includes(trigger.triggerId),
     ),
     ...(schedule.lastInitiatedAt === null ? {} : { lastAssessmentAt: schedule.lastInitiatedAt }),
-    nextAssessmentAt:
-      status.state === 'disarmed' || status.state === 'suspended'
-        ? null
-        : schedule.nextAssessmentAt,
+    nextAssessmentAt: null,
     status,
   }
 }

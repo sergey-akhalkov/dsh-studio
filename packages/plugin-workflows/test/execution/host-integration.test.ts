@@ -271,6 +271,13 @@ interface HostExecutionService {
     attemptKey?: string,
   ): Promise<void>
   deliverLeadReturns(workspace: string): Promise<void>
+  observeSessionPrompt(input: Record<string, unknown>): Promise<{ ok: boolean }>
+  recordSessionActivity(input: Record<string, unknown>): Promise<void>
+  snapshotState(workspace: string): Promise<{
+    sessionReviews?: {
+      sessions: Record<string, { due?: boolean; activeMs?: number }>
+    }
+  }>
   projection(
     workspace: string,
     now?: number,
@@ -1355,36 +1362,29 @@ describe('continuous execution Host integration', () => {
       expect(intake.status).toBe('authorized')
       if (intake.status !== 'authorized') return
       const executionId = String(intake.executionId)
+      const beforeTimer = await signedState(workspace)
+      const assessmentsBefore = (
+        (beforeTimer.state.assessments as Record<string, unknown[]>)[executionId] ?? []
+      ).length
       await vi.advanceTimersByTimeAsync(5_500)
       await service.reconcileNow(workspace)
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        const envelope = await signedState(workspace)
-        const triggers =
-          (envelope.state.triggers as Record<string, Array<{ kind: string }>>)[executionId] ?? []
-        if (triggers.some((trigger) => trigger.kind === 'progress_expiry')) break
-        await new Promise((resolve) => setTimeout(resolve, 20))
-      }
       const before = await signedState(workspace)
       const stateBefore = before.state as {
         triggers: Record<string, Array<{ kind: string }>>
         assessments: Record<string, Array<{ uncovered: string[]; triggerIds: string[] }>>
         assessmentSchedules: Record<
           string,
-          { triggers: Array<{ kind: string }>; coveredTriggerIds: string[] }
+          { triggers: Array<{ kind: string }>; coveredTriggerIds: string[]; expiryCount: number }
         >
       }
-      expect(stateBefore.triggers[executionId]?.some((t) => t.kind === 'progress_expiry')).toBe(
-        true,
-      )
-      expect(stateBefore.assessments[executionId]?.length).toBeGreaterThan(0)
-      expect(
-        stateBefore.assessments[executionId]?.every((entry) => entry.uncovered.length > 0),
-      ).toBe(true)
+      expect(stateBefore.triggers[executionId]?.some((t) => t.kind === 'progress_expiry')).toBe(false)
       expect(
         stateBefore.assessmentSchedules[executionId]?.triggers.some(
           (trigger) => trigger.kind === 'progress_expiry',
         ),
-      ).toBe(true)
+      ).toBe(false)
+      expect(stateBefore.assessmentSchedules[executionId]?.expiryCount).toBe(0)
+      expect(stateBefore.assessments[executionId]?.length).toBe(assessmentsBefore)
       expect(stateBefore.assessmentSchedules[executionId]?.coveredTriggerIds).toEqual([])
       await service.recordSessionMilestone(
         workspace,
@@ -1410,8 +1410,8 @@ describe('continuous execution Host integration', () => {
         assessmentSchedules: Record<string, { coveredTriggerIds: string[] }>
       }
       const kinds = new Set(stateAfter.triggers[executionId]?.map((trigger) => trigger.kind))
+      expect(kinds.has('progress_expiry')).toBe(false)
       for (const kind of [
-        'progress_expiry',
         'turn_close',
         'review_result',
         'dependency_change',
@@ -1427,7 +1427,6 @@ describe('continuous execution Host integration', () => {
       )
       const milestoneTriggers = (stateAfter.triggers[executionId] ?? []).filter((trigger) =>
         [
-          'progress_expiry',
           'turn_close',
           'review_result',
           'dependency_change',
@@ -1442,6 +1441,28 @@ describe('continuous execution Host integration', () => {
       expect(
         stateAfter.assessments[executionId]?.every((entry) => entry.uncovered.length > 0),
       ).toBe(true)
+      await service.observeSessionPrompt({
+        workspaceId: workspace,
+        sessionId: 'ordinary-boundary',
+        ownerRequest: 'Implement alpha with tests',
+      })
+      const startAt = Date.now()
+      await service.recordSessionActivity({ workspaceId: workspace, sessionId: 'ordinary-boundary' })
+      vi.setSystemTime(startAt + 29 * 60_000)
+      await service.recordSessionActivity({ workspaceId: workspace, sessionId: 'ordinary-boundary' })
+      let reviewState = await service.snapshotState(workspace)
+      expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.due).toBe(false)
+      vi.setSystemTime(startAt + 30 * 60_000)
+      await service.recordSessionActivity({ workspaceId: workspace, sessionId: 'ordinary-boundary' })
+      reviewState = await service.snapshotState(workspace)
+      expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.due).toBe(true)
+      expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.activeMs).toBe(30 * 60_000)
+      await service.reconcileNow(workspace)
+      vi.setSystemTime(startAt + 60 * 60_000)
+      await service.recordSessionActivity({ workspaceId: workspace, sessionId: 'ordinary-boundary' })
+      reviewState = await service.snapshotState(workspace)
+      expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.due).toBe(true)
+      expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.activeMs).toBe(60 * 60_000)
     } finally {
       host.dispose()
       vi.useRealTimers()

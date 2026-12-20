@@ -265,18 +265,6 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
           settleStart(error)
           throw error
         }
-        if (typeof runtime.getProvider === 'function') {
-          const providerEntry = runtime.getProvider(request.provider) as
-            | { readonly capabilities?: { readonly agentOptions?: boolean } }
-            | undefined
-          if (providerEntry !== undefined && providerEntry.capabilities?.agentOptions !== true) {
-            const error = new ConfigError(
-              `bounded assessment launch refused: provider "${request.provider}" cannot enforce the effective output token limit, read-only and no-delegation restrictions`,
-            )
-            settleStart(error)
-            throw error
-          }
-        }
       }
       const controller = signal ?? new AbortController().signal
       const stopped = (): boolean => controller.aborted || request.cancelled?.() === true
@@ -298,6 +286,23 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
           settleStart(error)
           throw error
         }
+        if (
+          assessmentLaunch &&
+          (provider as { readonly capabilities?: { readonly agentOptions?: boolean } } | undefined)
+            ?.capabilities?.agentOptions !== true
+        ) {
+          const error = new ConfigError(
+            `bounded assessment launch refused: provider "${request.provider}" cannot enforce the effective output token limit, read-only and no-delegation restrictions`,
+          )
+          settleStart(error)
+          throw error
+        }
+      } else if (assessmentLaunch) {
+        const error = new ConfigError(
+          'bounded assessment launch refused: the runtime cannot verify provider capabilities for the effective output token limit, read-only and no-delegation restrictions',
+        )
+        settleStart(error)
+        throw error
       }
       const role = roleTargetOf(request, provider)
       // A changed reviewer configuration or a moved checkout is a different

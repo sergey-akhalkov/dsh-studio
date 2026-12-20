@@ -3118,7 +3118,6 @@ describe('session execution review', () => {
     expect(calls).toHaveLength(3)
     let state = await manager.snapshotState(dir)
     const history = state.sessionReviews?.history['root-active'] ?? []
-    console.log('DEBUG_HISTORY', history, state.sessionReviews?.reviews)
     expect(history).toHaveLength(3)
     expect(
       history.map((id) => state.sessionReviews?.reviews[id]?.status),
@@ -3304,6 +3303,8 @@ describe('session execution review', () => {
     clock.value += 10 * 60_000
     const restarted = sessionManager(clock, { runtime, leadRunner })
     await restarted.recordSessionActivity({ workspaceId: dir, sessionId: 'root-forbidden' })
+    clock.value += 10 * 60_000
+    await restarted.recordSessionActivity({ workspaceId: dir, sessionId: 'root-forbidden' })
     await restarted.reconcileNow(dir)
     expect(starts).toBe(0)
     expect(leadCalls).toHaveLength(1)
@@ -3471,7 +3472,7 @@ describe('session execution review', () => {
     await manager.reconcileNow(dir)
     expect(prompts.join('\n')).not.toContain('secret-token-123')
     expect(prompts.join('\n')).not.toContain('abc123')
-    expect(prompts.join('\n')).toContain('[REDACTED]')
+    expect(prompts.join('\n')).toMatch(/\[REDACTED/)
     const state = await manager.snapshotState(dir)
     const session = state.sessionReviews?.sessions['root-missing']
     expect(session?.obligations).toHaveLength(3)

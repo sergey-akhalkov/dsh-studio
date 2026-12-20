@@ -47,6 +47,7 @@ import {
   type SessionReviewConfig,
   type SessionReviewAction,
   type SessionReviewBottleneck,
+  type SessionReviewFinding,
   type SessionReviewObservationInput,
   type SessionReviewRecord,
   resolveSessionReviewConfig,
@@ -1497,8 +1498,7 @@ export class ContinuousExecutionManager implements ExecutionService {
         }
       })
       if (changed) this.sessionReviewHydrated.add(key)
-    } catch (error) {
-      console.log('DEBUG_SR_ERROR', error)
+    } catch {
       // Session review bookkeeping is contained; the next event reconciles it.
     }
     return result
@@ -1802,7 +1802,10 @@ export class ContinuousExecutionManager implements ExecutionService {
         const envelope: StoredExecutionState = {
           version: STATE_VERSION,
           state: next,
-          signature: auth.sign(STATE_DOMAIN, next),
+          signature: auth.sign(
+            STATE_DOMAIN,
+            JSON.parse(JSON.stringify(next)) as ExecutionRegistryState,
+          ),
         }
         await mkdir(dirname(file), { recursive: true, mode: 0o700 })
         const temporary = `${file}.${String(process.pid)}-${randomUUID()}.tmp`
@@ -2298,7 +2301,9 @@ export class ContinuousExecutionManager implements ExecutionService {
         result: { ok: true, sessionId: input.sessionId },
       }
     })
-    if (result?.ok === true) await this.requestReconcile(input.workspaceId)
+    if (result?.ok === true) {
+      void this.requestReconcile(input.workspaceId).catch(() => undefined)
+    }
     return result ?? { ok: false, reason: 'session review state is unavailable' }
   }
 
@@ -2324,7 +2329,9 @@ export class ContinuousExecutionManager implements ExecutionService {
       )
       return { review: mutated.state, changed: mutated.changed, result: mutated.dueRoots }
     })
-    if ((result?.length ?? 0) > 0) await this.requestReconcile(input.workspaceId)
+    if ((result?.length ?? 0) > 0) {
+      void this.requestReconcile(input.workspaceId).catch(() => undefined)
+    }
   }
 
   /** Pause or resume a tree only for a verified authenticated owner decision wait. */
@@ -2349,7 +2356,7 @@ export class ContinuousExecutionManager implements ExecutionService {
         delete copy.pauseReason
         resumed.sessions[id] = copy
       }
-      return { review: advanceSessionReviewClocks(resumed, now, this.sessionReviewIntervalMs()), changed: true, result: undefined }
+      return { review: resumed, changed: true, result: undefined }
     })
   }
 
@@ -2508,10 +2515,17 @@ export class ContinuousExecutionManager implements ExecutionService {
     const steerActions = actions.filter(
       (action) => action.delivery === 'agent_steer' && action.status === 'pending',
     )
+    const appliedReview = sessionReviewState(state)
+    const recordFindings = record.findingIds
+      .map((id) => appliedReview.findings[id])
+      .filter((finding): finding is SessionReviewFinding => finding !== undefined)
+    const findingText = recordFindings
+      .map((finding) => `${finding.severity} finding: ${finding.title} — ${finding.description}`)
+      .join(' ')
     const steerText =
       steerActions.length === 0
         ? undefined
-        : `Session Execution Review found actionable work (${record.reviewId}). ${steerActions
+        : `Session Execution Review found actionable work (${record.reviewId}). ${findingText === '' ? '' : `${findingText} `}${steerActions
             .map((action) => `${action.description}${action.expectedEffect === undefined ? '' : ` Expected effect: ${action.expectedEffect}`}${action.verificationCriterion === undefined ? '' : ` Verify by: ${action.verificationCriterion}`}`)
             .join(' ')}`.slice(0, 2000)
     let deliveredMessageId: string | undefined
@@ -2571,7 +2585,7 @@ export class ContinuousExecutionManager implements ExecutionService {
                 status: 'blocked',
                 ...(deliveryFailure === undefined ? {} : { blockedReason: deliveryFailure }),
               }
-            : { ...action, status: 'executed', executedAt: now, blockedReason: undefined },
+            : { ...action, status: 'executed', executedAt: now },
         )
         continue
       }
@@ -2681,7 +2695,9 @@ export class ContinuousExecutionManager implements ExecutionService {
         if (running) continue
         const captureResult = captureSessionReview(next, rootSessionId, now, {
           executionState: base,
-          ...(existing === undefined ? {} : { reviewId: existing.reviewId }),
+          ...(existing === undefined
+            ? {}
+            : { reviewId: existing.reviewId, triggerSessionIds: existing.triggerSessionIds }),
         })
         if (!captureResult.ok) {
           if (existing === undefined && dueRoots.includes(rootSessionId)) {
@@ -3024,15 +3040,22 @@ export class ContinuousExecutionManager implements ExecutionService {
             findingIds: validated.value.findings.map((finding) => finding.id),
             actionIds,
           })
+          const {
+            overdueSince: _clearedOverdueSince,
+            overdueCause: _clearedOverdueCause,
+            error: _clearedError,
+            capabilityGap: _clearedCapabilityGap,
+            ...priorValidated
+          } = prior
+          void _clearedOverdueSince
+          void _clearedOverdueCause
+          void _clearedError
+          void _clearedCapabilityGap
           const record: SessionReviewRecord = {
-            ...prior,
+            ...priorValidated,
             status: 'validated',
             validatedAt: now,
             nextReviewAt,
-            overdueSince: undefined,
-            overdueCause: undefined,
-            error: undefined,
-            capabilityGap: undefined,
             coveredSessionIds: validated.value.result.coveredSessionIds,
             coveredObligations: validated.value.coveredObligations,
             uncoveredObligations: validated.value.uncoveredObligations,
@@ -3046,7 +3069,6 @@ export class ContinuousExecutionManager implements ExecutionService {
                 ? coverageFact
                 : validated.value.result.summary,
           }
-          void prior
           const applied = applyValidatedSessionReview(
             review,
             launch.capture,

@@ -132,10 +132,15 @@ export function advanceSessionReviewClocks(
   state: SessionReviewRegistryState,
   now: number,
   intervalMs: number,
+  onlyRootSessionId?: string,
 ): SessionReviewRegistryState {
   let changed = false
   const sessions: Record<string, SessionReviewObservedSession> = {}
   for (const [id, session] of Object.entries(state.sessions)) {
+    if (onlyRootSessionId !== undefined && session.rootSessionId !== onlyRootSessionId) {
+      sessions[id] = session
+      continue
+    }
     if (session.status !== 'active') {
       if (session.lastAccountedAt !== now) {
         changed = true
@@ -348,7 +353,7 @@ export function observeSessionReview(
       ).state
     }
   }
-  let nextState = advanceSessionReviewClocks(review, now, intervalMs)
+  let nextState = advanceSessionReviewClocks(review, now, intervalMs, rootSessionId)
   // A new ordinary prompt is an event, not a periodic timer; it does not make
   // an otherwise idle session due merely because time passed while paused.
   const session = nextState.sessions[input.sessionId]
@@ -388,7 +393,7 @@ export function recordSessionReviewActivity(
     return { state: review, changed: false, dueRoots: [] }
   }
   const at = input.observedAt ?? now
-  review = advanceSessionReviewClocks(review, now, intervalMs)
+  review = advanceSessionReviewClocks(review, now, intervalMs, current.rootSessionId)
   const session = review.sessions[input.sessionId]
   if (session === undefined) return { state: review, changed: false, dueRoots: [] }
   const tokens =
@@ -426,7 +431,7 @@ export function recordSessionReviewActivity(
       delete copy.pauseReason
       sessions[entry.sessionId] = copy
     }
-    review = advanceSessionReviewClocks({ ...review, sessions }, now, intervalMs)
+    review = advanceSessionReviewClocks({ ...review, sessions }, now, intervalMs, root)
     sessions = { ...review.sessions }
   }
   const updated = sessions[input.sessionId]
@@ -621,12 +626,21 @@ export function captureSessionReview(
   state: SessionReviewRegistryState,
   rootSessionId: string,
   now: number,
-  options: { readonly executionState?: ExecutionRegistryState; readonly reviewId?: string } = {},
+  options: {
+    readonly executionState?: ExecutionRegistryState
+    readonly reviewId?: string
+    readonly triggerSessionIds?: readonly string[]
+  } = {},
 ): SessionReviewCaptureResult {
   const tree = treeSessions(state, rootSessionId).filter(
     (session) => session.status !== 'stopped' && session.status !== 'completed',
   )
-  const triggerSessionIds = tree.filter((session) => session.due && session.status === 'active').map((session) => session.sessionId)
+  const activeIds = new Set(
+    tree.filter((session) => session.status === 'active').map((session) => session.sessionId),
+  )
+  const triggerSessionIds = (
+    options.triggerSessionIds ?? tree.filter((session) => session.due).map((session) => session.sessionId)
+  ).filter((id) => activeIds.has(id))
   if (tree.length === 0 || triggerSessionIds.length === 0) {
     return {
       ok: false,
