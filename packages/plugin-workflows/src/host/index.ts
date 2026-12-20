@@ -14316,7 +14316,7 @@ export function apply(
               {
                 ...(applicability === undefined ? {} : { applicability }),
                 dedupeKeys: [],
-            legacyFallback: true,
+                legacyFallback: true,
               },
             ),
           }
@@ -14518,7 +14518,7 @@ export function apply(
               {
                 ...(applicability === undefined ? {} : { applicability }),
                 dedupeKeys: [...sessionSeen.keys()],
-              legacyFallback: true,
+                legacyFallback: true,
               },
             )
             const row: TriggerEvaluationRecord = {
@@ -21358,12 +21358,7 @@ export function apply(
                     ...(questions === undefined ? {} : { questions }),
                     now: journal.time(),
                     verify: (targetWorkspace, change) =>
-                      workerVerifyAdoptionFor(
-                        heavyTasks,
-                        targetWorkspace,
-                        change,
-                  true,
-                      ),
+                      workerVerifyAdoptionFor(heavyTasks, targetWorkspace, change, true),
                   })
                   return adopted.ok ? { ok: true } : { ok: false, reason: adopted.reason }
                 },
@@ -21426,11 +21421,7 @@ export function apply(
   }
 
   // The bounded active-run system-prompt context.
-  registerActiveRunsContext(
-    ctx as never,
-                  activePromptRuns,
-    preparedPromptText,
-  )
+  registerActiveRunsContext(ctx as never, activePromptRuns, preparedPromptText)
 
   // The read-only API is optional at runtime but present on the Web host that
   // also carries the Client view; a host without Fetch keeps recording only.
