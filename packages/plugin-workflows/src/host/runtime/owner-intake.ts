@@ -8,6 +8,15 @@ export const DEFAULT_OWNER_INTAKE_MAX_DELAY_MS = 30_000
 const MAX_LAST_ERROR_LENGTH = 512
 const MAX_GATE_POISON_IDS = 100_000
 const OWNER_INTAKE_UNAVAILABLE_EVENT_ID = 'owner-intake-unavailable'
+/** execution/scope.ts returns this exact reason for unsupported owner prose. */
+export const UNSUPPORTED_OWNER_TEXT_MESSAGE =
+  'the owner request is not a supported explicit scope or OpenSpec command; provide a structured scope, /openspec-apply-change <change>, or /openspec-archive-change <change>'
+
+/** Canonical key for one workspace queue; Windows paths differ only by case or separators. */
+export function ownerIntakeWorkspaceKey(value: string): string {
+  const normalized = value.replaceAll('\\', '/').replace(/\/+$/u, '')
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
 
 export interface OwnerIntakeObservation {
   readonly eventId: string
@@ -39,6 +48,10 @@ export interface StoredOwnerIntakeRecord {
 export interface OwnerIntakeStorage {
   load(): Promise<readonly StoredOwnerIntakeRecord[]> | readonly StoredOwnerIntakeRecord[]
   save(records: readonly StoredOwnerIntakeRecord[]): Promise<void> | void
+  /** Drop the replay payload of a settled or rejected observation. */
+  forget?(eventId: string): void
+  /** Release workspace queue ownership held by this storage instance. */
+  release?(): Promise<void> | void
 }
 
 export type OwnerIntakeAttempt =
@@ -135,7 +148,9 @@ export class OwnerIntakeRetry {
   private readonly maxEntries: number
   private readonly entries = new Map<string, Entry>()
   private readonly settled = new Set<string>()
-  private startPromise: Promise<void> | undefined
+  private loadInFlight: Promise<void> | undefined
+  private loadRetryTimer: unknown
+  private loadRetryAttempt = 0
   private loaded = false
   private unavailable = false
   private disposed = false
@@ -150,7 +165,7 @@ export class OwnerIntakeRetry {
     if (!isBoundedText(options.workspaceId)) {
       throw new RangeError('workspaceId must be a non-empty bounded string')
     }
-    this.workspaceId = options.workspaceId
+    this.workspaceId = ownerIntakeWorkspaceKey(options.workspaceId)
     this.projections = options.projections
     this.apply = options.apply
     this.storage = options.storage
@@ -173,8 +188,10 @@ export class OwnerIntakeRetry {
 
   /** Loads durable retry metadata, re-poisons its events, and arms due retries without a host event. */
   start(): Promise<void> {
-    if (this.startPromise === undefined) this.startPromise = this.loadState()
-    return this.startPromise
+    if (this.disposed || this.unavailable || this.loaded) return Promise.resolve()
+    if (this.loadInFlight !== undefined) return this.loadInFlight
+    if (this.loadRetryTimer !== undefined) return Promise.resolve()
+    return this.beginLoad()
   }
 
   /** Registers one owner observation; duplicate ids never reset attempts or reapply settled work. */
@@ -192,7 +209,7 @@ export class OwnerIntakeRetry {
       if (existing.scopeId !== scopeId) {
         return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
       }
-      if (!existing.durable && !this.disposed) {
+      if (!existing.durable && !this.disposed && this.loaded) {
         try {
           await this.persist()
         } catch {
@@ -215,7 +232,7 @@ export class OwnerIntakeRetry {
       return Object.freeze({ ok: false, reason: 'retry_queue_full', retryable: true })
     }
     const now = this.now()
-    this.entries.set(eventId, {
+    const entry: Entry = {
       eventId,
       scopeId,
       status: 'pending',
@@ -223,16 +240,23 @@ export class OwnerIntakeRetry {
       nextAttemptAt: now,
       durable: this.storage === undefined,
       revision: 1,
-    })
-    this.projections.poisonEvent(this.workspaceId, eventId)
-    let durable = true
-    try {
-      await this.persist()
-    } catch {
-      durable = false
     }
-    if (durable) this.armTimer()
-    return Object.freeze({ ok: true, duplicate: false, status: 'pending', durable })
+    this.entries.set(eventId, entry)
+    this.projections.poisonEvent(this.workspaceId, eventId)
+    if (this.storage !== undefined && this.loaded) {
+      try {
+        await this.persist()
+      } catch {
+        // Persistence retry is already scheduled; the receipt reports the actual durable flag.
+      }
+    }
+    if (!this.disposed && entry.durable) this.armTimer()
+    return Object.freeze({
+      ok: true,
+      duplicate: false,
+      status: entry.status,
+      durable: entry.durable,
+    })
   }
 
   /**
@@ -297,11 +321,31 @@ export class OwnerIntakeRetry {
       this.timers.clearTimeout(this.persistRetryTimer)
       this.persistRetryTimer = undefined
     }
+    if (this.loadRetryTimer !== undefined) {
+      this.timers.clearTimeout(this.loadRetryTimer)
+      this.loadRetryTimer = undefined
+    }
     if (this.persistDirty) await this.persist().catch(() => undefined)
     await this.persistChain
+    try {
+      await this.storage?.release?.()
+    } catch {
+      // Disposal is best-effort for ownership release; the marker becomes reclaimable with the process.
+    }
   }
 
-  private async loadState(): Promise<void> {
+  private beginLoad(): Promise<void> {
+    if (this.loadInFlight !== undefined) return this.loadInFlight
+    const run = this.attemptLoad()
+    this.loadInFlight = run
+    const clear = (): void => {
+      if (this.loadInFlight === run) this.loadInFlight = undefined
+    }
+    void run.then(clear, clear)
+    return run
+  }
+
+  private async attemptLoad(): Promise<void> {
     const storage = this.storage
     if (storage === undefined) {
       this.loaded = true
@@ -311,16 +355,30 @@ export class OwnerIntakeRetry {
     let raw: unknown
     try {
       raw = await storage.load()
-    } catch {
+    } catch (error) {
+      if (this.disposed) return
+      if (isRetryableStorageError(error)) {
+        this.scheduleLoadRetry()
+        return
+      }
       this.markUnavailable()
       return
     }
+    if (this.disposed || this.unavailable) return
     const records = parseStoredRecords(raw, this.maxEntries)
     if (records === undefined) {
       this.markUnavailable()
       return
     }
+    let droppedLegacy = false
     for (const record of records) {
+      if (record.status === 'unresolved' && record.lastError === UNSUPPORTED_OWNER_TEXT_MESSAGE) {
+        droppedLegacy = true
+        this.forgetPayload(record.eventId)
+        this.markSettled(record.eventId)
+        continue
+      }
+      if (this.entries.has(record.eventId)) continue
       this.entries.set(record.eventId, {
         eventId: record.eventId,
         scopeId: record.scopeId,
@@ -334,19 +392,50 @@ export class OwnerIntakeRetry {
       this.projections.poisonEvent(this.workspaceId, record.eventId)
     }
     this.loaded = true
+    this.loadRetryAttempt = 0
+    if (this.loadRetryTimer !== undefined) {
+      this.timers.clearTimeout(this.loadRetryTimer)
+      this.loadRetryTimer = undefined
+    }
+    const queuedLocally = [...this.entries.values()].some((entry) => !entry.durable)
+    if (droppedLegacy || queuedLocally) {
+      try {
+        await this.persist()
+      } catch {
+        // Persistence retry keeps the locally queued events and truthful durable flags.
+      }
+    }
+    if (this.disposed) return
     this.armTimer()
+  }
+
+  private scheduleLoadRetry(): void {
+    if (this.disposed || this.unavailable || this.loaded || this.loadRetryTimer !== undefined)
+      return
+    this.loadRetryAttempt += 1
+    const delay = this.delayFor(this.loadRetryAttempt)
+    this.loadRetryTimer = this.timers.setTimeout(() => {
+      this.loadRetryTimer = undefined
+      if (this.disposed || this.unavailable || this.loaded) return
+      void this.beginLoad().catch(() => undefined)
+    }, delay)
   }
 
   private markUnavailable(): void {
     this.unavailable = true
     this.projections.poisonEvent(this.workspaceId, OWNER_INTAKE_UNAVAILABLE_EVENT_ID)
+    try {
+      void Promise.resolve(this.storage?.release?.()).catch(() => undefined)
+    } catch {
+      // Ownership release is best-effort; the process exit still makes the marker reclaimable.
+    }
   }
 
   private armTimer(): void {
-    if (this.disposed || this.unavailable) return
+    if (this.disposed || this.unavailable || !this.loaded) return
     let dueAt: number | undefined
     for (const entry of this.entries.values()) {
-      if (entry.status !== 'pending') continue
+      if (entry.status !== 'pending' || !entry.durable) continue
       if (dueAt === undefined || entry.nextAttemptAt < dueAt) dueAt = entry.nextAttemptAt
     }
     if (dueAt === undefined) {
@@ -377,10 +466,11 @@ export class OwnerIntakeRetry {
   }
 
   private runDue(): void {
+    if (this.disposed || this.unavailable || !this.loaded) return
     const now = this.now()
     const due: Entry[] = []
     for (const entry of this.entries.values()) {
-      if (entry.status === 'pending' && entry.nextAttemptAt <= now) due.push(entry)
+      if (entry.status === 'pending' && entry.durable && entry.nextAttemptAt <= now) due.push(entry)
     }
     for (const entry of due) {
       entry.status = 'applying'
@@ -403,11 +493,19 @@ export class OwnerIntakeRetry {
       this.entries.delete(entry.eventId)
       this.projections.resolvePoisonEvent(this.workspaceId, entry.eventId)
       this.markSettled(entry.eventId)
+      this.forgetPayload(entry.eventId)
     } else if (outcome.status === 'unresolved') {
-      entry.status = 'unresolved'
-      entry.lastError = boundedError(outcome.reason)
-      this.touch(entry)
-      this.projections.poisonEvent(this.workspaceId, entry.eventId)
+      this.forgetPayload(entry.eventId)
+      if (outcome.reason === UNSUPPORTED_OWNER_TEXT_MESSAGE) {
+        this.entries.delete(entry.eventId)
+        this.projections.resolvePoisonEvent(this.workspaceId, entry.eventId)
+        this.markSettled(entry.eventId)
+      } else {
+        entry.status = 'unresolved'
+        entry.lastError = boundedError(outcome.reason)
+        this.touch(entry)
+        this.projections.poisonEvent(this.workspaceId, entry.eventId)
+      }
     } else {
       entry.status = 'pending'
       entry.attempts += 1
@@ -418,6 +516,10 @@ export class OwnerIntakeRetry {
     }
     this.armTimer()
     void this.persist().catch(() => undefined)
+  }
+
+  private forgetPayload(eventId: string): void {
+    this.storage?.forget?.(eventId)
   }
 
   private markSettled(eventId: string): void {
@@ -478,6 +580,7 @@ export class OwnerIntakeRetry {
   private persist(): Promise<void> {
     const storage = this.storage
     if (storage === undefined) return Promise.resolve()
+    if (!this.loaded) return Promise.resolve()
     this.persistDirty = true
     const run = this.persistChain.then(async () => {
       if (!this.persistDirty) return
@@ -597,6 +700,12 @@ function isValidObservation(value: unknown): value is OwnerIntakeObservation {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isRetryableStorageError(error: unknown): boolean {
+  if (!isRecord(error)) return false
+  if (error.retryable === true) return true
+  return error.code === 'ENOENT' || error.code === 'EBUSY' || error.code === 'EPERM'
 }
 
 function isBoundedText(value: unknown): value is string {

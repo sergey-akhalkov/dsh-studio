@@ -5,6 +5,7 @@ import {
   type OwnerIntakeStorage,
   type OwnerIntakeTimers,
   type StoredOwnerIntakeRecord,
+  UNSUPPORTED_OWNER_TEXT_MESSAGE,
 } from '../../src/host/runtime/owner-intake.ts'
 import { ProjectionStore } from '../../src/host/runtime/projections.ts'
 
@@ -99,6 +100,43 @@ class FlakyStorage extends MemoryStorage {
       throw new Error('checkpoint storage temporarily busy')
     }
     this.records = records.map((record) => ({ ...record }))
+  }
+}
+
+class PayloadMemoryStorage extends MemoryStorage {
+  readonly forgotten: string[] = []
+  private readonly payloads = new Map<string, unknown>()
+
+  remember(eventId: string, payload: unknown): void {
+    this.payloads.set(eventId, payload)
+  }
+
+  payloadOf(eventId: string): unknown {
+    return this.payloads.get(eventId)
+  }
+
+  forget(eventId: string): void {
+    this.forgotten.push(eventId)
+    this.payloads.delete(eventId)
+  }
+}
+
+class BusyLoadStorage extends MemoryStorage {
+  available = false
+  loadFailures = 0
+
+  override load(): StoredOwnerIntakeRecord[] {
+    if (!this.available) {
+      this.loadFailures += 1
+      const error = new Error(
+        'owner-intake queue is owned by another live host process',
+      ) as Error & {
+        retryable: boolean
+      }
+      error.retryable = true
+      throw error
+    }
+    return super.load()
   }
 }
 
@@ -843,6 +881,207 @@ describe('OwnerIntakeRetry', () => {
       reason: 'owner_intake_unavailable',
       retryable: true,
     })
+    await intake.dispose()
+  })
+
+  it('reclassifies the exact legacy unsupported-prose record as nonblocking and keeps other invalid evidence unresolved', async () => {
+    const timers = new FakeTimers()
+    const projections = new ProjectionStore()
+    const storage = new PayloadMemoryStorage([
+      {
+        eventId: 'evt-legacy-prose',
+        scopeId: 'scope-prose',
+        status: 'unresolved',
+        attempts: 0,
+        nextAttemptAt: 0,
+        lastError: UNSUPPORTED_OWNER_TEXT_MESSAGE,
+      },
+      {
+        eventId: 'evt-invalid',
+        scopeId: 'scope-invalid',
+        status: 'unresolved',
+        attempts: 0,
+        nextAttemptAt: 0,
+        lastError: 'invalid owner evidence: repository mismatch',
+      },
+    ])
+    storage.remember('evt-legacy-prose', { eventId: 'evt-legacy-prose' })
+    storage.remember('evt-invalid', { eventId: 'evt-invalid' })
+    const { intake } = createIntake({
+      timers,
+      projections,
+      storage,
+      apply: () => ({ status: 'applied' }),
+    })
+    await intake.start()
+    expect(storage.forgotten).toContain('evt-legacy-prose')
+    expect(intake.inspect('evt-legacy-prose')).toBeUndefined()
+    expect(projections.isPoisoned('ws', 'evt-legacy-prose')).toBe(false)
+    expect(intake.checkProtected('scope-prose')).toEqual({ allowed: true })
+    expect(intake.inspect('evt-invalid')).toMatchObject({
+      status: 'unresolved',
+      lastError: 'invalid owner evidence: repository mismatch',
+    })
+    expect(intake.checkProtected('scope-invalid')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_unresolved',
+      eventIds: ['evt-invalid'],
+      retryable: false,
+    })
+    expect(storage.records).toEqual([
+      {
+        eventId: 'evt-invalid',
+        scopeId: 'scope-invalid',
+        status: 'unresolved',
+        attempts: 0,
+        nextAttemptAt: 0,
+        lastError: 'invalid owner evidence: repository mismatch',
+      },
+    ])
+    expect(await intake.submit({ eventId: 'evt-legacy-prose', scopeId: 'scope-prose' })).toEqual({
+      ok: true,
+      duplicate: true,
+      status: 'applied',
+      durable: true,
+    })
+    await intake.dispose()
+
+    const liveTimers = new FakeTimers()
+    const liveStorage = new PayloadMemoryStorage()
+    liveStorage.remember('evt-live-prose', { eventId: 'evt-live-prose' })
+    liveStorage.remember('evt-live-invalid', { eventId: 'evt-live-invalid' })
+    const liveProjections = new ProjectionStore()
+    const live = createIntake({
+      timers: liveTimers,
+      projections: liveProjections,
+      storage: liveStorage,
+      apply: (observation) =>
+        observation.eventId === 'evt-live-prose'
+          ? { status: 'unresolved', reason: UNSUPPORTED_OWNER_TEXT_MESSAGE }
+          : { status: 'unresolved', reason: 'invalid owner evidence: repository mismatch' },
+    })
+    await live.intake.submit({ eventId: 'evt-live-prose', scopeId: 'scope-prose' })
+    await live.intake.submit({ eventId: 'evt-live-invalid', scopeId: 'scope-invalid' })
+    await liveTimers.advance(0)
+    expect(liveStorage.forgotten).toContain('evt-live-prose')
+    expect(live.intake.inspect('evt-live-prose')).toBeUndefined()
+    expect(liveProjections.isPoisoned('ws', 'evt-live-prose')).toBe(false)
+    expect(live.intake.checkProtected('scope-prose')).toEqual({ allowed: true })
+    expect(live.intake.inspect('evt-live-invalid')).toMatchObject({
+      status: 'unresolved',
+      lastError: 'invalid owner evidence: repository mismatch',
+    })
+    expect(live.intake.checkProtected('scope-invalid')).toMatchObject({
+      allowed: false,
+      reason: 'owner_intake_unresolved',
+      retryable: false,
+    })
+    await live.intake.dispose()
+  })
+
+  it('retries a busy ownership load in the background while queueing new events with truthful durability', async () => {
+    const timers = new FakeTimers()
+    const projections = new ProjectionStore()
+    const storage = new BusyLoadStorage([
+      {
+        eventId: 'evt-old',
+        scopeId: 'scope-old',
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: 0,
+      },
+    ])
+    const applied: string[] = []
+    const { intake } = createIntake({
+      timers,
+      projections,
+      storage,
+      random: () => 0,
+      apply: (observation) => {
+        applied.push(observation.eventId)
+        return { status: 'applied' }
+      },
+    })
+
+    await intake.start()
+    expect(storage.loadFailures).toBe(1)
+    expect(projections.isPoisoned('ws', 'owner-intake-unavailable')).toBe(false)
+    expect(intake.checkProtected('scope-old')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_unavailable',
+      eventIds: [],
+      retryable: true,
+    })
+    expect(await intake.submit({ eventId: 'evt-new', scopeId: 'scope-new' })).toEqual({
+      ok: true,
+      duplicate: false,
+      status: 'pending',
+      durable: false,
+    })
+    expect(intake.inspect('evt-new')).toMatchObject({ status: 'pending', durable: false })
+    expect(intake.checkProtected('scope-new')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_unavailable',
+      eventIds: [],
+      retryable: true,
+    })
+    expect(storage.saves).toBe(0)
+    expect(applied).toEqual([])
+    expect(timers.pendingDelays()).toEqual([50])
+    expect(await intake.submit({ eventId: 'evt-new', scopeId: 'scope-new' })).toEqual({
+      ok: true,
+      duplicate: true,
+      status: 'pending',
+      durable: false,
+    })
+    expect(storage.saves).toBe(0)
+
+    storage.available = true
+    await timers.advance(50)
+    expect(storage.loadFailures).toBe(1)
+    expect(storage.saves).toBeGreaterThanOrEqual(2)
+    expect(applied.sort()).toEqual(['evt-new', 'evt-old'])
+    expect(intake.records()).toEqual([])
+    expect(storage.records).toEqual([])
+    expect(intake.checkProtected('scope-new')).toEqual({ allowed: true })
+    expect(intake.checkProtected('scope-old')).toEqual({ allowed: true })
+    await intake.dispose()
+  })
+
+  it('fails closed without retrying when load reports a non-retryable integrity error', async () => {
+    const timers = new FakeTimers()
+    const projections = new ProjectionStore()
+    let loads = 0
+    const storage: OwnerIntakeStorage = {
+      load: () => {
+        loads += 1
+        throw new Error('owner-intake state failed integrity validation')
+      },
+      save: () => undefined,
+    }
+    const { intake } = createIntake({
+      timers,
+      projections,
+      storage,
+      apply: () => ({ status: 'applied' }),
+    })
+    await intake.start()
+    expect(loads).toBe(1)
+    expect(timers.pendingDelays()).toEqual([])
+    expect(projections.isPoisoned('ws', 'owner-intake-unavailable')).toBe(true)
+    expect(intake.checkProtected('scope-a')).toEqual({
+      allowed: false,
+      reason: 'owner_intake_unavailable',
+      eventIds: [],
+      retryable: true,
+    })
+    expect(await intake.submit({ eventId: 'evt-a', scopeId: 'scope-a' })).toEqual({
+      ok: false,
+      reason: 'owner_intake_unavailable',
+      retryable: true,
+    })
+    await timers.advance(60_000)
+    expect(loads).toBe(1)
     await intake.dispose()
   })
 })
