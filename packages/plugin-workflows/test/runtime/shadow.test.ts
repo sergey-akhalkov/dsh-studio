@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   compareShadowOutcomes,
+  normalizeShadowOutcome,
   ShadowComparisonRecorder,
   type ShadowOutcome,
 } from '../../src/host/runtime/shadow.ts'
@@ -45,5 +46,27 @@ describe('shadow differential observation', () => {
     expect(report.mismatched).toBe(0)
     expect(report.parity).toBe(1)
     expect(effects).toBe(0)
+  })
+
+  it('keeps the recorder bounded for invalid capacities and freezes normalized comparisons', () => {
+    const zero = new ShadowComparisonRecorder({ capacity: 0 })
+    zero.observe('evt-1', base, base)
+    zero.observe('evt-2', base, base)
+    expect(zero.report().compared).toBe(1)
+
+    const outcome = normalizeShadowOutcome(base)
+    expect(Object.isFrozen(outcome)).toBe(true)
+    expect(Object.isFrozen(outcome.triggers)).toBe(true)
+    expect(Object.isFrozen(outcome.decisions)).toBe(true)
+    expect(Object.isFrozen(outcome.obligations)).toBe(true)
+    const comparison = compareShadowOutcomes('evt-3', base, base)
+    expect(Object.isFrozen(comparison)).toBe(true)
+    expect(Object.isFrozen(comparison.differences)).toBe(true)
+    expect(Object.isFrozen(comparison.legacy)).toBe(true)
+    expect(Object.isFrozen(comparison.runtime)).toBe(true)
+
+    const fallback = new ShadowComparisonRecorder({ capacity: Number.NaN })
+    for (let index = 0; index < 300; index += 1) fallback.observe(`evt-${index}`, base, base)
+    expect(fallback.report().compared).toBe(256)
   })
 })

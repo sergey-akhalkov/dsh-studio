@@ -212,6 +212,103 @@ describe('shadow differential observer', () => {
     expect(report.verified).toBe(false)
   })
 
+  it('rejects non-function, rejected-promise and hostile-getter evaluators safely', async () => {
+    const observer = new ShadowObserver({ now: () => 5 })
+    const missingLegacy = observer.observe({ eventId: 'evt-missing' }, {
+      runtime: () => ({ triggers: {}, decisions: {}, obligations: [] }),
+    } as unknown as ShadowEvaluators<{ eventId: string }>)
+    expect(missingLegacy.equal).toBe(false)
+    expect(missingLegacy.failures).toEqual([
+      { side: 'legacy', message: 'shadow evaluator must be a function' },
+    ])
+
+    const rejected = observer.observe(
+      { eventId: 'evt-rejected' },
+      {
+        legacy: () => Promise.reject(new Error('late async failure')) as unknown as ShadowOutcome,
+        runtime: () => ({ triggers: {}, decisions: {}, obligations: [] }),
+      },
+    )
+    expect(rejected.equal).toBe(false)
+    expect(rejected.failures).toEqual([
+      { side: 'legacy', message: 'shadow evaluators must be synchronous' },
+    ])
+    await Promise.resolve()
+
+    const hostile = observer.observe(
+      { eventId: 'evt-getter' },
+      {
+        legacy: () =>
+          ({
+            triggers: {
+              get t(): string {
+                throw new Error('getter exploded')
+              },
+            },
+            decisions: {},
+            obligations: [],
+          }) as unknown as ShadowOutcome,
+        runtime: () => ({ triggers: {}, decisions: {}, obligations: [] }),
+      },
+    )
+    expect(hostile.equal).toBe(false)
+    expect(hostile.failures).toEqual([{ side: 'legacy', message: 'getter exploded' }])
+
+    const nonObject = observer.observe(
+      { eventId: 'evt-null' },
+      {
+        legacy: () => null as unknown as ShadowOutcome,
+        runtime: () => ({ triggers: {}, decisions: {}, obligations: [] }),
+      },
+    )
+    expect(nonObject.equal).toBe(false)
+    expect(nonObject.failures).toEqual([
+      { side: 'legacy', message: 'evaluator returned an invalid shadow outcome' },
+    ])
+    const report = observer.report()
+    expect(report.failed).toBe(4)
+    expect(report.verified).toBe(false)
+  })
+
+  it('records optional point metadata, sanitizes capacities and handles malformed events', () => {
+    const outcome: ShadowOutcome = {
+      triggers: { t: 'matched' },
+      decisions: { d: 'ALLOW' },
+      obligations: [],
+    }
+    const observer = new ShadowObserver({ capacity: 0, now: () => 11 })
+    const pointed = observer.observe(
+      { eventId: 'evt-point' },
+      { legacy: () => outcome, runtime: () => outcome },
+      { kind: 'decision', id: 'gate:verify' },
+    )
+    expect(pointed.point).toEqual({ kind: 'decision', id: 'gate:verify' })
+    expect(Object.isFrozen(pointed.point)).toBe(true)
+    const ignoredPoint = observer.observe(
+      { eventId: 'evt-other' },
+      { legacy: () => outcome, runtime: () => outcome },
+      { kind: 'trigger', id: '' },
+    )
+    expect(ignoredPoint.point).toBeUndefined()
+    expect(observer.records().map((record) => record.eventId)).toEqual(['evt-other'])
+
+    const malformedEvent = observer.observe(null as unknown as { eventId: string }, {
+      legacy: () => outcome,
+      runtime: () => outcome,
+    })
+    expect(malformedEvent.eventId).toBe('<invalid-event>')
+    expect(malformedEvent.equal).toBe(true)
+
+    const fallback = new ShadowObserver({ capacity: Number.NaN, now: () => 1 })
+    for (let index = 0; index < 300; index += 1) {
+      fallback.observe(
+        { eventId: `evt-${index}` },
+        { legacy: () => outcome, runtime: () => outcome },
+      )
+    }
+    expect(fallback.report().compared).toBe(256)
+  })
+
   it('keeps bounded observation records in memory and resets cleanly', async () => {
     const root = await tempDir()
     const workspace = join(root, 'workspace')
@@ -280,6 +377,19 @@ describe('rollback with unfinished durable obligations', () => {
       await journal.advanceWatermark(area, stage, 1)
     }
     await journal.enqueueOutbox({ id: 'approval-1', kind: 'approval/publish' })
+    const journalFiles = async (): Promise<Map<string, Buffer>> => {
+      const files = new Map<string, Buffer>()
+      const walk = async (directory: string): Promise<void> => {
+        for (const entry of await readdir(directory, { withFileTypes: true })) {
+          const path = join(directory, entry.name)
+          if (entry.isDirectory()) await walk(path)
+          else if (entry.isFile()) files.set(path, await readFile(path))
+        }
+      }
+      await walk(areaDir)
+      return files
+    }
+    const filesBefore = await journalFiles()
 
     const readObligations = async (unresolvedEventIds: readonly string[] = []) =>
       collectRuntimeObligations({
@@ -308,6 +418,16 @@ describe('rollback with unfinished durable obligations', () => {
       'evt-2',
     ])
     expect((await journal.pendingOutbox()).map((entry) => entry.id)).toEqual(['approval-1'])
+    const filesAfter = await journalFiles()
+    expect([...filesAfter.keys()].sort()).toEqual([...filesBefore.keys()].sort())
+    for (const [path, bytes] of filesBefore) expect(filesAfter.get(path)).toEqual(bytes)
+    const reopened = new RuntimeJournal(areaDir, auth.runtimeJournalKey())
+    await reopened.open()
+    expect((await reopened.records()).map((record) => record.event.eventId)).toEqual([
+      'evt-1',
+      'evt-2',
+    ])
+    expect((await reopened.pendingOutbox()).map((entry) => entry.id)).toEqual(['approval-1'])
     expect(await readFile(legacyFile)).toEqual(legacyBytes)
     expect(
       auth.verify(

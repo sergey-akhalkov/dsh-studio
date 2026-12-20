@@ -3,6 +3,7 @@ import { eventArea } from './runtime/event-intake.js'
 import type { OutboxEntry } from './runtime/journal.js'
 import {
   compareShadowOutcomes,
+  normalizeShadowOutcome,
   type ShadowComparison,
   type ShadowOutcome,
   type ShadowParityReport,
@@ -34,12 +35,21 @@ export interface ShadowEvaluators<E> {
   readonly runtime: (event: Readonly<E>) => ShadowOutcome
 }
 
+export type ShadowObservationPointKind = 'trigger' | 'decision'
+
+export interface ShadowObservationPoint {
+  readonly kind: ShadowObservationPointKind
+  /** The host trigger or decision point id that produced this observation. */
+  readonly id: string
+}
+
 export interface ShadowObservationRecord {
   readonly eventId: string
   readonly observedAt: number
   readonly equal: boolean
   readonly comparison: ShadowComparison
   readonly failures: readonly ShadowEvaluatorFailure[]
+  readonly point?: ShadowObservationPoint
 }
 
 export interface ShadowObservationReport extends ShadowParityReport {
@@ -73,15 +83,19 @@ export class ShadowObserver {
   observe<E extends { readonly eventId: string }>(
     event: E,
     evaluators: ShadowEvaluators<E>,
+    point?: ShadowObservationPoint,
   ): ShadowObservationRecord {
     const failures: ShadowEvaluatorFailure[] = []
-    const evaluate = (
-      side: ShadowEvaluatorSide,
-      evaluator: (event: Readonly<E>) => ShadowOutcome,
-    ): ShadowOutcome => {
+    const evaluate = (side: ShadowEvaluatorSide, evaluator: unknown): ShadowOutcome => {
       try {
-        const outcome: unknown = evaluator(event)
+        if (typeof evaluator !== 'function') {
+          failures.push({ side, message: 'shadow evaluator must be a function' })
+          return EMPTY_OUTCOME
+        }
+        const outcome: unknown = (evaluator as (event: Readonly<E>) => unknown)(event)
         if (isThenable(outcome)) {
+          // Contain a rejected thenable so an async evaluator never becomes an unhandled rejection.
+          void Promise.resolve(outcome).catch(() => undefined)
           failures.push({ side, message: 'shadow evaluators must be synchronous' })
           return EMPTY_OUTCOME
         }
@@ -89,21 +103,32 @@ export class ShadowObserver {
           failures.push({ side, message: 'evaluator returned an invalid shadow outcome' })
           return EMPTY_OUTCOME
         }
-        return outcome
+        return normalizeShadowOutcome(outcome)
       } catch (error) {
         failures.push({ side, message: failureMessage(error) })
         return EMPTY_OUTCOME
       }
     }
-    const legacy = evaluate('legacy', evaluators.legacy)
-    const runtime = evaluate('runtime', evaluators.runtime)
-    const comparison = compareShadowOutcomes(event.eventId, legacy, runtime)
+    const supplied: Partial<ShadowEvaluators<E>> =
+      typeof evaluators === 'object' && evaluators !== null ? evaluators : {}
+    const legacy = evaluate('legacy', supplied.legacy)
+    const runtime = evaluate('runtime', supplied.runtime)
+    const eventId = readEventId(event)
+    const comparison = compareShadowOutcomes(eventId, legacy, runtime)
+    const normalizedPoint =
+      point !== undefined &&
+      (point.kind === 'trigger' || point.kind === 'decision') &&
+      typeof point.id === 'string' &&
+      point.id.length > 0
+        ? Object.freeze({ kind: point.kind, id: point.id })
+        : undefined
     const record: ShadowObservationRecord = Object.freeze({
-      eventId: event.eventId,
+      eventId,
       observedAt: this.now(),
       equal: comparison.equal && failures.length === 0,
       comparison,
       failures: Object.freeze(failures),
+      ...(normalizedPoint === undefined ? {} : { point: normalizedPoint }),
     })
     if (this.entries.length >= this.capacity) this.entries.shift()
     this.entries.push(record)
@@ -263,4 +288,12 @@ function isStringRecord(value: unknown): value is Readonly<Record<string, string
 function failureMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error)
   return raw.length <= MAX_FAILURE_MESSAGE ? raw : `${raw.slice(0, MAX_FAILURE_MESSAGE - 1)}…`
+}
+
+function readEventId(value: unknown): string {
+  if (typeof value === 'object' && value !== null) {
+    const eventId = (value as { readonly eventId?: unknown }).eventId
+    if (typeof eventId === 'string' && eventId.length > 0) return eventId
+  }
+  return '<invalid-event>'
 }
