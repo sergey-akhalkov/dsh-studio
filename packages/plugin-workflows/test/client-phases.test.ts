@@ -57,6 +57,10 @@ describe('step preparation surface', () => {
     expect(body).toContain('320 ms')
     expect(body).toContain('Not measured')
     expect(body).toContain(EN['phases.heading'] ?? '')
+    const tags = elements(rendered)
+      .filter((element) => element.type === 'tag')
+      .map((element) => text(element))
+    expect(tags).toContain(EN['phases.measured'] ?? '')
     // Each row documents its own boundary, including the delegation sides.
     expect(body).toContain(EN['phases.boundary.queue-wait'] ?? '')
     const boundary = ui.phaseBoundary as (phase: string, t: (key: string) => string) => string
@@ -74,12 +78,22 @@ describe('step preparation surface', () => {
     const body = text(interrupted)
     expect(body).toContain(EN['phases.interrupted'] ?? '')
     expect(body).toContain('Not measured')
+    expect(
+      elements(interrupted)
+        .filter((element) => element.type === 'tag')
+        .map((element) => text(element)),
+    ).toContain(EN['phases.interrupted'] ?? '')
     const legacy = call(ui, 'StepPreparation', {
       t: english,
       steps: [{ turn: 1, step: 2, at: 20, interrupted: false, phases: [] }],
     })
     expect(text(legacy)).toContain(EN['phases.legacy'] ?? '')
     expect(text(legacy)).toContain('Not measured')
+    const legacyTags = elements(legacy)
+      .filter((element) => element.type === 'tag')
+      .map((element) => text(element))
+    expect(legacyTags).toContain(EN['phases.notMeasured'] ?? '')
+    expect(legacyTags).not.toContain(EN['phases.measured'] ?? '')
     expect(phaseRows(legacy).length).toBeGreaterThan(0)
     // A journal with no phase record is the legacy sample of the whole surface.
     const empty = call(ui, 'StepPreparation', { t: english, steps: [] })

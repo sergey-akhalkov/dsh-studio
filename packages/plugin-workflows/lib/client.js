@@ -17112,7 +17112,7 @@ window.__ModuleLoader__.load({
               /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-event-head", children: [
                 /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-subject", children: `${t("phases.turn")} ${step.turn === void 0 ? "\u2014" : String(step.turn)} \xB7 ${t("phases.step")} ${step.step === void 0 ? "\u2014" : String(step.step)}` }),
                 /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-time", children: formatTime(step.at, t) }),
-                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: step.interrupted ? "warning" : "quiet", children: step.interrupted ? t("phases.interrupted") : t("phases.measured") })
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: step.interrupted ? "warning" : "quiet", children: step.interrupted ? t("phases.interrupted") : step.phases.some((span) => phaseDuration(span) !== void 0) ? t("phases.measured") : t("phases.notMeasured") })
               ] }),
               step.phases.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-muted", "data-state": "unmeasured", children: t("phases.legacy") }) : null,
               (() => {

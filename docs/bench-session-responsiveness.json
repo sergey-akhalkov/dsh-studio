@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-15T04:59:33.537Z",
-  "repositoryRevision": "3bf9fd5b0ba80b8c951c85d58579150bd0162496",
-  "packageVersion": "7.0.0-rc2",
+  "generatedAt": "2026-12-20T23:46:16.224Z",
+  "repositoryRevision": "fb30f0ef4b91ebd41304e51dc70c5e1fe4f7b3d1",
+  "packageVersion": "7.10.0",
   "workflowsBundle": {
     "package": "@dsh-studio/plugin-workflows",
-    "version": "7.0.0-rc2",
-    "libSha256": "80ccab0aa773be5ee1dcd87dd191be987d23c453254cdc8411c8137b7c0027be"
+    "version": "7.10.0",
+    "libSha256": "4371faafcb7823426dea97b7efe00ce969d2be4cf7b30308700884a69a57aebe"
   },
   "dsh": {
     "version": "unknown",
@@ -23,47 +23,6 @@
     "handlerOwnWorkMaxMs": 10,
     "turnStoppingOwnWorkMaxMs": 15
   },
-  "workflowsRuntimeMigration": {
-    "change": "zero-latency-workflows-runtime",
-    "state": "archived",
-    "tasks": {
-      "complete": 48,
-      "total": 48,
-      "remaining": []
-    },
-    "fullCheck": {
-      "command": "pnpm check",
-      "status": "timing-only-flakes-resolved-targeted-green",
-      "revision": "merged-tree",
-      "testFiles": 454,
-      "tests": 9206
-    },
-    "codexStaticReview": {
-      "verdict": "PASS",
-      "revision": "a6011dd"
-    },
-    "delivered": [
-      "handler own-work spans",
-      "runtime contracts, event intake, HMAC journal, projections and scheduler",
-      "worker-thread runtime pool and module-level multi-process leases and signed projection exchange",
-      "queued submitted receipts for workflows start/resume/cancel; scoped receipt list API and mounted WorkflowsView receipt section",
-      "host review-preparation orchestrator wired with fallback freshness and low-priority prewarm",
-      "shadow differential observation, parity and downgrade assessment helpers (module-level, not wired into live triggers)",
-      "durable owner-intake retry and duplicate-start/cancellation helpers (module-level; owner-intake host wiring reverted after P0 review findings)",
-      "immutable snapshot cache and incremental worktree index helpers",
-      "execution SLO metrics, quality gate and regression harness"
-    ],
-    "pending": [
-      "host rule reducer and runtime event wiring",
-      "live shadow, protected executor and owner-intake protected-gate integration",
-      "mutation receipt UI mounting and phase projections",
-      "incremental index/digest engine and snapshot cache integration into review preparation",
-      "full load and crash acceptance matrix",
-      "archive and release"
-    ],
-    "archive": "not-done",
-    "release": "not-done"
-  },
   "fixtures": {
     "small": {
       "runs": 12
@@ -78,28 +37,28 @@
       "history-verification-cold": {
         "unit": "ms",
         "count": 15,
-        "median": 22.861,
-        "p90": 27.945,
-        "p95": 35.68,
-        "max": 35.68,
+        "median": 50.798,
+        "p90": 94.546,
+        "p95": 106.1,
+        "max": 106.1,
         "fullVerifications": 1
       },
       "history-verification-warm": {
         "unit": "ms",
         "count": 15,
-        "median": 3.506,
-        "p90": 3.989,
-        "p95": 19.333,
-        "max": 19.333,
+        "median": 19.924,
+        "p90": 38.305,
+        "p95": 46.865,
+        "max": 46.865,
         "fullVerifications": 0
       },
       "store-revision-proof": {
         "unit": "ms",
         "count": 15,
-        "median": 1.927,
-        "p90": 2.623,
-        "p95": 3.148,
-        "max": 3.148
+        "median": 11.848,
+        "p90": 35.248,
+        "p95": 41.256,
+        "max": 41.256
       }
     },
     "large": {
@@ -107,28 +66,28 @@
       "history-verification-cold": {
         "unit": "ms",
         "count": 15,
-        "median": 1904.637,
-        "p90": 2252.723,
-        "p95": 3475.266,
-        "max": 3475.266,
+        "median": 4540.817,
+        "p90": 5776.233,
+        "p95": 5799.826,
+        "max": 5799.826,
         "fullVerifications": 1
       },
       "history-verification-warm": {
         "unit": "ms",
         "count": 15,
-        "median": 86.666,
-        "p90": 120.511,
-        "p95": 136.603,
-        "max": 136.603,
+        "median": 449.64,
+        "p90": 777.57,
+        "p95": 795.227,
+        "max": 795.227,
         "fullVerifications": 0
       },
       "store-revision-proof": {
         "unit": "ms",
         "count": 15,
-        "median": 50.786,
-        "p90": 62.211,
-        "p95": 84.355,
-        "max": 84.355
+        "median": 314.892,
+        "p90": 704.26,
+        "p95": 727.443,
+        "max": 727.443
       }
     },
     "open-click-to-frame": {

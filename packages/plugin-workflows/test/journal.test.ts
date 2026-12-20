@@ -1686,4 +1686,116 @@ describe('step phase timing', { timeout: 300_000 }, () => {
       unregister()
     }
   })
+
+  it('attributes a held predecessor in the session record queue to queue-wait', async () => {
+    const workspace = await tempWorkspace()
+    const host = createHost(workspace)
+    // An active tool-result definition makes the blocking event use shared
+    // admission instead of the observational fast lane.
+    const unregister = definitionsRegistry.register({
+      source: '@test/journal',
+      definitions: [
+        {
+          v: 1,
+          id: 'phase-queue-watch',
+          name: 'Phase queue watch',
+          version: 1,
+          trigger: { kind: 'tool.result', match: {}, mode: 'active', dedupe: 'callId' },
+          settings: {
+            allowModelStart: false,
+            risk: 'low',
+            gateOwnership: 'own',
+            maxBlocks: 3,
+            allowIntent: false,
+          },
+          steps: [
+            {
+              id: 'observe',
+              title: 'Observe',
+              executor: 'main',
+              prompt: 'Observe.',
+              evidence: { kind: 'file', path: 'out.md' },
+              next: 'end',
+            },
+          ],
+        },
+      ],
+      triggers: [],
+    })
+    apply(host.ctx as never)
+    const journal = new Journal()
+    const emitStep = (step: number): Promise<unknown> =>
+      host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      ) as Promise<unknown>
+    let held: () => Promise<void> = async () => undefined
+    try {
+      // Step 1 establishes the turn baseline so step 2 reaches the recorder
+      // without first paying the root fingerprint.
+      await emitStep(1)
+      // Hold shared admission so the next recorded event blocks inside the
+      // session queue; step 2 must wait behind it and pair that wait.
+      held = await acquireFileLock(workspace, 'admission', { timeoutMs: 1_000 })
+      const blocker = host.emit(
+        'tools/result',
+        { agent: host.agent, callId: 'phase-queue-blocker', name: 'read', arguments: {} },
+        { isError: false, content: [] },
+      )
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      const stepTwo = emitStep(2)
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      const other = host.addAgent('session-2', 'subagent')
+      const otherOutcome = await Promise.race([
+        Promise.resolve(
+          host.emit(
+            'agent/pre-step',
+            {
+              agent: other,
+              turn: 1,
+              step: 1,
+              messages: [],
+              signal: new AbortController().signal,
+              modelSelection: { provider: 'p', model: 'm' },
+            },
+            async () => ({ kind: 'continue' }),
+          ),
+        ).then(() => 'done'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 500)),
+      ])
+      expect(otherOutcome).toBe('done')
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      await held()
+      await Promise.all([blocker, stepTwo])
+      await emitStep(3)
+      host.emit('agent/turn-stopping', {
+        agent: host.agent,
+        turn: 1,
+        signal: new AbortController().signal,
+      })
+      await waitFor(async () => {
+        const records = (await journal.read(workspace, 'session-1', 0, 100)).records
+        return records.some((record) => record.kind === 'agent/step-phases' && record.step === 2)
+      })
+      const record = (await journal.read(workspace, 'session-1', 0, 100)).records.find(
+        (entry) => entry.kind === 'agent/step-phases' && entry.step === 2,
+      ) as { phases?: Array<{ phase: string; start: number; end?: number }> } | undefined
+      const queueWait = record?.phases?.find((span) => span.phase === 'queue-wait')
+      expect(queueWait?.start).toEqual(expect.any(Number))
+      expect(queueWait?.end).toEqual(expect.any(Number))
+      expect((queueWait?.end as number) - (queueWait?.start as number)).toBeGreaterThanOrEqual(80)
+      expect(record?.phases?.some((span) => span.phase === 'recorder')).toBe(true)
+    } finally {
+      await held().catch(() => undefined)
+      unregister()
+    }
+  })
 })

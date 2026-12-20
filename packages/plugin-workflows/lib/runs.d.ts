@@ -306,7 +306,10 @@ export declare function verifiedSnapshotPath(workspace: string): string;
  * another workspace, another revision, another signing authority, or a record
  * that does not verify as this key's own.
  */
-export declare function readVerifiedSnapshot(workspace: string, auth: HostAuth, revision: string): Promise<{
+export declare function readVerifiedSnapshot(workspace: string, auth: HostAuth, revision: string, options?: {
+    readonly stopped?: () => boolean;
+    readonly signal?: AbortSignal;
+}): Promise<{
     readonly runs: readonly WorkflowRun[];
     readonly complete: boolean;
 } | undefined>;
@@ -319,6 +322,8 @@ export interface ListReportingOptions {
     readonly onFullVerification?: () => void | Promise<void>;
     /** Cancellation of the owning turn while the history is read. */
     readonly stopped?: () => boolean;
+    /** Abort signal for an in-flight snapshot read. */
+    readonly signal?: AbortSignal;
 }
 /**
  * Every run that authenticates against the host key. The returned revision is

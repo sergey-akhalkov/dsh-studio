@@ -687,8 +687,13 @@ export function StepPreparation(props: {
                 {`${t('phases.turn')} ${step.turn === undefined ? '—' : String(step.turn)} · ${t('phases.step')} ${step.step === undefined ? '—' : String(step.step)}`}
               </span>
               <span className="dsh-wf-time">{formatTime(step.at, t)}</span>
+              {/* An empty, unpaired legacy step is not a measured duration. */}
               <Tag tone={step.interrupted ? 'warning' : 'quiet'}>
-                {step.interrupted ? t('phases.interrupted') : t('phases.measured')}
+                {step.interrupted
+                  ? t('phases.interrupted')
+                  : step.phases.some((span) => phaseDuration(span) !== undefined)
+                    ? t('phases.measured')
+                    : t('phases.notMeasured')}
               </Tag>
             </div>
             {step.phases.length === 0 ? (

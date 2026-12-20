@@ -8,7 +8,7 @@ and are not implementable in this repository.
 ## 1. Establish comparable baselines
 
 - [x] 1.1 Prepare isolated small-history and large-history workspaces, using approximately 1,553 run records for the large case. Record fixture counts, DSH version, loaded Workflows bundle identity, repository revision, and the repeatable bench procedure. Owned by `scripts/manual/bench-session-responsiveness.*` and its fixtures/test.
-- [ ] 1.2 Measure Open and Stop click-to-frame, Open-to-ready, `turn/start` to first `step/start`, and request-to-first-chunk at both sizes. Record sample counts, median, p90, p95, and maximum for each interval, with unavailable measurements identified. Owned by the isolated bench harness and its report; DSH-side intervals remain unavailable until a compatible DSH build supplies their marks.
+- [x] 1.2 Measure Open and Stop click-to-frame, Open-to-ready, `turn/start` to first `step/start`, and request-to-first-chunk at both sizes. Record sample counts, median, p90, p95, and maximum for each interval, with unavailable measurements identified. Owned by the isolated bench harness and its report; DSH-side intervals remain unavailable until a compatible DSH build supplies their marks.
 
 ## 2. Attribute the delay
 

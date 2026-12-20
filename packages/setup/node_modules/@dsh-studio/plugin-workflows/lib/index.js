@@ -4683,7 +4683,8 @@ export function apply(ctx, config = {}, observers) {
      * resume/disposal lands during the asynchronous read so a snapshot read
      * before the bump cannot be paired with the post-bump generation.
      */
-    const stableRuns = async (workspace, auth, stopped) => {
+    const stableRuns = async (workspace, auth, stopped, signal) => {
+        const aborted = () => stopped?.() === true || signal?.aborted === true;
         const snapshot = (runs, stable, revision) => {
             for (const run of runs)
                 knownRunsById.set(run.id, run.session);
@@ -4699,20 +4700,21 @@ export function apply(ctx, config = {}, observers) {
         // file must never pass as stable.
         let last;
         for (let attempt = 0; attempt < 4; attempt += 1) {
-            if (stopped?.() === true)
+            if (aborted())
                 break;
             const epoch = runStoreRevision(workspace);
             let listing;
             try {
                 listing = await listAuthenticatedRunsReporting(workspace, auth, {
-                    ...(stopped === undefined ? {} : { stopped }),
+                    stopped: aborted,
+                    ...(signal === undefined ? {} : { signal }),
                 });
             }
             catch {
                 // A failed listing or stat is an incomplete read, not an empty store.
                 continue;
             }
-            if (stopped?.() === true)
+            if (aborted())
                 break;
             last = listing;
             if (listing.complete && runStoreRevision(workspace) === epoch) {
@@ -4731,28 +4733,31 @@ export function apply(ctx, config = {}, observers) {
      * no directory observer can see still invalidates the warm value.
      */
     const stableSnapshots = new Map();
-    const stableRunsCached = async (workspace, auth, stopped) => {
-        if (stopped?.() === true)
+    const stableRunsCached = async (workspace, auth, stopped, signal) => {
+        const aborted = () => stopped?.() === true || signal?.aborted === true;
+        if (aborted())
             return { runs: [], generations: new Map(), stable: false };
         const key = workspaceStoreKey(workspace);
         const cached = stableSnapshots.get(key);
         if (cached !== undefined) {
-            const proof = await readRunStoreProof(workspace, stopped).catch(() => undefined);
-            if (stopped?.() === true)
-                return { runs: [], generations: new Map(), stable: false };
-            if (proof?.complete === true && proof.revision === cached.revision)
-                return cached.value;
+            if (cached.authority === auth.authority()) {
+                const proof = await readRunStoreProof(workspace, aborted).catch(() => undefined);
+                if (aborted())
+                    return { runs: [], generations: new Map(), stable: false };
+                if (proof?.complete === true && proof.revision === cached.revision)
+                    return cached.value;
+            }
             stableSnapshots.delete(key);
         }
         for (let attempt = 0; attempt < 4; attempt += 1) {
-            if (stopped?.() === true)
+            if (aborted())
                 return { runs: [], generations: new Map(), stable: false };
             const revision = runStoreRevision(workspace);
             const probe = await runsDirectoryProbe(workspace);
-            if (stopped?.() === true)
+            if (aborted())
                 return { runs: [], generations: new Map(), stable: false };
-            const value = await stableRuns(workspace, auth, stopped);
-            if (stopped?.() === true)
+            const value = await stableRuns(workspace, auth, aborted, signal);
+            if (aborted())
                 return { runs: [], generations: new Map(), stable: false };
             // A write by another process moves the directory probe. A read that
             // straddles such a change may mix two store states, so it is neither
@@ -4761,14 +4766,18 @@ export function apply(ctx, config = {}, observers) {
                 continue;
             if (value.stable && runStoreRevision(workspace) === revision) {
                 if (value.revision !== undefined) {
-                    stableSnapshots.set(key, { revision: value.revision, value });
+                    stableSnapshots.set(key, {
+                        authority: auth.authority(),
+                        revision: value.revision,
+                        value,
+                    });
                 }
             }
             return value;
         }
         // The store kept moving across every attempt: report the read as unstable
         // so no caller gates on evidence a concurrent change may have superseded.
-        return { ...(await stableRuns(workspace, auth, stopped)), stable: false };
+        return { ...(await stableRuns(workspace, auth, aborted, signal)), stable: false };
     };
     /**
      * Conservative predictive preparation after a checked task is observed: only
@@ -6424,15 +6433,27 @@ export function apply(ctx, config = {}, observers) {
                         const prepareIntentHistory = async () => {
                             if (intentAuth === undefined)
                                 return { runs: [], complete: true };
-                            const snapshot = await stableRunsCached(activeWorkspace, intentAuth, intentAborted);
+                            const snapshot = await stableRunsCached(activeWorkspace, intentAuth, intentAborted, intentSignal);
                             return {
                                 runs: [...snapshot.runs],
                                 complete: snapshot.stable && snapshot.revision !== undefined,
                                 ...(snapshot.revision === undefined ? {} : { revision: snapshot.revision }),
                             };
                         };
-                        let intentHistory = await prepareIntentHistory();
-                        if (intentAborted())
+                        const awaitIntentHistory = async () => {
+                            const stop = parkStop(sessionId, intentTurn, intentSignal);
+                            try {
+                                return await Promise.race([
+                                    prepareIntentHistory(),
+                                    stop.woken.then(() => undefined),
+                                ]);
+                            }
+                            finally {
+                                stop.done();
+                            }
+                        };
+                        let intentHistory = await awaitIntentHistory();
+                        if (intentHistory === undefined || intentAborted())
                             return;
                         let releaseIntentAdmission = await acquireAdmission(activeWorkspace, {
                             session: sessionId,
@@ -6446,8 +6467,8 @@ export function apply(ctx, config = {}, observers) {
                         const intentRevisionIsCurrent = async () => {
                             if (intentAuth === undefined)
                                 return true;
-                            const expected = intentHistory.revision;
-                            if (intentHistory.complete !== true || expected === undefined)
+                            const expected = intentHistory?.revision;
+                            if (intentHistory?.complete !== true || expected === undefined)
                                 return false;
                             try {
                                 const proof = await readRunStoreProof(activeWorkspace, intentAborted);
@@ -6466,7 +6487,10 @@ export function apply(ctx, config = {}, observers) {
                                 if (intentAborted())
                                     return;
                                 const revisionBefore = runStoreRevision(activeWorkspace);
-                                intentHistory = await prepareIntentHistory();
+                                const refreshed = await awaitIntentHistory();
+                                if (refreshed === undefined || intentAborted())
+                                    return;
+                                intentHistory = refreshed;
                                 const revisionAfter = runStoreRevision(activeWorkspace);
                                 intentComplete = intentHistory.complete && revisionBefore === revisionAfter;
                                 if (intentAborted())

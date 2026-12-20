@@ -1297,6 +1297,22 @@ both are evaluated by a pure function whose reasons are exactly `would-fire`, `e
 `disabled`, `not-ready` and `error`. `matched` means the trigger would have fired in shadow mode; it
 does not mean anything acted.
 
+The pre-step recorder also appends one bounded `agent/step-phases` record per measured step with
+paired timestamps on the journal clock. The Workflows overview renders the newest five measured
+steps as a read-only `Step preparation` section and `GET /api/workflows/phases?session=<id>` serves
+the same sanitized pairs without prompt text. Its boundaries are plugin-owned: `queue-wait` waits
+behind earlier plugin-recorded events of the same session; `history-seeding` restores trigger
+identities; `history-verification` reads and authenticates run history; `shared-wait` and
+`shared-hold` span cross-process admission wait and hold; `intent` classifies or prepares an
+intent action; `fingerprint` wraps root first-step implementation fingerprinting; the
+`listener:agent/pre-step:before` and `listener:agent/pre-step:after` pairs cover listener work on
+each side of `next()`; and `recorder` covers work inside the recorder from entry to return. A
+missing or unpaired mark shows `Not measured`, while a measured zero stays a duration. Reading the
+surface writes nothing and starts no work. The isolated history bench
+`scripts/manual/bench-session-responsiveness.mjs` measures plugin-owned cold and warm verification
+and revision proofs at small and large fixtures; DSH interaction and model-wait intervals are
+reported as unavailable because this repository does not own those phase marks.
+
 The view projects existing records without copying them: checkpoints from
 `.dsh/work-checkpoints/<sha256(session) first 16 hex>/<turn>.json`, native review
 records from `.dsh/workflows/records/`, and portable `openspec/changes/*/reviews/<taskId>.json`
@@ -1313,7 +1329,7 @@ reason, and links only an evaluation that carries a run id.
 
 The read API is carrier-neutral and GET-only: `GET /api/workflows/events?session=<id>`,
 `GET /api/workflows/runs?session=<id>`, `GET /api/workflows/triggers?session=<id>`,
-`GET /api/workflows/health?session=<id>` and
+`GET /api/workflows/health?session=<id>`, `GET /api/workflows/phases?session=<id>` and
 `GET /api/workflows/evidence?session=<id>&path=<relative>` for redacted record links. Every trigger
 entry carries `counts: { matched, total }` for the requesting session (`0/0` when it never
 evaluated), and the `runs` route accepts `stats=1`, which skips paging and returns
