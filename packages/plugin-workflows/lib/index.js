@@ -13043,11 +13043,13 @@ export function apply(ctx, config = {}, observers) {
             return;
         preExecutePreparing.add(operationKey);
         const scheduledTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
-        const callStillLive = () => !pluginDisposed &&
-            sessionGeneration(sessionId) === requestedGeneration &&
-            (scheduledTurn === undefined ||
-                (turns.get(sessionId) ?? recoveredTurns.get(sessionId)) === scheduledTurn) &&
-            !turnCancelled(sessionId, scheduledTurn);
+        const callStillLive = () => {
+            const currentTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
+            return (!pluginDisposed &&
+                sessionGeneration(sessionId) === requestedGeneration &&
+                currentTurn === scheduledTurn &&
+                !turnCancelled(sessionId, scheduledTurn));
+        };
         backgroundTask(workspace, 'pre-execute', async () => {
             try {
                 await ensureAuth().catch(() => undefined);
