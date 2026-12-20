@@ -18,6 +18,7 @@ const RUN_PHASES = [
     'completed',
     'failed',
     'cancelled',
+    'interrupted',
 ];
 const PHASE_RANK = {
     queued: 0,
@@ -30,8 +31,14 @@ const PHASE_RANK = {
     completed: 7,
     failed: 7,
     cancelled: 7,
+    interrupted: 7,
 };
-const TERMINAL_PHASES = new Set(['completed', 'failed', 'cancelled']);
+const TERMINAL_PHASES = new Set([
+    'completed',
+    'failed',
+    'cancelled',
+    'interrupted',
+]);
 /**
  * Bounded in-memory receipt and background-admission queue for `workflows`
  * start/resume/cancel. Enqueue is synchronous; admission runs afterwards on a

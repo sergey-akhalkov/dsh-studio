@@ -11626,6 +11626,7 @@ window.__ModuleLoader__.load({
       "mutation.phase.completed": "completed",
       "mutation.phase.failed": "failed",
       "mutation.phase.cancelled": "cancelled",
+      "mutation.phase.interrupted": "interrupted",
       "mutation.waiting.admission": "waiting for durable admission",
       "mutation.waiting.preparation": "waiting for input preparation to start",
       "mutation.waiting.preparing-inputs": "preparing review inputs",

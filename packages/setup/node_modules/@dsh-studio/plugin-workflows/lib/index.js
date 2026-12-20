@@ -1507,7 +1507,8 @@ export function apply(ctx, config = {}, observers) {
         forgetPendingMutation(key);
         if (receipt.phase === 'completed' ||
             receipt.phase === 'failed' ||
-            receipt.phase === 'cancelled') {
+            receipt.phase === 'cancelled' ||
+            receipt.phase === 'interrupted') {
             forgetMutation(key);
             return;
         }
@@ -1527,7 +1528,10 @@ export function apply(ctx, config = {}, observers) {
         const requests = mutationRunRequests.get(runId);
         if (requests === undefined)
             return;
-        const terminal = phase === 'completed' || phase === 'failed' || phase === 'cancelled';
+        const terminal = phase === 'completed' ||
+            phase === 'failed' ||
+            phase === 'cancelled' ||
+            phase === 'interrupted';
         for (const key of [...requests]) {
             const identity = mutationIdentities.get(key);
             if (identity === undefined) {
@@ -7477,6 +7481,9 @@ export function apply(ctx, config = {}, observers) {
                 progressRunMutation(run.id, 'failed', run.reason);
             else if (run.status === 'cancelled')
                 progressRunMutation(run.id, 'cancelled', run.reason);
+            else if (run.status === 'interrupted') {
+                progressRunMutation(run.id, 'interrupted', run.reason);
+            }
             const observer = observers?.runPersisted;
             notifyObserver(observer === undefined ? undefined : () => observer(workspace, structuredClone(run)));
         }
@@ -10695,6 +10702,8 @@ export function apply(ctx, config = {}, observers) {
                             run: await stampReviewReservation(nextRun, true),
                             generation: runGeneration(current.id),
                             resumed: true,
+                            resumedPrior: prior,
+                            resumedMarker: `${input.workspace}\u0000${input.definition.id}\u0000${reviewKey}`,
                         };
                         return;
                     }
@@ -10741,6 +10750,8 @@ export function apply(ctx, config = {}, observers) {
                     run: await stampReviewReservation(rebound, true),
                     generation: runGeneration(current.id),
                     resumed: true,
+                    resumedPrior: prior,
+                    resumedMarker: `${input.workspace}\u0000${input.definition.id}\u0000${reviewKey}`,
                 };
             }
             catch {
@@ -15167,6 +15178,26 @@ export function apply(ctx, config = {}, observers) {
                     linkRun(current.id);
                     return current;
                 });
+                const restoreResumedRun = async (resumedRun, generation, prior, marker) => {
+                    if (prior === undefined)
+                        return;
+                    await withRunLock(workspace, resumedRun.id, async () => {
+                        if (runGeneration(resumedRun.id) !== generation)
+                            return;
+                        const current = await readAuthenticatedRun(workspace, resumedRun.id, auth).catch(() => undefined);
+                        if (current === undefined)
+                            return;
+                        if (current.status !== 'running' && current.status !== 'blocked')
+                            return;
+                        const replacement = interruptEndedRun(prior, true, journal.time()) ?? prior;
+                        await writeCommit(workspace, replacement, auth);
+                        bumpRunGeneration(resumedRun.id);
+                        resumedRunIds.delete(resumedRun.id);
+                        if (marker !== undefined && resumedReviewUnits.get(marker) === resumedRun.id) {
+                            resumedReviewUnits.delete(marker);
+                        }
+                    }).catch(() => undefined);
+                };
                 const stoppedStartError = () => new Error('the run start was stopped before it was committed');
                 const reviewStep = definition.steps.find((step) => step.executor === 'review');
                 // A signal-less model start may outlive its turn's in-memory binding
@@ -15446,9 +15477,25 @@ export function apply(ctx, config = {}, observers) {
                             });
                             if (started.kind === 'started') {
                                 if (started.resumed) {
-                                    run = await revalidateReusedRun(started.run);
-                                    if (cancelled())
+                                    const restore = async () => {
+                                        await restoreResumedRun(started.run, started.generation, started.resumedPrior, started.resumedMarker);
+                                    };
+                                    if (cancelled()) {
+                                        await restore();
                                         throw stoppedReview();
+                                    }
+                                    try {
+                                        run = await revalidateReusedRun(started.run);
+                                    }
+                                    catch (error) {
+                                        if (cancelled())
+                                            await restore();
+                                        throw error;
+                                    }
+                                    if (cancelled()) {
+                                        await restore();
+                                        throw stoppedReview();
+                                    }
                                     dispatchNow = run.status === 'running' || run.status === 'blocked';
                                 }
                                 else {

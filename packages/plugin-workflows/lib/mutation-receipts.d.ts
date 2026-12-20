@@ -1,6 +1,8 @@
 import { type RunPhase } from './runtime/contracts.js';
 /** The tool mutations that return a submitted receipt before background admission. */
 export type WorkflowsMutationOperation = 'start' | 'resume' | 'cancel';
+/** Accepted run phases plus the terminal interrupted state of a tracked run. */
+export type WorkflowsMutationPhase = RunPhase | 'interrupted';
 /**
  * The dedupe and receipt-lookup partition of one mutation: a requestId is
  * idempotent only inside one workspace and session.
@@ -12,7 +14,7 @@ export interface WorkflowsMutationScope {
 interface WorkflowsMutationReceiptFields {
     readonly requestId: string;
     readonly operation: WorkflowsMutationOperation;
-    readonly phase: RunPhase;
+    readonly phase: WorkflowsMutationPhase;
     readonly durable: boolean;
     readonly runId?: string;
     readonly stepId?: string;
@@ -28,7 +30,7 @@ export interface WorkflowsMutationAcceptedReceipt extends WorkflowsMutationRecei
     readonly ok: true;
     readonly status: 'accepted';
     readonly durable: true;
-    readonly phase: RunPhase;
+    readonly phase: WorkflowsMutationPhase;
     readonly runId: string;
 }
 export interface WorkflowsMutationCancelledReceipt extends WorkflowsMutationReceiptFields {
@@ -119,7 +121,7 @@ export declare class WorkflowMutationQueue {
      * that is already terminal while its request is still submitted settles the
      * request as cancelled or failed instead.
      */
-    progress(scope: WorkflowsMutationScope, requestId: string, phase: RunPhase, reason?: string): boolean;
+    progress(scope: WorkflowsMutationScope, requestId: string, phase: WorkflowsMutationPhase, reason?: string): boolean;
     /**
      * Cancel a submitted request before it becomes durable. A queued request is
      * cancelled at once; a running admission receives an aborted signal and its
