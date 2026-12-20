@@ -1,8 +1,9 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import type { RuntimeLease } from '../../src/host/runtime/contracts.ts'
+import { LeaseBusyError, LeaseManager } from '../../src/host/runtime/leases.ts'
 import {
   bundleRuntimeChild,
   type ChildHandle,
@@ -186,5 +187,57 @@ describe('multi-process lease ownership', () => {
 
     const log = (await readFile(markerFile, 'utf8')).trim().split('\n')
     expect(log).toEqual(['holder:owner-a:1', 'contender:owner-a:1'])
+  })
+
+  it('does not let a second process write or delete the lock of a live owner with an expired lease', async () => {
+    const directory = await tempDir()
+    const leaseDir = join(directory, 'leases')
+    const markerFile = join(directory, 'execution.log')
+    const holder = start('lock-holder', {
+      leaseDir,
+      ownerId: 'owner-a',
+      markerFile,
+      ttlMs: 150,
+    })
+    const held = await holder.waitFor((message) => message.type === 'lock-held')
+    const heldLease = held.lease as RuntimeLease
+    const lockDir = join(leaseDir, 'lease.lock')
+    const ownerFile = (await readdir(lockDir)).find((entry) => /^owner\..+\.json$/u.test(entry))
+    if (ownerFile === undefined) throw new Error('expected lock owner file')
+    const old = new Date(Date.now() - 600_000)
+    await utimes(join(lockDir, ownerFile), old, old)
+    await utimes(lockDir, old, old)
+
+    const waitMs = Math.max(0, heldLease.expiresAt - Date.now()) + 100
+    await new Promise((resolve) => setTimeout(resolve, waitMs))
+    const successor = new LeaseManager(leaseDir, 'owner-b', { ttlMs: 1000 })
+    const sameOwner = new LeaseManager(leaseDir, 'owner-a', { ttlMs: 1000, lockWaitMs: 30 })
+
+    expect(await successor.acquire()).toBeUndefined()
+    expect(await successor.read()).toEqual(heldLease)
+    expect(await readdir(lockDir)).toContain(ownerFile)
+    let mutated = false
+    const busy = await sameOwner
+      .withFence(heldLease, () => {
+        mutated = true
+        return 'double'
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+    expect(busy).toBeInstanceOf(LeaseBusyError)
+    expect(mutated).toBe(false)
+    expect(await readdir(lockDir)).toContain(ownerFile)
+
+    holder.send({ type: 'release-lock' })
+    await holder.waitFor((message) => message.type === 'lock-released')
+    holder.send({ type: 'release-lease' })
+    expect(await holder.waitFor((message) => message.type === 'done')).toMatchObject({
+      released: true,
+    })
+    const log = (await readFile(markerFile, 'utf8')).trim().split('\n')
+    expect(log).toEqual(['holder:owner-a:1'])
+    expect(await successor.acquire()).toMatchObject({ ownerId: 'owner-b', epoch: 2 })
   })
 })

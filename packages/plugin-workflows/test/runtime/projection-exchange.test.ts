@@ -252,6 +252,7 @@ describe('signed projection exchange', () => {
       publisherEpoch: 1,
       generation: 4,
       publishedAt: 4000,
+      fullSync: true,
       frontiers: [frontier('host-a', 3), frontier('host-b', 4)],
       delta: delta({ generation: 4, evaluatedThrough: 6 }),
     })
@@ -299,6 +300,7 @@ describe('signed projection exchange', () => {
       publisherEpoch: 2,
       generation: 1,
       publishedAt: 6000,
+      fullSync: true,
       frontiers: [frontier('host-a', 3), frontier('host-b', 2)],
       delta: delta({ generation: 6, evaluatedThrough: 6 }),
     })
@@ -316,8 +318,9 @@ describe('signed projection exchange', () => {
       publisherEpoch: 2,
       generation: 2,
       publishedAt: 7000,
+      fullSync: true,
       frontiers: [frontier('host-a', 4), frontier('host-b', 4)],
-      delta: delta({ generation: 7, evaluatedThrough: 6 }),
+      delta: delta({ generation: 20, evaluatedThrough: 6 }),
     })
     await exchange.accept({
       projections: store,
@@ -380,6 +383,114 @@ describe('signed projection exchange', () => {
     )
     expect(replay).toBeInstanceOf(ProjectionStaleError)
     expect(allowed(store)).toBe(false)
+  })
+
+  it('rejects generation gaps until a full synchronization replaces older decisions', async () => {
+    const directory = await tempDir()
+    const exchange = new ProjectionExchange({ directory, workspaceId, hmacKey: key })
+    const store = new ProjectionStore()
+    await exchange.publish({
+      publisherId: 'owner-a',
+      publisherEpoch: 1,
+      generation: 1,
+      publishedAt: 1000,
+      frontiers: [frontier('host-a', 3)],
+      delta: delta({ generation: 1 }),
+    })
+    await exchange.accept({ projections: store })
+    expect(allowed(store)).toBe(true)
+
+    // Generation 2 is missing and could have revoked the ALLOW, so generation 3 cannot apply.
+    await exchange.publish({
+      publisherId: 'owner-a',
+      publisherEpoch: 1,
+      generation: 3,
+      publishedAt: 2000,
+      frontiers: [frontier('host-a', 4)],
+      delta: delta({ generation: 2, evaluatedThrough: 6, decisions: [] }),
+    })
+    const gap = await exchange.accept({ projections: store }).then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    expect(gap).toBeInstanceOf(ProjectionStaleError)
+    expect(gap instanceof Error ? gap.message : '').toContain('generation gap')
+    expect(allowed(store)).toBe(false)
+    expect(store.snapshot(workspaceId).decisions).toHaveLength(0)
+
+    // A full snapshot skipping generations is accepted and contains only its own decisions.
+    const replacement: PreparedDecision = {
+      ...decision,
+      scopeId: 'scope-2',
+      operationFingerprint: 'op-2',
+    }
+    const replacementRequest: GateRequest = {
+      ...request,
+      scopeId: 'scope-2',
+      operationFingerprint: 'op-2',
+    }
+    await exchange.publish({
+      publisherId: 'owner-a',
+      publisherEpoch: 1,
+      generation: 4,
+      publishedAt: 3000,
+      frontiers: [frontier('host-a', 5)],
+      delta: delta({ generation: 10, evaluatedThrough: 6, decisions: [replacement] }),
+      fullSync: true,
+    })
+    await exchange.accept({ projections: store })
+    expect(allowed(store)).toBe(false)
+    expect(
+      preparedDecisionAllows(
+        store.lookupDecision(workspaceId, replacementRequest),
+        replacementRequest,
+      ),
+    ).toBe(true)
+    expect(store.snapshot(workspaceId).decisions).toHaveLength(1)
+
+    // Deltas after the full snapshot must continue contiguously.
+    await exchange.publish({
+      publisherId: 'owner-a',
+      publisherEpoch: 1,
+      generation: 5,
+      publishedAt: 4000,
+      frontiers: [frontier('host-a', 6)],
+      delta: delta({ generation: 11, evaluatedThrough: 6, decisions: [] }),
+    })
+    await exchange.accept({ projections: store })
+    expect(exchange.accepted?.generation).toBe(5)
+
+    // A new publisher epoch also requires a full sync before it can carry authority.
+    await exchange.publish({
+      publisherId: 'owner-b',
+      publisherEpoch: 2,
+      generation: 1,
+      publishedAt: 5000,
+      frontiers: [frontier('host-a', 7)],
+      delta: delta({ generation: 12, evaluatedThrough: 6, decisions: [] }),
+    })
+    const epochGap = await exchange.accept({ projections: store }).then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    expect(epochGap).toBeInstanceOf(ProjectionStaleError)
+    expect(
+      preparedDecisionAllows(
+        store.lookupDecision(workspaceId, replacementRequest),
+        replacementRequest,
+      ),
+    ).toBe(false)
+    await exchange.publish({
+      publisherId: 'owner-b',
+      publisherEpoch: 2,
+      generation: 1,
+      publishedAt: 6000,
+      frontiers: [frontier('host-a', 7)],
+      delta: delta({ generation: 20, evaluatedThrough: 6, decisions: [] }),
+      fullSync: true,
+    })
+    await exchange.accept({ projections: store })
+    expect(store.snapshot(workspaceId).decisions).toHaveLength(0)
   })
 
   it('validates required producer frontiers conservatively', () => {

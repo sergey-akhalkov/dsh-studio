@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -322,5 +322,63 @@ describe('RuntimeLease manager', () => {
     })
     expect(outcome).toBe('holder-committed')
     expect(await contender.withFence(lease, (current) => current.ownerId)).toBe('owner-a')
+  })
+
+  it('never reclaims a live owner lock because of age or lease expiry', async () => {
+    let clock = 1000
+    const directory = await tempDir()
+    const holder = new LeaseManager(directory, 'owner-a', { ttlMs: 100, now: () => clock })
+    const sameOwner = new LeaseManager(directory, 'owner-a', {
+      ttlMs: 100,
+      now: () => clock,
+      lockWaitMs: 20,
+    })
+    const successor = new LeaseManager(directory, 'owner-b', { ttlMs: 100, now: () => clock })
+    const lease = await mustAcquire(holder)
+    let enter: (() => void) | undefined
+    const entered = new Promise<void>((resolve) => {
+      enter = resolve
+    })
+    let finish: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const running = holder.withFence(lease, async () => {
+      enter?.()
+      await gate
+      return 'holder-committed'
+    })
+    await entered
+
+    const lockDir = join(directory, 'lease.lock')
+    const ownerFile = (await readdir(lockDir)).find((entry) => /^owner\..+\.json$/u.test(entry))
+    if (ownerFile === undefined) throw new Error('expected lock owner file')
+    const old = new Date(Date.now() - 600_000)
+    await utimes(join(lockDir, ownerFile), old, old)
+    await utimes(lockDir, old, old)
+    clock = 5000
+
+    expect(await successor.acquire()).toBeUndefined()
+    expect(await successor.read()).toEqual(lease)
+    expect(await readdir(lockDir)).toContain(ownerFile)
+    let mutated = false
+    const busy = await sameOwner
+      .withFence(lease, () => {
+        mutated = true
+        return 'double'
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+    expect(busy).toBeInstanceOf(LeaseBusyError)
+    expect(mutated).toBe(false)
+    expect(await readdir(lockDir)).toContain(ownerFile)
+
+    finish?.()
+    expect(await running).toBe('holder-committed')
+    await expect(readdir(lockDir)).rejects.toMatchObject({ code: 'ENOENT' })
+    const taken = await mustAcquire(successor)
+    expect(taken.epoch).toBe(2)
   })
 })

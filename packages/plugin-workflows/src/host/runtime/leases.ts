@@ -8,7 +8,6 @@ import {
   rename,
   rm,
   rmdir,
-  stat,
   unlink,
   writeFile,
 } from 'node:fs/promises'
@@ -37,7 +36,6 @@ export interface LeaseManagerOptions {
 const DEFAULT_TTL_MS = 30_000
 const LOCK_RETRY_MS = 5
 const LOCK_WAIT_MS = 200
-const LOCK_STALE_MS = 120_000
 const LEASE_FILE = 'lease.json'
 const EPOCH_FILE = 'epoch.json'
 const LOCK_DIR = 'lease.lock'
@@ -150,7 +148,7 @@ async function markerExists(marker: string): Promise<boolean> {
   }
 }
 
-/** Remove only the exact dead owner file; a successor's owner file is never touched. */
+/** Reclaim only a confirmed-dead or explicitly released owner; a live owner's lock is never aged out. */
 async function reclaimLock(lockDir: string): Promise<boolean> {
   let entries: string[]
   try {
@@ -181,14 +179,6 @@ async function reclaimLock(lockDir: string): Promise<boolean> {
       process.kill(pid, 0)
     } catch (error) {
       dead = errno(error) === 'ESRCH'
-    }
-  }
-  if (!dead) {
-    try {
-      const info = await stat(join(lockDir, entry))
-      if (Date.now() - info.mtimeMs >= LOCK_STALE_MS) dead = true
-    } catch {
-      return false
     }
   }
   if (!dead) return false
