@@ -245,6 +245,57 @@ describe('ReviewPreparationOrchestrator', () => {
     expect(historyCalls).toEqual(['rev-1', 'rev-2'])
   })
 
+  it('rechecks each consumer mandatory inputs against shared prewarm data', async () => {
+    const orchestrator = new ReviewPreparationOrchestrator<SnapshotInput>()
+    const verifyHistory = vi.fn(() => ({ verified: true, revision: 'rev-1' }))
+    const prepareInputs = vi.fn(() => fakeInputs())
+    const lookupEvidence = vi.fn(() => [
+      { id: 'evidence-1', text: 'proof one' },
+      { id: 'evidence-2', text: 'proof two' },
+    ])
+    const lookupChangedFiles = vi.fn(() => [
+      { path: 'src/a.ts', diff: 'diff a' },
+      { path: 'src/b.ts', diff: 'diff b' },
+    ])
+    const base = makeRequest(identity({ scopeId: 'task:shared-mandatory' }), {
+      verifyHistory,
+      prepareInputs,
+      lookupEvidence,
+      lookupChangedFiles,
+    })
+    await orchestrator.prewarm(base)
+    expect(verifyHistory).toHaveBeenCalledTimes(1)
+    expect(lookupEvidence).toHaveBeenCalledTimes(1)
+    expect(lookupChangedFiles).toHaveBeenCalledTimes(1)
+    expect(prepareInputs).toHaveBeenCalledTimes(1)
+
+    const first = await orchestrator.prepare({
+      ...base,
+      mandatoryPaths: ['src/a.ts'],
+      mandatoryEvidenceIds: ['evidence-1'],
+    })
+    expect(first.context.files).toEqual({ 'src/a.ts': 'diff a', 'src/b.ts': 'diff b' })
+    expect(first.context.evidence).toEqual({
+      'evidence-1': 'proof one',
+      'evidence-2': 'proof two',
+    })
+    expect(verifyHistory).toHaveBeenCalledTimes(1)
+    expect(prepareInputs).toHaveBeenCalledTimes(2)
+
+    await expect(
+      orchestrator.prepare({
+        ...base,
+        mandatoryPaths: ['src/a.ts', 'src/missing.ts'],
+        mandatoryEvidenceIds: ['evidence-1', 'evidence-missing'],
+      }),
+    ).rejects.toThrow('Missing mandatory review input: src/missing.ts, evidence-missing')
+
+    expect(verifyHistory).toHaveBeenCalledTimes(1)
+    expect(lookupEvidence).toHaveBeenCalledTimes(1)
+    expect(lookupChangedFiles).toHaveBeenCalledTimes(1)
+    expect(prepareInputs).toHaveBeenCalledTimes(2)
+  })
+
   it('rejects invalidated worktree inputs and recomputes from the fresh revision', async () => {
     const dir = await repository()
     await writeFile(join(dir, 'dirty.txt'), 'aaaa')

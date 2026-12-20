@@ -158,6 +158,22 @@ function stagePriority(resolved: RuntimePriority, job: RuntimePriority): Runtime
   return resolved < job ? resolved : job
 }
 
+function assertMandatoryInputs<TSnapshot>(
+  request: ReviewPreparationRequest<TSnapshot>,
+  prepared: PreparedReviewPreparation<TSnapshot>,
+): void {
+  const missing = new Set<string>()
+  for (const path of request.mandatoryPaths ?? []) {
+    if (!Object.hasOwn(prepared.context.files, path)) missing.add(path)
+  }
+  for (const id of request.mandatoryEvidenceIds ?? []) {
+    if (!Object.hasOwn(prepared.context.evidence, id)) missing.add(id)
+  }
+  if (missing.size > 0) {
+    throw new Error(`Missing mandatory review input: ${[...missing].join(', ')}`)
+  }
+}
+
 export class ReviewPreparationOrchestrator<TSnapshot> {
   private readonly cache: PreventiveCache<PreparedReviewPreparation<TSnapshot>>
 
@@ -202,6 +218,7 @@ export class ReviewPreparationOrchestrator<TSnapshot> {
       request.identity,
       async (captured, prepared) => {
         if (!samePreparation(captured, prepared.identity)) return false
+        assertMandatoryInputs(request, prepared)
         if (!(await this.isFresh(request, captured, prepared, signal))) return false
         return samePreparation(captured, prepared.identity)
       },
