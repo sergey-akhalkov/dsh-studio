@@ -12,8 +12,8 @@ Command:
 pnpm exec vitest run packages/plugin-backlog/test/performance-acceptance.test.ts
 ```
 
-Result: **5 tests passed, 0 failed** in the `apply-performance-tuning-automation` worktree based on
-`main` at `aed38c237`. The validation matrix exercised:
+Result on rerun: **5 tests passed, 0 failed** at current HEAD `3949815d0` (merge of prior
+acceptance commit `295862a56` with `main` at `825a5a40b`). The validation matrix exercised:
 
 - **Throwaway environment.** `DSH_HOME` is set to a temporary directory and verified empty and
   unchanged after collection, window, schedule, and publication runs. The fake project and the
