@@ -14002,6 +14002,8 @@ export function apply(
     await walk(join(workspace, 'openspec', 'changes'), 'openspec/changes')
     await walk(join(workspace, '.dsh', 'workflows', 'records'), '.dsh/workflows/records')
     await walk(join(workspace, '.dsh', 'workflows', 'notes'), '.dsh/workflows/notes')
+    await walk(join(workspace, '.dsh', 'workflows', 'receipts'), '.dsh/workflows/receipts')
+    await walk(join(workspace, '.dsh', 'workflows', 'runs'), '.dsh/workflows/runs')
     const evidenceDigest = hash.digest('hex')
     // Git digest excludes engine-owned evidence/notes, so always bind both.
     return gitDigest === undefined
@@ -14126,15 +14128,12 @@ export function apply(
           await new Promise((resolve) => setTimeout(resolve, 10))
         }
         const revision = preExecuteStateRevision(workspace, sessionId)
-        const inputDigest = protectedInputs ? await protectedInputFingerprint(workspace) : undefined
-        if (protectedInputs && inputDigest === undefined) return
         const result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }))
         if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration) return
         if (preExecuteStateRevision(workspace, sessionId) !== revision) return
         const storeRevision = preExecuteStoreRevision(workspace)
-        if (protectedInputs && (await protectedInputFingerprint(workspace)) !== inputDigest) {
-          return
-        }
+        const inputDigest = protectedInputs ? await protectedInputFingerprint(workspace) : undefined
+        if (protectedInputs && inputDigest === undefined) return
         const decision =
           isRecord(result) && result.kind === 'deny'
             ? {
