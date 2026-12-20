@@ -1572,6 +1572,7 @@ function isOwnPreparedRefusalText(text) {
         text.includes('is still pending; retry') ||
         text.includes('is not ready or is unreadable; retry'));
 }
+const TURN_CLOSE_PREFETCH_STOP = Symbol('turn-close-prefetch-stop');
 export function apply(ctx, config = {}, observers) {
     if (config.allowIntent !== undefined && typeof config.allowIntent !== 'boolean') {
         throw new Error('workflows allowIntent must be a boolean');
@@ -2116,6 +2117,7 @@ export function apply(ctx, config = {}, observers) {
     /** One health writer per workspace, created on its first event. */
     const healths = new Map();
     let pluginDisposed = false;
+    let schedulePreparedTurnClosePreview;
     /** Shared dependency-graph review preparation: strict consumers verify inputs; prewarm never authorizes. */
     const hostPreparation = new HostReviewPreparation();
     const prewarmPreparation = new HostReviewPreparation();
@@ -3647,7 +3649,7 @@ export function apply(ctx, config = {}, observers) {
      * reclaim re-verifies the pending steps on each close, session-independently
      * and under the run's lock; it writes only a settlement, never a record.
      */
-    const reclaimRecoveredRuns = async (workspace, session, auth, definitions, runs, stopped) => {
+    const reclaimRecoveredRuns = async (workspace, session, auth, definitions, runs, stopped, onCandidate) => {
         const settledById = new Map();
         const candidates = runs.filter((run) => {
             // Another session's run is never advanced by this close; the exception is
@@ -3674,6 +3676,8 @@ export function apply(ctx, config = {}, observers) {
                 return false;
             return !endedSessionIds.has(run.session);
         });
+        if (candidates.length > 0)
+            onCandidate?.();
         for (const candidate of candidates) {
             try {
                 const generation = runGeneration(candidate.id);
@@ -6156,6 +6160,9 @@ export function apply(ctx, config = {}, observers) {
                     bumpExternalActivity(activeWorkspace, sessionId);
                 recoveredTurns.delete(sessionId);
                 turnSteps.set(sessionId, payload.step);
+                if (!syntheticPendingStep && incomingText !== undefined) {
+                    schedulePreparedTurnClosePreview?.(payload.agent, activeWorkspace, sessionId, payload.turn, sessionGeneration(sessionId));
+                }
                 metricsFor(sessionId, payload.turn);
                 const origin = session.header.origin === 'subagent' ? 'subagent' : 'root';
                 if (origin === 'root' && executionService.enabled) {
@@ -6806,6 +6813,10 @@ export function apply(ctx, config = {}, observers) {
                 }
                 ownPendingRetryTurns.add(retryKey);
                 return;
+            }
+            const previewTurn = turns.get(String(session.id)) ?? recoveredTurns.get(String(session.id));
+            if (previewTurn !== undefined && pendingCallSeq.has(String(exec.callId))) {
+                schedulePreparedTurnClosePreview?.(agent, activeWorkspace, String(session.id), previewTurn, sessionGeneration(String(session.id)));
             }
             if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
                 invalidatePreparedReviewInputs(workspace);
@@ -14892,7 +14903,11 @@ export function apply(ctx, config = {}, observers) {
         }
         return texts.length === 0 ? undefined : texts.join('\n');
     };
-    const evaluateTurnCloseRules = async (payload, steer, expectedGeneration) => {
+    const evaluateTurnCloseRules = async (payload, steer, expectedGeneration, prepareOnly = false) => {
+        const requireLive = () => {
+            if (prepareOnly)
+                throw TURN_CLOSE_PREFETCH_STOP;
+        };
         try {
             if (payload.agent.session.header.origin === 'subagent')
                 return;
@@ -15011,7 +15026,7 @@ export function apply(ctx, config = {}, observers) {
             }
             // A recovered task review whose coverage became complete after startup
             // still owes its completion; the close reclaims it across sessions.
-            const reclaimed = await reclaimRecoveredRuns(workspace, sessionId, auth, definitions, runs, stopped);
+            const reclaimed = await reclaimRecoveredRuns(workspace, sessionId, auth, definitions, runs, stopped, requireLive);
             for (const [id, settled] of reclaimed) {
                 const index = runs.findIndex((entry) => entry.id === id);
                 if (index !== -1)
@@ -15054,6 +15069,7 @@ export function apply(ctx, config = {}, observers) {
                             steers: 0,
                         })),
                     };
+                    requireLive();
                     const persisted = await persistRun(workspace, reopened, auth, runGenerationsAtRead.get(completedVerify.id), sessionGenerationAtRead, completedVerify.updatedAt, stopped);
                     runs.splice(runs.indexOf(completedVerify), 1, persisted);
                 }
@@ -15811,8 +15827,10 @@ export function apply(ctx, config = {}, observers) {
                                 const definitionId = parts[4];
                                 if (definitionId === undefined)
                                     continue;
-                                if (completionTriggered(definitionId))
+                                if (completionTriggered(definitionId)) {
+                                    requireLive();
                                     skippedWholeScope.delete(key);
+                                }
                             }
                         }
                         // A complete plan owes the completion-triggered integration unit
@@ -15843,8 +15861,16 @@ export function apply(ctx, config = {}, observers) {
                         }
                         if (active !== undefined)
                             due = due.filter((row) => active.has(row.change));
-                        dueReviewsByWorkspace.set(workspace, due);
-                        persistDueReviews(workspace);
+                        if (prepareOnly) {
+                            const priorDue = dueReviewsByWorkspace.get(workspace) ?? [];
+                            if (completionDue.length > 0 || JSON.stringify(due) !== JSON.stringify(priorDue)) {
+                                requireLive();
+                            }
+                        }
+                        else {
+                            dueReviewsByWorkspace.set(workspace, due);
+                            persistDueReviews(workspace);
+                        }
                         for (const row of completionDue) {
                             recordDueReview(workspace, {
                                 session: sessionId,
@@ -15907,6 +15933,7 @@ export function apply(ctx, config = {}, observers) {
                             }
                         };
                         const createRunFor = (definition) => async (context, cancelled) => {
+                            requireLive();
                             const outcome = await startDefinitionRun(workspace, definition, event, false, context, cancelled);
                             if (!outcome.ok || outcome.runId === undefined) {
                                 throw new Error(outcome.reason ?? 'the review run was not started');
@@ -16053,6 +16080,7 @@ export function apply(ctx, config = {}, observers) {
                                 if (matched === undefined)
                                     continue;
                                 handledExplicitKeys.add(handledKey);
+                                requireLive();
                                 const started = await startOrResumeReview({
                                     workspace,
                                     sessionId,
@@ -16137,6 +16165,7 @@ export function apply(ctx, config = {}, observers) {
                                 for (const context of contexts) {
                                     if (stopped())
                                         return;
+                                    requireLive();
                                     const outcome = await startOrResumeReview({
                                         workspace,
                                         sessionId,
@@ -16172,6 +16201,7 @@ export function apply(ctx, config = {}, observers) {
                                         // Review the refreshed missing tasks individually, never a
                                         // task the refreshed plan dropped.
                                         for (const task of await refreshedMissingOf(unit.section?.key, unit.missing)) {
+                                            requireLive();
                                             const sub = await startOrResumeReview({
                                                 workspace,
                                                 sessionId,
@@ -16201,8 +16231,17 @@ export function apply(ctx, config = {}, observers) {
                             // Reconcile this change's task rows from the completed
                             // evaluation: the result replaces them, an empty result clears
                             // them, and a still-due unit keeps its observation and sessions.
-                            dueReviewsByWorkspace.set(workspace, reconcileDueReviews(dueReviewsByWorkspace.get(workspace) ?? [], change, taskReview.id, 'tasks', dueRows, new Date(journal.time()).toISOString()));
-                            persistDueReviews(workspace);
+                            const reconciledDue = reconcileDueReviews(dueReviewsByWorkspace.get(workspace) ?? [], change, taskReview.id, 'tasks', dueRows, new Date(journal.time()).toISOString());
+                            if (prepareOnly) {
+                                if (JSON.stringify(reconciledDue) !==
+                                    JSON.stringify(dueReviewsByWorkspace.get(workspace) ?? [])) {
+                                    requireLive();
+                                }
+                            }
+                            else {
+                                dueReviewsByWorkspace.set(workspace, reconciledDue);
+                                persistDueReviews(workspace);
+                            }
                         }
                         if (dispatched.length === 0 || stopped())
                             return;
@@ -16241,7 +16280,9 @@ export function apply(ctx, config = {}, observers) {
             // The owner's first live event after a reload may be this close: adopt a
             // stranded host-ended review here, after ordinary same-unit starts had
             // their precedence in the dispatch above.
-            void adoptInterruptedReviews(workspace, sessionId, payload.agent, payload.turn, turnRequestedAt, stopSignal).catch((error) => publishListenerError(workspace, error));
+            if (!prepareOnly) {
+                void adoptInterruptedReviews(workspace, sessionId, payload.agent, payload.turn, turnRequestedAt, stopSignal).catch((error) => publishListenerError(workspace, error));
+            }
             // Advance every run first: an owned tool step (the review start) must
             // dispatch for every newly checked task before one close is refused.
             const advanced = new Map();
@@ -16292,6 +16333,7 @@ export function apply(ctx, config = {}, observers) {
                             }
                             : run;
                         if (settled !== run) {
+                            requireLive();
                             await persistRun(workspace, settled, auth, generation, sessionGenerationAtRead, run.updatedAt, stopped);
                         }
                         advanced.set(run.id, settled);
@@ -16329,6 +16371,7 @@ export function apply(ctx, config = {}, observers) {
                         endedRunIds.has(run.id) ||
                         disposalFenced.has(run.id) ||
                         endedSessionIds.has(run.session);
+                    requireLive();
                     const current = await advanceRun(workspace, run, definition, payload.agent, auth, legacy.installed, legacy.enabled, payload.turn, generation, sessionGenerationAtRead, stopSignal, runCancelled);
                     advanced.set(run.id, current);
                     advancedGenerations.set(run.id, generation);
@@ -16398,6 +16441,7 @@ export function apply(ctx, config = {}, observers) {
                         status: 'cancelled',
                         updatedAt: journal.time(),
                     };
+                    requireLive();
                     await persistRun(workspace, superseded, auth, advancedGenerations.get(current.id), sessionGenerationAtRead, current.updatedAt, stopped);
                     ordered.splice(ordered.indexOf(run), 1, superseded);
                     continue;
@@ -16479,6 +16523,7 @@ export function apply(ctx, config = {}, observers) {
                     const conflictAt = reviewStep.review?.phase === 'integration'
                         ? await currentConflictAt(workspace, dueChange).catch(() => undefined)
                         : undefined;
+                    requireLive();
                     recordDueReview(workspace, {
                         session: current.session,
                         change: dueChange,
@@ -16554,6 +16599,7 @@ export function apply(ctx, config = {}, observers) {
                 if (outcome.run !== current && !stopped()) {
                     // A completed-soft settlement is final: fence its queued or late
                     // reviewer before persisting so no verdict can publish over it.
+                    requireLive();
                     if (isSoftSettled(outcome.run)) {
                         reviewScheduler.fence(run.id);
                         // A fence is final now: drop the cached and retained PASS at the
@@ -16800,6 +16846,7 @@ export function apply(ctx, config = {}, observers) {
                     const limit = definitions.find((entry) => entry.id === 'retro')?.settings.maxBlocks ?? 3;
                     const alreadyUnchecked = (currentRetro.violations ?? []).some((violation) => violation.reason?.includes('checkpoint freshness refused') === true);
                     if (issue !== undefined && !alreadyUnchecked && blocks < limit) {
+                        requireLive();
                         await persistRun(workspace, {
                             ...incrementTurnBlocks(currentRetro, journal.time()),
                             turnBlocksTurn: payload.turn,
@@ -16808,6 +16855,7 @@ export function apply(ctx, config = {}, observers) {
                         refusedThisClose = true;
                     }
                     else if (issue !== undefined && blocks === limit) {
+                        requireLive();
                         const violated = addViolation(currentRetro, `checkpoint freshness refused ${String(limit)} time(s); the close is allowed once as a VIOLATION`, { at: journal.time() });
                         await persistRun(workspace, { ...violated, turnBlocksTurn: payload.turn, turnBlocks: limit + 1 }, auth, runGenerationsAtRead.get(currentRetro.id), sessionGenerationAtRead, currentRetro.updatedAt, stopped);
                         steer(`Work checkpoint UNCHECKED: ${issue.text} This is not a pass.`);
@@ -16831,6 +16879,8 @@ export function apply(ctx, config = {}, observers) {
             await refreshPromptRuns(workspace);
         }
         catch (error) {
+            if (error === TURN_CLOSE_PREFETCH_STOP)
+                return;
             publishListenerError(workspaceFor(services, payload.agent.session), error);
         }
     };
@@ -16848,6 +16898,78 @@ export function apply(ctx, config = {}, observers) {
             definitionsRevision: definitionsRegistry.revision,
             definitionsFailed: definitionLoadFailed.get(workspace) === true,
         });
+    };
+    const turnClosePreviewScheduled = new Set();
+    const turnClosePreviewDirty = new Set();
+    const beginPreparedTurnClosePreview = (agent, workspace, sessionId, turn, generation) => {
+        if (pluginDisposed ||
+            generation !== sessionGeneration(sessionId) ||
+            turnCancelled(sessionId, turn)) {
+            return;
+        }
+        const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`;
+        if (preparingTurnCloses.has(baseKey)) {
+            turnClosePreviewDirty.add(baseKey);
+            return;
+        }
+        const externalRevision = closeExternalRevision(workspace, sessionId, turn);
+        const closeRevision = { generation, revision: externalRevision };
+        if (!preparedTurnCloses.begin(baseKey, closeRevision))
+            return;
+        preparingTurnCloses.add(baseKey);
+        backgroundTask(workspace, 'turn-close-preview', async () => {
+            let retry = false;
+            try {
+                const stopped = () => pluginDisposed ||
+                    generation !== sessionGeneration(sessionId) ||
+                    turnCancelled(sessionId, turn);
+                if (stopped())
+                    return;
+                const collected = [];
+                await evaluateTurnCloseRules({ agent, turn }, (text) => {
+                    if (!stopped())
+                        collected.push(text);
+                }, generation, true);
+                if (stopped())
+                    return;
+                const finalExternal = closeExternalRevision(workspace, sessionId, turn);
+                if (finalExternal !== externalRevision) {
+                    retry = true;
+                    return;
+                }
+                preparedTurnCloses.publish(baseKey, { generation, revision: finalExternal }, collected);
+            }
+            catch (error) {
+                if (error !== TURN_CLOSE_PREFETCH_STOP)
+                    publishListenerError(workspace, error);
+            }
+            finally {
+                preparingTurnCloses.delete(baseKey);
+                preparedTurnCloses.finish(baseKey);
+                if ((turnClosePreviewDirty.delete(baseKey) || retry) && !pluginDisposed) {
+                    schedulePreparedTurnClosePreview?.(agent, workspace, sessionId, turn, generation);
+                }
+            }
+        });
+    };
+    schedulePreparedTurnClosePreview = (agent, workspace, sessionId, turn, generation) => {
+        if (pluginDisposed || agent.session.header.origin === 'subagent')
+            return;
+        if (generation !== sessionGeneration(sessionId) || turnCancelled(sessionId, turn))
+            return;
+        const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`;
+        if (preparingTurnCloses.has(baseKey)) {
+            turnClosePreviewDirty.add(baseKey);
+            return;
+        }
+        if (turnClosePreviewScheduled.has(baseKey))
+            return;
+        turnClosePreviewScheduled.add(baseKey);
+        const timer = setTimeout(() => {
+            turnClosePreviewScheduled.delete(baseKey);
+            beginPreparedTurnClosePreview(agent, workspace, sessionId, turn, generation);
+        }, 0);
+        timer.unref?.();
     };
     const deliverTurnCloseSteers = (agent, stopSignal, texts) => {
         if (texts.length === 0)

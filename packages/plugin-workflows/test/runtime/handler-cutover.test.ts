@@ -189,6 +189,39 @@ describe('turn close prepared decision boundaries', () => {
 })
 
 describe('handler zero-latency cutover', () => {
+  it('prepares the close decision during the turn so a warm close needs no retry steer', async () => {
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    try {
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+          signal: new AbortController().signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      await new Promise((done) => setTimeout(done, 500))
+      const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
+      expect(turnStopping).toBeDefined()
+      const returned = await turnStopping?.({
+        agent: host.agent,
+        turn: 1,
+        signal: new AbortController().signal,
+      })
+      expect(returned).toBeUndefined()
+      expect(steerTexts(host.steers)).not.toContain(
+        'workflows state is being prepared; retry close',
+      )
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('keeps turn-stopping synchronous under a held admission lock', async () => {
     const workspace = await tempWorkspace()
     const spans: HandlerSpan[] = []

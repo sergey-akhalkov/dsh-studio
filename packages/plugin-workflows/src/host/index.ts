@@ -2422,6 +2422,8 @@ function isOwnPreparedRefusalText(text: string): boolean {
   )
 }
 
+const TURN_CLOSE_PREFETCH_STOP = Symbol('turn-close-prefetch-stop')
+
 export function apply(
   ctx: Context,
   config: WorkflowsConfig = {},
@@ -3030,6 +3032,15 @@ export function apply(
   /** One health writer per workspace, created on its first event. */
   const healths = new Map<string, WorkflowHealth>()
   let pluginDisposed = false
+  let schedulePreparedTurnClosePreview:
+    | ((
+        agent: Agent,
+        workspace: string,
+        sessionId: string,
+        turn: number,
+        generation: number,
+      ) => void)
+    | undefined
   /** Shared dependency-graph review preparation: strict consumers verify inputs; prewarm never authorizes. */
   const hostPreparation = new HostReviewPreparation<PreparedReview>()
   const prewarmPreparation = new HostReviewPreparation<{ readonly changeDigest: string }>()
@@ -4817,6 +4828,7 @@ export function apply(
     definitions: readonly Definition[],
     runs: readonly WorkflowRun[],
     stopped: () => boolean,
+    onCandidate?: () => void,
   ): Promise<Map<string, WorkflowRun>> => {
     const settledById = new Map<string, WorkflowRun>()
     const candidates = runs.filter((run) => {
@@ -4837,6 +4849,7 @@ export function apply(
       if (stopped() || ownerTurnStopped(run.session)) return false
       return !endedSessionIds.has(run.session)
     })
+    if (candidates.length > 0) onCandidate?.()
     for (const candidate of candidates) {
       try {
         const generation = runGeneration(candidate.id)
@@ -7701,6 +7714,15 @@ export function apply(
           if (!syntheticPendingStep) bumpExternalActivity(activeWorkspace, sessionId)
           recoveredTurns.delete(sessionId)
           turnSteps.set(sessionId, payload.step)
+          if (!syntheticPendingStep && incomingText !== undefined) {
+            schedulePreparedTurnClosePreview?.(
+              payload.agent,
+              activeWorkspace,
+              sessionId,
+              payload.turn,
+              sessionGeneration(sessionId),
+            )
+          }
           metricsFor(sessionId, payload.turn)
           const origin = session.header.origin === 'subagent' ? 'subagent' : 'root'
           if (origin === 'root' && executionService.enabled) {
@@ -8455,6 +8477,16 @@ export function apply(
           }
           ownPendingRetryTurns.add(retryKey)
           return
+        }
+        const previewTurn = turns.get(String(session.id)) ?? recoveredTurns.get(String(session.id))
+        if (previewTurn !== undefined && pendingCallSeq.has(String(exec.callId))) {
+          schedulePreparedTurnClosePreview?.(
+            agent,
+            activeWorkspace,
+            String(session.id),
+            previewTurn,
+            sessionGeneration(String(session.id)),
+          )
         }
         if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
           invalidatePreparedReviewInputs(workspace)
@@ -18171,7 +18203,11 @@ export function apply(
     },
     steer: (text: string) => void,
     expectedGeneration: number,
+    prepareOnly = false,
   ): Promise<void> => {
+    const requireLive = (): void => {
+      if (prepareOnly) throw TURN_CLOSE_PREFETCH_STOP
+    }
     try {
       if (payload.agent.session.header.origin === 'subagent') return
       const liveSessionId = String(payload.agent.session.id)
@@ -18304,6 +18340,7 @@ export function apply(
         definitions,
         runs,
         stopped,
+        requireLive,
       )
       for (const [id, settled] of reclaimed) {
         const index = runs.findIndex((entry) => entry.id === id)
@@ -18361,6 +18398,7 @@ export function apply(
               steers: 0,
             })),
           }
+          requireLive()
           const persisted = await persistRun(
             workspace,
             reopened,
@@ -19303,7 +19341,10 @@ export function apply(
                 }
                 const definitionId = parts[4]
                 if (definitionId === undefined) continue
-                if (completionTriggered(definitionId)) skippedWholeScope.delete(key)
+                if (completionTriggered(definitionId)) {
+                  requireLive()
+                  skippedWholeScope.delete(key)
+                }
               }
             }
             // A complete plan owes the completion-triggered integration unit
@@ -19345,8 +19386,15 @@ export function apply(
               }
             }
             if (active !== undefined) due = due.filter((row) => active.has(row.change))
-            dueReviewsByWorkspace.set(workspace, due)
-            persistDueReviews(workspace)
+            if (prepareOnly) {
+              const priorDue = dueReviewsByWorkspace.get(workspace) ?? []
+              if (completionDue.length > 0 || JSON.stringify(due) !== JSON.stringify(priorDue)) {
+                requireLive()
+              }
+            } else {
+              dueReviewsByWorkspace.set(workspace, due)
+              persistDueReviews(workspace)
+            }
             for (const row of completionDue) {
               recordDueReview(workspace, {
                 session: sessionId,
@@ -19413,6 +19461,7 @@ export function apply(
                 context: Readonly<Record<string, unknown>>,
                 cancelled?: () => boolean,
               ): Promise<WorkflowRun> => {
+                requireLive()
                 const outcome = await startDefinitionRun(
                   workspace,
                   definition,
@@ -19589,6 +19638,7 @@ export function apply(
                 })
                 if (matched === undefined) continue
                 handledExplicitKeys.add(handledKey)
+                requireLive()
                 const started = await startOrResumeReview({
                   workspace,
                   sessionId,
@@ -19670,6 +19720,7 @@ export function apply(
                 }
                 for (const context of contexts) {
                   if (stopped()) return
+                  requireLive()
                   const outcome = await startOrResumeReview({
                     workspace,
                     sessionId,
@@ -19705,6 +19756,7 @@ export function apply(
                     // Review the refreshed missing tasks individually, never a
                     // task the refreshed plan dropped.
                     for (const task of await refreshedMissingOf(unit.section?.key, unit.missing)) {
+                      requireLive()
                       const sub = await startOrResumeReview({
                         workspace,
                         sessionId,
@@ -19733,18 +19785,25 @@ export function apply(
               // Reconcile this change's task rows from the completed
               // evaluation: the result replaces them, an empty result clears
               // them, and a still-due unit keeps its observation and sessions.
-              dueReviewsByWorkspace.set(
-                workspace,
-                reconcileDueReviews(
-                  dueReviewsByWorkspace.get(workspace) ?? [],
-                  change,
-                  taskReview.id,
-                  'tasks',
-                  dueRows,
-                  new Date(journal.time()).toISOString(),
-                ),
+              const reconciledDue = reconcileDueReviews(
+                dueReviewsByWorkspace.get(workspace) ?? [],
+                change,
+                taskReview.id,
+                'tasks',
+                dueRows,
+                new Date(journal.time()).toISOString(),
               )
-              persistDueReviews(workspace)
+              if (prepareOnly) {
+                if (
+                  JSON.stringify(reconciledDue) !==
+                  JSON.stringify(dueReviewsByWorkspace.get(workspace) ?? [])
+                ) {
+                  requireLive()
+                }
+              } else {
+                dueReviewsByWorkspace.set(workspace, reconciledDue)
+                persistDueReviews(workspace)
+              }
             }
             if (dispatched.length === 0 || stopped()) return
             // The gate's own decision and steer read the same run list; the new
@@ -19776,14 +19835,16 @@ export function apply(
       // The owner's first live event after a reload may be this close: adopt a
       // stranded host-ended review here, after ordinary same-unit starts had
       // their precedence in the dispatch above.
-      void adoptInterruptedReviews(
-        workspace,
-        sessionId,
-        payload.agent,
-        payload.turn,
-        turnRequestedAt,
-        stopSignal,
-      ).catch((error: unknown) => publishListenerError(workspace, error))
+      if (!prepareOnly) {
+        void adoptInterruptedReviews(
+          workspace,
+          sessionId,
+          payload.agent,
+          payload.turn,
+          turnRequestedAt,
+          stopSignal,
+        ).catch((error: unknown) => publishListenerError(workspace, error))
+      }
       // Advance every run first: an owned tool step (the review start) must
       // dispatch for every newly checked task before one close is refused.
       const advanced = new Map<string, WorkflowRun>()
@@ -19834,6 +19895,7 @@ export function apply(
                 }
               : run
             if (settled !== run) {
+              requireLive()
               await persistRun(
                 workspace,
                 settled,
@@ -19888,6 +19950,7 @@ export function apply(
             endedRunIds.has(run.id) ||
             disposalFenced.has(run.id) ||
             endedSessionIds.has(run.session)
+          requireLive()
           const current = await advanceRun(
             workspace,
             run,
@@ -19966,6 +20029,7 @@ export function apply(
             status: 'cancelled' as const,
             updatedAt: journal.time(),
           }
+          requireLive()
           await persistRun(
             workspace,
             superseded,
@@ -20099,6 +20163,7 @@ export function apply(
             reviewStep.review?.phase === 'integration'
               ? await currentConflictAt(workspace, dueChange).catch(() => undefined)
               : undefined
+          requireLive()
           recordDueReview(workspace, {
             session: current.session,
             change: dueChange,
@@ -20186,6 +20251,7 @@ export function apply(
         if (outcome.run !== current && !stopped()) {
           // A completed-soft settlement is final: fence its queued or late
           // reviewer before persisting so no verdict can publish over it.
+          requireLive()
           if (isSoftSettled(outcome.run)) {
             reviewScheduler.fence(run.id)
             // A fence is final now: drop the cached and retained PASS at the
@@ -20494,6 +20560,7 @@ export function apply(
             (violation) => violation.reason?.includes('checkpoint freshness refused') === true,
           )
           if (issue !== undefined && !alreadyUnchecked && blocks < limit) {
+            requireLive()
             await persistRun(
               workspace,
               {
@@ -20509,6 +20576,7 @@ export function apply(
             steer(issue.text)
             refusedThisClose = true
           } else if (issue !== undefined && blocks === limit) {
+            requireLive()
             const violated = addViolation(
               currentRetro,
               `checkpoint freshness refused ${String(limit)} time(s); the close is allowed once as a VIOLATION`,
@@ -20550,6 +20618,7 @@ export function apply(
       }
       await refreshPromptRuns(workspace)
     } catch (error) {
+      if (error === TURN_CLOSE_PREFETCH_STOP) return
       publishListenerError(workspaceFor(services, payload.agent.session), error)
     }
   }
@@ -20568,6 +20637,82 @@ export function apply(
       definitionsRevision: definitionsRegistry.revision,
       definitionsFailed: definitionLoadFailed.get(workspace) === true,
     })
+  }
+  const turnClosePreviewScheduled = new Set<string>()
+  const turnClosePreviewDirty = new Set<string>()
+  const beginPreparedTurnClosePreview = (
+    agent: Agent,
+    workspace: string,
+    sessionId: string,
+    turn: number,
+    generation: number,
+  ): void => {
+    if (
+      pluginDisposed ||
+      generation !== sessionGeneration(sessionId) ||
+      turnCancelled(sessionId, turn)
+    ) {
+      return
+    }
+    const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`
+    if (preparingTurnCloses.has(baseKey)) {
+      turnClosePreviewDirty.add(baseKey)
+      return
+    }
+    const externalRevision = closeExternalRevision(workspace, sessionId, turn)
+    const closeRevision = { generation, revision: externalRevision }
+    if (!preparedTurnCloses.begin(baseKey, closeRevision)) return
+    preparingTurnCloses.add(baseKey)
+    backgroundTask(workspace, 'turn-close-preview', async () => {
+      let retry = false
+      try {
+        const stopped = (): boolean =>
+          pluginDisposed ||
+          generation !== sessionGeneration(sessionId) ||
+          turnCancelled(sessionId, turn)
+        if (stopped()) return
+        const collected: string[] = []
+        await evaluateTurnCloseRules(
+          { agent, turn },
+          (text) => {
+            if (!stopped()) collected.push(text)
+          },
+          generation,
+          true,
+        )
+        if (stopped()) return
+        const finalExternal = closeExternalRevision(workspace, sessionId, turn)
+        if (finalExternal !== externalRevision) {
+          retry = true
+          return
+        }
+        preparedTurnCloses.publish(baseKey, { generation, revision: finalExternal }, collected)
+      } catch (error) {
+        if (error !== TURN_CLOSE_PREFETCH_STOP) publishListenerError(workspace, error)
+      } finally {
+        preparingTurnCloses.delete(baseKey)
+        preparedTurnCloses.finish(baseKey)
+        if ((turnClosePreviewDirty.delete(baseKey) || retry) && !pluginDisposed) {
+          schedulePreparedTurnClosePreview?.(agent, workspace, sessionId, turn, generation)
+        }
+      }
+    })
+  }
+  schedulePreparedTurnClosePreview = (agent, workspace, sessionId, turn, generation): void => {
+    if (pluginDisposed || agent.session.header.origin === 'subagent') return
+    if (generation !== sessionGeneration(sessionId) || turnCancelled(sessionId, turn)) return
+    const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`
+    if (preparingTurnCloses.has(baseKey)) {
+      turnClosePreviewDirty.add(baseKey)
+      return
+    }
+    if (turnClosePreviewScheduled.has(baseKey)) return
+    turnClosePreviewScheduled.add(baseKey)
+    const timer = setTimeout(() => {
+      turnClosePreviewScheduled.delete(baseKey)
+      beginPreparedTurnClosePreview(agent, workspace, sessionId, turn, generation)
+    }, 0)
+    timer.unref?.()
   }
   const deliverTurnCloseSteers = (
     agent: Agent,
