@@ -39,6 +39,8 @@ export interface WorktreeIndexEntry extends WorktreeFileDigest {
 export interface WorktreeIndexRefreshOptions {
   /** Re-read every dirty/untracked entry even without an invalidation signal. */
   readonly full?: boolean
+  /** Bypass the warm identity fast path and reconcile Git status before publishing state. */
+  readonly reconcile?: boolean
   readonly signal?: AbortSignal
 }
 
@@ -423,6 +425,7 @@ export class WorktreeIndex {
   private refreshQueue: Promise<void> = Promise.resolve()
   private hasState = false
   private hasGitlinks = false
+  private lastStatus: Buffer | undefined
   private gitIdentityKey = ''
   private indexPath = ''
   private statHints = new Map<string, string>()
@@ -550,7 +553,7 @@ export class WorktreeIndex {
   }
 
   private async runRefresh(options: WorktreeIndexRefreshOptions): Promise<WorktreeIndex> {
-    const { full = false, signal } = options
+    const { full = false, reconcile = false, signal } = options
     signal?.throwIfAborted()
     const pendingInvalidations = new Set(this.invalidatedPaths)
     this.invalidatedPaths.clear()
@@ -619,206 +622,253 @@ export class WorktreeIndex {
       if (
         !full &&
         !this.hasGitlinks &&
+        this.completeness &&
         pendingInvalidations.size === 0 &&
         this.hasState &&
         identityKey !== '' &&
         identityKey === this.gitIdentityKey &&
         (await this.statHintsMatch(signal))
       ) {
-        return this
-      }
-
-      let statusRaw: Buffer | undefined
-      let indexRaw: Buffer | undefined
-      if (headOid === undefined) complete = false
-      signal?.throwIfAborted()
-      try {
-        statusRaw = await this.runGit(
-          ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
-          this.root,
-          signal,
-        )
-      } catch (error) {
-        throwIfAborted(signal, error)
-        complete = false
-      }
-      signal?.throwIfAborted()
-      try {
-        indexRaw = await this.runGit(['ls-files', '-s', '-z'], this.root, signal)
-      } catch (error) {
-        throwIfAborted(signal, error)
-        complete = false
-      }
-      signal?.throwIfAborted()
-
-      const parsedIndex: ParsedIndex =
-        indexRaw === undefined ? { records: [], complete: false } : parseIndex(indexRaw)
-      if (!parsedIndex.complete) complete = false
-      const hasGitlinks = parsedIndex.records.some((record) => record.mode === '160000')
-      const parsedStatus: ParsedStatus =
-        statusRaw === undefined ? { records: [], complete: false } : parseStatus(statusRaw)
-      if (!parsedStatus.complete) complete = false
-
-      const indexByPath = new Map<string, IndexRecord>()
-      for (const record of parsedIndex.records) indexByPath.set(record.path, record)
-      const dirtyByPath = new Map<string, StatusRecord>()
-      for (const record of parsedStatus.records) {
-        if (record.code === '??' || record.code === '!!') continue
-        if (UNMERGED_CODES.has(record.code)) complete = false
-        dirtyByPath.set(record.path, record)
-      }
-
-      const tracked = new Map<string, WorktreeIndexEntry>()
-      const dirty = new Map<string, WorktreeIndexEntry>()
-      const untracked = new Map<string, WorktreeIndexEntry>()
-      const digests = new Map<string, WorktreeFileDigest>()
-      const state = {
-        complete,
-      }
-      const addDigest = (path: string, digest: WorktreeFileDigest): WorktreeIndexEntry => {
-        const entry = freezeEntry({ path, ...digest })
-        digests.set(path, digest)
-        return entry
+        if (!reconcile) return this
+        if (this.lastStatus !== undefined) {
+          let reconciledStatus: Buffer | undefined
+          try {
+            reconciledStatus = await this.runGit(
+              ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
+              this.root,
+              signal,
+            )
+          } catch (error) {
+            throwIfAborted(signal, error)
+          }
+          throwIfAborted(signal)
+          if (reconciledStatus?.equals(this.lastStatus) === true) {
+            return this
+          }
+        }
       }
 
       const specificInvalidations = [...pendingInvalidations].filter(
         (path) => path !== '.' && path !== '*' && path !== '..',
       )
-      for (const record of parsedIndex.records) {
-        if (dirtyByPath.has(record.path)) continue
-        const absolute = resolveInside(this.root, record.path)
-        if (this.hasState && absolute !== undefined && record.mode !== '160000') {
-          const explicitlyInvalidated = specificInvalidations.some((path) =>
-            invalidatedPathMatches(path, record.path),
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        complete = identity.proven
+        const walkFull = full || attempt > 0
+        let statusRaw: Buffer | undefined
+        let indexRaw: Buffer | undefined
+        if (headOid === undefined) complete = false
+        signal?.throwIfAborted()
+        try {
+          statusRaw = await this.runGit(
+            ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
+            this.root,
+            signal,
           )
-          const previouslySyntheticDirty = this.dirtyEntries.has(record.path)
-          const oldHint = this.statHints.get(absolute)
-          if (
-            explicitlyInvalidated ||
-            previouslySyntheticDirty ||
-            oldHint !== (await absoluteStatHint(absolute))
-          ) {
-            const currentOid = await gitBlobOidOf(absolute, record.oid, signal)
-            if (currentOid !== record.oid) {
-              signal?.throwIfAborted()
-              const digest = await this.workingDigest(
-                record.path,
-                { full: true, invalidated: true, signal, indexRecord: record, state },
-                this.digestCache,
-              )
-              const entry = addDigest(record.path, digest)
-              dirty.set(
-                record.path,
-                freezeEntry({ ...entry, status: digest.type === 'missing' ? ' D' : ' M' }),
-              )
-              if (digest.type !== 'missing') tracked.set(record.path, entry)
-              continue
+        } catch (error) {
+          throwIfAborted(signal, error)
+          complete = false
+        }
+        signal?.throwIfAborted()
+        try {
+          indexRaw = await this.runGit(['ls-files', '-s', '-z'], this.root, signal)
+        } catch (error) {
+          throwIfAborted(signal, error)
+          complete = false
+        }
+        signal?.throwIfAborted()
+
+        const parsedIndex: ParsedIndex =
+          indexRaw === undefined ? { records: [], complete: false } : parseIndex(indexRaw)
+        if (!parsedIndex.complete) complete = false
+        const hasGitlinks = parsedIndex.records.some((record) => record.mode === '160000')
+        const parsedStatus: ParsedStatus =
+          statusRaw === undefined ? { records: [], complete: false } : parseStatus(statusRaw)
+        if (!parsedStatus.complete) complete = false
+
+        const indexByPath = new Map<string, IndexRecord>()
+        for (const record of parsedIndex.records) indexByPath.set(record.path, record)
+        const dirtyByPath = new Map<string, StatusRecord>()
+        for (const record of parsedStatus.records) {
+          if (record.code === '??' || record.code === '!!') continue
+          if (UNMERGED_CODES.has(record.code)) complete = false
+          dirtyByPath.set(record.path, record)
+        }
+
+        const tracked = new Map<string, WorktreeIndexEntry>()
+        const dirty = new Map<string, WorktreeIndexEntry>()
+        const untracked = new Map<string, WorktreeIndexEntry>()
+        const digests = new Map<string, WorktreeFileDigest>()
+        const state = {
+          complete,
+        }
+        const addDigest = (path: string, digest: WorktreeFileDigest): WorktreeIndexEntry => {
+          const entry = freezeEntry({ path, ...digest })
+          digests.set(path, digest)
+          return entry
+        }
+
+        for (const record of parsedIndex.records) {
+          if (dirtyByPath.has(record.path)) continue
+          const absolute = resolveInside(this.root, record.path)
+          if (this.hasState && absolute !== undefined && record.mode !== '160000') {
+            const explicitlyInvalidated = specificInvalidations.some((path) =>
+              invalidatedPathMatches(path, record.path),
+            )
+            const previouslySyntheticDirty = this.dirtyEntries.has(record.path)
+            const oldHint = this.statHints.get(absolute)
+            if (
+              explicitlyInvalidated ||
+              previouslySyntheticDirty ||
+              oldHint !== (await absoluteStatHint(absolute))
+            ) {
+              const currentOid = await gitBlobOidOf(absolute, record.oid, signal)
+              if (currentOid !== record.oid) {
+                signal?.throwIfAborted()
+                const digest = await this.workingDigest(
+                  record.path,
+                  { full: true, invalidated: true, signal, indexRecord: record, state },
+                  this.digestCache,
+                )
+                const entry = addDigest(record.path, digest)
+                dirty.set(
+                  record.path,
+                  freezeEntry({ ...entry, status: digest.type === 'missing' ? ' D' : ' M' }),
+                )
+                if (digest.type !== 'missing') tracked.set(record.path, entry)
+                continue
+              }
             }
           }
+          const entry = addDigest(record.path, this.gitDigest(record.mode, record.oid))
+          tracked.set(record.path, entry)
         }
-        const entry = addDigest(record.path, this.gitDigest(record.mode, record.oid))
-        tracked.set(record.path, entry)
-      }
 
-      for (const record of parsedStatus.records) {
-        if (record.code === '!!') continue
-        signal?.throwIfAborted()
-        if (record.code === '??') {
+        for (const record of parsedStatus.records) {
+          if (record.code === '!!') continue
+          signal?.throwIfAborted()
+          if (record.code === '??') {
+            const digest = await this.workingDigest(
+              record.path,
+              {
+                full: walkFull,
+                invalidated: [...pendingInvalidations].some((path) =>
+                  invalidatedPathMatches(path, record.path),
+                ),
+                signal,
+                indexRecord: undefined,
+                state,
+              },
+              this.digestCache,
+            )
+            const entry = addDigest(record.path, digest)
+            untracked.set(record.path, entry)
+            continue
+          }
+          const indexRecord = indexByPath.get(record.path)
+          tracked.delete(record.path)
           const digest = await this.workingDigest(
             record.path,
             {
-              full,
+              full: walkFull,
               invalidated: [...pendingInvalidations].some((path) =>
                 invalidatedPathMatches(path, record.path),
               ),
               signal,
-              indexRecord: undefined,
+              indexRecord,
               state,
             },
             this.digestCache,
           )
           const entry = addDigest(record.path, digest)
-          untracked.set(record.path, entry)
-          continue
-        }
-        const indexRecord = indexByPath.get(record.path)
-        tracked.delete(record.path)
-        const digest = await this.workingDigest(
-          record.path,
-          {
-            full,
-            invalidated: [...pendingInvalidations].some((path) =>
-              invalidatedPathMatches(path, record.path),
-            ),
-            signal,
-            indexRecord,
-            state,
-          },
-          this.digestCache,
-        )
-        const entry = addDigest(record.path, digest)
-        dirty.set(
-          record.path,
-          freezeEntry({
-            ...entry,
-            status: record.code,
-            ...(record.originalPath === undefined ? {} : { originalPath: record.originalPath }),
-          }),
-        )
-        if (indexRecord !== undefined && digest.type !== 'missing') tracked.set(record.path, entry)
-      }
-
-      const watchedPaths = new Set<string>()
-      for (const path of indexByPath.keys()) watchedPaths.add(path)
-      for (const path of tracked.keys()) watchedPaths.add(path)
-      for (const path of dirty.keys()) watchedPaths.add(path)
-      for (const path of untracked.keys()) watchedPaths.add(path)
-      for (const record of parsedStatus.records) {
-        watchedPaths.add(record.path)
-        if (record.originalPath !== undefined) watchedPaths.add(record.originalPath)
-      }
-      const watchedDirectories = new Set<string>([this.root])
-      for (const path of watchedPaths) {
-        const absolute = resolveInside(this.root, path)
-        if (absolute === undefined) continue
-        let current = dirname(absolute)
-        for (;;) {
-          if (current === this.root) {
-            watchedDirectories.add(this.root)
-            break
+          dirty.set(
+            record.path,
+            freezeEntry({
+              ...entry,
+              status: record.code,
+              ...(record.originalPath === undefined ? {} : { originalPath: record.originalPath }),
+            }),
+          )
+          if (indexRecord !== undefined && digest.type !== 'missing') {
+            tracked.set(record.path, entry)
           }
-          const rel = relative(this.root, current)
-          if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) break
-          watchedDirectories.add(current)
-          const next = dirname(current)
-          if (next === current) break
-          current = next
         }
-      }
-      const hintTargets = new Set<string>(watchedDirectories)
-      for (const path of watchedPaths) {
-        const absolute = resolveInside(this.root, path)
-        if (absolute !== undefined) hintTargets.add(absolute)
-      }
-      for (const directory of await extraDirectoriesForIndex(this.root, this.runGit, signal)) {
-        hintTargets.add(directory)
-      }
-      const statHints = await collectStatHints([...hintTargets])
 
-      complete = complete && state.complete
-      this.headOid = headOid
-      this.indexRevision = indexRaw === undefined ? '' : sha256Hex(indexRaw)
-      this.trackedEntries = tracked
-      this.dirtyEntries = dirty
-      this.untrackedEntries = untracked
-      this.contentDigests = digests
-      this.completeness = complete
-      this.gitIdentityKey = identityKey
-      this.hasGitlinks = hasGitlinks
-      this.statHints = statHints
-      this.hasState = true
-      this.canonicalCache = undefined
-      return this
+        const watchedPaths = new Set<string>()
+        for (const path of indexByPath.keys()) watchedPaths.add(path)
+        for (const path of tracked.keys()) watchedPaths.add(path)
+        for (const path of dirty.keys()) watchedPaths.add(path)
+        for (const path of untracked.keys()) watchedPaths.add(path)
+        for (const record of parsedStatus.records) {
+          watchedPaths.add(record.path)
+          if (record.originalPath !== undefined) watchedPaths.add(record.originalPath)
+        }
+        const watchedDirectories = new Set<string>([this.root])
+        for (const path of watchedPaths) {
+          const absolute = resolveInside(this.root, path)
+          if (absolute === undefined) continue
+          let current = dirname(absolute)
+          for (;;) {
+            if (current === this.root) {
+              watchedDirectories.add(this.root)
+              break
+            }
+            const rel = relative(this.root, current)
+            if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) break
+            watchedDirectories.add(current)
+            const next = dirname(current)
+            if (next === current) break
+            current = next
+          }
+        }
+        const hintTargets = new Set<string>(watchedDirectories)
+        for (const path of watchedPaths) {
+          const absolute = resolveInside(this.root, path)
+          if (absolute !== undefined) hintTargets.add(absolute)
+        }
+        for (const directory of await extraDirectoriesForIndex(this.root, this.runGit, signal)) {
+          hintTargets.add(directory)
+        }
+        const statHints = await collectStatHints([...hintTargets])
+
+        // Reconcile Git status after the stat-hint snapshot. A file created
+        // between the first status and the hints would otherwise be stored with
+        // hints that already include its directory mutation, letting every
+        // later warm refresh accept a missing entry.
+        if (statusRaw !== undefined) {
+          let reconciledStatus: Buffer | undefined
+          try {
+            reconciledStatus = await this.runGit(
+              ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
+              this.root,
+              signal,
+            )
+          } catch (error) {
+            throwIfAborted(signal, error)
+          }
+          throwIfAborted(signal)
+          if (reconciledStatus === undefined || !reconciledStatus.equals(statusRaw)) {
+            if (attempt < 2) continue
+            throw new Error('the worktree index could not be reconciled with Git status')
+          }
+        }
+
+        complete = complete && state.complete
+        this.headOid = headOid
+        this.indexRevision = indexRaw === undefined ? '' : sha256Hex(indexRaw)
+        this.trackedEntries = tracked
+        this.dirtyEntries = dirty
+        this.untrackedEntries = untracked
+        this.contentDigests = digests
+        this.completeness = complete
+        this.gitIdentityKey = identityKey
+        this.hasGitlinks = hasGitlinks
+        this.statHints = statHints
+        this.lastStatus = statusRaw === undefined ? undefined : Buffer.from(statusRaw)
+        this.hasState = true
+        this.canonicalCache = undefined
+        return this
+      }
+      throw new Error('the worktree index refresh did not stabilize')
     } catch (error) {
       for (const path of pendingInvalidations) this.invalidatedPaths.add(path)
       if (signal?.aborted === true) throw signal.reason ?? error

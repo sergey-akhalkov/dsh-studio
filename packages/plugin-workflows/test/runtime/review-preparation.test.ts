@@ -391,6 +391,41 @@ describe('WorktreeIndex', () => {
     expect(index.canonicalDigest()).not.toBe(clean)
   })
 
+  it('reconciles Git status before publishing index state when a file appears during the walk', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await writeFile(join(dir, 'src', 'existing.ts'), 'export const existing = 1\n')
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+
+    const racedPath = join(dir, 'src', 'raced.txt')
+    let injected = false
+    const runner: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (
+        !injected &&
+        args[0] === 'ls-files' &&
+        args.includes('--ignored') &&
+        args.includes('--directory')
+      ) {
+        injected = true
+        await writeFile(racedPath, 'raced\n')
+      }
+      return defaultGit(args, cwd, signal, env, stdin)
+    }
+    const index = new WorktreeIndex(dir, runner)
+    await index.refresh()
+    expect(injected).toBe(true)
+    expect(index.untrackedEntries.get('src/raced.txt')?.sha256).toBe(sha256('raced\n'))
+    const digest = index.canonicalDigest()
+
+    // The stored hints were captured after the raced file appeared; the warm
+    // refresh must still see its entry instead of accepting stale metadata.
+    await index.refresh()
+    expect(index.untrackedEntries.get('src/raced.txt')?.sha256).toBe(sha256('raced\n'))
+    expect(index.canonicalDigest()).toBe(digest)
+  })
+
   it('marks completeness false when Git fails or the index is uncertain', async () => {
     const dir = await repository()
     await writeFile(join(dir, 'a.txt'), 'a\n')
@@ -1849,6 +1884,64 @@ describe('indexed review snapshot input trees', () => {
     expect(
       existsSync(join(dir, '.dsh', 'workflows', 'snapshots', 'indexed-concurrent.lease')),
     ).toBe(false)
+  })
+
+  it('reconciles status on the indexed tree fast path when a file appears during the walk', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await writeFile(join(dir, 'src', 'clean.ts'), 'export const clean = 1\n')
+    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '- [ ] 1.1 Task\n')
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+
+    clearPreparedReviewInputs()
+    clearReviewSnapshotCache(dir)
+    const racedPath = join(dir, 'src', 'raced.txt')
+    let injected = false
+    const runner: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (
+        !injected &&
+        args[0] === 'ls-files' &&
+        args.includes('--ignored') &&
+        args.includes('--directory')
+      ) {
+        injected = true
+        await writeFile(racedPath, 'raced\n')
+      }
+      return defaultGit(args, cwd, signal, env, stdin)
+    }
+    const signal = new AbortController().signal
+    const first = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'indexed-race-a',
+      runner,
+      signal,
+    )
+    if (first === undefined) throw new Error('expected the reconciled indexed snapshot')
+    expect(injected).toBe(true)
+    const oracle = await legacyInputTree(dir, 'openspec/changes/change-a')
+    expect(first.tree).toBe(oracle)
+    expect(await readFile(join(first.worktree, 'src', 'raced.txt'), 'utf8')).toBe('raced\n')
+
+    // Repeated preparation must serve the reconciled tree, never a stale cached
+    // tree that predates the new file.
+    const second = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'indexed-race-b',
+      runner,
+      signal,
+    )
+    if (second === undefined) throw new Error('expected the repeated indexed snapshot')
+    expect(second.tree).toBe(oracle)
+    expect(await readFile(join(second.worktree, 'src', 'raced.txt'), 'utf8')).toBe('raced\n')
+    expect(await reviewInputTree(dir, { dir: changeDir }, defaultGit, signal)).toBe(oracle)
+    await discardReviewSnapshot(dir, 'indexed-race-a', defaultGit)
+    await discardReviewSnapshot(dir, 'indexed-race-b', defaultGit)
   })
 
   it('never includes a gitignored file left on disk after git rm --cached', async () => {

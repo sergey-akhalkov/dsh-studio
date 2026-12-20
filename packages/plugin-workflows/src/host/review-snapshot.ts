@@ -1204,7 +1204,9 @@ async function writeIndexedInputTree(
   const tree = (await runGit(['write-tree'], root, signal, env)).toString('utf8').trim()
   throwIfAborted(signal)
   try {
-    await index.refresh({ signal })
+    // Reconcile Git status instead of trusting the warm identity fast path: a
+    // file created while the tree was assembled must invalidate the cached tree.
+    await index.refresh({ reconcile: true, signal })
   } catch (error) {
     throwIfAborted(signal, error)
     throw error
