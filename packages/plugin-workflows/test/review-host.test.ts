@@ -117,7 +117,17 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       return actual.writeFile(...args)
     }) as typeof actual.writeFile,
     rename: (async (...args: Parameters<typeof actual.rename>) => {
-      const renamed = await actual.rename(...args)
+      let renamed: void | undefined
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          renamed = await actual.rename(...args)
+          break
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if ((code !== 'EPERM' && code !== 'EBUSY') || attempt >= 20) throw error
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+      }
       const target = normalize(args[1])
       if (
         fsFaults.pauseRename !== undefined &&
