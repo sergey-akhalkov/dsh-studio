@@ -11,6 +11,10 @@ import {
   type StoredOwnerIntakeRecord,
 } from '../../src/host/runtime/owner-intake.ts'
 import {
+  OwnerIntakeIncomingJournal,
+  ownerIntakeIncomingFile,
+} from '../../src/host/runtime/owner-intake-incoming.ts'
+import {
   OwnerIntakeFileStorage,
   ownerIntakeStateFile,
 } from '../../src/host/runtime/owner-intake-storage.ts'
@@ -502,7 +506,7 @@ if (mode === 'owner') {
       ok: true,
       duplicate: false,
       status: 'pending',
-      durable: false,
+      durable: true,
     })
     owner.send({ type: 'release' })
     await owner.waitFor('released')
@@ -677,7 +681,7 @@ if (mode === 'legacy-owner') {
       ok: true,
       duplicate: false,
       status: 'pending',
-      durable: false,
+      durable: true,
     })
     expect((await readdir(ownerDir)).includes('owner.json')).toBe(true)
     owner.kill()
@@ -990,13 +994,13 @@ if (mode === 'owner') {
       ok: true,
       duplicate: false,
       status: 'pending',
-      durable: false,
+      durable: true,
     })
     expect(submitted.otherResult).toEqual({
       ok: true,
       duplicate: false,
       status: 'pending',
-      durable: false,
+      durable: true,
     })
     owner.send({ type: 'release' })
     await owner.waitFor('released')
@@ -1071,5 +1075,170 @@ if (mode === 'owner') {
     })
     await verify.release()
     expect(await absent(`${file}.owner`)).toBe(true)
+  }, 60_000)
+
+  it('durably journals a second-process past-turn event and replays it after that process restarts and ownership changes', async () => {
+    const workspace = await tempDirectory()
+    const file = ownerIntakeStateFile(workspace)
+    const pastPayload = {
+      eventId: 'evt-past',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'scope-past',
+      originTurn: 1,
+      workspaceId: workspace,
+      repositoryId: workspace,
+      text: 'past turn request',
+      nested: { label: 'past-payload' },
+    }
+    const bundle = await buildBundle(`
+import { OwnerIntakeFileStorage } from '../../src/host/runtime/owner-intake-storage.ts'
+import { OwnerIntakeRetry } from '../../src/host/runtime/owner-intake.ts'
+import { ProjectionStore } from '../../src/host/runtime/projections.ts'
+const [mode, file, workspaceId, keyHex, eventId, scopeId, payloadJson] = process.argv.slice(2)
+const send = (message) => process.send === undefined ? undefined : new Promise((resolve) => process.send(message, () => resolve(undefined)))
+const storage = new OwnerIntakeFileStorage({ workspaceId, file, key: () => Buffer.from(keyHex ?? '', 'hex') })
+if (mode === 'owner') {
+  await storage.load()
+  storage.remember('evt-owner-existing', { eventId: 'evt-owner-existing' })
+  await storage.save([{ eventId: 'evt-owner-existing', scopeId: 'scope-owner', status: 'pending', attempts: 0, nextAttemptAt: Date.now() + 600000 }])
+  await send({ type: 'ready', pid: process.pid })
+  process.on('message', async (message) => {
+    if (message?.type === 'release') {
+      await storage.release()
+      await send({ type: 'released' })
+      process.exit(0)
+    }
+  })
+  setInterval(() => {}, 1000)
+} else if (mode === 'submitter') {
+  const intake = new OwnerIntakeRetry({
+    workspaceId,
+    projections: new ProjectionStore(),
+    storage,
+    baseDelayMs: 20,
+    maxDelayMs: 40,
+    random: () => 0,
+    apply: async () => ({ status: 'applied' }),
+  })
+  const input = JSON.parse(payloadJson)
+  const result = await intake.rememberAndSubmit({ eventId, scopeId }, input)
+  const duplicate = await intake.rememberAndSubmit({ eventId, scopeId }, input)
+  await send({ type: 'submitted', result, duplicate })
+  process.exit(0)
+} else {
+  let applied = 0
+  let intake
+  intake = new OwnerIntakeRetry({
+    workspaceId,
+    projections: new ProjectionStore(),
+    storage,
+    baseDelayMs: 20,
+    maxDelayMs: 40,
+    random: () => 0,
+    apply: (observation) => {
+      applied += 1
+      const payload = storage.payloadOf(observation.eventId)
+      const timer = setInterval(() => {
+        if (intake.inspect(observation.eventId) !== undefined) return
+        clearInterval(timer)
+        void send({ type: 'applied', eventId: observation.eventId, scopeId: observation.scopeId, payload, applied })
+      }, 5)
+      return { status: 'applied' }
+    },
+  })
+  await intake.start()
+  await send({ type: 'waiting', blocked: intake.checkProtected(scopeId) })
+  process.on('message', async (message) => {
+    if (message?.type === 'finish') {
+      await intake.dispose()
+      await storage.release()
+      await send({ type: 'released', applied })
+      process.exit(0)
+    }
+  })
+  setInterval(() => {}, 1000)
+}
+`)
+    const args = [
+      file,
+      ownerIntakeWorkspaceKey(workspace),
+      KEY_HEX,
+      'evt-past',
+      'scope-past',
+      JSON.stringify(pastPayload),
+    ]
+    const journal = new OwnerIntakeIncomingJournal({
+      workspaceId: ownerIntakeWorkspaceKey(workspace),
+      file: ownerIntakeIncomingFile(workspace),
+      key: () => KEY,
+    })
+    const owner = spawnChild(bundle, ['owner', ...args])
+    await owner.waitFor('ready')
+    const submitter = spawnChild(bundle, ['submitter', ...args])
+    const submitted = await submitter.waitFor('submitted', 30_000)
+    expect(submitted.result).toEqual({
+      ok: true,
+      duplicate: false,
+      status: 'pending',
+      durable: true,
+    })
+    expect(submitted.duplicate).toEqual({
+      ok: true,
+      duplicate: true,
+      status: 'pending',
+      durable: true,
+    })
+    await submitter.waitExit()
+    const pending = await journal.pending()
+    expect(pending).toEqual([
+      {
+        eventId: 'evt-past',
+        scopeId: 'scope-past',
+        payload: pastPayload,
+        enqueuedAt: expect.any(Number),
+      },
+    ])
+
+    const restarted = spawnChild(bundle, ['restart', ...args])
+    const waiting = await restarted.waitFor('waiting', 30_000)
+    expect(waiting.blocked).toEqual({
+      allowed: false,
+      reason: 'owner_intake_unavailable',
+      eventIds: [],
+      retryable: true,
+    })
+    owner.send({ type: 'release' })
+    await owner.waitFor('released')
+    await owner.waitExit()
+    const applied = await restarted.waitFor('applied', 30_000)
+    expect(applied).toEqual({
+      type: 'applied',
+      eventId: 'evt-past',
+      scopeId: 'scope-past',
+      payload: pastPayload,
+      applied: 1,
+    })
+    restarted.send({ type: 'finish' })
+    const released = await restarted.waitFor('released', 30_000)
+    expect(released.applied).toBe(1)
+    await restarted.waitExit()
+    expect(await journal.pending()).toEqual([])
+
+    const verify = storageFor(workspace)
+    const records = await verify.load()
+    expect(records).toEqual([
+      {
+        eventId: 'evt-owner-existing',
+        scopeId: 'scope-owner',
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: expect.any(Number),
+      },
+    ])
+    expect(verify.payloadOf('evt-owner-existing')).toEqual({ eventId: 'evt-owner-existing' })
+    expect(verify.payloadOf('evt-past')).toBeUndefined()
+    await verify.release()
+    expect(await absent(`${file}.owner`)).toBe(true)
+    expect(await absent(`${ownerIntakeIncomingFile(workspace)}.lock`)).toBe(true)
   }, 60_000)
 })

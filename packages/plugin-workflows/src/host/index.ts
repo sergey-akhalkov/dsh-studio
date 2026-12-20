@@ -2401,6 +2401,34 @@ export const Config: ReturnType<typeof z.object> = new Proxy(configSchema, {
   },
 }) as ReturnType<typeof z.object>
 
+/** Whether a tool result is only this plugin's own retryable PENDING refusal. */
+function isOwnPreparedRefusalResult(result: unknown): boolean {
+  let text = ''
+  try {
+    text = boundedToolResultText(result as ToolExecutionResult, 8_000).text
+  } catch {
+    text = ''
+  }
+  const record =
+    typeof result === 'object' && result !== null
+      ? (result as { readonly error?: unknown })
+      : undefined
+  const errorMessage =
+    typeof record?.error === 'object' &&
+    record.error !== null &&
+    typeof (record.error as { readonly message?: unknown }).message === 'string'
+      ? String((record.error as { readonly message: unknown }).message)
+      : ''
+  const message = `${text}\n${errorMessage}`
+  return (
+    message.includes('workflows state is being prepared') ||
+    message.includes('is being prepared; retry the call') ||
+    message.includes('managed merge decision is being prepared') ||
+    message.includes('PENDING defer-unavailable') ||
+    message.includes('is refused: PENDING ')
+  )
+}
+
 export function apply(
   ctx: Context,
   config: WorkflowsConfig = {},
@@ -3315,6 +3343,10 @@ export function apply(
   /** Monotonic significant external activity; synthetic pending-close steps do not bump it. */
   const externalActivityEpochs = new Map<string, number>()
   const workspaceExternalActivityEpochs = new Map<string, number>()
+  /** Turns whose next step is only retrying an own prepared PENDING refusal. */
+  const ownPendingRetryTurns = new Set<string>()
+  const ownPendingRetryKey = (sessionId: string, turn: number | undefined): string =>
+    `${sessionId}\u0000${String(turn ?? -1)}`
   const PENDING_CLOSE_STEER = 'workflows state is being prepared; retry close'
   const bumpWorkspaceExternalActivity = (workspace: string): void => {
     const workspaceKey = workspaceStoreKey(workspace)
@@ -5263,6 +5295,8 @@ export function apply(
       /** The change and lane this writer delivers when it exits. */
       readonly change?: string
       readonly lane?: string
+      /** The original reservation owner when a retried callId reuses this start. */
+      readonly reservationCallId?: string
     }
   >()
   const laneAssignmentsFor = (session: string, change: string): Map<string, LaneAssignment> => {
@@ -5294,6 +5328,10 @@ export function apply(
     readonly cwd?: string
     /** The verified linked-worktree root of a write lane. */
     readonly root?: string
+    /** The reservation owner in the lane root store when a retried callId reuses this start. */
+    readonly reservationCallId?: string
+    /** The operation identity (not the call id) of the prepared lane guard. */
+    readonly operationKey?: string
   }
   const pendingLaneStarts = new Map<string, PendingLaneStart[]>()
   /** Failed calls whose in-flight root preparation must not publish a reservation. */
@@ -5346,6 +5384,49 @@ export function apply(
     }
   >()
 
+  const rebindPendingLaneStart = (
+    session: string,
+    fromCallId: string,
+    toCallId: string,
+  ): PendingLaneStart | undefined => {
+    const queue = pendingLaneStarts.get(session) ?? []
+    const previous = queue.find((entry) => entry.callId === fromCallId)
+    if (previous === undefined) return undefined
+    if (fromCallId === toCallId) return previous
+    const rebound: PendingLaneStart = {
+      ...previous,
+      callId: toCallId,
+      reservationCallId: previous.reservationCallId ?? fromCallId,
+    }
+    pendingLaneStarts.set(session, [
+      ...queue.filter((entry) => entry.callId !== fromCallId && entry.callId !== toCallId),
+      rebound,
+    ])
+    for (const map of [laneStartResults, laneStartReceipts]) {
+      const fromKey = `${session}\u0000${fromCallId}`
+      const toKey = `${session}\u0000${toCallId}`
+      const value = map.get(fromKey)
+      if (value === undefined) continue
+      map.delete(fromKey)
+      if (!map.has(toKey)) map.set(toKey, value)
+    }
+    return rebound
+  }
+  /** Find the pending start for this operation identity, rebinding a retried callId safely. */
+  const pendingLaneStartFor = (
+    session: string,
+    callId: string,
+    operationKey?: string,
+  ): PendingLaneStart | undefined => {
+    const queue = pendingLaneStarts.get(session) ?? []
+    const direct = queue.find((entry) => entry.callId === callId)
+    if (direct !== undefined) return direct
+    if (operationKey === undefined) return undefined
+    const previous = queue.find((entry) => entry.operationKey === operationKey)
+    return previous === undefined
+      ? undefined
+      : rebindPendingLaneStart(session, previous.callId, callId)
+  }
   /** Bind one tagged call to its returned child handle and publish the assignment. */
   const completeLaneStart = (
     session: string,
@@ -5364,6 +5445,9 @@ export function apply(
     laneRootChildren.set(laneChildKey(session, handle), {
       callId: pending.callId,
       session,
+      ...(pending.reservationCallId === undefined
+        ? {}
+        : { reservationCallId: pending.reservationCallId }),
       ...(pending.store === undefined ? {} : { store: pending.store }),
       ...(pending.root === undefined ? {} : { root: pending.root }),
       ...(pending.change === '' ? {} : { change: pending.change }),
@@ -5381,9 +5465,13 @@ export function apply(
       ...(pending.root === undefined ? {} : { root: pending.root }),
     })
     if (pending.mode === 'write') {
-      void markLaneRootLive(workspace, pending.callId, handle, session, pending.store).catch(
-        () => undefined,
-      )
+      void markLaneRootLive(
+        workspace,
+        pending.reservationCallId ?? pending.callId,
+        handle,
+        session,
+        pending.store,
+      ).catch(() => undefined)
       if (pending.change !== '') {
         void recordLaneDispatch(
           workspace,
@@ -7447,9 +7535,14 @@ export function apply(
           const previousTurn = turns.get(sessionId)
           turns.set(sessionId, payload.turn)
           const incomingText = lastUserText(payload.messages as readonly unknown[])
+          const pendingRetryKey = ownPendingRetryKey(sessionId, payload.turn)
+          const retryingOwnPendingRefusal =
+            previousTurn === payload.turn && ownPendingRetryTurns.has(pendingRetryKey)
           const syntheticPendingStep =
-            previousTurn === payload.turn &&
-            (incomingText === undefined || incomingText === PENDING_CLOSE_STEER)
+            retryingOwnPendingRefusal ||
+            (previousTurn === payload.turn &&
+              (incomingText === undefined || incomingText === PENDING_CLOSE_STEER))
+          if (retryingOwnPendingRefusal) ownPendingRetryTurns.delete(pendingRetryKey)
           if (syntheticPendingStep) {
             const stepEpochKey = closeStepEpochKey(activeWorkspace, sessionId, payload.turn)
             pendingCloseStepEpochs.set(
@@ -8184,6 +8277,19 @@ export function apply(
         workspace = workspaceFor(services, session)
         if (workspace === undefined) return
         const activeWorkspace = workspace
+        if (isOwnPreparedRefusalResult(result)) {
+          pendingCallSeq.delete(String(exec.callId))
+          const retryKey = ownPendingRetryKey(
+            String(session.id),
+            turns.get(String(session.id)) ?? recoveredTurns.get(String(session.id)),
+          )
+          if (ownPendingRetryTurns.size >= 512) {
+            const oldest = ownPendingRetryTurns.values().next().value
+            if (oldest !== undefined) ownPendingRetryTurns.delete(oldest)
+          }
+          ownPendingRetryTurns.add(retryKey)
+          return
+        }
         if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
           invalidatePreparedReviewInputs(workspace)
           invalidateHostReviewPreparation(workspace)
@@ -8252,9 +8358,12 @@ export function apply(
           // Only a call the lane module knows can hold a reservation; an
           // unrelated failed tool call must not touch the lane store.
           if (affected && !started) {
-            void releaseLaneRoot(workspace, callId, sessionId, failedPending?.store).catch(
-              () => undefined,
-            )
+            void releaseLaneRoot(
+              workspace,
+              failedPending?.reservationCallId ?? callId,
+              sessionId,
+              failedPending?.store,
+            ).catch(() => undefined)
           }
         }
         // A successful worker receipt names an activation, not the child
@@ -8302,9 +8411,12 @@ export function apply(
                           sessionId,
                         )
                   if (saved) {
-                    await releaseLaneRoot(workspace, callId, sessionId, pending.store).catch(
-                      () => undefined,
-                    )
+                    await releaseLaneRoot(
+                      workspace,
+                      pending.reservationCallId ?? callId,
+                      sessionId,
+                      pending.store,
+                    ).catch(() => undefined)
                   }
                 })().catch(() => undefined)
               }
@@ -8377,9 +8489,12 @@ export function apply(
                       ? false
                       : await rememberRetiredRoot(storeRoot, retiredHandle, current.root, sessionId)
                   if (saved) {
-                    await releaseLaneRoot(workspace, callId, sessionId, current.store).catch(
-                      () => undefined,
-                    )
+                    await releaseLaneRoot(
+                      workspace,
+                      current.reservationCallId ?? callId,
+                      sessionId,
+                      current.store,
+                    ).catch(() => undefined)
                   }
                 }
                 return
@@ -8407,9 +8522,12 @@ export function apply(
                     sessionId,
                   )
                   if (saved) {
-                    await releaseLaneRoot(workspace, callId, sessionId, current.store).catch(
-                      () => undefined,
-                    )
+                    await releaseLaneRoot(
+                      workspace,
+                      current.reservationCallId ?? callId,
+                      sessionId,
+                      current.store,
+                    ).catch(() => undefined)
                   }
                 } else {
                   laneStartReceipts.set(key, resolved)
@@ -8995,13 +9113,9 @@ export function apply(
                 // release could remove the reservation a resume just reacquired.
                 if (!saved) return
                 if (reserved !== undefined) {
-                  cancelledLaneStarts.add(`${reserved.session}\u0000${reserved.callId}`)
-                  await releaseLaneRoot(
-                    workspace,
-                    reserved.callId,
-                    reserved.session,
-                    reserved.store,
-                  )
+                  const releaseCallId = reserved.reservationCallId ?? reserved.callId
+                  cancelledLaneStarts.add(`${reserved.session}\u0000${releaseCallId}`)
+                  await releaseLaneRoot(workspace, releaseCallId, reserved.session, reserved.store)
                 } else {
                   if (durable?.callId !== undefined) {
                     cancelledLaneStarts.add(`${ownerSession}\u0000${durable.callId}`)
@@ -9034,9 +9148,12 @@ export function apply(
               laneStartResults.delete(key)
               laneStartReceipts.delete(key)
               if (workspace !== undefined && pending.root !== undefined) {
-                void releaseLaneRoot(workspace, pending.callId, session, pending.store).catch(
-                  () => undefined,
-                )
+                void releaseLaneRoot(
+                  workspace,
+                  pending.reservationCallId ?? pending.callId,
+                  session,
+                  pending.store,
+                ).catch(() => undefined)
               }
             }
             for (const [change, lanes] of [...(laneAssignments.get(session) ?? [])]) {
@@ -14205,6 +14322,72 @@ export function apply(
     return undefined
   }
 
+  /** Shared update_goal/complete gate used by pre-execute and protected retries. */
+  const goalCompletionGateRefusal = async (
+    workspace: string,
+    sessionId: string,
+    entryTurn: number | undefined,
+    exec: Readonly<ToolExecution>,
+    definitions: readonly Definition[],
+  ): Promise<string | undefined> => {
+    const completionGoalEpoch = ((): string | undefined => {
+      try {
+        const continuity = optionalService<{
+          epochFor?: (value: unknown) => unknown
+        }>('goalContinuityStatus')
+        const rawEpoch = continuity?.epochFor?.(exec.agent)
+        if (
+          isRecord(rawEpoch) &&
+          typeof rawEpoch.goalId === 'string' &&
+          typeof rawEpoch.objectiveDigest === 'string' &&
+          typeof rawEpoch.materialCounter === 'number'
+        ) {
+          return `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`
+        }
+      } catch {
+        // Absence of a goal epoch leaves the session-linked execution guard active.
+      }
+      return undefined
+    })()
+    if (exec.name === 'update_goal') {
+      if (isRecord(exec.arguments) && exec.arguments.action === 'complete') {
+        const workerRefusal = protectedWorkerRefusal('goal completion')
+        if (workerRefusal !== undefined) return workerRefusal
+        const intakeRefusal = ownerIntakeCheck(workspace, sessionId, 'goal completion')
+        if (intakeRefusal !== undefined) return intakeRefusal
+      }
+      await awaitObservations(workspace, sessionId)
+    }
+    return await goalCompletionRefusal({
+      workspace,
+      definitions,
+      involved: async () => {
+        const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId))
+        return snapshot.complete ? snapshot.changes : undefined
+      },
+      managedCompletion: async () => {
+        const turn = entryTurn ?? turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0
+        return executionService.completionRefusal({
+          workspace,
+          sessionId,
+          turn,
+          checkpointId: checkpointIdFor(sessionId, turn),
+          callId: String(exec.callId ?? ''),
+          outcome: 'done',
+          arguments: isRecord(exec.arguments) ? exec.arguments : {},
+          legacyAutomation:
+            (config as { readonly checkpoint?: { readonly automation?: boolean } }).checkpoint
+              ?.automation === true,
+          ...(completionGoalEpoch === undefined ? {} : { goalEpoch: completionGoalEpoch }),
+        })
+      },
+      exec: {
+        name: exec.name,
+        ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),
+      },
+    })
+  }
+
   const evaluatePreExecuteRules = async (
     exec: Readonly<ToolExecution>,
     next: () => Promise<unknown>,
@@ -15062,62 +15245,13 @@ export function apply(
       }
       // The goal must not complete while an involved change's checked task
       // has no portable PASS; another session's change never decides this goal.
-      const completionGoalEpoch = ((): string | undefined => {
-        try {
-          const continuity = optionalService<{
-            epochFor?: (value: unknown) => unknown
-          }>('goalContinuityStatus')
-          const rawEpoch = continuity?.epochFor?.(agent)
-          if (
-            isRecord(rawEpoch) &&
-            typeof rawEpoch.goalId === 'string' &&
-            typeof rawEpoch.objectiveDigest === 'string' &&
-            typeof rawEpoch.materialCounter === 'number'
-          ) {
-            return `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`
-          }
-        } catch {
-          // Absence of a goal epoch leaves the session-linked execution guard active.
-        }
-        return undefined
-      })()
-      if (exec.name === 'update_goal') {
-        if (isRecord(exec.arguments) && exec.arguments.action === 'complete') {
-          const workerRefusal = protectedWorkerRefusal('goal completion')
-          if (workerRefusal !== undefined) return { kind: 'deny', reason: workerRefusal }
-          const intakeRefusal = ownerIntakeCheck(workspace, sessionId, 'goal completion')
-          if (intakeRefusal !== undefined) return { kind: 'deny', reason: intakeRefusal }
-        }
-        await awaitObservations(workspace, sessionId)
-      }
-      const goalRefusal = await goalCompletionRefusal({
+      const goalRefusal = await goalCompletionGateRefusal(
         workspace,
+        sessionId,
+        entryTurn,
+        exec,
         definitions,
-        involved: async () => {
-          const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId))
-          return snapshot.complete ? snapshot.changes : undefined
-        },
-        managedCompletion: async () => {
-          const turn = entryTurn ?? turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0
-          return executionService.completionRefusal({
-            workspace,
-            sessionId,
-            turn,
-            checkpointId: checkpointIdFor(sessionId, turn),
-            callId: String(exec.callId ?? ''),
-            outcome: 'done',
-            arguments: isRecord(exec.arguments) ? exec.arguments : {},
-            legacyAutomation:
-              (config as { readonly checkpoint?: { readonly automation?: boolean } }).checkpoint
-                ?.automation === true,
-            ...(completionGoalEpoch === undefined ? {} : { goalEpoch: completionGoalEpoch }),
-          })
-        },
-        exec: {
-          name: exec.name,
-          ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),
-        },
-      })
+      )
       if (goalRefusal !== undefined) return { kind: 'deny', reason: goalRefusal }
       const writeDecision = authorizationWriteDecision({
         workspace,
@@ -15214,7 +15348,6 @@ export function apply(
       workspaceExternalActivityEpochs.get(workspaceKey) ?? 0,
       mutationEpochs.get(workspace) ?? 0,
       turns.get(sessionId) ?? -1,
-      turnSteps.get(sessionId) ?? -1,
       calls.length,
       calls.at(-1)?.seq ?? 0,
       metrics?.turn ?? -1,
@@ -15273,49 +15406,24 @@ export function apply(
     }
     return { state: 'loading', revision }
   }
-  const protectedObservationDigest = async (workspace: string): Promise<string> => {
-    const hash = createHash('sha256')
-    const walk = async (directory: string, prefix: string): Promise<void> => {
-      const entries = await readdir(directory, { withFileTypes: true }).catch(() => [])
-      for (const entry of [...entries].sort((left, right) => left.name.localeCompare(right.name))) {
-        const relativePath = prefix === '' ? entry.name : `${prefix}/${entry.name}`
-        const fullPath = join(directory, entry.name)
-        if (entry.isDirectory()) {
-          await walk(fullPath, relativePath)
-        } else if (entry.isFile()) {
-          hash.update(relativePath).update('\u0000')
-          hash.update(await readFile(fullPath).catch(() => Buffer.alloc(0))).update('\u0000')
-        }
-      }
-    }
-    await walk(join(workspace, 'openspec', 'changes'), 'openspec/changes')
-    await walk(join(workspace, '.dsh', 'workflows', 'records'), '.dsh/workflows/records')
-    await walk(join(workspace, '.dsh', 'workflows', 'notes'), '.dsh/workflows/notes')
-    await walk(join(workspace, '.dsh', 'workflows', 'receipts'), '.dsh/workflows/receipts')
-    await walk(join(workspace, '.dsh', 'workflows', 'runs'), '.dsh/workflows/runs')
-    return hash.digest('hex')
-  }
   const protectedObservationFor = async (
     workspace: string,
   ): Promise<ProtectedObservation | undefined> => {
     try {
-      const changeRevision = await protectedObservationDigest(workspace)
+      const fingerprint = await protectedInputFingerprint(workspace)
+      if (fingerprint === undefined) return undefined
       const head =
         (await resolveCommit(workspace, 'HEAD', defaultGit).catch(() => undefined)) ??
         `nogit:${workspaceStoreKey(workspace)}`
       const refs: Record<string, string> = { HEAD: head }
-      const inputDigest = `fs:${changeRevision}:${head}:${Object.entries(refs)
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([ref, sha]) => `${ref}=${sha}`)
-        .join(',')}`
       return {
         storeRevision: protectedStoreRevision(workspace),
-        changeRevision,
-        evidenceRevision: changeRevision,
+        changeRevision: fingerprint,
+        evidenceRevision: fingerprint,
         ownerFrontier: 0,
         evaluatedThrough: 0,
         head,
-        inputDigest,
+        inputDigest: fingerprint,
         refs,
       }
     } catch {
@@ -15604,6 +15712,10 @@ export function apply(
           preExecuteStateRevision(workspace, sessionId) !== expected.revision ||
           preExecuteStoreRevision(workspace) !== expected.storeRevision
         ) {
+          revokePreparedProtected(
+            { workspace, session: sessionId },
+            'the protected state changed after confirmation',
+          )
           preExecutePrepared.delete(operationKey)
           schedulePreExecuteEvaluation(
             exec,
@@ -15617,6 +15729,22 @@ export function apply(
         }
         const latestLookup = preExecutePrepared.lookup(operationKey, decisionRevision)
         const latest = latestLookup.status === 'ready' ? latestLookup.value : undefined
+        if (latest !== undefined && latest.inputDigest !== expected.inputDigest) {
+          revokePreparedProtected(
+            { workspace, session: sessionId },
+            'the protected inputs changed after confirmation',
+          )
+          preExecutePrepared.delete(operationKey)
+          schedulePreExecuteEvaluation(
+            exec,
+            workspace,
+            sessionId,
+            operationKey,
+            requestedGeneration,
+            true,
+          )
+          return
+        }
         if (
           latest === undefined ||
           latest.inputDigest !== expected.inputDigest ||
@@ -15625,6 +15753,10 @@ export function apply(
           return
         }
         if (liveDigest === undefined || liveDigest !== expected.inputDigest) {
+          revokePreparedProtected(
+            { workspace, session: sessionId },
+            'the protected inputs changed after confirmation',
+          )
           preExecutePrepared.delete(operationKey)
           schedulePreExecuteEvaluation(
             exec,
@@ -16048,6 +16180,12 @@ export function apply(
         }
         const mergeGate = workflowsMergeGateService
         const actorSession = String(agent.session.id)
+        const baseInputDigest = await protectedInputFingerprint(workspace).catch(() => undefined)
+        if (baseInputDigest === undefined) {
+          return managedMergeFailure(
+            'the protected inputs could not be read; no managed base update was executed',
+          )
+        }
         const protectedBase = await protectedActions.runProtected({
           workspace,
           operation: 'managed-merge',
@@ -16056,6 +16194,7 @@ export function apply(
           generation: sessionGeneration(actorSession),
           callId: `base-update:${String(exec.callId ?? managed.change)}`,
           operationFingerprint: protectedExecFingerprint(workspace, exec, command),
+          expectedInputDigest: baseInputDigest,
           definitions: protectedDefinitionsState(workspace),
           recovery: async () => {
             await loadDefinitions(workspace)
@@ -16080,6 +16219,16 @@ export function apply(
             const intakeRefusal = ownerIntakeCheck(workspace, actorSession, 'merge')
             if (intakeRefusal !== undefined) {
               return { allow: false, reason: intakeRefusal }
+            }
+            const liveDigest = await protectedInputFingerprint(workspace).catch(() => undefined)
+            if (liveDigest === undefined || liveDigest !== baseInputDigest) {
+              return {
+                allow: false,
+                reason: 'the protected inputs changed before the managed base update; retry',
+                status: 'PENDING',
+                code: 'input-changed',
+                retryable: true,
+              }
             }
             const [liveBranch, liveHeadNow, liveCheckout] = await Promise.all([
               resolveCommit(workspace, managed.branch, defaultGit).catch(() => undefined),
@@ -16159,6 +16308,12 @@ export function apply(
           'the target checkout head does not match the checked base pair; recheck the live pair and retry',
         )
       }
+      const mergeInputDigest = await protectedInputFingerprint(workspace).catch(() => undefined)
+      if (mergeInputDigest === undefined) {
+        return managedMergeFailure(
+          'the protected inputs could not be read; no managed merge was executed',
+        )
+      }
       const authorized = await workflowsMergeGateService.authorize({
         workspace: managed.changeWorkspace,
         change: managed.change,
@@ -16184,6 +16339,7 @@ export function apply(
         generation: sessionGeneration(mergeActorSession),
         callId: `merge:${String(exec.callId ?? managed.change)}`,
         operationFingerprint: protectedExecFingerprint(workspace, exec, command),
+        expectedInputDigest: mergeInputDigest,
         definitions: protectedDefinitionsState(workspace),
         recovery: async () => {
           await loadDefinitions(workspace)
@@ -16204,6 +16360,16 @@ export function apply(
           }
           const intakeRefusal = ownerIntakeCheck(workspace, mergeActorSession, 'merge')
           if (intakeRefusal !== undefined) return { allow: false, reason: intakeRefusal }
+          const liveDigest = await protectedInputFingerprint(workspace).catch(() => undefined)
+          if (liveDigest === undefined || liveDigest !== mergeInputDigest) {
+            return {
+              allow: false,
+              reason: 'the protected inputs changed before the managed merge; retry',
+              status: 'PENDING',
+              code: 'input-changed',
+              retryable: true,
+            }
+          }
           return { allow: true }
         },
         run: async () => {
@@ -16332,6 +16498,7 @@ export function apply(
             }
             let activePrepared = prepared
             const actualCallId = protectedActualCallId(workspace, exec, command)
+            const originalInputDigest = prepared.binding.inputDigest
             if (prepared.binding.callId !== actualCallId) {
               await protectedActions
                 .abandonPrepared(
@@ -16347,8 +16514,94 @@ export function apply(
                 generation: protectedGeneration,
                 callId: actualCallId,
                 operationFingerprint: prepared.binding.operationFingerprint,
+                expectedInputDigest: originalInputDigest,
                 definitions: protectedDefinitionsState(workspace),
-                gate: () => ({ allow: true }),
+                gate: async (): Promise<
+                  | { readonly allow: true }
+                  | {
+                      readonly allow: false
+                      readonly reason: string
+                      readonly status?: 'PENDING' | 'DENY'
+                      readonly code?: 'input-changed' | 'decision-denied' | 'worker-degraded'
+                      readonly retryable?: boolean
+                    }
+                > => {
+                  const liveDigest = await protectedInputFingerprint(workspace).catch(
+                    () => undefined,
+                  )
+                  if (liveDigest === undefined || liveDigest !== originalInputDigest) {
+                    return {
+                      allow: false as const,
+                      reason: 'the protected inputs changed after confirmation; retry the call',
+                      status: 'PENDING' as const,
+                      code: 'input-changed' as const,
+                      retryable: true,
+                    }
+                  }
+                  if (protectedStopped()) {
+                    return {
+                      allow: false,
+                      reason: 'the protected call was stopped before execution',
+                    }
+                  }
+                  const workerRefusal = protectedWorkerRefusal(label)
+                  if (workerRefusal !== undefined) {
+                    return {
+                      allow: false,
+                      reason: workerRefusal,
+                      status: 'PENDING',
+                      code: 'worker-degraded',
+                      retryable: true,
+                    }
+                  }
+                  const definitions =
+                    definitionsReady(workspace) ?? (await definitionsFor(workspace))
+                  if (protectedExecOperation === 'archive') {
+                    const archive =
+                      command === undefined ? undefined : parseArchiveCommand(command, workspace)
+                    if (archive?.kind !== 'archive') {
+                      return {
+                        allow: false,
+                        reason: 'the archive command cannot be re-authorized; retry the call',
+                        status: 'DENY',
+                      }
+                    }
+                    const auth = storedAuth ?? (await ensureAuth())
+                    const decision = await decideArchiveAuthorization(workspace, archive.change, {
+                      ...(auth === undefined ? {} : { auth }),
+                      definitions,
+                    })
+                    if (decision.kind === 'deny') {
+                      return { allow: false, reason: decision.reason, status: 'DENY' }
+                    }
+                    const integrationRefusal = await integrationArchiveRefusal(
+                      workspace,
+                      archive.change,
+                      definitions,
+                    )
+                    if (integrationRefusal !== undefined) {
+                      return { allow: false, reason: integrationRefusal, status: 'DENY' }
+                    }
+                  } else if (protectedExecOperation === 'goal-completion') {
+                    const goalRefusal = await goalCompletionGateRefusal(
+                      workspace,
+                      protectedSessionId,
+                      protectedTurn,
+                      exec,
+                      definitions,
+                    )
+                    if (goalRefusal !== undefined) {
+                      return { allow: false, reason: goalRefusal, status: 'DENY' }
+                    }
+                  } else {
+                    return {
+                      allow: false,
+                      reason: 'the protected operation cannot be re-authorized; retry the call',
+                      status: 'DENY',
+                    }
+                  }
+                  return { allow: true }
+                },
                 recovery: async () => {
                   await loadDefinitions(workspace)
                 },
@@ -16356,6 +16609,17 @@ export function apply(
               if (!rebound.ok) {
                 return managedMergeFailure(
                   `the ${label} is refused: ${rebound.status} ${rebound.code}: ${rebound.reason}`,
+                )
+              }
+              if (rebound.prepared.binding.inputDigest !== originalInputDigest) {
+                await protectedActions
+                  .abandonPrepared(
+                    rebound.prepared,
+                    'the protected inputs changed after confirmation',
+                  )
+                  .catch(() => undefined)
+                return managedMergeFailure(
+                  `the ${label} is refused: PENDING input-changed: the protected inputs changed after confirmation; retry the call`,
                 )
               }
               activePrepared = rebound.prepared
@@ -16900,6 +17164,7 @@ export function apply(
     target: PendingLaneStart,
     root?: string,
     store?: string,
+    operationKey?: string,
   ): void => {
     // Read the current queue at insertion time: concurrent starts on
     // different roots must not overwrite each other.
@@ -16911,6 +17176,7 @@ export function apply(
         callId,
         ...(root === undefined ? {} : { root }),
         ...(store === undefined ? {} : { store }),
+        ...(operationKey === undefined ? {} : { operationKey }),
       },
     ])
   }
@@ -17005,7 +17271,14 @@ export function apply(
                       reason: `lane root guard: lane "${target.laneKey}" cannot start in that root: ${reserved.reason}. Nothing was started.`,
                     }
                   } else {
-                    rememberPendingLaneStart(session, callId, target, checked.root, reserved.store)
+                    rememberPendingLaneStart(
+                      session,
+                      callId,
+                      target,
+                      checked.root,
+                      reserved.store,
+                      key,
+                    )
                     outcome = {
                       identityKey,
                       kind: 'continue',
@@ -17078,9 +17351,7 @@ export function apply(
           retryTargetReal !== undefined &&
           retryTargetReal === prepared.verifiedRoot
         ) {
-          const pending = (pendingLaneStarts.get(session) ?? []).find(
-            (entry) => entry.callId === callId,
-          )
+          const pending = pendingLaneStartFor(session, callId, key)
           if (
             pending !== undefined &&
             pending.root === prepared.verifiedRoot &&
@@ -17178,8 +17449,8 @@ export function apply(
         const checkpointRoot = agent.session.header.cwd ?? workspace
         const callId = String(exec.callId)
         const generation = sessionGeneration(session)
-        const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${callId}`
         const identity = laneArgsIdentity(exec, sessionTurn, checkpointRoot)
+        const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${identity}`
         const preparedTarget = workerLaneStartTargets.get(key)
         if (preparedTarget === undefined || preparedTarget.identity !== identity) {
           if (preparedTarget !== undefined) workerLaneStartTargets.delete(key)
@@ -17207,7 +17478,7 @@ export function apply(
         const target = preparedTarget.target
         if (target === undefined) return await next()
         if (target.mode !== 'write') {
-          rememberPendingLaneStart(session, callId, target)
+          rememberPendingLaneStart(session, callId, target, undefined, undefined, key)
           return await next()
         }
         if (target.cwd === undefined) {
@@ -17217,6 +17488,7 @@ export function apply(
           }
         }
         const identityKey = workerLaneGuardIdentityKey(effectiveCwd, target.cwd, target)
+        const pendingForCall = pendingLaneStartFor(session, callId, key)
         const prepared = workerLaneGuards.get(key)
         if (prepared !== undefined) {
           workerLaneGuards.delete(key)
@@ -17228,9 +17500,7 @@ export function apply(
               }
             }
             if (prepared.revalidated === true) {
-              const pending = (pendingLaneStarts.get(session) ?? []).find(
-                (entry) => entry.callId === callId,
-              )
+              const pending = pendingForCall ?? pendingLaneStartFor(session, callId, key)
               if (
                 pending !== undefined &&
                 pending.root === prepared.verifiedRoot &&
@@ -20219,7 +20489,14 @@ export function apply(
             base: input.base,
             ownerSessionId,
             ...(input.batchId === undefined ? {} : { batchId: input.batchId }),
+            ...(entrySignal === undefined ? {} : { signal: entrySignal }),
             authorize: async (request) => {
+              if (request.signal?.aborted === true || entryStopped()) {
+                return {
+                  ok: false,
+                  reason: 'the integration merge was stopped; no merge was executed',
+                }
+              }
               const workerRefusal = protectedWorkerRefusal('integration merge')
               if (workerRefusal !== undefined) {
                 return { ok: false, reason: workerRefusal }
@@ -20232,7 +20509,11 @@ export function apply(
               if (liveOwnerIntake !== undefined) {
                 return { ok: false, reason: liveOwnerIntake.reason }
               }
-              return await gate.authorize(request)
+              const signal = request.signal ?? entrySignal
+              return await gate.authorize({
+                ...request,
+                ...(signal === undefined ? {} : { signal }),
+              })
             },
           })
         },

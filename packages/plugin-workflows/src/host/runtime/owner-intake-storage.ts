@@ -12,10 +12,15 @@ import {
 } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
+  type OwnerIntakeObservation,
   type OwnerIntakeStorage,
   ownerIntakeWorkspaceKey,
   type StoredOwnerIntakeRecord,
 } from './owner-intake.js'
+import {
+  type OwnerIntakeIncomingEntry,
+  OwnerIntakeIncomingJournal,
+} from './owner-intake-incoming.js'
 
 const DOMAIN = 'workflows/runtime/owner-intake/v1'
 const VERSION = 1
@@ -41,6 +46,8 @@ export interface OwnerIntakeFileStorageOptions {
   readonly file: string
   /** Resolves a host-key-derived Buffer; a missing key rejects and fails closed. */
   readonly key: () => Buffer | Promise<Buffer>
+  /** Optional signed incoming outbox path; defaults beside the main state file. */
+  readonly incomingFile?: string
 }
 
 /** Signed retry metadata plus the owner input needed to replay a pending attempt. */
@@ -62,6 +69,7 @@ export class OwnerIntakeFileStorage implements OwnerIntakeStorage {
   private readonly file: string
   private readonly ownerDir: string
   private readonly key: () => Buffer | Promise<Buffer>
+  private readonly incoming: OwnerIntakeIncomingJournal
   private payloads = new Map<string, unknown>()
   private ownerToken: string | undefined
   private tail: Promise<void> = Promise.resolve()
@@ -78,11 +86,17 @@ export class OwnerIntakeFileStorage implements OwnerIntakeStorage {
     this.file = options.file
     this.ownerDir = `${options.file}.owner`
     this.key = options.key
+    this.incoming = new OwnerIntakeIncomingJournal({
+      workspaceId: this.workspaceId,
+      file: options.incomingFile ?? join(dirname(options.file), 'incoming.json'),
+      key: options.key,
+    })
   }
 
   remember(eventId: string, payload: unknown): void {
     if (!boundedText(eventId)) throw new TypeError('owner-intake eventId must be a bounded string')
-    this.payloads.set(eventId, payload)
+    // Durable or already-journaled payload state wins over a duplicate local observation.
+    if (!this.payloads.has(eventId)) this.payloads.set(eventId, payload)
   }
 
   payloadOf(eventId: string): unknown {
@@ -91,6 +105,21 @@ export class OwnerIntakeFileStorage implements OwnerIntakeStorage {
 
   forget(eventId: string): void {
     this.payloads.delete(eventId)
+  }
+
+  enqueueIncoming(
+    observation: OwnerIntakeObservation,
+    payload: unknown,
+  ): Promise<OwnerIntakeIncomingEntry> {
+    return this.incoming.enqueue(observation, payload)
+  }
+
+  pendingIncoming(): Promise<readonly OwnerIntakeIncomingEntry[]> {
+    return this.incoming.pending()
+  }
+
+  ackIncoming(eventIds: readonly string[]): Promise<void> {
+    return this.incoming.acknowledge(eventIds)
   }
 
   load(): Promise<readonly StoredOwnerIntakeRecord[]> {

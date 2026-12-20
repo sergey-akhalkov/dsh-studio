@@ -47,13 +47,33 @@ export interface StoredOwnerIntakeRecord {
   readonly conflictScopes?: readonly string[]
 }
 
+export interface OwnerIntakeIncomingRecord {
+  readonly eventId: string
+  readonly scopeId: string
+  readonly payload: unknown
+  readonly enqueuedAt: number
+}
+
 export interface OwnerIntakeStorage {
   load(): Promise<readonly StoredOwnerIntakeRecord[]> | readonly StoredOwnerIntakeRecord[]
   save(records: readonly StoredOwnerIntakeRecord[]): Promise<void> | void
+  remember?(eventId: string, payload: unknown): void
+  payloadOf?(eventId: string): unknown
   /** Drop the replay payload of a settled or rejected observation. */
   forget?(eventId: string): void
   /** Release workspace queue ownership held by this storage instance. */
   release?(): Promise<void> | void
+  /** Durably journal an incoming observation before main queue ownership is available. */
+  enqueueIncoming?(
+    observation: OwnerIntakeObservation,
+    payload: unknown,
+  ): Promise<OwnerIntakeIncomingRecord> | OwnerIntakeIncomingRecord
+  /** Verified unconfirmed incoming observations from the shared outbox. */
+  pendingIncoming?():
+    | Promise<readonly OwnerIntakeIncomingRecord[]>
+    | readonly OwnerIntakeIncomingRecord[]
+  /** Confirm incoming observations once durably represented in the main queue. */
+  ackIncoming?(eventIds: readonly string[]): Promise<void> | void
 }
 
 export type OwnerIntakeAttempt =
@@ -151,9 +171,19 @@ export class OwnerIntakeRetry {
   private readonly maxEntries: number
   private readonly entries = new Map<string, Entry>()
   private readonly settled = new Set<string>()
+  private readonly journaled = new Set<string>()
+  private readonly mainEventIds = new Set<string>()
+  private readonly pendingIncoming = new Map<
+    string,
+    { readonly observation: OwnerIntakeObservation; readonly payload: unknown }
+  >()
   private loadInFlight: Promise<void> | undefined
   private loadRetryTimer: unknown
   private loadRetryAttempt = 0
+  private incomingPollTimer: unknown
+  private incomingRefresh: Promise<void> | undefined
+  private incomingRetryTimer: unknown
+  private incomingRetryAttempt = 0
   private loaded = false
   private unavailable = false
   private overflowBlocked = false
@@ -224,7 +254,7 @@ export class OwnerIntakeRetry {
         ok: true,
         duplicate: true,
         status: existing.status,
-        durable: existing.durable,
+        durable: existing.durable || this.journaled.has(eventId),
       })
     }
     if (this.settled.has(eventId)) {
@@ -237,6 +267,33 @@ export class OwnerIntakeRetry {
       this.overflowBlocked = true
       this.projections.poisonEvent(this.workspaceId, eventId)
       return Object.freeze({ ok: false, reason: 'retry_queue_full', retryable: true })
+    }
+    if (this.storage?.enqueueIncoming !== undefined && !this.journaled.has(eventId)) {
+      const payload = this.storage.payloadOf?.(eventId)
+      try {
+        await this.storage.enqueueIncoming(observation, payload)
+        this.journaled.add(eventId)
+        this.pendingIncoming.delete(eventId)
+      } catch (error) {
+        if (isIncomingFullError(error)) {
+          this.overflowBlocked = true
+          this.projections.poisonEvent(this.workspaceId, eventId)
+          return Object.freeze({ ok: false, reason: 'retry_queue_full', retryable: true })
+        }
+        if (isIncomingConflictError(error)) {
+          return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
+        }
+        if (error instanceof TypeError) {
+          return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
+        }
+        if (isRetryableStorageError(error)) {
+          this.pendingIncoming.set(eventId, { observation, payload })
+          this.scheduleIncomingRetry()
+        } else {
+          this.markUnavailable()
+          return Object.freeze({ ok: false, reason: 'owner_intake_unavailable', retryable: true })
+        }
+      }
     }
     const now = this.now()
     const entry: Entry = {
@@ -262,8 +319,20 @@ export class OwnerIntakeRetry {
       ok: true,
       duplicate: false,
       status: entry.status,
-      durable: entry.durable,
+      durable: entry.durable || this.journaled.has(eventId),
     })
+  }
+
+  /** Remembers an owner input and durably journals it before queue admission. */
+  async rememberAndSubmit(
+    observation: OwnerIntakeObservation,
+    payload: unknown,
+  ): Promise<OwnerIntakeSubmitResult> {
+    if (!isValidObservation(observation)) {
+      return Object.freeze({ ok: false, reason: 'invalid_observation', retryable: false })
+    }
+    this.storage?.remember?.(observation.eventId, payload)
+    return this.submit(observation)
   }
 
   /**
@@ -342,8 +411,17 @@ export class OwnerIntakeRetry {
       this.timers.clearTimeout(this.loadRetryTimer)
       this.loadRetryTimer = undefined
     }
+    if (this.incomingPollTimer !== undefined) {
+      this.timers.clearTimeout(this.incomingPollTimer)
+      this.incomingPollTimer = undefined
+    }
+    if (this.incomingRetryTimer !== undefined) {
+      this.timers.clearTimeout(this.incomingRetryTimer)
+      this.incomingRetryTimer = undefined
+    }
     if (this.persistDirty) await this.persist().catch(() => undefined)
     await this.persistChain
+    if (this.incomingRefresh !== undefined) await this.incomingRefresh.catch(() => undefined)
     try {
       await this.storage?.release?.()
     } catch {
@@ -388,6 +466,7 @@ export class OwnerIntakeRetry {
       this.markUnavailable()
       return
     }
+    this.mainEventIds.clear()
     let droppedLegacy = false
     for (const record of records) {
       if (record.status === 'unresolved' && record.lastError === UNSUPPORTED_OWNER_TEXT_MESSAGE) {
@@ -399,6 +478,7 @@ export class OwnerIntakeRetry {
         this.markSettled(record.eventId)
         continue
       }
+      this.mainEventIds.add(record.eventId)
       const local = this.entries.get(record.eventId)
       this.entries.set(
         record.eventId,
@@ -420,6 +500,22 @@ export class OwnerIntakeRetry {
       )
       this.projections.poisonEvent(this.workspaceId, record.eventId)
     }
+    let incomingEntries: readonly OwnerIntakeIncomingRecord[] = []
+    if (storage.pendingIncoming !== undefined) {
+      try {
+        incomingEntries = await storage.pendingIncoming()
+      } catch (error) {
+        if (this.disposed) return
+        if (isRetryableStorageError(error)) {
+          this.scheduleLoadRetry()
+          return
+        }
+        this.markUnavailable()
+        return
+      }
+      if (this.disposed || this.unavailable) return
+      for (const incoming of incomingEntries) this.ingestIncoming(incoming)
+    }
     this.loaded = true
     this.overflowBlocked = false
     this.loadRetryAttempt = 0
@@ -428,7 +524,7 @@ export class OwnerIntakeRetry {
       this.loadRetryTimer = undefined
     }
     const queuedLocally = [...this.entries.values()].some((entry) => !entry.durable)
-    if (droppedLegacy || queuedLocally) {
+    if (droppedLegacy || queuedLocally || incomingEntries.length > 0) {
       try {
         await this.persist()
       } catch {
@@ -437,6 +533,170 @@ export class OwnerIntakeRetry {
     }
     if (this.disposed) return
     this.armTimer()
+    this.armIncomingPoll()
+  }
+
+  private ingestIncoming(incoming: OwnerIntakeIncomingRecord): void {
+    if (this.disposed || this.unavailable) return
+    if (!isBoundedText(incoming.eventId) || !isBoundedText(incoming.scopeId)) {
+      this.markUnavailable()
+      return
+    }
+    this.journaled.add(incoming.eventId)
+    const existing = this.entries.get(incoming.eventId)
+    if (existing !== undefined) {
+      const mainDurable = this.mainEventIds.has(incoming.eventId)
+      const merged = mergeIncomingDuplicate(existing, incoming)
+      this.entries.set(incoming.eventId, merged)
+      if (!mainDurable) this.rememberIncomingPayload(incoming)
+      this.projections.poisonEvent(this.workspaceId, incoming.eventId)
+      return
+    }
+    if (this.settled.has(incoming.eventId)) return
+    if (this.entries.size >= this.maxEntries) {
+      this.overflowBlocked = true
+      this.projections.poisonEvent(this.workspaceId, incoming.eventId)
+      return
+    }
+    this.rememberIncomingPayload(incoming)
+    this.entries.set(incoming.eventId, {
+      eventId: incoming.eventId,
+      scopeId: incoming.scopeId,
+      status: 'pending',
+      attempts: 0,
+      nextAttemptAt: this.now(),
+      durable: false,
+      revision: 1,
+    })
+    this.projections.poisonEvent(this.workspaceId, incoming.eventId)
+  }
+
+  private rememberIncomingPayload(incoming: OwnerIntakeIncomingRecord): void {
+    if (!isRecord(incoming.payload)) return
+    if (this.storage?.remember === undefined) return
+    if (this.storage.payloadOf?.(incoming.eventId) !== undefined) return
+    this.storage.remember(incoming.eventId, incoming.payload)
+  }
+
+  private armIncomingPoll(): void {
+    if (
+      this.disposed ||
+      this.unavailable ||
+      !this.loaded ||
+      this.storage?.pendingIncoming === undefined
+    ) {
+      return
+    }
+    if (this.incomingPollTimer !== undefined) return
+    this.incomingPollTimer = this.timers.setTimeout(() => {
+      this.incomingPollTimer = undefined
+      if (this.disposed || this.unavailable || !this.loaded) return
+      void this.refreshIncoming()
+        .catch(() => undefined)
+        .finally(() => {
+          if (!this.disposed) this.armIncomingPoll()
+        })
+    }, this.baseDelayMs)
+  }
+
+  private refreshIncoming(): Promise<void> {
+    if (
+      this.disposed ||
+      this.unavailable ||
+      !this.loaded ||
+      this.storage?.pendingIncoming === undefined
+    ) {
+      return Promise.resolve()
+    }
+    if (this.incomingRefresh !== undefined) return this.incomingRefresh
+    const run = this.refreshIncomingLocked()
+    this.incomingRefresh = run
+    const clear = (): void => {
+      if (this.incomingRefresh === run) this.incomingRefresh = undefined
+    }
+    void run.then(clear, clear)
+    return run
+  }
+
+  private async refreshIncomingLocked(): Promise<void> {
+    const storage = this.storage
+    if (storage?.pendingIncoming === undefined) return
+    let incoming: readonly OwnerIntakeIncomingRecord[]
+    try {
+      incoming = await storage.pendingIncoming()
+    } catch (error) {
+      if (this.disposed) return
+      if (isRetryableStorageError(error)) return
+      this.markUnavailable()
+      return
+    }
+    if (this.disposed || this.unavailable || incoming.length === 0) return
+    for (const entry of incoming) this.ingestIncoming(entry)
+    if (this.disposed || this.unavailable) return
+    try {
+      await this.persist()
+    } catch {
+      // Persistence retry retains the outbox entries and local queue state.
+    }
+  }
+
+  private scheduleIncomingRetry(): void {
+    if (
+      this.disposed ||
+      this.unavailable ||
+      this.storage?.enqueueIncoming === undefined ||
+      this.incomingRetryTimer !== undefined
+    ) {
+      return
+    }
+    this.incomingRetryAttempt += 1
+    const delay = this.delayFor(this.incomingRetryAttempt)
+    this.incomingRetryTimer = this.timers.setTimeout(() => {
+      this.incomingRetryTimer = undefined
+      if (this.disposed || this.unavailable) return
+      void this.flushPendingIncoming().catch(() => undefined)
+    }, delay)
+  }
+
+  private async flushPendingIncoming(): Promise<void> {
+    const enqueue = this.storage?.enqueueIncoming
+    if (enqueue === undefined || this.storage === undefined || this.disposed || this.unavailable) {
+      return
+    }
+    let changed = false
+    for (const [eventId, item] of [...this.pendingIncoming]) {
+      try {
+        await enqueue.call(this.storage, item.observation, item.payload)
+        this.pendingIncoming.delete(eventId)
+        this.journaled.add(eventId)
+        changed = true
+      } catch (error) {
+        if (isIncomingFullError(error)) {
+          this.pendingIncoming.delete(eventId)
+          this.overflowBlocked = true
+          this.projections.poisonEvent(this.workspaceId, eventId)
+          continue
+        }
+        if (isIncomingConflictError(error)) {
+          this.pendingIncoming.delete(eventId)
+          continue
+        }
+        if (isRetryableStorageError(error)) {
+          this.scheduleIncomingRetry()
+          break
+        }
+        this.markUnavailable()
+        return
+      }
+    }
+    if (this.pendingIncoming.size === 0) this.incomingRetryAttempt = 0
+    if (changed && this.loaded && !this.disposed) {
+      try {
+        await this.persist()
+      } catch {
+        // Persistence retry covers both main state and outbox acknowledgement.
+      }
+    }
   }
 
   private scheduleLoadRetry(): void {
@@ -632,6 +892,7 @@ export class OwnerIntakeRetry {
             item.entry.durable = true
           }
         }
+        await this.ackConfirmedIncoming(snapshot.records)
         this.persistRetryAttempt = 0
         if (this.persistRetryTimer !== undefined) {
           this.timers.clearTimeout(this.persistRetryTimer)
@@ -639,6 +900,10 @@ export class OwnerIntakeRetry {
         }
         this.armTimer()
       } catch (error) {
+        if (isIncomingCorruptionError(error)) {
+          this.markUnavailable()
+          throw error
+        }
         this.persistDirty = true
         this.schedulePersistRetry()
         throw error
@@ -651,8 +916,27 @@ export class OwnerIntakeRetry {
     return run
   }
 
+  private async ackConfirmedIncoming(records: readonly StoredOwnerIntakeRecord[]): Promise<void> {
+    const ack = this.storage?.ackIncoming
+    if (ack === undefined || this.storage === undefined || this.journaled.size === 0) return
+    const saved = new Set(records.map((record) => record.eventId))
+    const confirmed = [...this.journaled].filter(
+      (eventId) => saved.has(eventId) || this.settled.has(eventId),
+    )
+    if (confirmed.length === 0) return
+    await ack.call(this.storage, confirmed)
+    for (const eventId of confirmed) this.journaled.delete(eventId)
+  }
+
   private schedulePersistRetry(): void {
-    if (this.disposed || this.storage === undefined || this.persistRetryTimer !== undefined) return
+    if (
+      this.disposed ||
+      this.unavailable ||
+      this.storage === undefined ||
+      this.persistRetryTimer !== undefined
+    ) {
+      return
+    }
     this.persistRetryAttempt += 1
     const delay = this.delayFor(this.persistRetryAttempt)
     this.persistRetryTimer = this.timers.setTimeout(() => {
@@ -718,6 +1002,55 @@ function sameConflictScopes(
     if (!previousSet.has(scope)) return false
   }
   return true
+}
+
+function mergeIncomingDuplicate(existing: Entry, incoming: OwnerIntakeIncomingRecord): Entry {
+  if (existing.status === 'applying') return existing
+  const conflictScopes = new Set(existing.conflictScopes ?? [])
+  const scopeConflict = existing.scopeId !== incoming.scopeId
+  if (scopeConflict) conflictScopes.add(incoming.scopeId)
+  const scopesChanged = !sameScopeSet(existing.conflictScopes, conflictScopes)
+  let status = existing.status
+  let lastError = existing.lastError
+  let changed = scopesChanged
+  if (scopeConflict && status !== 'unresolved') {
+    status = 'unresolved'
+    lastError = 'owner-intake conflicting duplicate observation scope'
+    changed = true
+  }
+  if (!changed) return existing
+  return {
+    eventId: existing.eventId,
+    scopeId: existing.scopeId,
+    status,
+    attempts: existing.attempts,
+    nextAttemptAt: existing.nextAttemptAt,
+    durable: false,
+    revision: existing.revision + 1,
+    ...(lastError === undefined ? {} : { lastError }),
+    ...(conflictScopes.size === 0 ? {} : { conflictScopes }),
+  }
+}
+
+function sameScopeSet(left: ReadonlySet<string> | undefined, right: ReadonlySet<string>): boolean {
+  if ((left?.size ?? 0) !== right.size) return false
+  if (left === undefined) return right.size === 0
+  for (const scope of right) {
+    if (!left.has(scope)) return false
+  }
+  return true
+}
+
+function isIncomingCorruptionError(error: unknown): boolean {
+  return isRecord(error) && error.code === 'owner_intake_incoming_corrupt'
+}
+
+function isIncomingFullError(error: unknown): boolean {
+  return isRecord(error) && error.code === 'owner_intake_incoming_full'
+}
+
+function isIncomingConflictError(error: unknown): boolean {
+  return isRecord(error) && error.code === 'owner_intake_incoming_conflict'
 }
 
 function blocked(

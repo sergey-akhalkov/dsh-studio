@@ -95,7 +95,7 @@ function fakeHost(workspace: string) {
     provided,
     async emit(name: string, ...args: unknown[]): Promise<unknown> {
       const registered = [...(listeners.get(name) ?? [])]
-      if (name === 'tools/pre-execute' || name === 'tools/execute') {
+      if (name === 'tools/pre-execute' || name === 'tools/execute' || name === 'agent/pre-step') {
         const payload = args[0]
         let next = args[1] as () => unknown
         for (const listener of [...registered].reverse()) {
@@ -393,5 +393,133 @@ describe('live protected action wiring', () => {
     } finally {
       gate.authorize = original
     }
+  })
+
+  it('rejects a source edit with the same HEAD between confirmation and execution, including new callId retries', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: workspace, encoding: 'utf8' }).trim()
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    await mkdir(join(workspace, 'src'), { recursive: true })
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth', 'reviews'), { recursive: true })
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(join(workspace, 'src', 'app.ts'), 'export const app = 1\n', 'utf8')
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'reviews', 'task.json'),
+      JSON.stringify({ verdict: 'PASS' }),
+      'utf8',
+    )
+    git('add', '-A')
+    git('commit', '-m', 'init')
+    const head = git('rev-parse', 'HEAD')
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    let nextCalls = 0
+    const next = async (): Promise<unknown> => {
+      nextCalls += 1
+      return { isError: false }
+    }
+
+    await allowPreExecute(host, 'call-edit-same', 'update_goal', { action: 'complete' })
+    await writeFile(join(workspace, 'src', 'app.ts'), 'export const app = 2\n', 'utf8')
+    expect(git('rev-parse', 'HEAD')).toBe(head)
+    const sameCall = await host.emit(
+      'tools/execute',
+      {
+        agent: host.agent,
+        callId: 'call-edit-same',
+        name: 'update_goal',
+        arguments: { action: 'complete' },
+        signal: new AbortController().signal,
+      },
+      next,
+    )
+    expect(nextCalls).toBe(0)
+    expect(sameCall).toMatchObject({ isError: true })
+    expect(JSON.stringify(sameCall)).toMatch(/input-changed|revision-changed/u)
+
+    await allowPreExecute(host, 'call-edit-original', 'update_goal', { action: 'complete' })
+    await rm(join(workspace, 'openspec', 'changes', 'auth', 'reviews', 'task.json'))
+    expect(git('rev-parse', 'HEAD')).toBe(head)
+    const newCall = await host.emit(
+      'tools/execute',
+      {
+        agent: host.agent,
+        callId: 'call-edit-retried',
+        name: 'update_goal',
+        arguments: { action: 'complete' },
+        signal: new AbortController().signal,
+      },
+      next,
+    )
+    expect(nextCalls).toBe(0)
+    expect(newCall).toMatchObject({ isError: true })
+    expect(JSON.stringify(newCall)).toContain('input-changed')
+  })
+
+  it('keeps prepared confirmation stable across own PENDING refusals and retried steps', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const args = { action: 'complete' }
+    const signal = new AbortController().signal
+    let allowed = false
+    for (let attempt = 0; attempt < 80 && !allowed; attempt += 1) {
+      let nextCalled = false
+      const result = await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: 'call-pending-cycle',
+          name: 'update_goal',
+          arguments: args,
+          signal,
+        },
+        async () => {
+          nextCalled = true
+          return { kind: 'continue' }
+        },
+      )
+      if (nextCalled) {
+        allowed = true
+        break
+      }
+      const reason =
+        isRecord(result) && typeof result.reason === 'string'
+          ? result.reason
+          : 'workflows state is being prepared; retry the call'
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: 'call-pending-cycle',
+          name: 'update_goal',
+          arguments: args,
+        },
+        {
+          isError: true,
+          error: { message: reason },
+          content: [{ type: 'text', text: reason }],
+        },
+      )
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: attempt + 2,
+          messages: [],
+          signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    expect(allowed).toBe(true)
   })
 })

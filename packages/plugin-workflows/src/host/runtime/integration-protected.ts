@@ -53,6 +53,8 @@ export interface ProtectedActionGate {
   readonly generation?: number
   readonly scopeId?: string
   readonly operationFingerprint: string
+  /** When set, prepare refuses PENDING if the freshly observed input digest differs. */
+  readonly expectedInputDigest?: string
   readonly definitions?: DefinitionsState
   readonly unresolved?: boolean
   readonly canDefer?: boolean
@@ -362,6 +364,16 @@ export class ProtectedActionCoordinator {
     }
     const release = async (): Promise<void> => {
       await context.leases.release(lease).catch(() => false)
+    }
+    if (
+      request.expectedInputDigest !== undefined &&
+      observation.inputDigest !== request.expectedInputDigest
+    ) {
+      await release()
+      return pending(
+        'input-changed',
+        'the protected inputs changed before authorization; retry the call',
+      )
     }
     const now = this.now()
     if (!Number.isFinite(now)) {

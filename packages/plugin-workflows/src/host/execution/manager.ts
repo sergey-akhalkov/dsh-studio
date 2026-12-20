@@ -6424,6 +6424,7 @@ export class ContinuousExecutionManager implements ExecutionService {
       dependenciesSatisfied,
       authorize: input.authorize,
       runGit: defaultGit,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
     if (!result.ok) {
       if (result.returnedToLead) {
@@ -6661,6 +6662,7 @@ export interface IntegrateQueuedChangeInput {
   readonly authorize: (
     input: RootIntegrationAuthorizeInput,
   ) => Promise<{ readonly ok: boolean; readonly reason?: string }>
+  readonly signal?: AbortSignal
   readonly now?: number
 }
 

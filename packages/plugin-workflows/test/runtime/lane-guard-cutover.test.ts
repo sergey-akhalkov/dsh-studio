@@ -175,6 +175,53 @@ async function warmDefinitions(host: ReturnType<typeof fakeHost>): Promise<void>
 }
 
 describe('worker-tag lane guard cutover', () => {
+  it('keeps a prepared write lane and its reservation across an own PENDING refusal and a new callId retry', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { repo } = await worktreeFixture()
+    const host = fakeHost(repo)
+    applyHost(host.ctx as never, {})
+    await warmDefinitions(host)
+    const args = {
+      description: 'lane-tag: demo#1. Take the write lane.',
+      cwd: '../wt-lane-cutover',
+    }
+    const firstPayload = {
+      agent: host.agent,
+      callId: 'call-lane-original',
+      name: 'subagent',
+      arguments: args,
+    }
+    const first = await host.emit('tools/pre-execute', firstPayload, async () => ({
+      kind: 'continue',
+    }))
+    expect(first).toMatchObject({ kind: 'deny' })
+    expect((first as { reason?: string }).reason).toContain('workflows state is being prepared')
+    await host.emit('tools/result', firstPayload, {
+      isError: true,
+      error: { message: (first as { reason?: string }).reason },
+      content: [{ type: 'text', text: (first as { reason?: string }).reason ?? '' }],
+    })
+    const retryPayload = {
+      agent: host.agent,
+      callId: 'call-lane-retried',
+      name: 'subagent',
+      arguments: args,
+    }
+    const allowed = await waitForContinuation(host, retryPayload)
+    expect(allowed).toEqual({ kind: 'continue' })
+    const common = realpathSync(join(repo, '.git'))
+    const reservations = JSON.parse(
+      await readFile(join(common, '.dsh', 'lane-roots.json'), 'utf8'),
+    ) as {
+      reservations: Array<{ callId: string; status: string; root?: string }>
+    }
+    expect(reservations.reservations).toHaveLength(1)
+    expect(reservations.reservations[0]).toMatchObject({
+      callId: 'call-lane-original',
+      status: 'pending',
+    })
+  })
+
   it('does not await the write-lane root reservation inside tools/pre-execute', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const { repo } = await worktreeFixture()

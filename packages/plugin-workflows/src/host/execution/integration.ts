@@ -1344,6 +1344,7 @@ export interface RootIntegrationAuthorizeInput {
   readonly change: string
   readonly branch: string
   readonly base: string
+  readonly signal?: AbortSignal
 }
 
 export type RootIntegrationResult =
@@ -1394,6 +1395,7 @@ export async function integrateRootCandidate(input: {
   readonly signal?: AbortSignal
 }): Promise<RootIntegrationResult> {
   const runGit = input.runGit ?? defaultGit
+  const aborted = (): boolean => input.signal?.aborted === true
   const fail = (
     code: string,
     reason: string,
@@ -1608,12 +1610,29 @@ export async function integrateRootCandidate(input: {
           false,
         )
       }
+      if (aborted()) {
+        return fail(
+          'CANCELLED',
+          'the integration merge was stopped before authorization; no merge was executed',
+          false,
+          { failedChange: input.change },
+        )
+      }
       const authorized = await input.authorize({
         workspace: input.workspace,
         change: input.change,
         branch: input.branch,
         base: input.base,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
       })
+      if (aborted()) {
+        return fail(
+          'CANCELLED',
+          'the integration merge was stopped during authorization; no merge was executed',
+          false,
+          { failedChange: input.change },
+        )
+      }
       if (!authorized.ok) {
         return fail(
           'MERGE_AUTHORIZATION_DENIED',
@@ -1683,6 +1702,14 @@ export async function integrateRootCandidate(input: {
           false,
         )
       }
+      if (aborted()) {
+        return fail(
+          'CANCELLED',
+          'the integration merge was stopped before the merge; no merge was executed',
+          false,
+          { failedChange: input.change },
+        )
+      }
       try {
         await runGit(
           ['merge', '--no-ff', '--no-edit', branchHead],
@@ -1696,6 +1723,14 @@ export async function integrateRootCandidate(input: {
         if (pendingAfter.readable && pendingAfter.head === branchHead) {
           await runGit(['merge', '--abort'], input.targetWorkspace, input.signal).catch(
             () => undefined,
+          )
+        }
+        if (aborted()) {
+          return fail(
+            'CANCELLED',
+            'the integration merge was stopped; no merge was committed',
+            false,
+            { failedChange: input.change },
           )
         }
         return fail(

@@ -1402,6 +1402,28 @@ describe('root integration queue and frozen batches', () => {
     expect(dependencyBlocked).toMatchObject({ ok: false, code: 'DEPENDENCY_UNSATISFIED' })
     expect(git(root, 'rev-parse', 'main')).toBe(base)
 
+    // A Stop during authorization propagates the signal into the merge gate and
+    // executes no merge or ref transition for the exact candidate.
+    const stopDuringAuthorization = new AbortController()
+    const stopped = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch: authBatch,
+      dependenciesSatisfied: true,
+      signal: stopDuringAuthorization.signal,
+      authorize: async (request) => {
+        expect(request.signal).toBe(stopDuringAuthorization.signal)
+        stopDuringAuthorization.abort()
+        return { ok: true }
+      },
+    })
+    expect(stopped).toMatchObject({ ok: false, code: 'CANCELLED' })
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+    expect(git(root, 'status', '--porcelain')).toBe('')
+
     // Advance the target in a way that conflicts with auth but not with gamma.
     await write(root, 'src/shared.ts', 'export const shared = 3\n')
     const advancedBase = await commit(root, 'advance target')
