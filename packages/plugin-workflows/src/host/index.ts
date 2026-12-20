@@ -136,6 +136,17 @@ import {
   unmergedPaths,
   worktreeDigest,
 } from './git.js'
+import {
+  type PreparedClose,
+  preparedCloseSteers,
+  turnCloseRevision,
+} from './handlers/close-state.js'
+import {
+  boundedToolResultMetadata,
+  boundedToolResultText,
+  boundedWorkerReceiptText,
+  toolResultByteLength,
+} from './handlers/tool-result.js'
 import { WorkflowHealth } from './health.js'
 import { HostAuth } from './host-auth.js'
 import { advanceIntake } from './intake.js'
@@ -157,7 +168,6 @@ import {
   type JournalRecord,
   MAX_RECORD_BYTES,
   type TriggerEvaluationRecord,
-  toolResultText,
   workflowsDirectory,
 } from './journal.js'
 import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from './lane-handoff.js'
@@ -4696,6 +4706,8 @@ export function apply(
       readonly session: string
       /** The session whose tool call asked for the resume. */
       readonly requestedBy: string
+      /** The retried send_message call that consumed this reservation, when it differs. */
+      readonly requestedCallId?: string
       readonly store?: string
       readonly root: string
       readonly change?: string
@@ -6547,7 +6559,13 @@ export function apply(
 
   const record = (
     workspace: string,
-    input: JournalInput,
+    input:
+      | JournalInput
+      | {
+          readonly session: string
+          readonly turn?: number
+          readonly prepare: () => Promise<JournalInput>
+        },
     event: ObservedEvent,
     cancelled?: () => boolean,
     deferReviewDispatch = false,
@@ -6557,16 +6575,18 @@ export function apply(
     // The originating event's arrival precedes any wait behind an earlier event.
     const arrivalAt = requestedAt ?? journal.time()
     batchClaims.begin(workspace, event.batch)
+    const inputSession = input.session
+    const inputTurn = input.turn
     // Observed to queued: the wait behind earlier events of the same session.
-    const trace = phaseTrace(input.session)
+    const trace = phaseTrace(inputSession)
     const queueWait = trace?.begin('queue-wait')
-    const previous = recordQueues.get(input.session) ?? Promise.resolve()
+    const previous = recordQueues.get(inputSession) ?? Promise.resolve()
     const stop =
       cancelled === undefined
         ? undefined
         : cancelled()
           ? { woken: Promise.resolve(), done: (): void => undefined }
-          : parkStop(input.session, input.turn)
+          : parkStop(inputSession, inputTurn)
     // The chain always waits for its predecessor so surviving events stay in
     // order; a stopped caller leaves early, and its abandoned slot is skipped
     // when the predecessor finally clears.
@@ -6577,9 +6597,11 @@ export function apply(
         if (queueWait !== undefined) trace?.end(queueWait)
         try {
           if (cancelled?.() === true) return
+          const resolvedInput = 'prepare' in input ? await input.prepare() : input
+          if (cancelled?.() === true) return
           await recordNow(
             workspace,
-            input,
+            resolvedInput,
             event,
             cancelled,
             deferReviewDispatch,
@@ -6593,9 +6615,9 @@ export function apply(
         }
       })
       .catch(() => undefined)
-    recordQueues.set(input.session, chain)
+    recordQueues.set(inputSession, chain)
     void chain.then(() => {
-      if (recordQueues.get(input.session) === chain) recordQueues.delete(input.session)
+      if (recordQueues.get(inputSession) === chain) recordQueues.delete(inputSession)
     })
     if (stop === undefined) return chain
     // Early completion for the stopped caller; the queue chain keeps waiting.
@@ -7494,6 +7516,7 @@ export function apply(
         const session = agent.session
         workspace = workspaceFor(services, session)
         if (workspace === undefined) return
+        const activeWorkspace = workspace
         if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
           invalidatePreparedReviewInputs(workspace)
           invalidateHostReviewPreparation(workspace)
@@ -7538,7 +7561,12 @@ export function apply(
           for (const [key, resumed] of [...pendingLaneResumes]) {
             // Only this sender's failed call releases its pending resume; the
             // reservation itself is freed under the recorded owner.
-            if (resumed.callId !== callId || resumed.requestedBy !== sessionId) continue
+            if (
+              (resumed.requestedCallId ?? resumed.callId) !== callId ||
+              resumed.requestedBy !== sessionId
+            ) {
+              continue
+            }
             pendingLaneResumes.delete(key)
             void releaseLaneRoot(workspace, callId, resumed.session, resumed.store).catch(
               () => undefined,
@@ -7568,9 +7596,7 @@ export function apply(
             (entry) => entry.callId === callId,
           )
           if (pending !== undefined) {
-            const resultText = `${toolResultText(result)}\n${JSON.stringify(
-              (result as { value?: unknown }).value ?? '',
-            )}`.slice(0, 20_000)
+            const resultText = boundedWorkerReceiptText(result, 20_000)
             const tokens = new Set(
               resultText.split(/[^A-Za-z0-9_-]+/u).filter((token) => token !== ''),
             )
@@ -7734,9 +7760,11 @@ export function apply(
         const metrics = metricsFor(String(session.id), turns.get(String(session.id)) ?? 0)
         metrics.toolCalls += 1
         metrics.lastTool = exec.name
-        const text = toolResultText(result)
         if (exec.name === 'ask_user_question') {
-          metrics.lastAskOutcome = askResultOutcome(text, result.isError)
+          const askText = boundedToolResultText(result, 8_192)
+          metrics.lastAskOutcome = askText.complete
+            ? askResultOutcome(askText.text, result.isError)
+            : undefined
         }
         const args =
           typeof exec.arguments === 'object' && exec.arguments !== null
@@ -7759,8 +7787,9 @@ export function apply(
             metrics.workers += 1
           }
         }
-        const summary = toolSummary(exec.name, result.isError, text)
-        const bytes = Buffer.byteLength(text, 'utf8')
+        const summary = toolSummary(exec.name, result.isError, '')
+        const metadata = boundedToolResultMetadata(result, { maxRecordBytes: MAX_RECORD_BYTES })
+        const bytes = metadata.bytes
         const sessionId = String(session.id)
         const shellOutcome = shellOutcomeOf(result)
         const isShellTool = exec.name === 'pwsh' || exec.name === 'bash'
@@ -7775,12 +7804,8 @@ export function apply(
           arguments: args,
           ok: isShellTool ? shellOutcome.ok : !result.isError,
           at: journal.time(),
-          detail: text.slice(0, 500),
+          detail: metadata.detail,
           seq: pendingCallSeq.get(String(exec.callId)) ?? nextObservationSeq(sessionId),
-          ...(typeof writeResult?.after === 'string' ? { after: writeResult.after } : {}),
-          ...(writeResult?.before === null || typeof writeResult?.before === 'string'
-            ? { before: writeResult.before as string | null }
-            : {}),
           ...(turns.get(sessionId) === undefined ? {} : { turn: turns.get(sessionId) }),
           ...(turnSteps.get(sessionId) === undefined ? {} : { step: turnSteps.get(sessionId) }),
         }
@@ -7805,17 +7830,35 @@ export function apply(
             )
           }
         }
-        // The rolling buffer is not the only tick evidence: later results can
-        // evict a checked task's tick, so retain its ids for this turn.
-        const ticks = taskTicksOf(workspace, observation)
-        if (ticks !== undefined && ticks.taskIds.length > 0) {
-          let retained = metrics.ticked.get(ticks.change)
-          if (retained === undefined) {
-            retained = new Set()
-            metrics.ticked.set(ticks.change, retained)
-          }
-          for (const taskId of ticks.taskIds) retained.add(taskId)
-          prewarmReviewInputs(workspace, ticks.change)
+        // Plan parsing is heavy evidence work: retain tick ids and prewarm from
+        // a background adapter using the written content, never the handler.
+        if (
+          observation.ok &&
+          (exec.name === 'write' || exec.name === 'edit') &&
+          typeof args.file_path === 'string' &&
+          (typeof writeResult?.after === 'string' ||
+            writeResult?.before === null ||
+            typeof writeResult?.before === 'string')
+        ) {
+          const afterWrite = writeResult
+          void runInBackground(activeWorkspace, 'tool-result-ticks', async () => {
+            if (pluginDisposed) return
+            const ticks = taskTicksOf(activeWorkspace, {
+              ...observation,
+              ...(typeof afterWrite?.after === 'string' ? { after: afterWrite.after } : {}),
+              ...(afterWrite?.before === null || typeof afterWrite?.before === 'string'
+                ? { before: afterWrite.before as string | null }
+                : {}),
+            })
+            if (ticks === undefined || ticks.taskIds.length === 0) return
+            let retained = metrics.ticked.get(ticks.change)
+            if (retained === undefined) {
+              retained = new Set()
+              metrics.ticked.set(ticks.change, retained)
+            }
+            for (const taskId of ticks.taskIds) retained.add(taskId)
+            prewarmReviewInputs(activeWorkspace, ticks.change)
+          }).catch((error: unknown) => publishListenerError(workspace, error))
         }
         if (observed.length > 100) observed.shift()
         sessionToolCalls.set(sessionId, observed)
@@ -7866,22 +7909,40 @@ export function apply(
           if (results.length > 50) results.shift()
           sessionShellResults.set(sessionId, results)
         }
+        const resultSession = String(session.id)
+        const resultTurn = turns.get(resultSession)
+        const baseRecord = {
+          at: journal.time(),
+          session: resultSession,
+          ...(resultTurn === undefined ? {} : { turn: resultTurn }),
+          kind: 'tools/result',
+          subject: exec.name,
+          callId: String(exec.callId),
+          ok: !result.isError,
+          summary,
+          truncated: metadata.truncated,
+        }
+        const recordInput:
+          | JournalInput
+          | {
+              readonly session: string
+              readonly turn?: number
+              readonly prepare: () => Promise<JournalInput>
+            } =
+          bytes !== undefined
+            ? { ...baseRecord, bytes }
+            : {
+                session: resultSession,
+                ...(resultTurn === undefined ? {} : { turn: resultTurn }),
+                prepare: () =>
+                  runInBackground(activeWorkspace, 'tool-result-bytes', async () => ({
+                    ...baseRecord,
+                    bytes: toolResultByteLength(result),
+                  })),
+              }
         const observationWork = record(
           workspace,
-          {
-            at: journal.time(),
-            session: String(session.id),
-            ...(turns.get(String(session.id)) === undefined
-              ? {}
-              : { turn: turns.get(String(session.id)) as number }),
-            kind: 'tools/result',
-            subject: exec.name,
-            callId: String(exec.callId),
-            ok: !result.isError,
-            summary,
-            bytes,
-            truncated: bytes > MAX_RECORD_BYTES,
-          },
+          recordInput,
           { kind: 'tool.result', subject: exec.name, tool: exec.name },
           undefined,
           false,
@@ -14377,12 +14438,15 @@ export function apply(
       readonly revision: string
       readonly storeRevision: string
       readonly inputDigest?: string
+      /** Protected ALLOW is confirmed only after a background live-digest recheck. */
+      readonly confirmed?: boolean
       readonly decision:
         | { readonly kind: 'deny'; readonly reason: string }
         | { readonly kind: 'continue' }
     }
   >()
   const preExecutePreparing = new Set<string>()
+  const protectedConfirming = new Set<string>()
   const preparedHostStates = new Set<string>()
   const preparingHostStates = new Set<string>()
   const hostStateKey = (workspace: string, sessionId: string): string =>
@@ -14613,6 +14677,83 @@ export function apply(
       }
     })
   }
+  /**
+   * Confirm a prepared protected decision against the live workspace digest in
+   * the background. The handler never awaits Git or filesystem reads for a
+   * protected input fingerprint; until this confirmation lands it fails closed.
+   */
+  const scheduleProtectedConfirmation = (
+    exec: Readonly<ToolExecution>,
+    workspace: string,
+    sessionId: string,
+    operationKey: string,
+    requestedGeneration: number,
+    expected: {
+      readonly revision: string
+      readonly storeRevision: string
+      readonly inputDigest?: string
+    },
+  ): void => {
+    if (protectedConfirming.has(operationKey) || pluginDisposed) return
+    protectedConfirming.add(operationKey)
+    backgroundTask(workspace, 'pre-execute-confirm', async () => {
+      try {
+        const current = preExecutePrepared.get(operationKey)
+        if (
+          current === undefined ||
+          current.confirmed === true ||
+          current.decision.kind !== 'continue' ||
+          current.revision !== expected.revision ||
+          current.storeRevision !== expected.storeRevision ||
+          current.inputDigest !== expected.inputDigest
+        ) {
+          return
+        }
+        const liveDigest = await protectedInputFingerprint(workspace)
+        if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration) return
+        if (
+          preExecuteStateRevision(workspace, sessionId) !== expected.revision ||
+          preExecuteStoreRevision(workspace) !== expected.storeRevision
+        ) {
+          preExecutePrepared.delete(operationKey)
+          schedulePreExecuteEvaluation(
+            exec,
+            workspace,
+            sessionId,
+            operationKey,
+            requestedGeneration,
+            true,
+          )
+          return
+        }
+        const latest = preExecutePrepared.get(operationKey)
+        if (
+          latest === undefined ||
+          latest.revision !== expected.revision ||
+          latest.storeRevision !== expected.storeRevision ||
+          latest.inputDigest !== expected.inputDigest ||
+          latest.decision.kind !== 'continue'
+        ) {
+          return
+        }
+        if (liveDigest === undefined || liveDigest !== expected.inputDigest) {
+          preExecutePrepared.delete(operationKey)
+          schedulePreExecuteEvaluation(
+            exec,
+            workspace,
+            sessionId,
+            operationKey,
+            requestedGeneration,
+            true,
+          )
+          return
+        }
+        preExecutePrepared.set(operationKey, { ...latest, confirmed: true })
+      } finally {
+        protectedConfirming.delete(operationKey)
+      }
+    })
+  }
   listenEngine(() =>
     measuredOn('tools/pre-execute', async (exec, next) => {
       try {
@@ -14769,28 +14910,25 @@ export function apply(
             cached.revision === revision &&
             cached.storeRevision === storeRevision
           ) {
-            preExecutePrepared.delete(operationKey)
             if (cached.decision.kind === 'deny') {
+              preExecutePrepared.delete(operationKey)
               return { kind: 'deny', reason: cached.decision.reason }
             }
-            if (protectedInputs) {
-              const liveDigest = await protectedInputFingerprint(workspace)
-              if (liveDigest === undefined || liveDigest !== cached.inputDigest) {
-                preExecutePrepared.delete(operationKey)
-                schedulePreExecuteEvaluation(
-                  exec,
-                  workspace,
-                  sessionId,
-                  operationKey,
-                  sessionGenerationAtEntry,
-                  protectedInputs,
-                )
-                return {
-                  kind: 'deny',
-                  reason: 'workflows state is being prepared; retry the call',
-                }
+            if (protectedInputs && cached.confirmed !== true) {
+              scheduleProtectedConfirmation(
+                exec,
+                workspace,
+                sessionId,
+                operationKey,
+                sessionGenerationAtEntry,
+                cached,
+              )
+              return {
+                kind: 'deny',
+                reason: 'workflows state is being prepared; retry the call',
               }
             }
+            preExecutePrepared.delete(operationKey)
             applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn)
             return await next()
           }
@@ -15252,6 +15390,203 @@ export function apply(
     }),
   )
 
+  interface SendMessageLaneGuardOutcome {
+    readonly kind: 'continue' | 'deny'
+    readonly reason?: string
+    /** The pending lane-resume entry the handler rebinds to the retried call id. */
+    readonly resumeKey?: string
+  }
+  const sendMessageLaneGuards = new Map<string, SendMessageLaneGuardOutcome>()
+  const sendMessageLaneGuardPreparing = new Set<string>()
+  const sendMessageLaneGuardKey = (
+    workspace: string,
+    sessionId: string,
+    generation: number,
+    exec: Readonly<ToolExecution>,
+  ): string => {
+    const name =
+      isRecord(exec.arguments) && typeof exec.arguments.agent === 'string'
+        ? exec.arguments.agent
+        : ''
+    return `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(generation)}\u0000${exec.name}\u0000${name}`
+  }
+  /**
+   * The send_message cold-resume lookup in the background: a settled tagged
+   * writer's root must not be reopened while another live worker owns it, and
+   * a resume reacquires its root before the message is sent.
+   */
+  const evaluateSendMessageLaneGuard = async (
+    exec: Readonly<ToolExecution>,
+    agent: Agent,
+    guardWorkspace: string,
+    requestedGeneration: number,
+  ): Promise<SendMessageLaneGuardOutcome> => {
+    const allow = (resumeKey?: string): SendMessageLaneGuardOutcome => ({
+      kind: 'continue',
+      ...(resumeKey === undefined ? {} : { resumeKey }),
+    })
+    const deny = (reason: string): SendMessageLaneGuardOutcome => ({ kind: 'deny', reason })
+    const name = isRecord(exec.arguments) ? exec.arguments.agent : undefined
+    let target: string | undefined
+    const subagents = optionalService<SubagentRuntime>('subagents')
+    if (subagents !== undefined && typeof name === 'string' && name !== '') {
+      try {
+        target = String(await subagents.resolveName(agent, name, AbortSignal.timeout(1_000)))
+      } catch {
+        // An unresolved name cannot resume either; the tool itself reports it.
+        target = undefined
+      }
+    }
+    if (pluginDisposed || sessionGeneration(String(agent.session.id)) !== requestedGeneration) {
+      return deny('workflows state is being prepared; retry the call')
+    }
+    const senderSession = String(agent.session.id)
+    if (target !== undefined && laneRootChildren.has(laneChildKey(senderSession, target))) {
+      return allow()
+    }
+    let root: string | undefined
+    let unreadable = false
+    let resumedChange: string | undefined
+    let resumedLane: string | undefined
+    // The durable record is the authority: this session's own record first, then
+    // the sender's active reservation, and only then another session's record
+    // for the same handle (ambiguous or unreadable records refuse the resume).
+    let guardSession = senderSession
+    if (target !== undefined) {
+      const storeRoot = await laneRootStoreRoot(guardWorkspace)
+      const own = await retiredRootOf(storeRoot, target, guardSession)
+      if (own.status === 'root') {
+        root = own.root
+        resumedChange = own.change
+        resumedLane = own.lane
+      } else if (own.status === 'unreadable') {
+        unreadable = true
+      } else if ((await laneRootOfChild(storeRoot, target, guardSession)) !== undefined) {
+        return allow()
+      } else {
+        const lookup = await retiredRootOfChild(storeRoot, target)
+        if (lookup.status === 'record') {
+          root = lookup.root
+          guardSession = lookup.session
+          resumedChange = lookup.change
+          resumedLane = lookup.lane
+        } else if (lookup.status === 'unreadable' || lookup.status === 'ambiguous') {
+          unreadable = true
+        }
+      }
+    }
+    if (unreadable) {
+      return deny(
+        "lane root guard: the settled writer's checkout record is unreadable, so a cold resume cannot be verified; nothing was sent.",
+      )
+    }
+    // A live child may have bound its reservation before a reload cleared the
+    // map; without a retired record, that durable entry proves liveness.
+    if (
+      root === undefined &&
+      target !== undefined &&
+      (await laneRootOfChild(guardWorkspace, target, guardSession)) !== undefined
+    ) {
+      return allow()
+    }
+    if (root === undefined) return allow()
+    const held = [...laneRootChildren].some(
+      ([key, entry]) => key !== laneChildKey(guardSession, String(target)) && entry.root === root,
+    )
+    if (held) {
+      return deny(
+        'lane root guard: send_message would cold-resume a settled tagged writer whose worktree root another live worker now holds, so two writers would share one checkout. Nothing was sent; message the live worker or wait for its exit.',
+      )
+    }
+    // A resume must hold its root too: reacquire it under this call and bind the
+    // reservation to the resumed child on its scoped start.
+    const callId = String(exec.callId)
+    const sessionId = guardSession
+    try {
+      const reserved = await reserveLaneRootWhenFree(
+        guardWorkspace,
+        {
+          root,
+          callId,
+          laneKey: resumedLane ?? (name as string),
+          session: sessionId,
+          ...(resumedChange === undefined ? {} : { change: resumedChange }),
+          ...(resumedLane === undefined ? {} : { lane: resumedLane }),
+        },
+        { store: root },
+      )
+      if (!reserved.ok) {
+        return deny(
+          `lane root guard: the resumed writer's worktree root ${reserved.reason}; nothing was sent.`,
+        )
+      }
+      const resumeKey = `${sessionId}\u0000${target as string}`
+      pendingLaneResumes.set(resumeKey, {
+        callId,
+        session: sessionId,
+        requestedBy: senderSession,
+        root,
+        ...(reserved.store === undefined ? {} : { store: reserved.store }),
+        ...(resumedChange === undefined ? {} : { change: resumedChange }),
+        ...(resumedLane === undefined ? {} : { lane: resumedLane }),
+      })
+      if (resumedChange !== undefined && resumedLane !== undefined) {
+        await recordLaneDispatch(guardWorkspace, resumedChange, resumedLane, callId).catch(
+          () => undefined,
+        )
+      }
+      return allow(resumeKey)
+    } catch {
+      return deny(
+        'lane root guard: the resumed writer needs its worktree root reserved, but the reservation could not be committed; nothing was sent.',
+      )
+    }
+  }
+  const prepareSendMessageLaneGuard = (
+    exec: Readonly<ToolExecution>,
+    agent: Agent,
+    workspace: string,
+    sessionId: string,
+    requestedGeneration: number,
+    key: string,
+  ): void => {
+    if (sendMessageLaneGuardPreparing.has(key) || pluginDisposed) return
+    sendMessageLaneGuardPreparing.add(key)
+    backgroundTask(workspace, 'send-message-lane-guard', async () => {
+      try {
+        const outcome = await evaluateSendMessageLaneGuard(
+          exec,
+          agent,
+          workspace,
+          requestedGeneration,
+        ).catch((error: unknown): SendMessageLaneGuardOutcome => {
+          if (error instanceof LaneRootStoreError) {
+            return {
+              kind: 'deny',
+              reason: `lane root guard: the root reservation could not be verified or committed (${error.message}); the write start was not launched.`,
+            }
+          }
+          // Preserve the legacy operational fail-open for unclassified errors.
+          return { kind: 'continue' }
+        })
+        if (
+          pluginDisposed ||
+          sessionGeneration(sessionId) !== requestedGeneration ||
+          outcome.reason?.includes('workflows state is being prepared') === true
+        ) {
+          return
+        }
+        if (sendMessageLaneGuards.size >= 512) {
+          const oldest = sendMessageLaneGuards.keys().next().value
+          if (oldest !== undefined) sendMessageLaneGuards.delete(oldest)
+        }
+        sendMessageLaneGuards.set(key, outcome)
+      } finally {
+        sendMessageLaneGuardPreparing.delete(key)
+      }
+    })
+  }
+
   // The lane write-root guard: a tagged write lane must name its own sibling
   // checkout, and the first pending start reserves that canonical root. The
   // reservation record is the one goal-continuity reads too, so the same call
@@ -15261,135 +15596,39 @@ export function apply(
       try {
         const agent = exec.agent
         if (agent === undefined) return await next()
+        const activeWorkspace = workspaceFor(services, agent.session)
+        if (activeWorkspace === undefined) return await next()
         // A send_message to a settled tagged writer cold-resumes it in its old
-        // checkout; deny it while another live worker owns that root.
+        // checkout; the lookup runs in the background and the handler consumes
+        // the prepared outcome without awaiting the lane store.
         if (exec.name === 'send_message' && isRecord(exec.arguments)) {
-          const name = exec.arguments.agent
-          let target: string | undefined
-          const subagents = optionalService<SubagentRuntime>('subagents')
-          if (subagents !== undefined && typeof name === 'string' && name !== '') {
-            try {
-              target = String(await subagents.resolveName(agent, name, AbortSignal.timeout(1_000)))
-            } catch {
-              // An unresolved name cannot resume either; the tool itself reports it.
-              target = undefined
-            }
-          }
-          const guardWorkspace = workspaceFor(services, agent.session)
-          const senderSession = String(agent.session.id)
-          if (target !== undefined && laneRootChildren.has(laneChildKey(senderSession, target))) {
-            return await next()
-          }
-          let root: string | undefined
-          let unreadable = false
-          let resumedChange: string | undefined
-          let resumedLane: string | undefined
-          // The durable record is the authority: this session's own record first, then
-          // the sender's active reservation, and only then another session's record
-          // for the same handle (ambiguous or unreadable records refuse the resume).
-          let guardSession = String(agent.session.id)
-          if (target !== undefined && guardWorkspace !== undefined) {
-            const storeRoot = await laneRootStoreRoot(guardWorkspace)
-            const own = await retiredRootOf(storeRoot, target, guardSession)
-            if (own.status === 'root') {
-              root = own.root
-              resumedChange = own.change
-              resumedLane = own.lane
-            } else if (own.status === 'unreadable') {
-              unreadable = true
-            } else if ((await laneRootOfChild(storeRoot, target, guardSession)) !== undefined) {
-              return await next()
-            } else {
-              const lookup = await retiredRootOfChild(storeRoot, target)
-              if (lookup.status === 'record') {
-                root = lookup.root
-                guardSession = lookup.session
-                resumedChange = lookup.change
-                resumedLane = lookup.lane
-              } else if (lookup.status === 'unreadable' || lookup.status === 'ambiguous') {
-                unreadable = true
+          const sessionId = String(agent.session.id)
+          const generation = sessionGeneration(sessionId)
+          const key = sendMessageLaneGuardKey(activeWorkspace, sessionId, generation, exec)
+          const prepared = sendMessageLaneGuards.get(key)
+          if (prepared !== undefined) {
+            sendMessageLaneGuards.delete(key)
+            if (prepared.resumeKey !== undefined) {
+              const resumed = pendingLaneResumes.get(prepared.resumeKey)
+              if (resumed !== undefined) {
+                pendingLaneResumes.set(prepared.resumeKey, {
+                  ...resumed,
+                  requestedCallId: String(exec.callId),
+                })
               }
             }
-          }
-          if (unreadable) {
-            return {
-              kind: 'deny' as const,
-              reason:
-                "lane root guard: the settled writer's checkout record is unreadable, so a cold resume cannot be verified; nothing was sent.",
-            }
-          }
-          // A live child may have bound its reservation before a reload cleared the
-          // map; without a retired record, that durable entry proves liveness.
-          if (
-            root === undefined &&
-            target !== undefined &&
-            guardWorkspace !== undefined &&
-            (await laneRootOfChild(guardWorkspace, target, guardSession)) !== undefined
-          ) {
-            return await next()
-          }
-          if (root !== undefined) {
-            const held = [...laneRootChildren].some(
-              ([key, entry]) =>
-                key !== laneChildKey(guardSession, String(target)) && entry.root === root,
-            )
-            if (held) {
+            if (prepared.kind === 'deny') {
               return {
                 kind: 'deny' as const,
-                reason:
-                  'lane root guard: send_message would cold-resume a settled tagged writer whose worktree root another live worker now holds, so two writers would share one checkout. Nothing was sent; message the live worker or wait for its exit.',
+                reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
               }
             }
-            // A resume must hold its root too: reacquire it under this call and
-            // bind the reservation to the resumed child on its scoped start.
-            const resumeWorkspace = workspaceFor(services, agent.session)
-            if (resumeWorkspace !== undefined) {
-              const callId = String(exec.callId)
-              const sessionId = guardSession
-              try {
-                const reserved = await reserveLaneRootWhenFree(
-                  resumeWorkspace,
-                  {
-                    root,
-                    callId,
-                    laneKey: resumedLane ?? (name as string),
-                    session: sessionId,
-                    ...(resumedChange === undefined ? {} : { change: resumedChange }),
-                    ...(resumedLane === undefined ? {} : { lane: resumedLane }),
-                  },
-                  { store: root },
-                )
-                if (!reserved.ok) {
-                  return {
-                    kind: 'deny' as const,
-                    reason: `lane root guard: the resumed writer's worktree root ${reserved.reason}; nothing was sent.`,
-                  }
-                }
-                pendingLaneResumes.set(`${sessionId}\u0000${target as string}`, {
-                  callId,
-                  session: sessionId,
-                  requestedBy: senderSession,
-                  root,
-                  ...(reserved.store === undefined ? {} : { store: reserved.store }),
-                  ...(resumedChange === undefined ? {} : { change: resumedChange }),
-                  ...(resumedLane === undefined ? {} : { lane: resumedLane }),
-                })
-                if (resumedChange !== undefined && resumedLane !== undefined) {
-                  await recordLaneDispatch(
-                    resumeWorkspace,
-                    resumedChange,
-                    resumedLane,
-                    callId,
-                  ).catch(() => undefined)
-                }
-              } catch {
-                return {
-                  kind: 'deny' as const,
-                  reason:
-                    'lane root guard: the resumed writer needs its worktree root reserved, but the reservation could not be committed; nothing was sent.',
-                }
-              }
-            }
+            return await next()
+          }
+          prepareSendMessageLaneGuard(exec, agent, activeWorkspace, sessionId, generation, key)
+          return {
+            kind: 'deny' as const,
+            reason: 'workflows state is being prepared; retry the call',
           }
         }
         if (!WORKER_TOOL_NAMES.has(exec.name)) return await next()
@@ -17968,24 +18207,20 @@ export function apply(
     }
   }
 
-  interface PreparedTurnClose {
-    readonly externalRevision: string
-    readonly steers: readonly string[]
-  }
-  const preparedTurnCloses = new Map<string, PreparedTurnClose>()
+  const preparedTurnCloses = new Map<string, PreparedClose>()
   const preparingTurnCloses = new Map<string, string>()
   const closeRequestGenerations = new Map<string, number>()
   const closeExternalRevision = (workspace: string, sessionId: string, turn: number): string => {
     const workspaceKey = workspaceStoreKey(workspace)
-    return [
-      sessionGeneration(sessionId),
-      externalActivityEpochs.get(sessionId) ?? 0,
-      workspaceExternalActivityEpochs.get(workspaceKey) ?? 0,
+    return turnCloseRevision({
+      sessionGeneration: sessionGeneration(sessionId),
+      externalActivityEpoch: externalActivityEpochs.get(sessionId) ?? 0,
+      workspaceActivityEpoch: workspaceExternalActivityEpochs.get(workspaceKey) ?? 0,
       turn,
-      turns.get(sessionId) ?? -1,
-      definitionsRegistry.revision,
-      definitionLoadFailed.get(workspace) === true ? 1 : 0,
-    ].join('|')
+      currentTurn: turns.get(sessionId) ?? -1,
+      definitionsRevision: definitionsRegistry.revision,
+      definitionsFailed: definitionLoadFailed.get(workspace) === true,
+    })
   }
   const deliverTurnCloseSteers = (
     agent: Agent,
@@ -18074,13 +18309,14 @@ export function apply(
         const prepared = preparedTurnCloses.get(baseKey)
         if (prepared !== undefined) {
           preparedTurnCloses.delete(baseKey)
-          if (
-            prepared.externalRevision === externalRevision &&
-            !turnCancelled(sessionId, turn) &&
-            generation === sessionGeneration(sessionId) &&
-            !pluginDisposed
-          ) {
-            deliverTurnCloseSteers(payload.agent, stopSignal, prepared.steers)
+          const steers = preparedCloseSteers(prepared, {
+            externalRevision,
+            cancelled: turnCancelled(sessionId, turn),
+            currentGeneration: generation === sessionGeneration(sessionId),
+            disposed: pluginDisposed,
+          })
+          if (steers !== undefined) {
+            deliverTurnCloseSteers(payload.agent, stopSignal, steers)
             return
           }
         }
