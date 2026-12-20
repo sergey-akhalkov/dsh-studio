@@ -20357,6 +20357,208 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     expect(phases.indexOf('snapshot-ready')).toBeLessThan(phases.indexOf('activating'))
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
+
+  it('refuses resume and cancel stopped while auth loads', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    let run = runs.createRun({
+      definition: 'task-review',
+      trigger: 'fs.change',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth', taskId: '0123456789abcdef' },
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+    })
+    run = runs.setRunStatus(run, 'interrupted', 1_001)
+    await runs.writeRun(workspace, run, auth)
+    const host = fakeHost(workspace)
+    const originalLoad = HostAuth.load.bind(HostAuth)
+    let releaseAuth: () => void = () => undefined
+    const authGate = new Promise<void>((resolve) => {
+      releaseAuth = resolve
+    })
+    let authStarted: () => void = () => undefined
+    const started = new Promise<void>((resolve) => {
+      authStarted = resolve
+    })
+    const spy = vi.spyOn(HostAuth, 'load').mockImplementation(async () => {
+      authStarted()
+      await authGate
+      return await originalLoad()
+    })
+    try {
+      apply(host.ctx as never)
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+        execute: (
+          args: unknown,
+          exec: { agent: unknown; signal?: AbortSignal },
+        ) => Promise<{ text: string }>
+      }
+      const controller = new AbortController()
+      const resuming = tool.execute(
+        { action: 'resume', runId: run.id, requestId: 'req-resume-auth-stop' },
+        { agent: host.agent, signal: controller.signal },
+      )
+      const cancelling = tool.execute(
+        { action: 'cancel', runId: run.id, requestId: 'req-cancel-auth-stop' },
+        { agent: host.agent, signal: controller.signal },
+      )
+      await started
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      controller.abort(new Error('the turn stopped during auth'))
+      releaseAuth()
+      await expect(resuming).rejects.toThrow(/stopped|abort/u)
+      await expect(cancelling).rejects.toThrow(/stopped|abort/u)
+      expect((await runs.readAuthenticatedRun(workspace, run.id, auth))?.status).toBe('interrupted')
+      const service = receiptsServiceOf(host)
+      expect(service.receipt(mutationScopeOf(host), 'req-resume-auth-stop')).toBeUndefined()
+      expect(service.receipt(mutationScopeOf(host), 'req-cancel-auth-stop')).toBeUndefined()
+    } finally {
+      releaseAuth()
+      spy.mockRestore()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 60_000)
+
+  it('writes the interrupted compensation after a disposal during a successful rename', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const dir = await sectionWorkspace('- [ ] 1.1 Task\n')
+    const stub = reviewerStub()
+    const host = fakeHost(dir, { subagents: stub.runtime })
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    const runs = await import('../src/host/runs.ts')
+    const auth = (await import('../src/host/host-auth.ts')).HostAuth.fromKey(
+      Buffer.from(KEY, 'hex'),
+    )
+    const original = runs.writeRun
+    let disposed = false
+    const compensations: Array<{ readonly reason?: string; readonly cancelled: boolean }> = []
+    const spy = vi
+      .spyOn(runs, 'writeRun')
+      .mockImplementation(async (workspace, run, hostAuth, options) => {
+        if (run.definition.id === 'spec-review' && run.status === 'interrupted') {
+          compensations.push({
+            ...(run.reason === undefined ? {} : { reason: run.reason }),
+            cancelled: options?.cancelled !== undefined,
+          })
+        }
+        const published = await original(workspace, run, hostAuth, options)
+        if (
+          !disposed &&
+          published &&
+          run.definition.id === 'spec-review' &&
+          run.status === 'running'
+        ) {
+          disposed = true
+          await host.emit('agent/disposed', { agent: host.agent })
+        }
+        return published
+      })
+    try {
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+        execute: (args: unknown, exec: { agent: unknown }) => Promise<{ text: string }>
+      }
+      const submitted = await tool.execute(
+        {
+          action: 'start',
+          definitionId: 'spec-review',
+          change: 'auth',
+          requestId: 'req-dispose-rename',
+        },
+        { agent: host.agent },
+      )
+      expect(JSON.parse(submitted.text)).toMatchObject({
+        requestId: 'req-dispose-rename',
+        status: 'submitted',
+      })
+      const receipt = await waitForMutation(host, 'req-dispose-rename')
+      expect(receipt.status).not.toBe('accepted')
+      expect(receipt.durable).toBe(false)
+      await waitFor(async () => {
+        const stored = await runs.listAuthenticatedRuns(dir, auth)
+        return stored.some(
+          (entry) => entry.definition.id === 'spec-review' && entry.status === 'interrupted',
+        )
+      })
+      const stored = (await runs.listAuthenticatedRuns(dir, auth)).find(
+        (entry) => entry.definition.id === 'spec-review',
+      )
+      expect(stored?.status).toBe('interrupted')
+      expect(compensations.length).toBeGreaterThan(0)
+      expect(compensations.every((entry) => !entry.cancelled)).toBe(true)
+    } finally {
+      spy.mockRestore()
+      for (const release of stub.releases.splice(0)) release()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
+
+  it('does not reuse a live run cancelled while the whole-scope digest is pending', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const dir = await sectionWorkspace('- [x] 1.1 Task\n')
+    const stub = reviewerStub()
+    const host = fakeHost(dir, { subagents: stub.runtime })
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+      execute: (args: unknown, exec: { agent: unknown }) => Promise<{ text: string }>
+    }
+    const first = await tool.execute(
+      { action: 'start', definitionId: 'spec-review', change: 'auth', requestId: 'req-live-first' },
+      { agent: host.agent },
+    )
+    submittedReceiptOf(first.text)
+    const firstReceipt = await waitForMutation(host, 'req-live-first')
+    expect(firstReceipt).toMatchObject({ status: 'accepted', phase: 'admitted' })
+    const runId = firstReceipt.runId as string
+    expect(runId).toBeDefined()
+    let digestPaused: () => void = () => undefined
+    const paused = new Promise<void>((resolve) => {
+      digestPaused = resolve
+    })
+    let releaseDigest: () => void = () => undefined
+    const digestGate = new Promise<void>((resolve) => {
+      releaseDigest = resolve
+    })
+    runStoreFaults.pauseNextRead = digestGate
+    runStoreFaults.pauseReadFor = (path) =>
+      path.replaceAll('\\', '/').includes('/openspec/changes/auth/proposal.md')
+    runStoreFaults.onReadPaused = () => digestPaused()
+    try {
+      const second = await tool.execute(
+        {
+          action: 'start',
+          definitionId: 'spec-review',
+          change: 'auth',
+          requestId: 'req-reuse-race',
+        },
+        { agent: host.agent },
+      )
+      submittedReceiptOf(second.text)
+      await paused
+      const cancelCall = await tool.execute(
+        { action: 'cancel', runId, requestId: 'req-cancel-live' },
+        { agent: host.agent },
+      )
+      submittedReceiptOf(cancelCall.text)
+      const cancelled = await waitForMutation(host, 'req-cancel-live')
+      expect(cancelled).toMatchObject({ status: 'accepted', phase: 'cancelled', runId })
+      releaseDigest()
+      const receipt = await waitForMutation(host, 'req-reuse-race')
+      expect(receipt.status).toBe('cancelled')
+      expect(receipt.durable).toBe(false)
+    } finally {
+      releaseDigest()
+      runStoreFaults.pauseNextRead = undefined
+      runStoreFaults.pauseReadFor = undefined
+      runStoreFaults.onReadPaused = undefined
+      for (const release of stub.releases.splice(0)) release()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
 })
 
 describe('agent archive integration review requirement', () => {

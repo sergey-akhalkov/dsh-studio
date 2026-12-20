@@ -2284,7 +2284,12 @@ export function apply(
     }
     const requestId = result.receipt.requestId
     const key = mutationKeyOf(scope, requestId)
-    if (mutationIdentities.has(key)) return result
+    if (result.joined && mutationIdentities.has(key)) return result
+    if (!result.joined) {
+      // A fresh entry may reuse an id whose earlier terminal receipt was evicted.
+      forgetPendingMutation(key)
+      unlinkMutationRun(key)
+    }
     mutationIdentities.set(key, { scope, requestId })
     const pending = pendingMutationsBySession.get(scope.session) ?? new Set<string>()
     pending.add(key)
@@ -9251,7 +9256,9 @@ export function apply(
     // synchronously, so re-check both after the write.
     if (ended() || sessionStale()) {
       const replacement = interruptedFrom()
-      if (replacement !== merged) await writeCommit(workspace, replacement, auth, cancelled)
+      // The compensating interrupted state must land after a disposal raced the
+      // successful rename, even though the cancelled predicate is now true.
+      if (replacement !== merged) await writeCommit(workspace, replacement, auth)
       return replacement
     }
     return merged
@@ -11895,9 +11902,11 @@ export function apply(
             journal.time(),
             'the session ended during the start',
           )
-          const rollbackPublished = await writeCommit(workspace, interrupted, auth, cancelled)
+          // The compensating interrupted write must land even though the
+          // cancellation predicate is already true after the disposal race.
+          const rollbackPublished = await writeCommit(workspace, interrupted, auth)
           if (!rollbackPublished) {
-            throw new Error('the run start was stopped before it was persisted')
+            throw new Error('the interrupted run could not be persisted')
           }
           return interrupted
         }
@@ -18066,13 +18075,19 @@ export function apply(
     entrySignal?: AbortSignal,
   ): WorkflowsToolHost => {
     const questions = questionsFor(agent)
+    const entrySessionId = String(agent.session.id)
+    const entryStopped = (): boolean =>
+      entrySignal?.aborted === true ||
+      sessionGeneration(entrySessionId) !== sessionGenerationAtEntry ||
+      turnCancelled(entrySessionId, entryTurn)
     return {
       workspace,
-      session: String(agent.session.id),
+      session: entrySessionId,
       definitions,
       auth,
       maxRuns,
       enqueueWorkflowsMutation: (mutation) => enqueueWorkflowsMutation(mutation),
+      mutationStopped: entryStopped,
       execution: executionService,
       executionCaller: {
         sessionId: String(agent.session.id),
@@ -18238,6 +18253,17 @@ export function apply(
           if (admission?.requestId === undefined) return
           linkMutationRun(mutationScope, admission.requestId, runId)
         }
+        const revalidateReusedRun = async (candidate: WorkflowRun): Promise<WorkflowRun> =>
+          await withRunLock(workspace, candidate.id, async () => {
+            const current = await readAuthenticatedRun(workspace, candidate.id, auth)
+            if (current === undefined) {
+              throw new Error(`run "${candidate.id}" is no longer readable`)
+            }
+            // Bind the request before releasing the run lock so a later
+            // cancellation reaches this still-submitted start.
+            linkRun(current.id)
+            return current
+          })
         const stoppedStartError = (): Error =>
           new Error('the run start was stopped before it was committed')
         const reviewStep = definition.steps.find((step) => step.executor === 'review')
@@ -18263,8 +18289,7 @@ export function apply(
         // this call's cancellation state.
         const cancelled = (): boolean =>
           admission?.signal?.aborted === true ||
-          entrySignal?.aborted === true ||
-          sessionGeneration(sessionId) !== sessionGenerationAtEntry ||
+          entryStopped() ||
           turnCancelled(sessionId, startTurn)
         await recoverIfNeeded(workspace)
         if (cancelled()) throw stoppedStartError()
@@ -18511,16 +18536,18 @@ export function apply(
             if (cancelled()) throw stoppedReview()
             const complete = coverage.complete
             if (complete !== undefined) {
-              run = complete
+              run = await revalidateReusedRun(complete)
+              if (cancelled()) throw stoppedReview()
               reused = true
               // A run this host resumed elsewhere (the watcher) but never
               // dispatched is claimed here: the marker covers it, and this start
               // is the dispatch it was waiting for.
               if (
+                (run.status === 'running' || run.status === 'blocked') &&
                 pending === undefined &&
-                !reviewLive(complete) &&
-                !reviewStarting.has(complete.id) &&
-                !reviewStepReserved(complete, definition) &&
+                !reviewLive(run) &&
+                !reviewStarting.has(run.id) &&
+                !reviewStepReserved(run, definition) &&
                 !cancelled()
               ) {
                 dispatchNow = true
@@ -18558,10 +18585,17 @@ export function apply(
                   ),
               })
               if (started.kind === 'started') {
-                run = started.run
-                dispatchNow = true
+                if (started.resumed) {
+                  run = await revalidateReusedRun(started.run)
+                  if (cancelled()) throw stoppedReview()
+                  dispatchNow = run.status === 'running' || run.status === 'blocked'
+                } else {
+                  run = started.run
+                  dispatchNow = true
+                }
               } else if (started.kind === 'live') {
-                run = started.run
+                run = await revalidateReusedRun(started.run)
+                if (cancelled()) throw stoppedReview()
                 reused = true
               } else if (started.kind === 'stopped') {
                 throw new Error('the review start was stopped by the user')
@@ -18623,10 +18657,10 @@ export function apply(
         return { run, firstStep: definition.steps[0]?.id ?? 'end', reused }
       },
       resumeRun: async (runId, _at, admission) => {
-        const stopped = (): boolean => admission?.signal?.aborted === true
+        const sessionId = String(agent.session.id)
+        const stopped = (): boolean => admission?.signal?.aborted === true || entryStopped()
         await recoverIfNeeded(workspace)
         if (stopped()) throw new Error('the run resume was stopped before it was committed')
-        const sessionId = String(agent.session.id)
         const entryGeneration = sessionGenerationAtEntry
         let refusal: string | undefined
         // The transition is read, validated and committed inside the lock; a
@@ -18671,7 +18705,7 @@ export function apply(
         return { run: committed.run, stepId: committed.stepId }
       },
       cancelRun: async (runId, _at, admission) => {
-        const stopped = (): boolean => admission?.signal?.aborted === true
+        const stopped = (): boolean => admission?.signal?.aborted === true || entryStopped()
         if (stopped()) throw new Error('the run cancel was stopped before it was committed')
         await recoverIfNeeded(workspace)
         if (stopped()) throw new Error('the run cancel was stopped before it was committed')

@@ -724,18 +724,116 @@ describe('queued workflows mutation receipts', () => {
     expect(queue.receipt(SCOPE, 'req_3')?.status).toBe('accepted')
     expect(queue.receipt(SCOPE, 'req_missing')).toBeUndefined()
 
-    queue.enqueue({
+    // An accepted run is not terminal: its receipt must not be evicted to make room.
+    const activeFull = queue.enqueue({
       scope: SCOPE,
       requestId: 'req_4',
       operation: 'resume',
       fingerprint: 'op-4',
       admit: async () => ({ status: 'accepted', runId: 'run-4', phase: 'admitted' }),
     })
+    expect(activeFull).toMatchObject({ ok: false, reason: 'queue_full', retryable: true })
+    expect(queue.receipt(SCOPE, 'req_1')?.status).toBe('accepted')
+    expect(queue.receipt(SCOPE, 'req_3')?.status).toBe('accepted')
+    expect(queue.progress(SCOPE, 'req_1', 'completed')).toBe(true)
+    const fourth = queue.enqueue({
+      scope: SCOPE,
+      requestId: 'req_4',
+      operation: 'resume',
+      fingerprint: 'op-4',
+      admit: async () => ({ status: 'accepted', runId: 'run-4', phase: 'admitted' }),
+    })
+    expect(fourth).toMatchObject({
+      ok: true,
+      receipt: { requestId: 'req_4', status: 'submitted' },
+    })
     await vi.waitFor(() => {
       expect(queue.receipt(SCOPE, 'req_4')?.status).toBe('accepted')
     })
     expect(queue.receipt(SCOPE, 'req_1')).toBeUndefined()
     expect(queue.receipt(SCOPE, 'req_3')?.status).toBe('accepted')
+  })
+
+  it('evicts only terminal receipts and accepts a reused requestId as a fresh request', async () => {
+    const queue = new WorkflowMutationQueue({
+      maxConcurrent: 2,
+      maxPending: 2,
+      maxReceipts: 2,
+    })
+    let admits = 0
+    const admit = (runId: string) => async (): Promise<WorkflowsMutationAdmission> => {
+      admits += 1
+      return { status: 'accepted', runId, phase: 'admitted' }
+    }
+    expect(
+      queue.enqueue({
+        scope: SCOPE,
+        requestId: 'req-reuse',
+        operation: 'start',
+        fingerprint: 'op-reuse',
+        admit: admit('run-first'),
+      }),
+    ).toMatchObject({ ok: true, joined: false })
+    await vi.waitFor(() => {
+      expect(queue.receipt(SCOPE, 'req-reuse')?.status).toBe('accepted')
+    })
+    expect(
+      queue.enqueue({
+        scope: SCOPE,
+        requestId: 'req-other',
+        operation: 'start',
+        fingerprint: 'op-other',
+        admit: admit('run-other'),
+      }),
+    ).toMatchObject({ ok: true, joined: false })
+    await vi.waitFor(() => {
+      expect(queue.receipt(SCOPE, 'req-other')?.status).toBe('accepted')
+    })
+    const blocked = queue.enqueue({
+      scope: SCOPE,
+      requestId: 'req-blocked',
+      operation: 'start',
+      fingerprint: 'op-blocked',
+      admit: admit('run-blocked'),
+    })
+    expect(blocked).toMatchObject({ ok: false, reason: 'queue_full', retryable: true })
+    expect(admits).toBe(2)
+    expect(queue.progress(SCOPE, 'req-reuse', 'completed')).toBe(true)
+    expect(
+      queue.enqueue({
+        scope: SCOPE,
+        requestId: 'req-third',
+        operation: 'start',
+        fingerprint: 'op-third',
+        admit: admit('run-third'),
+      }),
+    ).toMatchObject({ ok: true, joined: false })
+    await vi.waitFor(() => {
+      expect(queue.receipt(SCOPE, 'req-third')?.status).toBe('accepted')
+    })
+    expect(queue.receipt(SCOPE, 'req-reuse')).toBeUndefined()
+    expect(queue.receipt(SCOPE, 'req-other')?.status).toBe('accepted')
+    // Free a slot from the remaining terminal receipt and register the same id fresh.
+    expect(queue.progress(SCOPE, 'req-other', 'completed')).toBe(true)
+    const again = queue.enqueue({
+      scope: SCOPE,
+      requestId: 'req-reuse',
+      operation: 'cancel',
+      fingerprint: 'op-cancel',
+      admit: async () => {
+        admits += 1
+        return { status: 'accepted', runId: 'run-cancel', phase: 'cancelled' }
+      },
+    })
+    expect(again).toMatchObject({ ok: true, joined: false })
+    await vi.waitFor(() => {
+      expect(queue.receipt(SCOPE, 'req-reuse')).toMatchObject({
+        status: 'accepted',
+        phase: 'cancelled',
+        runId: 'run-cancel',
+      })
+    })
+    expect(admits).toBe(4)
   })
 
   it('isolates requestId dedupe and receipt lookup by workspace and session', async () => {
