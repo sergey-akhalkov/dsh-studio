@@ -397,4 +397,31 @@ describe('WorkerRuntime', () => {
     expect(actions).toEqual([])
     releaseGate(gate)
   })
+
+  it('disposes from a host-action handler without deadlocking or leaking workers', async () => {
+    const runtime = createRuntime({ maxHeavyWorkers: 1 })
+    const actor = runtime.actor('ws-dispose-action')
+    const warmup = startHeavy(actor, 'echo', 'warmup')
+    await expect(warmup.promise).resolves.toBe('warmup')
+    await waitFor(() => runtime.stats().heavyWorkers === 1, 'heavy worker to boot')
+    let handlerFinished = false
+    runtime.setHostActionHandler(async (action) => {
+      if (action.name !== 'event/admitted') return
+      await runtime.dispose()
+      handlerFinished = true
+    })
+    expect(actor.submit({ eventId: 'dispose-event', sequence: 0, kind: 'test/event' })).toEqual({
+      ok: true,
+    })
+    await waitFor(() => handlerFinished, 'dispose called from host-action handler')
+    expect(runtime.stats()).toMatchObject({
+      disposed: true,
+      actors: 0,
+      heavyWorkers: 0,
+      heavyActive: 0,
+      heavyQueued: 0,
+      jobsPending: 0,
+    })
+    await runtime.flushHostActions()
+  })
 })

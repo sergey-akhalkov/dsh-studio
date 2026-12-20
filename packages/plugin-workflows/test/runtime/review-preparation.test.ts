@@ -57,6 +57,9 @@ import {
 } from '../../src/host/review-snapshot.ts'
 
 const fsReads = vi.hoisted(() => ({ paths: [] as string[] }))
+const fsPromisesHooks = vi.hoisted(() => ({
+  beforeLstat: undefined as ((path: string) => Promise<void> | undefined) | undefined,
+}))
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>()
@@ -69,10 +72,23 @@ vi.mock('node:fs', async (importOriginal) => {
   }
 })
 
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    lstat: async (...args: Parameters<typeof actual.lstat>) => {
+      const beforeLstat = fsPromisesHooks.beforeLstat
+      if (beforeLstat !== undefined) await beforeLstat(String(args[0]))
+      return actual.lstat(...args)
+    },
+  }
+})
+
 const cleanups: Array<() => Promise<void>> = []
 
 afterEach(async () => {
   fsReads.paths.length = 0
+  fsPromisesHooks.beforeLstat = undefined
   clearPreparedReviewInputs()
   clearReviewSnapshotCache()
   clearWorktreeDigestCache()
@@ -126,6 +142,26 @@ async function sourceFiles(files: Readonly<Record<string, string>>): Promise<str
     await writeFile(absolute, content)
   }
   return dir
+}
+
+function holdFirstColdDiskCheck(cache: SnapshotCache, key: string): void {
+  const finalDir = join(cache.snapshotsDir, key)
+  const entries = (cache as unknown as { readonly entries: ReadonlyMap<string, unknown> }).entries
+  let arrivals = 0
+  let release: (() => void) | undefined
+  // Keep the pre-reservation disk-check window open until a second opener arrives.
+  fsPromisesHooks.beforeLstat = (path) => {
+    if (path !== finalDir) return undefined
+    arrivals += 1
+    if (arrivals >= 2 || entries.has(key)) {
+      release?.()
+      release = undefined
+      return undefined
+    }
+    return new Promise<void>((resolve) => {
+      release = resolve
+    })
+  }
 }
 
 describe('WorktreeIndex', () => {
@@ -440,6 +476,90 @@ describe('SnapshotCache', () => {
     expect(cache.stats.hits).toBe(1)
     expect(await third.ready).toBe(left)
     await third.release()
+  })
+
+  it('single-flights concurrent cold opens before their disk check yields', async () => {
+    const cacheDir = await tempDir('wf-review-cache-')
+    const cache = new SnapshotCache(cacheDir)
+    const src = await sourceFiles({ 'a.txt': 'cold\n' })
+    const input = keyInput({ reviewScope: 'task:concurrent-cold' })
+    let verifyCalls = 0
+    let releaseVerify!: () => void
+    const verifyGate = new Promise<void>((resolveGate) => {
+      releaseVerify = resolveGate
+    })
+    const request: SnapshotOpenInput = {
+      ...input,
+      generation: 1,
+      sources: [{ directory: src }],
+      verify: async (captured) => {
+        verifyCalls += 1
+        await verifyGate
+        return captured
+      },
+    }
+    holdFirstColdDiskCheck(cache, snapshotKey(input))
+    const [first, second] = await Promise.all([
+      cache.open(input.reviewScope, request),
+      cache.open(input.reviewScope, request),
+    ])
+    await vi.waitFor(() => expect(verifyCalls).toBe(1))
+    expect(cache.stats).toMatchObject({ builds: 1, joins: 1, hits: 0 })
+    releaseVerify()
+    const [left, right] = await Promise.all([first.ready, second.ready])
+    expect(right).toBe(left)
+    expect(right.key).toBe(first.key)
+    expect(cache.stats).toMatchObject({ builds: 1, joins: 1, hits: 0 })
+    await Promise.all([first.release(), second.release()])
+    expect(await readdir(join(cache.leasesDir, first.key)).catch(() => [])).toEqual([])
+  })
+
+  it('propagates a failed cold build to every joined consumer', async () => {
+    const cacheDir = await tempDir('wf-review-cache-')
+    const cache = new SnapshotCache(cacheDir)
+    const src = await sourceFiles({ 'a.txt': 'failure\n' })
+    const input = keyInput({ reviewScope: 'task:cold-failure' })
+    const failure = new SnapshotStaleError(snapshotKey(input), {
+      generation: 9,
+      headOid: input.headOid,
+      verifiedInputsDigest: input.verifiedInputsDigest,
+    })
+    let verifyCalls = 0
+    let failVerify!: () => void
+    const verifyGate = new Promise<void>((resolveGate) => {
+      failVerify = resolveGate
+    })
+    const request: SnapshotOpenInput = {
+      ...input,
+      generation: 9,
+      sources: [{ directory: src }],
+      verify: async () => {
+        verifyCalls += 1
+        await verifyGate
+        throw failure
+      },
+    }
+    holdFirstColdDiskCheck(cache, snapshotKey(input))
+    const [first, second] = await Promise.all([
+      cache.open(input.reviewScope, request),
+      cache.open(input.reviewScope, request),
+    ])
+    await vi.waitFor(() => expect(verifyCalls).toBe(1))
+    const firstError = first.ready.then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    const secondError = second.ready.then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    failVerify()
+    expect(await firstError).toBe(failure)
+    expect(await secondError).toBe(failure)
+    expect(cache.stats).toMatchObject({ builds: 1, joins: 1, hits: 0, stale: 1 })
+    expect(existsSync(join(cache.snapshotsDir, first.key))).toBe(false)
+    expect(await readdir(join(cache.leasesDir, first.key)).catch(() => [])).toEqual([])
+    await Promise.all([first.release(), second.release()])
   })
 
   it('keeps shared preparation for other consumers and cancels/reclaims on last release', async () => {
