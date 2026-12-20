@@ -1657,6 +1657,64 @@ describe('root integration queue and frozen batches', () => {
     expect(() => git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
   }, 120_000)
 
+  it('returns RESULT_UNVERIFIED when HEAD was merged but abort failed or MERGE_HEAD remains', async () => {
+    const setup = async () => {
+      const { root, container } = await repository()
+      await write(root, 'README.md', 'base\n')
+      const base = await commit(root, 'base')
+      const auth = await archivedCandidate(root, container, 'auth', {
+        'src/auth.ts': 'export const auth = 1\n',
+      })
+      const batch = await passedBatchFor(root, base, [
+        { change: 'auth', workspace: auth.worktree, branch: 'change/auth', head: auth.head },
+      ])
+      return { root, base, auth, batch }
+    }
+    const run = async (
+      probe: Awaited<ReturnType<typeof setup>>,
+      mode: 'abort-error' | 'merge-head',
+    ) => {
+      const controller = new AbortController()
+      return await integrateRootCandidate({
+        workspace: probe.auth.worktree,
+        targetWorkspace: probe.root,
+        change: 'auth',
+        branch: 'change/auth',
+        base: 'main',
+        batch: probe.batch,
+        dependenciesSatisfied: true,
+        signal: controller.signal,
+        authorize: async () => ({ ok: true }),
+        runGit: async (args, cwd, signal) => {
+          if (
+            args[0] === 'merge' &&
+            args[1] === '--no-ff' &&
+            args[2] === '--no-edit' &&
+            args[3] !== undefined
+          ) {
+            await defaultGit(args, cwd, new AbortController().signal)
+            await writeFile(join(probe.root, '.git', 'MERGE_HEAD'), `${args[3]}\n`, 'utf8')
+            controller.abort()
+            throw new Error('stopped after the merge commit was created')
+          }
+          if (args[0] === 'merge' && args[1] === '--abort') {
+            if (mode === 'abort-error') throw new Error('abort failed')
+            return Buffer.alloc(0)
+          }
+          return await defaultGit(args, cwd, signal)
+        },
+      })
+    }
+    const first = await setup()
+    const abortFailed = await run(first, 'abort-error')
+    expect(abortFailed).toMatchObject({ ok: false, code: 'RESULT_UNVERIFIED' })
+    expect(git(first.root, 'rev-parse', 'HEAD')).not.toBe(first.base)
+    const second = await setup()
+    const pendingRemaining = await run(second, 'merge-head')
+    expect(pendingRemaining).toMatchObject({ ok: false, code: 'RESULT_UNVERIFIED' })
+    expect(git(second.root, 'rev-parse', 'HEAD')).not.toBe(second.base)
+  }, 120_000)
+
   it('confirms administrative transitions from Git and refuses a wrong target branch or foreign merge state', async () => {
     const { root } = await repository()
     await write(root, 'src/shared.ts', 'export const shared = 1\n')

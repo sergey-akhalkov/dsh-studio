@@ -1780,18 +1780,28 @@ export async function integrateRootCandidate(input: {
               runGit,
               cleanupSignal,
             ).catch(() => 'the authorized merge commit could not be verified')
+      const finalPending = await readMergeHead(cleanupSignal).catch(() => ({
+        readable: false as const,
+      }))
+      if (abortError !== undefined) {
+        return fail(
+          'RESULT_UNVERIFIED',
+          `the managed merge abort failed: ${abortError instanceof Error ? abortError.message : String(abortError)}`,
+          true,
+          { failedChange: input.change },
+        )
+      }
+      if (!finalPending.readable || finalPending.head !== undefined) {
+        return fail(
+          'RESULT_UNVERIFIED',
+          finalPending.readable
+            ? 'an unfinished merge remains in the target worktree; the merge outcome is not verified'
+            : 'the target worktree MERGE_HEAD state is unreadable; the merge outcome is not verified',
+          true,
+          { failedChange: input.change },
+        )
+      }
       if (mergeInvalid !== undefined || mergedHead === undefined) {
-        if (abortError !== undefined) {
-          return fail(
-            'RESULT_UNVERIFIED',
-            `the managed merge abort failed: ${abortError instanceof Error ? abortError.message : String(abortError)}`,
-            true,
-            { failedChange: input.change },
-          )
-        }
-        const finalPending = await readMergeHead(cleanupSignal).catch(() => ({
-          readable: false as const,
-        }))
         const confirmedNotCommitted =
           finalPending.readable &&
           finalPending.head === undefined &&
