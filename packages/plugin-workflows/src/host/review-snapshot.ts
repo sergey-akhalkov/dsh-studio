@@ -15,9 +15,11 @@ import {
   unlink,
   writeFile,
 } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { specDigest } from './evidence.js'
 import { GitError, type GitRunner, repositoryRoot, repositoryRootStrict } from './git.js'
+import { worktreeIndexFor } from './review/preparation.js'
 import {
   SNAPSHOT_FORMAT_VERSION,
   SnapshotCache,
@@ -873,6 +875,284 @@ function ownedPathMatches(path: string, owned: readonly string[]): boolean {
   })
 }
 
+const indexFlagCache = new Map<string, { readonly stamp: string; readonly allowed: boolean }>()
+const inputTreeCache = new WeakMap<
+  object,
+  Map<
+    string,
+    {
+      readonly digest: string
+      readonly headOid: string
+      readonly indexRevision: string
+      readonly generation: number
+      readonly tree: string
+    }
+  >
+>()
+
+/**
+ * Split, sparse, v4 or special-flag indexes are not proven by plain entry
+ * identity; the caller falls back to the existing Git walk for those.
+ */
+function indexFlagsAllowIdentity(bytes: Buffer): 'normal' | 'fallback' {
+  if (bytes.length < 12 || bytes.toString('ascii', 0, 4) !== 'DIRC') return 'fallback'
+  const version = bytes.readUInt32BE(4)
+  const count = bytes.readUInt32BE(8)
+  if ((version !== 2 && version !== 3) || count > 10_000_000) return 'fallback'
+  for (const oidLength of [20, 32]) {
+    let offset = 12
+    let normal = true
+    let valid = true
+    for (let entry = 0; entry < count; entry += 1) {
+      const fixed = 40 + oidLength + 2
+      if (offset + fixed > bytes.length) {
+        valid = false
+        break
+      }
+      const flags = bytes.readUInt16BE(offset + 40 + oidLength)
+      if ((flags & 0x8000) !== 0) normal = false
+      let extra = 0
+      if ((flags & 0x4000) !== 0) {
+        if (version !== 3 || offset + fixed + 2 > bytes.length) {
+          valid = false
+          break
+        }
+        if (bytes.readUInt16BE(offset + fixed) !== 0) normal = false
+        extra = 2
+      }
+      const nameStart = offset + fixed + extra
+      const nameLength = flags & 0x0fff
+      let nameEnd: number
+      if (nameLength < 0x0fff) {
+        nameEnd = nameStart + nameLength
+        if (nameEnd >= bytes.length || bytes[nameEnd] !== 0) {
+          valid = false
+          break
+        }
+      } else {
+        nameEnd = bytes.indexOf(0, nameStart)
+        if (nameEnd < 0) {
+          valid = false
+          break
+        }
+      }
+      offset += Math.ceil((nameEnd + 1 - offset) / 8) * 8
+      if (offset > bytes.length) {
+        valid = false
+        break
+      }
+    }
+    if (!valid || bytes.length - offset < oidLength) continue
+    let extensionsValid = true
+    while (offset < bytes.length - oidLength) {
+      if (offset + 8 > bytes.length - oidLength) {
+        extensionsValid = false
+        break
+      }
+      const signature = bytes.toString('ascii', offset, offset + 4)
+      if (!/^[A-Za-z0-9 ]{4}$/u.test(signature)) {
+        extensionsValid = false
+        break
+      }
+      if (signature === 'link' || signature === 'sdir') return 'fallback'
+      const size = bytes.readUInt32BE(offset + 4)
+      offset += 8 + size
+      if (offset > bytes.length - oidLength) {
+        extensionsValid = false
+        break
+      }
+    }
+    if (!extensionsValid || offset !== bytes.length - oidLength) continue
+    return normal ? 'normal' : 'fallback'
+  }
+  return 'fallback'
+}
+
+async function indexAllowsIdentityFastPath(root: string, signal: AbortSignal): Promise<boolean> {
+  try {
+    const dotGit = resolve(root, '.git')
+    const dotGitInfo = await lstat(dotGit)
+    let indexPath: string
+    if (dotGitInfo.isDirectory()) {
+      indexPath = join(dotGit, 'index')
+    } else if (dotGitInfo.isFile()) {
+      const pointer = await readFile(dotGit, 'utf8')
+      const line = pointer.split(/\r?\n/u).find((candidate) => candidate.startsWith('gitdir:'))
+      if (line === undefined) return false
+      const target = line.slice('gitdir:'.length).trim()
+      if (target === '') return false
+      indexPath = join(isAbsolute(target) ? target : resolve(root, target), 'index')
+    } else {
+      return false
+    }
+    const info = await stat(indexPath, { bigint: true })
+    const stamp = `${String(info.size)}:${String(info.mtimeNs)}:${String(info.ctimeNs)}:${String(info.ino)}`
+    const cached = indexFlagCache.get(indexPath)
+    if (cached?.stamp === stamp) return cached.allowed
+    const allowed = indexFlagsAllowIdentity(await readFile(indexPath)) === 'normal'
+    indexFlagCache.set(indexPath, { stamp, allowed })
+    return allowed
+  } catch (error) {
+    throwIfAborted(signal, error)
+    return false
+  }
+}
+
+async function writeIndexedInputTree(
+  root: string,
+  relChange: string,
+  runGit: GitRunner,
+  signal: AbortSignal,
+  scratch: string,
+  ownedPaths?: readonly string[],
+): Promise<string | undefined> {
+  if (!(await indexAllowsIdentityFastPath(root, signal))) return undefined
+  const index = worktreeIndexFor(root, runGit)
+  try {
+    await index.refresh({ signal })
+  } catch (error) {
+    throwIfAborted(signal, error)
+    return undefined
+  }
+  if (!index.completeness || index.headOid === undefined) return undefined
+  const captured = {
+    digest: index.canonicalDigest(),
+    headOid: index.headOid,
+    indexRevision: index.indexRevision,
+    generation: index.generation,
+  }
+  const filtersKey = `${relChange}\u0000${ownedPaths === undefined ? '*' : ownedPaths.join('\u0000')}`
+  const cached = inputTreeCache.get(index)?.get(filtersKey)
+  if (
+    cached !== undefined &&
+    cached.digest === captured.digest &&
+    cached.headOid === captured.headOid &&
+    cached.indexRevision === captured.indexRevision &&
+    cached.generation === captured.generation
+  ) {
+    return cached.tree
+  }
+  const included = (path: string): boolean =>
+    !ignoredForDigest(path) &&
+    path !== relChange &&
+    !path.startsWith(`${relChange}/`) &&
+    (ownedPaths === undefined || ownedPathMatches(path, ownedPaths))
+
+  const identities = new Map<string, { readonly mode: string; readonly oid: string }>()
+  const working = new Set<string>()
+  for (const [path, entry] of index.trackedEntries) {
+    if (!included(path)) continue
+    if (entry.type === 'gitlink' || entry.mode === '160000') return undefined
+    if (index.dirtyEntries.has(path) || index.untrackedEntries.has(path)) continue
+    const expected = `git-blob:${entry.blobOid ?? ''}`
+    if (entry.blobOid !== undefined && entry.digest === expected) {
+      identities.set(path, { mode: entry.mode, oid: entry.blobOid })
+    } else if (entry.type !== 'missing') {
+      working.add(path)
+    }
+  }
+  for (const [path, entry] of index.untrackedEntries) {
+    if (!included(path)) continue
+    if (entry.type === 'gitlink') return undefined
+    if (entry.type !== 'missing') working.add(path)
+  }
+  for (const [path, entry] of index.dirtyEntries) {
+    if (!included(path)) continue
+    if (entry.type === 'gitlink') return undefined
+    if (entry.type === 'missing') continue
+    working.add(path)
+  }
+
+  const candidates = [...new Set([...identities.keys(), ...working])]
+  const existing = new Set<string>()
+  let typeMismatch = false
+  let cursor = 0
+  let failure: unknown
+  const probe = async (): Promise<void> => {
+    for (;;) {
+      if (failure !== undefined) return
+      const current = cursor
+      cursor += 1
+      const path = candidates[current]
+      if (path === undefined) return
+      try {
+        const info = await lstat(resolve(root, path))
+        const identity = identities.get(path)
+        if (identity !== undefined) {
+          const actual = info.isSymbolicLink() ? 'symlink' : info.isFile() ? 'file' : 'other'
+          const expected = index.trackedEntries.get(path)?.type ?? 'missing'
+          if (actual !== expected) typeMismatch = true
+        }
+        existing.add(path)
+      } catch (error) {
+        if (!isMissingPathError(error) && failure === undefined) failure = error
+        if (failure !== undefined) return
+      }
+    }
+  }
+  await Promise.all(
+    Array.from(
+      { length: Math.min(SNAPSHOT_COPY_CONCURRENCY, Math.max(1, candidates.length)) },
+      () => probe(),
+    ),
+  )
+  if (failure !== undefined) throw failure
+  if (typeMismatch) return undefined
+
+  const env = { GIT_INDEX_FILE: scratch }
+  await rm(scratch, { force: true }).catch(() => undefined)
+  await mkdir(dirname(scratch), { recursive: true })
+  const identityLines = [...identities.entries()]
+    .filter(([path]) => existing.has(path))
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([path, entry]) => `${entry.mode} ${entry.oid}\t${path}\0`)
+  if (identityLines.length > 0) {
+    await runGit(
+      ['update-index', '--add', '-z', '--index-info'],
+      root,
+      signal,
+      env,
+      identityLines.join(''),
+    )
+  }
+  const workingPaths = [...working]
+    .filter((path) => existing.has(path))
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+  if (workingPaths.length > 0) {
+    await runGit(
+      ['update-index', '--add', '-z', '--stdin'],
+      root,
+      signal,
+      env,
+      `${workingPaths.join('\0')}\0`,
+    )
+  }
+  const tree = (await runGit(['write-tree'], root, signal, env)).toString('utf8').trim()
+  throwIfAborted(signal)
+  try {
+    await index.refresh({ signal })
+  } catch (error) {
+    throwIfAborted(signal, error)
+    throw error
+  }
+  if (
+    !index.completeness ||
+    index.headOid !== captured.headOid ||
+    index.indexRevision !== captured.indexRevision ||
+    index.generation !== captured.generation ||
+    index.canonicalDigest() !== captured.digest
+  ) {
+    throw new Error('the reviewed worktree inputs changed while the input tree was being built')
+  }
+  let cache = inputTreeCache.get(index)
+  if (cache === undefined) {
+    cache = new Map()
+    inputTreeCache.set(index, cache)
+  }
+  cache.set(filtersKey, { ...captured, tree })
+  return tree
+}
+
 /**
  * The git tree hash of the exact review input set: tracked files plus untracked
  * non-ignored files, minus the change directory (frozen separately). Shared by
@@ -889,6 +1169,8 @@ async function writeInputTree(
   scratch: string,
   ownedPaths?: readonly string[],
 ): Promise<string> {
+  const indexed = await writeIndexedInputTree(root, relChange, runGit, signal, scratch, ownedPaths)
+  if (indexed !== undefined) return indexed
   const env = { GIT_INDEX_FILE: scratch }
   const listed = (
     await runGit(['ls-files', '-z', '--cached', '--others', '--exclude-standard'], root, signal)
@@ -959,15 +1241,12 @@ export async function reviewInputTree(
   const relChange = relative(await realpath(root), await realpath(change.dir))
     .split(sep)
     .join('/')
-  const scratch = resolve(
-    cwd,
-    SCRATCH_DIR,
-    `current-${String(process.pid)}-${String(Date.now())}.index`,
-  )
+  const scratchDir = await mkdtemp(join(tmpdir(), 'dsh-workflows-review-'))
+  const scratch = join(scratchDir, 'input.index')
   try {
     return await writeInputTree(root, relChange, runGit, signal, scratch)
   } finally {
-    await unlink(scratch).catch(() => undefined)
+    await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 
@@ -988,15 +1267,12 @@ export async function scopedReviewTree(
     const relChange = relative(await realpath(root), await realpath(changeDir))
       .split(sep)
       .join('/')
-    const scratch = resolve(
-      cwd,
-      SCRATCH_DIR,
-      `scope-${String(process.pid)}-${String(Date.now())}.index`,
-    )
+    const scratchDir = await mkdtemp(join(tmpdir(), 'dsh-workflows-review-'))
+    const scratch = join(scratchDir, 'input.index')
     try {
       return await writeInputTree(root, relChange, runGit, signal, scratch, ownedPaths)
     } finally {
-      await unlink(scratch).catch(() => undefined)
+      await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined)
     }
   } catch {
     return undefined
@@ -1454,13 +1730,25 @@ export async function createReviewSnapshot(
   if (!(await ensureScratchIgnored(root, cwd, runGit, signal))) {
     return unavailable('scratch-ignore')
   }
-  try {
-    if ((await runGit(['ls-files', '-u'], root, signal)).toString('utf8').trim() !== '') {
+  let indexProvesNoUnmerged = false
+  const sharedIndex = worktreeIndexFor(root, runGit)
+  if (sharedIndex.completeness && sharedIndex.headOid !== undefined) {
+    try {
+      await sharedIndex.refresh({ signal })
+      indexProvesNoUnmerged = sharedIndex.completeness && sharedIndex.headOid !== undefined
+    } catch (error) {
+      throwIfAborted(signal, error)
+    }
+  }
+  if (!indexProvesNoUnmerged) {
+    try {
+      if ((await runGit(['ls-files', '-u'], root, signal)).toString('utf8').trim() !== '') {
+        return unavailable('unmerged-index')
+      }
+    } catch (error) {
+      throwIfAborted(signal, error)
       return unavailable('unmerged-index')
     }
-  } catch (error) {
-    throwIfAborted(signal, error)
-    return unavailable('unmerged-index')
   }
 
   const worktree = resolve(cwd, SNAPSHOT_DIR, name)

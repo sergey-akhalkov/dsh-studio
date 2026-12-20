@@ -50,10 +50,12 @@ import {
   clearReviewSnapshotCache,
   createReviewSnapshot,
   discardReviewSnapshot,
+  reviewInputTree,
   reviewSnapshotCache,
   reviewSnapshotCacheStats,
   SNAPSHOT_CACHE_DIR,
   type SnapshotFallbackCategory,
+  scopedReviewTree,
 } from '../../src/host/review-snapshot.ts'
 
 const fsReads = vi.hoisted(() => ({ paths: [] as string[] }))
@@ -1535,6 +1537,318 @@ describe('WorktreeIndex review preparation helper', () => {
     expect(unchanged.verifiedInputsDigest).toBe(edited.verifiedInputsDigest)
     expect(unchanged.changedPaths).not.toContain('.dsh/workflows/state.txt')
     expect(await worktreeDigest(dir, defaultGit)).toBe(editedCanonical)
+  })
+})
+
+interface RecordedGitCall {
+  readonly args: readonly string[]
+  readonly stdin: string
+}
+
+function recordingGit(): { readonly runGit: GitRunner; readonly calls: RecordedGitCall[] } {
+  const calls: RecordedGitCall[] = []
+  const runGit: GitRunner = (args, cwd, signal, env, stdin) => {
+    calls.push({
+      args: [...args],
+      stdin: stdin === undefined ? '' : typeof stdin === 'string' ? stdin : stdin.toString('utf8'),
+    })
+    return defaultGit(args, cwd, signal, env, stdin)
+  }
+  return { runGit, calls }
+}
+
+/** The pre-fast-path input tree algorithm, used as the tree compatibility oracle. */
+async function legacyInputTree(
+  dir: string,
+  relChange: string,
+  ownedPrefix?: string,
+): Promise<string> {
+  const listed = (
+    await defaultGit(['ls-files', '-z', '--cached', '--others', '--exclude-standard'], dir)
+  ).toString('utf8')
+  const paths: string[] = []
+  for (const path of listed.split('\0')) {
+    if (path === '' || ignoredForDigest(path)) continue
+    if (path === relChange || path.startsWith(`${relChange}/`)) continue
+    if (ownedPrefix !== undefined && path !== ownedPrefix && !path.startsWith(`${ownedPrefix}/`)) {
+      continue
+    }
+    try {
+      await lstat(join(dir, path))
+      paths.push(path)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+    }
+  }
+  const scratch = join(
+    dir,
+    '.dsh',
+    'workflows',
+    'scratch',
+    `oracle-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(16).slice(2)}.index`,
+  )
+  await mkdir(dirname(scratch), { recursive: true })
+  try {
+    if (paths.length > 0) {
+      await defaultGit(
+        ['update-index', '--add', '-z', '--stdin'],
+        dir,
+        undefined,
+        { GIT_INDEX_FILE: scratch },
+        `${paths.join('\0')}\0`,
+      )
+    }
+    return (await defaultGit(['write-tree'], dir, undefined, { GIT_INDEX_FILE: scratch }))
+      .toString('utf8')
+      .trim()
+  } finally {
+    await unlink(scratch).catch(() => undefined)
+  }
+}
+
+describe('indexed review snapshot input trees', () => {
+  it('preserves dirty, staged, renamed, deleted, untracked, symlink and scoped inputs with canonical tree compatibility', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n.tmp/\nignored.txt\nbuild/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await mkdir(join(dir, 'openspec', 'changes', 'change-a', 'assets'), { recursive: true })
+    await writeFile(join(dir, 'src', 'clean.ts'), 'export const clean = 1\n')
+    await writeFile(join(dir, 'src', 'clean-2.ts'), 'export const clean2 = 1\n')
+    await writeFile(join(dir, 'src', 'dirty.ts'), 'export const dirty = 1\n')
+    await writeFile(join(dir, 'src', 'deleted.ts'), 'export const deleted = 1\n')
+    await writeFile(join(dir, 'src', 'renamed.ts'), 'export const renamed = 1\n')
+    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+    await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
+    await writeFile(join(changeDir, 'design.md'), '# Design\n')
+    await writeFile(join(changeDir, 'assets', 'diagram.txt'), 'diagram\n')
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+
+    await writeFile(join(dir, 'src', 'dirty.ts'), 'export const dirty = 2\n')
+    await writeFile(join(dir, 'src', 'staged.ts'), 'export const staged = 1\n')
+    git(dir, ['add', 'src/staged.ts'])
+    await writeFile(join(dir, 'src', 'staged.ts'), 'export const staged = 2\n')
+    await rm(join(dir, 'src', 'deleted.ts'))
+    git(dir, ['mv', 'src/renamed.ts', 'src/renamed-after.ts'])
+    await writeFile(join(dir, 'untracked.txt'), 'untracked\n')
+    await symlink('dirty.ts', join(dir, 'src', 'link.ts'), 'file')
+    await writeFile(join(dir, 'ignored.txt'), 'ignored\n')
+    await mkdir(join(dir, 'build'), { recursive: true })
+    await writeFile(join(dir, 'build', 'out.txt'), 'ignored build output\n')
+    await mkdir(join(dir, '.dsh', 'workflows'), { recursive: true })
+    await writeFile(join(dir, '.dsh', 'workflows', 'state.txt'), 'engine state\n')
+
+    const statusBefore = git(dir, ['status', '--porcelain', '-z'])
+    const relChange = 'openspec/changes/change-a'
+    const oracle = await legacyInputTree(dir, relChange)
+    const scopedOracle = await legacyInputTree(dir, relChange, 'src')
+    clearPreparedReviewInputs()
+    const recorder = recordingGit()
+    const signal = new AbortController().signal
+    const snapshot = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'indexed-mixed',
+      recorder.runGit,
+      signal,
+    )
+    if (snapshot === undefined) throw new Error('expected an indexed review snapshot')
+
+    expect(snapshot.tree).toBe(oracle)
+    expect(await reviewInputTree(dir, { dir: changeDir }, defaultGit, signal)).toBe(oracle)
+    expect(await scopedReviewTree(dir, changeDir, ['src'], defaultGit, signal)).toBe(scopedOracle)
+    expect(git(dir, ['status', '--porcelain', '-z'])).toBe(statusBefore)
+    expect(await readFile(join(snapshot.worktree, 'src', 'dirty.ts'), 'utf8')).toBe(
+      'export const dirty = 2\n',
+    )
+    expect(await readFile(join(snapshot.worktree, 'src', 'staged.ts'), 'utf8')).toBe(
+      'export const staged = 2\n',
+    )
+    expect(await readFile(join(snapshot.worktree, 'src', 'renamed-after.ts'), 'utf8')).toBe(
+      'export const renamed = 1\n',
+    )
+    expect(await readFile(join(snapshot.worktree, 'untracked.txt'), 'utf8')).toBe('untracked\n')
+    expect(await readlink(join(snapshot.worktree, 'src', 'link.ts'))).toBe('dirty.ts')
+    expect(await readFile(join(snapshot.changeDir, 'tasks.md'), 'utf8')).toBe('- [x] 1.1 Task\n')
+    await expect(lstat(join(snapshot.worktree, 'src', 'deleted.ts'))).rejects.toThrow()
+    await expect(lstat(join(snapshot.worktree, 'src', 'renamed.ts'))).rejects.toThrow()
+    await expect(lstat(join(snapshot.worktree, 'ignored.txt'))).rejects.toThrow()
+    await expect(lstat(join(snapshot.worktree, 'build', 'out.txt'))).rejects.toThrow()
+    await expect(lstat(join(snapshot.worktree, '.dsh', 'workflows', 'state.txt'))).rejects.toThrow()
+
+    const indexInfo = recorder.calls.find(
+      (call) => call.args[0] === 'update-index' && call.args.includes('--index-info'),
+    )
+    expect(indexInfo?.stdin).toMatch(/100644 [0-9a-f]{40}\tsrc\/clean\.ts\0/u)
+    expect(indexInfo?.stdin).toMatch(/100644 [0-9a-f]{40}\tsrc\/clean-2\.ts\0/u)
+    const addCall = recorder.calls.find(
+      (call) => call.args[0] === 'update-index' && call.args.includes('--stdin'),
+    )
+    expect(addCall).toBeDefined()
+    const added = (addCall?.stdin ?? '').split('\0').filter(Boolean)
+    expect(added).toEqual(
+      expect.arrayContaining([
+        'src/dirty.ts',
+        'src/staged.ts',
+        'src/renamed-after.ts',
+        'untracked.txt',
+        'src/link.ts',
+      ]),
+    )
+    expect(added).not.toContain('src/clean.ts')
+    expect(added).not.toContain('src/clean-2.ts')
+    expect(added).not.toContain('src/deleted.ts')
+    expect(added).not.toContain('src/renamed.ts')
+    await discardReviewSnapshot(dir, 'indexed-mixed', defaultGit)
+  })
+
+  it('reuses warm indexed identities and rehashes only one changed file without copying a full snapshot base', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n.tmp/\nignored.txt\nbuild/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await mkdir(join(dir, 'openspec', 'changes', 'change-a', 'assets'), { recursive: true })
+    for (let index = 0; index < 20; index += 1) {
+      await writeFile(
+        join(dir, 'src', `clean-${String(index)}.ts`),
+        `export const c${String(index)} = 1\n`,
+      )
+    }
+    await writeFile(join(dir, 'src', 'dirty.ts'), 'export const dirty = 1\n')
+    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+    await writeFile(join(changeDir, 'tasks.md'), '- [ ] 1.1 Task\n')
+    await writeFile(join(changeDir, 'design.md'), '# Design\n')
+    await writeFile(join(changeDir, 'assets', 'diagram.txt'), 'diagram\n')
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+    await writeFile(join(dir, 'src', 'dirty.ts'), 'export const dirty = 2\n')
+    await writeFile(join(dir, 'untracked.txt'), 'untracked\n')
+
+    clearPreparedReviewInputs()
+    clearReviewSnapshotCache(dir)
+    const recorder = recordingGit()
+    const signal = new AbortController().signal
+    const cold = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'indexed-warm-cold',
+      recorder.runGit,
+      signal,
+    )
+    if (cold === undefined) throw new Error('expected the cold indexed snapshot')
+
+    recorder.calls.length = 0
+    fsReads.paths.length = 0
+    const statsBeforeWarm = reviewSnapshotCacheStats(dir)
+    const warm = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'indexed-warm-hot',
+      recorder.runGit,
+      signal,
+    )
+    if (warm === undefined) throw new Error('expected the warm indexed snapshot')
+    expect(warm.tree).toBe(cold.tree)
+    expect(recorder.calls.filter((call) => call.args[0] === 'status')).toEqual([])
+    expect(recorder.calls.filter((call) => call.args[0] === 'ls-files')).toEqual([])
+    expect(recorder.calls.filter((call) => call.args[0] === 'update-index')).toEqual([])
+    expect(fsReads.paths.filter((path) => path.startsWith(join(dir, 'src')))).toEqual([])
+    expect(reviewSnapshotCacheStats(dir).builds).toBe(statsBeforeWarm.builds)
+
+    await writeFile(join(dir, 'src', 'clean-0.ts'), 'export const c0 = 2\n')
+    recorder.calls.length = 0
+    fsReads.paths.length = 0
+    const statsBeforeChanged = reviewSnapshotCacheStats(dir)
+    const changed = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'indexed-warm-one',
+      recorder.runGit,
+      signal,
+    )
+    if (changed === undefined) throw new Error('expected the one-file indexed snapshot')
+    expect(changed.tree).not.toBe(warm.tree)
+    expect(await readFile(join(changed.worktree, 'src', 'clean-0.ts'), 'utf8')).toBe(
+      'export const c0 = 2\n',
+    )
+    expect(await readFile(join(changed.worktree, 'src', 'dirty.ts'), 'utf8')).toBe(
+      'export const dirty = 2\n',
+    )
+    expect(await readFile(join(changed.worktree, 'untracked.txt'), 'utf8')).toBe('untracked\n')
+    expect(
+      recorder.calls.filter(
+        (call) =>
+          call.args[0] === 'ls-files' &&
+          call.args.includes('--cached') &&
+          call.args.includes('--others'),
+      ),
+    ).toEqual([])
+    const indexInfo = recorder.calls.find(
+      (call) => call.args[0] === 'update-index' && call.args.includes('--index-info'),
+    )
+    expect(indexInfo?.stdin).toMatch(/100644 [0-9a-f]{40}\tsrc\/clean-1\.ts\0/u)
+    expect(indexInfo?.stdin).not.toContain('src/clean-0.ts')
+    const addCalls = recorder.calls.filter(
+      (call) => call.args[0] === 'update-index' && call.args.includes('--stdin'),
+    )
+    expect(addCalls).toHaveLength(1)
+    const added = (addCalls[0]?.stdin ?? '').split('\0').filter(Boolean).sort()
+    expect(added).toEqual(['src/clean-0.ts', 'src/dirty.ts', 'untracked.txt'])
+    expect(fsReads.paths.filter((path) => path.startsWith(join(dir, 'src')))).toEqual([
+      join(dir, 'src', 'clean-0.ts'),
+    ])
+    const statsAfterChanged = reviewSnapshotCacheStats(dir)
+    expect(statsAfterChanged.builds - statsBeforeChanged.builds).toBe(1)
+    expect(statsAfterChanged.sharedBases - statsBeforeChanged.sharedBases).toBe(1)
+    expect(statsAfterChanged.filesCopied - statsBeforeChanged.filesCopied).toBe(0)
+    expect(statsAfterChanged.filesInherited - statsBeforeChanged.filesInherited).toBe(3)
+    for (const key of ['indexed-warm-cold', 'indexed-warm-hot', 'indexed-warm-one']) {
+      await discardReviewSnapshot(dir, key, defaultGit)
+    }
+  })
+
+  it('rejects a concurrent input change discovered while building the indexed tree', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await writeFile(join(dir, 'src', 'clean.ts'), 'export const clean = 1\n')
+    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '- [ ] 1.1 Task\n')
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+
+    clearPreparedReviewInputs()
+    let mutated = false
+    const concurrent: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (!mutated && args[0] === 'write-tree') {
+        mutated = true
+        await writeFile(join(dir, 'src', 'clean.ts'), 'export const clean = 2\n')
+      }
+      return defaultGit(args, cwd, signal, env, stdin)
+    }
+    const categories: SnapshotFallbackCategory[] = []
+    const snapshot = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'indexed-concurrent',
+      concurrent,
+      new AbortController().signal,
+      undefined,
+      (category) => {
+        categories.push(category)
+      },
+    )
+    expect(snapshot).toBeUndefined()
+    expect(mutated).toBe(true)
+    expect(categories).toEqual(['tree'])
+    expect(await readFile(join(dir, 'src', 'clean.ts'), 'utf8')).toBe('export const clean = 2\n')
+    expect(existsSync(join(dir, '.dsh', 'workflows', 'snapshots', 'indexed-concurrent'))).toBe(
+      false,
+    )
+    expect(
+      existsSync(join(dir, '.dsh', 'workflows', 'snapshots', 'indexed-concurrent.lease')),
+    ).toBe(false)
   })
 })
 
