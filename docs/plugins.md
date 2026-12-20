@@ -198,9 +198,10 @@ bot, and the owner binds it with `/start`. The full security model, setup, limit
 [`packages/plugin-answer-page`](../packages/plugin-answer-page) ships two prompt contributions: one
 model-invoked skill from a pinned upstream release, with its vendored skill directory as the resource
 base so the skill's own `scripts/am.mjs` resolves, and one short always-on system-prompt section
-(`dsh-studio:answer-page`, order 140) that triggers a page for a diagram-shaped reply. The section is
-bounded by a 150 estimated-token budget; the registered text measures 592 bytes (148 estimated
-tokens), checked by the package budget test. `alwaysOn: false` keeps the skill and drops only the
+(`dsh-studio:answer-page`, order 140) that triggers a page for a diagram-shaped or explicitly requested
+reply, deferring automatic Explore exclusions to the Explore guidance. The section is bounded by a 150
+estimated-token budget; the registered text measures 599 bytes (149.75 estimated tokens), checked by
+the package budget test. `alwaysOn: false` keeps the skill and drops only the
 section. It ships no tool and no Client half. The upstream renderer, prompt, references, and licenses
 are vendored byte-identically under `assets/answer-me-with-html/` and pinned by
 `answer-page.lock.json`. Because the vendored prompt carries one upstream example Windows path,

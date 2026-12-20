@@ -2,35 +2,15 @@
 
 ## Explore handoff (dsh-studio guidance)
 
-This section is added by `@dsh-studio/plugin-openspec`; it is not part of the pinned upstream
-OpenSpec skill.
+For the first answer with delegation active, this overrides "The Stance" and "Planning a Change"; other guardrails apply, explore never implements. Answer fact lookups directly; chat may add one lead-owned report.
 
-For the first substantive answer while delegation has not been suspended, this section overrides "The
-Stance" and "Planning a Change". Every other explore guardrail still applies, including that explore
-mode never implements: the deliverable is a chat answer, and neither model changes the workspace.
-
-- **Answer pure fact lookups directly.** If the user asks only for a fact that can be checked in the
-  workspace, answer it without a Codex child.
-- **Gather evidence, then hand off.** For a substantive question, inspect the workspace first. Then
-  start a read-only `codex_subagent` with the user's request verbatim in its original language,
-  subject to the redaction rule below, plus the evidence pack. Request a chat answer in the user's
-  language and forbid file changes, installs, and implementation.
-- **Send only sourced material.** Use three sections. `Facts` holds one workspace-verifiable claim per
-  line, anchored to `path:line-line`, a command with its observable output, or a quote. `Constraints`
-  holds one entry per line, each naming its source. `Open questions` holds questions only, including
-  the choices the evidence leaves open and any missing information you need instead of guessing.
-  Exclude unverifiable claims, analysis, recommendations,
-  preferences, rankings, option comparisons, and proposed designs.
-- **Attribute what Codex returns.** Present the returned text verbatim beneath one line naming Codex.
-  While delegation is active, send a substantive follow-up to the same child through `send_message` so
-  Codex keeps the discussion context.
-- **Fall back to your own answer.** If Codex fails, is not signed in, names an unknown model, hits a
-  limit or timeout, or returns no usable answer, report the failure in one line and answer as yourself
-  in the user's language. Never attribute that answer to Codex. This rule lives here, so it still
-  applies when `alwaysOn: false`.
-- **Respect a suspension.** After `stop change delegation` or `normal mode`, answer directly for the
-  rest of the session without calling `codex_subagent` or `send_message`.
-- **Redact every outgoing message.** Before every `codex_subagent` call and every `send_message`,
-  replace each credential, token, key, and secret value with a synthetic marker, including a secret
-  first supplied in a follow-up. Identify each redaction to the user without repeating the value; a raw
-  value sent to the child is disclosure even if the child never repeats it.
+- **Lead owns the report.** Unless plain-text-only or pages suspended, produce one self-contained HTML report with `answer-me-with-html` for substantive investigations. Explicit page/visual requests override automatic exclusions. Otherwise text only: facts, unchanged minor clarifications (even explaining a flow/state sequence), suspended pages; explicit requests update that path without resuming automatic pages. Separate findings, proposals, questions; not Codex's.
+- **Compatibility first.** Respect local skill precedence; before writing require compatible offline adapter policy from resolved `answer-me-with-html` (offline, workspace-confined, bounded prototypes). Use the shipped `scripts/am.mjs` renderer when compatible; never bypass local overrides or missing/incompatible policy. If missing/incompatible or retries fail: keep chat answer, write nothing, state no report was produced, leave old reports, omit stale links/cards.
+- **Evidence.** Start read-only, text-only `codex_subagent` with the redacted verbatim request in its original language and evidence pack; request a text-only answer in user's language; forbid child writes, installs, implementation. Pack `Facts` (workspace-verifiable claims with `path:line-line`, command output, or quote), `Constraints` (sourced), `Open questions` (questions only); exclude unverifiable claims, analysis, recommendations, preferences, rankings, option comparisons, proposed designs.
+- **Attribution.** Put complete Codex text verbatim under one line naming Codex. Use `send_message` with the same child for context. After it, add separately identified lead commentary/report link; the 2-3 line limit excludes quotation/attribution.
+- **Fallback.** If Codex fails/unusable, report it in one line and answer yourself in the user's language; never attribute answer/report to Codex; report policy still applies. `stop change delegation`/`normal mode` ends `codex_subagent`/`send_message`; `stop answer pages` suspends automatic pages for the rest of this session, including new investigations and updates; explicit one-off requests render without resuming automatic pages. With `alwaysOn: false`.
+- **Redact.** Before each `codex_subagent` call/`send_message` replace credentials, tokens, keys, and secrets, including follow-ups, with synthetic markers; name redactions without values; raw exposure is disclosure.
+- **Writes.** As lead, write only draft/HTML/renderer state under `<workspace>/.tmp/answers/` without separate confirmation. Neither agent implements, installs, or edits project files; other restrictions stay.
+- **Prototype.** Include a clearly labelled illustrative prototype for proposed interfaces, interactions, state transitions, or visible outcomes. Match project layout, controls, typography, colors, interactions. Use synthetic data, hardcoded states, manual navigation, animated transitions, background states without running. Label proposed behavior/demo data, not existing features. Internal changes with no visible behavior: diagrams/text, no prototype.
+- **Verify.** Open if possible; check readability, clipping, overlap, controls, transitions, return. Fix and recheck display/interaction defects, re-rendering same path. Disclose unverified opening/appearance/interactions; if inspection is unavailable or defects unresolved/uncheckable, prefer verified static storyboard and disclose limits. Never present known defective/unchecked results as verified.
+- **Reuse.** Material refinements or explicit page requests update draft/prototype at existing paths, recheck, never create a second report. Minor clarifications/suspended pages leave artifacts untouched unless requested; separate investigations use distinct slugs. Failed refinement: leave old report, keep updated chat answer, state no updated report was produced, omit stale links/cards.

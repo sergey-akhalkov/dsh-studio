@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { apply } from '../lib/index.js'
 
@@ -8,6 +10,7 @@ import { apply } from '../lib/index.js'
 
 const BUDGET_TOKENS = 150
 const MAX_BYTES = BUDGET_TOKENS * 4
+const MEASURED_BYTES = 599
 
 interface SectionShape {
   name: string
@@ -43,6 +46,17 @@ describe('always-on answer-page trigger budget', () => {
     expect(bytes / 4).toBeLessThanOrEqual(BUDGET_TOKENS)
   })
 
+  it('matches the documented size in LF-only text', () => {
+    expect(bytes, `the registered section is ${bytes} bytes`).toBe(MEASURED_BYTES)
+    expect(section.text).not.toContain('\r')
+    expect(section.text.endsWith('\n')).toBe(false)
+    const docs = readFileSync(
+      fileURLToPath(new URL('../../../docs/answer-pages.md', import.meta.url)),
+      'utf8',
+    )
+    expect(docs).toContain(`${MEASURED_BYTES} bytes`)
+  })
+
   it('keeps the trigger, presentation, exclusions, and suspension', () => {
     expect(section.text).toContain('before composing the reply')
     expect(section.text).toContain('flow')
@@ -59,10 +73,21 @@ describe('always-on answer-page trigger budget', () => {
     expect(section.text).toContain('small talk')
     expect(section.text).toContain('a one-line fact')
     expect(section.text).toContain('a code-change reply that is only a diff')
-    expect(section.text).toContain('a delegated report')
+    expect(section.text).toContain('a delegated report to a parent')
     expect(section.text).toContain('a request for plain text')
+    expect(section.text).toContain('`present` with a brief note and page link')
     expect(section.text).toContain('stop answer pages')
+    expect(section.text).toContain('pauses this trigger for this session')
     expect(section.text).not.toContain('every answer')
     expect(section.text).not.toContain('[answer-me-with-html always-on]')
+  })
+
+  it('honors explicit page requests and defers automatic exclusions to Explore', () => {
+    expect(section.text).toContain('Honor explicit page requests')
+    expect(section.text).toContain("Explore's text-only rules override automatic triggers")
+    expect(section.text).toContain('Skip automatic pages for')
+    expect(section.text.indexOf('Honor explicit page requests')).toBeLessThan(
+      section.text.indexOf('Skip automatic pages for'),
+    )
   })
 })
