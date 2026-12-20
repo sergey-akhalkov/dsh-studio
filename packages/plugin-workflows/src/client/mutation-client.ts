@@ -1,7 +1,4 @@
-import {
-  parseMutationReceipt,
-  type WorkflowsMutationReceiptView,
-} from '../host/mutation-status.ts'
+import { parseMutationReceipt, type WorkflowsMutationReceiptView } from '../host/mutation-status.ts'
 
 /** The host's read-only, session-scoped mutation receipt lookup. */
 export const MUTATION_RECEIPTS_PATH = '/api/workflows/mutation-receipts'
