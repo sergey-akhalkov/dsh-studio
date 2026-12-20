@@ -8500,6 +8500,7 @@ export function apply(ctx, config = {}, observers) {
                     steps: stored.steps.map((candidate) => (candidate.id === stepId ? step : candidate)),
                 };
                 await writeCommit(workspace, stamped, auth);
+                void refreshPromptRuns(workspace);
             });
         }
         catch {
@@ -8536,6 +8537,7 @@ export function apply(ctx, config = {}, observers) {
                     return;
                 const written = await writeCommit(workspace, stamped, auth).catch(() => false);
                 if (written) {
+                    void refreshPromptRuns(workspace);
                     if (phases.snapshotPreparedAt !== undefined) {
                         progressRunMutation(runId, 'snapshot-ready');
                     }

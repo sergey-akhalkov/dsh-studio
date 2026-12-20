@@ -11899,6 +11899,8 @@ describe('intake end-to-end in a fake host', () => {
       'openspec new change auth',
     )
     expect(await readdir(changeDir)).toContain('.openspec.yaml')
+    host.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 150))
 
     // 3. A fresh host recovers the persisted run; a restart resumes at spec
     //    without recreating the directory, adopting, or dispatching again.

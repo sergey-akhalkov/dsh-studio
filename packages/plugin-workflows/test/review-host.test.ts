@@ -6169,7 +6169,11 @@ describe('review completion lifecycle faults', { timeout: 300_000 }, () => {
       await releaseFileLock()
       releaseFileLock = undefined
       await closing
-      const stored = await readAuthenticatedRun(workspace, seeded.id, auth)
+      let stored = await readAuthenticatedRun(workspace, seeded.id, auth)
+      await waitUntilBounded(async () => {
+        stored = await readAuthenticatedRun(workspace, seeded.id, auth)
+        return stored?.status === 'interrupted'
+      }, 15_000)
       expect(stored?.status).toBe('interrupted')
       expect(stored?.steps.find((step) => step.id === 'review')?.phases?.coverageAt).toBeUndefined()
       expect(host.digests).toEqual([])

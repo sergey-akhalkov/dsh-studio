@@ -10447,6 +10447,7 @@ export function apply(
           steps: stored.steps.map((candidate) => (candidate.id === stepId ? step : candidate)),
         }
         await writeCommit(workspace, stamped, auth)
+        void refreshPromptRuns(workspace)
       })
     } catch {
       // The selection is a diagnostic; a failed write never fails the review.
@@ -10485,6 +10486,7 @@ export function apply(
         if (JSON.stringify(before) === JSON.stringify(after)) return
         const written = await writeCommit(workspace, stamped, auth).catch(() => false)
         if (written) {
+          void refreshPromptRuns(workspace)
           if (phases.snapshotPreparedAt !== undefined) {
             progressRunMutation(runId, 'snapshot-ready')
           }
