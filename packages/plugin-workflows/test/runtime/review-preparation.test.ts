@@ -838,14 +838,26 @@ describe('review snapshot cache integration', () => {
     await writeFile(join(dir, 'src', 'dirty.ts'), 'export const dirty = 2\n')
     clearReviewSnapshotCache()
     const signal = new AbortController().signal
-    const [first, second] = await Promise.all([
-      createReviewSnapshot(dir, { dir: changeDir }, 'review-cache-a', defaultGit, signal),
-      createReviewSnapshot(dir, { dir: changeDir }, 'review-cache-b', defaultGit, signal),
-    ])
-    if (first === undefined || second === undefined) {
-      throw new Error('expected both concurrent review snapshots')
+    const reviewIds = [
+      'review-cache-a',
+      'review-cache-b',
+      'review-cache-c',
+      'review-cache-d',
+      'review-cache-e',
+    ]
+    const snapshots = await Promise.all(
+      reviewIds.map((reviewId) =>
+        createReviewSnapshot(dir, { dir: changeDir }, reviewId, defaultGit, signal),
+      ),
+    )
+    if (snapshots.some((snapshot) => snapshot === undefined)) {
+      throw new Error('expected five concurrent review snapshots')
     }
-    expect(first.worktree).not.toBe(second.worktree)
+    const [first, second] = snapshots as [
+      NonNullable<(typeof snapshots)[number]>,
+      NonNullable<(typeof snapshots)[number]>,
+    ]
+    expect(new Set(snapshots.map((snapshot) => snapshot?.worktree)).size).toBe(5)
     expect(await readFile(join(first.changeDir, 'tasks.md'), 'utf8')).toBe('- [x] 1.1 Task\n')
     expect(await readFile(join(second.changeDir, 'tasks.md'), 'utf8')).toBe('- [x] 1.1 Task\n')
     expect(await readFile(join(first.worktree, 'src', 'dirty.ts'), 'utf8')).toBe(
@@ -854,7 +866,7 @@ describe('review snapshot cache integration', () => {
 
     const stats = reviewSnapshotCacheStats(dir)
     expect(stats.builds).toBe(1)
-    expect(stats.hits + stats.joins).toBe(1)
+    expect(stats.hits + stats.joins).toBe(4)
     const cacheSnapshots = join(dir, SNAPSHOT_CACHE_DIR, 'snapshots')
     expect(await readdir(cacheSnapshots)).toHaveLength(1)
 
@@ -865,8 +877,7 @@ describe('review snapshot cache integration', () => {
     expect((await lstat(join(second.changeDir, 'tasks.md'))).nlink).toBe(1)
     expect((await lstat(join(changeDir, 'tasks.md'))).nlink).toBe(1)
 
-    await discardReviewSnapshot(dir, 'review-cache-a', defaultGit)
-    await discardReviewSnapshot(dir, 'review-cache-b', defaultGit)
+    for (const reviewId of reviewIds) await discardReviewSnapshot(dir, reviewId, defaultGit)
   })
 
   it('serves cold, warm and restarted review preparations from the cache', async () => {
