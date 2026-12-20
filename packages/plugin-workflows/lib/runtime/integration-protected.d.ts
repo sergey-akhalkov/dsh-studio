@@ -96,7 +96,7 @@ export declare class ProtectedActionCoordinator {
     executeProtected<T>(prepared: PreparedProtectedAction, run: (binding: ProtectedBinding) => T | Promise<T>, refTransition?: ProtectedRefTransition): Promise<ProtectedActionOutcome<T>>;
     runProtected<T>(request: ProtectedActionRunRequest<T>): Promise<ProtectedActionOutcome<T>>;
     /** Revoke an unexecuted authorization and release its lease. */
-    abandonPrepared(prepared: PreparedProtectedAction): Promise<void>;
+    abandonPrepared(prepared: PreparedProtectedAction, reason?: string): Promise<void>;
     private evaluateGate;
     private prepareAllowed;
     private contextFor;
