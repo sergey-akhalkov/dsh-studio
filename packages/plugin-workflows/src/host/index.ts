@@ -190,6 +190,7 @@ import {
 } from './merge-authorization.js'
 import {
   WorkflowMutationQueue,
+  type WorkflowsMutationPhase,
   type WorkflowsMutationReceipt,
   type WorkflowsMutationScope,
   type WorkflowsQueuedMutation,
@@ -368,7 +369,7 @@ import {
   writeRun,
   writeRunSync,
 } from './runs.js'
-import type { HandlerSpan, RunPhase } from './runtime/contracts.js'
+import type { HandlerSpan } from './runtime/contracts.js'
 import type { HostRuntimeBridge } from './runtime/host-bridge.js'
 import { HandlerLatencyRecorder, type MeasuredHandler, measuredCallback } from './runtime/spans.js'
 import {
@@ -2221,7 +2222,8 @@ export function apply(
     if (
       receipt.phase === 'completed' ||
       receipt.phase === 'failed' ||
-      receipt.phase === 'cancelled'
+      receipt.phase === 'cancelled' ||
+      receipt.phase === 'interrupted'
     ) {
       forgetMutation(key)
       return
@@ -2237,10 +2239,18 @@ export function apply(
     mutationRunRequests.set(receipt.runId, requests)
     mutationRequestRuns.set(key, receipt.runId)
   })
-  const progressRunMutation = (runId: string, phase: RunPhase, reason?: string): void => {
+  const progressRunMutation = (
+    runId: string,
+    phase: WorkflowsMutationPhase,
+    reason?: string,
+  ): void => {
     const requests = mutationRunRequests.get(runId)
     if (requests === undefined) return
-    const terminal = phase === 'completed' || phase === 'failed' || phase === 'cancelled'
+    const terminal =
+      phase === 'completed' ||
+      phase === 'failed' ||
+      phase === 'cancelled' ||
+      phase === 'interrupted'
     for (const key of [...requests]) {
       const identity = mutationIdentities.get(key)
       if (identity === undefined) {
@@ -9106,6 +9116,9 @@ export function apply(
       if (run.status === 'completed') progressRunMutation(run.id, 'completed')
       else if (run.status === 'failed') progressRunMutation(run.id, 'failed', run.reason)
       else if (run.status === 'cancelled') progressRunMutation(run.id, 'cancelled', run.reason)
+      else if (run.status === 'interrupted') {
+        progressRunMutation(run.id, 'interrupted', run.reason)
+      }
       const observer = observers?.runPersisted
       notifyObserver(
         observer === undefined ? undefined : () => observer(workspace, structuredClone(run)),
@@ -11988,6 +12001,8 @@ export function apply(
         readonly run: WorkflowRun
         readonly generation: number
         readonly resumed: boolean
+        readonly resumedPrior?: WorkflowRun
+        readonly resumedMarker?: string
       }
     | { readonly kind: 'live'; readonly run: WorkflowRun }
     | { readonly kind: 'skipped' }
@@ -12999,6 +13014,8 @@ export function apply(
               run: await stampReviewReservation(nextRun, true),
               generation: runGeneration(current.id),
               resumed: true,
+              resumedPrior: prior,
+              resumedMarker: `${input.workspace}\u0000${input.definition.id}\u0000${reviewKey}`,
             }
             return
           }
@@ -13059,6 +13076,8 @@ export function apply(
           run: await stampReviewReservation(rebound, true),
           generation: runGeneration(current.id),
           resumed: true,
+          resumedPrior: prior,
+          resumedMarker: `${input.workspace}\u0000${input.definition.id}\u0000${reviewKey}`,
         }
       } catch {
         // The candidate moved or could not be read; fall through to the fresh path.
@@ -18264,6 +18283,29 @@ export function apply(
             linkRun(current.id)
             return current
           })
+        const restoreResumedRun = async (
+          resumedRun: WorkflowRun,
+          generation: number,
+          prior: WorkflowRun | undefined,
+          marker: string | undefined,
+        ): Promise<void> => {
+          if (prior === undefined) return
+          await withRunLock(workspace, resumedRun.id, async () => {
+            if (runGeneration(resumedRun.id) !== generation) return
+            const current = await readAuthenticatedRun(workspace, resumedRun.id, auth).catch(
+              () => undefined,
+            )
+            if (current === undefined) return
+            if (current.status !== 'running' && current.status !== 'blocked') return
+            const replacement = interruptEndedRun(prior, true, journal.time()) ?? prior
+            await writeCommit(workspace, replacement, auth)
+            bumpRunGeneration(resumedRun.id)
+            resumedRunIds.delete(resumedRun.id)
+            if (marker !== undefined && resumedReviewUnits.get(marker) === resumedRun.id) {
+              resumedReviewUnits.delete(marker)
+            }
+          }).catch(() => undefined)
+        }
         const stoppedStartError = (): Error =>
           new Error('the run start was stopped before it was committed')
         const reviewStep = definition.steps.find((step) => step.executor === 'review')
@@ -18586,8 +18628,28 @@ export function apply(
               })
               if (started.kind === 'started') {
                 if (started.resumed) {
-                  run = await revalidateReusedRun(started.run)
-                  if (cancelled()) throw stoppedReview()
+                  const restore = async (): Promise<void> => {
+                    await restoreResumedRun(
+                      started.run,
+                      started.generation,
+                      started.resumedPrior,
+                      started.resumedMarker,
+                    )
+                  }
+                  if (cancelled()) {
+                    await restore()
+                    throw stoppedReview()
+                  }
+                  try {
+                    run = await revalidateReusedRun(started.run)
+                  } catch (error) {
+                    if (cancelled()) await restore()
+                    throw error
+                  }
+                  if (cancelled()) {
+                    await restore()
+                    throw stoppedReview()
+                  }
                   dispatchNow = run.status === 'running' || run.status === 'blocked'
                 } else {
                   run = started.run

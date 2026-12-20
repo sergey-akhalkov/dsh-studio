@@ -836,6 +836,93 @@ describe('queued workflows mutation receipts', () => {
     expect(admits).toBe(4)
   })
 
+  it('frees all 1024 interrupted run receipts for new resume and cancel requests', async () => {
+    const queue = new WorkflowMutationQueue({
+      maxConcurrent: 1024,
+      maxPending: 1024,
+    })
+    let resumes = 0
+    let cancels = 0
+    for (let index = 0; index < 1024; index += 1) {
+      expect(
+        queue.enqueue({
+          scope: SCOPE,
+          requestId: `req-interrupted-${String(index)}`,
+          operation: 'start',
+          fingerprint: `op-start-${String(index)}`,
+          admit: async () => ({
+            status: 'accepted',
+            runId: `run-${String(index)}`,
+            phase: 'admitted',
+          }),
+        }),
+      ).toMatchObject({ ok: true, joined: false })
+    }
+    await vi.waitFor(
+      () => {
+        for (let index = 0; index < 1024; index += 1) {
+          expect(queue.receipt(SCOPE, `req-interrupted-${String(index)}`)?.status).toBe('accepted')
+        }
+      },
+      { timeout: 10_000, interval: 10 },
+    )
+    const blocked = queue.enqueue({
+      scope: SCOPE,
+      requestId: 'req-blocked-delivery',
+      operation: 'resume',
+      fingerprint: 'op-blocked-delivery',
+      admit: async () => ({ status: 'accepted', runId: 'run-blocked', phase: 'admitted' }),
+    })
+    expect(blocked).toMatchObject({ ok: false, reason: 'queue_full', retryable: true })
+    for (let index = 0; index < 1024; index += 1) {
+      expect(
+        queue.progress(SCOPE, `req-interrupted-${String(index)}`, 'interrupted', 'session ended'),
+      ).toBe(true)
+    }
+    expect(queue.receipt(SCOPE, 'req-interrupted-0')).toMatchObject({
+      status: 'accepted',
+      durable: true,
+      phase: 'interrupted',
+      runId: 'run-0',
+    })
+    const resume = queue.enqueue({
+      scope: SCOPE,
+      requestId: 'req-resume-after-interrupt',
+      operation: 'resume',
+      fingerprint: 'op-resume-after-interrupt',
+      admit: async () => {
+        resumes += 1
+        return { status: 'accepted', runId: 'run-resumed', phase: 'admitted' }
+      },
+    })
+    expect(resume).toMatchObject({ ok: true, joined: false })
+    const cancel = queue.enqueue({
+      scope: SCOPE,
+      requestId: 'req-cancel-after-interrupt',
+      operation: 'cancel',
+      fingerprint: 'op-cancel-after-interrupt',
+      admit: async () => {
+        cancels += 1
+        return { status: 'accepted', runId: 'run-cancelled', phase: 'cancelled' }
+      },
+    })
+    expect(cancel).toMatchObject({ ok: true, joined: false })
+    await vi.waitFor(() => {
+      expect(queue.receipt(SCOPE, 'req-resume-after-interrupt')).toMatchObject({
+        status: 'accepted',
+        runId: 'run-resumed',
+      })
+      expect(queue.receipt(SCOPE, 'req-cancel-after-interrupt')).toMatchObject({
+        status: 'accepted',
+        phase: 'cancelled',
+        runId: 'run-cancelled',
+      })
+    })
+    expect(resumes).toBe(1)
+    expect(cancels).toBe(1)
+    expect(queue.receipt(SCOPE, 'req-interrupted-0')).toBeUndefined()
+  })
+
   it('isolates requestId dedupe and receipt lookup by workspace and session', async () => {
     const shared = new WorkflowMutationQueue()
     const runA = runFor('run-a')

@@ -4,6 +4,9 @@ import { acceptedReceipt, type RunPhase, submittedReceipt } from './runtime/cont
 /** The tool mutations that return a submitted receipt before background admission. */
 export type WorkflowsMutationOperation = 'start' | 'resume' | 'cancel'
 
+/** Accepted run phases plus the terminal interrupted state of a tracked run. */
+export type WorkflowsMutationPhase = RunPhase | 'interrupted'
+
 /**
  * The dedupe and receipt-lookup partition of one mutation: a requestId is
  * idempotent only inside one workspace and session.
@@ -16,7 +19,7 @@ export interface WorkflowsMutationScope {
 interface WorkflowsMutationReceiptFields {
   readonly requestId: string
   readonly operation: WorkflowsMutationOperation
-  readonly phase: RunPhase
+  readonly phase: WorkflowsMutationPhase
   readonly durable: boolean
   readonly runId?: string
   readonly stepId?: string
@@ -34,7 +37,7 @@ export interface WorkflowsMutationAcceptedReceipt extends WorkflowsMutationRecei
   readonly ok: true
   readonly status: 'accepted'
   readonly durable: true
-  readonly phase: RunPhase
+  readonly phase: WorkflowsMutationPhase
   readonly runId: string
 }
 
@@ -124,7 +127,7 @@ const MAX_REQUEST_ID_LENGTH = 200
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/u
 const MAX_REASON_LENGTH = 600
 const OPERATIONS: ReadonlySet<string> = new Set(['start', 'resume', 'cancel'])
-const RUN_PHASES: readonly RunPhase[] = [
+const RUN_PHASES: readonly WorkflowsMutationPhase[] = [
   'queued',
   'accepted',
   'admitted',
@@ -135,8 +138,9 @@ const RUN_PHASES: readonly RunPhase[] = [
   'completed',
   'failed',
   'cancelled',
+  'interrupted',
 ]
-const PHASE_RANK: Readonly<Record<RunPhase, number>> = {
+const PHASE_RANK: Readonly<Record<WorkflowsMutationPhase, number>> = {
   queued: 0,
   accepted: 1,
   admitted: 2,
@@ -147,8 +151,14 @@ const PHASE_RANK: Readonly<Record<RunPhase, number>> = {
   completed: 7,
   failed: 7,
   cancelled: 7,
+  interrupted: 7,
 }
-const TERMINAL_PHASES: ReadonlySet<RunPhase> = new Set(['completed', 'failed', 'cancelled'])
+const TERMINAL_PHASES: ReadonlySet<WorkflowsMutationPhase> = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+  'interrupted',
+])
 
 interface MutationEntry {
   readonly key: string
@@ -304,7 +314,7 @@ export class WorkflowMutationQueue {
   progress(
     scope: WorkflowsMutationScope,
     requestId: string,
-    phase: RunPhase,
+    phase: WorkflowsMutationPhase,
     reason?: string,
   ): boolean {
     const entry = this.entries.get(entryKey(scope, requestId))
@@ -540,7 +550,7 @@ export class WorkflowMutationQueue {
     const phase = value.phase === undefined ? 'admitted' : value.phase
     if (
       typeof phase !== 'string' ||
-      !RUN_PHASES.includes(phase as RunPhase) ||
+      !RUN_PHASES.includes(phase as WorkflowsMutationPhase) ||
       phase === 'queued'
     ) {
       return failedFor(
@@ -560,7 +570,7 @@ export class WorkflowMutationQueue {
       entry.requestId,
       entry.operation,
       runId,
-      phase as RunPhase,
+      phase as WorkflowsMutationPhase,
       stepId as string | undefined,
     )
   }
@@ -611,10 +621,10 @@ function acceptedFor(
   requestId: string,
   operation: WorkflowsMutationOperation,
   runId: string,
-  phase: RunPhase,
+  phase: WorkflowsMutationPhase,
   stepId?: string,
 ): WorkflowsMutationAcceptedReceipt {
-  const base = acceptedReceipt(requestId, runId, phase)
+  const base = acceptedReceipt(requestId, runId, phase as RunPhase)
   return Object.freeze({
     ...base,
     ok: true,

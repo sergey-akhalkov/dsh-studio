@@ -20559,6 +20559,137 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       delete process.env.DSH_WORKFLOWS_HOST_KEY
     }
   }, 120_000)
+
+  it('restores the interrupted run when a stop lands during resumed-run revalidation', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const dir = await sectionWorkspace('- [x] 1.1 Task\n')
+    const stub = reviewerStub()
+    const host = fakeHost(dir, { subagents: stub.runtime })
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const runs = await import('../src/host/runs.ts')
+    const auth = (await import('../src/host/host-auth.ts')).HostAuth.fromKey(
+      Buffer.from(KEY, 'hex'),
+    )
+    const seeded = await seedStrandedReview(dir, { explicit: true })
+    const original = runs.writeRun
+    let runningWrites = 0
+    let pausedResolve: () => void = () => undefined
+    const paused = new Promise<void>((resolve) => {
+      pausedResolve = resolve
+    })
+    let releaseRead: () => void = () => undefined
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve
+    })
+    const spy = vi
+      .spyOn(runs, 'writeRun')
+      .mockImplementation(async (workspace, run, hostAuth, options) => {
+        const published = await original(workspace, run, hostAuth, options)
+        if (published && run.id === seeded.id && run.status === 'running') {
+          runningWrites += 1
+          if (runningWrites === 2) {
+            runStoreFaults.pauseNextRead = readGate
+            runStoreFaults.pauseReadFor = (path) => path.includes(seeded.id)
+            runStoreFaults.onReadPaused = () => pausedResolve()
+          }
+        }
+        return published
+      })
+    try {
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+        execute: (args: unknown, exec: { agent: unknown }) => Promise<{ text: string }>
+      }
+      const submitted = submittedReceiptOf(
+        (
+          await tool.execute(
+            {
+              action: 'start',
+              definitionId: 'task-review',
+              change: 'auth',
+              section: '1',
+              requestId: 'req-resume-stop',
+            },
+            { agent: host.agent },
+          )
+        ).text,
+      )
+      await paused
+      const controller = new AbortController()
+      controller.abort()
+      const stopping = host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [],
+          signal: controller.signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      releaseRead()
+      const receipt = await waitForMutation(host, submitted.requestId)
+      await stopping
+      expect(receipt.status).toBe('cancelled')
+      expect(receipt.durable).toBe(false)
+      const stored = await runs.readAuthenticatedRun(dir, seeded.id, auth)
+      expect(stored?.status).toBe('interrupted')
+      expect(stored?.steps.find((step) => step.id === 'review')?.state).toBe('open')
+      expect(stub.prompts).toHaveLength(0)
+    } finally {
+      releaseRead()
+      spy.mockRestore()
+      runStoreFaults.pauseNextRead = undefined
+      runStoreFaults.pauseReadFor = undefined
+      runStoreFaults.onReadPaused = undefined
+      for (const release of stub.releases.splice(0)) release()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
+
+  it('ends an accepted receipt as interrupted when disposal interrupts its run', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const dir = await sectionWorkspace('- [x] 1.1 Task\n')
+    const stub = reviewerStub()
+    const host = fakeHost(dir, { subagents: stub.runtime })
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+      execute: (args: unknown, exec: { agent: unknown }) => Promise<{ text: string }>
+    }
+    const first = await tool.execute(
+      { action: 'start', definitionId: 'spec-review', change: 'auth', requestId: 'req-interrupt' },
+      { agent: host.agent },
+    )
+    submittedReceiptOf(first.text)
+    const accepted = await waitForMutation(host, 'req-interrupt')
+    expect(accepted).toMatchObject({ status: 'accepted', phase: 'admitted' })
+    const runId = accepted.runId as string
+    await host.emit('agent/disposed', { agent: host.agent })
+    const ended = await waitForMutation(
+      host,
+      'req-interrupt',
+      (receipt) => receipt.status === 'accepted' && receipt.phase === 'interrupted',
+    )
+    expect(ended).toMatchObject({
+      ok: true,
+      status: 'accepted',
+      durable: true,
+      phase: 'interrupted',
+      runId,
+    })
+    const runs = await import('../src/host/runs.ts')
+    const auth = (await import('../src/host/host-auth.ts')).HostAuth.fromKey(
+      Buffer.from(KEY, 'hex'),
+    )
+    await waitFor(
+      async () => (await runs.readAuthenticatedRun(dir, runId, auth))?.status === 'interrupted',
+    )
+    for (const release of stub.releases.splice(0)) release()
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
 })
 
 describe('agent archive integration review requirement', () => {
