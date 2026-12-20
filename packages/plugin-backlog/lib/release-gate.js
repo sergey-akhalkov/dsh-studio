@@ -22,7 +22,7 @@ import { acquireCheckoutLock, holdCheckoutLock, releaseCheckoutLock, verifyCheck
 /** The exact local gate sequence of design D6 after `release:prepare`. */
 export const RELEASE_GATE_STEPS = [
     'pnpm build',
-    'pnpm validate',
+    'pnpm verify:changed',
     'pnpm reviews:check --all',
     'pnpm validate:composition',
     'pnpm validate:installer',
@@ -33,7 +33,7 @@ export const RELEASE_GATE_STEPS = [
 /** The pnpm argument list of each gate step; `issues:close` asks for JSON. */
 export const RELEASE_GATE_COMMANDS = [
     { name: 'pnpm build', args: ['run', 'build'] },
-    { name: 'pnpm validate', args: ['run', 'validate'] },
+    { name: 'pnpm verify:changed', args: ['run', 'verify:changed'] },
     { name: 'pnpm reviews:check --all', args: ['run', 'reviews:check', '--', '--all'] },
     { name: 'pnpm validate:composition', args: ['run', 'validate:composition'] },
     { name: 'pnpm validate:installer', args: ['run', 'validate:installer'] },

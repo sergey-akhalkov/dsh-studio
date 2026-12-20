@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -29,6 +29,8 @@ describe('release-prepare closeout preview', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {
       await writeFile(join(root, 'package.json'), '{"name":"fixture","version":"0.1.0"}\n', 'utf8')
+      await mkdir(join(root, 'scripts'), { recursive: true })
+      await writeFile(join(root, 'scripts', 'validate-repo.ts'), '', 'utf8')
       workspace.rootDir = root
       workspace.setupDir = join(root, 'packages', 'setup')
 
@@ -47,6 +49,11 @@ describe('release-prepare closeout preview', () => {
         process.execPath,
         [join(root, 'scripts', 'generate.ts')],
         { cwd: root, stdio: 'inherit' },
+      )
+      expect(vi.mocked(execFileSync)).toHaveBeenCalledWith(
+        process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm',
+        ['run', 'verify:changed'],
+        { cwd: root, stdio: 'inherit', shell: process.platform === 'win32' },
       )
       expect(output.indexOf('no issues to close')).toBeLessThan(output.indexOf(hint))
     } finally {

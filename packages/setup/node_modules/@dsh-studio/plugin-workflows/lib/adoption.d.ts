@@ -17,6 +17,14 @@ export interface AdoptionInput {
     readonly auth: HostAuth;
     readonly questions?: HumanQuestionService;
     readonly now?: number;
+    /** Optional off-thread verification (the host passes its heavy-worker task). */
+    readonly verify?: (workspace: string, change: string) => Promise<{
+        readonly ok: true;
+        readonly digest: string;
+    } | {
+        readonly ok: false;
+        readonly reason: string;
+    }>;
 }
 export type AdoptionResult = {
     readonly ok: true;

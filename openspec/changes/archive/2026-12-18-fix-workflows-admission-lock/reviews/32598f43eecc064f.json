@@ -1,0 +1,13 @@
+{
+  "rule": "task-review",
+  "change": "fix-workflows-admission-lock",
+  "scope": "task",
+  "taskId": "32598f43eecc064f",
+  "digest": "a25cb0b9e81809a64d72f54f7ee398c3a73fd5c3be7f035f58442fad7ff5503e",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "codex-subagent"
+  },
+  "time": "2026-12-19T00:50:00.000Z"
+}

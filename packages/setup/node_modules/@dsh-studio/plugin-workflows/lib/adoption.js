@@ -139,7 +139,8 @@ export async function verifyAdoptionEvidence(workspace, change) {
  * and the current PASS record verify and the user answers yes.
  */
 export async function adoptChange(input) {
-    const verified = await verifyAdoptionEvidence(input.workspace, input.change);
+    const verify = input.verify ?? verifyAdoptionEvidence;
+    const verified = await verify(input.workspace, input.change);
     if (!verified.ok)
         return verified;
     if (input.questions === undefined) {
@@ -161,7 +162,7 @@ export async function adoptChange(input) {
     }
     // The workspace may have changed while the question was open; only re-verified
     // evidence with the same digest may be signed.
-    const reconfirmed = await verifyAdoptionEvidence(input.workspace, input.change);
+    const reconfirmed = await verify(input.workspace, input.change);
     if (!reconfirmed.ok) {
         return {
             ok: false,

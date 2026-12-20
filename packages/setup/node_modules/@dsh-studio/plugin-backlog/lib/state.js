@@ -171,7 +171,10 @@ async function createGuard(guard, token) {
         handle = await open(guard, 'wx');
     }
     catch (error) {
-        if (error.code === 'EEXIST')
+        const code = error.code;
+        // Windows may report contention on a lock file created or deleted by a
+        // competing writer as EPERM/EACCES instead of EEXIST; retry as busy.
+        if (code === 'EEXIST' || code === 'EPERM' || code === 'EACCES')
             return false;
         throw error;
     }
