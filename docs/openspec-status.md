@@ -1785,14 +1785,14 @@ together.
 
 ## zero-latency-workflows-runtime (in progress)
 
-The `zero-latency-workflows-runtime` change is active and unarchived: 26 of 48 tasks are checked
-and 22 remain open: 1.1, 1.4, 1.5, 2.3, 2.5, 2.6, 2.7, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 4.2, 4.3,
-4.6, 5.1, 5.2, 5.4, 6.2, 6.3. The full `pnpm check` is green on the known-good source revision
-`61d595cbb7737f3cd7a073ecf4c54216f2f771a1` (425 test files, 8,949 tests), and a Codex static review
-returned PASS on `61d595c`; the source at HEAD matches that revision, and the only other changes
-are `tasks.md` checkboxes and documentation. No portable task, whole-spec or integration review
-records are committed, no tasks were ticked by this documentation pass, and archive and release
-are not done.
+The `zero-latency-workflows-runtime` change is active and unarchived: 27 of 48 tasks are checked
+and 21 remain open: 1.1, 1.4, 1.5, 2.3, 2.5, 2.6, 2.7, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 4.2, 4.3,
+5.1, 5.2, 5.4, 6.2, 6.3. The full test suite passed all 425 files and 8,957 tests on the receipt UI
+source revision `ad84b7106a7ca3182eaf4f5347af9b8922a49b9a` (a later full run exited nonzero only on
+unrelated Windows temp-file flakes that pass isolated), and a Codex static review returned PASS
+for the receipt UI/API revision `a6011dd`/`ad84b71`. The mounted `WorkflowsView` now polls the
+scoped receipt list only while visible with pending receipts. No portable task, whole-spec or
+integration review records are committed, and archive and release are not done.
 
 Checked work covers the runtime foundations and documentation: handler own-work spans (1.2), the
 DSH replay/action API probe and fallbacks (1.3), shadow differential observation and downgrade

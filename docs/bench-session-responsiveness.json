@@ -27,7 +27,7 @@
     "change": "zero-latency-workflows-runtime",
     "state": "in-progress",
     "tasks": {
-      "complete": 26,
+      "complete": 27,
       "total": 48,
       "remaining": [
         "1.1",
@@ -46,7 +46,6 @@
         "3.8",
         "4.2",
         "4.3",
-        "4.6",
         "5.1",
         "5.2",
         "5.4",
@@ -56,20 +55,20 @@
     },
     "fullCheck": {
       "command": "pnpm check",
-      "status": "green",
-      "revision": "61d595cbb7737f3cd7a073ecf4c54216f2f771a1",
+      "status": "tests-passed-unrelated-flake",
+      "revision": "ad84b7106a7ca3182eaf4f5347af9b8922a49b9a",
       "testFiles": 425,
-      "tests": 8949
+      "tests": 8957
     },
     "codexStaticReview": {
       "verdict": "PASS",
-      "revision": "61d595cbb7737f3cd7a073ecf4c54216f2f771a1"
+      "revision": "a6011dd"
     },
     "delivered": [
       "handler own-work spans",
       "runtime contracts, event intake, HMAC journal, projections and scheduler",
       "worker-thread runtime pool and module-level multi-process leases and signed projection exchange",
-      "queued submitted receipts for workflows start/resume/cancel; receipt API route and client helpers exist but UI is not mounted",
+      "queued submitted receipts for workflows start/resume/cancel; scoped receipt list API and mounted WorkflowsView receipt section",
       "host review-preparation orchestrator wired with fallback freshness and low-priority prewarm",
       "shadow differential observation, parity and downgrade assessment helpers (module-level, not wired into live triggers)",
       "durable owner-intake retry and duplicate-start/cancellation helpers (module-level; owner-intake host wiring reverted after P0 review findings)",
