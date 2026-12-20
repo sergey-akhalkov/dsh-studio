@@ -3,7 +3,9 @@
 This page records the benchmark for the `zero-latency-workflows-runtime` execution SLOs and the
 full-lifecycle acceptance scenario required by the `workflows` capability. It separates what the
 source at HEAD executes from what is still planned; the OpenSpec change remains the authority for
-requirements.
+requirements. At HEAD 17 of 48 tasks are checked; the full `pnpm check` is green (421 test files,
+8,930 tests), a Codex static review returned PASS on `e6cd9f793`, and archive/release remain
+undone.
 
 ## What the benchmark measures
 
@@ -65,6 +67,8 @@ Files:
   `PERFORMANCE_INTEGRITY_COUNTERS`).
 - `packages/plugin-workflows/test/runtime/performance-harness.ts` — deterministic synthetic harness.
 - `packages/plugin-workflows/test/runtime/performance.test.ts` — the gate assertions.
+- `packages/plugin-workflows/test/runtime/real-lifecycle-benchmark.test.ts` — real-host lifecycle
+  benchmark over the actual plugin `apply` and handlers.
 
 Command (included in `pnpm test` and therefore in `pnpm check`):
 
@@ -72,6 +76,7 @@ Command (included in `pnpm test` and therefore in `pnpm check`):
 pnpm exec vitest run packages/plugin-workflows/test/runtime/performance.test.ts \
   packages/plugin-workflows/test/runtime/run-acceleration.test.ts \
   packages/plugin-workflows/test/runtime/snapshot-performance.test.ts
+pnpm exec vitest run packages/plugin-workflows/test/runtime/real-lifecycle-benchmark.test.ts
 ```
 
 What it actually executes:
@@ -99,21 +104,35 @@ What it actually executes:
   status walks, immutable snapshot reuse/cancellation/tamper rejection, and manifest-based copies
   without shared writable hardlinks. These tests use small temporary repositories, not the
   incident-sized 5,901-file tree.
+- `real-lifecycle-benchmark.test.ts` drives the actual plugin host `apply`, DSH handlers, `HostAuth`
+  HMAC signing, run-store writes, admission file lock and plugin journal: 20 lifecycle samples with
+  12 materialized signed runs at a small incident-shaped metadata fixture, a held admission-lock
+  responsiveness case, and a two-process scheduler/journal sanity run. It does not materialize the
+  5,901-file tree, 2,149/10,000 runs or a multi-process full lifecycle.
 
-What is not executed at HEAD (planned; tasks 1.4, 1.5, 4.2, 5.1, 5.2, 6.2–6.5):
+What is not executed at HEAD (full acceptance remains open: tasks 1.4, 1.5, 5.1, 5.2, 5.4):
 
-- No complete automated acceptance replay at HEAD under real blocked workers, real held locks or
-  Git delays across the full matrix and the whole `agent/created → agent/pre-step →
-  tools/pre-execute → tools/execute → tools/result → next pre-step → agent/turn-stopping`
-  lifecycle; any real-host lifecycle probe in progress is not yet the acceptance matrix. Handler
-  spans are unit-checked with a fake clock in `handler-spans.test.ts`.
+- No complete automated acceptance replay across the full matrix and the whole
+  `agent/created → agent/pre-step → tools/pre-execute → tools/execute → tools/result → next pre-step
+  → agent/turn-stopping` lifecycle under real blocked workers, held locks for 5 s/60 s/10 min, slow
+  Git/digest/snapshot/journal, crash injection at every boundary or a multi-hour soak. Handler spans
+  are unit-checked with a fake clock in `handler-spans.test.ts`, and the real-host benchmark drives
+  the lifecycle at a small materialized workload with one held admission lock; neither is the full
+  matrix.
 - No real 5,901-file / 62.8 MB snapshot copy, no incident-sized slow-Git/slow-journal scenario, no
-  multi-process crash/restart injection, and no live `workflows start/resume/cancel` receipt timing.
-- The runtime modules are not wired into the host (`submitRuntimeEvent` is a no-op and the host rule
-  reducer is absent), and the incremental per-worktree index/snapshot cache acceleration is not yet
-  complete and verified on the live review-preparation path (tasks 6.2–6.7 open).
-- The synthetic gate runs inside `pnpm test`, but its output is not evidence for the full-lifecycle
-  acceptance scenario; do not mark that scenario passed from it.
+  multi-process full lifecycle or crash/restart injection, and no 100,000-run or multi-hour run.
+  The `workflows start/resume/cancel` submitted receipt is asserted in tool and mutation-receipt
+  tests; the real-host benchmark does not measure the full review preparation/activation path.
+- The runtime modules are not wired into the host: `submitRuntimeEvent` is a no-op, the host rule
+  reducer is absent and `HostRuntimeBridge` is imported only as a type, so runtime events, durable
+  projections, runtime guarded execution and lease-epoch fencing do not drive live gates. The shadow
+  observer, owner-intake retry queue and protected executor have no live host call sites. The
+  incremental worktree index and immutable snapshot cache are integrated into review-preparation
+  helpers and tested on small temporary repositories; the dependency-graph/prewarm orchestrator
+  (`host/review/dependency-preparation.ts`) is module-tested only and not on the live review-start
+  path, and tasks 6.2–6.7 remain open.
+- The synthetic gate and the real-host lifecycle benchmark run inside `pnpm test`, but neither is
+  evidence for the full-lifecycle acceptance scenario; do not mark that scenario passed from them.
 
 ## Full-lifecycle acceptance scenario (planned)
 

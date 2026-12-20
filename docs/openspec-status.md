@@ -1782,3 +1782,45 @@ were committed with the archive. The unrelated
 `packages/plugin-workflows/test/review-host.test.ts` lifecycle flake observed during the gate is
 filed as issue #74. The 7.6.0 release commit (`chore(release): 7.6.0`) bumps all packages
 together.
+
+## zero-latency-workflows-runtime (in progress)
+
+The `zero-latency-workflows-runtime` change is active and unarchived: 17 of 48 tasks are checked
+and 31 remain open. The full `pnpm check` is green with 421 test files and 8,930 tests, and a Codex
+static review returned PASS on `e6cd9f793`; no portable task, whole-spec or integration review
+records are committed, no tasks were ticked by this documentation pass, and archive and release are
+not done.
+
+Checked work covers the runtime foundations and documentation: handler own-work spans (1.2), the
+DSH replay/action API probe and fallbacks (1.3), the runtime contract docs (1.7), the worker-thread
+runtime pool with coordinator/heavy workers and fences (2.1), synchronous event intake with the
+durable HMAC journal, checkpoints and outbox (2.2), compact host projections and prepared decisions
+(2.4), the bounded P0–P4 scheduler (2.9), multi-process leases/fencing with signed projection
+exchange (2.10), the `agent/pre-step` cut (3.1), the queued submitted receipt path for `workflows`
+`start`/`resume`/`cancel` (4.1), the immutable snapshot manifest/cache (4.4), phase metrics and the
+incident baseline (6.1), review batching/suppression (6.8), reviewer-efficiency measurement (6.9),
+the model-equivalence quality gate (6.10), the end-to-end SLO regression gate (6.11) and its
+documentation (6.12).
+
+Delivered module-level pieces that are not yet on the live path: `OwnerIntakeRetry`
+(`runtime/owner-intake.ts`) has no host call sites; `ShadowObserver` (`host/shadow-observation.ts`)
+is not integrated into trigger evaluation; `ProtectedExecutor` (`host/protected-execution.ts`) and
+the lease/projection-exchange layer are not consumed by live gates; and
+`ReviewPreparationOrchestrator` plus the dependency-graph/prewarm helpers
+(`host/review/dependency-preparation.ts`, `runtime/run-acceleration.ts`) are not called from the
+live review-start path. The host rule reducer is still absent: `submitRuntimeEvent` in
+`src/host/index.ts` is a no-op and `HostRuntimeBridge` is imported only as a type, so runtime
+events, durable projections and runtime guarded execution do not drive live gates yet. The live
+`workflows` tool returns the submitted receipt through the host `WorkflowMutationQueue` and admits
+on a background timer using the synchronous start/resume/cancel paths; background preparation,
+reviewer activation and status remain on the plugin host path.
+
+Still open (31 tasks): 1.1, 1.4, 1.5, 1.6; 2.3, 2.5–2.8; 3.2–3.8; 4.2, 4.3, 4.5, 4.6; 5.1–5.5;
+6.2–6.7. These include the contract and import-boundary task 1.1, the load/fault harness and
+failing-first lifecycle tests, DSH replay/reconciliation, single-flight verified history and worker
+migration of recovery/reconciliation/retention, durable owner-intake call sites, the remaining
+handler cuts and two-phase protected execution, asynchronous `advanceRun`/input/snapshot
+preparation and cancellation-phase hardening, the full crash/restart and isolated load acceptance
+matrix, shadow parity/rollback, the release gate and archive/spec sync, and wiring the delivered
+dependency-graph and prewarm review preparation. Task 5.5 is itself still open: this page and the
+linked docs record the current partial state, not a finished migration.

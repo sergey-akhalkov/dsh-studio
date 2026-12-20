@@ -158,24 +158,45 @@ with mandatory inputs fail-closed. A faster model or reduced context is admitted
 review-quality suite (P0/PASS/repair/re-review/false-positive/false-negative) proves equivalent
 outcomes (`evaluateCandidate` in `reviewer-efficiency.ts`). Any SLO regression, missing/duplicate
 trigger, partial snapshot, lost evidence or weakened review blocks acceptance; do not add skip
-markers to the gate.
+markers to the gate. At HEAD the incremental worktree index and immutable snapshot cache are
+integrated into the review-preparation helpers and tested on small temporary repositories; the
+dependency-graph/prewarm orchestrator (`review/dependency-preparation.ts`) is module-tested only
+and is not called from the live review-start path (tasks 6.2–6.7 open).
 
-At HEAD this benchmark is a deterministic simulation: a fake clock, injected phase and held-lock
-delays, synthetic metrics and a synthetic manifest in a temp directory. It does not yet replay real
-handlers, Git, snapshot copies or held locks at the 5,901-file incident size; those runs and the
-full-lifecycle acceptance scenario are open tasks (1.4, 1.5, 5.1, 5.2). Do not cite the synthetic
-gate as full-lifecycle evidence. What the harness executes and what is still missing is recorded in
+At HEAD the focused gate above is a deterministic simulation: a fake clock, injected phase and
+held-lock delays, synthetic metrics and a synthetic manifest in a temp directory. The real-host
+lifecycle benchmark additionally drives the actual plugin host `apply`, DSH handlers, `HostAuth`
+HMAC signing, run-store writes, admission file lock and plugin journal for 20 lifecycle samples
+with 12 materialized signed runs, including a held admission-lock responsiveness case and a
+two-process scheduler/journal sanity run:
+
+```sh
+pnpm exec vitest run packages/plugin-workflows/test/runtime/real-lifecycle-benchmark.test.ts
+```
+
+That test still keeps the incident tree shape and large run counts as synthetic metadata; it does
+not replay the full 5,901-file/slow-Git/crash/multi-hour matrix. The complete acceptance scenario
+remains open (tasks 1.4, 1.5, 5.1, 5.2, 5.4). Do not cite either harness as full-lifecycle
+evidence. What each executes and what is still missing is recorded in
 [benchmarks/workflows-runtime.md](benchmarks/workflows-runtime.md).
 
 ### Zero-latency runtime verification
 
 The runtime contract — handler own-work budgets, the stale/PENDING/DENY matrix, mutation receipts,
 protected two-phase execution and the full-lifecycle acceptance scenario — lives in
-[workflows.md](workflows.md#zero-latency-runtime-contract). At HEAD the modules under
-`packages/plugin-workflows/src/host/runtime/` are tested in isolation and handler spans are wired
-into the plugin, but the host rule reducer and mutation-receipt cutover are not wired:
+[workflows.md](workflows.md#zero-latency-runtime-contract). The change is in progress at HEAD: 17 of
+48 tasks are checked, the full `pnpm check` is green (421 test files, 8,930 tests), and a Codex
+static review returned PASS on `e6cd9f793`; no portable task, spec or integration review records
+are committed yet, no tasks were ticked by the documentation pass, and archive/release are not
+done. The modules under `packages/plugin-workflows/src/host/runtime/` and the host-side helper
+modules are tested in isolation (including multiprocess lease and projection-exchange tests).
+Handler own-work spans, prepared review-input invalidation and the queued submitted receipt path
+for `workflows start/resume/cancel` are wired into the plugin; the host provides
+`enqueueWorkflowsMutation` and admits on a background timer. The host rule reducer is not wired:
 `submitRuntimeEvent` in `packages/plugin-workflows/src/host/index.ts` is a no-op and
-`HostRuntimeBridge` is imported only as a type. Treat unchecked tasks in
+`HostRuntimeBridge` is imported only as a type. The shadow observer, owner-intake retry queue,
+protected executor and dependency-graph/prewarm review-preparation orchestrator have no live host
+call sites, and the full load/fault/crash acceptance matrix is open. Treat unchecked tasks in
 `openspec/changes/zero-latency-workflows-runtime/tasks.md` as planned, not shipped.
 
 Focused runtime check (also part of `pnpm test` and `pnpm check`):
@@ -185,12 +206,15 @@ pnpm exec vitest run packages/plugin-workflows/test/runtime
 ```
 
 That directory covers contracts, bounded intake and durable HMAC journal replay, projections and
-prepared decisions, scheduler priorities and bounds, leases, coordinator retries, single-flight,
-run-acceleration helpers, mutation receipts, the guarded protected executor, incremental worktree
-digest/snapshot units and the synthetic performance harness. A change touching Workflows handlers,
-gates or execution still needs the full-lifecycle responsiveness check below: multi-session replay
-with a large run store, held workspace locks, slow journal, storage and Git, and Stop. No
-single-hook test or synthetic metric fixture substitutes for that evidence.
+prepared decisions, scheduler priorities and bounds, leases and signed projection exchange
+(including multiprocess tests), the worker-thread runtime pool and host bridge, coordinator
+retries, single-flight, owner-intake retry, shadow observation, run-acceleration helpers,
+dependency-graph/prewarm review preparation, reviewer efficiency, mutation receipts, the guarded
+protected executor, incremental worktree digest/snapshot units, the synthetic performance harness
+and the real-host lifecycle benchmark. A change touching Workflows handlers, gates or execution
+still needs the full-lifecycle responsiveness check below: multi-session replay with a large run
+store, held workspace locks, slow journal, storage and Git, and Stop. No single-hook test or
+synthetic metric fixture substitutes for that evidence.
 
 ### Cached Git fixtures in the dominant suites
 
@@ -715,8 +739,8 @@ The runtime change's complete acceptance scenario (0/2,149/10,000 synthetic inci
 one-file and large-tree snapshots, slow Git, held locks, multi-session lifecycle, review/recovery
 and the SLO gate) is specified in
 [workflows.md](workflows.md#full-lifecycle-acceptance-scenario); its automated replay and fault
-matrix are still open (tasks 1.4, 1.5, 5.1, 5.2), so the synthetic harness is not accepted in
-their place.
+matrix are still open (tasks 1.4, 1.5, 5.1, 5.2, 5.4), so the synthetic harness and the real-host
+lifecycle benchmark are not accepted in their place.
 
 ## Windows Workflows-view acceptance with Computer use
 

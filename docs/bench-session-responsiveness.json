@@ -23,6 +23,42 @@
     "handlerOwnWorkMaxMs": 10,
     "turnStoppingOwnWorkMaxMs": 15
   },
+  "workflowsRuntimeMigration": {
+    "change": "zero-latency-workflows-runtime",
+    "state": "in-progress",
+    "tasks": {
+      "complete": 17,
+      "total": 48
+    },
+    "fullCheck": {
+      "command": "pnpm check",
+      "status": "green",
+      "testFiles": 421,
+      "tests": 8930
+    },
+    "codexStaticReview": {
+      "verdict": "PASS",
+      "revision": "e6cd9f7935b152c98a19632d64af2af7a70db676"
+    },
+    "delivered": [
+      "handler own-work spans",
+      "runtime contracts, event intake, HMAC journal, projections and scheduler",
+      "worker-thread runtime pool, multi-process leases and signed projection exchange",
+      "queued submitted receipts for workflows start/resume/cancel",
+      "immutable snapshot cache and incremental worktree index helpers",
+      "execution SLO metrics, quality gate and regression harness"
+    ],
+    "pending": [
+      "worker reducer wiring",
+      "shadow integration",
+      "protected executor and owner-intake host call sites",
+      "dependency-graph and prewarm wiring",
+      "full load and crash acceptance matrix",
+      "archive and release"
+    ],
+    "archive": "not-done",
+    "release": "not-done"
+  },
   "fixtures": {
     "small": {
       "runs": 12
