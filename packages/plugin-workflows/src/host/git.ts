@@ -777,7 +777,6 @@ async function extraDirectoriesForDigest(
         const name = entry.name
         if (
           name === '.git' ||
-          name === '.agents' ||
           name === '.dsh' ||
           name === '.tmp' ||
           name === '.tmp-workspace' ||

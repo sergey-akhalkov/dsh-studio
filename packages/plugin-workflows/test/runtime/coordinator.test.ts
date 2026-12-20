@@ -108,6 +108,55 @@ describe('RuntimeCoordinator', () => {
     await coordinator.dispose()
   })
 
+  it('never accepts a later event past a failed first append', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-coordinator-'))
+    dirs.push(dir)
+    const seen: string[] = []
+    const coordinator = new RuntimeCoordinator({
+      areaDir: join(dir, 'runtime'),
+      workspaceId: 'ws',
+      ownerId: 'host-test',
+      hmacKey: Buffer.alloc(32, 10),
+      onEvent: (event) => {
+        seen.push(event.eventId)
+      },
+    })
+    const original = coordinator.journal.append.bind(coordinator.journal)
+    let failures = 1
+    vi.spyOn(coordinator.journal, 'append').mockImplementation(async (event) => {
+      if (failures > 0) {
+        failures -= 1
+        throw new Error('journal temporarily busy')
+      }
+      return original(event)
+    })
+    const first = coordinator.submitObservation(
+      'owner/milestone',
+      { kind: 'recovery' },
+      { sessionId: 's1' },
+    )
+    const second = coordinator.submitObservation(
+      'owner/milestone',
+      { kind: 'recovery' },
+      { sessionId: 's1' },
+    )
+    expect(first.ok && second.ok).toBe(true)
+    if (!first.ok || !second.ok) return
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(coordinator.metrics().persistedEvents).toBe(0)
+    for (
+      let attempt = 0;
+      attempt < 200 && coordinator.metrics().persistedEvents < 2;
+      attempt += 1
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    await coordinator.flush()
+    expect(seen).toEqual([first.receipt.eventId, second.receipt.eventId])
+    expect(coordinator.metrics().persistedEvents).toBe(2)
+    await coordinator.dispose()
+  })
+
   it('retries a failed background apply and clears its poison only after success', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'workflows-coordinator-'))
     dirs.push(dir)
