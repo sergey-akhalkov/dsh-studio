@@ -172,14 +172,15 @@ export class RuntimeCoordinator {
                     this.unresolvedEvents.add(event.eventId);
                     this.projections.poisonEvent(this.workspaceId, event.eventId);
                     this.scheduleRetry();
-                    continue;
+                    // Later events must not be accepted past an unpersisted earlier event.
+                    break;
                 }
                 if (appended.status === 'gap') {
                     this.failedEvents += 1;
                     this.unresolvedEvents.add(event.eventId);
                     this.projections.poisonEvent(this.workspaceId, event.eventId);
                     this.scheduleRetry();
-                    continue;
+                    break;
                 }
                 this.retryAttempt = 0;
                 this.unresolvedEvents.delete(event.eventId);

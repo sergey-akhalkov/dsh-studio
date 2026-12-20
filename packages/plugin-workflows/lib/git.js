@@ -626,7 +626,19 @@ function getDigestEntry(key) {
  * the cache: a file created later inside an empty directory (for example `src`)
  * must invalidate the digest instead of being invisible to warm validation.
  */
-async function extraDirectoriesForDigest(root, signal) {
+async function extraDirectoriesForDigest(root, runGit, signal) {
+    const ignoredDirectories = new Set();
+    try {
+        const ignored = await runGit(['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], root, signal);
+        for (const entry of ignored.toString('utf8').split('\u0000')) {
+            if (entry === '')
+                continue;
+            ignoredDirectories.add(entry.replace(/\/+$/u, ''));
+        }
+    }
+    catch {
+        // Without Git's ignore listing, walk all non-engine directories.
+    }
     const extras = [];
     let pending = [''];
     while (pending.length > 0) {
@@ -648,20 +660,15 @@ async function extraDirectoriesForDigest(root, signal) {
                 if (!entry.isDirectory())
                     continue;
                 const name = entry.name;
-                if (name === '.git' ||
-                    name === '.agents' ||
-                    name === '.dsh' ||
-                    name === '.tmp' ||
-                    name === '.tmp-workspace' ||
-                    name === '.vitest' ||
-                    name === '.local' ||
-                    name === '.serena' ||
-                    name === 'node_modules') {
+                if (name === '.git')
                     continue;
-                }
                 const path = relativeDir === '' ? name : `${relativeDir}/${name}`;
                 if (ignoredForDigest(path))
                     continue;
+                if (ignoredDirectories.has(path) ||
+                    [...ignoredDirectories].some((ignoredPath) => path.startsWith(`${ignoredPath}/`))) {
+                    continue;
+                }
                 const absolute = resolve(root, path);
                 extras.push(absolute);
                 next.push(path);
@@ -745,7 +752,7 @@ async function computeWorktreeDigest(root, cwd, runGit, signal, options) {
                 current = next;
             }
         }
-        const extras = await extraDirectoriesForDigest(root, signal);
+        const extras = await extraDirectoriesForDigest(root, runGit, signal);
         for (const directory of extras)
             directorySet.add(directory);
         await forEachLimited(trackedPaths, DIGEST_CONCURRENCY, async (path) => {

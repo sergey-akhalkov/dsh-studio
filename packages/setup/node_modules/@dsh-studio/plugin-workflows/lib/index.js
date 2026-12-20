@@ -11417,7 +11417,7 @@ export function apply(ctx, config = {}, observers) {
                         };
                     }
                 }
-                const managedMerge = await managedMergeDecision(workspace, command);
+                const managedMerge = await managedMergeDecision(resolvedWorkdir, command);
                 if (managedMerge.kind === 'deny') {
                     return { kind: 'deny', reason: managedMerge.reason };
                 }
@@ -11570,6 +11570,32 @@ export function apply(ctx, config = {}, observers) {
         ].join('|');
     };
     const preExecuteStoreRevision = (workspace) => String(runStoreRevision(workspace));
+    const protectedInputFingerprint = async (workspace) => {
+        const gitDigest = await worktreeDigest(workspace, defaultGit).catch(() => undefined);
+        const hash = createHash('sha256');
+        const walk = async (directory, prefix) => {
+            const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
+            for (const entry of [...entries].sort((left, right) => left.name.localeCompare(right.name))) {
+                const relativePath = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+                const fullPath = join(directory, entry.name);
+                if (entry.isDirectory()) {
+                    await walk(fullPath, relativePath);
+                }
+                else if (entry.isFile()) {
+                    hash.update(relativePath).update('\u0000');
+                    hash.update(await readFile(fullPath).catch(() => Buffer.alloc(0))).update('\u0000');
+                }
+            }
+        };
+        await walk(join(workspace, 'openspec', 'changes'), 'openspec/changes');
+        await walk(join(workspace, '.dsh', 'workflows', 'records'), '.dsh/workflows/records');
+        await walk(join(workspace, '.dsh', 'workflows', 'notes'), '.dsh/workflows/notes');
+        const evidenceDigest = hash.digest('hex');
+        // Git digest excludes engine-owned evidence/notes, so always bind both.
+        return gitDigest === undefined
+            ? `fs:${evidenceDigest}`
+            : `git:${gitDigest}:fs:${evidenceDigest}`;
+    };
     const preExecuteOperationKey = (workspace, sessionId, exec, command) => {
         const operation = command !== undefined
             ? `${shellWorkdirOf(exec) ?? ''}\u0000${command}`
@@ -11646,7 +11672,7 @@ export function apply(ctx, config = {}, observers) {
         'integration_verify',
         'integration_integrate',
     ]);
-    const schedulePreExecuteEvaluation = (exec, workspace, sessionId, operationKey, requestedGeneration) => {
+    const schedulePreExecuteEvaluation = (exec, workspace, sessionId, operationKey, requestedGeneration, protectedInputs) => {
         if (preExecutePreparing.has(operationKey) || pluginDisposed)
             return;
         preExecutePreparing.add(operationKey);
@@ -11667,13 +11693,18 @@ export function apply(ctx, config = {}, observers) {
                     await new Promise((resolve) => setTimeout(resolve, 10));
                 }
                 const revision = preExecuteStateRevision(workspace, sessionId);
-                const storeBefore = preExecuteStoreRevision(workspace);
+                const inputDigest = protectedInputs ? await protectedInputFingerprint(workspace) : undefined;
+                if (protectedInputs && inputDigest === undefined)
+                    return;
                 const result = await evaluatePreExecuteRules(exec, async () => ({ kind: 'continue' }));
                 if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration)
                     return;
                 if (preExecuteStateRevision(workspace, sessionId) !== revision)
                     return;
                 const storeRevision = preExecuteStoreRevision(workspace);
+                if (protectedInputs && (await protectedInputFingerprint(workspace)) !== inputDigest) {
+                    return;
+                }
                 const decision = isRecord(result) && result.kind === 'deny'
                     ? {
                         kind: 'deny',
@@ -11682,14 +11713,17 @@ export function apply(ctx, config = {}, observers) {
                             : 'workflows refused the call; retry the call',
                     }
                     : { kind: 'continue' };
-                if (decision.kind === 'continue' && storeBefore !== storeRevision)
-                    return;
                 if (preExecutePrepared.size >= 512) {
                     const oldest = preExecutePrepared.keys().next().value;
                     if (oldest !== undefined)
                         preExecutePrepared.delete(oldest);
                 }
-                preExecutePrepared.set(operationKey, { revision, storeRevision, decision });
+                preExecutePrepared.set(operationKey, {
+                    revision,
+                    storeRevision,
+                    ...(inputDigest === undefined ? {} : { inputDigest }),
+                    decision,
+                });
                 submitRuntimeEvent(workspace, 'gate/requested', { tool: exec.name, verdict: decision.kind === 'continue' ? 'ALLOW' : 'DENY' }, { sessionId });
             }
             finally {
@@ -11826,6 +11860,7 @@ export function apply(ctx, config = {}, observers) {
                 goalComplete ||
                 (definitions === undefined && command !== undefined)) {
                 const operationKey = preExecuteOperationKey(workspace, sessionId, exec, command);
+                const protectedInputs = archiveProtected || mergeProtected || goalComplete;
                 const revision = preExecuteStateRevision(workspace, sessionId);
                 const storeRevision = preExecuteStoreRevision(workspace);
                 const cached = handlerLatency.measure('gate.lookup', () => preExecutePrepared.get(operationKey));
@@ -11836,12 +11871,23 @@ export function apply(ctx, config = {}, observers) {
                     if (cached.decision.kind === 'deny') {
                         return { kind: 'deny', reason: cached.decision.reason };
                     }
+                    if (protectedInputs) {
+                        const liveDigest = await protectedInputFingerprint(workspace);
+                        if (liveDigest === undefined || liveDigest !== cached.inputDigest) {
+                            preExecutePrepared.delete(operationKey);
+                            schedulePreExecuteEvaluation(exec, workspace, sessionId, operationKey, sessionGenerationAtEntry, protectedInputs);
+                            return {
+                                kind: 'deny',
+                                reason: 'workflows state is being prepared; retry the call',
+                            };
+                        }
+                    }
                     applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn);
                     return await next();
                 }
                 if (cached !== undefined)
                     preExecutePrepared.delete(operationKey);
-                schedulePreExecuteEvaluation(exec, workspace, sessionId, operationKey, sessionGenerationAtEntry);
+                schedulePreExecuteEvaluation(exec, workspace, sessionId, operationKey, sessionGenerationAtEntry, protectedInputs);
                 return {
                     kind: 'deny',
                     reason: 'workflows state is being prepared; retry the call',
@@ -11922,7 +11968,7 @@ export function apply(ctx, config = {}, observers) {
                     return managedMergeFailure('the managed merge owner or checkout changed before execution; no merge was executed');
                 }
             }
-            const managed = await managedMergeDecision(workspace, command);
+            const managed = await managedMergeDecision(workdir, command);
             if (expectedKey !== undefined && managedMergeDecisionKey(managed) !== expectedKey) {
                 return managedMergeFailure('the managed change merge classification changed before execution; no merge was executed');
             }
@@ -12038,7 +12084,7 @@ export function apply(ctx, config = {}, observers) {
                     managedMergePreparing.add(key);
                     backgroundTask(workspace, 'managed-merge-prepare', async () => {
                         try {
-                            const decision = await managedMergeDecision(workspace, command).catch((error) => ({
+                            const decision = await managedMergeDecision(workdir, command).catch((error) => ({
                                 kind: 'deny',
                                 reason: `the managed merge cannot be classified: ${boundedError(error)}`,
                             }));
@@ -14432,8 +14478,6 @@ export function apply(ctx, config = {}, observers) {
     const preparedTurnCloses = new Map();
     const preparingTurnCloses = new Map();
     const closeRequestGenerations = new Map();
-    const pendingCloseRetries = new Map();
-    const MAX_PENDING_CLOSE_RETRIES = 3;
     const closeExternalRevision = (workspace, sessionId, turn) => {
         const workspaceKey = workspaceStoreKey(workspace);
         return [
@@ -14526,7 +14570,6 @@ export function apply(ctx, config = {}, observers) {
                     closeRequestGenerations.delete(oldest);
             }
             const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`;
-            const stepEpoch = pendingCloseStepEpochs.get(closeStepEpochKey(workspace, sessionId, turn)) ?? 0;
             const externalRevision = closeExternalRevision(workspace, sessionId, turn);
             const closeRecord = recordQueues.get(sessionId);
             submitRuntimeEvent(workspace, 'turn/stopping', { turn, generation }, { sessionId, turnId: String(turn) });
@@ -14537,7 +14580,6 @@ export function apply(ctx, config = {}, observers) {
                     !turnCancelled(sessionId, turn) &&
                     generation === sessionGeneration(sessionId) &&
                     !pluginDisposed) {
-                    pendingCloseRetries.delete(baseKey);
                     deliverTurnCloseSteers(payload.agent, stopSignal, prepared.steers);
                     return;
                 }
@@ -14584,24 +14626,10 @@ export function apply(ctx, config = {}, observers) {
                     }
                 });
             }
-            const retry = pendingCloseRetries.get(baseKey);
-            if (retry === undefined || retry.epoch !== stepEpoch) {
-                const count = (retry?.count ?? 0) + 1;
-                if (count <= MAX_PENDING_CLOSE_RETRIES) {
-                    if (pendingCloseRetries.size > 1024) {
-                        const oldest = pendingCloseRetries.keys().next().value;
-                        if (oldest !== undefined)
-                            pendingCloseRetries.delete(oldest);
-                    }
-                    pendingCloseRetries.set(baseKey, { epoch: stepEpoch, count });
-                    deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER]);
-                }
-            }
-            else {
-                // Repeated delivery within one DSH step is transport retry, not a new
-                // model step; keep the single preparation pending until it settles.
-                deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER]);
-            }
+            // Never silently allow a close while its decision is unresolved; the
+            // synthetic step is fenced out of external activity so this pending
+            // steer cannot invalidate the prepared decision it is waiting for.
+            deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER]);
         }
         catch (error) {
             publishListenerError(workspaceFor(services, payload.agent.session), error);
