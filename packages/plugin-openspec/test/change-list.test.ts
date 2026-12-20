@@ -929,7 +929,7 @@ describe('change list route', () => {
     expect(body.counts).toEqual({ active: 1, archived: 1, capabilities: 1 })
   })
 
-  it('attaches the engine review facts to active rows only', async () => {
+  it('attaches the engine review facts to active and archived rows', async () => {
     const cwd = workspace(true)
     writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive work.\n' })
     writeChange(cwd, '2026-10-27-old', { proposal: '# Why\n\nOld work.\n' }, true)
@@ -947,7 +947,7 @@ describe('change list route', () => {
     const harness = routeHarness(new Map([['s1', cwd]]), {
       async summaries(workspace, changes) {
         calls.push({ workspace, changes })
-        return { 'add-auth': review }
+        return { 'add-auth': review, '2026-10-27-old': review }
       },
     })
     const children = spawnQueue()
@@ -976,9 +976,9 @@ describe('change list route', () => {
       reviewAvailable?: boolean
     }
     expect(body.changes[0]?.review).toEqual(review)
-    expect(body.archived[0]).not.toHaveProperty('review')
+    expect(body.archived[0]?.review).toEqual(review)
     expect(body.reviewAvailable).toBe(true)
-    expect(calls).toEqual([{ workspace: cwd, changes: ['add-auth'] }])
+    expect(calls).toEqual([{ workspace: cwd, changes: ['add-auth', '2026-10-27-old'] }])
   })
 
   it('omits the review field on a host without the workflows engine', async () => {
@@ -1000,6 +1000,53 @@ describe('change list route', () => {
     }
     expect(body.changes[0]).not.toHaveProperty('review')
     expect(body).not.toHaveProperty('reviewAvailable')
+  })
+
+  it('attaches review facts to the Archive segment read', async () => {
+    const cwd = workspace(true)
+    const archivedName = '2026-10-27-old'
+    writeChange(cwd, archivedName, { proposal: '# Why\n\nOld work.\n' }, true)
+    const review = {
+      spec: {
+        verdict: 'PASS',
+        current: true,
+        at: '2026-11-18T20:55:00.000Z',
+        findings: 0,
+        reviewer: 'codex',
+      },
+      tasks: { checked: 1, passed: 1, missing: [] },
+    }
+    const calls: string[][] = []
+    const harness = routeHarness(new Map([['s1', cwd]]), {
+      async summaries(_workspace, changes) {
+        calls.push([...changes])
+        return { [archivedName]: review }
+      },
+    })
+    const children = spawnQueue()
+    const pending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&archive=1`, { method: 'GET' }),
+    )
+    answerList(
+      children,
+      listOutput(cwd, [
+        {
+          name: archivedName,
+          completedTasks: 1,
+          totalTasks: 1,
+          status: 'complete',
+          archived: true,
+        },
+      ]),
+      specsOutput(cwd, []),
+    )
+    const body = (await (await pending).json()) as {
+      archived: Array<{ name: string; review?: unknown }>
+      reviewAvailable?: boolean
+    }
+    expect(body.archived[0]?.review).toEqual(review)
+    expect(body.reviewAvailable).toBe(true)
+    expect(calls).toEqual([[archivedName]])
   })
 
   it('keeps the list when the review summary fails', async () => {

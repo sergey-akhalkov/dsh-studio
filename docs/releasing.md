@@ -63,7 +63,7 @@ issue set, and no competing release pull request or unfinished release.
   `pnpm release:prepare --version X.Y.Z`, accepts only the approved release outputs (root/package/
   setup manifests, the lockfile, generated plugin and setup outputs, and the intended notes file),
   rejects unexpected, missing, or deleted outputs, and cleans only its own failed preparation.
-- **Gate and guarded commit.** The Host then runs in order `pnpm build`, `pnpm validate`,
+- **Gate and guarded commit.** The Host then runs in order `pnpm build`, `pnpm verify:changed`,
   `pnpm reviews:check --all`, `pnpm validate:composition`, `pnpm validate:installer`,
   `pnpm dogfood`, `pnpm gen:check`, and the dry-run `pnpm issues:close` against the planned baseline
   tag, whose issue set must match the plan. A failed stage creates no commit. The Host stages only
@@ -122,17 +122,23 @@ issue set, and no competing release pull request or unfinished release.
 ## Procedure
 
 A release covers a batch. Implement every planned change with the scoped checks first; for an
-authorized release, `pnpm validate` on the prepared release tree is the batch gate — its `pnpm check`
-covers the integrated revision, so the procedure adds no standalone full-gate run. Release once at
-the end, never once per change, so no time is spent waiting on a release that the next commit will
-replace. Run the gate with `VITEST_MAX_WORKERS` unset so the configured four-worker pool applies: a
-timing failure goes back to the suite that owns it (rerun the file at the same cap with `--retry=0`),
-not to a lower worker cap.
+authorized release, `pnpm release:prepare` runs `pnpm verify:changed` on the prepared tree:
+repository-wide typecheck, lint, build, `gen:check` and `validate:repo`, plus Vitest only for the
+workspace modules whose code changed since `origin/main`. Version-only manifest and lockfile edits
+are ignored, so bumping the shared version does not rerun unrelated plugin suites. CI runs the same
+affected-module selection on the pushed commit and repeats the repository-wide static checks;
+`validate:composition` and `validate:installer` run only when setup or composition inputs changed.
+Use `pnpm test` or `pnpm check` for the full suite when shared root configuration changed or when
+you explicitly want every module. Release once at the end, never once per change, so no time is
+spent waiting on a release that the next commit will replace. Run tests with `VITEST_MAX_WORKERS`
+unset so the configured four-worker pool applies: a timing failure goes back to the suite that owns
+it (rerun the file at the same cap with `--retry=0`), not to a lower worker cap.
 
-**Validation cannot be skipped for a hotfix or recovery.** No `[skip-validate]`/`[skip-tests]`
-commit markers, conditional `validate` jobs, or manual tag/Release publication. A failed or skipped
-`validate` blocks publication; recovery resumes only a previously validated release SHA. Hotfixes
-follow the same procedure as any release.
+**Affected-module validation cannot be skipped for a hotfix or recovery.** No
+`[skip-validate]`/`[skip-tests]` commit markers, unconditional full-suite reruns, or manual
+tag/Release publication. Every changed module still runs its suite; a failed or skipped validation
+blocks publication; recovery resumes only a previously validated release SHA. Hotfixes follow the
+same procedure as any release.
 
 1. Start from a clean, up-to-date `main`.
 2. Bump every package at once:
@@ -149,13 +155,14 @@ follow the same procedure as any release.
    git add package.json pnpm-lock.yaml packages/*/package.json packages/setup
    ```
 
-4. Build and validate, then confirm no tracked file changed after the prepared index (CI enforces the
-   same two checks). On a Windows machine with a Desktop profile, also dogfood the installer against
-   a copy of that profile:
+4. Build and validate the affected modules (already run by `release:prepare` on the prepared tree),
+   then confirm no tracked file changed after the prepared index (CI enforces the same two checks).
+   Run the composition and installer validators only when setup or composition inputs changed; on a
+   Windows machine with a Desktop profile, dogfood the installer against a copy of that profile when
+   those inputs changed:
 
    ```sh
-   pnpm build
-   pnpm validate
+   pnpm verify:changed
    pnpm validate:composition
    pnpm validate:installer
    pnpm dogfood
@@ -262,7 +269,7 @@ Ponytail release. Refreshing it is a deliberate step before a normal release, ne
    ```
 
    The refresh belongs in the release commit, so a newer upstream prompt ships as a new set version.
-   The release procedure's `pnpm validate` on the prepared tree is the batch gate; `pnpm gen:check`
+   The release procedure's `pnpm verify:changed` on the prepared tree is the batch gate; `pnpm gen:check`
    keeps the setup bundle's vendored copy in step, and the provenance test fails if the assets and
    the lock disagree.
 

@@ -529,9 +529,9 @@ export function strictPortableApprovalError(record) {
     }
     return undefined;
 }
-export function readPortableApproval(workspace, change, taskId) {
+export function readPortableApproval(workspace, change, taskId, changeDirectory = join(workspace, 'openspec', 'changes', change)) {
     try {
-        const raw = JSON.parse(readFileSync(join(workspace, 'openspec', 'changes', change, 'reviews', `${taskId}.json`), 'utf8'));
+        const raw = JSON.parse(readFileSync(join(changeDirectory, 'reviews', `${taskId}.json`), 'utf8'));
         if (!isRecord(raw))
             return undefined;
         return strictPortableApprovalError(raw) === undefined ? raw : undefined;
@@ -703,8 +703,8 @@ export function reviewUnitText(change, unit, options = {}) {
  * declared. The completion coverage and the review row share this one
  * definition, so the row can never disagree with the gate.
  */
-export function portableTaskReview(workspace, change, task, rule, reviewer) {
-    const record = readPortableApproval(workspace, change, task.id);
+export function portableTaskReview(workspace, change, task, rule, reviewer, changeDirectory) {
+    const record = readPortableApproval(workspace, change, task.id, changeDirectory);
     const mismatch = [];
     if (record === undefined)
         mismatch.push('no portable PASS record');

@@ -1,6 +1,6 @@
 {
   "name": "dsh-studio",
-  "version": "7.8.1",
+  "version": "7.9.0",
   "private": true,
   "type": "module",
   "description": "A portable, installable DeepSeek Harness setup: plugin bundles, agent presets, and a static plugin market index",
@@ -23,6 +23,7 @@
     "test:runtime": "node scripts/verify-runtime.ts",
     "test:watch": "vitest",
     "check": "pnpm typecheck && pnpm lint && pnpm build && pnpm test",
+    "verify:changed": "pnpm typecheck && pnpm lint && pnpm build && pnpm gen:check && pnpm validate:repo && node scripts/affected-tests.ts",
     "gen": "node scripts/generate.ts",
     "gen:check": "node scripts/generate.ts --check",
     "dogfood": "node scripts/dogfood.ts",
