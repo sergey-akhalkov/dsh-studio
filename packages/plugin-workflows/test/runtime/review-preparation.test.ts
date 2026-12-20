@@ -18,7 +18,17 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { defaultGit, type GitRunner } from '../../src/host/git.ts'
+import {
+  clearWorktreeDigestCache,
+  defaultGit,
+  type GitRunner,
+  worktreeDigest,
+} from '../../src/host/git.ts'
+import {
+  clearPreparedReviewInputs,
+  invalidatePreparedReviewInputs,
+  prepareReviewInputs,
+} from '../../src/host/review/preparation.ts'
 import {
   SNAPSHOT_FORMAT_VERSION,
   SnapshotCache,
@@ -36,6 +46,15 @@ import {
   snapshotKey,
 } from '../../src/host/review/snapshot-cache.ts'
 import { WorktreeIndex } from '../../src/host/review/worktree-index.ts'
+import {
+  clearReviewSnapshotCache,
+  createReviewSnapshot,
+  discardReviewSnapshot,
+  reviewSnapshotCache,
+  reviewSnapshotCacheStats,
+  SNAPSHOT_CACHE_DIR,
+  type SnapshotFallbackCategory,
+} from '../../src/host/review-snapshot.ts'
 
 const fsReads = vi.hoisted(() => ({ paths: [] as string[] }))
 
@@ -54,6 +73,9 @@ const cleanups: Array<() => Promise<void>> = []
 
 afterEach(async () => {
   fsReads.paths.length = 0
+  clearPreparedReviewInputs()
+  clearReviewSnapshotCache()
+  clearWorktreeDigestCache()
   for (const cleanup of cleanups.splice(0).reverse()) {
     await cleanup().catch(() => undefined)
   }
@@ -670,3 +692,361 @@ describe('SnapshotCache', () => {
     ).rejects.toThrow(SnapshotPathError)
   })
 })
+
+async function reviewPreparationRepository(): Promise<{
+  readonly dir: string
+  readonly changeDir: string
+}> {
+  const dir = await repository()
+  await writeFile(join(dir, '.gitignore'), '.dsh/\n.tmp/\nignored.txt\nbuild/\n')
+  await mkdir(join(dir, 'src'), { recursive: true })
+  await writeFile(join(dir, 'src', 'clean.ts'), 'export const clean = 1\n')
+  await writeFile(join(dir, 'src', 'dirty.ts'), 'export const dirty = 1\n')
+  const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+  await mkdir(join(changeDir, 'assets'), { recursive: true })
+  await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
+  await writeFile(join(changeDir, 'design.md'), '# Design\n')
+  await writeFile(join(changeDir, 'assets', 'diagram.txt'), 'diagram\n')
+  git(dir, ['add', '-A'])
+  git(dir, ['commit', '-qm', 'base'])
+  return { dir, changeDir }
+}
+
+describe('review snapshot cache integration', () => {
+  it('reuses one immutable snapshot across concurrent reviews with independent copies', async () => {
+    const { dir, changeDir } = await reviewPreparationRepository()
+    await writeFile(join(dir, 'src', 'dirty.ts'), 'export const dirty = 2\n')
+    clearReviewSnapshotCache()
+    const signal = new AbortController().signal
+    const [first, second] = await Promise.all([
+      createReviewSnapshot(dir, { dir: changeDir }, 'review-cache-a', defaultGit, signal),
+      createReviewSnapshot(dir, { dir: changeDir }, 'review-cache-b', defaultGit, signal),
+    ])
+    if (first === undefined || second === undefined) {
+      throw new Error('expected both concurrent review snapshots')
+    }
+    expect(first.worktree).not.toBe(second.worktree)
+    expect(await readFile(join(first.changeDir, 'tasks.md'), 'utf8')).toBe('- [x] 1.1 Task\n')
+    expect(await readFile(join(second.changeDir, 'tasks.md'), 'utf8')).toBe('- [x] 1.1 Task\n')
+    expect(await readFile(join(first.worktree, 'src', 'dirty.ts'), 'utf8')).toBe(
+      'export const dirty = 2\n',
+    )
+
+    const stats = reviewSnapshotCacheStats(dir)
+    expect(stats.builds).toBe(1)
+    expect(stats.hits + stats.joins).toBe(1)
+    const cacheSnapshots = join(dir, SNAPSHOT_CACHE_DIR, 'snapshots')
+    expect(await readdir(cacheSnapshots)).toHaveLength(1)
+
+    // Each reviewer owns an independent writable copy; no shared hardlinks.
+    await writeFile(join(first.changeDir, 'tasks.md'), 'reviewer-a edit\n')
+    expect(await readFile(join(second.changeDir, 'tasks.md'), 'utf8')).toBe('- [x] 1.1 Task\n')
+    expect(await readFile(join(changeDir, 'tasks.md'), 'utf8')).toBe('- [x] 1.1 Task\n')
+    expect((await lstat(join(second.changeDir, 'tasks.md'))).nlink).toBe(1)
+    expect((await lstat(join(changeDir, 'tasks.md'))).nlink).toBe(1)
+
+    await discardReviewSnapshot(dir, 'review-cache-a', defaultGit)
+    await discardReviewSnapshot(dir, 'review-cache-b', defaultGit)
+  })
+
+  it('serves cold, warm and restarted review preparations from the cache', async () => {
+    const { dir, changeDir } = await reviewPreparationRepository()
+    const signal = new AbortController().signal
+    const cold = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'review-warm-cold',
+      defaultGit,
+      signal,
+    )
+    if (cold === undefined) throw new Error('expected the cold review snapshot')
+    expect(reviewSnapshotCacheStats(dir)).toMatchObject({ builds: 1, hits: 0, joins: 0 })
+
+    const warm = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'review-warm-hot',
+      defaultGit,
+      signal,
+    )
+    if (warm === undefined) throw new Error('expected the warm review snapshot')
+    expect(reviewSnapshotCacheStats(dir)).toMatchObject({ builds: 1, hits: 1, joins: 0 })
+    expect(await readFile(join(warm.changeDir, 'design.md'), 'utf8')).toBe('# Design\n')
+
+    // A process restart drops only the in-memory registry; the on-disk manifest
+    // is verified and reused without rebuilding the base snapshot.
+    clearReviewSnapshotCache(dir)
+    const restarted = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'review-warm-restart',
+      defaultGit,
+      signal,
+    )
+    if (restarted === undefined) throw new Error('expected the restarted review snapshot')
+    expect(reviewSnapshotCacheStats(dir)).toMatchObject({ builds: 0, hits: 1, joins: 0 })
+    expect(await readFile(join(restarted.changeDir, 'assets', 'diagram.txt'), 'utf8')).toBe(
+      'diagram\n',
+    )
+    for (const key of ['review-warm-cold', 'review-warm-hot', 'review-warm-restart']) {
+      await discardReviewSnapshot(dir, key, defaultGit)
+    }
+  })
+
+  it('rejects a tampered cache entry and rebuilds it from live inputs', async () => {
+    const { dir, changeDir } = await reviewPreparationRepository()
+    const signal = new AbortController().signal
+    const first = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'review-tamper-a',
+      defaultGit,
+      signal,
+    )
+    if (first === undefined) throw new Error('expected the first review snapshot')
+    const snapshotsDir = join(dir, SNAPSHOT_CACHE_DIR, 'snapshots')
+    const cachedKeys = await readdir(snapshotsDir)
+    expect(cachedKeys).toHaveLength(1)
+    const cachedTasks = join(snapshotsDir, cachedKeys[0] as string, 'tasks.md')
+    await writeFile(cachedTasks, 'tampered content\n')
+    await expect(
+      reviewSnapshotCache(dir).verifyManifest(join(snapshotsDir, cachedKeys[0] as string)),
+    ).rejects.toThrow()
+
+    const categories: SnapshotFallbackCategory[] = []
+    const rejected = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'review-tamper-b',
+      defaultGit,
+      signal,
+      undefined,
+      (category) => {
+        categories.push(category)
+      },
+    )
+    expect(rejected).toBeUndefined()
+    expect(categories).toEqual(['artifact-copy'])
+    expect(existsSync(join(dir, '.dsh', 'workflows', 'snapshots', 'review-tamper-b'))).toBe(false)
+
+    // The tampered entry was evicted, so a later preparation rebuilds cleanly.
+    const recovered = await createReviewSnapshot(
+      dir,
+      { dir: changeDir },
+      'review-tamper-c',
+      defaultGit,
+      signal,
+    )
+    if (recovered === undefined) throw new Error('expected the recovered review snapshot')
+    expect(await readFile(join(recovered.changeDir, 'tasks.md'), 'utf8')).toBe('- [x] 1.1 Task\n')
+    expect(await readFile(cachedTasks, 'utf8')).toBe('- [x] 1.1 Task\n')
+    expect(reviewSnapshotCacheStats(dir).builds).toBe(2)
+    expect(reviewSnapshotCacheStats(dir).evictions).toBe(1)
+    await discardReviewSnapshot(dir, 'review-tamper-a', defaultGit)
+    await discardReviewSnapshot(dir, 'review-tamper-c', defaultGit)
+  })
+})
+
+describe('WorktreeIndex review preparation helper', () => {
+  it('rehashes only invalidated inputs when edits preserve size and mtime', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n.tmp/\nignored.txt\nbuild/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await writeFile(join(dir, 'src', 'clean.ts'), 'export const clean = 1\n')
+    await writeFile(join(dir, 'src', 'dirty.ts'), 'base\n')
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+    const dirtyPath = join(dir, 'src', 'dirty.ts')
+    const untrackedPath = join(dir, 'src', 'untracked.txt')
+    const fixedTime = new Date(2020, 0, 1, 0, 0, 0, 0)
+    await writeFile(dirtyPath, 'aaaa')
+    await writeFile(untrackedPath, 'bbbb')
+    await utimes(dirtyPath, fixedTime, fixedTime)
+    await utimes(untrackedPath, fixedTime, fixedTime)
+    const dirtyBeforeStat = await stat(dirtyPath)
+    const untrackedBeforeStat = await stat(untrackedPath)
+
+    clearPreparedReviewInputs()
+    fsReads.paths.length = 0
+    const cold = await prepareReviewInputs(dir, defaultGit)
+    expect(cold.completeness).toBe(true)
+    expect(cold.changedPaths).toEqual(['src/dirty.ts', 'src/untracked.txt'])
+    expect(cold.index.contentDigests.get('src/dirty.ts')?.sha256).toBe(sha256('aaaa'))
+    expect(cold.index.contentDigests.get('src/untracked.txt')?.sha256).toBe(sha256('bbbb'))
+    expect(fsReads.paths.some((path) => path.endsWith('dirty.ts'))).toBe(true)
+    expect(fsReads.paths.some((path) => path.endsWith('untracked.txt'))).toBe(true)
+    expect(fsReads.paths.some((path) => path.endsWith('clean.ts'))).toBe(false)
+
+    fsReads.paths.length = 0
+    const warm = await prepareReviewInputs(dir, defaultGit)
+    expect(warm.verifiedInputsDigest).toBe(cold.verifiedInputsDigest)
+    expect(fsReads.paths).toEqual([])
+
+    // Same-size edit with restored mtime: only the invalidated entry rehashes.
+    await writeFile(dirtyPath, 'cccc')
+    await utimes(dirtyPath, fixedTime, fixedTime)
+    const dirtyAfterStat = await stat(dirtyPath)
+    expect(dirtyAfterStat.size).toBe(dirtyBeforeStat.size)
+    expect(dirtyAfterStat.mtimeMs).toBe(dirtyBeforeStat.mtimeMs)
+    invalidatePreparedReviewInputs(dir, ['src/dirty.ts'])
+    fsReads.paths.length = 0
+    const partial = await prepareReviewInputs(dir, defaultGit)
+    expect(partial.index.contentDigests.get('src/dirty.ts')?.sha256).toBe(sha256('cccc'))
+    expect(partial.index.contentDigests.get('src/untracked.txt')?.sha256).toBe(sha256('bbbb'))
+    expect(partial.verifiedInputsDigest).not.toBe(warm.verifiedInputsDigest)
+    expect(fsReads.paths.some((path) => path.endsWith('dirty.ts'))).toBe(true)
+    expect(fsReads.paths.some((path) => path.endsWith('untracked.txt'))).toBe(false)
+    expect(fsReads.paths.some((path) => path.endsWith('clean.ts'))).toBe(false)
+
+    await writeFile(untrackedPath, 'dddd')
+    await utimes(untrackedPath, fixedTime, fixedTime)
+    const untrackedAfterStat = await stat(untrackedPath)
+    expect(untrackedAfterStat.size).toBe(untrackedBeforeStat.size)
+    expect(untrackedAfterStat.mtimeMs).toBe(untrackedBeforeStat.mtimeMs)
+    invalidatePreparedReviewInputs(dir, ['src/untracked.txt'])
+    fsReads.paths.length = 0
+    const updated = await prepareReviewInputs(dir, defaultGit)
+    expect(updated.index.contentDigests.get('src/untracked.txt')?.sha256).toBe(sha256('dddd'))
+    expect(fsReads.paths.some((path) => path.endsWith('untracked.txt'))).toBe(true)
+    expect(fsReads.paths.some((path) => path.endsWith('dirty.ts'))).toBe(false)
+    expect(fsReads.paths.some((path) => path.endsWith('clean.ts'))).toBe(false)
+
+    // Background full reconciliation rehashes dirty/untracked entries again.
+    await writeFile(untrackedPath, 'eeee')
+    await utimes(untrackedPath, fixedTime, fixedTime)
+    fsReads.paths.length = 0
+    const reconciled = await prepareReviewInputs(dir, defaultGit, { full: true })
+    expect(reconciled.index.contentDigests.get('src/untracked.txt')?.sha256).toBe(sha256('eeee'))
+    expect(fsReads.paths.some((path) => path.endsWith('dirty.ts'))).toBe(true)
+    expect(fsReads.paths.some((path) => path.endsWith('untracked.txt'))).toBe(true)
+    expect(fsReads.paths.some((path) => path.endsWith('clean.ts'))).toBe(false)
+  })
+
+  it('keeps canonical worktreeDigest compatibility across mixed review inputs', async () => {
+    const dir = await repository()
+    git(dir, ['config', 'core.symlinks', 'true'])
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n.tmp/\nignored.txt\nbuild/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await writeFile(join(dir, 'src', 'clean.ts'), 'export const clean = 1\n')
+    await writeFile(join(dir, 'src', 'dirty.ts'), 'export const dirty = 1\n')
+    await writeFile(join(dir, 'src', 'gone.ts'), 'export const gone = 1\n')
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+    const head = git(dir, ['rev-parse', 'HEAD']).trim()
+
+    await writeFile(join(dir, 'src', 'dirty.ts'), 'export const dirty = 2\n')
+    await writeFile(join(dir, 'src', 'staged.ts'), 'export const staged = 1\n')
+    git(dir, ['add', 'src/staged.ts'])
+    await writeFile(join(dir, 'src', 'staged.ts'), 'export const staged = 2\n')
+    await rm(join(dir, 'src', 'gone.ts'))
+    git(dir, ['mv', 'src/clean.ts', 'src/renamed.ts'])
+    await writeFile(join(dir, 'src', 'new.txt'), 'untracked in src\n')
+    await writeFile(join(dir, 'notes.txt'), 'untracked at root\n')
+    await writeFile(join(dir, 'ignored.txt'), 'ignored\n')
+    await mkdir(join(dir, 'build'), { recursive: true })
+    await writeFile(join(dir, 'build', 'out.txt'), 'ignored build output\n')
+    await mkdir(join(dir, '.dsh', 'workflows'), { recursive: true })
+    await writeFile(join(dir, '.dsh', 'workflows', 'state.txt'), 'engine state\n')
+    await mkdir(join(dir, '.tmp'), { recursive: true })
+    await writeFile(join(dir, '.tmp', 'scratch.txt'), 'scratch\n')
+    await symlink('dirty.ts', join(dir, 'src', 'link.txt'), 'file')
+
+    const oracle = await legacyWorktreeDigest(dir, dir)
+    expect(await worktreeDigest(dir, defaultGit)).toBe(oracle)
+    clearPreparedReviewInputs()
+    const prepared = await prepareReviewInputs(dir, defaultGit)
+    expect(prepared.completeness).toBe(true)
+    expect(prepared.headOid).toBe(head)
+    expect(prepared.changedPaths).toEqual([
+      'notes.txt',
+      'src/clean.ts',
+      'src/dirty.ts',
+      'src/gone.ts',
+      'src/link.txt',
+      'src/new.txt',
+      'src/renamed.ts',
+      'src/staged.ts',
+    ])
+    expect(prepared.snapshotKeyInputs.verifiedInputsDigest).toBe(prepared.verifiedInputsDigest)
+    expect(prepared.verifiedInputsDigest).toBe(prepared.index.canonicalDigest())
+
+    // A same-size/mtime-preserving edit invalidates both the index and the
+    // canonical digest cache, keeping both views on the new verified content.
+    const untracked = join(dir, 'src', 'new.txt')
+    const fixedTime = new Date(2020, 0, 1, 0, 0, 0, 0)
+    await utimes(untracked, fixedTime, fixedTime)
+    const beforeStat = await stat(untracked)
+    const editedContent = 'ONLY 17 BYTES!!!\n'
+    expect(Buffer.byteLength(editedContent)).toBe(beforeStat.size)
+    await writeFile(untracked, editedContent)
+    expect((await stat(untracked)).size).toBe(beforeStat.size)
+    await utimes(untracked, fixedTime, fixedTime)
+    expect((await stat(untracked)).mtimeMs).toBe(beforeStat.mtimeMs)
+    invalidatePreparedReviewInputs(dir, ['src/new.txt'])
+    const edited = await prepareReviewInputs(dir, defaultGit)
+    expect(edited.verifiedInputsDigest).not.toBe(prepared.verifiedInputsDigest)
+    expect(edited.index.untrackedEntries.get('src/new.txt')?.sha256).toBe(sha256(editedContent))
+    const editedCanonical = await worktreeDigest(dir, defaultGit)
+    expect(editedCanonical).not.toBe(oracle)
+    expect(editedCanonical).toBe(await legacyWorktreeDigest(dir, dir))
+
+    // Ignored and harness inputs never alter the canonical digest or index view.
+    await writeFile(join(dir, 'ignored.txt'), 'ignored changed\n')
+    await writeFile(join(dir, '.dsh', 'workflows', 'state.txt'), 'engine state changed\n')
+    invalidatePreparedReviewInputs(dir, ['.dsh/workflows/state.txt'])
+    const unchanged = await prepareReviewInputs(dir, defaultGit)
+    expect(unchanged.verifiedInputsDigest).toBe(edited.verifiedInputsDigest)
+    expect(unchanged.changedPaths).not.toContain('.dsh/workflows/state.txt')
+    expect(await worktreeDigest(dir, defaultGit)).toBe(editedCanonical)
+  })
+})
+
+function ignoredForDigest(path: string): boolean {
+  return path
+    .split('/')
+    .some((segment) => ['.dsh', '.tmp', '.tmp-workspace'].includes(segment.toLowerCase()))
+}
+
+/** The pre-cache canonical worktree algorithm, used as the compatibility oracle. */
+async function legacyWorktreeDigest(cwd: string, root: string): Promise<string | undefined> {
+  const status = await defaultGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], cwd)
+  const tokens = status.toString('utf8').split('\0')
+  const entries: Array<{ code: string; path: string }> = []
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index] ?? ''
+    if (token.length < 4) continue
+    const code = token.slice(0, 2)
+    entries.push({ code, path: token.slice(3) })
+    if (code.startsWith('R') || code.startsWith('C')) index += 1
+  }
+  const visible = entries
+    .filter((entry) => !ignoredForDigest(entry.path))
+    .sort((left, right) => left.path.localeCompare(right.path))
+  const parts: Array<string | Buffer> = ['worktree-v1']
+  for (const entry of visible) {
+    parts.push(`${entry.code} ${entry.path}`)
+    if (entry.code === '??') {
+      try {
+        parts.push(await readFile(join(root, entry.path)))
+      } catch {
+        parts.push('[unreadable]')
+      }
+    }
+  }
+  try {
+    parts.push(await defaultGit(['rev-parse', 'HEAD'], cwd))
+  } catch {
+    // Unborn HEAD has no committed tree.
+  }
+  try {
+    parts.push(await defaultGit(['diff', '--binary', 'HEAD'], cwd))
+  } catch {
+    return undefined
+  }
+  const hash = createHash('sha256')
+  for (const part of parts) {
+    hash.update(part)
+    hash.update('\0')
+  }
+  return hash.digest('hex')
+}

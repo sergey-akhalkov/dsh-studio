@@ -3,7 +3,6 @@ import { type Dirent, existsSync, type Stats } from 'node:fs'
 import {
   appendFile,
   chmod,
-  cp,
   lstat,
   mkdir,
   mkdtemp,
@@ -19,6 +18,22 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { specDigest } from './evidence.js'
 import { GitError, type GitRunner, repositoryRoot, repositoryRootStrict } from './git.js'
+import {
+  SNAPSHOT_FORMAT_VERSION,
+  SnapshotCache,
+  type SnapshotCacheStats,
+  SnapshotIntegrityError,
+  SnapshotStaleError,
+  snapshotKey as snapshotCacheKey,
+} from './review/snapshot-cache.js'
+
+export {
+  clearPreparedReviewInputs,
+  invalidatePreparedReviewInputs,
+  type PreparedReviewInputs,
+  prepareReviewInputs,
+  worktreeIndexFor,
+} from './review/preparation.js'
 
 /**
  * The frozen task-review snapshot: a disposable worktree built from the exact
@@ -1215,59 +1230,162 @@ async function collectChangeCopyManifest(
   return entries
 }
 
-async function copyChangeManifest(
-  sourceRoot: string,
-  targetRoot: string,
-  manifest: readonly ChangeCopyEntry[],
+export const SNAPSHOT_CACHE_DIR = '.dsh/workflows/snapshot-cache'
+
+const reviewSnapshotCaches = new Map<string, SnapshotCache>()
+
+/** One content-addressed immutable cache per workspace, shared by concurrent reviews. */
+export function reviewSnapshotCache(cwd: string): SnapshotCache {
+  const cacheDir = resolve(cwd, SNAPSHOT_CACHE_DIR)
+  let cache = reviewSnapshotCaches.get(cacheDir)
+  if (cache === undefined) {
+    cache = new SnapshotCache(cacheDir)
+    reviewSnapshotCaches.set(cacheDir, cache)
+  }
+  return cache
+}
+
+/** Build/hit/join counters for the workspace immutable snapshot cache. */
+export function reviewSnapshotCacheStats(cwd: string): SnapshotCacheStats {
+  return reviewSnapshotCache(cwd).stats
+}
+
+/** Drop the in-process cache registry without touching on-disk snapshots. */
+export function clearReviewSnapshotCache(cwd?: string): void {
+  if (cwd === undefined) {
+    reviewSnapshotCaches.clear()
+    return
+  }
+  reviewSnapshotCaches.delete(resolve(cwd, SNAPSHOT_CACHE_DIR))
+}
+
+interface FrozenChangeMaterialization {
+  readonly totals: CopyTotals
+  readonly changeDigest: string
+  readonly cacheKey: string
+}
+
+/**
+ * Materialize the change artifacts through the immutable content-addressed
+ * cache into a private staging directory. A cold build verifies the live
+ * artifacts before publishing; every consumer rechecks the captured digest
+ * before copying, and tampered cache entries are evicted instead of served.
+ */
+async function materializeFrozenChange(
+  cwd: string,
+  changeDir: string,
+  relChange: string,
+  tree: string,
+  headOid: string,
   signal: AbortSignal,
-): Promise<CopyTotals> {
-  const totals: CopyTotals = { filesCopied: 0, directoriesCreated: 0, bytesCopied: 0 }
-  let cursor = 0
-  let failure: unknown
-  const worker = async (): Promise<void> => {
-    for (;;) {
-      if (failure !== undefined) return
-      let entry: ChangeCopyEntry | undefined
-      try {
-        throwIfAborted(signal)
-        const index = cursor
-        cursor += 1
-        entry = manifest[index]
-        if (entry === undefined) return
-        const source = containedCopyPath(sourceRoot, entry.path)
-        const destination = containedCopyPath(targetRoot, entry.path)
-        if (entry.kind === 'directory') {
-          await mkdir(destination, { recursive: true })
-          totals.directoriesCreated += 1
-          continue
-        }
-        await mkdir(dirname(destination), { recursive: true })
-        await cp(source, destination, { force: true })
-        await chmod(destination, entry.mode)
-        totals.filesCopied += 1
-        totals.bytesCopied += entry.size
-        throwIfAborted(signal)
-      } catch (error) {
-        if (failure === undefined) failure = error
-        return
+  staging: string,
+): Promise<FrozenChangeMaterialization> {
+  const cache = reviewSnapshotCache(cwd)
+  // Identity is realpath-based so linked checkout paths share one cache key.
+  const identity = await realpath(resolve(cwd)).catch(() => resolve(cwd))
+  let lastStale: SnapshotStaleError | undefined
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    throwIfAborted(signal)
+    if (attempt > 0) {
+      await rm(staging, { recursive: true, force: true }).catch(() => undefined)
+      await mkdir(staging, { recursive: true })
+    }
+    const changeDigest = await specDigest(changeDir)
+    const entries = await collectChangeCopyManifest(changeDir, signal)
+    const keyInput = {
+      repositoryIdentity: identity,
+      worktreeIdentity: identity,
+      reviewScope: `change:${relChange}`,
+      headOid,
+      verifiedInputsDigest: tree,
+      changeDigest,
+      snapshotFormatVersion: SNAPSHOT_FORMAT_VERSION,
+    }
+    const key = snapshotCacheKey(keyInput)
+    try {
+      const snapshot = await cache.create({
+        ...keyInput,
+        generation: attempt,
+        signal,
+        sources: [
+          {
+            files: entries
+              .filter((entry) => entry.kind === 'file')
+              .map((entry) => ({
+                source: containedCopyPath(resolve(changeDir), entry.path),
+                path: entry.path,
+              })),
+          },
+        ],
+        verify: async (_captured, verifySignal) => {
+          if (verifySignal.aborted) return false
+          try {
+            return (await specDigest(changeDir)) === changeDigest
+          } catch {
+            return false
+          }
+        },
+      })
+      // A hit or joined build did not run this consumer's verifier: prove the
+      // live artifacts still match this consumer's captured digest.
+      if ((await specDigest(changeDir)) !== changeDigest) {
+        throw new SnapshotStaleError(key, {
+          generation: attempt,
+          headOid,
+          verifiedInputsDigest: tree,
+        })
       }
+      throwIfAborted(signal)
+      await cache.materializeWritable(snapshot, staging)
+      throwIfAborted(signal)
+      const expectedFiles = new Map(
+        entries.filter((entry) => entry.kind === 'file').map((entry) => [entry.path, entry]),
+      )
+      if (
+        snapshot.manifest.files.length !== expectedFiles.size ||
+        snapshot.manifest.files.some((file) => !expectedFiles.has(file.path))
+      ) {
+        throw new SnapshotIntegrityError(
+          'the cached change snapshot does not match the captured input paths',
+        )
+      }
+      let bytesCopied = 0
+      for (const file of snapshot.manifest.files) {
+        const captured = expectedFiles.get(file.path)
+        await chmod(containedCopyPath(staging, file.path), captured?.mode ?? 0o644)
+        bytesCopied += captured?.size ?? file.size
+      }
+      for (const entry of entries) {
+        if (entry.kind !== 'directory') continue
+        const target = containedCopyPath(staging, entry.path)
+        await mkdir(target, { recursive: true })
+        if (process.platform !== 'win32') await chmod(target, entry.mode)
+      }
+      return {
+        totals: {
+          filesCopied: snapshot.manifest.files.length,
+          directoriesCreated: entries.filter((entry) => entry.kind === 'directory').length,
+          bytesCopied,
+        },
+        changeDigest,
+        cacheKey: key,
+      }
+    } catch (error) {
+      if (signal.aborted) throw signal.reason ?? error
+      if (error instanceof SnapshotIntegrityError) {
+        // Never serve a tampered cache entry: evict it so the next preparation
+        // rebuilds from verified live inputs.
+        await cache.evict(key).catch(() => undefined)
+        throw error
+      }
+      if (error instanceof SnapshotStaleError && attempt === 0) {
+        lastStale = error
+        continue
+      }
+      throw error
     }
   }
-  const workers = Array.from(
-    { length: Math.min(SNAPSHOT_COPY_CONCURRENCY, Math.max(1, manifest.length)) },
-    () => worker(),
-  )
-  await Promise.all(workers)
-  if (failure !== undefined) throw failure
-  if (process.platform !== 'win32') {
-    const directories = manifest
-      .filter((entry) => entry.kind === 'directory')
-      .sort((left, right) => right.path.split('/').length - left.path.split('/').length)
-    for (const entry of directories) {
-      await chmod(containedCopyPath(targetRoot, entry.path), entry.mode)
-    }
-  }
-  return totals
+  throw lastStale ?? new Error('the frozen change artifacts could not be captured')
 }
 
 function recordSnapshotCopy(totals: CopyTotals, durationMs: number): void {
@@ -1426,20 +1544,34 @@ export async function createReviewSnapshot(
       const frozenChange = resolve(worktree, relChange)
       await mkdir(dirname(frozenChange), { recursive: true })
       const copyStarted = Date.now()
-      const manifest = await collectChangeCopyManifest(change.dir, signal)
       // Copy into a staging sibling and publish with one atomic rename.
       const staging = await mkdtemp(join(dirname(frozenChange), '.dsh-copy-'))
+      let artifact: FrozenChangeMaterialization
       try {
-        const copied = await copyChangeManifest(resolve(change.dir), staging, manifest, signal)
+        artifact = await materializeFrozenChange(
+          cwd,
+          change.dir,
+          relChange,
+          tree,
+          parent ?? 'unborn',
+          signal,
+          staging,
+        )
         throwIfAborted(signal)
         await rename(staging, frozenChange)
-        recordSnapshotCopy(copied, Date.now() - copyStarted)
+        recordSnapshotCopy(artifact.totals, Date.now() - copyStarted)
       } finally {
         await rm(staging, { recursive: true, force: true }).catch(() => undefined)
       }
       if (afterCopy !== undefined) await afterCopy()
       stage = 'digest'
       const frozenSpec = await specDigest(frozenChange)
+      if (frozenSpec !== artifact.changeDigest) {
+        await reviewSnapshotCache(cwd)
+          .evict(artifact.cacheKey)
+          .catch(() => undefined)
+        throw new Error('the frozen change artifacts do not match the captured digest')
+      }
       throwIfAborted(signal)
       return {
         tree,

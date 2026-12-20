@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream, type Dirent, type Stats } from 'node:fs'
 import {
   chmod,
-  copyFile,
+  cp,
   lstat,
   mkdir,
   mkdtemp,
@@ -687,7 +687,9 @@ export async function materializeWritable(
     } catch (error) {
       if (!isMissingPathError(error)) throw error
     }
-    await copyFile(source, target)
+    // Copy bytes into an independent inode (COW/reflink-safe on filesystems
+    // that support it); never share a writable hardlink with the cache.
+    await cp(source, target, { force: true })
     await chmod(target, gitModeToFsMode(file.mode))
   }
 }
