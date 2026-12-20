@@ -43,6 +43,7 @@ const REQUIRED_RUNTIME_MODULES = [
   'execution-metrics.ts',
   'run-acceleration.ts',
   'verified-history.ts',
+  'integration-worker.ts',
 ] as const
 
 interface ModuleReference {

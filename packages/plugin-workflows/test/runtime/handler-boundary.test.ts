@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest'
 const HANDLERS_DIR = resolve(fileURLToPath(new URL('../../src/host/handlers', import.meta.url)))
 const HOST_INDEX = resolve(fileURLToPath(new URL('../../src/host/index.ts', import.meta.url)))
 
-const REQUIRED_HANDLER_MODULES = ['close-state.ts', 'tool-result.ts'] as const
+const REQUIRED_HANDLER_MODULES = ['close-state.ts', 'tool-result.ts', 'worker-payload.ts'] as const
 const ALLOWED_PURE_BUILTINS = new Set([
   'node:buffer',
   'node:crypto',
@@ -136,7 +136,7 @@ describe('host handler import boundary', () => {
 
   it('wires the extracted handler modules into the live host index', () => {
     const source = readFileSync(HOST_INDEX, 'utf8')
-    for (const moduleName of ['close-state.js', 'tool-result.js']) {
+    for (const moduleName of ['close-state.js', 'tool-result.js', 'worker-payload.js']) {
       expect(source).toContain(`'./handlers/${moduleName}'`)
     }
   })

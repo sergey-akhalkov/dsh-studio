@@ -83,7 +83,6 @@ import {
 import { evaluateEvent, type ObservedEvent } from './evaluate.js'
 import {
   commandMatches,
-  currentSpecDigest,
   ignoredWrite,
   lastCodeWriteAt,
   readWorkspaceFile,
@@ -129,13 +128,7 @@ import {
   runReplaceable,
   workspaceRelativePath,
 } from './gates.js'
-import {
-  defaultGit,
-  implementationFingerprint,
-  resolveCommit,
-  unmergedPaths,
-  worktreeDigest,
-} from './git.js'
+import { defaultGit, implementationFingerprint, resolveCommit, unmergedPaths } from './git.js'
 import {
   type PreparedClose,
   preparedCloseSteers,
@@ -147,6 +140,7 @@ import {
   boundedWorkerReceiptText,
   toolResultByteLength,
 } from './handlers/tool-result.js'
+import { evidenceContextPayload } from './handlers/worker-payload.js'
 import { WorkflowHealth } from './health.js'
 import { HostAuth } from './host-auth.js'
 import { advanceIntake } from './intake.js'
@@ -313,13 +307,11 @@ import {
   invalidatePreparedReviewInputs,
   mergeReviewThread,
   readReviewThreadSequenceStrict,
-  reviewedInputs,
   reviewInputTree,
   SNAPSHOT_DIR,
   type SnapshotFallbackCategory,
   scopedReviewTree,
   signatureHash,
-  specInputs,
 } from './review-snapshot.js'
 import {
   createSettledReviewCache,
@@ -395,6 +387,7 @@ import {
   readOwnerIntakeStateReadOnly,
   readOwnerIntakeStateReadOnlySync,
 } from './runtime/integration-owner-intake.js'
+import { HostHeavyTasks } from './runtime/integration-worker.js'
 import {
   type OwnerIntakeGateDecision,
   UNSUPPORTED_OWNER_TEXT_MESSAGE,
@@ -1400,6 +1393,103 @@ function settledWholeScopeSuppression(
  * worktree, the artifact digest alone for a spec unit. The record is read
  * before the digest is computed, so an unreviewed unit pays no git work.
  */
+const hostHeavyTasksByWorkspace = new Map<string, HostHeavyTasks>()
+let unownedHeavyTasks: HostHeavyTasks | undefined
+
+function heavyTasksForWorkspace(workspace: string): HostHeavyTasks {
+  const registered = hostHeavyTasksByWorkspace.get(workspaceStoreKey(workspace))
+  if (registered !== undefined) return registered
+  unownedHeavyTasks ??= new HostHeavyTasks()
+  return unownedHeavyTasks
+}
+
+/**
+ * Pure worktree digest off the main thread. A warm worker entry re-verifies
+ * every cached file and directory listing, so no host-side invalidation is needed.
+ */
+async function workerWorktreeDigestFor(
+  heavy: HostHeavyTasks,
+  workspace: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  return (
+    await heavy.run(
+      'review/worktree-digest',
+      { worktree: workspace },
+      { workspace, ...(signal === undefined ? {} : { signal }) },
+    )
+  ).digest
+}
+
+/** Reviewed or change-artifact input signature computed in a worker. */
+async function workerReviewSignatureFor(
+  heavy: HostHeavyTasks,
+  workspace: string,
+  kind: 'spec' | 'reviewed',
+  changeDir: string,
+  signal?: AbortSignal,
+): Promise<InputSignature> {
+  const result = await heavy.run(
+    'review/input-signature',
+    { kind, changeDir, ...(kind === 'reviewed' ? { cwd: workspace } : {}) },
+    { workspace, ...(signal === undefined ? {} : { signal }) },
+  )
+  return { root: result.root, entries: new Map(result.entries) }
+}
+
+/** Change artifact digest with the same containment guard as currentSpecDigest. */
+async function workerSpecDigestFor(
+  heavy: HostHeavyTasks,
+  workspace: string,
+  change: string,
+): Promise<string | undefined> {
+  if (!CHANGE_NAME.test(change)) return undefined
+  try {
+    const root = await realpath(workspace)
+    const changeDir = await realpath(join(root, 'openspec', 'changes', change))
+    if (!isInside(root, changeDir)) return undefined
+    return (await heavy.run('evidence/spec-digest', { changeDir }, { workspace })).digest
+  } catch {
+    return undefined
+  }
+}
+
+/** Evidence verification in a worker; custom Git runners and uncloneable contexts stay local. */
+async function workerVerifyEvidenceFor(
+  heavy: HostHeavyTasks,
+  evidence: Parameters<typeof verifyEvidence>[0],
+  context: Parameters<typeof verifyEvidence>[1],
+  item?: string,
+): Promise<Awaited<ReturnType<typeof verifyEvidence>>> {
+  if (context.runGit !== undefined && context.runGit !== defaultGit) {
+    return verifyEvidence(evidence, context, item)
+  }
+  const serialized = evidenceContextPayload(context)
+  if (serialized === undefined) return verifyEvidence(evidence, context, item)
+  return (await heavy.run(
+    'evidence/verify',
+    {
+      evidence,
+      context: serialized,
+      ...(item === undefined ? {} : { item }),
+    },
+    { workspace: context.workspace },
+  )) as Awaited<ReturnType<typeof verifyEvidence>>
+}
+
+/** Worker-backed change digest for module-level helpers outside one plugin closure. */
+function workerSpecDigest(workspace: string, change: string): Promise<string | undefined> {
+  return workerSpecDigestFor(heavyTasksForWorkspace(workspace), workspace, change)
+}
+
+/** Worker-backed worktree digest for module-level helpers outside one plugin closure. */
+function workerWorktreeDigest(
+  workspace: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  return workerWorktreeDigestFor(heavyTasksForWorkspace(workspace), workspace, signal)
+}
+
 async function settledWholeScopeOf(
   workspace: string,
   definition: Definition,
@@ -1411,7 +1501,7 @@ async function settledWholeScopeOf(
   const bindsWorktree =
     step.evidence?.kind === 'record' && step.evidence.digest === 'current-worktree'
   const digests = async (): Promise<readonly string[]> => {
-    const specDigest = await currentSpecDigest(workspace, change)
+    const specDigest = await workerSpecDigest(workspace, change)
     if (specDigest === undefined) return []
     if (!bindsWorktree) return [specDigest]
     const tree = await reviewInputTree(
@@ -1490,7 +1580,7 @@ async function currentWholeScopeDigest(
   change: string,
   timeoutMs: number,
 ): Promise<string | undefined> {
-  const specDigest = await currentSpecDigest(workspace, change)
+  const specDigest = await workerSpecDigest(workspace, change)
   if (specDigest === undefined) return undefined
   const bindsWorktree =
     step.evidence?.kind === 'record' && step.evidence.digest === 'current-worktree'
@@ -1531,7 +1621,7 @@ function taskUnitSettlementOf(
     const cached = inputsByChange.get(change)
     if (cached !== undefined) return cached
     const pending = (async () => {
-      const specDigest = await currentSpecDigest(workspace, change).catch(() => undefined)
+      const specDigest = await workerSpecDigest(workspace, change).catch(() => undefined)
       if (specDigest === undefined) return undefined
       const plan = await readTasksPlan(workspace, change).catch(() => undefined)
       if (plan === undefined) return undefined
@@ -1618,7 +1708,7 @@ function taskUnitSettlementOf(
         defaultGit,
         signal,
       ).catch(() => undefined)
-      const live = await worktreeDigest(workspace, defaultGit, signal).catch(() => undefined)
+      const live = await workerWorktreeDigest(workspace, signal).catch(() => undefined)
       const digests = reviewUnitDigests({
         step,
         ...(section === undefined ? {} : { section }),
@@ -1927,6 +2017,8 @@ export interface WorkflowsObservers {
   readonly reviewSettled?: (status: ReviewSettlementStatus) => void
   /** Called once with each handler's own-work span; an isolated metrics sink. */
   readonly handlerSpan?: (span: HandlerSpan) => void
+  /** Test-only override for the compiled heavy worker entry; production uses the sibling file. */
+  readonly workerEntry?: URL | string
 }
 
 /** The host's live mutation receipts: latest by scoped request identity and a receipt feed. */
@@ -2183,6 +2275,28 @@ export function apply(
   if (handlerSpanObserver !== undefined) {
     handlerLatency.subscribe((span) => handlerSpanObserver({ ...span }))
   }
+  const heavyTasks = new HostHeavyTasks(
+    observers?.workerEntry === undefined ? {} : { workerEntry: observers.workerEntry },
+  )
+  const workerWorktreeDigest = (
+    workspace: string,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> => workerWorktreeDigestFor(heavyTasks, workspace, signal)
+  const workerReviewSignature = (
+    workspace: string,
+    kind: 'spec' | 'reviewed',
+    changeDir: string,
+    signal?: AbortSignal,
+  ): Promise<InputSignature> =>
+    workerReviewSignatureFor(heavyTasks, workspace, kind, changeDir, signal)
+  const workerSpecDigest = (workspace: string, change: string): Promise<string | undefined> =>
+    workerSpecDigestFor(heavyTasks, workspace, change)
+  const workerVerifyEvidence = (
+    evidence: Parameters<typeof verifyEvidence>[0],
+    context: Parameters<typeof verifyEvidence>[1],
+    item?: string,
+  ): ReturnType<typeof verifyEvidence> =>
+    workerVerifyEvidenceFor(heavyTasks, evidence, context, item)
   const mutationQueue = new WorkflowMutationQueue()
   interface MutationIdentity {
     readonly scope: WorkflowsMutationScope
@@ -3698,7 +3812,7 @@ export function apply(
     }
     const contract = passContractOf(reviewStep.evidence ?? { kind: 'declaration' })
     if (contract === undefined) return true
-    const check = await verifyEvidence(contract, {
+    const check = await workerVerifyEvidence(contract, {
       workspace,
       values: run.context,
       runGit: defaultGit,
@@ -3798,7 +3912,7 @@ export function apply(
       if (change === undefined || !reviewedUnitCurrent(workspace, change, current.context)) {
         return current
       }
-      const check = await verifyEvidence(coverageStep.evidence, {
+      const check = await workerVerifyEvidence(coverageStep.evidence, {
         workspace,
         values: current.context,
         runGit: defaultGit,
@@ -3964,7 +4078,7 @@ export function apply(
                 : `, task: ${JSON.stringify(recordId)}`
         if (verdict === 'PASS' && digest !== undefined) {
           const declared = reviewStep.evidence ?? { kind: 'declaration' as const }
-          const check = await verifyEvidence(declared, {
+          const check = await workerVerifyEvidence(declared, {
             workspace,
             values: run.context,
             runGit: defaultGit,
@@ -4174,11 +4288,14 @@ export function apply(
       ) {
         return undefined
       }
-      const check = await verifyEvidence(recordedCoverage.evidence ?? { kind: 'declaration' }, {
-        workspace,
-        values: run.context,
-        runGit: defaultGit,
-      })
+      const check = await workerVerifyEvidence(
+        recordedCoverage.evidence ?? { kind: 'declaration' },
+        {
+          workspace,
+          values: run.context,
+          runGit: defaultGit,
+        },
+      )
       if (
         !check.ok ||
         check.evidence.kind !== 'check' ||
@@ -4692,6 +4809,7 @@ export function apply(
     try {
       const workspace = workspaceFor(services, session)
       if (workspace !== undefined) {
+        hostHeavyTasksByWorkspace.set(workspaceStoreKey(workspace), heavyTasks)
         activeSession.set(workspace, String(session.id))
         sessionWorkspaces.set(String(session.id), workspace)
         const header = session.header as {
@@ -4718,6 +4836,10 @@ export function apply(
   }
   ctx.effect(() => () => {
     pluginDisposed = true
+    void heavyTasks.dispose()
+    for (const [key, tasks] of hostHeavyTasksByWorkspace) {
+      if (tasks === heavyTasks) hostHeavyTasksByWorkspace.delete(key)
+    }
     releaseHostPreparation()
     releasePrewarmPreparation()
     hostPreparation.dispose()
@@ -5371,7 +5493,7 @@ export function apply(
     const work = (async (): Promise<void> => {
       const auth = storedAuth
       if (auth === undefined) return
-      const changeDigest = await currentSpecDigest(workspace, change).catch(() => undefined)
+      const changeDigest = await workerSpecDigest(workspace, change).catch(() => undefined)
       if (changeDigest === undefined || pluginDisposed) return
       await prewarmPreparation.prewarm({
         workspace,
@@ -5398,7 +5520,7 @@ export function apply(
         prepareSnapshotInputs: () => ({ changeDigest }),
         verifyFreshness: async () =>
           !pluginDisposed &&
-          (await currentSpecDigest(workspace, change).catch(() => undefined)) === changeDigest,
+          (await workerSpecDigest(workspace, change).catch(() => undefined)) === changeDigest,
       })
     })()
     let tracked: Promise<void>
@@ -6664,6 +6786,10 @@ export function apply(
   const markStopped = (stopKey: string): void => {
     stoppedTurnKeys.add(stopKey)
     const separator = stopKey.indexOf('\u0000')
+    const stoppedWorkspace = sessionWorkspaces.get(
+      separator < 0 ? stopKey : stopKey.slice(0, separator),
+    )
+    if (stoppedWorkspace !== undefined) heavyTasks.fence(stoppedWorkspace)
     cancelSessionMutations(
       separator < 0 ? stopKey : stopKey.slice(0, separator),
       'the user stopped the turn',
@@ -8664,6 +8790,8 @@ export function apply(
       endedSessionIds.add(String(agent.session.id))
       bumpSessionGeneration(String(agent.session.id))
       cancelSessionMutations(String(agent.session.id), 'the session was disposed')
+      const disposedWorkspace = workspaceFor(services, agent.session)
+      if (disposedWorkspace !== undefined) heavyTasks.fence(disposedWorkspace)
       const expectedGenerations = new Map(runGenerations)
       // Runs created after this event belong to the replacement agent.
       const disposalSeq = creationCounter
@@ -8676,7 +8804,7 @@ export function apply(
         disposalFenced.add(runId)
       }
       try {
-        const workspace = workspaceFor(services, agent.session)
+        const workspace = disposedWorkspace
         if (workspace === undefined) return undefined
         void markSessionRunsInterrupted(
           String(agent.session.id),
@@ -10897,7 +11025,7 @@ export function apply(
         // the OpenSpec workspace root; the activation and thread map both use it.
         const liveAttemptCwd = sessionCwd(services, agent.session)
         // A review started on a later turn keeps its identity in the run context.
-        const initialSpecDigest = await currentSpecDigest(workspace, change)
+        const initialSpecDigest = await workerSpecDigest(workspace, change)
         if (aborted()) return undefined
         if (initialSpecDigest === undefined) {
           return settleStep(reviewRun, step.id, 'failed', {
@@ -11110,7 +11238,7 @@ export function apply(
         const failurePrepared = async (): Promise<ReviewRunInput['prepared']> => {
           const liveTree =
             spec.scope === 'task' || bindsWorktree
-              ? await worktreeDigest(workspace, defaultGit).catch(() => undefined)
+              ? await workerWorktreeDigest(workspace).catch(() => undefined)
               : undefined
           return {
             specDigest,
@@ -11216,7 +11344,7 @@ export function apply(
         // content, so two different snapshots are not conflated beforehand.
         const admissionTree =
           spec.scope === 'task' || bindsWorktree
-            ? await worktreeDigest(workspace, defaultGit).catch(() => undefined)
+            ? await workerWorktreeDigest(workspace).catch(() => undefined)
             : undefined
         const taskDigest =
           admissionTree === undefined
@@ -11347,7 +11475,7 @@ export function apply(
           // signature survives an edit-read-restore that a content digest hides.
           let captured: InputSignature
           try {
-            captured = await reviewedInputs(workspace, changeDir, defaultGit)
+            captured = await workerReviewSignature(workspace, 'reviewed', changeDir)
           } catch (error) {
             if (aborted()) return undefined
             return settleStep(reviewRun, step.id, 'failed', {
@@ -11364,7 +11492,7 @@ export function apply(
               }
               let current: InputSignature
               try {
-                current = await reviewedInputs(workspace, changeDir, defaultGit)
+                current = await workerReviewSignature(workspace, 'reviewed', changeDir)
               } catch (error) {
                 return `the reviewed inputs could not be re-read (${error instanceof Error ? error.message : String(error)})`
               }
@@ -11373,7 +11501,7 @@ export function apply(
                 const sample = changed.slice(0, 5).join(', ')
                 return `${String(changed.length)} changed: ${sample}${changed.length > 5 ? ', …' : ''}`
               }
-              if ((await currentSpecDigest(workspace, change)) !== specDigest) {
+              if ((await workerSpecDigest(workspace, change)) !== specDigest) {
                 return 'the change digest changed'
               }
               // The captured reviewed-input signature already excludes approvals
@@ -11479,7 +11607,7 @@ export function apply(
                 (typeof taskId === 'string' && TASK_ID_PATTERN.test(taskId)))
             if (!taskScope) {
               const liveTree = bindsWorktree
-                ? await worktreeDigest(workspace, defaultGit).catch(() => undefined)
+                ? await workerWorktreeDigest(workspace).catch(() => undefined)
                 : undefined
               const liveDigest = reviewDigest({
                 scope: spec.scope,
@@ -11545,12 +11673,14 @@ export function apply(
               // binds the current content tree, which the evidence check recomputes.
               const specCaptured = bindsWorktree
                 ? undefined
-                : await specInputs(changeDir).catch(() => undefined)
+                : await workerReviewSignature(workspace, 'spec', changeDir).catch(() => undefined)
               const liveGuard = bindsWorktree
                 ? guardFor(signature, liveTree)
                 : async (): Promise<string | undefined> => {
                     if (specCaptured === undefined) return 'the change artifacts could not be read'
-                    const next = await specInputs(changeDir).catch(() => undefined)
+                    const next = await workerReviewSignature(workspace, 'spec', changeDir).catch(
+                      () => undefined,
+                    )
                     if (next === undefined) return 'the change artifacts could not be re-read'
                     const changed = changedInputPaths(specCaptured, next)
                     if (changed.length === 0) return undefined
@@ -11604,7 +11734,7 @@ export function apply(
               },
               reviewRun.id,
             )
-            const liveTree = await worktreeDigest(workspace, defaultGit).catch(() => undefined)
+            const liveTree = await workerWorktreeDigest(workspace).catch(() => undefined)
             // Re-resolve the section from the live plan: the submitted covered set
             // never widens, and a changed checkbox needs a fresh review.
             const liveSection =
@@ -11780,9 +11910,7 @@ export function apply(
             const fallbackIsFresh = async (prepared: PreparedReview): Promise<boolean> => {
               if ((mutationEpochs.get(workspace) ?? 0) !== startEpoch) return false
               if (prepared.prepared.specDigest !== specDigest) return false
-              const currentDigest = await currentSpecDigest(workspace, change).catch(
-                () => undefined,
-              )
+              const currentDigest = await workerSpecDigest(workspace, change).catch(() => undefined)
               if ((mutationEpochs.get(workspace) ?? 0) !== startEpoch) return false
               return currentDigest === specDigest
             }
@@ -11842,7 +11970,7 @@ export function apply(
               verifyFreshness: async (_captured, prepared) => {
                 if ((mutationEpochs.get(workspace) ?? 0) !== startEpoch) return false
                 if (prepared.snapshot.prepared.specDigest !== specDigest) return false
-                const currentDigest = await currentSpecDigest(workspace, change).catch(
+                const currentDigest = await workerSpecDigest(workspace, change).catch(
                   () => undefined,
                 )
                 return currentDigest === specDigest
@@ -11944,7 +12072,7 @@ export function apply(
               }
             }
             await assertIntegrationCurrent(current.prepared)
-            const next = await reviewedInputs(workspace, changeDir, defaultGit)
+            const next = await workerReviewSignature(workspace, 'reviewed', changeDir)
             const nextHash = signatureHash(next)
             if (nextHash === capturedHash) return { kind: 'unchanged' }
             if (alreadyReprepared) {
@@ -11968,7 +12096,7 @@ export function apply(
             }
             captured = next
             capturedHash = nextHash
-            const refreshed = await currentSpecDigest(workspace, change)
+            const refreshed = await workerSpecDigest(workspace, change)
             if (refreshed === undefined) {
               throw new Error(
                 `the change artifacts for "${change}" became unreadable while the review waited`,
@@ -12104,7 +12232,7 @@ export function apply(
         }
       },
       readRecord: (step) =>
-        verifyEvidence(step.evidence ?? { kind: 'declaration' }, {
+        workerVerifyEvidence(step.evidence ?? { kind: 'declaration' }, {
           workspace,
           values: run.context,
         }),
@@ -12208,11 +12336,14 @@ export function apply(
             outcome = fresh
             return
           }
-          const check = await verifyEvidence(coverageStep.evidence ?? { kind: 'declaration' }, {
-            workspace,
-            values: result.run.context,
-            runGit: defaultGit,
-          }).catch(() => undefined)
+          const check = await workerVerifyEvidence(
+            coverageStep.evidence ?? { kind: 'declaration' },
+            {
+              workspace,
+              values: result.run.context,
+              runGit: defaultGit,
+            },
+          ).catch(() => undefined)
           if (
             stopped() ||
             check === undefined ||
@@ -12938,7 +13069,7 @@ export function apply(
               )
         const recordScope = typeof record.scopeDigest === 'string' ? record.scopeDigest : undefined
         if (recordScope !== undefined) {
-          const specDigest = await currentSpecDigest(input.workspace, name)
+          const specDigest = await workerSpecDigest(input.workspace, name)
           if (specDigest === undefined) return false
           const owned = reviewOwnedPaths(
             plan,
@@ -13372,7 +13503,7 @@ export function apply(
                     )
                   : {}),
                 digests: async () => {
-                  const specDigest = await currentSpecDigest(input.workspace, change)
+                  const specDigest = await workerSpecDigest(input.workspace, change)
                   if (specDigest === undefined) return []
                   const bindsWorktree =
                     step.evidence?.kind === 'record' && step.evidence.digest === 'current-worktree'
@@ -13690,7 +13821,7 @@ export function apply(
       coverageDetail = coverage.detail
       coverageFailureReason = coverage.detail?.includes('is missing') ? 'missing-file' : undefined
     } else {
-      const check = await verifyEvidence(
+      const check = await workerVerifyEvidence(
         { ...rest, verdict: 'PASS' },
         { workspace, values: { name: change }, runGit: defaultGit },
       )
@@ -14677,7 +14808,7 @@ export function apply(
   }
   const preExecuteStoreRevision = (workspace: string): string => String(runStoreRevision(workspace))
   const protectedInputFingerprint = async (workspace: string): Promise<string | undefined> => {
-    const gitDigest = await worktreeDigest(workspace, defaultGit).catch(() => undefined)
+    const gitDigest = await workerWorktreeDigest(workspace).catch(() => undefined)
     const hash = createHash('sha256')
     const walk = async (directory: string, prefix: string): Promise<void> => {
       const entries = await readdir(directory, { withFileTypes: true }).catch(() => [])
