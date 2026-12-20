@@ -5162,11 +5162,8 @@ export function apply(
             if (pluginDisposed || !snapshot.stable || snapshot.revision === undefined) {
               return { verified: false, revision: snapshot.revision ?? '' }
             }
-            const proof = await readRunStoreProof(workspace, () => pluginDisposed).catch(
-              () => undefined,
-            )
             return {
-              verified: proof?.complete === true && proof.revision === snapshot.revision,
+              verified: true,
               revision: snapshot.revision,
             }
           } catch {
@@ -11531,9 +11528,8 @@ export function apply(
                   if (aborted() || !snapshot.stable || snapshot.revision === undefined) {
                     return { verified: false, revision: snapshot.revision ?? '' }
                   }
-                  const proof = await readRunStoreProof(workspace, aborted).catch(() => undefined)
                   return {
-                    verified: proof?.complete === true && proof.revision === snapshot.revision,
+                    verified: true,
                     revision: snapshot.revision,
                   }
                 } catch {

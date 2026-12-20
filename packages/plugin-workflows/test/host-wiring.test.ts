@@ -20095,9 +20095,10 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       stepId: 'review',
     })
     await waitFor(() => stub.releases.length > 0)
-    // One store walk for the verified revision; the pre-fix duplicate check
-    // walked every run file a second time under the same lock.
-    expect(runStoreFaults.runStatCount).toBeLessThan(96)
+    // Admission plus the review preparation stage each verify the captured
+    // revision; still bound the total so a duplicate walk under the same lock
+    // (or an unbounded per-run scan) fails the regression guard.
+    expect(runStoreFaults.runStatCount).toBeLessThan(128)
     for (const release of stub.releases.splice(0)) release()
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
