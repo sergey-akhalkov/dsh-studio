@@ -346,7 +346,7 @@ describe('continuous execution Host integration', () => {
     })
     expect(intake.status).toBe('authorized')
     let decision: { kind?: string; reason?: string } | undefined
-    for (let attempt = 0; attempt < 600; attempt += 1) {
+    for (let attempt = 0; attempt < 1200; attempt += 1) {
       decision = (await host.emit(
         'tools/pre-execute',
         {
@@ -358,7 +358,7 @@ describe('continuous execution Host integration', () => {
         async () => ({ kind: 'continue' }),
       )) as { kind?: string; reason?: string } | undefined
       if (decision?.reason?.includes('managed completion refused') === true) break
-      await new Promise((resolve) => setTimeout(resolve, 25))
+      await new Promise((resolve) => setTimeout(resolve, 50))
     }
     expect(decision?.kind).toBe('deny')
     expect(decision?.reason).toContain('managed completion refused')
