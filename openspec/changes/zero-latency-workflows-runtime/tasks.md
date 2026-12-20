@@ -21,7 +21,7 @@
 - [ ] 2.7 Implement incremental index updates after owned run writes and revision invalidation after external writes, plus fast-path retention and lock-reproved deletion in small background batches; verify tests cover resumed/replaced terminal runs, revision mismatch, active/evidence protection and no deletion of live runs.
 - [ ] 2.8 Implement durable owner-intake retry with per-event poison/unresolved state, exponential backoff+jitter across turns/restarts, bounded retry queues, and projection-based fail-closed checks for archive/merge/update_goal/close; verify lock-timeout, other-event-success, retry-across-turn, restart-clear and invalid-evidence-unresolved tests.
 - [x] 2.9 Implement scheduler priorities P0–P4, bounded heavy workers, one full Git walk per worktree, one full verification per store revision, global bounded I/O budget sharing stat concurrency 16, chunking, fairness and mandatory-event reserve; verify slow-Git/many-reviews priority test, multi-hour bounded-memory test and overflow behavior.
-- [ ] 2.10 Implement multi-process ownership lease/epoch/fencing with atomic checkpoints, signed projection exchange and required-producer-frontier validation; verify 2–4 processes, paused/resumed owner, stale epoch rejection, busy-lock retry off-host and no double execution/reviewer.
+- [x] 2.10 Implement multi-process ownership lease/epoch/fencing with atomic checkpoints, signed projection exchange and required-producer-frontier validation; verify 2–4 processes, paused/resumed owner, stale epoch rejection, busy-lock retry off-host and no double execution/reviewer.
 
 ## 3. Handler cutover, prepared gates, and two-phase protected execution
 
