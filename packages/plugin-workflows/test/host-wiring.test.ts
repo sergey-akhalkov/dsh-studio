@@ -20864,7 +20864,7 @@ describe('agent archive integration review requirement', () => {
     expect(currentFindings?.reason).not.toContain('concentrated classes')
     await writeFile(
       integrationPath,
-      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', verdict: 'PASS', digest: integrationDigest, findings: [], time: '2026-11-08T00:00:00.000Z', target: { provider: 'codex-subagent' } })}\n`,
+      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', verdict: 'PASS', digest: integrationDigest, findings: [], conformance: [], time: '2026-11-08T00:00:00.000Z', target: { provider: 'codex-subagent' } })}\n`,
       'utf8',
     )
     const allowed = await archive('archive-current-integration')

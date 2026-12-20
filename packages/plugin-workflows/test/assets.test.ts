@@ -177,7 +177,7 @@ describe('bundled review instructions', () => {
         'Keep required validation, error handling, and safety checks.',
         'Add a regression at the affected boundary for a reproduced defect.',
         'A repair must not introduce new supported scenarios, requirements, or mechanisms outside the approved plan; record a proposed scope change separately and keep the repair within the approved contract.',
-        'After `FINDINGS`, repair only reproduced P0 blockers; retain P1 observations for deferral in existing local review records and make no P1-only fixes in the repair round unless the approved repair already resolves them.',
+        'After `FINDINGS`, repair only reproduced P0 blockers and blocking conformance gaps; retain only non-blocking P1 observations for deferral in existing local review records and make no P1-only fixes in the repair round unless the approved repair already resolves them.',
         'send the work back to design or park the change instead of continuing local patch rounds',
         'when the same failure class repeats, reassess the design before another edit',
         'The budget never grants approval and does not cap engine review eligibility: only a current `PASS` ends the review obligation.',
@@ -206,7 +206,7 @@ describe('bundled review instructions', () => {
         'Never downgrade a still-open prior finding, including through an intermediate `FINDINGS`: a prior P0 remains `P0` in every round until it is closed.',
         '`PASS` requires every prior P0 closed, every open confirmation explicitly `P1`, and only P1 findings.',
         'Open prior P1 observations and new P1 observations are permitted and recorded, each as a P1 finding.',
-        'Any open prior P0 or new P0 requires `FINDINGS`, which lists every blocking P0 and any P1 observations.',
+        'Any open prior P0 or new P0 requires `FINDINGS`, which lists every blocking P0 and any non-blocking P1 observations.',
         'Every prior P0 must be closed for `PASS`; each open prior id is repeated by exactly one finding whose `previousId` matches it and whose `severity` equals the recorded severity.',
         'On `PASS`, every open confirmation must explicitly carry `"severity": "P1"` and only P1 findings are allowed:',
         "An open confirmation's explicit severity is optional on `FINDINGS`, but if present it must match the recorded severity, and the linked finding's severity must always match it:",
@@ -226,5 +226,31 @@ describe('bundled review instructions', () => {
       'focused re-review of a unit that already has a prior authoritative `PASS` or `FINDINGS` record',
     )
     expect(instruction('review-spec')).toContain('this instruction has no focused mode')
+  })
+
+  it('requires the final conformance task as a P0 plan-shape finding in the spec review', () => {
+    const spec = flat(instruction('review-spec'))
+    expect(spec).toContain('final serial task')
+    expect(spec).toContain(
+      'proposal goals, design decisions, and every delta-spec requirement and scenario',
+    )
+    expect(spec).toContain('concrete code and test/check evidence')
+    expect(spec).toContain('P0 `plan-shape` finding')
+    expect(spec).toContain('omitted element')
+    expect(spec).toContain('`spec-conformance`')
+  })
+
+  it('requires the integration conformance ledger and focused full-ledger coverage', () => {
+    const integration = flat(instruction('review-integration'))
+    expect(integration).toContain('expected conformance IDs')
+    expect(integration).toContain('one row per requirement and per scenario')
+    expect(integration).toContain('`met` or `gap` and non-empty evidence')
+    expect(integration).toContain('`spec-conformance`')
+    expect(integration).toContain('complete current `conformance` ledger')
+    expect(integration).toContain('blocking conformance gap')
+    expect(integration).toContain('even when its general severity is P1')
+    for (const id of ['review-task', 'review-spec', 'review-integration']) {
+      expect(flat(instruction(id)), id).toContain('`spec-conformance`')
+    }
   })
 })

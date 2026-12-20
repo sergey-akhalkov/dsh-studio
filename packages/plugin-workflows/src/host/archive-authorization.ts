@@ -1,10 +1,16 @@
 import { verifyAdoptionEvidence, verifySpecEligibility, verifyWholeSpecRecord } from './adoption.js'
 import type { Definition } from './definitions.js'
+import { readWorkspaceFile } from './evidence.js'
 import { type ArchiveGateDecision, evaluateArchiveGate } from './gates.js'
 import type { HostAuth } from './host-auth.js'
+import {
+  integrationConformanceStatus,
+  integrationFreshReviewRemedy,
+} from './integration-conformance.js'
 import { taskReviewCoverage } from './parity.js'
 import { issueAdoptionReceipt, listReceipts } from './receipts.js'
 import { hasTamperedRuns, listAuthenticatedRunsReporting } from './runs.js'
+import { numberedTasks } from './tasks.js'
 
 /**
  * The one archive decision for the agent pre-execute gate. The user-clicked
@@ -42,6 +48,26 @@ export async function decideArchiveAuthorization(
       }
     }
   }
+  // The required integration review once the plan is complete and non-empty:
+  // its PASS must carry an all-met conformance ledger for the current plan and
+  // worktree. This gate is independent of openspec/review-approval.json; the
+  // click archive below never reaches here.
+  let integrationReview: { readonly ok: boolean; readonly text?: string } | undefined
+  try {
+    const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`)
+    const tasks = plan === undefined ? [] : numberedTasks(plan.text)
+    if (tasks.length > 0 && tasks.every((task) => task.checked)) {
+      const conformance = await integrationConformanceStatus({ workspace, change })
+      integrationReview = conformance.ok
+        ? { ok: true }
+        : {
+            ok: false,
+            text: `the task list is complete and the current integration-review PASS is ${conformance.detail}; ${integrationFreshReviewRemedy(change)}`,
+          }
+    }
+  } catch {
+    // An unreadable plan keeps the existing gate behavior for incomplete plans.
+  }
   return evaluateArchiveGate({
     change,
     tamperedRuns: deps.auth === undefined ? false : await hasTamperedRuns(workspace, deps.auth),
@@ -57,6 +83,7 @@ export async function decideArchiveAuthorization(
             ...(coverage.gaps.length === 0 ? {} : { text: coverage.gaps.join('; ') }),
           },
         }),
+    ...(integrationReview === undefined ? {} : { integrationReview }),
   })
 }
 

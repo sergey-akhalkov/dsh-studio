@@ -2638,7 +2638,7 @@ describe('integration review worktree binding', () => {
       definition,
       step,
       reviewer: reviewer(),
-      runner: runnerFor(fenced({ digest, verdict: 'PASS', findings: [] })),
+      runner: runnerFor(fenced({ digest, verdict: 'PASS', findings: [], conformance: [] })),
       context: { workspace: root, values: { name: 'auth' }, runGit: defaultGit },
       change: 'auth',
       prepared: { specDigest, tree },
@@ -2732,6 +2732,7 @@ describe('integration review worktree binding', () => {
       digest: integrationDigestOf(plan, tree),
       verdict: prior.verdict ?? 'PASS',
       findings: prior.findings ?? [],
+      conformance: [],
       ...(prior.reviewedTree === null ? {} : { reviewedTree: prior.reviewedTree ?? tree }),
       target: { provider: 'codex-subagent' },
       reviewer: 'codex',
@@ -3014,7 +3015,7 @@ describe('integration review worktree binding', () => {
     const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
     const runGit = fakeGit().runGit
     const missing = await integrationAttempt(root, focusedPrepared(), {
-      text: fenced({ digest, verdict: 'PASS', findings: [] }),
+      text: fenced({ digest, verdict: 'PASS', findings: [], conformance: [] }),
       runGit,
     })
     expect(missing.prompt).toContain('## Previous findings')
@@ -3025,7 +3026,7 @@ describe('integration review worktree binding', () => {
       failureClass: 'invalid-output',
     })
     const accepted = await integrationAttempt(root, focusedPrepared(), {
-      text: fenced({ digest, verdict: 'PASS', previous: [], findings: [] }),
+      text: fenced({ digest, verdict: 'PASS', previous: [], findings: [], conformance: [] }),
       runGit,
     })
     expect(accepted.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
@@ -3049,6 +3050,7 @@ describe('integration review worktree binding', () => {
           { id: 'f2', status: 'closed' },
         ],
         findings: [],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3119,6 +3121,7 @@ describe('integration review worktree binding', () => {
           previousId: 'f1',
         },
       ],
+      conformance: [],
     })
     expect(parseReviewVerdict(openText, digest, ['f1']).ok).toBe(true)
     const open = await integrationAttempt(root, focusedPrepared(), {
@@ -3144,6 +3147,7 @@ describe('integration review worktree binding', () => {
           fix: 'record it in FINDINGS',
         },
       ],
+      conformance: [],
     })
     expect(parseReviewVerdict(newText, digest, []).ok).toBe(true)
     const fresh = await integrationAttempt(cleanRoot, focusedPrepared(), {
@@ -3174,6 +3178,7 @@ describe('integration review worktree binding', () => {
           fix: 'defer it in the local review record',
         },
       ],
+      conformance: [],
     })
     const combined = await integrationAttempt(root, focusedPrepared(), {
       text: combinedText,
@@ -3204,6 +3209,7 @@ describe('integration review worktree binding', () => {
             previousId: 'f1',
           },
         ],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3226,6 +3232,7 @@ describe('integration review worktree binding', () => {
         findings: [
           testFinding({ severity: 'P0', title: 'New blocker', class: 'state-persistence' }),
         ],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3256,6 +3263,7 @@ describe('integration review worktree binding', () => {
           },
           testFinding({ severity: 'P0', title: 'Another blocker', class: 'state-persistence' }),
         ],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3286,6 +3294,7 @@ describe('integration review worktree binding', () => {
             previousId: 'f1',
           },
         ],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3324,6 +3333,7 @@ describe('integration review worktree binding', () => {
             previousId: 'f2',
           },
         ],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3353,6 +3363,7 @@ describe('integration review worktree binding', () => {
             previousId: 'f1',
           },
         ],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3408,7 +3419,7 @@ describe('integration review worktree binding', () => {
     const firstDigest = reviewDigest({ scope: 'whole', specDigest, tree: treeBefore })
     const first = await runShipped(
       { specDigest, tree: treeBefore },
-      runnerFor(fenced({ digest: firstDigest, verdict: 'PASS', findings: [] })),
+      runnerFor(fenced({ digest: firstDigest, verdict: 'PASS', findings: [], conformance: [] })),
     )
     expect(first.run.steps[0]?.state).toBe('done')
     expect(first.record?.reviewedTree).toBe(treeBefore)
@@ -3431,7 +3442,13 @@ describe('integration review worktree binding', () => {
           return {
             childId: 'child-1',
             completed: true,
-            text: fenced({ digest: focusedDigest, verdict: 'PASS', previous: [], findings: [] }),
+            text: fenced({
+              digest: focusedDigest,
+              verdict: 'PASS',
+              previous: [],
+              findings: [],
+              conformance: [],
+            }),
           }
         },
       },
@@ -3452,7 +3469,15 @@ describe('integration review worktree binding', () => {
     await writeFile(join(root, 'src', 'engine.ts'), 'export const engine = 3\n', 'utf8')
     const stale = await runShipped(
       focusedPreparedInput,
-      runnerFor(fenced({ digest: focusedDigest, verdict: 'PASS', previous: [], findings: [] })),
+      runnerFor(
+        fenced({
+          digest: focusedDigest,
+          verdict: 'PASS',
+          previous: [],
+          findings: [],
+          conformance: [],
+        }),
+      ),
     )
     expect(stale.run.steps[0]?.state).toBe('blocked')
     expect(stale.run.steps[0]?.reason).toContain('stale')
@@ -3478,7 +3503,7 @@ describe('integration review worktree binding', () => {
     }
     const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_BEFORE)
     const { prompt, outcome } = await integrationAttempt(root, prepared, {
-      text: fenced({ digest, verdict: 'PASS', previous: [], findings: [] }),
+      text: fenced({ digest, verdict: 'PASS', previous: [], findings: [], conformance: [] }),
       runGit: fakeGit({ statuses: '', patch: '' }).runGit,
     })
     expect(prompt).toContain('## Conflict resolution')
@@ -3505,6 +3530,267 @@ describe('integration review worktree binding', () => {
     })
     expect(prompt).not.toContain('## Changes since the last review')
     expect(prompt).not.toContain('## Conflict resolution')
+  })
+
+  describe('conformance ledger rounds', () => {
+    const CONFORMANCE_SPEC = [
+      '## ADDED Requirements',
+      '',
+      '### Requirement: Alpha',
+      'The system SHALL do alpha.',
+      '',
+      '#### Scenario: One',
+      'Text.',
+      '',
+    ].join('\n')
+    const ALPHA = 'workflows::alpha'
+    const ALPHA_SCENARIO = 'workflows::alpha::one'
+    const metRows = [
+      {
+        id: ALPHA,
+        status: 'met',
+        evidence: 'src/alpha.ts implements alpha; test/alpha.test.ts passes',
+      },
+      {
+        id: ALPHA_SCENARIO,
+        status: 'met',
+        evidence: 'src/alpha.ts covers the scenario; test/alpha.test.ts passes',
+      },
+    ]
+
+    async function snapshotDir(): Promise<string> {
+      const dir = await mkdtemp(join(tmpdir(), 'workflows-review-conformance-'))
+      roots.push(dir)
+      const spec = join(dir, 'openspec', 'changes', 'auth', 'specs', 'workflows', 'spec.md')
+      await mkdir(join(spec, '..'), { recursive: true })
+      await writeFile(spec, CONFORMANCE_SPEC, 'utf8')
+      return dir
+    }
+
+    it('selects a full round when the prior ledger is missing, invalid, or for another expected set', async () => {
+      for (const label of ['missing', 'malformed'] as const) {
+        const root = await workspace()
+        roots.push(root)
+        await writeIntegrationPrior(root, {
+          verdict: 'PASS',
+          overrides:
+            label === 'missing'
+              ? { conformance: undefined }
+              : { conformance: [{ id: ALPHA, status: 'met', evidence: '' }] },
+        })
+        const { prompt, started } = await integrationAttempt(root, focusedPrepared(), {
+          runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+        })
+        expect(started, label).toBe(1)
+        expect(prompt, label).not.toContain('## Changes since the last review')
+        expect(prompt, label).not.toContain('## Prior conformance ledger')
+        expect(prompt, label).toContain('## Conformance ledger')
+      }
+      // A prior ledger that covers another expected-ID set cannot seed a focused round.
+      const root = await workspace()
+      roots.push(root)
+      const reviewCwd = await snapshotDir()
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: {
+          conformance: [{ id: 'workflows::old', status: 'met', evidence: 'old evidence' }],
+        },
+      })
+      const staleSet = await integrationAttempt(
+        root,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        { runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit },
+      )
+      expect(staleSet.prompt).not.toContain('## Changes since the last review')
+      expect(staleSet.prompt).toContain(`- ${ALPHA}`)
+      expect(staleSet.prompt).toContain(`- ${ALPHA_SCENARIO}`)
+    })
+
+    it('renders the expected IDs and prior ledger, re-verifies a focused verdict, and sanitizes prior evidence', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const reviewCwd = await snapshotDir()
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: {
+          conformance: [
+            {
+              id: ALPHA,
+              status: 'met',
+              evidence: 'token=supersecret src/alpha.ts; test/alpha.test.ts passes',
+            },
+            { ...metRows[1] },
+          ],
+        },
+      })
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+      const { prompt, outcome } = await integrationAttempt(
+        root,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        {
+          text: fenced({
+            digest,
+            verdict: 'PASS',
+            previous: [],
+            findings: [],
+            conformance: metRows,
+          }),
+          runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+        },
+      )
+      expect(prompt).toContain('## Changes since the last review')
+      expect(prompt).toContain('## Prior conformance ledger')
+      expect(prompt).toContain(`- ${ALPHA} [met]`)
+      expect(prompt).toContain('## Conformance ledger')
+      expect(prompt).toContain(`- ${ALPHA}`)
+      expect(prompt).toContain(`- ${ALPHA_SCENARIO}`)
+      expect(prompt).not.toContain('supersecret')
+      expect(prompt).toContain('[secret]')
+      expect(prompt).toContain('complete current conformance ledger')
+      expect(outcome.result).toMatchObject({
+        kind: 'verdict',
+        verdict: 'PASS',
+        conformance: metRows,
+      })
+    })
+
+    it('blocks one P1 conformance gap while an ordinary P1 permits PASS on full and focused rounds', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const reviewCwd = await snapshotDir()
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+      const ordinaryFinding = {
+        severity: 'P1',
+        class: 'missing-test',
+        title: 'Ordinary observation',
+        evidence: 'outside approved change commitments',
+        fix: 'defer in the local record',
+      }
+      const gapRow = {
+        id: ALPHA_SCENARIO,
+        status: 'gap',
+        evidence: 'src/alpha.ts skips the scenario; the probe reproduces the gap',
+      }
+      const gapFinding = {
+        severity: 'P1',
+        class: 'spec-conformance',
+        title: 'Scenario does not hold',
+        evidence: 'src/alpha.ts skips the scenario; the probe reproduces the gap',
+        fix: 'implement the scenario',
+        conformanceId: ALPHA_SCENARIO,
+      }
+      const fullPrepared: IntegrationPrepared = {
+        specDigest: INTEGRATION_PLAN,
+        tree: TREE_AFTER,
+        reviewCwd,
+      }
+      // Full round: an ordinary P1 accompanies PASS only with the all-met ledger.
+      const fullOrdinary = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'PASS',
+          findings: [ordinaryFinding],
+          conformance: metRows,
+        }),
+      })
+      expect(fullOrdinary.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
+      // Full round: one P1 conformance gap forces FINDINGS even though severity is P1.
+      const fullGap = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'FINDINGS',
+          findings: [gapFinding],
+          conformance: [metRows[0], gapRow],
+        }),
+      })
+      expect(fullGap.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'FINDINGS' })
+      // A claimed PASS with the same gap or a P1 spec-conformance finding is invalid output.
+      const claimedPassWithGap = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'PASS',
+          findings: [gapFinding],
+          conformance: [metRows[0], gapRow],
+        }),
+      })
+      expect(claimedPassWithGap.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+      const claimedPassSpecConformance = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'PASS',
+          findings: [{ ...gapFinding, conformanceId: undefined }],
+          conformance: metRows,
+        }),
+      })
+      expect(claimedPassSpecConformance.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+
+      // Focused round: prior all-met ledger, new tree.
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: { conformance: metRows },
+      })
+      const focusedOrdinary = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'PASS',
+          previous: [],
+          findings: [ordinaryFinding],
+          conformance: metRows,
+        }),
+        runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+      })
+      expect(focusedOrdinary.prompt).toContain('## Changes since the last review')
+      expect(focusedOrdinary.outcome.result).toMatchObject({
+        kind: 'verdict',
+        verdict: 'PASS',
+      })
+      const focusedGap = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'FINDINGS',
+          previous: [],
+          findings: [gapFinding],
+          conformance: [metRows[0], gapRow],
+        }),
+        runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+      })
+      expect(focusedGap.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'FINDINGS' })
+      const focusedDropped = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'PASS',
+          previous: [],
+          findings: [],
+          conformance: [metRows[0]],
+        }),
+        runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+      })
+      expect(focusedDropped.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+      // A claimed focused PASS with a P1 conformance gap is invalid output.
+      const focusedClaimedPass = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'PASS',
+          previous: [],
+          findings: [gapFinding],
+          conformance: [metRows[0], gapRow],
+        }),
+        runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+      })
+      expect(focusedClaimedPass.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+    })
   })
 })
 
@@ -4387,7 +4673,7 @@ describe('stored verdict settlement', () => {
     expect(stored?.reason).toContain('FINDINGS')
     expect(stored?.reason).toContain('start a fresh round')
     expect(stored?.reason).toContain(
-      'fix reproduced P0 blockers and defer P1 observations in local review records',
+      'fix reproduced P0 blockers and blocking conformance gaps, and defer only non-blocking P1 observations in local review records',
     )
     expect(stored?.reason).toContain('then re-review the repaired unit')
     expect(stored?.reason).toContain('concentrated classes: path-boundary (2)')
@@ -5436,8 +5722,8 @@ describe('review prompt guidance', () => {
     for (const phrase of [
       'Only a reproduced blocking failure inside the supported envelope is P0; other demonstrated in-envelope defects are P1.',
       'Budget one initial review plus at most one repair and re-review per unit',
-      'repair only reproduced P0 blockers, defer P1 observations in local review records',
-      'if a reproduced in-envelope P0 remains or newly appears after the repair round send the work back to design or park the change',
+      'repair only reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records',
+      'if a reproduced in-envelope P0 or blocking conformance gap remains or newly appears after the repair round send the work back to design or park the change',
       'The budget never grants approval and does not cap engine review eligibility: only a current PASS ends the obligation.',
       'Optional simplification advice belongs in prose outside the verdict and is non-blocking.',
       'remove the unnecessary path, eliminate the state that permits the failure, simplify or tighten the contract, reuse or consolidate an existing mechanism, repair the shared root cause, and add a local guard only when the earlier options cannot satisfy the approved contract',
@@ -5454,17 +5740,56 @@ describe('review prompt guidance', () => {
     for (const phrase of [
       'Preserve the recorded prior severity in the linked finding and in any explicit confirmation severity on both PASS and FINDINGS.',
       'On PASS, every prior P0 must be closed, every open confirmation must explicitly carry `"severity": "P1"`, and only P1 findings are allowed; open prior P1 observations and new P1 observations are permitted and recorded.',
-      'Any open prior P0 or new P0 requires FINDINGS.',
+      'Any open prior P0, new P0, or open blocking conformance gap requires FINDINGS.',
     ]) {
       expect(focused, phrase).toContain(phrase)
     }
     expect(focused).not.toContain('zero-finding')
     expect(focused).not.toContain('This focused integration round is stricter')
+
+    const withConformance = renderReviewPrompt({
+      ...common,
+      instruction: 'review-integration',
+      rule: 'integration-review',
+      phase: 'integration',
+      focused: { previous: [{ id: 'f1', finding: testFinding({ severity: 'P1' }) }] },
+      conformance: {
+        expected: ['workflows::alpha', 'workflows::alpha::one'],
+        prior: [
+          {
+            id: 'workflows::alpha',
+            status: 'met',
+            evidence: 'src/alpha.ts plus test/alpha.test.ts',
+          },
+        ],
+      },
+    })
+    for (const phrase of [
+      '## Conformance ledger',
+      '- workflows::alpha',
+      '- workflows::alpha::one',
+      '## Prior conformance ledger',
+      '- workflows::alpha [met] src/alpha.ts plus test/alpha.test.ts',
+      're-verify rows affected by the diff against the current tree and retain the prior evidence for unaffected rows',
+      'A focused integration verdict must also carry the complete current `conformance` ledger',
+      'a conformance ledger `gap` row or a P1 finding of class `spec-conformance`',
+    ]) {
+      expect(withConformance, phrase).toContain(phrase)
+    }
+    const withoutConformance = renderReviewPrompt({
+      ...common,
+      instruction: 'review-integration',
+      rule: 'integration-review',
+      phase: 'integration',
+    })
+    expect(withoutConformance).not.toContain('## Conformance ledger')
+    expect(withoutConformance).not.toContain('## Prior conformance ledger')
   })
 })
 
 describe('mixed findings guidance', () => {
-  const guidance = 'fix reproduced P0 blockers and defer P1 observations in local review records'
+  const guidance =
+    'fix reproduced P0 blockers and blocking conformance gaps, and defer only non-blocking P1 observations in local review records'
 
   async function checkedTask(): Promise<{
     root: string
@@ -5663,5 +5988,76 @@ describe('mixed findings guidance', () => {
         unit.missing.some((task) => task.id === taskId),
       ),
     ).toBe(true)
+  })
+
+  it('directs repair of a blocking P1 conformance gap while an ordinary P1 PASS is retained', async () => {
+    const { root, taskId } = await checkedTask()
+    const conformanceFinding = testFinding({
+      severity: 'P1',
+      class: 'spec-conformance',
+      title: 'Approved requirement mismatch',
+      evidence: 'src/alpha.ts contradicts the approved requirement',
+      fix: 'repair the implementation',
+    })
+    const conformanceRun = await invoke(
+      root,
+      runnerFor(
+        fenced({
+          digest: TASK_DIGEST,
+          verdict: 'FINDINGS',
+          findings: [conformanceFinding],
+        }),
+      ),
+      {
+        run: taskRun(taskDefinition(), taskId),
+        context: { workspace: root, values: { name: 'auth', taskId } },
+        task: { id: taskId, number: '1.1', text: 'Do the thing' },
+      },
+    )
+    expect(conformanceRun.record?.verdict).toBe('FINDINGS')
+    const conformanceStep = conformanceRun.run.steps.find((entry) => entry.id === 'review')
+    expect(conformanceStep?.reason).toContain('blocking conformance gaps')
+    expect(conformanceStep?.reason).toContain('defer only non-blocking P1 observations')
+    await expect(
+      readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
+    ).rejects.toThrow()
+
+    const ordinaryRoot = await workspace()
+    roots.push(ordinaryRoot)
+    await writeFile(
+      join(ordinaryRoot, 'openspec', 'changes', 'auth', 'tasks.md'),
+      `# Tasks\n\n- [x] 1.1 ${'Do the thing'}\n`,
+      'utf8',
+    )
+    const ordinaryRun = await invoke(
+      ordinaryRoot,
+      runnerFor(
+        fenced({
+          digest: TASK_DIGEST,
+          verdict: 'PASS',
+          findings: [
+            testFinding({
+              severity: 'P1',
+              class: 'docs-drift',
+              title: 'Ordinary observation',
+              evidence: 'outside approved change commitments',
+              fix: 'defer in the local record',
+            }),
+          ],
+        }),
+      ),
+      {
+        run: taskRun(taskDefinition(), taskId),
+        context: { workspace: ordinaryRoot, values: { name: 'auth', taskId } },
+        task: { id: taskId, number: '1.1', text: 'Do the thing' },
+      },
+    )
+    expect(ordinaryRun.record?.verdict).toBe('PASS')
+    expect(ordinaryRun.record?.findings).toHaveLength(1)
+    expect(ordinaryRun.run.steps.find((entry) => entry.id === 'review')?.state).toBe('done')
+    const approval = JSON.parse(
+      await readFile(join(ordinaryRoot, portableApprovalPath('auth', taskId)), 'utf8'),
+    ) as { verdict: string; findings: unknown[] }
+    expect(approval).toMatchObject({ verdict: 'PASS', findings: [] })
   })
 })

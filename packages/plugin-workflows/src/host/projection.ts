@@ -12,6 +12,7 @@ import {
   reviewDurationsView,
   type WorkflowRun,
 } from './runs.js'
+import { conformanceLedgerError } from './spec-conformance.js'
 
 export * from './execution/projection.js'
 
@@ -427,7 +428,8 @@ function validFinding(value: unknown): boolean {
     (value.severity === 'P0' || value.severity === 'P1') &&
     nonEmpty(value.title) &&
     nonEmpty(value.evidence) &&
-    nonEmpty(value.fix)
+    nonEmpty(value.fix) &&
+    (value.conformanceId === undefined || nonEmpty(value.conformanceId))
   )
 }
 
@@ -493,6 +495,20 @@ export function localRecordError(record: Record<string, unknown>): string | unde
   }
   if (record.verdict === 'FINDINGS' && record.findings.length === 0) {
     return 'a FINDINGS record must have at least one finding'
+  }
+  if (
+    record.verdict === 'PASS' &&
+    record.findings.some((finding) => isRecord(finding) && finding.class === 'spec-conformance')
+  ) {
+    return 'a PASS record cannot carry a spec-conformance finding'
+  }
+  if (record.conformance !== undefined) {
+    const ledgerError = conformanceLedgerError(
+      record.conformance,
+      record.findings as readonly { readonly class?: unknown; readonly conformanceId?: unknown }[],
+      record.verdict,
+    )
+    if (ledgerError !== undefined) return ledgerError
   }
   if (!validTarget(record.target)) return 'field "target" must carry a provider'
   if (record.scope === 'task') {
