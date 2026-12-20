@@ -45,6 +45,7 @@ export class OwnerIntakeRetry {
     loadRetryAttempt = 0;
     loaded = false;
     unavailable = false;
+    overflowBlocked = false;
     disposed = false;
     attemptTimer;
     timerDueAt;
@@ -121,6 +122,9 @@ export class OwnerIntakeRetry {
         }
         if (this.entries.size >= this.maxEntries) {
             // Unknown poison ids fail closed globally until this event is accepted and settles.
+            // Publish the prohibition synchronously before the returned promise settles:
+            // protected gates gate on this field and must never see a stale allow.
+            this.overflowBlocked = true;
             this.projections.poisonEvent(this.workspaceId, eventId);
             return Object.freeze({ ok: false, reason: 'retry_queue_full', retryable: true });
         }
@@ -182,6 +186,8 @@ export class OwnerIntakeRetry {
                 continue;
             matched.push(eventId);
         }
+        // The overflowed event was accepted or cleared; normal poisoning remains.
+        this.overflowBlocked = false;
         for (const entry of this.entries.values()) {
             if (entryBlocksScope(entry, scopeId) && !matched.includes(entry.eventId)) {
                 matched.push(entry.eventId);
@@ -195,6 +201,10 @@ export class OwnerIntakeRetry {
     records() {
         return Object.freeze([...this.entries.values()].map((entry) => this.publicRecord(entry)));
     }
+    /** Whether a local overflow currently forbids every protected operation. */
+    get overflowed() {
+        return this.overflowBlocked;
+    }
     inspect(eventId) {
         const entry = this.entries.get(eventId);
         return entry === undefined ? undefined : this.publicRecord(entry);
@@ -206,6 +216,7 @@ export class OwnerIntakeRetry {
         if (this.disposed)
             return;
         this.disposed = true;
+        this.overflowBlocked = false;
         if (this.attemptTimer !== undefined) {
             this.timers.clearTimeout(this.attemptTimer);
             this.attemptTimer = undefined;
@@ -245,6 +256,7 @@ export class OwnerIntakeRetry {
         const storage = this.storage;
         if (storage === undefined) {
             this.loaded = true;
+            this.overflowBlocked = false;
             this.armTimer();
             return;
         }
@@ -299,6 +311,7 @@ export class OwnerIntakeRetry {
             this.projections.poisonEvent(this.workspaceId, record.eventId);
         }
         this.loaded = true;
+        this.overflowBlocked = false;
         this.loadRetryAttempt = 0;
         if (this.loadRetryTimer !== undefined) {
             this.timers.clearTimeout(this.loadRetryTimer);

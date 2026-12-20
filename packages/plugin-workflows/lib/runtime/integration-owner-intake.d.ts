@@ -7,7 +7,7 @@ export declare class OwnershipTrackingOwnerIntakeFileStorage extends OwnerIntake
 }
 /** Retry queue that remembers local overflow/unavailable poison outside records(). */
 export declare class ObservedOwnerIntakeRetry extends OwnerIntakeRetry {
-    private globalLocalBlock;
+    private submitUnavailable;
     get hasGlobalLocalBlock(): boolean;
     submit(observation: OwnerIntakeObservation): Promise<OwnerIntakeSubmitResult>;
 }

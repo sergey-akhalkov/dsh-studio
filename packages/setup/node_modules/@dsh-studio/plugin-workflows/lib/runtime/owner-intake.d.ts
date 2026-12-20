@@ -107,6 +107,7 @@ export declare class OwnerIntakeRetry {
     private loadRetryAttempt;
     private loaded;
     private unavailable;
+    private overflowBlocked;
     private disposed;
     private attemptTimer;
     private timerDueAt;
@@ -125,6 +126,8 @@ export declare class OwnerIntakeRetry {
      */
     checkProtected(scopeId: string): OwnerIntakeGateDecision;
     records(): readonly OwnerIntakeRecord[];
+    /** Whether a local overflow currently forbids every protected operation. */
+    get overflowed(): boolean;
     inspect(eventId: string): OwnerIntakeRecord | undefined;
     flush(): Promise<void>;
     dispose(): Promise<void>;
