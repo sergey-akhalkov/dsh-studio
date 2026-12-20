@@ -1,0 +1,1103 @@
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { WorkflowEvent, WorkflowEventKind } from '../../src/host/runtime/contracts.ts'
+import {
+  type DshSessionEvent,
+  type DshSessionEventProjector,
+  type DshSessionRange,
+  type DshSessionRangeRequest,
+  DshSessionReplay,
+  type DshSessionReplayOptions,
+  type DshSessionSnapshotReader,
+  type OutboxDeliveryResult,
+  type ReplayApplyResult,
+  type ReplayCheckpointState,
+  type ReplayCheckpointStore,
+  type ReplayEventSink,
+  type ReplayJournalReader,
+  replayScopeId,
+  type WorkspaceReconciliationFacts,
+  type WorkspaceReconciliationPlan,
+  type WorkspaceReconciliationPort,
+  type WorkspaceReconciliationScanInput,
+} from '../../src/host/runtime/dsh-replay.ts'
+import { JournalSequenceError, RuntimeJournal } from '../../src/host/runtime/journal.ts'
+
+const WORKSPACE = 'ws-1'
+const KEY = Buffer.alloc(32, 0x5a)
+const STATE_KEY = Buffer.alloc(32, 0xa5)
+const FIXED_NOW = 1_000
+const directories: string[] = []
+
+afterEach(async () => {
+  while (directories.length > 0) {
+    const directory = directories.pop()
+    if (directory !== undefined) await rm(directory, { recursive: true, force: true })
+  }
+})
+
+async function openJournal(): Promise<{ journal: RuntimeJournal; directory: string }> {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-workflows-replay-'))
+  directories.push(directory)
+  const journal = new RuntimeJournal(directory, KEY)
+  await journal.open()
+  return { journal, directory }
+}
+
+const KINDS_BY_TYPE: Readonly<Record<string, WorkflowEventKind>> = {
+  'turn/start': 'turn/started',
+  'tool/request': 'tool/requested',
+  'tool/result': 'tool/completed',
+  'owner/message': 'owner/intent',
+}
+
+const projector: DshSessionEventProjector = (event, context) => {
+  if (event.type === 'ignored') return []
+  return [
+    {
+      eventId: `dsh:${context.sessionId}:${String(event.seq)}:${event.type}`,
+      kind: KINDS_BY_TYPE[event.type] ?? 'tool/requested',
+      payload: { type: event.type, seq: event.seq },
+    },
+  ]
+}
+
+function dshEvent(
+  seq: number,
+  type = 'tool/request',
+  data: unknown = { callId: `call-${seq}` },
+): DshSessionEvent {
+  return { seq, type, time: 10_000 + seq, data }
+}
+
+function sessionEvents(count: number, type = 'tool/request'): DshSessionEvent[] {
+  return Array.from({ length: count }, (_, seq) => dshEvent(seq, type))
+}
+
+class MemoryCheckpointStore implements ReplayCheckpointStore {
+  state: unknown
+  loads = 0
+  saves = 0
+  failSave = false
+
+  constructor(initial: unknown = undefined) {
+    this.state = initial
+  }
+
+  load(): unknown {
+    this.loads += 1
+    return this.state === undefined ? undefined : structuredClone(this.state)
+  }
+
+  save(state: ReplayCheckpointState): void {
+    this.saves += 1
+    if (this.failSave) throw new Error('injected checkpoint save failure')
+    this.state = structuredClone(state)
+  }
+
+  snapshot(): ReplayCheckpointState {
+    return this.state as ReplayCheckpointState
+  }
+}
+
+type RangeTransform = (
+  events: DshSessionEvent[],
+  request: DshSessionRangeRequest,
+  call: number,
+  headSeq: number,
+) => DshSessionRange
+
+class FakeSnapshots implements DshSessionSnapshotReader {
+  readonly sessions = new Map<string, DshSessionEvent[]>()
+  readonly requests: DshSessionRangeRequest[] = []
+  transform: RangeTransform | undefined
+  failWith: Error | undefined
+  private calls = 0
+
+  setSession(sessionId: string, events: readonly DshSessionEvent[]): void {
+    this.sessions.set(sessionId, [...events])
+  }
+
+  async readRange(request: DshSessionRangeRequest): Promise<DshSessionRange> {
+    this.calls += 1
+    this.requests.push(request)
+    if (this.failWith !== undefined) throw this.failWith
+    const all = this.sessions.get(request.sessionId) ?? []
+    const events = all.filter(
+      (event) => event.seq >= request.fromSeq && event.seq < request.toSeqExclusive,
+    )
+    const headSeq = all.reduce((maximum, event) => Math.max(maximum, event.seq + 1), 0)
+    if (this.transform !== undefined) return this.transform(events, request, this.calls, headSeq)
+    return { events, headSeq }
+  }
+}
+
+function journalSink(
+  journal: RuntimeJournal,
+  options: { readonly failOnCalls?: readonly number[] } = {},
+): { readonly sink: ReplayEventSink; readonly applied: WorkflowEvent[]; calls: number } {
+  const applied: WorkflowEvent[] = []
+  const failOnCalls = new Set(options.failOnCalls ?? [])
+  const state = {
+    calls: 0,
+    applied,
+    sink: async (event: WorkflowEvent): Promise<ReplayApplyResult> => {
+      state.calls += 1
+      if (failOnCalls.has(state.calls)) {
+        return { status: 'retry', reason: 'injected crash before persist' }
+      }
+      try {
+        const result = await journal.append(event)
+        if (result.status === 'accepted') {
+          applied.push(event)
+          return { status: 'persisted' }
+        }
+        if (result.status === 'duplicate') return { status: 'duplicate' }
+        return {
+          status: 'unresolved',
+          reason: `journal gap expected ${result.expectedSequence} received ${result.receivedSequence}`,
+        }
+      } catch (error) {
+        if (error instanceof JournalSequenceError) {
+          return { status: 'unresolved', reason: error.message }
+        }
+        throw error
+      }
+    },
+  }
+  return state
+}
+
+class FakeReconciliation implements WorkspaceReconciliationPort {
+  readonly scans: WorkspaceReconciliationScanInput[] = []
+  readonly applied: WorkspaceReconciliationPlan[] = []
+  facts: WorkspaceReconciliationFacts = {
+    complete: true,
+    due: [],
+    triggerSeeds: [],
+    promptRefresh: false,
+  }
+  failScan = false
+  failApply = false
+
+  scan(input: WorkspaceReconciliationScanInput): WorkspaceReconciliationFacts {
+    this.scans.push(input)
+    if (this.failScan) throw new Error('workspace scan unavailable')
+    return this.facts
+  }
+
+  apply(plan: WorkspaceReconciliationPlan): boolean {
+    this.applied.push(plan)
+    if (this.failApply) return false
+    return true
+  }
+}
+
+function createReplay(
+  journal: ReplayJournalReader,
+  overrides: Partial<DshSessionReplayOptions> = {},
+): DshSessionReplay {
+  return new DshSessionReplay({
+    workspaceId: WORKSPACE,
+    journal,
+    project: projector,
+    now: () => FIXED_NOW,
+    ...overrides,
+  })
+}
+
+function journalEvents(journal: RuntimeJournal): Promise<WorkflowEvent[]> {
+  return journal.records().then((records) => records.map((record) => record.event))
+}
+
+describe('DSH session-event replay', () => {
+  it('replays out-of-order duplicate ranges in order and never duplicates on restart', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    snapshots.setSession('s1', sessionEvents(5))
+    snapshots.transform = (events, _request, _call, headSeq) => ({
+      events: [...events].reverse().flatMap((event) => [event, event]),
+      headSeq,
+    })
+    const store = new MemoryCheckpointStore()
+    const sink = journalSink(journal)
+    const replay = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: sink.sink,
+    })
+
+    const report = await replay.start([{ sessionId: 's1' }])
+    expect(report.integrity).toBe('ok')
+    expect(report.issues).toEqual([])
+    expect(report.reconstructedEventIds).toHaveLength(5)
+    expect(report.sessions[0]).toMatchObject({
+      sessionId: 's1',
+      fromSeq: 0,
+      toSeq: 5,
+      headSeq: 5,
+      reads: 1,
+      projectedEvents: 5,
+      persistedEvents: 5,
+      duplicateEvents: 0,
+    })
+    expect(replay.checkProtected(replayScopeId('s1'))).toEqual({ allowed: true, verdict: 'ALLOW' })
+
+    const events = await journalEvents(journal)
+    expect(events.map((event) => event.eventId)).toEqual([
+      'dsh:s1:0:tool/request',
+      'dsh:s1:1:tool/request',
+      'dsh:s1:2:tool/request',
+      'dsh:s1:3:tool/request',
+      'dsh:s1:4:tool/request',
+    ])
+    expect(events.map((event) => event.sequence)).toEqual([1, 2, 3, 4, 5])
+    expect(events.map((event) => event.payload.seq)).toEqual([0, 1, 2, 3, 4])
+    expect(events.every((event) => event.observedAt === 10_000 + Number(event.payload.seq))).toBe(
+      true,
+    )
+    expect(store.snapshot().cursors).toEqual([
+      {
+        sessionId: 's1',
+        scopeId: 'session:s1',
+        producerId: 'replay:s1',
+        producerEpoch: 1,
+        nextSessionSeq: 5,
+        persistedSequence: 5,
+        lastEventId: 'dsh:s1:4:tool/request',
+      },
+    ])
+
+    const restartSnapshots = new FakeSnapshots()
+    restartSnapshots.setSession('s1', sessionEvents(5))
+    const restartSink = journalSink(journal)
+    const restarted = createReplay(journal, {
+      snapshots: restartSnapshots,
+      storage: store,
+      applyEvent: restartSink.sink,
+    })
+    const restartReport = await restarted.start([{ sessionId: 's1' }])
+    expect(restartReport.reconstructedEventIds).toEqual([])
+    expect(restartReport.sessions[0]).toMatchObject({
+      fromSeq: 5,
+      toSeq: 5,
+      reads: 1,
+      persistedEvents: 0,
+      duplicateEvents: 0,
+    })
+    expect(restartSnapshots.requests).toEqual([
+      {
+        workspaceId: WORKSPACE,
+        sessionId: 's1',
+        fromSeq: 5,
+        toSeqExclusive: 5 + 128,
+        maxEvents: 128,
+      },
+    ])
+    expect(restartSink.calls).toBe(0)
+    expect(await journal.records()).toHaveLength(5)
+    expect(restarted.checkProtected(replayScopeId('s1')).allowed).toBe(true)
+  })
+
+  it('recovers duplicates after journal persistence without a saved checkpoint', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    snapshots.setSession('s1', sessionEvents(2))
+    const store = new MemoryCheckpointStore()
+    store.failSave = true
+    const firstSink = journalSink(journal)
+    const first = createReplay(journal, { snapshots, storage: store, applyEvent: firstSink.sink })
+    const firstReport = await first.start([{ sessionId: 's1' }])
+    expect(firstReport.saved).toBe(false)
+    expect(firstReport.error).toContain('injected checkpoint save failure')
+    expect(firstSink.applied).toHaveLength(2)
+    expect(store.state).toBeUndefined()
+
+    store.failSave = false
+    const secondSnapshots = new FakeSnapshots()
+    secondSnapshots.setSession('s1', sessionEvents(2))
+    const secondSink = journalSink(journal)
+    const second = createReplay(journal, {
+      snapshots: secondSnapshots,
+      storage: store,
+      applyEvent: secondSink.sink,
+    })
+    const secondReport = await second.start([{ sessionId: 's1' }])
+    expect(secondReport.reconstructedEventIds).toEqual([])
+    expect(secondReport.duplicateEvents).toBe(2)
+    expect(secondReport.sessions[0]).toMatchObject({
+      fromSeq: 0,
+      toSeq: 2,
+      persistedEvents: 0,
+      duplicateEvents: 2,
+    })
+    expect(secondSink.calls).toBe(0)
+    expect(await journal.records()).toHaveLength(2)
+    expect(store.snapshot().cursors[0]).toMatchObject({
+      nextSessionSeq: 2,
+      persistedSequence: 2,
+      lastEventId: 'dsh:s1:1:tool/request',
+    })
+    expect(second.checkProtected(replayScopeId('s1')).allowed).toBe(true)
+  })
+
+  it('replays after a crash before persistence and resumes from partial progress exactly once', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    snapshots.setSession('s1', sessionEvents(3))
+    const store = new MemoryCheckpointStore()
+    const flakySink = journalSink(journal, { failOnCalls: [2] })
+    const first = createReplay(journal, { snapshots, storage: store, applyEvent: flakySink.sink })
+    const firstReport = await first.start([{ sessionId: 's1' }])
+    expect(firstReport.reconstructedEventIds).toEqual(['dsh:s1:0:tool/request'])
+    expect(firstReport.sessions[0]?.persistedEvents).toBe(1)
+    expect(firstReport.issues).toMatchObject([
+      { scopeId: 'session:s1', code: 'replay_apply_retry', retryable: true },
+    ])
+    expect(first.checkProtected(replayScopeId('s1'))).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      code: 'replay_apply_retry',
+    })
+    expect(store.snapshot().cursors[0]).toMatchObject({
+      nextSessionSeq: 1,
+      persistedSequence: 1,
+      lastEventId: 'dsh:s1:0:tool/request',
+    })
+    expect(firstReport.reconciliation.scanned).toBe(false)
+
+    const secondSnapshots = new FakeSnapshots()
+    secondSnapshots.setSession('s1', sessionEvents(3))
+    const secondSink = journalSink(journal)
+    const second = createReplay(journal, {
+      snapshots: secondSnapshots,
+      storage: store,
+      applyEvent: secondSink.sink,
+    })
+    const secondReport = await second.start([{ sessionId: 's1' }])
+    expect(secondReport.reconstructedEventIds).toEqual([
+      'dsh:s1:1:tool/request',
+      'dsh:s1:2:tool/request',
+    ])
+    expect(secondReport.sessions[0]).toMatchObject({ fromSeq: 1, toSeq: 3, persistedEvents: 2 })
+    expect(second.checkProtected(replayScopeId('s1')).allowed).toBe(true)
+    const events = await journalEvents(journal)
+    expect(events.map((event) => event.eventId)).toEqual([
+      'dsh:s1:0:tool/request',
+      'dsh:s1:1:tool/request',
+      'dsh:s1:2:tool/request',
+    ])
+    expect(events.map((event) => event.sequence)).toEqual([1, 2, 3])
+
+    const third = createReplay(journal, {
+      snapshots: secondSnapshots,
+      storage: store,
+      applyEvent: secondSink.sink,
+    })
+    const thirdReport = await third.start([{ sessionId: 's1' }])
+    expect(thirdReport.reconstructedEventIds).toEqual([])
+    expect(await journal.records()).toHaveLength(3)
+  })
+
+  it('blocks a gapped scope as DENY while unrelated scopes proceed, until reconciliation completes', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    snapshots.setSession('s1', [dshEvent(0), dshEvent(2)])
+    snapshots.setSession('s2', sessionEvents(2))
+    const store = new MemoryCheckpointStore()
+    const sink = journalSink(journal)
+    const replay = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: sink.sink,
+    })
+    const report = await replay.start([{ sessionId: 's1' }, { sessionId: 's2' }])
+    expect(report.issues).toEqual([
+      expect.objectContaining({
+        scopeId: 'session:s1',
+        code: 'replay_gap',
+        retryable: false,
+        clearableByReconciliation: true,
+      }),
+    ])
+    expect(report.sessions.find((session) => session.sessionId === 's1')).toMatchObject({
+      fromSeq: 0,
+      toSeq: 1,
+      persistedEvents: 1,
+      issue: { code: 'replay_gap' },
+    })
+    expect(report.sessions.find((session) => session.sessionId === 's2')).toMatchObject({
+      fromSeq: 0,
+      toSeq: 2,
+      persistedEvents: 2,
+    })
+    expect(replay.checkProtected(replayScopeId('s1'))).toMatchObject({
+      allowed: false,
+      verdict: 'DENY',
+      code: 'replay_gap',
+      retryable: false,
+    })
+    expect(replay.checkProtected(replayScopeId('s2')).allowed).toBe(true)
+    expect(replay.checkProtected('change:unrelated').allowed).toBe(true)
+    expect((await journalEvents(journal)).map((event) => event.eventId)).toEqual([
+      'dsh:s1:0:tool/request',
+      'dsh:s2:0:tool/request',
+      'dsh:s2:1:tool/request',
+    ])
+
+    const reconciliation = new FakeReconciliation()
+    const gated = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: sink.sink,
+      reconciliation,
+    })
+    const gatedReport = await gated.start([{ sessionId: 's1' }, { sessionId: 's2' }])
+    expect(reconciliation.scans).toHaveLength(1)
+    expect(reconciliation.scans[0]?.reason).toBe('replay-gap')
+    expect(gatedReport.reconciliation.proven).toBe(true)
+    expect(gated.checkProtected(replayScopeId('s1')).allowed).toBe(true)
+    expect(store.snapshot().cursors.every((cursor) => cursor.nextSessionSeq > 0)).toBe(true)
+  })
+
+  it('keeps a transient reader failure PENDING and re-reads the same range after restart', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    snapshots.setSession('s1', sessionEvents(2))
+    snapshots.failWith = new Error('session log temporarily busy')
+    const store = new MemoryCheckpointStore()
+    const sink = journalSink(journal)
+    const first = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: sink.sink,
+    })
+    const firstReport = await first.start([{ sessionId: 's1' }])
+    expect(firstReport.issues).toMatchObject([
+      { scopeId: 'session:s1', code: 'replay_reader_unavailable', retryable: true },
+    ])
+    expect(first.checkProtected(replayScopeId('s1'))).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      retryable: true,
+    })
+    expect(await journal.records()).toHaveLength(0)
+
+    snapshots.failWith = undefined
+    const secondSink = journalSink(journal)
+    const second = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: secondSink.sink,
+    })
+    const secondReport = await second.start([{ sessionId: 's1' }])
+    expect(secondReport.reconstructedEventIds).toHaveLength(2)
+    expect(second.checkProtected(replayScopeId('s1')).allowed).toBe(true)
+    expect(await journal.records()).toHaveLength(2)
+  })
+})
+
+describe('startup workspace reconciliation', () => {
+  it('coalesces due, trigger seed and prompt refresh per workspace and applies only deltas', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    for (const sessionId of ['s1', 's2', 's3', 's4']) {
+      snapshots.setSession(sessionId, [dshEvent(0)])
+    }
+    const store = new MemoryCheckpointStore()
+    const sink = journalSink(journal)
+    const reconciliation = new FakeReconciliation()
+    reconciliation.facts = {
+      complete: true,
+      due: [{ key: 'task-a', fingerprint: 'f1', sessionId: 's1' }],
+      triggerSeeds: [{ key: 'trigger:spec', fingerprint: 'g1' }],
+      promptRefresh: true,
+    }
+    const hints = ['s1', 's2', 's3', 's4'].map((sessionId) => ({ sessionId }))
+    const first = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: sink.sink,
+      reconciliation,
+    })
+    const firstReport = await first.start(hints)
+    expect(reconciliation.scans).toHaveLength(1)
+    expect(reconciliation.scans[0]).toMatchObject({
+      workspaceId: WORKSPACE,
+      sessionCount: 4,
+      reason: 'startup',
+      pendingOutboxIds: [],
+    })
+    expect(reconciliation.applied).toHaveLength(1)
+    expect(reconciliation.applied[0]).toMatchObject({
+      workspaceId: WORKSPACE,
+      dueUpserts: [{ key: 'task-a', fingerprint: 'f1', since: FIXED_NOW, sessions: ['s1'] }],
+      dueRemovedKeys: [],
+      newTriggers: [{ key: 'trigger:spec', fingerprint: 'g1' }],
+      promptRefresh: true,
+    })
+    expect(firstReport.reconciliation).toMatchObject({
+      scanned: true,
+      complete: true,
+      applied: true,
+      dueUpserts: 1,
+      dueRemoved: 0,
+      newTriggers: 1,
+      promptRefresh: true,
+      proven: true,
+    })
+    expect(firstReport.outbox).toEqual([])
+    expect(await journal.records()).toHaveLength(4)
+    expect(store.snapshot().due).toEqual([
+      { key: 'task-a', fingerprint: 'f1', since: FIXED_NOW, sessions: ['s1'] },
+    ])
+    expect(store.snapshot().triggers).toEqual([
+      { key: 'trigger:spec', fingerprint: 'g1', seededAt: FIXED_NOW },
+    ])
+    const frontier = firstReport.reconciliation.frontier
+    expect(store.snapshot().promptRefreshedFrontier).toBe(frontier)
+    expect(firstReport.reconciliation.scanned).toBe(true)
+
+    const second = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: sink.sink,
+      reconciliation,
+    })
+    const secondReport = await second.start(hints)
+    expect(reconciliation.scans).toHaveLength(2)
+    expect(reconciliation.scans[1]?.sessionCount).toBe(4)
+    expect(reconciliation.applied).toHaveLength(1)
+    expect(secondReport.reconciliation).toMatchObject({
+      scanned: true,
+      complete: true,
+      applied: false,
+      dueUpserts: 0,
+      dueRemoved: 0,
+      newTriggers: 0,
+      promptRefresh: false,
+      proven: true,
+    })
+    expect(store.snapshot().due[0]?.since).toBe(FIXED_NOW)
+
+    reconciliation.facts = {
+      complete: true,
+      due: [
+        { key: 'task-a', fingerprint: 'f1', sessionId: 's2' },
+        { key: 'task-b', fingerprint: 'f2', sessionId: 's2' },
+      ],
+      triggerSeeds: [
+        { key: 'trigger:spec', fingerprint: 'g1' },
+        { key: 'trigger:intent', fingerprint: 'g2' },
+      ],
+      promptRefresh: true,
+      frontier: 'rev-2',
+    }
+    const third = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: sink.sink,
+      reconciliation,
+    })
+    const thirdReport = await third.start(hints)
+    expect(reconciliation.applied).toHaveLength(2)
+    expect(reconciliation.applied[1]).toMatchObject({
+      frontier: 'rev-2',
+      dueUpserts: [
+        { key: 'task-a', fingerprint: 'f1', since: FIXED_NOW, sessions: ['s1', 's2'] },
+        { key: 'task-b', fingerprint: 'f2', since: FIXED_NOW, sessions: ['s2'] },
+      ],
+      dueRemovedKeys: [],
+      newTriggers: [{ key: 'trigger:intent', fingerprint: 'g2' }],
+      promptRefresh: true,
+    })
+    expect(thirdReport.reconciliation).toMatchObject({
+      applied: true,
+      dueUpserts: 2,
+      newTriggers: 1,
+      promptRefresh: true,
+    })
+    expect(store.snapshot().promptRefreshedFrontier).toBe('rev-2')
+
+    reconciliation.facts = {
+      complete: true,
+      due: [{ key: 'task-a', fingerprint: 'f1', sessionId: 's2' }],
+      triggerSeeds: [{ key: 'trigger:spec', fingerprint: 'g1' }],
+      promptRefresh: false,
+    }
+    const fourth = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: sink.sink,
+      reconciliation,
+    })
+    const fourthReport = await fourth.start(hints)
+    expect(reconciliation.applied).toHaveLength(3)
+    expect(reconciliation.applied[2]).toMatchObject({
+      dueUpserts: [],
+      dueRemovedKeys: ['task-b'],
+      newTriggers: [],
+      promptRefresh: false,
+    })
+    expect(fourthReport.reconciliation).toMatchObject({ applied: true, dueRemoved: 1 })
+    expect(store.snapshot().due.map((row) => row.key)).toEqual(['task-a'])
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual([
+      'trigger:intent',
+      'trigger:spec',
+    ])
+  })
+
+  it('uses the journal fallback when no snapshot reader exists and unblocks only after proof', async () => {
+    const { journal } = await openJournal()
+    const store = new MemoryCheckpointStore()
+    const sink = journalSink(journal)
+    const fallback = createReplay(journal, { storage: store, applyEvent: sink.sink })
+    const report = await fallback.start([{ sessionId: 's1' }])
+    expect(report.sessions[0]?.issue).toMatchObject({
+      code: 'replay_fallback_reconciliation',
+      retryable: true,
+      clearableByReconciliation: true,
+    })
+    expect(fallback.checkProtected(replayScopeId('s1'))).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      code: 'replay_fallback_reconciliation',
+    })
+    expect(fallback.checkProtected('change:unrelated')).toEqual({
+      allowed: true,
+      verdict: 'ALLOW',
+    })
+    expect(await journal.records()).toHaveLength(0)
+
+    const reconciliation = new FakeReconciliation()
+    const proven = createReplay(journal, {
+      storage: store,
+      applyEvent: sink.sink,
+      reconciliation,
+    })
+    const provenReport = await proven.start([{ sessionId: 's1' }])
+    expect(reconciliation.scans[0]).toMatchObject({ reason: 'fallback', sessionCount: 1 })
+    expect(provenReport.reconciliation.proven).toBe(true)
+    expect(proven.checkProtected(replayScopeId('s1')).allowed).toBe(true)
+    expect(proven.checkProtected('*').allowed).toBe(true)
+
+    reconciliation.failScan = true
+    const failed = createReplay(journal, {
+      storage: store,
+      applyEvent: sink.sink,
+      reconciliation,
+    })
+    const failedReport = await failed.start([{ sessionId: 's1' }])
+    expect(failedReport.reconciliation).toMatchObject({ scanned: true, proven: false })
+    expect(failedReport.reconciliation.error).toContain('workspace scan unavailable')
+    expect(failed.checkProtected(replayScopeId('s1')).verdict).toBe('PENDING')
+    expect(failed.checkProtected('change:unrelated').allowed).toBe(true)
+  })
+
+  it('keeps prompt refresh idempotent when the sink advances durable journal watermarks', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    snapshots.setSession('s1', sessionEvents(2))
+    const store = new MemoryCheckpointStore()
+    const reconciliation = new FakeReconciliation()
+    reconciliation.facts = { complete: true, due: [], triggerSeeds: [], promptRefresh: true }
+    const makeSink = (): ReplayEventSink => {
+      const base = journalSink(journal)
+      return async (event) => {
+        const result = await base.sink(event)
+        if (result.status === 'persisted' && event.sessionId !== undefined) {
+          const area = `${WORKSPACE}::${event.sessionId}`
+          await journal.advanceWatermark(area, 'observed', event.sequence)
+          await journal.advanceWatermark(area, 'persisted', event.sequence)
+        }
+        return result
+      }
+    }
+    const first = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: makeSink(),
+      reconciliation,
+    })
+    const firstReport = await first.start([{ sessionId: 's1' }])
+    expect(firstReport.reconciliation.promptRefresh).toBe(true)
+    expect(firstReport.reconciliation.proven).toBe(true)
+    expect(reconciliation.applied).toHaveLength(1)
+
+    const second = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: makeSink(),
+      reconciliation,
+    })
+    const secondReport = await second.start([{ sessionId: 's1' }])
+    expect(secondReport.reconciliation).toMatchObject({
+      promptRefresh: false,
+      applied: false,
+      proven: true,
+    })
+    expect(reconciliation.applied).toHaveLength(1)
+    expect(secondReport.issues).toEqual([])
+  })
+
+  it('delivers durable outbox items idempotently and blocks only their scope', async () => {
+    const { journal } = await openJournal()
+    await journal.enqueueOutbox({
+      id: 'req-scope',
+      kind: 'run/requested',
+      payload: { scopeId: 'change:alpha' },
+      createdAt: 100,
+    })
+    await journal.enqueueOutbox({
+      id: 'req-session',
+      kind: 'session/refresh',
+      payload: { sessionId: 's9' },
+      createdAt: 101,
+    })
+    const store = new MemoryCheckpointStore()
+    const deliveries: string[] = []
+    let firstAttempt = true
+    const deliverer = async (entry: {
+      readonly id: string
+      readonly kind: string
+    }): Promise<OutboxDeliveryResult> => {
+      deliveries.push(entry.id)
+      if (entry.id === 'req-scope' && firstAttempt) {
+        firstAttempt = false
+        return { status: 'retry', reason: 'transport busy' }
+      }
+      if (entry.id === 'req-session') return { status: 'unresolved', reason: 'session is gone' }
+      return { status: 'delivered' }
+    }
+    const first = createReplay(journal, {
+      storage: store,
+      deliverOutbox: deliverer,
+    })
+    const firstReport = await first.start()
+    expect(firstReport.outbox).toMatchObject([
+      { id: 'req-scope', scopeId: 'change:alpha', status: 'retry', acknowledged: false },
+      {
+        id: 'req-session',
+        scopeId: 'session:s9',
+        status: 'unresolved',
+        acknowledged: false,
+      },
+    ])
+    expect(first.checkProtected('change:alpha')).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      code: 'replay_outbox_pending',
+    })
+    expect(first.checkProtected('session:s9')).toMatchObject({
+      allowed: false,
+      verdict: 'DENY',
+      code: 'replay_outbox_unresolved',
+    })
+    expect(first.checkProtected('change:beta').allowed).toBe(true)
+    expect((await journal.pendingOutbox()).map((entry) => entry.id)).toEqual([
+      'req-scope',
+      'req-session',
+    ])
+
+    const restartedDeliverer = async (entry: {
+      readonly id: string
+    }): Promise<OutboxDeliveryResult> => {
+      deliveries.push(entry.id)
+      return { status: 'delivered' }
+    }
+    const second = createReplay(journal, {
+      storage: store,
+      deliverOutbox: restartedDeliverer,
+    })
+    const secondReport = await second.start()
+    expect(secondReport.outbox).toEqual([
+      { id: 'req-scope', scopeId: 'change:alpha', status: 'delivered', acknowledged: true },
+      { id: 'req-session', scopeId: 'session:s9', status: 'delivered', acknowledged: true },
+    ])
+    expect(await journal.pendingOutbox()).toEqual([])
+    expect(second.checkProtected('change:alpha').allowed).toBe(true)
+    expect(second.checkProtected('session:s9').allowed).toBe(true)
+    expect(deliveries).toEqual(['req-scope', 'req-session', 'req-scope', 'req-session'])
+
+    const third = createReplay(journal, { storage: store, deliverOutbox: restartedDeliverer })
+    const thirdReport = await third.start()
+    expect(thirdReport.outbox).toEqual([])
+    expect(deliveries).toHaveLength(4)
+  })
+})
+
+describe('replay safety boundaries', () => {
+  it('gates an observed watermark ahead of persistence until DSH replay and reconciliation prove it', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    snapshots.setSession('s1', [dshEvent(0)])
+    const store = new MemoryCheckpointStore()
+    const sink = journalSink(journal)
+    const first = createReplay(journal, { snapshots, storage: store, applyEvent: sink.sink })
+    await first.start([{ sessionId: 's1' }])
+    expect(await journal.records()).toHaveLength(1)
+
+    const area = `${WORKSPACE}::s1`
+    await journal.advanceWatermark(area, 'observed', 1)
+    await journal.advanceWatermark(area, 'persisted', 1)
+    await journal.advanceWatermark(area, 'observed', 2)
+    snapshots.setSession('s1', [dshEvent(0), dshEvent(1)])
+
+    const secondSink = journalSink(journal)
+    const blocked = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: secondSink.sink,
+    })
+    const blockedReport = await blocked.start([{ sessionId: 's1' }])
+    expect(blockedReport.reconstructedEventIds).toEqual(['dsh:s1:1:tool/request'])
+    expect(blockedReport.issues).toMatchObject([
+      { scopeId: 'session:s1', code: 'replay_watermark_gap', retryable: true },
+    ])
+    expect(blocked.checkProtected(replayScopeId('s1'))).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      code: 'replay_watermark_gap',
+    })
+    expect((await journalEvents(journal)).map((event) => event.sequence)).toEqual([1, 2])
+
+    const reconciliation = new FakeReconciliation()
+    const thirdSink = journalSink(journal)
+    const proven = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: thirdSink.sink,
+      reconciliation,
+    })
+    const provenReport = await proven.start([{ sessionId: 's1' }])
+    expect(provenReport.issues).toEqual([])
+    expect(reconciliation.scans[0]?.reason).toBe('replay-gap')
+    expect(provenReport.reconciliation.proven).toBe(true)
+    expect(proven.checkProtected(replayScopeId('s1')).allowed).toBe(true)
+    expect(await journal.records()).toHaveLength(2)
+  })
+
+  it('enforces bounded reads and fails closed when the session reader exceeds its range', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    snapshots.setSession('s1', sessionEvents(20))
+    const store = new MemoryCheckpointStore()
+    const hints = [{ sessionId: 's1' }]
+    const limits = { maxEventsPerRead: 3, maxReadsPerSession: 2 }
+
+    let sink = journalSink(journal)
+    let replay = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: sink.sink,
+      ...limits,
+    })
+    for (let pass = 0; pass < 4; pass += 1) {
+      const report = await replay.start(hints)
+      expect(report.reads).toBeLessThanOrEqual(2)
+      expect(report.sessions[0]?.reads).toBeLessThanOrEqual(2)
+      if (pass < 3) {
+        expect(report.sessions[0]?.issue?.code).toBe('replay_pending')
+        expect(report.sessions[0]?.issue?.retryable).toBe(true)
+        expect(replay.checkProtected(replayScopeId('s1')).verdict).toBe('PENDING')
+      } else {
+        expect(report.issues).toEqual([])
+        expect(replay.checkProtected(replayScopeId('s1')).allowed).toBe(true)
+      }
+      sink = journalSink(journal)
+      replay = createReplay(journal, {
+        snapshots,
+        storage: store,
+        applyEvent: sink.sink,
+        ...limits,
+      })
+    }
+    expect(snapshots.requests).toHaveLength(7)
+    for (const request of snapshots.requests) {
+      expect(request.maxEvents).toBe(3)
+      expect(request.toSeqExclusive - request.fromSeq).toBe(3)
+    }
+    expect(snapshots.requests.map((request) => request.fromSeq)).toEqual([0, 3, 6, 9, 12, 15, 18])
+    expect(await journal.records()).toHaveLength(20)
+
+    const unbounded = new FakeSnapshots()
+    unbounded.setSession('s2', sessionEvents(6))
+    unbounded.transform = (events, _request, _call, headSeq) => ({
+      events: [...events, ...events.slice(0, 1)],
+      headSeq,
+    })
+    const unboundedSink = journalSink(journal)
+    const reconciliation = new FakeReconciliation()
+    const rejected = createReplay(journal, {
+      snapshots: unbounded,
+      applyEvent: unboundedSink.sink,
+      reconciliation,
+      ...limits,
+    })
+    const rejectedReport = await rejected.start([{ sessionId: 's2' }])
+    expect(rejectedReport.issues).toMatchObject([
+      {
+        scopeId: 'session:s2',
+        code: 'replay_range_invalid',
+        retryable: false,
+        clearableByReconciliation: false,
+      },
+    ])
+    expect(rejected.checkProtected(replayScopeId('s2'))).toMatchObject({
+      allowed: false,
+      verdict: 'DENY',
+      code: 'replay_range_invalid',
+    })
+    expect(unboundedSink.calls).toBe(0)
+    expect(await journal.records()).toHaveLength(20)
+  })
+
+  it('fails closed on a tampered journal without rewriting checkpoints or applying events', async () => {
+    const { journal, directory } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    snapshots.setSession('s1', sessionEvents(2))
+    const store = new MemoryCheckpointStore()
+    const sink = journalSink(journal)
+    const replay = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: sink.sink,
+      checkpointKey: STATE_KEY,
+    })
+    const report = await replay.start([{ sessionId: 's1' }])
+    expect(report.issues).toEqual([])
+    expect(store.saves).toBe(1)
+    expect(replay.checkProtected(replayScopeId('s1')).allowed).toBe(true)
+
+    const segmentDirectory = join(directory, 'journal')
+    const [segment] = (await readdir(segmentDirectory)).filter((name) => name.endsWith('.jsonl'))
+    expect(segment).toBeDefined()
+    const segmentPath = join(segmentDirectory, segment ?? '')
+    const original = await readFile(segmentPath, 'utf8')
+    const tampered = original.replace('"type":"tool/request"', '"type":"tool/requesX"')
+    expect(tampered).not.toBe(original)
+    await writeFile(segmentPath, tampered, 'utf8')
+
+    const otherSink = journalSink(journal)
+    const tamperedReplay = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: otherSink.sink,
+      checkpointKey: STATE_KEY,
+      reconciliation: new FakeReconciliation(),
+    })
+    const tamperedReport = await tamperedReplay.start([{ sessionId: 's1' }])
+    expect(tamperedReport.integrity).toBe('failed')
+    expect(tamperedReport.issues).toMatchObject([
+      { scopeId: '*', code: 'journal_integrity_failed', retryable: false },
+    ])
+    expect(tamperedReplay.checkProtected(replayScopeId('s1'))).toMatchObject({
+      allowed: false,
+      verdict: 'DENY',
+      code: 'journal_integrity_failed',
+    })
+    expect(tamperedReplay.checkProtected('*').allowed).toBe(false)
+    expect(store.saves).toBe(1)
+    expect(otherSink.calls).toBe(0)
+  })
+
+  it('rejects tampered signed checkpoints and cursors that claim states ahead of the journal', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    snapshots.setSession('s1', sessionEvents(1))
+    const store = new MemoryCheckpointStore()
+    const sink = journalSink(journal)
+    const first = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: sink.sink,
+      checkpointKey: STATE_KEY,
+    })
+    await first.start([{ sessionId: 's1' }])
+    const saved = store.snapshot()
+    expect(saved.hmac).toMatch(/^[a-f0-9]{64}$/u)
+    expect(store.saves).toBe(1)
+
+    const tamperedState = structuredClone(saved) as unknown as {
+      cursors: { nextSessionSeq: number }[]
+    }
+    const firstCursor = tamperedState.cursors[0]
+    if (firstCursor === undefined) throw new Error('expected a stored cursor')
+    firstCursor.nextSessionSeq += 10
+    store.state = tamperedState
+    const tampered = createReplay(journal, {
+      snapshots,
+      storage: store,
+      applyEvent: sink.sink,
+      checkpointKey: STATE_KEY,
+    })
+    const tamperedReport = await tampered.start([{ sessionId: 's1' }])
+    expect(tamperedReport.integrity).toBe('failed')
+    expect(tamperedReport.issues).toMatchObject([
+      { code: 'replay_checkpoint_invalid', retryable: false },
+    ])
+    expect(tampered.checkProtected('session:s1')).toMatchObject({
+      allowed: false,
+      verdict: 'DENY',
+      code: 'replay_checkpoint_invalid',
+    })
+    expect(store.saves).toBe(1)
+
+    const emptyJournal: ReplayJournalReader = {
+      records: () => [],
+      watermarks: () => ({}),
+    }
+    const cursorStore = new MemoryCheckpointStore({
+      v: 1,
+      workspaceId: WORKSPACE,
+      cursors: [
+        {
+          sessionId: 's1',
+          scopeId: replayScopeId('s1'),
+          producerId: 'replay:s1',
+          producerEpoch: 1,
+          nextSessionSeq: 5,
+          persistedSequence: 5,
+          lastEventId: 'ghost-event',
+        },
+      ],
+      due: [],
+      triggers: [],
+    } satisfies ReplayCheckpointState)
+    const aheadReplay = createReplay(emptyJournal, {
+      snapshots,
+      storage: cursorStore,
+      reconciliation: new FakeReconciliation(),
+    })
+    const aheadReport = await aheadReplay.start([{ sessionId: 's1' }])
+    expect(aheadReport.issues).toMatchObject([
+      {
+        scopeId: 'session:s1',
+        code: 'replay_cursor_mismatch',
+        retryable: false,
+        clearableByReconciliation: false,
+      },
+    ])
+    expect(aheadReplay.checkProtected(replayScopeId('s1'))).toMatchObject({
+      allowed: false,
+      verdict: 'DENY',
+      code: 'replay_cursor_mismatch',
+    })
+    expect(cursorStore.saves).toBe(0)
+
+    const invalidDraftReplay = createReplay(emptyJournal, {
+      snapshots,
+      project: () => [{ eventId: '', kind: 'tool/requested', payload: {} }],
+    })
+    snapshots.setSession('s3', [dshEvent(0)])
+    const invalidDraftReport = await invalidDraftReplay.start([
+      { sessionId: 's3', producerId: 'replay:s3', scopeId: 'session:s3' },
+    ])
+    expect(invalidDraftReport.issues).toMatchObject([
+      { scopeId: 'session:s3', code: 'replay_projection_invalid' },
+    ])
+    expect(invalidDraftReplay.checkProtected('session:s3').allowed).toBe(false)
+  })
+})
