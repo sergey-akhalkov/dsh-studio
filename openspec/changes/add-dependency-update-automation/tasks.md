@@ -93,15 +93,15 @@
 
 ## 8. Dependency Host tool ownership and re-check contracts
 
-- [ ] 8.1 Verify the recorded checkout binding refuses `check`, `prepare`, and `open` on an unbound root
+- [x] 8.1 Verify the recorded checkout binding refuses `check`, `prepare`, and `open` on an unbound root
       before any lease, token, or write; verify the owner's main checkout stays untouched.
-- [ ] 8.2 Verify one lease covers `check`, `prepare`, and `open`, competing runs are refused, an expired
+- [x] 8.2 Verify one lease covers `check`, `prepare`, and `open`, competing runs are refused, an expired
       takeover is journaled and reconciled before writes, the report carries the owning pair and attempt,
       and the report compare-and-set holds the lease state lock so takeover waits for an in-flight write.
-- [ ] 8.3 Verify a re-check carries intact procedures, assessments, deferred retirements, gates, and actions;
+- [x] 8.3 Verify a re-check carries intact procedures, assessments, deferred retirements, gates, and actions;
       invalidates them on tree or pin drift; refuses to re-decide an applied row; and blocks `open` for a
       row recorded as both applied and deferred, a failed or missing gate, or stale evidence.
-- [ ] 8.4 Verify an already-open dependency pull request is found by branch prefix after the configured
+- [x] 8.4 Verify an already-open dependency pull request is found by branch prefix after the configured
       label changes.
 
 ## Workflow follow-up
