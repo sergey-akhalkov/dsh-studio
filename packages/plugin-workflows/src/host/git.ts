@@ -756,8 +756,23 @@ function getDigestEntry(key: string): CachedDigestEntry | undefined {
  */
 async function extraDirectoriesForDigest(
   root: string,
+  runGit: GitRunner,
   signal: AbortSignal | undefined,
 ): Promise<string[]> {
+  const ignoredDirectories = new Set<string>()
+  try {
+    const ignored = await runGit(
+      ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'],
+      root,
+      signal,
+    )
+    for (const entry of ignored.toString('utf8').split('\u0000')) {
+      if (entry === '') continue
+      ignoredDirectories.add(entry.replace(/\/+$/u, ''))
+    }
+  } catch {
+    // Without Git's ignore listing, walk all non-engine directories.
+  }
   const extras: string[] = []
   let pending: string[] = ['']
   while (pending.length > 0) {
@@ -775,20 +790,15 @@ async function extraDirectoriesForDigest(
       for (const entry of entries) {
         if (!entry.isDirectory()) continue
         const name = entry.name
+        if (name === '.git') continue
+        const path = relativeDir === '' ? name : `${relativeDir}/${name}`
+        if (ignoredForDigest(path)) continue
         if (
-          name === '.git' ||
-          name === '.dsh' ||
-          name === '.tmp' ||
-          name === '.tmp-workspace' ||
-          name === '.vitest' ||
-          name === '.local' ||
-          name === '.serena' ||
-          name === 'node_modules'
+          ignoredDirectories.has(path) ||
+          [...ignoredDirectories].some((ignoredPath) => path.startsWith(`${ignoredPath}/`))
         ) {
           continue
         }
-        const path = relativeDir === '' ? name : `${relativeDir}/${name}`
-        if (ignoredForDigest(path)) continue
         const absolute = resolve(root, path)
         extras.push(absolute)
         next.push(path)
@@ -878,7 +888,7 @@ async function computeWorktreeDigest(
         current = next
       }
     }
-    const extras = await extraDirectoriesForDigest(root, signal)
+    const extras = await extraDirectoriesForDigest(root, runGit, signal)
     for (const directory of extras) directorySet.add(directory)
 
     await forEachLimited(trackedPaths, DIGEST_CONCURRENCY, async (path) => {

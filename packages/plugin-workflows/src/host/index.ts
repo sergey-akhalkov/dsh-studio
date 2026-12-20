@@ -13985,7 +13985,6 @@ export function apply(
   const preExecuteStoreRevision = (workspace: string): string => String(runStoreRevision(workspace))
   const protectedInputFingerprint = async (workspace: string): Promise<string | undefined> => {
     const gitDigest = await worktreeDigest(workspace, defaultGit).catch(() => undefined)
-    if (gitDigest !== undefined) return gitDigest
     const hash = createHash('sha256')
     const walk = async (directory: string, prefix: string): Promise<void> => {
       const entries = await readdir(directory, { withFileTypes: true }).catch(() => [])
@@ -14003,7 +14002,11 @@ export function apply(
     await walk(join(workspace, 'openspec', 'changes'), 'openspec/changes')
     await walk(join(workspace, '.dsh', 'workflows', 'records'), '.dsh/workflows/records')
     await walk(join(workspace, '.dsh', 'workflows', 'notes'), '.dsh/workflows/notes')
-    return `fs:${hash.digest('hex')}`
+    const evidenceDigest = hash.digest('hex')
+    // Git digest excludes engine-owned evidence/notes, so always bind both.
+    return gitDigest === undefined
+      ? `fs:${evidenceDigest}`
+      : `git:${gitDigest}:fs:${evidenceDigest}`
   }
   const preExecuteOperationKey = (
     workspace: string,
