@@ -607,6 +607,52 @@ describe('VerifiedHistoryLoader', () => {
     expect(reran).toBe(true)
   })
 
+  it('isolates workspace-scoped recovery, trigger-seeds, due, and snapshot operation keys', async () => {
+    const workspaceA = join(tmpdir(), 'wf-verified-history-project-a')
+    const workspaceB = join(tmpdir(), 'wf-verified-history-project-b')
+    const pairs: readonly (readonly [
+      VerifiedHistoryOperationRequest,
+      VerifiedHistoryOperationRequest,
+    ])[] = [
+      [
+        { operation: 'recovery', workspace: workspaceA, scope: 'scope-1', runtimeEpoch: 7 },
+        { operation: 'recovery', workspace: workspaceB, scope: 'scope-1', runtimeEpoch: 7 },
+      ],
+      [
+        {
+          operation: 'trigger-seeds',
+          workspace: workspaceA,
+          scope: 'scope-1',
+          definitionsRevision: 'definitions-1',
+          historyRevision: 'history-1',
+        },
+        {
+          operation: 'trigger-seeds',
+          workspace: workspaceB,
+          scope: 'scope-1',
+          definitionsRevision: 'definitions-1',
+          historyRevision: 'history-1',
+        },
+      ],
+      [
+        { operation: 'due', workspace: workspaceA, scope: 'scope-1', stateRevision: 'state-1' },
+        { operation: 'due', workspace: workspaceB, scope: 'scope-1', stateRevision: 'state-1' },
+      ],
+      [
+        { operation: 'snapshot', workspace: workspaceA, snapshotKey: 'snapshot-1' },
+        { operation: 'snapshot', workspace: workspaceB, snapshotKey: 'snapshot-1' },
+      ],
+    ]
+    const loader = new VerifiedHistoryLoader({ hmacKey: KEY })
+    for (const [left, right] of pairs) {
+      expect(verifiedHistoryOperationKey(left)).not.toBe(verifiedHistoryOperationKey(right))
+      expect(await loader.operation(left, () => 'left')).toBe('left')
+      expect(await loader.operation(right, () => 'right')).toBe('right')
+      expect(await loader.operation(left, () => 'mixed')).toBe('left')
+    }
+    expect(loader.stats().operationCacheHits).toBe(pairs.length)
+  })
+
   it('bounds caches, evicts oldest entries, and rejects overflow without queueing', async () => {
     const workspaceA = await tempWorkspace()
     const workspaceB = await tempWorkspace()
