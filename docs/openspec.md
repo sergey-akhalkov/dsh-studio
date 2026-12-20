@@ -68,18 +68,20 @@ substantive answer; every other explore guardrail still applies, so explore stil
   markers, including a secret first supplied in a follow-up; the selected model names each redaction
   without repeating the value (raw exposure to the child is disclosure).
 - `stop change delegation` or `normal mode` ends `codex_subagent` and `send_message` use for the
-  session; the report policy still applies. `stop answer pages` independently ends automatic report
-  creation and refinements, but not explicit requests or future automatic pages. If Codex fails or is
-  unavailable, the lead reports the failure in one line and answers as itself in the user's
-  language, without attributing the answer or report to Codex. These fallback and visual-report
-  rules apply even with `alwaysOn: false`.
+  session; the report policy still applies. `stop answer pages` independently suspends automatic
+  pages — including new Explore investigations and updates to existing reports — for the rest of the
+  session; an explicit one-off page request still renders that reply without resuming automatic
+  pages. If Codex fails or is unavailable, the lead reports the failure in one line and answers as
+  itself in the user's language, without attributing the answer or report to Codex. These fallback
+  and visual-report rules apply even with `alwaysOn: false`.
 - Before writing any report, the lead checks that the resolved `answer-me-with-html` supplies a
   compatible offline adapter policy covering offline rendering, workspace-confined writes, and
-  bounded Explore prototypes. Project and user skill precedence is preserved; an override is never
-  bypassed and the packaged renderer is never called directly. If the skill is missing, incompatible,
-  or the runtime is unsupported, or rendering fails after the permitted retries, the lead preserves
-  the chat answer, writes no report, states that no report was produced, leaves an existing report
-  unchanged, and omits missing or stale links and cards.
+  bounded Explore prototypes. Project and user skill precedence is preserved. With the compatible
+  shipped skill, the lead uses its standard renderer via `scripts/am.mjs`; a local override or a
+  missing/incompatible policy is never bypassed by calling the packaged renderer directly. If the
+  skill is missing, incompatible, or the runtime is unsupported, or rendering fails after the
+  permitted retries, the lead preserves the chat answer, writes no report, states that no report was
+  produced, leaves an existing report unchanged, and omits missing or stale links and cards.
 - As a narrow Explore exception, the lead may write only the report draft, rendered HTML, and
   renderer state under `<workspace>/.tmp/answers/` without separate confirmation. The Codex child
   writes nothing, including those temporary files. Neither agent implements the proposal, installs
@@ -126,10 +128,11 @@ result or environmental limitation in the change's acceptance evidence:
    proposal. Confirm a text-only reply and unchanged draft and HTML. Repeat the request explicitly
    asking for HTML; confirm rendering, renewed checks, and presentation at the same path without a
    second report.
-5. **Suspension independence.** Say `stop answer pages` and continue with a substantive change; confirm
-   no automatic report or refinement, while an explicit page request still updates without resuming
-   automatic pages. Confirm `stop change delegation` or `normal mode` leaves the visual-report policy
-   active.
+5. **Suspension independence.** Say `stop answer pages` and continue with a substantive change and a
+   new substantive investigation in the same session; confirm automatic pages, reports, refinements,
+   and new investigations stay suppressed, while an explicit one-off page request still renders
+   without resuming automatic pages. Confirm `stop change delegation` or `normal mode` leaves the
+   visual-report policy active.
 6. **Disabled Answer Page plugin and incompatible local override.** Repeat a substantive
    investigation and a refinement with a previous report first when the plugin is disabled and the
    skill is unavailable, then with a same-name project or user skill lacking the compatible adapter

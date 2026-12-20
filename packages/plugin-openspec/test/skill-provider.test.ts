@@ -209,7 +209,7 @@ describe('openspec plugin', () => {
     expect(text).toContain('this overrides "The Stance" and "Planning a Change"')
     expect(text).toContain('other guardrails apply, explore never implements')
     expect(text).toContain('Answer fact lookups directly')
-    expect(text).toContain('start read-only, text-only `codex_subagent`')
+    expect(text).toContain('Start read-only, text-only `codex_subagent`')
     expect(text).toContain(
       'with the redacted verbatim request in its original language and evidence pack',
     )
@@ -230,7 +230,12 @@ describe('openspec plugin', () => {
     expect(suspension).toContain('`normal mode`')
     expect(suspension).toContain('ends `codex_subagent`/`send_message`')
     expect(suspension).toContain('`stop answer pages`')
-    expect(suspension).toContain('not explicit requests or future automatic pages')
+    expect(suspension).toContain('suspends automatic pages for the rest of this session')
+    expect(suspension).toContain('including new investigations and updates')
+    expect(suspension).toContain(
+      'explicit one-off requests render without resuming automatic pages',
+    )
+    expect(text).not.toContain('future automatic pages')
     expect(text).toContain(
       "If Codex fails/unusable, report it in one line and answer yourself in the user's language",
     )
@@ -264,13 +269,26 @@ describe('openspec plugin', () => {
 
     expect(candidates.map((candidate) => candidate.name)).not.toContain('answer-me-with-html')
     expect(text).toContain('Respect local skill precedence')
-    expect(text).toContain("don't bypass overrides or call the packaged renderer")
     expect(text).toContain(
-      'Before writing, require compatible offline adapter policy from resolved `answer-me-with-html` (offline, workspace-confined, bounded prototypes)',
+      'Use the shipped `scripts/am.mjs` renderer when compatible; never bypass local overrides or missing/incompatible policy',
+    )
+    expect(text).not.toContain("don't bypass overrides or call the packaged renderer")
+    expect(text).toContain(
+      'before writing require compatible offline adapter policy from resolved `answer-me-with-html` (offline, workspace-confined, bounded prototypes)',
     )
     expect(text).toContain(
-      'If missing/incompatible or retries fail: keep chat answer, write no report, say no report was produced, leave old reports, omit stale links/cards',
+      'If missing/incompatible or retries fail: keep chat answer, write nothing, state no report was produced, leave old reports, omit stale links/cards',
     )
+  })
+
+  it('keeps new Explore investigations suspended for the session and allows one-off explicit pages', async () => {
+    const { text } = await loadExploreText()
+
+    expect(text).toContain(
+      '`stop answer pages` suspends automatic pages for the rest of this session, including new investigations and updates',
+    )
+    expect(text).toContain('explicit one-off requests render without resuming automatic pages')
+    expect(text).not.toContain('future automatic pages')
   })
 
   it('authorizes only lead-owned temporary report writes without child writes or implementation', async () => {
