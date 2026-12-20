@@ -377,6 +377,9 @@ import {
 } from './runs.js'
 import type { HandlerSpan } from './runtime/contracts.js'
 import type { HostRuntimeBridge } from './runtime/host-bridge.js'
+import { type OwnerIntakeGateDecision, OwnerIntakeRetry } from './runtime/owner-intake.js'
+import { OwnerIntakeFileStorage, ownerIntakeStateFile } from './runtime/owner-intake-storage.js'
+import { ProjectionStore } from './runtime/projections.js'
 import { HandlerLatencyRecorder, type MeasuredHandler, measuredCallback } from './runtime/spans.js'
 import {
   hostSubagentRunner as buildSubagentRunner,
@@ -3026,6 +3029,127 @@ export function apply(
       })
     return authPromise
   }
+  type OwnerEventInput = Parameters<typeof executionService.recordOwnerEvent>[0]
+  interface OwnerIntakeHandle {
+    readonly intake: OwnerIntakeRetry
+    readonly storage: OwnerIntakeFileStorage
+  }
+  /** One durable owner-intake queue per workspace, created on first observation. */
+  const ownerIntakes = new Map<string, OwnerIntakeHandle>()
+  const ownerInputValue = (value: unknown): OwnerEventInput | undefined => {
+    if (!isRecord(value)) return undefined
+    const { eventId, sourceKind, rootSessionId, originTurn, workspaceId, repositoryId } = value
+    if (
+      typeof eventId !== 'string' ||
+      typeof sourceKind !== 'string' ||
+      typeof rootSessionId !== 'string' ||
+      typeof workspaceId !== 'string' ||
+      typeof repositoryId !== 'string' ||
+      typeof originTurn !== 'number' ||
+      !Number.isSafeInteger(originTurn)
+    ) {
+      return undefined
+    }
+    return value as unknown as OwnerEventInput
+  }
+  const ownerIntakeFor = (workspace: string): OwnerIntakeHandle => {
+    const existing = ownerIntakes.get(workspace)
+    if (existing !== undefined) return existing
+    const workspaceId = workspaceStoreKey(workspace)
+    const storage = new OwnerIntakeFileStorage({
+      workspaceId,
+      file: ownerIntakeStateFile(workspace),
+      key: async () => {
+        const auth = await ensureAuth()
+        if (auth === undefined) throw new Error('the workflows host key is unavailable')
+        return auth.runtimeJournalKey()
+      },
+    })
+    const intake = new OwnerIntakeRetry({
+      workspaceId,
+      projections: new ProjectionStore(),
+      storage,
+      apply: async (observation) => {
+        const input = ownerInputValue(storage.payloadOf(observation.eventId))
+        if (input === undefined) {
+          return {
+            status: 'unresolved',
+            reason: 'the owner observation payload is unavailable or invalid',
+          }
+        }
+        try {
+          const result: unknown = await executionService.recordOwnerEvent(input)
+          if (isRecord(result)) {
+            if (result.status === 'ignored' && result.retryable === true) {
+              return {
+                status: 'retry',
+                reason:
+                  typeof result.reason === 'string' && result.reason.length > 0
+                    ? result.reason
+                    : 'the owner event write is temporarily unavailable',
+              }
+            }
+            if (result.status === 'unresolved') {
+              storage.forget(observation.eventId)
+              return {
+                status: 'unresolved',
+                reason:
+                  typeof result.message === 'string' && result.message.length > 0
+                    ? result.message
+                    : 'the owner event is unresolved',
+              }
+            }
+          }
+          storage.forget(observation.eventId)
+          return { status: 'applied' }
+        } catch (error) {
+          return {
+            status: 'retry',
+            reason: error instanceof Error ? error.message : 'the owner event write failed',
+          }
+        }
+      },
+    })
+    const handle: OwnerIntakeHandle = { intake, storage }
+    ownerIntakes.set(workspace, handle)
+    void intake.start().catch(() => undefined)
+    return handle
+  }
+  const ownerIntakeRefusal = (
+    decision: Extract<OwnerIntakeGateDecision, { allowed: false }>,
+    operation: string,
+  ): string => {
+    const listed = decision.eventIds.slice(0, 5).join(', ')
+    const more =
+      decision.eventIds.length > 5 ? ` and ${String(decision.eventIds.length - 5)} more` : ''
+    const subject = listed === '' ? 'the owner observation' : `owner observation ${listed}${more}`
+    if (decision.reason === 'owner_intake_pending') {
+      return `the ${operation} is refused: ${subject} for this session is still pending; retry the ${operation} after it settles`
+    }
+    if (decision.reason === 'owner_intake_unresolved') {
+      return `the ${operation} is refused: ${subject} is unresolved and needs reconciliation`
+    }
+    return `the ${operation} is refused: the durable owner-intake state is not ready or is unreadable; retry the ${operation} after it loads, or repair the runtime store if the failure persists`
+  }
+  const ownerIntakeCheck = (
+    workspace: string,
+    sessionId: string,
+    operation: string,
+  ): string | undefined => {
+    const decision = ownerIntakeFor(workspace).intake.checkProtected(sessionId)
+    return decision.allowed ? undefined : ownerIntakeRefusal(decision, operation)
+  }
+  const ownerIntakeRevision = (workspace: string, sessionId: string): string => {
+    const handle = ownerIntakes.get(workspace)
+    if (handle === undefined) return 'absent'
+    const decision = handle.intake.checkProtected(sessionId)
+    if (decision.allowed) return 'allow'
+    const digest = createHash('sha256')
+      .update(decision.eventIds.join('\u0000'))
+      .digest('hex')
+      .slice(0, 16)
+    return `${decision.reason}:${decision.retryable ? 'retry' : 'final'}:${digest}`
+  }
   /** The legacy sources the installed profile proves through its tools. */
   const installedLegacySources = (): Set<string> => {
     const installed = new Set<string>()
@@ -4432,6 +4556,7 @@ export function apply(
         )
         seedCheckedTasks(workspace, String(session.id))
         healthFor(workspace)
+        ownerIntakeFor(workspace)
         watchChanges(workspace)
         void loadDefinitions(workspace)
         recoverIfNeeded(workspace)
@@ -4448,6 +4573,10 @@ export function apply(
     prewarmPreparation.dispose()
     for (const health of healths.values()) health.dispose()
     healths.clear()
+    for (const handle of ownerIntakes.values()) {
+      void handle.intake.dispose().catch(() => undefined)
+    }
+    ownerIntakes.clear()
     for (const watcher of watchers.values()) void watcher.dispose()
     watchers.clear()
     watching.clear()
@@ -4521,65 +4650,6 @@ export function apply(
       if (timer !== undefined) clearTimeout(timer)
     }
   }
-  /** Owner-event writes still behind a contended execution lock, per session. */
-  const pendingOwnerEvents = new Map<string, Set<Promise<unknown>>>()
-  /** A write that failed under timeout poisons protected actions until retried. */
-  const poisonedOwnerEvents = new Map<string, Set<string>>()
-  const ownerRetryAttempts = new Map<string, number>()
-  const trackOwnerEvent = (
-    workspace: string,
-    session: string,
-    eventId: string,
-    work: Promise<unknown>,
-    retry?: () => Promise<unknown>,
-  ): void => {
-    const key = observationKey(workspace, session)
-    const retryKey = `${key}\u0000${eventId}`
-    const pending = pendingOwnerEvents.get(key) ?? new Set<Promise<unknown>>()
-    pending.add(work)
-    pendingOwnerEvents.set(key, pending)
-    const clear = (result: unknown): void => {
-      const retryable = isRecord(result) && result.status === 'ignored' && result.retryable === true
-      const poisoned = poisonedOwnerEvents.get(key) ?? new Set<string>()
-      if (retryable) {
-        poisoned.add(eventId)
-        poisonedOwnerEvents.set(key, poisoned)
-        if (retry !== undefined) {
-          const attempt = ownerRetryAttempts.get(retryKey) ?? 0
-          ownerRetryAttempts.set(retryKey, attempt + 1)
-          const delay = Math.min(30_000, 100 * 2 ** Math.min(attempt, 8))
-          const timer = setTimeout(() => {
-            if (pluginDisposed) return
-            let next: Promise<unknown>
-            try {
-              next = retry()
-            } catch {
-              next = Promise.resolve({
-                status: 'ignored',
-                reason: 'the owner event retry failed',
-                retryable: true,
-              })
-            }
-            trackOwnerEvent(workspace, session, eventId, next, retry)
-          }, delay)
-          timer.unref?.()
-        }
-      } else if (isRecord(result)) {
-        poisoned.delete(eventId)
-        ownerRetryAttempts.delete(retryKey)
-        if (poisoned.size === 0 && poisonedOwnerEvents.get(key) === poisoned) {
-          poisonedOwnerEvents.delete(key)
-        }
-      }
-      pending.delete(work)
-      if (pending.size === 0 && pendingOwnerEvents.get(key) === pending)
-        pendingOwnerEvents.delete(key)
-    }
-    void work.then(clear, () => clear(undefined))
-  }
-  const ownerEventsPending = (workspace: string, session: string): boolean =>
-    (poisonedOwnerEvents.get(observationKey(workspace, session))?.size ?? 0) > 0 ||
-    (pendingOwnerEvents.get(observationKey(workspace, session))?.size ?? 0) > 0
   const nextObservationSeq = (session: string): number => {
     const next = observationSeq.get(session) ?? 0
     observationSeq.set(session, next + 1)
@@ -6826,7 +6896,7 @@ export function apply(
               if (Array.isArray(events)) {
                 let eventTurn = 0
                 let latestGoalChange: string | undefined
-                const ownerWrites: Promise<unknown>[] = []
+                const ownerIntake = ownerIntakeFor(activeWorkspace)
                 for (const [index, event] of events.entries()) {
                   if (!isRecord(event)) continue
                   const data = isRecord(event.data) ? event.data : undefined
@@ -6861,15 +6931,11 @@ export function apply(
                     ...(text === undefined ? {} : { text }),
                     ...(goalEpochValue === undefined ? {} : { goalEpoch: goalEpochValue }),
                   }
-                  const writeOwnerEvent = (): Promise<unknown> =>
-                    executionService.recordOwnerEvent(ownerInput).catch(() => ({
-                      status: 'ignored' as const,
-                      reason: 'the owner event write failed',
-                      retryable: true,
-                    }))
-                  const ownerWrite = writeOwnerEvent()
-                  trackOwnerEvent(activeWorkspace, sessionId, eventId, ownerWrite, writeOwnerEvent)
-                  ownerWrites.push(ownerWrite)
+                  const intakeEventId = `${sessionId}\u0000${eventId}`
+                  ownerIntake.storage.remember(intakeEventId, ownerInput)
+                  void ownerIntake.intake
+                    .submit({ eventId: intakeEventId, scopeId: sessionId })
+                    .catch(() => undefined)
                 }
                 if (
                   latestGoalChange !== undefined &&
@@ -14178,14 +14244,9 @@ export function apply(
               reason: `the archive command runs in "${resolvedWorkdir}", outside the session workspace "${normalize(workspace)}"; its evidence cannot authorize this archive`,
             }
           }
+          const intakeRefusal = ownerIntakeCheck(workspace, sessionId, 'archive')
+          if (intakeRefusal !== undefined) return { kind: 'deny', reason: intakeRefusal }
           if (!statusRead) await recoverIfNeeded(workspace)
-          if (ownerEventsPending(workspace, sessionId)) {
-            return {
-              kind: 'deny',
-              reason:
-                'workflows is still saving the preceding owner event; retry the archive after it settles',
-            }
-          }
           if (observationsPending(workspace, sessionId)) {
             return {
               kind: 'deny',
@@ -14227,13 +14288,8 @@ export function apply(
           }
         }
         if (parseMergeCommand(command, { base: 'main' }) !== undefined) {
-          if (ownerEventsPending(workspace, sessionId)) {
-            return {
-              kind: 'deny',
-              reason:
-                'workflows is still saving the preceding owner event; retry the merge after it settles',
-            }
-          }
+          const intakeRefusal = ownerIntakeCheck(workspace, sessionId, 'merge')
+          if (intakeRefusal !== undefined) return { kind: 'deny', reason: intakeRefusal }
           if (observationsPending(workspace, sessionId)) {
             return {
               kind: 'deny',
@@ -14292,12 +14348,9 @@ export function apply(
         return undefined
       })()
       if (exec.name === 'update_goal') {
-        if (ownerEventsPending(workspace, sessionId)) {
-          return {
-            kind: 'deny',
-            reason:
-              'workflows is still saving the preceding owner event; retry goal completion after it settles',
-          }
+        if (isRecord(exec.arguments) && exec.arguments.action === 'complete') {
+          const intakeRefusal = ownerIntakeCheck(workspace, sessionId, 'goal completion')
+          if (intakeRefusal !== undefined) return { kind: 'deny', reason: intakeRefusal }
         }
         await awaitObservations(workspace, sessionId)
       }
@@ -14410,10 +14463,9 @@ export function apply(
       definitionLoadFailed.get(workspace) === true ? 1 : 0,
       definitionsReady(workspace) === undefined ? 0 : 1,
       sessionShellResults.get(sessionId)?.length ?? 0,
-      pendingOwnerEvents.get(ownerKey)?.size ?? 0,
-      poisonedOwnerEvents.get(ownerKey)?.size ?? 0,
       pendingObservations.get(ownerKey)?.size ?? 0,
       involvedChangesBySession.get(`${workspace}\u0000${sessionId}`)?.size ?? 0,
+      ownerIntakeRevision(workspace, sessionId),
     ].join('|')
   }
   const preExecuteStoreRevision = (workspace: string): string => String(runStoreRevision(workspace))
@@ -14548,15 +14600,15 @@ export function apply(
     backgroundTask(workspace, 'pre-execute', async () => {
       try {
         await ensureAuth().catch(() => undefined)
+        await ownerIntakeFor(workspace)
+          .intake.start()
+          .catch(() => undefined)
         await loadDefinitions(workspace)
         await recoverIfNeeded(workspace).catch(() => undefined)
         if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration) return
         for (let attempt = 0; attempt < 3000; attempt += 1) {
           if (pluginDisposed || sessionGeneration(sessionId) !== requestedGeneration) return
-          if (
-            !ownerEventsPending(workspace, sessionId) &&
-            !observationsPending(workspace, sessionId)
-          ) {
+          if (!observationsPending(workspace, sessionId)) {
             break
           }
           await new Promise((resolve) => setTimeout(resolve, 10))
@@ -14914,6 +14966,8 @@ export function apply(
           )
         }
       }
+      const intakeRefusal = ownerIntakeCheck(workspace, String(agent.session.id), 'merge')
+      if (intakeRefusal !== undefined) return managedMergeFailure(intakeRefusal)
       const managed = await managedMergeDecision(workdir, command)
       if (expectedKey !== undefined && managedMergeDecisionKey(managed) !== expectedKey) {
         return managedMergeFailure(
@@ -15672,6 +15726,15 @@ export function apply(
       await ensureAuth()
       const auth = storedAuth
       if (auth === undefined) return
+      await ownerIntakeFor(workspace)
+        .intake.start()
+        .catch(() => undefined)
+      if (stopped()) return
+      const intakeRefusal = ownerIntakeCheck(workspace, liveSessionId, 'close')
+      if (intakeRefusal !== undefined) {
+        steer(intakeRefusal)
+        return
+      }
       const definitions = await definitionsFor(workspace)
       const snapshot = await stableRunsCached(workspace, auth)
       if (sessionGenerationAtEntry !== sessionGeneration(String(payload.agent.session.id))) {
