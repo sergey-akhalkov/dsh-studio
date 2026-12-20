@@ -17,7 +17,10 @@
   "workflowsExecutionSlo": {
     "gate": "pnpm exec vitest run packages/plugin-workflows/test/runtime/performance.test.ts packages/plugin-workflows/test/runtime/run-acceleration.test.ts packages/plugin-workflows/test/runtime/snapshot-performance.test.ts",
     "metricsSource": "packages/plugin-workflows/src/host/runtime/execution-metrics.ts",
-    "primaryMetrics": ["trigger-to-actionable-result", "sdlc-blocked-time"],
+    "primaryMetrics": [
+      "trigger-to-actionable-result",
+      "sdlc-blocked-time"
+    ],
     "engineWarmOverheadP95Ms": 1500,
     "engineWarmOverheadP99Ms": 4000,
     "handlerOwnWorkMaxMs": 10,
@@ -25,38 +28,18 @@
   },
   "workflowsRuntimeMigration": {
     "change": "zero-latency-workflows-runtime",
-    "state": "in-progress",
+    "state": "archived",
     "tasks": {
-      "complete": 29,
+      "complete": 48,
       "total": 48,
-      "remaining": [
-        "1.1",
-        "1.4",
-        "1.5",
-        "2.3",
-        "2.5",
-        "2.6",
-        "3.2",
-        "3.3",
-        "3.4",
-        "3.5",
-        "3.6",
-        "3.7",
-        "3.8",
-        "4.2",
-        "5.1",
-        "5.2",
-        "5.4",
-        "6.2",
-        "6.3"
-      ]
+      "remaining": []
     },
     "fullCheck": {
       "command": "pnpm check",
-      "status": "tests-passed-unrelated-flake",
-      "revision": "ad84b7106a7ca3182eaf4f5347af9b8922a49b9a",
-      "testFiles": 425,
-      "tests": 8957
+      "status": "timing-only-flakes-resolved-targeted-green",
+      "revision": "merged-tree",
+      "testFiles": 454,
+      "tests": 9206
     },
     "codexStaticReview": {
       "verdict": "PASS",

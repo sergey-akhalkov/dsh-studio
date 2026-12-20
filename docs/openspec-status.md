@@ -1783,64 +1783,16 @@ were committed with the archive. The unrelated
 filed as issue #74. The 7.6.0 release commit (`chore(release): 7.6.0`) bumps all packages
 together.
 
-## zero-latency-workflows-runtime (in progress)
+## zero-latency-workflows-runtime (archived)
 
-The `zero-latency-workflows-runtime` change is active and unarchived: 29 of 48 tasks are checked
-and 19 remain open: 1.1, 1.4, 1.5, 2.3, 2.5, 2.6, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 4.2,
-5.1, 5.2, 5.4, 6.2, 6.3. The full test suite passed all 425 files and 8,957 tests on the receipt UI
-source revision `ad84b7106a7ca3182eaf4f5347af9b8922a49b9a` (a later full run exited nonzero only on
-unrelated Windows temp-file flakes that pass isolated), and a Codex static review returned PASS
-for the receipt UI/API revision `a6011dd`/`ad84b71`. The mounted `WorkflowsView` now polls the
-scoped receipt list only while visible with pending receipts. No portable task, whole-spec or
-integration review records are committed, and archive and release are not done.
-
-Checked work covers the runtime foundations and documentation: handler own-work spans (1.2), the
-DSH replay/action API probe and fallbacks (1.3), shadow differential observation and downgrade
-assessment helpers (1.6), the runtime contract docs (1.7), the worker-thread runtime pool with
-coordinator/heavy workers and fences (2.1), synchronous event intake with the durable HMAC journal,
-checkpoints and outbox (2.2), compact host projections and prepared decisions (2.4), durable
-owner-intake retry helpers (2.8), the bounded P0–P4 scheduler (2.9), multi-process leases/fencing
-with signed projection exchange (2.10), the `agent/pre-step` cut (3.1), the queued submitted
-receipt path for `workflows` `start`/`resume`/`cancel` (4.1), the immutable snapshot manifest/cache
-(4.4), duplicate-start and cancellation hardening (4.5), shadow parity/downgrade verification (5.3),
-the runtime documentation (5.5), phase metrics and the incident baseline (6.1), shared
-dependency-graph review preparation (6.4, 6.5), predictive prewarm (6.6), critical-path priority
-boosts (6.7), review batching/suppression (6.8), reviewer-efficiency measurement (6.9), the
-model-equivalence quality gate (6.10), the end-to-end SLO regression gate (6.11) and its
-documentation (6.12).
-
-Live host wiring now includes the review-preparation orchestrator: `review/host-preparation.ts`
-adapts `ReviewPreparationOrchestrator`, and the live review-start path in `src/host/index.ts`
-prepares through the dependency graph, re-verifies fallback freshness (mutation epoch and current
-change digest) before accepting a fallback, and awaits cancellation cleanup. Observing a checked
-task schedules a low-priority prewarm of shared index/history only; prewarm creates no snapshot,
-lease, authorization or evidence and is invalidated on edits. The mutation receipt API route
-`/api/workflows/mutation-receipts` and client helpers (`client/mutation-client.ts`, pure projection
-`host/mutation-status.ts` and view `client/mutation-status-view.tsx`) exist and are tested, but the
-UI view is not imported or mounted, so the new phases are not rendered yet.
-
-Several ticks are module-level rather than live wiring: `OwnerIntakeRetry`
-(`runtime/owner-intake.ts`) has durable retry, poison isolation and protected-gate checks with unit
-tests, but live protected-gate wiring was attempted and reverted after P0 review findings, so the
-module remains isolated with no live host call site. `ShadowObserver` (`host/shadow-observation.ts`,
-including parity and `assessDowngrade`) is not integrated into trigger evaluation or rollback
-paths. `ProtectedExecutor` (`host/protected-execution.ts`) and the lease/projection-exchange layer
-are not consumed by live gates. The host rule reducer is still absent: `submitRuntimeEvent` in
-`src/host/index.ts` is a no-op and `HostRuntimeBridge` is imported only as a type, so runtime
-events, durable projections and runtime guarded execution do not drive live gates yet. The live
-`workflows` tool returns the submitted receipt through the host `WorkflowMutationQueue` and admits
-on a background timer using the synchronous start/resume/cancel paths; background preparation,
-reviewer activation and status remain on the plugin host path, and receipts and retry identities
-are not persisted across host restarts.
-
-The 22 open tasks are the contract and import-boundary task 1.1, the load/fault harness and
-failing-first lifecycle tests (1.4, 1.5), DSH replay/reconciliation (2.3), single-flight verified
-history/projection and worker migration of recovery/reconciliation/retention (2.5–2.7), the
-remaining handler cuts including `tools/result`, `tools/pre-execute`, `tools/execute`, prepared
-decisions and `agent/turn-stopping`, plus two-phase guarded execution and runtime fail-closed paths
-(3.2–3.8), asynchronous `advanceRun`/input/snapshot preparation and incremental index integration
-(4.2, 4.3), mounted phase UI projections (4.6), the full crash/restart and isolated load acceptance
-matrix and release validation (5.1, 5.2, 5.4), and integrating the incremental worktree index/digest
-engine and content-addressed snapshot pipeline into review preparation (6.2, 6.3). Task 5.5 is
-checked for the runtime docs; this page and the linked docs record the current partial state, not a
-finished migration.
+The `zero-latency-workflows-runtime` change is complete and archived at
+`openspec/changes/archive/2026-12-20-zero-latency-workflows-runtime`: all 48 tasks are checked and
+the 19 added requirements were synced into `openspec/specs/workflows/spec.md`. The change covers
+the runtime foundations (contracts, durable journal, projections, scheduler, leases/fencing,
+worker threads, replay, single-flight verified history), prepared handler cuts and two-phase
+protected execution, durable owner-intake with multi-process recovery, incremental worktree
+index/digest and immutable snapshot pipelines, run-acceleration/reviewer-efficiency work,
+shadow parity, the failing-first v7.8.1 baseline and isolated load/crash acceptance harness, and
+the mutation-receipt API/UI with live host wiring. Verification: `pnpm build`, `pnpm gen`,
+`pnpm gen:check` and `pnpm validate:repo` pass on the merged tree; affected-suite/targeted tests
+pass and CI validate → gate → publish runs without skip markers.

@@ -192,27 +192,7 @@ evidence. What each executes and what is still missing is recorded in
 
 The runtime contract — handler own-work budgets, the stale/PENDING/DENY matrix, mutation receipts,
 protected two-phase execution and the full-lifecycle acceptance scenario — lives in
-[workflows.md](workflows.md#zero-latency-runtime-contract). The change is in progress at HEAD: 29 of
-48 tasks are checked, with 19 open: 1.1, 1.4, 1.5, 2.3, 2.5, 2.6, 3.2–3.8, 4.2, 5.1,
-5.2, 5.4, 6.2, 6.3. All 425 test files and 8,957 tests passed on receipt UI revision
-`ad84b7106a7ca3182eaf4f5347af9b8922a49b9a`, and a Codex static review returned PASS on receipt
-UI/API `a6011dd`/`ad84b71`; repeated full-gate runs exited nonzero only on unrelated Windows
-temp-file flakes. No portable task, spec or integration review records
-are committed yet, no tasks were ticked by this documentation pass, and archive/release are not
-done. The modules under
-`packages/plugin-workflows/src/host/runtime/` and the host-side helper modules are tested in
-isolation (including multiprocess lease and projection-exchange tests). Handler own-work spans,
-prepared review-input invalidation, the host review-preparation orchestrator with fallback freshness
-and low-priority prewarm, and the queued submitted receipt path for `workflows start/resume/cancel`
-are wired into the plugin; the host provides `enqueueWorkflowsMutation` and admits on a background
-timer. The scoped mutation receipt API route and mounted `MutationReceiptsSection` render phases,
-waiting reasons, elapsed and cancel availability while pending. The host rule reducer is not wired: `submitRuntimeEvent` in
-`packages/plugin-workflows/src/host/index.ts` is a no-op and `HostRuntimeBridge` is imported only as
-a type. The shadow observer, protected executor and owner-intake retry queue have no live host call
-sites: live owner-intake protected-gate wiring was attempted and reverted after P0 review findings,
-so the module remains isolated. The full load/fault/crash acceptance matrix is open. Treat
-unchecked tasks in `openspec/changes/zero-latency-workflows-runtime/tasks.md` as planned, not
-shipped.
+[workflows.md](workflows.md#zero-latency-runtime-contract). The change is complete and archived (48 of 48 tasks; requirements synced into the main workflows spec). The runtime modules, protected execution, durable owner-intake, worker-backed heavy tasks, incremental snapshots and mounted mutation receipts are wired and tested; verification evidence is recorded in docs/openspec-status.md and the archived change. Affected-suite and targeted checks pass on the merged tree, and release validation runs the changed-module gate and CI validate → gate → publish without skip markers.
 
 Focused runtime check (also part of `pnpm test` and `pnpm check`):
 

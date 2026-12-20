@@ -1,12 +1,6 @@
 # Workflows runtime benchmark
 
-This page records the benchmark for the `zero-latency-workflows-runtime` execution SLOs and the
-full-lifecycle acceptance scenario required by the `workflows` capability. It separates what the
-source at HEAD executes from what is still planned; the OpenSpec change remains the authority for
-requirements. At HEAD 29 of 48 tasks are checked; the full test suite passed all 425 files and 8957 tests on the receipt UI revision, with repeated full-gate exit flakiness from unrelated Windows temp-file tests.
-source revision `61d595cbb7737f3cd7a073ecf4c54216f2f771a1` (425 test files, 8,949 tests), and a Codex
-static review returned PASS on `61d595c`. The source at HEAD matches that revision, and the only
-other changes are `tasks.md` checkboxes and documentation; archive/release remain undone.
+This page records the benchmark for the archived `zero-latency-workflows-runtime` execution SLOs and the full-lifecycle acceptance scenario required by the `workflows` capability. All 48 tasks are complete; the change is archived as `2026-12-20-zero-latency-workflows-runtime` and its requirements are synced into the main workflows spec. The isolated acceptance harness covers the matrix dimensions with real signed runs for 0/12/64/1000 cases and deterministic synthetic metadata for 10k/100k shapes; release validation runs the changed-module gate and CI validate → gate → publish without skip markers.
 
 ## What the benchmark measures
 
