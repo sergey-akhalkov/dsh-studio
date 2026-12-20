@@ -1491,6 +1491,50 @@ describe('root integration queue and frozen batches', () => {
     expect(unverifiedStop).toMatchObject({ ok: false, code: 'RESULT_UNVERIFIED' })
     expect(git(root, 'rev-parse', 'main')).toBe(base)
 
+    // A failing cleanup abort must surface RESULT_UNVERIFIED and leave the
+    // unfinished merge state for explicit recovery instead of guessing.
+    const abortFailure = new AbortController()
+    const failedAbort = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch: authBatch,
+      dependenciesSatisfied: true,
+      signal: abortFailure.signal,
+      authorize: async () => ({ ok: true }),
+      runGit: async (args, cwd, signal) => {
+        if (
+          args[0] === 'merge' &&
+          args[1] === '--no-ff' &&
+          args[2] === '--no-edit' &&
+          args[3] !== undefined
+        ) {
+          await defaultGit([...args, '--no-commit'], cwd, new AbortController().signal)
+          abortFailure.abort()
+          throw new Error('stopped during merge')
+        }
+        if (args[0] === 'merge' && args[1] === '--abort') {
+          throw new Error('abort failed')
+        }
+        return await defaultGit(args, cwd, signal)
+      },
+    })
+    expect(failedAbort).toMatchObject({ ok: false, code: 'RESULT_UNVERIFIED' })
+    const pendingAfterFailedAbort = (
+      await defaultGit(
+        ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'],
+        root,
+        new AbortController().signal,
+      )
+    )
+      .toString('utf8')
+      .trim()
+    expect(pendingAfterFailedAbort).not.toBe('')
+    await defaultGit(['merge', '--abort'], root, new AbortController().signal)
+    expect(git(root, 'rev-parse', 'main')).toBe(base)
+
     // Advance the target in a way that conflicts with auth but not with gamma.
     await write(root, 'src/shared.ts', 'export const shared = 3\n')
     const advancedBase = await commit(root, 'advance target')

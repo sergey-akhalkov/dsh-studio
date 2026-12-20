@@ -1719,6 +1719,7 @@ export async function integrateRootCandidate(input: {
       // aborted command did not commit.
       const cleanupSignal = new AbortController().signal
       let mergeError: unknown
+      let abortError: unknown
       try {
         await runGit(
           ['merge', '--no-ff', '--no-edit', branchHead],
@@ -1735,9 +1736,11 @@ export async function integrateRootCandidate(input: {
         // Abort only the merge this attempt started; a pre-existing merge state
         // must never be destroyed by a failed integration.
         if (pendingAfter.readable && pendingAfter.head === branchHead) {
-          await runGit(['merge', '--abort'], input.targetWorkspace, cleanupSignal).catch(
-            () => undefined,
-          )
+          try {
+            await runGit(['merge', '--abort'], input.targetWorkspace, cleanupSignal)
+          } catch (error) {
+            abortError = error
+          }
         }
       }
       const mergedSymbolic = await readTargetSymbolic(cleanupSignal).catch(() => undefined)
@@ -1778,6 +1781,14 @@ export async function integrateRootCandidate(input: {
               cleanupSignal,
             ).catch(() => 'the authorized merge commit could not be verified')
       if (mergeInvalid !== undefined || mergedHead === undefined) {
+        if (abortError !== undefined) {
+          return fail(
+            'RESULT_UNVERIFIED',
+            `the managed merge abort failed: ${abortError instanceof Error ? abortError.message : String(abortError)}`,
+            true,
+            { failedChange: input.change },
+          )
+        }
         const finalPending = await readMergeHead(cleanupSignal).catch(() => ({
           readable: false as const,
         }))

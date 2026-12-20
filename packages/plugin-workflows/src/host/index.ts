@@ -16578,9 +16578,6 @@ export function apply(
               'the source branch, target branch or checkout head moved before the protected merge; no merge was executed',
             )
           }
-          const lateIntake = ownerIntakeCheck(workspace, mergeActorSession, 'merge')
-          if (lateIntake !== undefined) throw new Error(lateIntake)
-          if (mergeStopped()) throw new Error('the call was stopped before execution')
           const cleanupSignal = new AbortController().signal
           const cleanupGit = (
             args: readonly string[],
@@ -16617,6 +16614,11 @@ export function apply(
               'the target worktree already has an unfinished merge; the pre-existing merge was left untouched',
             )
           }
+          // Re-check intake and Stop synchronously immediately before spawning
+          // git: no await may sit between these checks and the merge call.
+          const finalIntake = ownerIntakeCheck(workspace, mergeActorSession, 'merge')
+          if (finalIntake !== undefined) throw new Error(finalIntake)
+          if (mergeStopped()) throw new Error('the call was stopped before execution')
           let mergeError: unknown
           try {
             await defaultGit(['merge', '--no-ff', '--no-edit', pinnedBranch], workdir, exec.signal)
@@ -16627,8 +16629,24 @@ export function apply(
             const pendingOnError = await readPendingMergeHead()
             // Never abort a foreign or unreadable merge state; only the merge
             // this operation started (MERGE_HEAD === pinnedBranch) is ours.
-            if (pendingOnError.readable && pendingOnError.head === pinnedBranch) {
-              await defaultGit(['merge', '--abort'], workdir, cleanupSignal).catch(() => undefined)
+            if (!pendingOnError.readable) {
+              throw new Error(
+                'RESULT_UNVERIFIED: the target worktree merge state could not be read after a failed merge; no merge state was aborted',
+              )
+            }
+            if (pendingOnError.head !== undefined && pendingOnError.head !== pinnedBranch) {
+              throw new Error(
+                'RESULT_UNVERIFIED: the target worktree has a foreign unfinished merge; it was left untouched',
+              )
+            }
+            if (pendingOnError.head === pinnedBranch) {
+              try {
+                await defaultGit(['merge', '--abort'], workdir, cleanupSignal)
+              } catch (abortError) {
+                throw new Error(
+                  `RESULT_UNVERIFIED: the managed merge abort failed: ${boundedError(abortError)}`,
+                )
+              }
             }
           }
           const pendingAfter = await readPendingMergeHead()
@@ -16664,19 +16682,31 @@ export function apply(
           if (!confirmedMerged) {
             if (!pendingAfter.readable) {
               throw new Error(
-                'the target worktree merge state could not be verified; no foreign merge state was aborted',
+                'RESULT_UNVERIFIED: the target worktree merge state could not be verified; no merge state was aborted',
               )
             }
-            if (pendingAfter.head !== undefined && pendingAfter.head !== pinnedBranch) {
+            if (pendingAfter.head !== undefined) {
               throw new Error(
-                'the target worktree has a foreign unfinished merge; it was left untouched',
+                'RESULT_UNVERIFIED: an unfinished merge remains in the target worktree; the merge outcome is not verified',
               )
+            }
+            const confirmedOriginalState =
+              headAfter === pinnedBase &&
+              symbolicAfter === targetRef &&
+              branchAfter === pinnedBranch &&
+              baseAfter === pinnedBase
+            if (!confirmedOriginalState) {
+              throw new Error(
+                'RESULT_UNVERIFIED: the managed merge could not be verified as committed or as an unchanged original checkout',
+              )
+            }
+            if (mergeStopped()) {
+              throw new Error('CANCELLED: the managed merge was stopped before commit')
             }
             if (mergeError !== undefined) throw mergeError
-            if (mergeStopped()) {
-              throw new Error('the call was stopped before execution; the merge did not commit')
-            }
-            throw new Error('the managed merge outcome could not be verified after completion')
+            throw new Error(
+              'RESULT_UNVERIFIED: the managed merge outcome could not be verified after completion',
+            )
           }
         },
       })

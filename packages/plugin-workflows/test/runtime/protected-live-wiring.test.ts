@@ -779,4 +779,53 @@ describe('live protected action wiring', () => {
       gate.authorize = original
     }
   })
+
+  it('rechecks owner intake after a new owner event arrives during managed merge preparation', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { target, initial, git } = await changeMergeFixture()
+    const host = fakeHost(target)
+    apply(host.ctx as never)
+    const gate = host.provided.get('workflowsMergeGate') as {
+      authorize(input: unknown): Promise<{ ok: boolean; reason?: string }>
+    }
+    const original = gate.authorize
+    gate.authorize = async () => ({ ok: true })
+    try {
+      const command = 'git merge lane/auth'
+      await allowPreExecute(host, 'call-merge-late-owner-prepare', 'pwsh', { command })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const journal = new OwnerIntakeIncomingJournal({
+        workspaceId: workspaceStoreKey(target),
+        file: ownerIntakeIncomingFile(target),
+        key: () => auth.runtimeJournalKey(),
+      })
+      await journal.enqueue(
+        { eventId: 'evt-merge-late-owner', scopeId: 'session-1' },
+        { eventId: 'evt-merge-late-owner', scopeId: 'session-1' },
+      )
+      let ordinary = false
+      const result = await host.emit(
+        'tools/execute',
+        {
+          agent: host.agent,
+          callId: 'call-merge-late-owner-execute',
+          name: 'pwsh',
+          arguments: { command },
+          signal: new AbortController().signal,
+        },
+        async () => {
+          ordinary = true
+          return { isError: false }
+        },
+      )
+      expect(ordinary).toBe(false)
+      expect(result).toMatchObject({ isError: true })
+      expect(JSON.stringify(result)).toMatch(
+        /still pending|evt-merge-late-owner|owner observation/u,
+      )
+      expect(git(target, 'rev-parse', 'refs/heads/main')).toBe(initial)
+    } finally {
+      gate.authorize = original
+    }
+  })
 })
