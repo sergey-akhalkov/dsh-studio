@@ -691,6 +691,7 @@ function ownedPathMatches(path, owned) {
     });
 }
 const indexFlagCache = new Map();
+const indexExcludeRevisions = new WeakMap();
 const inputTreeCache = new WeakMap();
 /**
  * Split, sparse, v4 or special-flag indexes are not proven by plain entry
@@ -777,27 +778,25 @@ function indexFlagsAllowIdentity(bytes) {
     }
     return 'fallback';
 }
-async function indexAllowsIdentityFastPath(root, signal) {
+async function gitDirOf(root) {
+    const dotGit = resolve(root, '.git');
+    const dotGitInfo = await lstat(dotGit);
+    if (dotGitInfo.isDirectory())
+        return dotGit;
+    if (!dotGitInfo.isFile())
+        return undefined;
+    const pointer = await readFile(dotGit, 'utf8');
+    const line = pointer.split(/\r?\n/u).find((candidate) => candidate.startsWith('gitdir:'));
+    if (line === undefined)
+        return undefined;
+    const target = line.slice('gitdir:'.length).trim();
+    if (target === '')
+        return undefined;
+    return isAbsolute(target) ? target : resolve(root, target);
+}
+async function indexAllowsIdentityFastPath(gitDir, signal) {
     try {
-        const dotGit = resolve(root, '.git');
-        const dotGitInfo = await lstat(dotGit);
-        let indexPath;
-        if (dotGitInfo.isDirectory()) {
-            indexPath = join(dotGit, 'index');
-        }
-        else if (dotGitInfo.isFile()) {
-            const pointer = await readFile(dotGit, 'utf8');
-            const line = pointer.split(/\r?\n/u).find((candidate) => candidate.startsWith('gitdir:'));
-            if (line === undefined)
-                return false;
-            const target = line.slice('gitdir:'.length).trim();
-            if (target === '')
-                return false;
-            indexPath = join(isAbsolute(target) ? target : resolve(root, target), 'index');
-        }
-        else {
-            return false;
-        }
+        const indexPath = join(gitDir, 'index');
         const info = await stat(indexPath, { bigint: true });
         const stamp = `${String(info.size)}:${String(info.mtimeNs)}:${String(info.ctimeNs)}:${String(info.ino)}`;
         const cached = indexFlagCache.get(indexPath);
@@ -812,12 +811,36 @@ async function indexAllowsIdentityFastPath(root, signal) {
         return false;
     }
 }
+async function gitExcludeDigest(gitDir, signal) {
+    try {
+        const bytes = await readFile(join(gitDir, 'info', 'exclude'));
+        return createHash('sha256').update(bytes).digest('hex');
+    }
+    catch (error) {
+        throwIfAborted(signal, error);
+        return isMissingPathError(error) ? 'missing' : undefined;
+    }
+}
 async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, ownedPaths) {
-    if (!(await indexAllowsIdentityFastPath(root, signal)))
+    let gitDir;
+    try {
+        gitDir = await gitDirOf(root);
+    }
+    catch (error) {
+        throwIfAborted(signal, error);
+        return undefined;
+    }
+    if (gitDir === undefined)
+        return undefined;
+    if (!(await indexAllowsIdentityFastPath(gitDir, signal)))
+        return undefined;
+    const excludeBefore = await gitExcludeDigest(gitDir, signal);
+    if (excludeBefore === undefined)
         return undefined;
     const index = worktreeIndexFor(root, runGit);
+    const needsFullRefresh = indexExcludeRevisions.get(index) !== excludeBefore;
     try {
-        await index.refresh({ signal });
+        await index.refresh(needsFullRefresh ? { full: true, signal } : { signal });
     }
     catch (error) {
         throwIfAborted(signal, error);
@@ -825,11 +848,19 @@ async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, o
     }
     if (!index.completeness || index.headOid === undefined)
         return undefined;
+    const excludeDigest = await gitExcludeDigest(gitDir, signal);
+    if (excludeDigest === undefined)
+        return undefined;
+    if (excludeDigest !== excludeBefore) {
+        throw new Error('the reviewed worktree inputs changed while the input tree was being built');
+    }
+    indexExcludeRevisions.set(index, excludeDigest);
     const captured = {
         digest: index.canonicalDigest(),
         headOid: index.headOid,
         indexRevision: index.indexRevision,
         generation: index.generation,
+        excludeDigest,
     };
     const filtersKey = `${relChange}\u0000${ownedPaths === undefined ? '*' : ownedPaths.join('\u0000')}`;
     const cached = inputTreeCache.get(index)?.get(filtersKey);
@@ -837,7 +868,8 @@ async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, o
         cached.digest === captured.digest &&
         cached.headOid === captured.headOid &&
         cached.indexRevision === captured.indexRevision &&
-        cached.generation === captured.generation) {
+        cached.generation === captured.generation &&
+        cached.excludeDigest === captured.excludeDigest) {
         return cached.tree;
     }
     const included = (path) => !ignoredForDigest(path) &&
@@ -876,6 +908,11 @@ async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, o
             return undefined;
         if (entry.type === 'missing')
             continue;
+        if (!index.trackedEntries.has(path) && !index.untrackedEntries.has(path)) {
+            // git rm --cached leaves the file on disk without an index entry or an
+            // untracked status; only the legacy exclude-aware listing can decide visibility.
+            return undefined;
+        }
         working.add(path);
     }
     const candidates = [...new Set([...identities.keys(), ...working])];
@@ -941,7 +978,9 @@ async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, o
         throwIfAborted(signal, error);
         throw error;
     }
-    if (!index.completeness ||
+    const excludeAfter = await gitExcludeDigest(gitDir, signal);
+    if (excludeAfter !== captured.excludeDigest ||
+        !index.completeness ||
         index.headOid !== captured.headOid ||
         index.indexRevision !== captured.indexRevision ||
         index.generation !== captured.generation ||

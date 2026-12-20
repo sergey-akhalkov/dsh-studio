@@ -1,5 +1,6 @@
 import type { AreaWatermarks, JournalCheckpoint, JournalRecord } from './contracts.js';
 import type { OutboxEntry } from './journal.js';
+import type { VerifiedHistoryTaskPayload, VerifiedHistoryTaskResult } from './verified-history.js';
 export declare const DEFAULT_MAX_HEAVY_WORKERS = 2;
 export declare const DEFAULT_MAX_HEAVY_QUEUE_ITEMS = 1024;
 export declare const DEFAULT_MAX_ACTOR_QUEUE_ITEMS = 1024;
@@ -143,7 +144,7 @@ export interface ColdStartReplayResult {
     readonly watermarks: Readonly<Record<string, AreaWatermarks>>;
     readonly outbox: readonly OutboxEntry[];
 }
-export declare const HEAVY_TASK_NAMES: readonly ["echo", "sha256", "wait", "recovery/execution", "recovery/change-lead", "reconciliation/assessments", "adoption/verify", "trigger/evaluate", "trigger/classify-intent", "trigger/evaluate-intent", "prompt/active-runs", "retention/plan", "runtime/cold-start-replay", "projection/verify", "review/context", "review/prepare-inputs", "review/worktree-digest", "review/input-signature", "review/changed-inputs", "review/snapshot-key", "review/snapshot-verify", "evidence/verify", "evidence/spec-digest", "evidence/review-digest", "evidence/hash-spec-artifacts"];
+export declare const HEAVY_TASK_NAMES: readonly ["echo", "sha256", "wait", "recovery/execution", "recovery/change-lead", "reconciliation/assessments", "adoption/verify", "trigger/evaluate", "trigger/classify-intent", "trigger/evaluate-intent", "prompt/active-runs", "retention/plan", "runtime/cold-start-replay", "verified-history/load", "projection/verify", "review/context", "review/prepare-inputs", "review/worktree-digest", "review/input-signature", "review/changed-inputs", "review/snapshot-key", "review/snapshot-verify", "evidence/verify", "evidence/spec-digest", "evidence/review-digest", "evidence/hash-spec-artifacts"];
 export type HeavyTaskName = (typeof HEAVY_TASK_NAMES)[number];
 export declare function isHeavyTaskName(value: unknown): value is HeavyTaskName;
 export interface HeavyTaskPayloads {
@@ -191,6 +192,7 @@ export interface HeavyTaskPayloads {
         readonly hmacKeyHex: string;
         readonly maxSegmentBytes?: number;
     };
+    readonly 'verified-history/load': VerifiedHistoryTaskPayload;
     readonly 'projection/verify': {
         readonly document: unknown;
         readonly hmacKeyHex: string;
@@ -267,6 +269,7 @@ export interface HeavyTaskResults {
     };
     readonly 'retention/plan': RetentionPlanResult;
     readonly 'runtime/cold-start-replay': ColdStartReplayResult;
+    readonly 'verified-history/load': VerifiedHistoryTaskResult;
     readonly 'projection/verify': unknown;
     readonly 'review/context': ReviewContextResult;
     readonly 'review/prepare-inputs': PreparedReviewInputsResult;
@@ -294,7 +297,7 @@ export interface HeavyTaskResults {
 }
 export type HeavyTaskPayload<K extends HeavyTaskName> = HeavyTaskPayloads[K];
 export type HeavyTaskResult<K extends HeavyTaskName> = HeavyTaskResults[K];
-export type RuntimeErrorCode = 'invalid-request' | 'disposed' | 'stale-generation' | 'cancelled' | 'queue-items-overflow' | 'unknown-task' | 'task-failed' | 'worker-exit';
+export type RuntimeErrorCode = 'invalid-request' | 'disposed' | 'stale-generation' | 'cancelled' | 'queue-items-overflow' | 'unknown-task' | 'task-failed' | 'worker-exit' | 'file-too-large' | 'unreadable-store' | 'corrupt-hmac' | 'invalid-run' | 'stale-revision' | 'stale-projection';
 export interface RuntimeErrorPayload {
     readonly code: RuntimeErrorCode;
     readonly message: string;

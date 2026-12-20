@@ -19,6 +19,7 @@ export interface OwnerIntakeRecord {
     readonly nextAttemptAt: number;
     readonly durable: boolean;
     readonly lastError?: string;
+    readonly conflictScopes?: readonly string[];
 }
 /** Durable retry metadata; the observation payload is resolved by the caller from its journal. */
 export interface StoredOwnerIntakeRecord {
@@ -28,6 +29,7 @@ export interface StoredOwnerIntakeRecord {
     readonly attempts: number;
     readonly nextAttemptAt: number;
     readonly lastError?: string;
+    readonly conflictScopes?: readonly string[];
 }
 export interface OwnerIntakeStorage {
     load(): Promise<readonly StoredOwnerIntakeRecord[]> | readonly StoredOwnerIntakeRecord[];

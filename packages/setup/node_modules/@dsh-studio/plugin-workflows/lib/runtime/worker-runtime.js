@@ -16,6 +16,7 @@ export const HEAVY_TASK_NAMES = [
     'prompt/active-runs',
     'retention/plan',
     'runtime/cold-start-replay',
+    'verified-history/load',
     'projection/verify',
     'review/context',
     'review/prepare-inputs',
