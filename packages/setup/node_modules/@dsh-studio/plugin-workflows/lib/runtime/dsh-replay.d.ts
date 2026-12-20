@@ -166,7 +166,7 @@ export interface WorkspaceReconciliationPort {
     /** Idempotent apply keyed by due key / trigger key / prompt frontier; false refuses proof. */
     apply(plan: WorkspaceReconciliationPlan): Promise<boolean | undefined> | boolean | undefined;
 }
-export type ReplayIssueCode = 'replay_not_ready' | 'replay_scope_invalid' | 'replay_pending' | 'replay_fallback_reconciliation' | 'replay_reader_unavailable' | 'replay_range_invalid' | 'replay_gap' | 'replay_projection_invalid' | 'replay_event_conflict' | 'replay_apply_retry' | 'replay_apply_unresolved' | 'replay_cursor_mismatch' | 'replay_watermark_gap' | 'replay_outbox_pending' | 'replay_outbox_unresolved' | 'replay_capacity_exceeded' | 'replay_checkpoint_invalid' | 'replay_checkpoint_unavailable' | 'journal_integrity_failed' | 'journal_unavailable';
+export type ReplayIssueCode = 'replay_not_ready' | 'replay_scope_invalid' | 'replay_pending' | 'replay_fallback_reconciliation' | 'replay_reader_unavailable' | 'replay_range_invalid' | 'replay_gap' | 'replay_projection_invalid' | 'replay_event_conflict' | 'replay_apply_retry' | 'replay_apply_unresolved' | 'replay_cursor_mismatch' | 'replay_watermark_gap' | 'replay_unsettled_mandatory' | 'replay_outbox_pending' | 'replay_outbox_unresolved' | 'replay_capacity_exceeded' | 'replay_checkpoint_invalid' | 'replay_checkpoint_unavailable' | 'journal_integrity_failed' | 'journal_unavailable';
 export interface ReplayScopeIssue {
     readonly scopeId: string;
     readonly code: ReplayIssueCode;
@@ -281,6 +281,8 @@ export declare class DshSessionReplay {
     private globalIssues;
     private loaded;
     private started;
+    private pendingStarts;
+    private startQueue;
     private dirty;
     private lastSaveError;
     constructor(options: DshSessionReplayOptions);
@@ -290,6 +292,7 @@ export declare class DshSessionReplay {
      * workspace due/trigger/prompt reconciliation, and publishes scope gate decisions.
      */
     start(hints?: readonly ReplaySessionHint[]): Promise<StartupReplayReport>;
+    private runStart;
     /**
      * Fail-closed gate for protected authority of one scope. Scope `*` asks for all scopes.
      * Pending replay/reconciliation yields PENDING; gaps, conflicts and damaged state yield DENY.
@@ -298,6 +301,7 @@ export declare class DshSessionReplay {
     private replaySession;
     private replayOutbox;
     private runReconciliation;
+    private currentWatermarks;
     private computeFrontier;
     private readJournalSnapshot;
     private loadState;

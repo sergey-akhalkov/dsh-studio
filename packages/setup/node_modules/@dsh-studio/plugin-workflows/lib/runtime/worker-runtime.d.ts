@@ -109,6 +109,18 @@ export interface PromptRunSummary {
     readonly branchPath?: readonly string[];
     readonly nextStep?: string;
 }
+/**
+ * Serializable dedupe state for trigger evaluation. The worker rebuilds the
+ * `isDuplicate(key, definition)` callback from these keys so no closure crosses
+ * the thread boundary.
+ */
+export interface TriggerDedupeSpec {
+    readonly keys: readonly string[];
+    /** Change suffix for condition-bearing definitions (`key\0change`). */
+    readonly currentChange?: string;
+    /** Non-empty enables the task-review checked-task dedupe bypass. */
+    readonly taskReviewTaskIds?: readonly string[];
+}
 export interface RetentionFileInfo {
     readonly name: string;
     readonly size: number;
@@ -155,6 +167,10 @@ export interface HeavyTaskPayloads {
         readonly definition: unknown;
         readonly event: unknown;
         readonly context: unknown;
+        /** Serializable replacement for `context.isDuplicate`. */
+        readonly dedupe?: TriggerDedupeSpec;
+        /** Shorthand for `dedupe.keys` when no scoping or bypass is needed. */
+        readonly dedupeKeys?: readonly string[];
     };
     readonly 'trigger/classify-intent': {
         readonly text: string;
@@ -163,6 +179,8 @@ export interface HeavyTaskPayloads {
         readonly definition: unknown;
         readonly classification: unknown;
         readonly context: unknown;
+        readonly dedupe?: TriggerDedupeSpec;
+        readonly dedupeKeys?: readonly string[];
     };
     readonly 'prompt/active-runs': {
         readonly runs: readonly PromptRunSummary[];
@@ -208,6 +226,8 @@ export interface HeavyTaskPayloads {
         readonly evidence: unknown;
         readonly context: unknown;
         readonly item?: string;
+        /** Serializable marker; the worker reconstructs `git.defaultGit` for it. */
+        readonly runGit?: 'default';
     };
     readonly 'evidence/spec-digest': {
         readonly changeDir: string;

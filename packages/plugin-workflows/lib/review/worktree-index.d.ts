@@ -52,6 +52,7 @@ export declare class WorktreeIndex {
     private readonly identityPromises;
     private refreshQueue;
     private hasState;
+    private hasGitlinks;
     private gitIdentityKey;
     private indexPath;
     private statHints;

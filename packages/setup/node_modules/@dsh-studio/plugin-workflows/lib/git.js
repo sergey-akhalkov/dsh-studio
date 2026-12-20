@@ -196,9 +196,7 @@ function statHint(info) {
 function expectedGitType(info, mode) {
     if (mode === '120000')
         return info.isSymbolicLink();
-    if (mode === '160000')
-        return info.isDirectory();
-    return info.isFile();
+    return mode !== '160000' && info.isFile();
 }
 function parseIndexRecords(raw) {
     const records = new Map();
@@ -542,7 +540,9 @@ async function validateDigestEntry(entry, runGit, signal, preloadedEntries) {
         if (state.kind === 'git') {
             // Unchanged tracked inputs are proven by Git identity; the stat hint only
             // detects a possible working-tree change without re-reading clean files.
-            if (!expectedGitType(info, state.mode) || statHint(info) !== state.hint) {
+            if (state.mode === '160000' ||
+                !expectedGitType(info, state.mode) ||
+                statHint(info) !== state.hint) {
                 valid = false;
             }
             return;
@@ -738,7 +738,7 @@ async function extraDirectoriesForDigest(root, runGit, signal) {
  * every call: stat is never trusted as content proof, and the cache entry is
  * captured before the Git walk so any later change forces a recompute.
  */
-async function computeWorktreeDigest(root, cwd, runGit, signal, options) {
+async function computeWorktreeDigest(root, cwd, runGit, signal, options, attempt = 0) {
     const preloadedEntries = options.preloadedEntries;
     let headBytes;
     try {
@@ -844,6 +844,12 @@ async function computeWorktreeDigest(root, cwd, runGit, signal, options) {
             }
             const record = parsedIndex.records.get(path);
             if (record === undefined) {
+                cacheable = false;
+                return;
+            }
+            // A submodule's working-tree content and nested state can change without
+            // altering the superproject directory metadata; never cache around it.
+            if (record.mode === '160000') {
                 cacheable = false;
                 return;
             }
@@ -1067,6 +1073,28 @@ async function computeWorktreeDigest(root, cwd, runGit, signal, options) {
         return undefined;
     }
     parts.push(diff);
+    if (options.preloadedStatus === undefined) {
+        // A file added between the first status and the Git/file walk would be
+        // cached without ever entering the digest. Re-read status before publishing
+        // and retry from scratch while it disagrees with the captured snapshot.
+        throwIfAbortedSignal(signal);
+        digestMetrics.statusCalls += 1;
+        let verifiedStatus;
+        try {
+            verifiedStatus = await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], cwd, signal);
+        }
+        catch (error) {
+            rethrowIfAborted(error, signal);
+            return undefined;
+        }
+        throwIfAbortedSignal(signal);
+        if (!verifiedStatus.equals(status)) {
+            if (attempt < 2) {
+                return computeWorktreeDigest(root, cwd, runGit, signal, options, attempt + 1);
+            }
+            cacheable = false;
+        }
+    }
     const digest = hashParts(parts);
     if (signal?.aborted !== true &&
         cacheable &&

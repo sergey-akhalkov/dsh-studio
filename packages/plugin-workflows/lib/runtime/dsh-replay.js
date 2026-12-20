@@ -71,6 +71,8 @@ export class DshSessionReplay {
     globalIssues = [];
     loaded = false;
     started = false;
+    pendingStarts = 0;
+    startQueue = Promise.resolve();
     dirty = false;
     lastSaveError;
     constructor(options) {
@@ -114,7 +116,22 @@ export class DshSessionReplay {
      * workspace due/trigger/prompt reconciliation, and publishes scope gate decisions.
      */
     async start(hints = []) {
+        // Revoke readiness synchronously before the first await: a repeated or concurrent start
+        // must not let protected authority read an ALLOW from an earlier pass while reloading.
+        this.pendingStarts += 1;
+        this.started = false;
+        const run = this.startQueue.then(() => this.runStart(hints));
+        this.startQueue = run.then(() => undefined, () => undefined);
+        try {
+            return await run;
+        }
+        finally {
+            this.pendingStarts -= 1;
+        }
+    }
+    async runStart(hints) {
         const startedAt = this.now();
+        this.started = false;
         this.globalIssues = [];
         this.scopeIssues = new Map();
         this.lastSaveError = undefined;
@@ -260,15 +277,37 @@ export class DshSessionReplay {
             });
         }
         const outboxOutcome = await this.replayOutbox(snapshot);
-        let frontierWatermarks = snapshot.watermarks;
-        try {
-            const currentWatermarks = this.journal.watermarks();
-            if (isRecord(currentWatermarks)) {
-                frontierWatermarks = currentWatermarks;
+        const frontierWatermarks = this.currentWatermarks(snapshot);
+        const unsettledMandatory = new Map();
+        for (const event of live.byId.values()) {
+            if (event.mandatory !== true)
+                continue;
+            const area = eventArea(event);
+            const marks = frontierWatermarks[area] ?? snapshot.watermarks[area];
+            const applied = marks?.appliedSequence ?? 0;
+            const settled = marks?.settledSequence ?? 0;
+            if (applied >= event.sequence && settled >= event.sequence)
+                continue;
+            const scopeId = scopeIdFromArea(area, this.workspaceId);
+            const existing = unsettledMandatory.get(scopeId);
+            if (existing === undefined || event.sequence > existing.sequence) {
+                unsettledMandatory.set(scopeId, {
+                    eventId: event.eventId,
+                    sequence: event.sequence,
+                    area,
+                    applied,
+                    settled,
+                });
             }
         }
-        catch {
-            // A reader that cannot re-expose hydrated watermarks keeps the validated snapshot.
+        for (const [scopeId, pending] of unsettledMandatory) {
+            this.addIssue({
+                scopeId,
+                code: 'replay_unsettled_mandatory',
+                reason: `mandatory event ${pending.eventId} (${pending.area}#${pending.sequence}) is not applied and settled (applied ${pending.applied}, settled ${pending.settled})`,
+                retryable: true,
+                clearableByReconciliation: false,
+            });
         }
         const frontier = this.computeFrontier(snapshot, reconstructedEventIds.length, frontierWatermarks);
         const replayIssue = sessionReports.some((session) => session.issue !== undefined) ||
@@ -330,7 +369,7 @@ export class DshSessionReplay {
                 retryable: false,
             });
         }
-        if (!this.started) {
+        if (!this.started || this.pendingStarts > 0) {
             return blockedDecision(scopeId, {
                 scopeId,
                 code: 'replay_not_ready',
@@ -682,6 +721,7 @@ export class DshSessionReplay {
             return { report: { ...base, error: facts.reason }, proven: false };
         }
         const fact = facts.value;
+        const complete = fact.complete === true;
         const effectiveFrontier = fact.frontier ?? computedFrontier;
         const now = this.now();
         const dueUpserts = [];
@@ -704,8 +744,12 @@ export class DshSessionReplay {
                 });
             }
         }
-        const dueRemovedKeys = [...this.due.keys()].filter((key) => !seenDue.has(key)).sort();
+        // Incomplete scans are additive: a row missing from a partial scan is not an obligation to remove.
+        const dueRemovedKeys = complete
+            ? [...this.due.keys()].filter((key) => !seenDue.has(key)).sort()
+            : [];
         const newTriggers = [];
+        // Trigger identities are append-only, so a partial scan can never drop a seeded obligation.
         for (const seed of fact.triggerSeeds ?? []) {
             const existing = this.triggers.get(seed.key);
             if (existing === undefined) {
@@ -776,7 +820,6 @@ export class DshSessionReplay {
             this.dirty = true;
             applied = true;
         }
-        const complete = fact.complete === true;
         return {
             report: {
                 scanned: true,
@@ -791,6 +834,26 @@ export class DshSessionReplay {
             },
             proven: complete,
         };
+    }
+    currentWatermarks(snapshot) {
+        let raw;
+        try {
+            raw = this.journal.watermarks();
+        }
+        catch {
+            return snapshot.watermarks;
+        }
+        if (!isRecord(raw))
+            return snapshot.watermarks;
+        const merged = { ...snapshot.watermarks };
+        for (const [area, marks] of Object.entries(raw)) {
+            if (!isBoundedText(area) || !isRecord(marks))
+                continue;
+            const valid = validateAreaWatermarks(marks);
+            if (valid !== undefined)
+                merged[area] = valid;
+        }
+        return merged;
     }
     computeFrontier(snapshot, persistedThisPass, watermarksSource) {
         const cursors = this.sortedCursors().map((cursor) => [

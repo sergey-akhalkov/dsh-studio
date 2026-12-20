@@ -366,6 +366,136 @@ function readSignaturePayload(value, label) {
     });
     return { root, entries };
 }
+function stringArrayValue(value, label) {
+    if (!Array.isArray(value) || !value.every((entry) => typeof entry === 'string')) {
+        throw new HeavyTaskError('invalid-request', `${label} must be a string array`);
+    }
+    return [...value];
+}
+function readTriggerDedupeSpec(value, label) {
+    const record = expectRecordValue(value, label);
+    const keys = record.keys === undefined ? [] : stringArrayValue(record.keys, `${label}.keys`);
+    let currentChange;
+    if (record.currentChange !== undefined) {
+        if (typeof record.currentChange !== 'string') {
+            throw new HeavyTaskError('invalid-request', `${label}.currentChange must be a string`);
+        }
+        currentChange = record.currentChange;
+    }
+    let taskReviewTaskIds;
+    if (record.taskReviewTaskIds !== undefined) {
+        taskReviewTaskIds = stringArrayValue(record.taskReviewTaskIds, `${label}.taskReviewTaskIds`);
+    }
+    return {
+        keys,
+        ...(currentChange === undefined ? {} : { currentChange }),
+        ...(taskReviewTaskIds === undefined ? {} : { taskReviewTaskIds }),
+    };
+}
+function reconstructedIsDuplicate(spec) {
+    const keys = new Set(spec.keys);
+    const currentChange = spec.currentChange;
+    const taskReviewBypass = (spec.taskReviewTaskIds?.length ?? 0) > 0;
+    return (key, definition) => {
+        if (isRecord(definition)) {
+            if (definition.id === 'task-review' && taskReviewBypass)
+                return false;
+            const trigger = definition.trigger;
+            if (isRecord(trigger) && trigger.condition !== undefined && currentChange !== undefined) {
+                return keys.has(`${key}\u0000${currentChange}`);
+            }
+        }
+        return keys.has(key);
+    };
+}
+function normalizeConditionMap(value, label) {
+    const map = new Map();
+    if (value instanceof Map) {
+        for (const [key, entry] of value.entries()) {
+            if (typeof key !== 'string' || typeof entry !== 'boolean') {
+                throw new HeavyTaskError('invalid-request', `${label} must map ids to booleans`);
+            }
+            map.set(key, entry);
+        }
+        return map;
+    }
+    if (!Array.isArray(value)) {
+        throw new HeavyTaskError('invalid-request', `${label} must be a Map or [id, boolean] entries`);
+    }
+    for (const [index, rawEntry] of value.entries()) {
+        if (!Array.isArray(rawEntry) ||
+            rawEntry.length !== 2 ||
+            typeof rawEntry[0] !== 'string' ||
+            typeof rawEntry[1] !== 'boolean') {
+            throw new HeavyTaskError('invalid-request', `${label}[${String(index)}] must be [id, boolean]`);
+        }
+        map.set(rawEntry[0], rawEntry[1]);
+    }
+    return map;
+}
+function normalizeTriggerContext(value, payload, task) {
+    const context = value === undefined ? {} : { ...expectRecordValue(value, `${task}.context`) };
+    if (context.conditions !== undefined) {
+        context.conditions = normalizeConditionMap(context.conditions, `${task}.context.conditions`);
+    }
+    if (context.isDuplicate !== undefined) {
+        if (typeof context.isDuplicate !== 'function') {
+            throw new HeavyTaskError('invalid-request', `${task}.context.isDuplicate must be omitted in worker payloads; pass dedupeKeys or dedupe data`);
+        }
+        // Legacy in-process callers may still supply the callback directly.
+        return context;
+    }
+    let spec;
+    if (payload.dedupe !== undefined) {
+        spec = readTriggerDedupeSpec(payload.dedupe, `${task}.dedupe`);
+    }
+    else if (context.dedupe !== undefined) {
+        spec = readTriggerDedupeSpec(context.dedupe, `${task}.context.dedupe`);
+    }
+    else if (payload.dedupeKeys !== undefined) {
+        spec = { keys: stringArrayValue(payload.dedupeKeys, `${task}.dedupeKeys`) };
+    }
+    else if (context.dedupeKeys !== undefined) {
+        spec = { keys: stringArrayValue(context.dedupeKeys, `${task}.context.dedupeKeys`) };
+    }
+    else {
+        spec = { keys: [] };
+    }
+    context.isDuplicate = reconstructedIsDuplicate(spec);
+    return context;
+}
+async function normalizeEvidenceContext(value, payload, task) {
+    const context = value === undefined ? {} : { ...expectRecordValue(value, `${task}.context`) };
+    if (Array.isArray(context.records)) {
+        const map = new Map();
+        for (const [index, rawEntry] of context.records.entries()) {
+            if (!Array.isArray(rawEntry) ||
+                rawEntry.length !== 2 ||
+                typeof rawEntry[0] !== 'string' ||
+                !isRecord(rawEntry[1])) {
+                throw new HeavyTaskError('invalid-request', `${task}.context.records[${String(index)}] must be [path, record]`);
+            }
+            map.set(rawEntry[0], rawEntry[1]);
+        }
+        context.records = map;
+    }
+    else if (context.records !== undefined && !(context.records instanceof Map)) {
+        throw new HeavyTaskError('invalid-request', `${task}.context.records must be a Map or [path, record] entries`);
+    }
+    const marker = payload.runGit !== undefined ? payload.runGit : context.runGit;
+    if (typeof marker === 'function') {
+        // Legacy in-process callers may still supply a GitRunner directly.
+        context.runGit = marker;
+    }
+    else if (marker === 'default') {
+        const { defaultGit } = await import('../git.js');
+        context.runGit = defaultGit;
+    }
+    else if (marker !== undefined) {
+        throw new HeavyTaskError('invalid-request', `${task}.runGit must be "default" in worker payloads`);
+    }
+    return context;
+}
 async function executeTask(task, payload, signal) {
     switch (task) {
         case 'echo':
@@ -407,7 +537,7 @@ async function executeTask(task, payload, signal) {
             const record = expectPayload(payload, task);
             const definition = expectRecordValue(record.definition, `${task}.definition`);
             const event = expectRecordValue(record.event, `${task}.event`);
-            const context = expectRecordValue(record.context, `${task}.context`);
+            const context = normalizeTriggerContext(record.context, record, task);
             const { evaluateDefinitionTrigger } = await import('../triggers.js');
             return evaluateDefinitionTrigger(definition, event, context);
         }
@@ -421,7 +551,7 @@ async function executeTask(task, payload, signal) {
             const record = expectPayload(payload, task);
             const definition = expectRecordValue(record.definition, `${task}.definition`);
             const classification = expectRecordValue(record.classification, `${task}.classification`);
-            const context = expectRecordValue(record.context, `${task}.context`);
+            const context = normalizeTriggerContext(record.context, record, task);
             const { evaluateIntentDefinition } = await import('../triggers.js');
             return evaluateIntentDefinition(definition, classification, context);
         }
@@ -552,11 +682,11 @@ async function executeTask(task, payload, signal) {
         case 'evidence/verify': {
             const record = expectPayload(payload, task);
             const evidence = expectRecordValue(record.evidence, `${task}.evidence`);
-            const context = expectRecordValue(record.context, `${task}.context`);
             const item = record.item;
             if (item !== undefined && typeof item !== 'string') {
                 throw new HeavyTaskError('invalid-request', `${task}.item must be a string`);
             }
+            const context = await normalizeEvidenceContext(record.context, record, task);
             const { verifyEvidence } = await import('../evidence.js');
             return verifyEvidence(evidence, context, item);
         }
