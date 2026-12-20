@@ -20579,8 +20579,8 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       expect(cancelled).toMatchObject({ status: 'accepted', phase: 'cancelled', runId })
       releaseDigest()
       const receipt = await waitForMutation(host, 'req-reuse-race')
-      expect(receipt.status).toBe('cancelled')
-      expect(receipt.durable).toBe(false)
+      expect(receipt).toMatchObject({ ok: true, status: 'accepted', phase: 'admitted' })
+      expect(receipt.runId).not.toBe(runId)
     } finally {
       releaseDigest()
       runStoreFaults.pauseNextRead = undefined
