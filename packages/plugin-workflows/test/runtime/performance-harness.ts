@@ -3,6 +3,9 @@
  * It never reads or writes the live DSH profile: fixtures live in a throwaway
  * OS temp directory, and injected delays advance a fake clock instead of sleeping.
  * Run records carry synthetic signature-like metadata only; no real HMAC is needed.
+ * The real plugin-host lifecycle benchmark (actual handlers, HMAC-signed runs,
+ * admission lock, scheduler/journal and observed timings) lives in
+ * test/runtime/real-lifecycle-benchmark.test.ts.
  */
 
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
