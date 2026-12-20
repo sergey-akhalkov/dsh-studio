@@ -435,4 +435,108 @@ describe('owner intake durability across disabled execution and cross-process lo
     expect(closeTexts).not.toContain('owner-intake state is not ready')
     expect(closeTexts).not.toContain('still pending')
   })
+
+  it('never allows a local pending observation while the read-only owner snapshot is empty or stale', async () => {
+    const workspace = await gitWorkspace()
+    await seedRecords(workspace, [])
+    const liveOwner = storageFor(workspace)
+    await liveOwner.load()
+    cleanups.push(() => liveOwner.release())
+    const host = createHost(workspace)
+    apply(host, {
+      continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    await waitUntil(async () => {
+      const goal = await host.preExecute(host.agent, 'goal-empty', 'update_goal', {
+        action: 'complete',
+      })
+      return goal.nextCalled
+    }, 10_000)
+    ;(host.agent.session as { snapshotEvents?: () => unknown }).snapshotEvents = () => [
+      { type: 'turn/start', data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: 9,
+        data: { source: { kind: 'user' }, turn: 1, text: 'Finish the authorized change.' },
+      },
+    ]
+    await host.emit(
+      'agent/pre-step',
+      {
+        agent: host.agent,
+        turn: 1,
+        step: 1,
+        messages: [],
+        signal: new AbortController().signal,
+        modelSelection: { provider: 'p', model: 'm' },
+      },
+      async () => ({ kind: 'continue' }),
+    )
+    const eventId = 'session-1\u0000user:9'
+    await waitUntil(async () => {
+      const goal = await host.preExecute(host.agent, 'goal-local-pending', 'update_goal', {
+        action: 'complete',
+      })
+      if (goal.nextCalled) return false
+      const reason = denialReason(goal.result)
+      return reason.includes('still pending') && reason.includes(eventId)
+    }, 5_000)
+    // Even after the cached read-only view becomes stale, local pending still blocks.
+    await new Promise((resolve) => setTimeout(resolve, 1_200))
+    await waitUntil(async () => {
+      const goal = await host.preExecute(host.agent, 'goal-stale-pending', 'update_goal', {
+        action: 'complete',
+      })
+      return !goal.nextCalled && denialReason(goal.result).includes('still pending')
+    }, 5_000)
+  })
+
+  it('keeps verify obligations after the owner-intake close steering budget is exhausted', async () => {
+    const workspace = await gitWorkspace()
+    await seedRecords(workspace, [
+      {
+        eventId: 'evt-close-budget',
+        scopeId: 'session-1',
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: Date.now() + 600_000,
+      },
+    ])
+    const host = createHost(workspace)
+    apply(host, { verify: { commands: ['pnpm check'] } })
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    await host.emit(
+      'agent/pre-step',
+      {
+        agent: host.agent,
+        turn: 1,
+        step: 1,
+        messages: [],
+        signal: new AbortController().signal,
+        modelSelection: { provider: 'p', model: 'm' },
+      },
+      async () => ({ kind: 'continue' }),
+    )
+    await host.emit(
+      'tools/result',
+      {
+        agent: host.agent,
+        callId: 'write-1',
+        name: 'write',
+        arguments: { file_path: 'src/app.ts' },
+      },
+      { isError: false, content: [{ type: 'text', text: 'ok' }] },
+    )
+    for (let close = 0; close < 6; close += 1) await host.close(host.agent, 1)
+    const texts = host.steers
+      .filter((entry) => entry.agentId === 'session-1')
+      .map((entry) => entry.text)
+    const ownerRefusals = texts.filter(
+      (text) => text.includes('still pending') && text.includes('evt-close-budget'),
+    )
+    expect(ownerRefusals.length).toBeGreaterThan(0)
+    expect(ownerRefusals.length).toBeLessThanOrEqual(3)
+    expect(texts.join('\n')).toContain('Run the configured verification command')
+  })
 })
