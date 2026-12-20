@@ -5087,24 +5087,6 @@ export function apply(
   }
   const observationsPending = (workspace: string, session: string): boolean =>
     (pendingObservations.get(observationKey(workspace, session))?.size ?? 0) > 0
-  /**
-   * Give an observation write one millisecond-scale window on the handler path;
-   * if its file lock is busy, the write keeps going in the background and the
-   * session never waits seconds for execution bookkeeping.
-   */
-  const awaitBriefly = async (work: Promise<unknown>, budgetMs = 150): Promise<void> => {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      await Promise.race([
-        work,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, budgetMs)
-        }),
-      ])
-    } finally {
-      if (timer !== undefined) clearTimeout(timer)
-    }
-  }
   const nextObservationSeq = (session: string): number => {
     const next = observationSeq.get(session) ?? 0
     observationSeq.set(session, next + 1)
@@ -5291,20 +5273,21 @@ export function apply(
   }
 
   /** One ad-hoc lane of the checkpoint record the tag names, as the guard sees it. */
-  const goalCheckpointLane = (
+  const goalCheckpointLane = async (
     workspace: string,
     session: string,
     turn: number | undefined,
     tag: LaneStartTag,
     checkpointRoot: string = workspace,
-  ):
+  ): Promise<
     | { id: string; owner: string; scope: string[]; mode: 'read' | 'write'; fingerprint: string }
-    | undefined => {
+    | undefined
+  > => {
     if (tag.laneId === undefined || PLAN_LANE_ID.test(tag.laneId)) return undefined
     const directory = join(checkpointRoot, '.dsh', 'work-checkpoints', sessionHash(session))
     let names: string[]
     try {
-      names = readdirSync(directory)
+      names = await readdir(directory)
     } catch {
       return undefined
     }
@@ -5316,7 +5299,7 @@ export function apply(
     if (candidate === undefined) return undefined
     try {
       const raw = JSON.parse(
-        readFileSync(join(directory, `${String(candidate)}.json`), 'utf8'),
+        await readFile(join(directory, `${String(candidate)}.json`), 'utf8'),
       ) as unknown
       if (typeof raw !== 'object' || raw === null) return undefined
       const record = raw as Record<string, unknown>
@@ -5440,7 +5423,7 @@ export function apply(
       const change = tag.change ?? ''
       let plan: string
       try {
-        plan = readFileSync(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8')
+        plan = await readFile(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8')
       } catch {
         return undefined
       }
@@ -5459,7 +5442,7 @@ export function apply(
         ...(cwd === undefined ? {} : { cwd }),
       }
     }
-    const lane = goalCheckpointLane(workspace, session, turn, tag, checkpointRoot)
+    const lane = await goalCheckpointLane(workspace, session, turn, tag, checkpointRoot)
     if (lane === undefined) return undefined
     return {
       callId: '',
@@ -5471,59 +5454,6 @@ export function apply(
       ...(cwd === undefined ? {} : { cwd }),
     }
   }
-  /**
-   * Synchronous plan/checkpoint lane lookup used only while managed execution
-   * is disabled (there is no managed binding to resolve). When managed
-   * execution is enabled the tagged start resolves in the background.
-   * shortcut: reads tasks.md/checkpoint JSON synchronously in this disabled
-   * mode; upgrade to a prepared lane catalog if managed-off handlers must do
-   * zero filesystem reads.
-   */
-  const laneStartTargetImmediate = (
-    workspace: string,
-    session: string,
-    turn: number | undefined,
-    args: Readonly<Record<string, unknown>>,
-    checkpointRoot: string = workspace,
-  ): PendingLaneStart | undefined => {
-    const tags: readonly LaneStartTag[] = startTagsOf(args)
-    if (tags.length !== 1) return undefined
-    const tag = tags[0] as LaneStartTag
-    const cwd = typeof args.cwd === 'string' ? args.cwd : undefined
-    if (tag.kind === 'plan') {
-      const change = tag.change ?? ''
-      let plan: string
-      try {
-        plan = readFileSync(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8')
-      } catch {
-        return undefined
-      }
-      const lane = taskLanes(plan).find((entry) => entry.n === tag.n)
-      if (lane === undefined || lane.title === '') return undefined
-      return {
-        callId: '',
-        change,
-        laneKey: lane.title,
-        planTag: `${change}#${String(lane.n)}`,
-        fingerprint: laneFingerprint(change, lane),
-        mode: lane.mode,
-        scope: lane.owned,
-        ...(cwd === undefined ? {} : { cwd }),
-      }
-    }
-    const lane = goalCheckpointLane(workspace, session, turn, tag, checkpointRoot)
-    if (lane === undefined) return undefined
-    return {
-      callId: '',
-      change: '',
-      laneKey: lane.id,
-      fingerprint: lane.fingerprint,
-      mode: lane.mode,
-      scope: lane.scope,
-      ...(cwd === undefined ? {} : { cwd }),
-    }
-  }
-
   /** The current pre-step index per session, for checkpoint freshness. */
   const turnSteps = new Map<string, number>()
   /** The checked task ids last seen per session and change, for the delta. */
@@ -7384,19 +7314,14 @@ export function apply(
           metricsFor(sessionId, payload.turn)
           const origin = session.header.origin === 'subagent' ? 'subagent' : 'root'
           if (origin === 'root' && executionService.enabled) {
-            const observationDeadline = Date.now() + 150
-            const observe = (work: Promise<unknown>): Promise<void> =>
-              awaitBriefly(work, Math.max(0, observationDeadline - Date.now()))
             try {
               executionService.registerWorkspace(activeWorkspace)
               const recoveryKey = `${activeWorkspace}\u0000${sessionId}`
               if (!executionRecoveryChecked.has(recoveryKey)) {
                 executionRecoveryChecked.add(recoveryKey)
-                void observe(
-                  executionService
-                    .recordRecovery(activeWorkspace, sessionId)
-                    .catch(() => undefined),
-                )
+                void runInBackground(activeWorkspace, 'execution-recovery', () =>
+                  executionService.recordRecovery(activeWorkspace, sessionId),
+                ).catch(() => undefined)
               }
               let goalEpochValue: string | undefined
               try {
@@ -7465,17 +7390,15 @@ export function apply(
                   executionGoalMilestoneSeen.get(sessionId) !== latestGoalChange
                 ) {
                   executionGoalMilestoneSeen.set(sessionId, latestGoalChange)
-                  void observe(
-                    executionService
-                      .recordSessionMilestone(
-                        activeWorkspace,
-                        sessionId,
-                        'goal_change',
-                        undefined,
-                        `goal:${latestGoalChange}`,
-                      )
-                      .catch(() => undefined),
-                  )
+                  void runInBackground(activeWorkspace, 'execution-milestone', () =>
+                    executionService.recordSessionMilestone(
+                      activeWorkspace,
+                      sessionId,
+                      'goal_change',
+                      undefined,
+                      `goal:${latestGoalChange}`,
+                    ),
+                  ).catch(() => undefined)
                 }
               }
             } catch {
@@ -7490,7 +7413,7 @@ export function apply(
             implementationBaseline.get(sessionId)?.turn !== payload.turn
           ) {
             if (origin === 'root') {
-              const pending = Promise.resolve().then(() =>
+              const pending = runInBackground(activeWorkspace, 'implementation-baseline', () =>
                 implementationFingerprint(activeWorkspace, defaultGit, payload.signal),
               )
               implementationBaseline.set(sessionId, {
@@ -17064,43 +16987,32 @@ export function apply(
         const callId = String(exec.callId)
         const generation = sessionGeneration(session)
         const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${callId}`
-        let target: PendingLaneStart | undefined
-        if (!executionService.enabled) {
-          target = laneStartTargetImmediate(
+        const identity = laneArgsIdentity(exec, sessionTurn, checkpointRoot)
+        const preparedTarget = workerLaneStartTargets.get(key)
+        if (preparedTarget === undefined || preparedTarget.identity !== identity) {
+          if (preparedTarget !== undefined) workerLaneStartTargets.delete(key)
+          prepareWorkerLaneTarget(
             workspace,
             session,
             sessionTurn,
             exec.arguments as Record<string, unknown>,
             checkpointRoot,
+            generation,
+            key,
+            identity,
+            callId,
+            effectiveCwd,
           )
-        } else {
-          const identity = laneArgsIdentity(exec, sessionTurn, checkpointRoot)
-          const preparedTarget = workerLaneStartTargets.get(key)
-          if (preparedTarget === undefined || preparedTarget.identity !== identity) {
-            if (preparedTarget !== undefined) workerLaneStartTargets.delete(key)
-            prepareWorkerLaneTarget(
-              workspace,
-              session,
-              sessionTurn,
-              exec.arguments as Record<string, unknown>,
-              checkpointRoot,
-              generation,
-              key,
-              identity,
-              callId,
-              effectiveCwd,
-            )
-            return {
-              kind: 'deny' as const,
-              reason: 'workflows state is being prepared; retry the call',
-            }
+          return {
+            kind: 'deny' as const,
+            reason: 'workflows state is being prepared; retry the call',
           }
-          workerLaneStartTargets.delete(key)
-          if (preparedTarget.denyReason !== undefined) {
-            return { kind: 'deny' as const, reason: preparedTarget.denyReason }
-          }
-          target = preparedTarget.target
         }
+        workerLaneStartTargets.delete(key)
+        if (preparedTarget.denyReason !== undefined) {
+          return { kind: 'deny' as const, reason: preparedTarget.denyReason }
+        }
+        const target = preparedTarget.target
         if (target === undefined) return await next()
         if (target.mode !== 'write') {
           rememberPendingLaneStart(session, callId, target)
@@ -20656,19 +20568,21 @@ export function apply(
         // workflows tool and the host event loop independent of snapshot/Git
         // duration. The run id/first step remain the synchronous contract.
         const legacyState = legacySignalState()
-        void advanceRun(
-          workspace,
-          run,
-          definition,
-          agent,
-          auth,
-          legacyState.installed,
-          legacyState.enabled,
-          startTurn ?? 1,
-          undefined,
-          undefined,
-          entrySignal,
-          cancelled,
+        void runInBackground(workspace, 'advance-run', () =>
+          advanceRun(
+            workspace,
+            run,
+            definition,
+            agent,
+            auth,
+            legacyState.installed,
+            legacyState.enabled,
+            startTurn ?? 1,
+            undefined,
+            undefined,
+            entrySignal,
+            cancelled,
+          ),
         )
           .catch(() => undefined)
           .finally(() => {
@@ -21023,13 +20937,29 @@ export function apply(
                           retryable: true,
                         }
                       }
-                      const intakeRefusal = ownerIntakeCheck(
+                      const intakeBlock = ownerIntakeBlock(
                         workspace,
                         sessionIdAtEntry,
-                        'workflows mutation',
+                        action === 'integration_integrate'
+                          ? 'integration merge'
+                          : 'workflows mutation',
                       )
-                      if (intakeRefusal !== undefined) {
-                        return { allow: false, reason: intakeRefusal }
+                      if (intakeBlock !== undefined) {
+                        return {
+                          allow: false,
+                          reason: intakeBlock.reason,
+                          status:
+                            intakeBlock.decision.reason === 'owner_intake_pending'
+                              ? 'PENDING'
+                              : 'DENY',
+                          code:
+                            intakeBlock.decision.reason === 'owner_intake_pending'
+                              ? 'OWNER_INTAKE_PENDING'
+                              : intakeBlock.decision.reason === 'owner_intake_unresolved'
+                                ? 'OWNER_INTAKE_UNRESOLVED'
+                                : 'OWNER_INTAKE_UNAVAILABLE',
+                          retryable: intakeBlock.decision.retryable,
+                        }
                       }
                       return { allow: true }
                     },
