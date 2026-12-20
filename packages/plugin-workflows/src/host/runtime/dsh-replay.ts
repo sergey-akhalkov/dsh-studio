@@ -589,17 +589,6 @@ export class DshSessionReplay {
       byId: new Map(snapshot.eventById),
       byProducerSeq: new Map(snapshot.eventByProducerSequence),
     }
-    for (const [area, marks] of Object.entries(snapshot.watermarks)) {
-      if (marks.observedSequence > marks.persistedSequence) {
-        this.addIssue({
-          scopeId: scopeIdFromArea(area, this.workspaceId),
-          code: 'replay_watermark_gap',
-          reason: `observed sequence ${marks.observedSequence} exceeds persisted ${marks.persistedSequence} for ${area}`,
-          retryable: true,
-          clearableByReconciliation: true,
-        })
-      }
-    }
 
     const reconstructedEventIds: string[] = []
     let duplicateEvents = 0
@@ -676,6 +665,7 @@ export class DshSessionReplay {
     const outboxOutcome = await this.replayOutbox(snapshot)
     const liveProducerMaxSequence = new Map<string, number>()
     const areaProducerMinSequence = new Map<string, Map<string, number>>()
+    const producerScopes = new Map<string, Set<string>>()
     for (const event of live.byId.values()) {
       const area = eventArea(event)
       const producerKey = producerWatermarkKey(event.producerId, event.producerEpoch)
@@ -683,6 +673,13 @@ export class DshSessionReplay {
         producerKey,
         Math.max(liveProducerMaxSequence.get(producerKey) ?? 0, event.sequence),
       )
+      const scope = scopeIdFromArea(area, this.workspaceId)
+      let scopes = producerScopes.get(producerKey)
+      if (scopes === undefined) {
+        scopes = new Set()
+        producerScopes.set(producerKey, scopes)
+      }
+      scopes.add(scope)
       let producers = areaProducerMinSequence.get(area)
       if (producers === undefined) {
         producers = new Map()
@@ -697,6 +694,31 @@ export class DshSessionReplay {
     const frontierWatermarks: Readonly<Record<string, AreaWatermarks>> = {
       ...currentMarks.area,
       ...currentMarks.producer,
+    }
+    for (const [area, marks] of Object.entries(currentMarks.area)) {
+      if (marks.observedSequence > marks.persistedSequence) {
+        this.addIssue({
+          scopeId: scopeIdFromArea(area, this.workspaceId),
+          code: 'replay_watermark_gap',
+          reason: `observed sequence ${marks.observedSequence} exceeds persisted ${marks.persistedSequence} for ${area}`,
+          retryable: true,
+          clearableByReconciliation: true,
+        })
+      }
+    }
+    for (const [key, marks] of Object.entries(currentMarks.producer)) {
+      if (marks.observedSequence <= marks.persistedSequence) continue
+      const scopes = producerScopes.get(key)
+      const targets = scopes === undefined || scopes.size === 0 ? ['*'] : [...scopes]
+      for (const scopeId of targets) {
+        this.addIssue({
+          scopeId,
+          code: 'replay_watermark_gap',
+          reason: `producer watermark observed sequence ${marks.observedSequence} exceeds persisted ${marks.persistedSequence} for ${key}`,
+          retryable: true,
+          clearableByReconciliation: true,
+        })
+      }
     }
     const unsettledMandatory = new Map<
       string,
@@ -1271,6 +1293,19 @@ export class DshSessionReplay {
     const complete = fact.complete === true
     const effectiveFrontier = fact.frontier ?? computedFrontier
     const now = this.now()
+    const blockCapacity = (error: string): { report: ReconciliationReport; proven: false } => {
+      this.addGlobalIssue({
+        scopeId: '*',
+        code: 'replay_capacity_exceeded',
+        reason: error,
+        retryable: false,
+        clearableByReconciliation: false,
+      })
+      return {
+        report: { ...base, complete, frontier: effectiveFrontier, error },
+        proven: false,
+      }
+    }
     const dueUpserts: StoredDueReconciliationRow[] = []
     const seenDue = new Set<string>()
     for (const row of fact.due ?? []) {
@@ -1319,26 +1354,10 @@ export class DshSessionReplay {
       }
     }
     if (newTriggers.length > this.maxTriggerSeeds) {
-      return {
-        report: {
-          ...base,
-          complete,
-          frontier: effectiveFrontier,
-          error: `trigger seeds exceed the ${this.maxTriggerSeeds} entry limit`,
-        },
-        proven: false,
-      }
+      return blockCapacity(`trigger seeds exceed the ${this.maxTriggerSeeds} entry limit`)
     }
     if (!complete && this.triggers.size + newTriggers.length > this.maxTriggerSeeds) {
-      return {
-        report: {
-          ...base,
-          complete,
-          frontier: effectiveFrontier,
-          error: 'incomplete reconciliation cannot evict existing trigger obligations',
-        },
-        proven: false,
-      }
+      return blockCapacity('incomplete reconciliation cannot evict existing trigger obligations')
     }
     // Bound the persisted trigger cache before apply/persist so it always round-trips. Newly
     // planned seeds are all kept; the oldest existing entries are evicted deterministically.
@@ -1353,30 +1372,14 @@ export class DshSessionReplay {
     const finalTriggerKeys = new Set(keptExistingTriggers.map((trigger) => trigger.key))
     for (const seed of newTriggers) finalTriggerKeys.add(seed.key)
     if (finalTriggerKeys.size > this.maxTriggerSeeds) {
-      return {
-        report: {
-          ...base,
-          complete,
-          frontier: effectiveFrontier,
-          error: `trigger seeds exceed the ${this.maxTriggerSeeds} entry limit`,
-        },
-        proven: false,
-      }
+      return blockCapacity(`trigger seeds exceed the ${this.maxTriggerSeeds} entry limit`)
     }
     const finalDueKeys = new Set(
       [...this.due.keys()].filter((key) => !dueRemovedKeys.includes(key)),
     )
     for (const row of dueUpserts) finalDueKeys.add(row.key)
     if (finalDueKeys.size > this.maxDueRows) {
-      return {
-        report: {
-          ...base,
-          complete,
-          frontier: effectiveFrontier,
-          error: `due obligations exceed the ${this.maxDueRows} row limit`,
-        },
-        proven: false,
-      }
+      return blockCapacity(`due obligations exceed the ${this.maxDueRows} row limit`)
     }
     const promptRefresh =
       fact.promptRefresh === true && this.promptRefreshedFrontier !== effectiveFrontier
@@ -1462,22 +1465,46 @@ export class DshSessionReplay {
     }
     if (!isRecord(raw)) return { area, producer }
     for (const [key, marks] of Object.entries(raw)) {
-      if (!isRecord(marks)) continue
+      if (!isRecord(marks)) {
+        this.noteWatermarkAnomaly(key, 'is not an object')
+        continue
+      }
       const valid = validateAreaWatermarks(marks)
-      if (valid === undefined) continue
+      if (valid === undefined) {
+        this.noteWatermarkAnomaly(key, 'is invalid')
+        continue
+      }
       if (key.startsWith(PRODUCER_WATERMARK_PREFIX)) {
-        if (parseProducerWatermarkKey(key) === undefined) continue
+        if (parseProducerWatermarkKey(key) === undefined) {
+          this.noteWatermarkAnomaly(key, 'has an invalid producer key')
+          continue
+        }
         const maxSequence = Math.max(
           snapshot.producerMaxSequence.get(key) ?? 0,
           liveProducerMaxSequence?.get(key) ?? 0,
         )
-        if (valid.persistedSequence > maxSequence) continue
+        if (valid.persistedSequence > maxSequence) {
+          this.noteWatermarkAnomaly(key, 'is ahead of durable records')
+          continue
+        }
         producer[key] = valid
       } else if (isBoundedText(key)) {
         area[key] = valid
+      } else {
+        this.noteWatermarkAnomaly(key, 'has an invalid area key')
       }
     }
     return { area, producer }
+  }
+
+  private noteWatermarkAnomaly(key: string, detail: string): void {
+    this.addIssue({
+      scopeId: '*',
+      code: 'replay_watermark_gap',
+      reason: `fresh watermark entry ${key} ${detail}`,
+      retryable: true,
+      clearableByReconciliation: false,
+    })
   }
 
   private computeFrontier(

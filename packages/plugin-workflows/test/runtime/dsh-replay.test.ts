@@ -809,6 +809,62 @@ describe('DSH session-event replay', () => {
     expect(thirdReport.issues).toEqual([])
     expect(await journal.records()).toHaveLength(2)
   })
+
+  it('blocks dependent scopes when a producer watermark has an observed-persisted gap', async () => {
+    const { journal } = await openJournal()
+    const event: WorkflowEvent = {
+      v: 1,
+      eventId: 'evt-b-1',
+      producerId: 'producer-b',
+      producerEpoch: 1,
+      sequence: 1,
+      workspaceId: WORKSPACE,
+      sessionId: 's1',
+      kind: 'tool/completed',
+      observedAt: 100,
+      payload: { ok: true },
+    }
+    expect((await journal.append(event)).status).toBe('accepted')
+    const area = `${WORKSPACE}::s1`
+    for (const stage of ['observed', 'persisted', 'applied', 'settled'] as const) {
+      await journal.advanceWatermark(area, stage, 1)
+    }
+    const producerKey = producerWatermarkKey('producer-b', 1)
+    await journal.advanceWatermark(producerKey, 'observed', 1)
+
+    const store = new MemoryCheckpointStore()
+    const blocked = createReplay(journal, { storage: store })
+    const blockedReport = await blocked.start()
+    expect(blockedReport.issues).toMatchObject([
+      {
+        scopeId: 'session:s1',
+        code: 'replay_watermark_gap',
+        retryable: true,
+        clearableByReconciliation: true,
+      },
+    ])
+    expect(blocked.checkProtected('session:s1')).toMatchObject({
+      allowed: false,
+      verdict: 'PENDING',
+      code: 'replay_watermark_gap',
+    })
+    expect(blocked.checkProtected('change:unrelated').allowed).toBe(true)
+
+    const reconciliation = new FakeReconciliation()
+    const recovered = createReplay(journal, { storage: store, reconciliation })
+    const recoveredReport = await recovered.start()
+    expect(recoveredReport.issues).toEqual([])
+    expect(recoveredReport.reconciliation.proven).toBe(true)
+    expect(recovered.checkProtected('session:s1').allowed).toBe(true)
+
+    for (const stage of ['persisted', 'applied', 'settled'] as const) {
+      await journal.advanceWatermark(producerKey, stage, 1)
+    }
+    const caughtUp = createReplay(journal, { storage: store })
+    const caughtUpReport = await caughtUp.start()
+    expect(caughtUpReport.issues).toEqual([])
+    expect(caughtUp.checkProtected('session:s1').allowed).toBe(true)
+  })
 })
 
 describe('startup workspace reconciliation', () => {
@@ -1305,6 +1361,165 @@ describe('startup workspace reconciliation', () => {
       proven: true,
     })
     expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['t-b', 't-c', 't-d'])
+  })
+
+  it('fails closed globally on reconciliation capacity overflow until recovered', async () => {
+    const { journal } = await openJournal()
+    const snapshots = new FakeSnapshots()
+    const store = new MemoryCheckpointStore()
+    const reconciliation = new FakeReconciliation()
+    reconciliation.facts = {
+      complete: true,
+      due: [],
+      triggerSeeds: [
+        { key: 't-a', fingerprint: 'a' },
+        { key: 't-b', fingerprint: 'b' },
+      ],
+      promptRefresh: false,
+    }
+    const first = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 2,
+    })
+    await first.start()
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['t-a', 't-b'])
+
+    reconciliation.facts = {
+      complete: false,
+      due: [],
+      triggerSeeds: [
+        { key: 't-a', fingerprint: 'a' },
+        { key: 't-c', fingerprint: 'c' },
+      ],
+      promptRefresh: false,
+    }
+    const overflow = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 2,
+    })
+    const overflowReport = await overflow.start()
+    expect(overflowReport.reconciliation).toMatchObject({
+      complete: false,
+      applied: false,
+      proven: false,
+    })
+    expect(overflowReport.reconciliation.error).toContain('incomplete reconciliation cannot evict')
+    expect(overflowReport.issues).toMatchObject([
+      { scopeId: '*', code: 'replay_capacity_exceeded', retryable: false },
+    ])
+    expect(overflow.checkProtected('session:any')).toMatchObject({
+      allowed: false,
+      verdict: 'DENY',
+      code: 'replay_capacity_exceeded',
+    })
+    expect(overflow.checkProtected('*').allowed).toBe(false)
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['t-a', 't-b'])
+
+    reconciliation.facts = {
+      complete: true,
+      due: [],
+      triggerSeeds: [
+        { key: 't-b', fingerprint: 'b' },
+        { key: 't-c', fingerprint: 'c' },
+      ],
+      promptRefresh: false,
+    }
+    const recovered = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 2,
+    })
+    const recoveredReport = await recovered.start()
+    expect(recoveredReport.issues).toEqual([])
+    expect(recovered.checkProtected('session:any').allowed).toBe(true)
+    expect(store.snapshot().triggers.map((row) => row.key)).toEqual(['t-b', 't-c'])
+
+    reconciliation.facts = {
+      complete: true,
+      due: [
+        { key: 'd-a', fingerprint: 'fa' },
+        { key: 'd-b', fingerprint: 'fb' },
+      ],
+      triggerSeeds: [
+        { key: 't-b', fingerprint: 'b' },
+        { key: 't-c', fingerprint: 'c' },
+      ],
+      promptRefresh: false,
+    }
+    const dueSeed = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 2,
+      maxDueRows: 2,
+    })
+    await dueSeed.start()
+    expect(store.snapshot().due.map((row) => row.key)).toEqual(['d-a', 'd-b'])
+
+    reconciliation.facts = {
+      complete: false,
+      due: [
+        { key: 'd-a', fingerprint: 'fa' },
+        { key: 'd-c', fingerprint: 'fc' },
+      ],
+      triggerSeeds: [
+        { key: 't-b', fingerprint: 'b' },
+        { key: 't-c', fingerprint: 'c' },
+      ],
+      promptRefresh: false,
+    }
+    const dueOverflow = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 2,
+      maxDueRows: 2,
+    })
+    const dueOverflowReport = await dueOverflow.start()
+    expect(dueOverflowReport.reconciliation).toMatchObject({
+      complete: false,
+      applied: false,
+      proven: false,
+    })
+    expect(dueOverflowReport.reconciliation.error).toContain('due obligations exceed')
+    expect(dueOverflowReport.issues).toMatchObject([
+      { scopeId: '*', code: 'replay_capacity_exceeded' },
+    ])
+    expect(dueOverflow.checkProtected('change:any')).toMatchObject({
+      allowed: false,
+      verdict: 'DENY',
+      code: 'replay_capacity_exceeded',
+    })
+    expect(store.snapshot().due.map((row) => row.key)).toEqual(['d-a', 'd-b'])
+
+    reconciliation.facts = {
+      complete: true,
+      due: [
+        { key: 'd-a', fingerprint: 'fa' },
+        { key: 'd-c', fingerprint: 'fc' },
+      ],
+      triggerSeeds: [
+        { key: 't-b', fingerprint: 'b' },
+        { key: 't-c', fingerprint: 'c' },
+      ],
+      promptRefresh: false,
+    }
+    const dueRecovered = createReplay(journal, {
+      snapshots,
+      storage: store,
+      reconciliation,
+      maxTriggerSeeds: 2,
+      maxDueRows: 2,
+    })
+    const dueRecoveredReport = await dueRecovered.start()
+    expect(dueRecoveredReport.issues).toEqual([])
+    expect(dueRecovered.checkProtected('change:any').allowed).toBe(true)
+    expect(store.snapshot().due.map((row) => row.key)).toEqual(['d-a', 'd-c'])
   })
 })
 
