@@ -15,7 +15,6 @@ import {
   type SessionReviewRemedyOutcome,
   type SessionReviewSemanticObligation,
   type SessionReviewSemanticResult,
-  type SessionReviewSessionStatus,
   type SessionReviewSeverity,
   type SessionReviewUsage,
 } from './contracts.js'
@@ -515,8 +514,10 @@ export function closeSessionReview(
     const entry = sessions[id]
     if (entry === undefined) continue
     if (entry.status === 'stopped' || entry.status === 'completed') continue
+    const { dueSince: _removedDueSince, ...rest } = entry
+    void _removedDueSince
     const next: SessionReviewObservedSession = {
-      ...entry,
+      ...rest,
       status,
       due: false,
       lastAccountedAt: now,
@@ -525,7 +526,6 @@ export function closeSessionReview(
       ...(reason === undefined ? {} : { pauseReason: reason }),
       nextReviewAt: null,
     }
-    delete next.dueSince
     sessions[id] = next
   }
   const reviews: Record<string, SessionReviewRecord> = { ...review.reviews }
@@ -668,7 +668,7 @@ export function captureSessionReview(
   }
   const workspaceId = tree[0]?.workspaceId ?? ''
   const redFlags = Object.values(state.redFlags)
-    .filter((flag) => flag.active && (flag.subject === rootSessionId || tree.some((session) => flag.subject.includes(session.sessionId)) || flag.subject === rootSessionId || tree.some((session) => session.redFlagIds.includes(flag.id))))
+    .filter((flag) => flag.active)
     .slice(-LIMITS.redFlags)
   const history = (state.history[rootSessionId] ?? []).slice(-5)
   const priorRecords = history
@@ -1142,11 +1142,6 @@ export function applyValidatedSessionReview(
 ): SessionReviewRegistryState {
   const next = appendSessionReviewRecord(state, record)
   const sessions: Record<string, SessionReviewObservedSession> = { ...next.sessions }
-  const completed = new Map(
-    value.result.obligations
-      .filter((obligation) => obligation.status === 'completed')
-      .map((obligation) => [obligation.id, obligation]),
-  )
   for (const session of treeSessions(next, capture.rootSessionId)) {
     let obligations = session.obligations.map((obligation) => {
       const status = value.result.obligations.find((entry) => entry.id === obligation.id)?.status

@@ -554,7 +554,7 @@ export function planSessionReviewActions(input: SessionReviewActionInput): Sessi
     if (actionById.has(id)) continue
 
     let delivery: SessionReviewDelivery
-    let status: SessionReviewAction['status']
+    let status: SessionReviewAction['status'] = 'refused'
     let owner = proposalOwner
     let reason: string | undefined
     let blockedReason: string | undefined

@@ -34,16 +34,21 @@ import {
   submitAssignment,
 } from '../subagent-adapter.js'
 import { type ReviewerMap } from '../review.js'
-import { assessBottlenecks, type BottleneckFinding } from './bottlenecks.js'
+import {
+  assessBottlenecks,
+  assessSessionReviewBottlenecks,
+  type BottleneckFinding,
+  planSessionReviewActions,
+  sessionReviewCoverageFact,
+  type SessionReviewActionProposal,
+} from './bottlenecks.js'
 import {
   SESSION_REVIEW_DEFAULTS,
   type SessionReviewConfig,
   type SessionReviewAction,
-  type SessionReviewFinding,
+  type SessionReviewBottleneck,
   type SessionReviewObservationInput,
   type SessionReviewRecord,
-  type SessionReviewSemanticResult,
-  type SessionReviewUsage,
   resolveSessionReviewConfig,
   type AssessmentResult,
   type AssignmentAttempt,
@@ -163,6 +168,10 @@ import {
   validateSessionReviewResult,
   type SessionReviewCapture,
 } from './session-review.js'
+import {
+  collectSessionReviewRedFlags,
+  type SessionReviewRedFlagInput,
+} from './redflags.js'
 import { prepareChangeLeadWorkspace, prepareExecutionWorktree } from './worktrees.js'
 
 const STATE_VERSION = 1
@@ -214,7 +223,13 @@ type ManagerRegistryState = ExecutionRegistryState & {
   readonly assessmentSchedules?: Readonly<Record<string, AssessmentSchedule>>
   readonly leadObligations?: Readonly<Record<string, LeadReturnObligation>>
   readonly queuedLeadMessages?: Readonly<Record<string, readonly string[]>>
+  readonly sessionReviewSignals?: SessionReviewSignals
 }
+
+type SessionReviewSignals = Omit<
+  SessionReviewRedFlagInput,
+  'now' | 'previousFlags' | 'agents' | 'obligations' | 'ownerDecisions'
+>
 
 export interface WorkerStartDeclaration {
   readonly sessionId: string
@@ -1479,10 +1494,165 @@ export class ContinuousExecutionManager implements ExecutionService {
         }
       })
       if (changed) this.sessionReviewHydrated.add(key)
-    } catch {
+    } catch (error) {
+      console.log('DEBUG_SR_ERROR', error)
       // Session review bookkeeping is contained; the next event reconciles it.
     }
     return result
+  }
+
+  private redFlagInputFor(
+    review: ReturnType<typeof sessionReviewState>,
+    base: ExecutionRegistryState,
+    now: number,
+    signals: SessionReviewSignals | undefined,
+  ): SessionReviewRedFlagInput {
+    const sessions = Object.values(review.sessions)
+    const agents = sessions.map((session) => ({
+      sessionId: session.sessionId,
+      ...(session.parentSessionId === undefined
+        ? {}
+        : { parentSessionId: session.parentSessionId }),
+      role: session.role,
+      state:
+        session.status === 'active'
+          ? ('active' as const)
+          : session.status === 'stopped'
+            ? ('stopped' as const)
+            : session.status === 'completed'
+              ? ('completed' as const)
+              : session.lastActivityKind === 'subagent_end'
+                ? ('exited' as const)
+                : session.pauseReason === 'owner_decision'
+                  ? ('blocked' as const)
+                  : ('paused' as const),
+      ...(session.lastProgressAt === undefined ? {} : { lastProgressAt: session.lastProgressAt }),
+      openObligationIds: session.obligations
+        .filter((obligation) => obligation.status === 'open')
+        .map((obligation) => obligation.id),
+      ...(session.lastActivityKind === undefined
+        ? {}
+        : { lastActivityKind: session.lastActivityKind }),
+    }))
+    const obligations = sessions.flatMap((session) =>
+      session.obligations.filter((obligation) => obligation.status === 'open'),
+    )
+    const ownerDecisions = Object.values(review.ownerDecisions).map((decision) => ({
+      id: decision.id,
+      sessionId: decision.sessionId,
+      question: decision.question,
+      requestedAt: decision.requestedAt,
+      status: decision.status,
+      ...(decision.answer === undefined ? {} : { answer: decision.answer }),
+      ...(decision.releaseCondition === undefined
+        ? {}
+        : { releaseCondition: decision.releaseCondition }),
+    }))
+    const efforts = sessions
+      .filter((session) => session.status === 'active' && session.activeMs > 0)
+      .map((session) => ({
+        subject: session.sessionId,
+        sessionId: session.sessionId,
+        baseline: {
+          at: session.firstSeenAt,
+          activeMs: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+        },
+        current: {
+          at: now,
+          activeMs: session.activeMs,
+          inputTokens: session.tokens?.input ?? 0,
+          outputTokens: session.tokens?.output ?? 0,
+        },
+        ...(session.lastProgressAt === undefined
+          ? {}
+          : { lastVerifiedProgressAt: session.lastProgressAt }),
+        progress:
+          session.lastProgressAt === undefined
+            ? []
+            : [{ at: session.lastProgressAt, evidence: 'verified progress observed' }],
+      }))
+    const waits = [
+      ...sessions
+        .filter((session) => session.status === 'paused' && session.pauseReason === 'owner_decision')
+        .map((session) => ({
+          id: `owner-wait:${session.sessionId}`,
+          kind: 'decision' as const,
+          waitingSince: session.updatedAt,
+          progressBlocked: true,
+          reason: 'waiting for the owner decision',
+          owner: session.rootSessionId,
+          subject: session.sessionId,
+        })),
+      ...Object.values(base.executions).flatMap((summary) =>
+        summary.lanes.flatMap((lane) =>
+          lane.capacityWait === undefined
+            ? []
+            : [
+                {
+                  id: `capacity:${summary.executionId}:${lane.id}`,
+                  kind: 'resource' as const,
+                  waitingSince: lane.capacityWait.firstWaitingAt,
+                  progressBlocked: true,
+                  reason: lane.capacityWait.releaseCondition,
+                  owner: summary.rootSessionId,
+                  subject: lane.id,
+                },
+              ],
+        ),
+      ),
+    ]
+    const executions = Object.values(base.executions).filter(
+      (summary) =>
+        summary.state !== 'stopped' &&
+        summary.state !== 'stopping' &&
+        summary.state !== 'completed' &&
+        summary.state !== 'failed',
+    )
+    const lanes = executions.flatMap((summary) => summary.lanes)
+    const freeWriteSlots = executions.reduce((free, summary) => {
+      const occupied = summary.lanes.filter((lane) =>
+        ['reserved', 'preparing', 'starting', 'running', 'recovering'].includes(lane.state),
+      ).length
+      return free + Math.max(0, Math.min(summary.writingLimit, summary.maxWriteLanes) - occupied)
+    }, 0)
+    const capacityObservation =
+      lanes.length === 0
+        ? undefined
+        : {
+            freeWriteSlots,
+            lanes: lanes.map((lane) => ({
+              laneId: lane.id,
+              independent: lane.dependencies.length === 0,
+              ready: lane.state === 'ready' || lane.state === 'planned',
+              mode: lane.mode,
+              hasActiveWriter: ['reserved', 'preparing', 'starting', 'running'].includes(lane.state),
+            })),
+          }
+    return {
+      now,
+      previousFlags: Object.values(review.redFlags),
+      ...(signals ?? {}),
+      agents,
+      obligations,
+      ownerDecisions,
+      efforts,
+      waits,
+      ...(capacityObservation === undefined ? {} : { capacity: capacityObservation }),
+    }
+  }
+
+  private refreshSessionReviewFlags(
+    review: ReturnType<typeof sessionReviewState>,
+    base: ExecutionRegistryState,
+    now: number,
+    signals: SessionReviewSignals | undefined,
+  ): ReturnType<typeof sessionReviewState> {
+    const collection = collectSessionReviewRedFlags(
+      this.redFlagInputFor(review, base, now, signals),
+    )
+    return replaceRedFlags(review, collection.active)
   }
 
   private async stateFile(workspace: string): Promise<string> {
@@ -2065,6 +2235,41 @@ export class ContinuousExecutionManager implements ExecutionService {
    * Observe an ordinary root prompt or subagent independently of authorization,
    * goal presence, OpenSpec scope, or execution_begin.
    */
+  async recordSessionReviewSignals(
+    workspace: string,
+    signals: SessionReviewSignals,
+  ): Promise<void> {
+    if (this.disposed || !this.sessionReviewEnabled) return
+    const now = this.now()
+    this.knownWorkspaces.add(workspace)
+    try {
+      await this.mutateLocked(workspace, async (base) => {
+        const managerState = base as ManagerRegistryState
+        const merged = {
+          ...(managerState.sessionReviewSignals ?? {}),
+          ...signals,
+        }
+        const review = this.refreshSessionReviewFlags(
+          sessionReviewState(base),
+          base,
+          now,
+          merged,
+        )
+        return {
+          state: {
+            ...base,
+            sessionReviewSignals: merged,
+            sessionReviews: review,
+          },
+          changed: true,
+          result: undefined,
+        }
+      })
+    } catch {
+      // Deterministic red-flag observation is contained.
+    }
+  }
+
   async observeSessionPrompt(input: SessionReviewObservationInput): Promise<{
     readonly ok: boolean
     readonly sessionId?: string
@@ -2416,7 +2621,13 @@ export class ContinuousExecutionManager implements ExecutionService {
     }
     const launches = await this.mutateSessionReview<readonly Launch[]>(workspace, now, (review, base) => {
       const intervalMs = this.sessionReviewIntervalMs()
-      let next = advanceSessionReviewClocks(review, now, intervalMs)
+      const signals = (base as ManagerRegistryState).sessionReviewSignals
+      let next = this.refreshSessionReviewFlags(
+        advanceSessionReviewClocks(review, now, intervalMs),
+        base,
+        now,
+        signals,
+      )
       let changed = next !== review
       const recorded: Launch[] = []
       const dueRoots = [
@@ -2558,6 +2769,7 @@ export class ContinuousExecutionManager implements ExecutionService {
           changed = true
           continue
         }
+        if (route === undefined) continue
         next = appendSessionReviewRecord(next, baseRecord)
         next = claimDueSessions(next, rootSessionId, now)
         changed = true
@@ -2661,7 +2873,6 @@ export class ContinuousExecutionManager implements ExecutionService {
           continue
         }
         let deliveredActions: readonly SessionReviewAction[] = []
-        let actionState: ExecutionRegistryState | undefined
         const completion = await this.mutateSessionReview<{
           readonly stopped: boolean
           readonly record?: SessionReviewRecord
@@ -2690,7 +2901,120 @@ export class ContinuousExecutionManager implements ExecutionService {
           const prior = review.reviews[launch.record.reviewId] ?? launch.record
           const usage = sessionReviewUsage(prior.cause, model.usage, prior.retries)
           const nextReviewAt = this.nextSessionReviewAt(review, launch.capture.rootSessionId, now)
-          const actionIds = validated.value.actions.map((action) => action.id)
+          const activeExecution = Object.values(base.executions).find(
+            (summary) =>
+              summary.rootSessionId === launch.capture.rootSessionId &&
+              summary.state !== 'stopped' &&
+              summary.state !== 'stopping' &&
+              summary.state !== 'completed' &&
+              summary.state !== 'failed' &&
+              base.stopped[summary.executionId] === undefined,
+          )
+          const authorization =
+            activeExecution === undefined
+              ? undefined
+              : base.authorizations[activeExecution.authorizationId]
+          const occupiedWriters =
+            activeExecution?.lanes.filter((lane) =>
+              ['reserved', 'preparing', 'starting', 'running', 'recovering'].includes(lane.state),
+            ).length ?? 0
+          const proposals: SessionReviewActionProposal[] = validated.value.actions.map(
+            (action) => ({
+              ...(action.id === undefined ? {} : { id: action.id }),
+              kind: action.kind,
+              description: action.description,
+              owner: action.owner,
+              ...(action.obligationId === undefined ? {} : { obligationId: action.obligationId }),
+              ...(action.laneId === undefined ? {} : { laneId: action.laneId }),
+              ...(action.expectedEffect === undefined
+                ? {}
+                : { expectedEffect: action.expectedEffect }),
+              ...(action.verificationCriterion === undefined
+                ? {}
+                : { verificationCriterion: action.verificationCriterion }),
+              ...(action.kind === 'owner_clarification' ? { requiresOwnerDecision: true } : {}),
+            }),
+          )
+          const actionPlan = planSessionReviewActions({
+            reviewId: launch.capture.reviewId,
+            createdAt: now,
+            findings: validated.value.findings,
+            proposals,
+            ...(authorization === undefined || activeExecution === undefined
+              ? {}
+              : {
+                  authority: {
+                    authorization,
+                    readyLaneIds: activeExecution.lanes
+                      .filter((lane) =>
+                        ['ready', 'planned', 'capacity_wait'].includes(lane.state),
+                      )
+                      .map((lane) => lane.id),
+                    availableCapacity: Math.max(
+                      0,
+                      Math.min(activeExecution.writingLimit, activeExecution.maxWriteLanes) -
+                        occupiedWriters,
+                    ),
+                  },
+                }),
+          })
+          const treeSessionIds = new Set(launch.capture.treeSessionIds)
+          const previousBottlenecks = Object.values(review.bottlenecks).filter(
+            (bottleneck) =>
+              treeSessionIds.has(bottleneck.subject) ||
+              bottleneck.subject === launch.capture.rootSessionId,
+          )
+          const modelBottlenecks = validated.value.bottlenecks
+          const observedCauses = new Set(modelBottlenecks.map((bottleneck) => bottleneck.cause))
+          const bottleneckAssessment = assessSessionReviewBottlenecks({
+            now,
+            previous: previousBottlenecks,
+            actions: actionPlan.actions,
+            observations: [
+              ...modelBottlenecks.map((bottleneck) => ({
+                id: bottleneck.id,
+                cause: bottleneck.cause,
+                description: bottleneck.description,
+                owner: bottleneck.owner,
+                subject: bottleneck.subject,
+                evidence: 'semantic review reported this bottleneck',
+              })),
+              ...previousBottlenecks
+                .filter(
+                  (bottleneck) =>
+                    bottleneck.status !== 'released' &&
+                    !observedCauses.has(bottleneck.cause),
+                )
+                .map((bottleneck) => ({
+                  id: bottleneck.id,
+                  cause: bottleneck.cause,
+                  description: bottleneck.description,
+                  owner: bottleneck.owner,
+                  subject: bottleneck.subject,
+                  evidence: 'previous bottleneck remains unresolved at the next review',
+                })),
+            ],
+          })
+          const remedyOutcomes = [
+            ...prior.remedyOutcomes.filter(
+              (outcome) =>
+                !bottleneckAssessment.outcomes.some(
+                  (next) =>
+                    next.bottleneckId === outcome.bottleneckId &&
+                    next.actionId === outcome.actionId,
+                ),
+            ),
+            ...bottleneckAssessment.outcomes,
+          ].slice(-50)
+          const actionIds = actionPlan.actions.map((action) => action.id)
+          const coverageFact = sessionReviewCoverageFact({
+            reviewId: launch.capture.reviewId,
+            coveredSessionIds: validated.value.result.coveredSessionIds,
+            coveredObligations: validated.value.coveredObligations,
+            uncoveredObligations: validated.value.uncoveredObligations,
+            findingIds: validated.value.findings.map((finding) => finding.id),
+            actionIds,
+          })
           const record: SessionReviewRecord = {
             ...prior,
             status: 'validated',
@@ -2706,22 +3030,43 @@ export class ContinuousExecutionManager implements ExecutionService {
             missingObligations: validated.value.missingObligations,
             findingIds: validated.value.findings.map((finding) => finding.id),
             actionIds,
+            remedyOutcomes,
             usage,
-            summary: validated.value.result.summary,
+            summary:
+              validated.value.findings.length === 0
+                ? coverageFact
+                : validated.value.result.summary,
           }
           void prior
-          const applied = applyValidatedSessionReview(review, launch.capture, validated.value, record, now)
+          const applied = applyValidatedSessionReview(
+            review,
+            launch.capture,
+            {
+              ...validated.value,
+              actions: actionPlan.actions,
+              bottlenecks: [],
+            },
+            record,
+            now,
+          )
+          const bottlenecks: Record<string, SessionReviewBottleneck> = {
+            ...applied.bottlenecks,
+          }
+          for (const bottleneck of bottleneckAssessment.bottlenecks) {
+            bottlenecks[bottleneck.id] = bottleneck
+          }
+          const appliedWithBottlenecks = { ...applied, bottlenecks }
           const openActions = actionIds
-            .map((id) => applied.actions[id])
+            .map((id) => appliedWithBottlenecks.actions[id])
             .filter((action): action is SessionReviewAction => action !== undefined)
           return {
-            review: applied,
+            review: appliedWithBottlenecks,
             changed: true,
             result: {
               stopped: false,
               record,
               actions: openActions,
-              state: { ...base, sessionReviews: applied },
+              state: { ...base, sessionReviews: appliedWithBottlenecks },
             },
           }
         })
@@ -3709,7 +4054,11 @@ export class ContinuousExecutionManager implements ExecutionService {
     return loaded.status === 'ok' ? loaded.state : EMPTY_EXECUTION_REGISTRY
   }
 
-  async projection(workspace: string, now?: number): Promise<ExecutionProjection> {
+  async projection(
+    workspace: string,
+    now?: number,
+    sessionId?: string,
+  ): Promise<ExecutionProjection> {
     const at = now ?? this.now()
     const loaded = await this.readVerified(workspace)
     if (loaded.status === 'unavailable') {
@@ -3722,7 +4071,11 @@ export class ContinuousExecutionManager implements ExecutionService {
       ...(observations === undefined ? {} : { observations }),
       availability: 'available' as const,
     } as unknown as Parameters<typeof projectExecutionStatus>[0]
-    return projectExecutionStatus(source, { workspaceId: workspace, now: at })
+    return projectExecutionStatus(source, {
+      workspaceId: workspace,
+      now: at,
+      ...(sessionId === undefined ? {} : { sessionId }),
+    })
   }
 
   private runtimeLimit(runtime: SubagentRuntime | undefined): number | undefined {

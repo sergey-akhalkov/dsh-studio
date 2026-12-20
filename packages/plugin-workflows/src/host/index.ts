@@ -17468,7 +17468,8 @@ export function apply(
       return auth === undefined ? [] : listReceipts(workspace, auth)
     },
     readAuthenticatedRun: authenticatedRunLookup,
-    executionStatusFor: (workspace) => executionService.projection(workspace),
+    executionStatusFor: (workspace, sessionId) =>
+      executionService.projection(workspace, undefined, sessionId),
     reviewFeedFor: (workspace, sessions, authenticatedRun) =>
       liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup, {
         includeExpired: true,

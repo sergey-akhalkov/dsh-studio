@@ -402,7 +402,7 @@ describe('bounded assessment route', () => {
     const runtime = {
       getProvider: (provider: string) => {
         requestedProviders.push(provider)
-        return { id: 'spawn' }
+        return { id: 'spawn', capabilities: { agentOptions: true } }
       },
       startActivation: async (options: Record<string, unknown>) => {
         activations.push(options)
