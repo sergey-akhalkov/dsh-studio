@@ -80,6 +80,12 @@ interface CachedDigest {
   readonly digest: WorktreeFileDigest
 }
 
+interface WalkState {
+  complete: boolean
+  unstable: boolean
+  readonly observedHints: Map<string, string>
+}
+
 const STAT_HINT_CONCURRENCY = 32
 
 function statHintOf(info: BigIntStats): string {
@@ -88,17 +94,20 @@ function statHintOf(info: BigIntStats): string {
   return `${String(info.mode)}:${String(info.size)}:${String(info.mtimeNs)}:${String(info.ctimeNs)}:${String(info.ino)}:${String(info.dev)}`
 }
 
+function hintFromStats(info: BigIntStats): string {
+  const type = info.isDirectory()
+    ? 'dir'
+    : info.isSymbolicLink()
+      ? 'symlink'
+      : info.isFile()
+        ? 'file'
+        : 'other'
+  return `${type}:${statHintOf(info)}`
+}
+
 async function absoluteStatHint(absolute: string): Promise<string> {
   try {
-    const info = await lstat(absolute, { bigint: true })
-    const type = info.isDirectory()
-      ? 'dir'
-      : info.isSymbolicLink()
-        ? 'symlink'
-        : info.isFile()
-          ? 'file'
-          : 'other'
-    return `${type}:${statHintOf(info)}`
+    return hintFromStats(await lstat(absolute, { bigint: true }))
   } catch (error) {
     return isMissingPathError(error) ? 'missing' : 'unreadable'
   }
@@ -698,8 +707,10 @@ export class WorktreeIndex {
         const dirty = new Map<string, WorktreeIndexEntry>()
         const untracked = new Map<string, WorktreeIndexEntry>()
         const digests = new Map<string, WorktreeFileDigest>()
-        const state = {
+        const state: WalkState = {
           complete,
+          unstable: false,
+          observedHints: new Map(),
         }
         const addDigest = (path: string, digest: WorktreeFileDigest): WorktreeIndexEntry => {
           const entry = freezeEntry({ path, ...digest })
@@ -830,6 +841,20 @@ export class WorktreeIndex {
         }
         const statHints = await collectStatHints([...hintTargets])
 
+        let unstable = state.unstable
+        if (!unstable) {
+          for (const [absolute, expectedHint] of state.observedHints) {
+            if (statHints.get(absolute) !== expectedHint) {
+              unstable = true
+              break
+            }
+          }
+        }
+        if (unstable) {
+          if (attempt < 2) continue
+          throw new Error('the worktree index could not be stabilized while reading working files')
+        }
+
         // Reconcile Git status after the stat-hint snapshot. A file created
         // between the first status and the hints would otherwise be stored with
         // hints that already include its directory mutation, letting every
@@ -909,7 +934,7 @@ export class WorktreeIndex {
       readonly invalidated: boolean
       readonly signal?: AbortSignal
       readonly indexRecord: IndexRecord | undefined
-      readonly state: { complete: boolean }
+      readonly state: WalkState
     },
     cache: Map<string, CachedDigest>,
   ): Promise<WorktreeFileDigest> {
@@ -925,6 +950,7 @@ export class WorktreeIndex {
     } catch (error) {
       throwIfAborted(signal, error)
       if (isMissingPathError(error)) {
+        state.observedHints.set(absolute, 'missing')
         const signature = 'missing'
         const cached = cache.get(path)
         if (!full && !invalidated && cached?.signature === signature) return cached.digest
@@ -936,6 +962,7 @@ export class WorktreeIndex {
       return missingDigest()
     }
     throwIfAborted(signal)
+    const beforeHint = hintFromStats(info)
     let type: WorktreeEntryType
     let mode: string
     if (info.isSymbolicLink()) {
@@ -948,7 +975,10 @@ export class WorktreeIndex {
       state.complete = false
       const signature = `gitlink-dir:${statHintOf(info)}`
       const cached = cache.get(path)
-      if (!full && !invalidated && cached?.signature === signature) return cached.digest
+      if (!full && !invalidated && cached?.signature === signature) {
+        state.observedHints.set(absolute, beforeHint)
+        return cached.digest
+      }
       const digest = freezeDigest({
         mode: '160000',
         type: 'gitlink',
@@ -956,6 +986,7 @@ export class WorktreeIndex {
         blobOid: indexRecord.oid,
       })
       cache.set(path, { signature, digest })
+      state.observedHints.set(absolute, beforeHint)
       return digest
     } else {
       state.complete = false
@@ -964,14 +995,35 @@ export class WorktreeIndex {
 
     const signature = `worktree:${type}:${mode}:${statHintOf(info)}`
     const cached = cache.get(path)
-    if (!full && !invalidated && cached?.signature === signature) return cached.digest
+    if (!full && !invalidated && cached?.signature === signature) {
+      state.observedHints.set(absolute, beforeHint)
+      return cached.digest
+    }
     let digest: WorktreeFileDigest
     if (type === 'symlink') {
       digest = await hashSymlink(absolute, mode, state, signal)
     } else {
       digest = await hashRegularFile(absolute, mode, state, signal)
     }
-    if (digest.digest !== 'unreadable') cache.set(path, { signature, digest })
+    if (digest.digest === 'unreadable') return digest
+    let afterInfo: BigIntStats | undefined
+    try {
+      afterInfo = await lstat(absolute, { bigint: true })
+    } catch (error) {
+      throwIfAborted(signal, error)
+      afterInfo = undefined
+    }
+    throwIfAborted(signal)
+    const statChanged =
+      afterInfo === undefined ||
+      hintFromStats(afterInfo) !== beforeHint ||
+      (type === 'file' && digest.size !== Number(afterInfo.size))
+    if (statChanged) {
+      state.unstable = true
+      return digest
+    }
+    state.observedHints.set(absolute, beforeHint)
+    cache.set(path, { signature, digest })
     return digest
   }
 }

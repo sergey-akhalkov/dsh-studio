@@ -426,6 +426,49 @@ describe('WorktreeIndex', () => {
     expect(index.canonicalDigest()).toBe(digest)
   })
 
+  it('retries the walk when a dirty or untracked file is rewritten between hashing and hint collection', async () => {
+    const fixedTime = new Date(2020, 0, 1, 0, 0, 0, 0)
+    for (const scenario of [
+      { path: 'dirty.txt', tracked: true, initial: 'aaaa', replacement: 'bbbb' },
+      { path: 'untracked.txt', tracked: false, initial: 'cccc', replacement: 'dddd' },
+    ]) {
+      const dir = await repository()
+      await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+      await writeFile(join(dir, 'seed.txt'), 'seed\n')
+      if (scenario.tracked) await writeFile(join(dir, scenario.path), 'base\n')
+      git(dir, ['add', '-A'])
+      git(dir, ['commit', '-qm', 'base'])
+      const target = join(dir, scenario.path)
+      await writeFile(target, scenario.initial)
+      await utimes(target, fixedTime, fixedTime)
+
+      let lstats = 0
+      let rewritten = false
+      fsPromisesHooks.beforeLstat = async (candidatePath) => {
+        if (candidatePath !== target) return
+        lstats += 1
+        if (lstats === 2 && !rewritten) {
+          rewritten = true
+          await writeFile(target, scenario.replacement)
+          await utimes(target, fixedTime, fixedTime)
+        }
+      }
+      try {
+        const index = new WorktreeIndex(dir)
+        await index.refresh()
+        expect(rewritten).toBe(true)
+        expect(index.contentDigests.get(scenario.path)?.sha256).toBe(sha256(scenario.replacement))
+        const digest = index.canonicalDigest()
+        fsPromisesHooks.beforeLstat = undefined
+        await index.refresh()
+        expect(index.contentDigests.get(scenario.path)?.sha256).toBe(sha256(scenario.replacement))
+        expect(index.canonicalDigest()).toBe(digest)
+      } finally {
+        fsPromisesHooks.beforeLstat = undefined
+      }
+    }
+  })
+
   it('marks completeness false when Git fails or the index is uncertain', async () => {
     const dir = await repository()
     await writeFile(join(dir, 'a.txt'), 'a\n')
