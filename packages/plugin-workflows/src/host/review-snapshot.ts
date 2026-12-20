@@ -876,6 +876,7 @@ function ownedPathMatches(path: string, owned: readonly string[]): boolean {
 }
 
 const indexFlagCache = new Map<string, { readonly stamp: string; readonly allowed: boolean }>()
+const excludePathCache = new Map<string, string>()
 const indexExcludeRevisions = new WeakMap<object, string>()
 const inputTreeCache = new WeakMap<
   object,
@@ -999,9 +1000,46 @@ async function indexAllowsIdentityFastPath(gitDir: string, signal: AbortSignal):
   }
 }
 
-async function gitExcludeDigest(gitDir: string, signal: AbortSignal): Promise<string | undefined> {
+async function gitExcludePath(
+  gitDir: string,
+  root: string,
+  runGit: GitRunner,
+  signal: AbortSignal,
+): Promise<string> {
+  const cached = excludePathCache.get(gitDir)
+  if (cached !== undefined) return cached
   try {
-    const bytes = await readFile(join(gitDir, 'info', 'exclude'))
+    const raw = (await runGit(['rev-parse', '--git-path', 'info/exclude'], root, signal))
+      .toString('utf8')
+      .trim()
+    if (raw !== '') {
+      const resolved = isAbsolute(raw) ? resolve(raw) : resolve(root, raw)
+      excludePathCache.set(gitDir, resolved)
+      return resolved
+    }
+  } catch (error) {
+    throwIfAborted(signal, error)
+  }
+  try {
+    const pointer = (await readFile(join(gitDir, 'commondir'), 'utf8')).trim()
+    if (pointer !== '') {
+      const common = isAbsolute(pointer) ? resolve(pointer) : resolve(gitDir, pointer)
+      const resolved = join(common, 'info', 'exclude')
+      excludePathCache.set(gitDir, resolved)
+      return resolved
+    }
+  } catch (error) {
+    throwIfAborted(signal, error)
+  }
+  return join(gitDir, 'info', 'exclude')
+}
+
+async function gitExcludeDigest(
+  excludePath: string,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  try {
+    const bytes = await readFile(excludePath)
     return createHash('sha256').update(bytes).digest('hex')
   } catch (error) {
     throwIfAborted(signal, error)
@@ -1026,7 +1064,8 @@ async function writeIndexedInputTree(
   }
   if (gitDir === undefined) return undefined
   if (!(await indexAllowsIdentityFastPath(gitDir, signal))) return undefined
-  const excludeBefore = await gitExcludeDigest(gitDir, signal)
+  const excludePath = await gitExcludePath(gitDir, root, runGit, signal)
+  const excludeBefore = await gitExcludeDigest(excludePath, signal)
   if (excludeBefore === undefined) return undefined
   const index = worktreeIndexFor(root, runGit)
   const needsFullRefresh = indexExcludeRevisions.get(index) !== excludeBefore
@@ -1037,7 +1076,7 @@ async function writeIndexedInputTree(
     return undefined
   }
   if (!index.completeness || index.headOid === undefined) return undefined
-  const excludeDigest = await gitExcludeDigest(gitDir, signal)
+  const excludeDigest = await gitExcludeDigest(excludePath, signal)
   if (excludeDigest === undefined) return undefined
   if (excludeDigest !== excludeBefore) {
     throw new Error('the reviewed worktree inputs changed while the input tree was being built')
@@ -1170,7 +1209,7 @@ async function writeIndexedInputTree(
     throwIfAborted(signal, error)
     throw error
   }
-  const excludeAfter = await gitExcludeDigest(gitDir, signal)
+  const excludeAfter = await gitExcludeDigest(excludePath, signal)
   if (
     excludeAfter !== captured.excludeDigest ||
     !index.completeness ||

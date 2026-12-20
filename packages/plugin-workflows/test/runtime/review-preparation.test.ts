@@ -1925,6 +1925,41 @@ describe('indexed review snapshot input trees', () => {
     expect(hiddenAgain).toBe(hidden)
     expect(treePaths(hiddenAgain)).not.toContain('src/visible.txt')
   })
+
+  it('invalidates the cached tree from a linked worktree when the shared exclude file changes', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await writeFile(join(dir, 'src', 'clean.ts'), 'export const clean = 1\n')
+    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '- [ ] 1.1 Task\n')
+    git(dir, ['add', '-A'])
+    git(dir, ['commit', '-qm', 'base'])
+    const linked = join(await tempDir('wf-review-linked-'), 'worktree')
+    git(dir, ['worktree', 'add', '-q', '--detach', linked, 'HEAD'])
+    const linkedChange = join(linked, 'openspec', 'changes', 'change-a')
+    await writeFile(join(linked, 'src', 'visible.txt'), 'visible\n')
+    const exclude = join(dir, '.git', 'info', 'exclude')
+    await writeFile(exclude, 'other.txt\n')
+    clearPreparedReviewInputs()
+    const signal = new AbortController().signal
+    const treePaths = (tree: string): string[] =>
+      git(dir, ['ls-tree', '-r', '--name-only', tree]).split(/\r?\n/u).filter(Boolean)
+
+    const visible = await reviewInputTree(linked, { dir: linkedChange }, defaultGit, signal)
+    expect(treePaths(visible)).toContain('src/visible.txt')
+
+    await writeFile(exclude, 'visible.txt\n')
+    const hidden = await reviewInputTree(linked, { dir: linkedChange }, defaultGit, signal)
+    expect(hidden).not.toBe(visible)
+    expect(treePaths(hidden)).not.toContain('src/visible.txt')
+
+    await writeFile(exclude, 'other.txt\n')
+    const revealed = await reviewInputTree(linked, { dir: linkedChange }, defaultGit, signal)
+    expect(revealed).toBe(visible)
+    expect(treePaths(revealed)).toContain('src/visible.txt')
+  })
 })
 
 function ignoredForDigest(path: string): boolean {
