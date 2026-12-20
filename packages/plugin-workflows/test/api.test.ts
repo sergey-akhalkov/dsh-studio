@@ -898,6 +898,39 @@ describe('workflows read API', () => {
     }
   })
 
+  it('keeps an unmeasured phase record instead of dropping it with its pre-step placeholder', async () => {
+    const value = await setup()
+    const append = async (record: JournalInput): Promise<void> => {
+      await value.journal.append(value.workspaceOne, value.journal.record(record).record)
+    }
+    await append(
+      input({
+        at: 1_762_500_000_000,
+        kind: 'agent/pre-step',
+        turn: 1,
+        step: 9,
+        summary: 'step 9',
+      }),
+    )
+    await append(
+      input({
+        at: 1_762_500_000_100,
+        kind: 'agent/step-phases',
+        subject: 'interrupted',
+        turn: 1,
+        step: 9,
+        summary: 'step 9 interrupted',
+      }),
+    )
+    const response = await request(value, PHASES_ROUTE, { session: 's1' })
+    expect(response.status).toBe(200)
+    const body = response.body as {
+      steps: Array<{ turn?: number; step?: number; legacy?: boolean; phases: unknown[] }>
+    }
+    expect(body.steps).toHaveLength(1)
+    expect(body.steps[0]).toMatchObject({ turn: 1, step: 9, legacy: true, phases: [] })
+  })
+
   it('rejects a non-GET and bounds an internal error body', async () => {
     const value = await setup()
     const post = await request(value, EVENTS_ROUTE, { session: 's1', method: 'POST' })

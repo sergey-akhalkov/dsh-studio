@@ -949,13 +949,20 @@ export async function readVerifiedSnapshot(
   workspace: string,
   auth: HostAuth,
   revision: string,
+  options: { readonly stopped?: () => boolean; readonly signal?: AbortSignal } = {},
 ): Promise<{ readonly runs: readonly WorkflowRun[]; readonly complete: boolean } | undefined> {
+  abortIfStopped(options.stopped, options.signal)
   let raw: string
   try {
-    raw = await readFile(verifiedSnapshotPath(workspace), 'utf8')
+    raw = await readFile(verifiedSnapshotPath(workspace), {
+      encoding: 'utf8',
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
   } catch {
+    abortIfStopped(options.stopped, options.signal)
     return undefined
   }
+  abortIfStopped(options.stopped, options.signal)
   let record: Record<string, unknown>
   try {
     const parsed: unknown = JSON.parse(raw)
@@ -1044,10 +1051,12 @@ export interface ListReportingOptions {
   readonly onFullVerification?: () => void | Promise<void>
   /** Cancellation of the owning turn while the history is read. */
   readonly stopped?: () => boolean
+  /** Abort signal for an in-flight snapshot read. */
+  readonly signal?: AbortSignal
 }
 
-function abortIfStopped(stopped?: () => boolean): void {
-  if (stopped?.() !== true) return
+function abortIfStopped(stopped?: () => boolean, signal?: AbortSignal): void {
+  if (stopped?.() !== true && signal?.aborted !== true) return
   const error = new Error('the run history read was stopped')
   error.name = 'AbortError'
   throw error
@@ -1104,26 +1113,31 @@ export async function listAuthenticatedRunsReporting(
   readonly complete: boolean
   readonly revision?: string
 }> {
-  abortIfStopped(options.stopped)
+  abortIfStopped(options.stopped, options.signal)
   const entries = await storedRuns(workspace)
-  abortIfStopped(options.stopped)
+  abortIfStopped(options.stopped, options.signal)
   // The revision is a freshness proof over each file's identity. It needs no
   // content read: an in-place replacement moves the change time, which
   // `utimes` cannot restore, and any addition, deletion, or rename moves the
   // listing itself.
   const contained = await runsDirectoryContained(workspace)
-  abortIfStopped(options.stopped)
+  abortIfStopped(options.stopped, options.signal)
   const revision = listingRevision(entries)
   // Reuse what another process verified at this exact revision: the snapshot is
   // signed by the current signing authority, so a forged or foreign one is a
   // miss and the history is read again.
-  const snapshot = contained ? await readVerifiedSnapshot(workspace, auth, revision) : undefined
-  abortIfStopped(options.stopped)
+  const snapshot = contained
+    ? await readVerifiedSnapshot(workspace, auth, revision, {
+        ...(options.stopped === undefined ? {} : { stopped: options.stopped }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      })
+    : undefined
+  abortIfStopped(options.stopped, options.signal)
   if (snapshot?.complete === true) {
     return { runs: [...snapshot.runs], complete: true, revision }
   }
   await options.onFullVerification?.()
-  abortIfStopped(options.stopped)
+  abortIfStopped(options.stopped, options.signal)
   // Verification is file I/O plus parsing per run; on Windows a sequential
   // 2000-file store takes minutes. Keep bounded parallelism and collect in
   // listing order so the result stays deterministic.
@@ -1135,7 +1149,7 @@ export async function listAuthenticatedRunsReporting(
       next += 1
       const entry = entries[index]
       if (entry === undefined) return
-      abortIfStopped(options.stopped)
+      abortIfStopped(options.stopped, options.signal)
       verified[index] = await readStoredVerified(workspace, entry)
     }
   }
@@ -1146,7 +1160,7 @@ export async function listAuthenticatedRunsReporting(
       }),
     ),
   )
-  abortIfStopped(options.stopped)
+  abortIfStopped(options.stopped, options.signal)
   const runs: WorkflowRun[] = []
   let complete = true
   let bound = contained
@@ -1171,7 +1185,7 @@ export async function listAuthenticatedRunsReporting(
   // replacement or a deletion proves nothing, and its runs must not be pinned
   // under the listing revision it happened to start from.
   const proven = complete && bound
-  abortIfStopped(options.stopped)
+  abortIfStopped(options.stopped, options.signal)
   if (proven) {
     await writeVerifiedSnapshot(workspace, auth, revision, sorted, true).catch(() => undefined)
   }

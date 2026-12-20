@@ -118,23 +118,26 @@ async function measuredSteps(services, workspace, session) {
             legacy: true,
             phases: [],
             order,
+            placeholder: true,
         });
     }
-    // Drop legacy pre-step placeholders when a later phase record identified the
-    // same step; keep the newest bounded steps, newest first.
+    // Keep the newest phase record for a step and drop only the pre-step
+    // placeholders it supersedes, including a phase record with no marks.
     const seen = new Set();
     const deduped = [...steps].reverse().filter((entry) => {
         if (entry.turn === undefined || entry.step === undefined)
             return true;
         const key = `${String(entry.turn)}:${String(entry.step)}`;
-        if (entry.legacy === true && measured.has(key))
+        if (entry.placeholder === true && measured.has(key))
             return false;
-        if (entry.legacy !== true && seen.has(key))
+        if (seen.has(key))
             return false;
         seen.add(key);
         return true;
     });
-    return deduped.slice(0, MAX_PHASE_STEPS).map(({ order: _order, ...entry }) => entry);
+    return deduped
+        .slice(0, MAX_PHASE_STEPS)
+        .map(({ order: _order, placeholder: _placeholder, ...entry }) => entry);
 }
 function resolveSession(services, request) {
     const session = new URL(request.url).searchParams.get('session');

@@ -8570,6 +8570,47 @@ describe('dedupe after reload', () => {
 })
 
 describe('intent production path', () => {
+  const installIntentWatch = async (workspace: string): Promise<void> => {
+    const { installDefinition } = await import('../src/host/approval-store.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const definition = {
+      v: 1,
+      id: 'intent-watch',
+      name: 'Intent watch',
+      version: 1,
+      trigger: {
+        kind: 'intent',
+        match: { intent: 'new-change', classifier: 'heuristic-v1' },
+        mode: 'active',
+        dedupe: 'turn',
+      },
+      settings: {
+        allowModelStart: false,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: true,
+      },
+      steps: [
+        {
+          id: 'observe',
+          title: 'Observe',
+          executor: 'main',
+          prompt: 'Observe.',
+          evidence: { kind: 'file', path: 'out.md' },
+          next: 'end',
+        },
+      ],
+    }
+    await writeFile(
+      join(workspace, 'intent.json'),
+      `${JSON.stringify(definition, null, 2)}\n`,
+      'utf8',
+    )
+    await installDefinition(workspace, join(workspace, 'intent.json'), auth)
+  }
+
   it('classifies a user message and starts a confirmed active intent run', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
@@ -8749,6 +8790,112 @@ describe('intent production path', () => {
     await pending
     const stored = await runsModule.listAuthenticatedRuns(workspace, auth)
     expect(stored.map((entry) => entry.id)).toEqual([rivalId])
+  })
+
+  it('does not start an intent run when only the recorded turn stop is set', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    await installIntentWatch(workspace)
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { allowIntent: true })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const preStep = host.emit(
+      'agent/pre-step',
+      {
+        agent: host.agent,
+        turn: 6,
+        step: 1,
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'Please start a new change for auth' }] },
+        ],
+        signal: new AbortController().signal,
+        modelSelection: { provider: 'p', model: 'm' },
+      },
+      async () => ({ kind: 'continue' }),
+    )
+    const stopping = host.emit('agent/turn-stopping', {
+      agent: host.agent,
+      turn: 6,
+      signal: AbortSignal.abort(),
+    })
+    await Promise.all([preStep, stopping])
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const runsModule = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    expect(await runsModule.listAuthenticatedRuns(workspace, auth)).toHaveLength(0)
+  })
+
+  it('exits intent preparation promptly when the turn stops during the snapshot read', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    await installIntentWatch(workspace)
+    const runsModule = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    await runsModule.writeRun(
+      workspace,
+      runsModule.createRun({
+        definition: 'seed',
+        trigger: 'turn.stopping',
+        session: 'session-2',
+        workspace,
+        context: {},
+        steps: ['one'],
+        id: 'run-intent-seed',
+        now: 1_000,
+      }),
+      auth,
+    )
+    const verified = await runsModule.listAuthenticatedRunsReporting(workspace, auth)
+    expect(verified.complete).toBe(true)
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { allowIntent: true })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    let releaseRead: () => void = () => undefined
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve
+    })
+    let paused = (): void => undefined
+    const pausedGate = new Promise<void>((resolve) => {
+      paused = resolve
+    })
+    runStoreFaults.pauseNextRead = readGate
+    runStoreFaults.onReadPaused = () => paused()
+    runStoreFaults.pauseReadFor = (path) => path.endsWith('/.dsh/workflows/runs.verified.json')
+    try {
+      const controller = new AbortController()
+      const preStep = host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 7,
+          step: 1,
+          messages: [
+            {
+              role: 'user',
+              content: [{ type: 'text', text: 'Please start a new change for auth' }],
+            },
+          ],
+          signal: controller.signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      await pausedGate
+      controller.abort()
+      const outcome = await Promise.race([
+        Promise.resolve(preStep).then(() => 'done'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 5_000)),
+      ])
+      expect(outcome).toBe('done')
+      expect(await runsModule.listAuthenticatedRuns(workspace, auth)).toHaveLength(1)
+    } finally {
+      releaseRead()
+      runStoreFaults.pauseNextRead = undefined
+      runStoreFaults.pauseReadFor = undefined
+      runStoreFaults.onReadPaused = undefined
+    }
   })
 })
 

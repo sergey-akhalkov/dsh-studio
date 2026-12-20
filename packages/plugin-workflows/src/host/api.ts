@@ -190,7 +190,8 @@ async function measuredSteps(
   // One pass over the session's existing journal: the route never re-reads the
   // whole file per page and never writes a timing record of its own.
   const page = await services.journal.read(workspace, session, 0, Number.MAX_SAFE_INTEGER)
-  const steps: Array<PhaseStepEntry & { readonly order: number }> = []
+  const steps: Array<PhaseStepEntry & { readonly order: number; readonly placeholder?: boolean }> =
+    []
   const measured = new Set<string>()
   let order = 0
   for (const record of page.records) {
@@ -232,20 +233,23 @@ async function measuredSteps(
       legacy: true,
       phases: [],
       order,
+      placeholder: true,
     })
   }
-  // Drop legacy pre-step placeholders when a later phase record identified the
-  // same step; keep the newest bounded steps, newest first.
+  // Keep the newest phase record for a step and drop only the pre-step
+  // placeholders it supersedes, including a phase record with no marks.
   const seen = new Set<string>()
   const deduped = [...steps].reverse().filter((entry) => {
     if (entry.turn === undefined || entry.step === undefined) return true
     const key = `${String(entry.turn)}:${String(entry.step)}`
-    if (entry.legacy === true && measured.has(key)) return false
-    if (entry.legacy !== true && seen.has(key)) return false
+    if (entry.placeholder === true && measured.has(key)) return false
+    if (seen.has(key)) return false
     seen.add(key)
     return true
   })
-  return deduped.slice(0, MAX_PHASE_STEPS).map(({ order: _order, ...entry }) => entry)
+  return deduped
+    .slice(0, MAX_PHASE_STEPS)
+    .map(({ order: _order, placeholder: _placeholder, ...entry }) => entry)
 }
 
 function resolveSession(services: WorkflowApiServices, request: Request): Resolved {
