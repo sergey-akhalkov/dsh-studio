@@ -155,10 +155,15 @@ function readerGuardHost(repo: string) {
     callId: string,
   ): Promise<unknown> => {
     let result: unknown
-    for (const listener of listeners.get('tools/pre-execute') ?? []) {
-      result = await listener({ agent, callId, name: 'subagent', arguments: args }, async () => ({
-        kind: 'continue',
-      }))
+    for (let attempt = 0; attempt < 250; attempt += 1) {
+      for (const listener of listeners.get('tools/pre-execute') ?? []) {
+        result = await listener({ agent, callId, name: 'subagent', arguments: args }, async () => ({
+          kind: 'continue',
+        }))
+      }
+      const reason = (result as { reason?: unknown } | undefined)?.reason
+      if (typeof reason !== 'string' || !reason.includes('being prepared')) return result
+      await new Promise((resolve) => setTimeout(resolve, 20))
     }
     return result
   }

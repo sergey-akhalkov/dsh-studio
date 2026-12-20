@@ -173,6 +173,7 @@ export class Journal {
     renameFile;
     removeFile;
     queues = new Map();
+    maintenance = new Map();
     /** Session files whose last append left a torn line that must be repaired. */
     repairNeeded = new Set();
     /** Session files whose trailing boundary this instance has already validated. */
@@ -246,9 +247,32 @@ export class Journal {
                 throw error;
             }
             // Rotation only after the record is durable, so a failed append can
-            // never remove a readable record.
-            await this.rotateIfNeeded(file).catch(() => undefined);
-            await this.prune(directory);
+            // never remove a readable record. Maintenance uses in-memory size
+            // estimates; a full list/stat scan runs on the first append, when the
+            // workspace cap is reached, and periodically for retention.
+            // shortcut: cross-process workspace cap/age is refreshed on the periodic
+            // scan, not on every append; upgrade to a shared journal index if strict
+            // cross-process enforcement on each write is required.
+            let state = this.maintenance.get(directory);
+            const first = state === undefined;
+            if (state === undefined) {
+                state = { sizes: new Map(), total: 0, lastAt: 0 };
+                this.maintenance.set(directory, state);
+            }
+            if (first) {
+                await this.prune(directory, state);
+            }
+            else {
+                const added = Buffer.byteLength(line, 'utf8');
+                state.sizes.set(file, (state.sizes.get(file) ?? 0) + added);
+                state.total += added;
+            }
+            await this.rotateIfNeeded(file, state).catch(() => undefined);
+            if (!first &&
+                (state.total > this.maxWorkspaceBytes ||
+                    this.now() - state.lastAt >= Math.min(this.retentionMs, 5_000))) {
+                await this.prune(directory, state);
+            }
         });
         const settled = write.catch(() => undefined);
         this.queues.set(directory, settled);
@@ -283,17 +307,29 @@ export class Journal {
         const keep = boundary === -1 ? '' : raw.slice(0, boundary + 1);
         await this.truncateFile(file, Buffer.byteLength(keep, 'utf8'));
     }
-    /** Rotate the current file to `.1` once it exceeds its per-session cap. */
-    async rotateIfNeeded(file) {
-        const current = await this.statFile(file);
-        if (current === undefined || current.size <= this.maxSessionBytes)
+    /** Rotate the current file to `.1` once its estimated size exceeds the per-session cap. */
+    async rotateIfNeeded(file, state) {
+        const estimated = state.sizes.get(file) ?? 0;
+        const actual = await this.statFile(file);
+        if (actual === undefined)
+            return;
+        const size = actual.size;
+        state.total += size - estimated;
+        state.sizes.set(file, size);
+        if (size <= this.maxSessionBytes)
             return;
         const rotated = `${file}.1`;
+        const priorRotated = state.sizes.get(rotated);
+        if (priorRotated !== undefined)
+            state.total -= priorRotated;
         await this.removeFile(rotated).catch(() => undefined);
         await this.renameFile(file, rotated);
+        state.sizes.delete(rotated);
+        state.sizes.set(rotated, size);
+        state.sizes.set(file, 0);
     }
     /** Drop expired files, then the oldest files until the workspace cap holds. */
-    async prune(directory) {
+    async prune(directory, state) {
         try {
             for (;;) {
                 const files = (await this.listFiles(directory)).filter((file) => isJournalFile(file.name));
@@ -325,8 +361,16 @@ export class Journal {
                         // Continue with the next-oldest file.
                     }
                 }
-                if (!removed)
+                if (!removed) {
+                    state.sizes.clear();
+                    state.total = 0;
+                    for (const file of files) {
+                        state.sizes.set(join(directory, file.name), file.size);
+                        state.total += file.size;
+                    }
+                    state.lastAt = this.now();
                     return;
+                }
             }
         }
         catch {

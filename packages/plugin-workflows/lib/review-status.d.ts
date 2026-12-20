@@ -309,6 +309,8 @@ export interface ReviewSummaryOptions {
     readonly integration?: RecordEvidence;
     /** Test seam for the reviewed-input tree digest; production uses the host. */
     readonly runGit?: GitRunner;
+    /** Read the archived change directory instead of an active one. */
+    readonly archived?: boolean;
 }
 /**
  * The record evidence of the workspace's installed, owned `integration-review`

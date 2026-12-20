@@ -222,6 +222,21 @@ interface HostHarness {
   emit(name: string, ...args: unknown[]): Promise<unknown>
 }
 
+const PENDING_PREPARATION = 'workflows state is being prepared'
+
+function transientOutcome(outcome: unknown): boolean {
+  const reason =
+    typeof outcome === 'object' && outcome !== null && 'reason' in outcome
+      ? String((outcome as { reason?: unknown }).reason ?? '')
+      : typeof outcome === 'string'
+        ? outcome
+        : ''
+  return (
+    reason.includes(PENDING_PREPARATION) ||
+    reason.includes('run history could not be read completely')
+  )
+}
+
 function hostHarness(
   workspace: string,
   options: { readonly profileContext?: unknown; readonly runtime: RecordedRuntime },
@@ -279,10 +294,25 @@ function hostHarness(
       subagents = record
     },
     async emit(name, ...args) {
-      let result: unknown
-      for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-      notifySettlement()
-      return result
+      let outcome: unknown
+      for (let attempt = 0; attempt < 6000; attempt += 1) {
+        const forwardStart = forwarded.length
+        let result: unknown
+        for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+        notifySettlement()
+        outcome = result
+        const addedPendingSteer = forwarded
+          .slice(forwardStart)
+          .some((message) => JSON.stringify(message).includes(PENDING_PREPARATION))
+        if (!transientOutcome(outcome) && !addedPendingSteer) return outcome
+        for (let index = forwarded.length - 1; index >= forwardStart; index -= 1) {
+          if (JSON.stringify(forwarded[index]).includes(PENDING_PREPARATION)) {
+            forwarded.splice(index, 1)
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      return outcome
     },
   }
 }

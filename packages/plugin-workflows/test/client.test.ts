@@ -857,6 +857,50 @@ describe('Workflows Client half', () => {
     expect(childText(unreadable)).toContain('runs.source.workflow')
   })
 
+  it('shows live elapsed time for a running run without changing terminal durations', () => {
+    const module = loadModule()
+    const running = runView({
+      id: 'workflow:run-live',
+      status: 'running',
+      lifecycle: 'running',
+      startedAt: NOW - 60_000,
+      endedAt: undefined,
+    })
+    const list = renderTree(
+      module.RunList?.({
+        runs: [running as unknown as Record<string, unknown>],
+        t: translate,
+        now: NOW,
+      }),
+    )
+    const elapsed = elements(list).filter((element) => element.props['data-elapsed'] !== undefined)
+    expect(elapsed.map((element) => element.props['data-elapsed'])).toEqual(['1m 0s'])
+    expect(
+      elements(list).filter((element) => element.props['data-duration'] !== undefined),
+    ).toEqual([])
+    const detail = renderTree(
+      module.RunDetailPage?.({
+        run: running as unknown as Record<string, unknown>,
+        t: translate,
+        now: NOW,
+        onBack: () => {},
+      }),
+    )
+    expect(childText(detail)).toContain('runs.duration')
+    expect(childText(detail)).toContain('1m 0s')
+    // A terminal run keeps its own recorded duration only.
+    const done = renderTree(
+      module.RunList?.({
+        runs: [runView() as unknown as Record<string, unknown>],
+        t: translate,
+        now: NOW,
+      }),
+    )
+    expect(elements(done).some((element) => element.props['data-elapsed'] !== undefined)).toBe(
+      false,
+    )
+  })
+
   it('renders a confirmed-absent run with the back control', () => {
     const module = loadModule()
     let backed = 0

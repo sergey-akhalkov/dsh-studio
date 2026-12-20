@@ -2,7 +2,7 @@ import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
 import { DEFINITION_ID, resolveOwnership, reviewIdentityOf, reviewStoreOf, } from './definitions.js';
-import { committedChangeSpecDigest, currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, resolveEvidenceText, reviewDigest, reviewedRevisionError, scopedCurrentWorktreeDigest, workspaceFilePresence, } from './evidence.js';
+import { committedChangeSpecDigest, currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, resolveEvidenceText, reviewDigest, reviewedRevisionError, scopedCurrentWorktreeDigest, specDigest, workspaceFilePresence, } from './evidence.js';
 import { isInside } from './fs-change.js';
 import { defaultGit, resolveCommit } from './git.js';
 import { SESSION_ID } from './involvement.js';
@@ -301,7 +301,7 @@ async function cleanTransitionWorktreeCurrent(workspace, change, currentDigest, 
  * (the scoped worktree digest when it carries one, otherwise the full
  * reviewed-input tree digest). A failed computation is not current.
  */
-async function readIntegrationState(workspace, change, currentDigest, evidence, runGit) {
+async function readIntegrationState(workspace, change, currentDigest, evidence, runGit, archived = false) {
     const context = { workspace, values: { name: change } };
     const rule = resolveEvidenceText(evidence.rule, context);
     if (!rule.ok)
@@ -343,8 +343,11 @@ async function readIntegrationState(workspace, change, currentDigest, evidence, 
         return undefined;
     if (raw.reviewer !== undefined && nonEmpty(raw.reviewer) === undefined)
         return undefined;
-    let current = false;
-    if (raw.verdict === 'PASS' && rule.text === 'integration-review') {
+    let current = archived;
+    if (archived) {
+        // An archived change is frozen history: its last recorded verdict is final.
+    }
+    else if (raw.verdict === 'PASS' && rule.text === 'integration-review') {
         // The archive gate and managed merge share this decision: reviewer binding,
         // scoped or full digest, a verified clean base update, and any outstanding
         // review-required conflict resolution.
@@ -401,7 +404,7 @@ async function readIntegrationState(workspace, change, currentDigest, evidence, 
     };
 }
 /** Checked-task coverage by the archive gate's portable approval match. */
-function taskCoverage(workspace, change, markdown, binding) {
+function taskCoverage(workspace, change, markdown, binding, changeDirectory) {
     const rule = binding?.taskRule ?? 'task-review';
     const tasks = checkedTaskLines(markdown);
     const missing = [];
@@ -411,7 +414,7 @@ function taskCoverage(workspace, change, markdown, binding) {
     for (const task of tasks) {
         checked += 1;
         const match = binding?.invalid === undefined
-            ? portableTaskReview(workspace, change, task, rule, binding)
+            ? portableTaskReview(workspace, change, task, rule, binding, changeDirectory)
             : { mismatch: [binding.invalid] };
         if (match.mismatch.length === 0) {
             passed += 1;
@@ -456,12 +459,16 @@ export function integrationReviewEvidence(definitions, legacy) {
 export async function reviewSummary(workspace, change, 
 /** Test seam for the artifact digest read; production uses `currentSpecDigest`. */
 digestOf = currentSpecDigest, options = {}) {
-    if (!CHANGE_NAME.test(change))
+    const archived = options.archived === true;
+    const recordChange = archived ? change.replace(/^\d{4}-\d{2}-\d{2}-/u, '') : change;
+    if (!CHANGE_NAME.test(change) || !CHANGE_NAME.test(recordChange))
         return undefined;
     // A change directory that resolves outside the workspace is never a row: a
     // junction there would otherwise expose another tree's tasks to the card.
     const root = await realpath(workspace).catch(() => undefined);
-    const changeDirectory = await realpath(join(workspace, 'openspec', 'changes', change)).catch(() => undefined);
+    const changeDirectory = await realpath(archived
+        ? join(workspace, 'openspec', 'changes', 'archive', change)
+        : join(workspace, 'openspec', 'changes', change)).catch(() => undefined);
     if (root === undefined || changeDirectory === undefined || !isInside(root, changeDirectory)) {
         return undefined;
     }
@@ -471,13 +478,15 @@ digestOf = currentSpecDigest, options = {}) {
         return undefined;
     const binding = reviewerBinding(workspace);
     // A failed digest read does not hide the change: it only makes `current` false.
-    const currentDigest = await digestOf(workspace, change).catch(() => undefined);
-    const spec = await readSpecState(workspace, change, currentDigest);
+    const currentDigest = archived
+        ? await specDigest(changeDirectory).catch(() => undefined)
+        : await digestOf(workspace, change).catch(() => undefined);
+    const spec = await readSpecState(workspace, recordChange, currentDigest);
     let tasks = null;
     let plan;
     try {
-        plan = await readFile(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8');
-        tasks = taskCoverage(workspace, change, plan, binding);
+        plan = await readFile(join(changeDirectory, 'tasks.md'), 'utf8');
+        tasks = taskCoverage(workspace, recordChange, plan, binding, archived ? changeDirectory : undefined);
     }
     catch {
         // An unreadable tasks file omits the task unit instead of claiming coverage.
@@ -489,7 +498,7 @@ digestOf = currentSpecDigest, options = {}) {
     if (options.integration !== undefined && plan !== undefined) {
         const numbered = numberedTasks(plan);
         if (numbered.length > 0 && numbered.every((task) => task.checked)) {
-            integration = await readIntegrationState(workspace, change, currentDigest, options.integration, options.runGit ?? defaultGit).catch(() => undefined);
+            integration = await readIntegrationState(workspace, recordChange, currentDigest, options.integration, options.runGit ?? defaultGit, archived).catch(() => undefined);
         }
     }
     return { spec, tasks, ...(integration === undefined ? {} : { integration }) };
@@ -499,7 +508,11 @@ export async function summaries(workspace, changes, options = {}) {
     const result = {};
     for (const change of changes) {
         try {
-            const summary = await reviewSummary(workspace, change, currentSpecDigest, options);
+            const summary = (await reviewSummary(workspace, change, currentSpecDigest, options)) ??
+                (await reviewSummary(workspace, change, currentSpecDigest, {
+                    ...options,
+                    archived: true,
+                }));
             if (summary !== undefined)
                 result[change] = summary;
         }

@@ -66,6 +66,7 @@ export function RunDetailPage(props: {
   readonly run: RunView
   readonly t: Translate
   readonly session?: string
+  readonly now?: number
   onBack(): void
 }): ReactNode {
   const { run, t, session } = props
@@ -73,7 +74,10 @@ export function RunDetailPage(props: {
     run.definition === undefined
       ? t(`runs.source.${run.source}`)
       : `${run.definition.name} · v${String(run.definition.version)}`
-  const duration = durationText(run.startedAt, run.endedAt)
+  const duration = durationText(
+    run.startedAt,
+    run.endedAt ?? (run.status === 'running' ? (props.now ?? Date.now()) : undefined),
+  )
   return (
     <section className="dsh-wf-detail" data-run-detail={run.id}>
       <div className="dsh-wf-detail-bar">
