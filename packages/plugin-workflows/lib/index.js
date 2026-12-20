@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import z from '@deepseek-ai/schemastery';
 import { AdmissionLockError, acquireFileLock } from './admission-lock.js';
 import { adoptChange } from './adoption.js';
@@ -17,7 +18,7 @@ import { KNOWN_LEGACY_SOURCES, resolveOwnership, retryReviewDefinitionId, review
 import { listEditorDefinitions, readEditorDefinitionDocument, registerEditorRoutes, } from './editor-api.js';
 import { activeChangeNames, activeChangeNamesResult, archivedChangeNames, codeChangedThisTurn, evaluateOwnedLaneGate, evaluateOwnedProgressGate, goalCompletionRefusal, laneFingerprint, PLAN_LANE_ID, pruneLaneDecisions, reviewRunSteer, reviewUnitSummary, reviewUnits, reviewUnitText, sectionCommandFits, sectionUnitIdentity, startTagsOf, taskTicksOf, } from './engine-gates.js';
 import { evaluateEvent } from './evaluate.js';
-import { commandMatches, currentSpecDigest, ignoredWrite, lastCodeWriteAt, readWorkspaceFile, sameCheckDirectory, verifyEvidence, workspaceFilePresence, } from './evidence.js';
+import { commandMatches, ignoredWrite, lastCodeWriteAt, readWorkspaceFile, sameCheckDirectory, verifyEvidence, workspaceFilePresence, } from './evidence.js';
 import { ASSESSMENT_INTERVAL_LIMITS, CONTINUOUS_EXECUTION_DEFAULTS, } from './execution/contracts.js';
 import { checkpointIdFor } from './execution/dispatch.js';
 import { createContinuousExecutionManager } from './execution/manager.js';
@@ -26,9 +27,10 @@ import { resolveContinuousExecutionSettings } from './execution/scope.js';
 import { adaptUserQuestions, OwnedCalls, requestMainStep, } from './executors.js';
 import { isInside, startFsChangeWatcher, } from './fs-change.js';
 import { authorizationWriteDecision, evaluateIntakeGate, evaluateTurnClose, isSoftSettled, recognizeFileWrite, reviewDeliveryFor, runReplaceable, workspaceRelativePath, } from './gates.js';
-import { defaultGit, implementationFingerprint, resolveCommit, unmergedPaths, worktreeDigest, } from './git.js';
+import { defaultGit, implementationFingerprint, resolveCommit, unmergedPaths } from './git.js';
 import { preparedCloseSteers, turnCloseRevision, } from './handlers/close-state.js';
 import { boundedToolResultMetadata, boundedToolResultText, boundedWorkerReceiptText, toolResultByteLength, } from './handlers/tool-result.js';
+import { evidenceContextPayload } from './handlers/worker-payload.js';
 import { WorkflowHealth } from './health.js';
 import { HostAuth } from './host-auth.js';
 import { advanceIntake } from './intake.js';
@@ -53,10 +55,11 @@ import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js';
 import { publishedReviewRunId, publishedReviewState, readUnitReviewRecord, recordedReviewIdentity, resumeCandidateFor, resumeCandidateMatches, reviewKeyOfContext, supersedeInterruptedReviews, } from './review-restart.js';
 import { ReviewScheduler, } from './review-scheduler.js';
-import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, invalidatePreparedReviewInputs, mergeReviewThread, readReviewThreadSequenceStrict, reviewedInputs, reviewInputTree, SNAPSHOT_DIR, scopedReviewTree, signatureHash, specInputs, } from './review-snapshot.js';
+import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, invalidatePreparedReviewInputs, mergeReviewThread, readReviewThreadSequenceStrict, reviewInputTree, SNAPSHOT_DIR, scopedReviewTree, signatureHash, } from './review-snapshot.js';
 import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, assignmentReviewStatus as reviewStatusAssignmentStatus, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
 import { addViolation, clearReviewOutcomePhases, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, sameWorkspace, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
 import { ObservedOwnerIntakeRetry, OwnershipTrackingOwnerIntakeFileStorage, ownerIntakeReadOnlyDecision, readOwnerIntakeStateReadOnly, readOwnerIntakeStateReadOnlySync, } from './runtime/integration-owner-intake.js';
+import { HostHeavyTasks } from './runtime/integration-worker.js';
 import { UNSUPPORTED_OWNER_TEXT_MESSAGE, } from './runtime/owner-intake.js';
 import { ownerIntakeStateFile } from './runtime/owner-intake-storage.js';
 import { ProjectionStore } from './runtime/projections.js';
@@ -829,12 +832,70 @@ function settledWholeScopeSuppression(definition, change, settled) {
  * worktree, the artifact digest alone for a spec unit. The record is read
  * before the digest is computed, so an unreviewed unit pays no git work.
  */
+const hostHeavyTasksByWorkspace = new Map();
+let unownedHeavyTasks;
+function heavyTasksForWorkspace(workspace) {
+    const registered = hostHeavyTasksByWorkspace.get(workspaceStoreKey(workspace));
+    if (registered !== undefined)
+        return registered;
+    unownedHeavyTasks ??= new HostHeavyTasks();
+    return unownedHeavyTasks;
+}
+/**
+ * Pure worktree digest off the main thread. A warm worker entry re-verifies
+ * every cached file and directory listing, so no host-side invalidation is needed.
+ */
+async function workerWorktreeDigestFor(heavy, workspace, signal) {
+    return (await heavy.run('review/worktree-digest', { worktree: workspace }, { workspace, ...(signal === undefined ? {} : { signal }) })).digest;
+}
+/** Reviewed or change-artifact input signature computed in a worker. */
+async function workerReviewSignatureFor(heavy, workspace, kind, changeDir, signal) {
+    const result = await heavy.run('review/input-signature', { kind, changeDir, ...(kind === 'reviewed' ? { cwd: workspace } : {}) }, { workspace, ...(signal === undefined ? {} : { signal }) });
+    return { root: result.root, entries: new Map(result.entries) };
+}
+/** Change artifact digest with the same containment guard as currentSpecDigest. */
+async function workerSpecDigestFor(heavy, workspace, change) {
+    if (!CHANGE_NAME.test(change))
+        return undefined;
+    try {
+        const root = await realpath(workspace);
+        const changeDir = await realpath(join(root, 'openspec', 'changes', change));
+        if (!isInside(root, changeDir))
+            return undefined;
+        return (await heavy.run('evidence/spec-digest', { changeDir }, { workspace })).digest;
+    }
+    catch {
+        return undefined;
+    }
+}
+/** Evidence verification in a worker; custom Git runners and uncloneable contexts stay local. */
+async function workerVerifyEvidenceFor(heavy, evidence, context, item) {
+    if (context.runGit !== undefined && context.runGit !== defaultGit) {
+        return verifyEvidence(evidence, context, item);
+    }
+    const serialized = evidenceContextPayload(context);
+    if (serialized === undefined)
+        return verifyEvidence(evidence, context, item);
+    return (await heavy.run('evidence/verify', {
+        evidence,
+        context: serialized,
+        ...(item === undefined ? {} : { item }),
+    }, { workspace: context.workspace }));
+}
+/** Worker-backed change digest for module-level helpers outside one plugin closure. */
+function workerSpecDigest(workspace, change) {
+    return workerSpecDigestFor(heavyTasksForWorkspace(workspace), workspace, change);
+}
+/** Worker-backed worktree digest for module-level helpers outside one plugin closure. */
+function workerWorktreeDigest(workspace, signal) {
+    return workerWorktreeDigestFor(heavyTasksForWorkspace(workspace), workspace, signal);
+}
 async function settledWholeScopeOf(workspace, definition, step, change, timeoutMs) {
     if (!CHANGE_NAME.test(change))
         return undefined;
     const bindsWorktree = step.evidence?.kind === 'record' && step.evidence.digest === 'current-worktree';
     const digests = async () => {
-        const specDigest = await currentSpecDigest(workspace, change);
+        const specDigest = await workerSpecDigest(workspace, change);
         if (specDigest === undefined)
             return [];
         if (!bindsWorktree)
@@ -897,7 +958,7 @@ async function withResolutionConflict(workspace, definition, context) {
  * settlements all compare this one identity.
  */
 async function currentWholeScopeDigest(workspace, step, change, timeoutMs) {
-    const specDigest = await currentSpecDigest(workspace, change);
+    const specDigest = await workerSpecDigest(workspace, change);
     if (specDigest === undefined)
         return undefined;
     const bindsWorktree = step.evidence?.kind === 'record' && step.evidence.digest === 'current-worktree';
@@ -927,7 +988,7 @@ function taskUnitSettlementOf(workspace, definition, step) {
         if (cached !== undefined)
             return cached;
         const pending = (async () => {
-            const specDigest = await currentSpecDigest(workspace, change).catch(() => undefined);
+            const specDigest = await workerSpecDigest(workspace, change).catch(() => undefined);
             if (specDigest === undefined)
                 return undefined;
             const plan = await readTasksPlan(workspace, change).catch(() => undefined);
@@ -998,7 +1059,7 @@ function taskUnitSettlementOf(workspace, definition, step) {
         else {
             const signal = AbortSignal.timeout(30_000);
             const tree = await reviewInputTree(workspace, { dir: join(workspace, 'openspec', 'changes', change) }, defaultGit, signal).catch(() => undefined);
-            const live = await worktreeDigest(workspace, defaultGit, signal).catch(() => undefined);
+            const live = await workerWorktreeDigest(workspace, signal).catch(() => undefined);
             const digests = reviewUnitDigests({
                 step,
                 ...(section === undefined ? {} : { section }),
@@ -1441,6 +1502,22 @@ export function apply(ctx, config = {}, observers) {
     if (handlerSpanObserver !== undefined) {
         handlerLatency.subscribe((span) => handlerSpanObserver({ ...span }));
     }
+    const heavyTasks = new HostHeavyTasks(observers?.workerEntry === undefined ? {} : { workerEntry: observers.workerEntry });
+    // Inline-only builds (source tests without the compiled worker entry, or an
+    // install without lib/runtime/worker-entry.js) have no worker to degrade.
+    const workerEntryConfigured = (() => {
+        const entry = observers?.workerEntry ?? new URL('./worker-entry.js', import.meta.url);
+        try {
+            return existsSync(entry instanceof URL ? fileURLToPath(entry) : entry);
+        }
+        catch {
+            return false;
+        }
+    })();
+    const workerWorktreeDigest = (workspace, signal) => workerWorktreeDigestFor(heavyTasks, workspace, signal);
+    const workerReviewSignature = (workspace, kind, changeDir, signal) => workerReviewSignatureFor(heavyTasks, workspace, kind, changeDir, signal);
+    const workerSpecDigest = (workspace, change) => workerSpecDigestFor(heavyTasks, workspace, change);
+    const workerVerifyEvidence = (evidence, context, item) => workerVerifyEvidenceFor(heavyTasks, evidence, context, item);
     const mutationQueue = new WorkflowMutationQueue();
     const mutationIdentities = new Map();
     const pendingMutationsBySession = new Map();
@@ -2421,6 +2498,17 @@ export function apply(ctx, config = {}, observers) {
             : { decision, reason: ownerIntakeRefusal(decision, operation) };
     };
     const ownerIntakeCheck = (workspace, sessionId, operation) => ownerIntakeBlock(workspace, sessionId, operation)?.reason;
+    /**
+     * Structured fail-closed refusal for protected actions while a configured
+     * heavy worker is degraded. Ordinary commands never consult this guard.
+     */
+    const protectedWorkerRefusal = (operation) => {
+        if (!workerEntryConfigured)
+            return undefined;
+        if (heavyTasks.health() !== 'degraded')
+            return undefined;
+        return `the ${operation} is refused: WORKER_DEGRADED — the workflows worker is degraded; retry the ${operation} after recovery`;
+    };
     const ownerIntakeRevision = (workspace, sessionId) => {
         const handle = ownerIntakes.get(ownerIntakeKey(workspace));
         if (handle === undefined)
@@ -2773,7 +2861,7 @@ export function apply(ctx, config = {}, observers) {
         const contract = passContractOf(reviewStep.evidence ?? { kind: 'declaration' });
         if (contract === undefined)
             return true;
-        const check = await verifyEvidence(contract, {
+        const check = await workerVerifyEvidence(contract, {
             workspace,
             values: run.context,
             runGit: defaultGit,
@@ -2862,7 +2950,7 @@ export function apply(ctx, config = {}, observers) {
             if (change === undefined || !reviewedUnitCurrent(workspace, change, current.context)) {
                 return current;
             }
-            const check = await verifyEvidence(coverageStep.evidence, {
+            const check = await workerVerifyEvidence(coverageStep.evidence, {
                 workspace,
                 values: current.context,
                 runGit: defaultGit,
@@ -3014,7 +3102,7 @@ export function apply(ctx, config = {}, observers) {
                             : `, task: ${JSON.stringify(recordId)}`;
                 if (verdict === 'PASS' && digest !== undefined) {
                     const declared = reviewStep.evidence ?? { kind: 'declaration' };
-                    const check = await verifyEvidence(declared, {
+                    const check = await workerVerifyEvidence(declared, {
                         workspace,
                         values: run.context,
                         runGit: defaultGit,
@@ -3179,7 +3267,7 @@ export function apply(ctx, config = {}, observers) {
                 !completionOwnedByEngine(definition)) {
                 return undefined;
             }
-            const check = await verifyEvidence(recordedCoverage.evidence ?? { kind: 'declaration' }, {
+            const check = await workerVerifyEvidence(recordedCoverage.evidence ?? { kind: 'declaration' }, {
                 workspace,
                 values: run.context,
                 runGit: defaultGit,
@@ -3662,6 +3750,7 @@ export function apply(ctx, config = {}, observers) {
         try {
             const workspace = workspaceFor(services, session);
             if (workspace !== undefined) {
+                hostHeavyTasksByWorkspace.set(workspaceStoreKey(workspace), heavyTasks);
                 activeSession.set(workspace, String(session.id));
                 sessionWorkspaces.set(String(session.id), workspace);
                 const header = session.header;
@@ -3682,6 +3771,11 @@ export function apply(ctx, config = {}, observers) {
     };
     ctx.effect(() => () => {
         pluginDisposed = true;
+        void heavyTasks.dispose();
+        for (const [key, tasks] of hostHeavyTasksByWorkspace) {
+            if (tasks === heavyTasks)
+                hostHeavyTasksByWorkspace.delete(key);
+        }
         releaseHostPreparation();
         releasePrewarmPreparation();
         hostPreparation.dispose();
@@ -4218,7 +4312,7 @@ export function apply(ctx, config = {}, observers) {
             const auth = storedAuth;
             if (auth === undefined)
                 return;
-            const changeDigest = await currentSpecDigest(workspace, change).catch(() => undefined);
+            const changeDigest = await workerSpecDigest(workspace, change).catch(() => undefined);
             if (changeDigest === undefined || pluginDisposed)
                 return;
             await prewarmPreparation.prewarm({
@@ -4246,7 +4340,7 @@ export function apply(ctx, config = {}, observers) {
                 },
                 prepareSnapshotInputs: () => ({ changeDigest }),
                 verifyFreshness: async () => !pluginDisposed &&
-                    (await currentSpecDigest(workspace, change).catch(() => undefined)) === changeDigest,
+                    (await workerSpecDigest(workspace, change).catch(() => undefined)) === changeDigest,
             });
         })();
         let tracked;
@@ -5314,6 +5408,9 @@ export function apply(ctx, config = {}, observers) {
     const markStopped = (stopKey) => {
         stoppedTurnKeys.add(stopKey);
         const separator = stopKey.indexOf('\u0000');
+        const stoppedWorkspace = sessionWorkspaces.get(separator < 0 ? stopKey : stopKey.slice(0, separator));
+        if (stoppedWorkspace !== undefined)
+            heavyTasks.fence(stoppedWorkspace);
         cancelSessionMutations(separator < 0 ? stopKey : stopKey.slice(0, separator), 'the user stopped the turn');
         const waiters = stopWaiters.get(stopKey);
         if (waiters === undefined)
@@ -7046,6 +7143,9 @@ export function apply(ctx, config = {}, observers) {
         endedSessionIds.add(String(agent.session.id));
         bumpSessionGeneration(String(agent.session.id));
         cancelSessionMutations(String(agent.session.id), 'the session was disposed');
+        const disposedWorkspace = workspaceFor(services, agent.session);
+        if (disposedWorkspace !== undefined)
+            heavyTasks.fence(disposedWorkspace);
         const expectedGenerations = new Map(runGenerations);
         // Runs created after this event belong to the replacement agent.
         const disposalSeq = creationCounter;
@@ -7059,7 +7159,7 @@ export function apply(ctx, config = {}, observers) {
             disposalFenced.add(runId);
         }
         try {
-            const workspace = workspaceFor(services, agent.session);
+            const workspace = disposedWorkspace;
             if (workspace === undefined)
                 return undefined;
             void markSessionRunsInterrupted(String(agent.session.id), workspace, expectedGenerations, disposalSeq).catch((error) => publishListenerError(workspace, error));
@@ -8934,7 +9034,7 @@ export function apply(ctx, config = {}, observers) {
                 // the OpenSpec workspace root; the activation and thread map both use it.
                 const liveAttemptCwd = sessionCwd(services, agent.session);
                 // A review started on a later turn keeps its identity in the run context.
-                const initialSpecDigest = await currentSpecDigest(workspace, change);
+                const initialSpecDigest = await workerSpecDigest(workspace, change);
                 if (aborted())
                     return undefined;
                 if (initialSpecDigest === undefined) {
@@ -9121,7 +9221,7 @@ export function apply(ctx, config = {}, observers) {
                 }
                 const failurePrepared = async () => {
                     const liveTree = spec.scope === 'task' || bindsWorktree
-                        ? await worktreeDigest(workspace, defaultGit).catch(() => undefined)
+                        ? await workerWorktreeDigest(workspace).catch(() => undefined)
                         : undefined;
                     return {
                         specDigest,
@@ -9230,7 +9330,7 @@ export function apply(ctx, config = {}, observers) {
                 // The pre-snapshot admission identity names the reviewed worktree
                 // content, so two different snapshots are not conflated beforehand.
                 const admissionTree = spec.scope === 'task' || bindsWorktree
-                    ? await worktreeDigest(workspace, defaultGit).catch(() => undefined)
+                    ? await workerWorktreeDigest(workspace).catch(() => undefined)
                     : undefined;
                 const taskDigest = admissionTree === undefined
                     ? reviewDigest({ scope: spec.scope, specDigest })
@@ -9361,7 +9461,7 @@ export function apply(ctx, config = {}, observers) {
                     // signature survives an edit-read-restore that a content digest hides.
                     let captured;
                     try {
-                        captured = await reviewedInputs(workspace, changeDir, defaultGit);
+                        captured = await workerReviewSignature(workspace, 'reviewed', changeDir);
                     }
                     catch (error) {
                         if (aborted())
@@ -9380,7 +9480,7 @@ export function apply(ctx, config = {}, observers) {
                         }
                         let current;
                         try {
-                            current = await reviewedInputs(workspace, changeDir, defaultGit);
+                            current = await workerReviewSignature(workspace, 'reviewed', changeDir);
                         }
                         catch (error) {
                             return `the reviewed inputs could not be re-read (${error instanceof Error ? error.message : String(error)})`;
@@ -9390,7 +9490,7 @@ export function apply(ctx, config = {}, observers) {
                             const sample = changed.slice(0, 5).join(', ');
                             return `${String(changed.length)} changed: ${sample}${changed.length > 5 ? ', …' : ''}`;
                         }
-                        if ((await currentSpecDigest(workspace, change)) !== specDigest) {
+                        if ((await workerSpecDigest(workspace, change)) !== specDigest) {
                             return 'the change digest changed';
                         }
                         // The captured reviewed-input signature already excludes approvals
@@ -9463,7 +9563,7 @@ export function apply(ctx, config = {}, observers) {
                                 (typeof taskId === 'string' && TASK_ID_PATTERN.test(taskId)));
                         if (!taskScope) {
                             const liveTree = bindsWorktree
-                                ? await worktreeDigest(workspace, defaultGit).catch(() => undefined)
+                                ? await workerWorktreeDigest(workspace).catch(() => undefined)
                                 : undefined;
                             const liveDigest = reviewDigest({
                                 scope: spec.scope,
@@ -9521,13 +9621,13 @@ export function apply(ctx, config = {}, observers) {
                             // binds the current content tree, which the evidence check recomputes.
                             const specCaptured = bindsWorktree
                                 ? undefined
-                                : await specInputs(changeDir).catch(() => undefined);
+                                : await workerReviewSignature(workspace, 'spec', changeDir).catch(() => undefined);
                             const liveGuard = bindsWorktree
                                 ? guardFor(signature, liveTree)
                                 : async () => {
                                     if (specCaptured === undefined)
                                         return 'the change artifacts could not be read';
-                                    const next = await specInputs(changeDir).catch(() => undefined);
+                                    const next = await workerReviewSignature(workspace, 'spec', changeDir).catch(() => undefined);
                                     if (next === undefined)
                                         return 'the change artifacts could not be re-read';
                                     const changed = changedInputPaths(specCaptured, next);
@@ -9569,7 +9669,7 @@ export function apply(ctx, config = {}, observers) {
                         const snapshot = await createReviewSnapshot(workspace, { dir: changeDir }, unitKey, defaultGit, AbortSignal.timeout(reviewTimeoutMs()), undefined, (category) => {
                             fallbackCategory = category;
                         }, reviewRun.id);
-                        const liveTree = await worktreeDigest(workspace, defaultGit).catch(() => undefined);
+                        const liveTree = await workerWorktreeDigest(workspace).catch(() => undefined);
                         // Re-resolve the section from the live plan: the submitted covered set
                         // never widens, and a changed checkbox needs a fresh review.
                         const liveSection = section === undefined
@@ -9723,7 +9823,7 @@ export function apply(ctx, config = {}, observers) {
                                 return false;
                             if (prepared.prepared.specDigest !== specDigest)
                                 return false;
-                            const currentDigest = await currentSpecDigest(workspace, change).catch(() => undefined);
+                            const currentDigest = await workerSpecDigest(workspace, change).catch(() => undefined);
                             if ((mutationEpochs.get(workspace) ?? 0) !== startEpoch)
                                 return false;
                             return currentDigest === specDigest;
@@ -9786,7 +9886,7 @@ export function apply(ctx, config = {}, observers) {
                                     return false;
                                 if (prepared.snapshot.prepared.specDigest !== specDigest)
                                     return false;
-                                const currentDigest = await currentSpecDigest(workspace, change).catch(() => undefined);
+                                const currentDigest = await workerSpecDigest(workspace, change).catch(() => undefined);
                                 return currentDigest === specDigest;
                             },
                         };
@@ -9873,7 +9973,7 @@ export function apply(ctx, config = {}, observers) {
                             }
                         };
                         await assertIntegrationCurrent(current.prepared);
-                        const next = await reviewedInputs(workspace, changeDir, defaultGit);
+                        const next = await workerReviewSignature(workspace, 'reviewed', changeDir);
                         const nextHash = signatureHash(next);
                         if (nextHash === capturedHash)
                             return { kind: 'unchanged' };
@@ -9892,7 +9992,7 @@ export function apply(ctx, config = {}, observers) {
                         }
                         captured = next;
                         capturedHash = nextHash;
-                        const refreshed = await currentSpecDigest(workspace, change);
+                        const refreshed = await workerSpecDigest(workspace, change);
                         if (refreshed === undefined) {
                             throw new Error(`the change artifacts for "${change}" became unreadable while the review waited`);
                         }
@@ -10008,7 +10108,7 @@ export function apply(ctx, config = {}, observers) {
                         preparedUnits.delete(reservation);
                 }
             },
-            readRecord: (step) => verifyEvidence(step.evidence ?? { kind: 'declaration' }, {
+            readRecord: (step) => workerVerifyEvidence(step.evidence ?? { kind: 'declaration' }, {
                 workspace,
                 values: run.context,
             }),
@@ -10100,7 +10200,7 @@ export function apply(ctx, config = {}, observers) {
                         outcome = fresh;
                         return;
                     }
-                    const check = await verifyEvidence(coverageStep.evidence ?? { kind: 'declaration' }, {
+                    const check = await workerVerifyEvidence(coverageStep.evidence ?? { kind: 'declaration' }, {
                         workspace,
                         values: result.run.context,
                         runGit: defaultGit,
@@ -10638,7 +10738,7 @@ export function apply(ctx, config = {}, observers) {
                     }, name, false);
                 const recordScope = typeof record.scopeDigest === 'string' ? record.scopeDigest : undefined;
                 if (recordScope !== undefined) {
-                    const specDigest = await currentSpecDigest(input.workspace, name);
+                    const specDigest = await workerSpecDigest(input.workspace, name);
                     if (specDigest === undefined)
                         return false;
                     const owned = reviewOwnedPaths(plan, sectionKey !== undefined
@@ -11022,7 +11122,7 @@ export function apply(ctx, config = {}, observers) {
                             ? await currentConflictAt(input.workspace, change).then((conflictAt) => conflictAt === undefined ? {} : { conflictAt })
                             : {}),
                         digests: async () => {
-                            const specDigest = await currentSpecDigest(input.workspace, change);
+                            const specDigest = await workerSpecDigest(input.workspace, change);
                             if (specDigest === undefined)
                                 return [];
                             const bindsWorktree = step.evidence?.kind === 'record' && step.evidence.digest === 'current-worktree';
@@ -11310,7 +11410,7 @@ export function apply(ctx, config = {}, observers) {
             coverageFailureReason = coverage.detail?.includes('is missing') ? 'missing-file' : undefined;
         }
         else {
-            const check = await verifyEvidence({ ...rest, verdict: 'PASS' }, { workspace, values: { name: change }, runGit: defaultGit });
+            const check = await workerVerifyEvidence({ ...rest, verdict: 'PASS' }, { workspace, values: { name: change }, runGit: defaultGit });
             coverageOk = check.ok;
             coverageDetail = check.ok ? undefined : check.failure.detail;
             coverageFailureReason = check.ok ? undefined : check.failure.reason;
@@ -11985,6 +12085,9 @@ export function apply(ctx, config = {}, observers) {
                             reason: `the archive command runs in "${resolvedWorkdir}", outside the session workspace "${normalize(workspace)}"; its evidence cannot authorize this archive`,
                         };
                     }
+                    const workerRefusal = protectedWorkerRefusal('archive');
+                    if (workerRefusal !== undefined)
+                        return { kind: 'deny', reason: workerRefusal };
                     const intakeRefusal = ownerIntakeCheck(workspace, sessionId, 'archive');
                     if (intakeRefusal !== undefined)
                         return { kind: 'deny', reason: intakeRefusal };
@@ -12030,6 +12133,9 @@ export function apply(ctx, config = {}, observers) {
                     }
                 }
                 if (parseMergeCommand(command, { base: 'main' }) !== undefined) {
+                    const workerRefusal = protectedWorkerRefusal('merge');
+                    if (workerRefusal !== undefined)
+                        return { kind: 'deny', reason: workerRefusal };
                     const intakeRefusal = ownerIntakeCheck(workspace, sessionId, 'merge');
                     if (intakeRefusal !== undefined)
                         return { kind: 'deny', reason: intakeRefusal };
@@ -12090,6 +12196,9 @@ export function apply(ctx, config = {}, observers) {
             })();
             if (exec.name === 'update_goal') {
                 if (isRecord(exec.arguments) && exec.arguments.action === 'complete') {
+                    const workerRefusal = protectedWorkerRefusal('goal completion');
+                    if (workerRefusal !== undefined)
+                        return { kind: 'deny', reason: workerRefusal };
                     const intakeRefusal = ownerIntakeCheck(workspace, sessionId, 'goal completion');
                     if (intakeRefusal !== undefined)
                         return { kind: 'deny', reason: intakeRefusal };
@@ -12193,7 +12302,7 @@ export function apply(ctx, config = {}, observers) {
     };
     const preExecuteStoreRevision = (workspace) => String(runStoreRevision(workspace));
     const protectedInputFingerprint = async (workspace) => {
-        const gitDigest = await worktreeDigest(workspace, defaultGit).catch(() => undefined);
+        const gitDigest = await workerWorktreeDigest(workspace).catch(() => undefined);
         const hash = createHash('sha256');
         const walk = async (directory, prefix) => {
             const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
@@ -12418,6 +12527,32 @@ export function apply(ctx, config = {}, observers) {
             }
         });
     };
+    const protectedOperationOfExec = (exec, workspace) => {
+        const command = shellCommandOf(exec);
+        if (command !== undefined) {
+            const archive = parseArchiveCommand(command, workspace);
+            if (archive?.kind === 'archive')
+                return 'archive';
+            if (archive === undefined && rawArchiveAction(maskMessageArguments(command)) !== undefined) {
+                return 'archive';
+            }
+            const shape = parseMergeCommand(command, { base: 'main' });
+            if (shape !== undefined && shape.kind !== 'merge-control')
+                return 'merge';
+        }
+        if (exec.name === 'update_goal' &&
+            isRecord(exec.arguments) &&
+            exec.arguments.action === 'complete') {
+            return 'goal completion';
+        }
+        if (exec.name === 'workflows' &&
+            isRecord(exec.arguments) &&
+            typeof exec.arguments.action === 'string' &&
+            workflowsMutationActions.has(exec.arguments.action)) {
+            return 'workflows mutation';
+        }
+        return undefined;
+    };
     listenEngine(() => measuredOn('tools/pre-execute', async (exec, next) => {
         try {
             const agent = exec.agent;
@@ -12434,6 +12569,12 @@ export function apply(ctx, config = {}, observers) {
                 turnCancelled(sessionId, entryTurn);
             if (cancelled())
                 return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
+            const protectedOperation = protectedOperationOfExec(exec, workspace);
+            if (protectedOperation !== undefined) {
+                const workerRefusal = protectedWorkerRefusal(protectedOperation);
+                if (workerRefusal !== undefined)
+                    return { kind: 'deny', reason: workerRefusal };
+            }
             const command = shellCommandOf(exec);
             const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments);
             const writeDecision = authorizationWriteDecision({
@@ -12652,6 +12793,9 @@ export function apply(ctx, config = {}, observers) {
                     return managedMergeFailure('the managed merge owner or checkout changed before execution; no merge was executed');
                 }
             }
+            const workerRefusal = protectedWorkerRefusal('merge');
+            if (workerRefusal !== undefined)
+                return managedMergeFailure(workerRefusal);
             const intakeRefusal = ownerIntakeCheck(workspace, String(agent.session.id), 'merge');
             if (intakeRefusal !== undefined)
                 return managedMergeFailure(intakeRefusal);
@@ -13074,6 +13218,107 @@ export function apply(ctx, config = {}, observers) {
             }
         });
     };
+    const workerLaneGuards = new Map();
+    const workerLaneGuardPreparing = new Set();
+    const rememberPendingLaneStart = (session, callId, target, root, store) => {
+        // Read the current queue at insertion time: concurrent starts on
+        // different roots must not overwrite each other.
+        const current = pendingLaneStarts.get(session) ?? [];
+        pendingLaneStarts.set(session, [
+            ...current.filter((entry) => entry.callId !== callId),
+            {
+                ...target,
+                callId,
+                ...(root === undefined ? {} : { root }),
+                ...(store === undefined ? {} : { store }),
+            },
+        ]);
+    };
+    const forgetPendingLaneStart = (session, callId) => {
+        const current = pendingLaneStarts.get(session) ?? [];
+        const left = current.filter((entry) => entry.callId !== callId);
+        if (left.length === 0)
+            pendingLaneStarts.delete(session);
+        else
+            pendingLaneStarts.set(session, left);
+    };
+    /**
+     * Verify the write lane's sibling checkout and reserve its canonical root in
+     * the background. The handler only consumes the prepared outcome; Git and
+     * lane-store waits stay off the handler.
+     */
+    const prepareWorkerLaneRoot = (workspace, session, requestedGeneration, key, target, callId, effectiveCwd, cwd) => {
+        if (workerLaneGuardPreparing.has(key) || pluginDisposed)
+            return;
+        workerLaneGuardPreparing.add(key);
+        backgroundTask(workspace, 'worker-lane-root', async () => {
+            try {
+                let outcome;
+                try {
+                    const checked = await linkedWorktreeRoot(effectiveCwd, cwd);
+                    if ('reason' in checked) {
+                        outcome = {
+                            kind: 'deny',
+                            reason: `lane root guard: lane "${target.laneKey}" runs in write mode but ${checked.reason}; a write lane needs its own linked worktree of this repository. Nothing was started.`,
+                        };
+                    }
+                    else {
+                        try {
+                            // Reserve in the verified worker checkout's repository store: a nested
+                            // repository's worktree must not be reserved in the lead's store.
+                            const reserved = await reserveLaneRoot(workspace, {
+                                root: checked.root,
+                                callId,
+                                laneKey: target.laneKey,
+                                session,
+                                ...(target.change === '' ? {} : { change: target.change }),
+                                lane: target.planTag ?? target.laneKey,
+                            }, { store: checked.root });
+                            if (!reserved.ok) {
+                                forgetPendingLaneStart(session, callId);
+                                outcome = {
+                                    kind: 'deny',
+                                    reason: `lane root guard: lane "${target.laneKey}" cannot start in that root: ${reserved.reason}. Nothing was started.`,
+                                };
+                            }
+                            else {
+                                rememberPendingLaneStart(session, callId, target, checked.root, reserved.store);
+                                outcome = { kind: 'continue' };
+                            }
+                        }
+                        catch (error) {
+                            forgetPendingLaneStart(session, callId);
+                            const detail = error instanceof LaneRootStoreError ? error.message : String(error);
+                            outcome = {
+                                kind: 'deny',
+                                reason: `lane root guard: the root reservation could not be verified or committed (${detail}); the write start was not launched.`,
+                            };
+                        }
+                    }
+                }
+                catch (error) {
+                    outcome =
+                        error instanceof LaneRootStoreError
+                            ? {
+                                kind: 'deny',
+                                reason: `lane root guard: the root reservation could not be verified or committed (${error.message}); the write start was not launched.`,
+                            }
+                            : { kind: 'continue' };
+                }
+                if (pluginDisposed || sessionGeneration(session) !== requestedGeneration)
+                    return;
+                if (workerLaneGuards.size >= 512) {
+                    const oldest = workerLaneGuards.keys().next().value;
+                    if (oldest !== undefined)
+                        workerLaneGuards.delete(oldest);
+                }
+                workerLaneGuards.set(key, outcome);
+            }
+            finally {
+                workerLaneGuardPreparing.delete(key);
+            }
+        });
+    };
     // The lane write-root guard: a tagged write lane must name its own sibling
     // checkout, and the first pending start reserves that canonical root. The
     // reservation record is the one goal-continuity reads too, so the same call
@@ -13123,13 +13368,16 @@ export function apply(ctx, config = {}, observers) {
                 return await next();
             if (typeof exec.arguments !== 'object' || exec.arguments === null)
                 return await next();
+            const tags = startTagsOf(exec.arguments);
             // Two tags assign nothing; deny before a writer can reach the lead root.
-            if (startTagsOf(exec.arguments).length > 1) {
+            if (tags.length > 1) {
                 return {
                     kind: 'deny',
                     reason: 'lane root guard: a worker start may carry exactly one lane tag; keep exactly one tag so a write lane gets its own sibling checkout. Nothing was started.',
                 };
             }
+            if (tags.length === 0)
+                return await next();
             const workspace = workspaceFor(services, agent.session);
             if (workspace === undefined)
                 return await next();
@@ -13139,30 +13387,8 @@ export function apply(ctx, config = {}, observers) {
             if (target === undefined)
                 return await next();
             const callId = String(exec.callId);
-            const release = () => {
-                const current = pendingLaneStarts.get(session) ?? [];
-                const left = current.filter((entry) => entry.callId !== callId);
-                if (left.length === 0)
-                    pendingLaneStarts.delete(session);
-                else
-                    pendingLaneStarts.set(session, left);
-            };
-            const remember = (root, store) => {
-                // Read the current queue at insertion time: concurrent starts on
-                // different roots must not overwrite each other.
-                const current = pendingLaneStarts.get(session) ?? [];
-                pendingLaneStarts.set(session, [
-                    ...current.filter((entry) => entry.callId !== callId),
-                    {
-                        ...target,
-                        callId,
-                        ...(root === undefined ? {} : { root }),
-                        ...(store === undefined ? {} : { store }),
-                    },
-                ]);
-            };
             if (target.mode !== 'write') {
-                remember();
+                rememberPendingLaneStart(session, callId, target);
                 return await next();
             }
             if (target.cwd === undefined) {
@@ -13171,43 +13397,24 @@ export function apply(ctx, config = {}, observers) {
                     reason: `lane root guard: lane "${target.laneKey}" runs in write mode and needs a cwd that resolves to its own sibling checkout; the lead root stays reserved for read lanes. Nothing was started.`,
                 };
             }
-            const checked = await linkedWorktreeRoot(effectiveCwd, target.cwd);
-            if ('reason' in checked) {
-                return {
-                    kind: 'deny',
-                    reason: `lane root guard: lane "${target.laneKey}" runs in write mode but ${checked.reason}; a write lane needs its own linked worktree of this repository. Nothing was started.`,
-                };
+            const generation = sessionGeneration(session);
+            const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${callId}`;
+            const prepared = workerLaneGuards.get(key);
+            if (prepared !== undefined) {
+                workerLaneGuards.delete(key);
+                if (prepared.kind === 'deny') {
+                    return {
+                        kind: 'deny',
+                        reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
+                    };
+                }
+                return await next();
             }
-            let reserved;
-            try {
-                // Reserve in the verified worker checkout's repository store: a nested
-                // repository's worktree must not be reserved in the lead's store.
-                reserved = await reserveLaneRoot(workspace, {
-                    root: checked.root,
-                    callId,
-                    laneKey: target.laneKey,
-                    session,
-                    ...(target.change === '' ? {} : { change: target.change }),
-                    lane: target.planTag ?? target.laneKey,
-                }, { store: checked.root });
-            }
-            catch (error) {
-                release();
-                const detail = error instanceof LaneRootStoreError ? error.message : String(error);
-                return {
-                    kind: 'deny',
-                    reason: `lane root guard: the root reservation could not be verified or committed (${detail}); the write start was not launched.`,
-                };
-            }
-            if (!reserved.ok) {
-                release();
-                return {
-                    kind: 'deny',
-                    reason: `lane root guard: lane "${target.laneKey}" cannot start in that root: ${reserved.reason}. Nothing was started.`,
-                };
-            }
-            remember(checked.root, reserved.store);
-            return await next();
+            prepareWorkerLaneRoot(workspace, session, generation, key, target, callId, effectiveCwd, target.cwd);
+            return {
+                kind: 'deny',
+                reason: 'workflows state is being prepared; retry the call',
+            };
         }
         catch (error) {
             if (error instanceof LaneRootStoreError) {
@@ -15579,6 +15786,16 @@ export function apply(ctx, config = {}, observers) {
                 },
                 integrateChange: async (input) => {
                     const ownerSessionId = String(agent.session.id);
+                    const workerRefusal = protectedWorkerRefusal('integration merge');
+                    if (workerRefusal !== undefined) {
+                        return {
+                            ok: false,
+                            code: 'WORKER_DEGRADED',
+                            reason: workerRefusal,
+                            returnedToLead: true,
+                            failedChange: input.change,
+                        };
+                    }
                     const ownerIntakeFailure = (block) => ({
                         ok: false,
                         code: block.decision.reason === 'owner_intake_pending'
@@ -15609,6 +15826,10 @@ export function apply(ctx, config = {}, observers) {
                         ownerSessionId,
                         ...(input.batchId === undefined ? {} : { batchId: input.batchId }),
                         authorize: async (request) => {
+                            const workerRefusal = protectedWorkerRefusal('integration merge');
+                            if (workerRefusal !== undefined) {
+                                return { ok: false, reason: workerRefusal };
+                            }
                             const liveOwnerIntake = ownerIntakeBlock(workspace, ownerSessionId, 'integration merge');
                             if (liveOwnerIntake !== undefined) {
                                 return { ok: false, reason: liveOwnerIntake.reason };
@@ -16364,6 +16585,20 @@ export function apply(ctx, config = {}, observers) {
                         ? 'workflows.mutation'
                         : undefined;
                 const host = toolHostFor(agent, workspace, auth, definitions, sessionGenerationAtEntry, entryTurn, exec.signal);
+                if (toolHandler === 'workflows.mutation') {
+                    const workerRefusal = protectedWorkerRefusal('workflows mutation');
+                    if (workerRefusal !== undefined) {
+                        return {
+                            text: JSON.stringify({
+                                ok: false,
+                                status: 'PENDING',
+                                code: 'WORKER_DEGRADED',
+                                retryable: true,
+                                reason: workerRefusal,
+                            }),
+                        };
+                    }
+                }
                 if (toolHandler === undefined) {
                     return { text: await executeWorkflowsTool(args, host, requestedAt) };
                 }

@@ -119,6 +119,8 @@ export interface WorkflowsObservers {
     readonly reviewSettled?: (status: ReviewSettlementStatus) => void;
     /** Called once with each handler's own-work span; an isolated metrics sink. */
     readonly handlerSpan?: (span: HandlerSpan) => void;
+    /** Test-only override for the compiled heavy worker entry; production uses the sibling file. */
+    readonly workerEntry?: URL | string;
 }
 /** The host's live mutation receipts: latest by scoped request identity and a receipt feed. */
 export interface WorkflowsMutationReceiptsService {
