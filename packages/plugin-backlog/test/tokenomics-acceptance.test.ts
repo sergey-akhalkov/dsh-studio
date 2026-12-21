@@ -2010,6 +2010,7 @@ describe('tokenomics whole-spec review repairs', () => {
       readonly currentExposure: number
       readonly occurrences: number
       readonly independentSamples: number
+      readonly supportedRange?: { readonly lower: number; readonly upper: number }
       readonly gap?: { readonly observedExposure: number; readonly currentExposure?: number }
     }
     for (const label of ['current', 'previous', 'recent', 'historical'] as const) {
@@ -2031,6 +2032,7 @@ describe('tokenomics whole-spec review repairs', () => {
           occurrences: 10,
           independentSamples: 10,
         })
+        expect(comparison?.supportedRange, label).toBeUndefined()
       } else {
         expect(
           candidates.every((entry) => entry.currentExposure <= 0),
@@ -2261,6 +2263,408 @@ describe('tokenomics whole-spec review repairs', () => {
     expect(incompatible.effectiveness).toMatchObject({ known: false })
     const incompatibleCost = incompatible.cost as { compatible: boolean }
     expect(incompatibleCost.compatible).toBe(false)
+  })
+})
+
+describe('tokenomics r4 whole-spec review repairs', () => {
+  it('keeps fully covered route charges valid and rejects an extra charge for an unmatched route', async () => {
+    const base = T - 3 * HOUR
+    const fixtures = Array.from({ length: 10 }, (_unused, index) => {
+      const at = base + index * 1000
+      return fixtureSession(
+        `r4-billed-${String(index)}`,
+        [
+          human(at),
+          ...step(1, at, 2 * MINUTE),
+          message(at + 30_000, 100, {
+            output: 0,
+            provider: index < 5 ? 'synthetic-provider' : 'other-provider',
+            model: index < 5 ? 'synthetic-model' : 'other-model',
+          }),
+          checkpointDone(at + MINUTE),
+          closer('completed', at + 90_000),
+        ],
+        { cwd: project },
+      )
+    })
+    const run = async (billedCharges: NonNullable<TokenomicsEvidenceDeps['billedCharges']>) => {
+      const result = await collectTokenomicsEvidence(
+        { window: 'recent' },
+        issueDeps({ source: collectedSource(fixtures), billedCharges }),
+      )
+      expect(result.ok).toBe(true)
+      if (!result.ok) throw new Error('collection failed')
+      return result
+    }
+    const covered = await run([
+      {
+        amount: 12,
+        currency: 'SYN',
+        population: 'synthetic-provider/synthetic-model',
+        attributable: true,
+        confirmed: true,
+      },
+      {
+        amount: 8,
+        currency: 'SYN',
+        population: 'other-provider/other-model',
+        attributable: true,
+        confirmed: true,
+      },
+    ])
+    expect((covered.cost as { billingCoverage: number }).billingCoverage).toBe(1)
+    expect(covered.effectiveness).toMatchObject({
+      known: true,
+      mode: 'billed',
+      unit: 'SYN',
+      verifiedResults: 10,
+      value: 2,
+    })
+
+    const withForeign = await run([
+      {
+        amount: 12,
+        currency: 'SYN',
+        population: 'synthetic-provider/synthetic-model',
+        attributable: true,
+        confirmed: true,
+      },
+      {
+        amount: 8,
+        currency: 'SYN',
+        population: 'other-provider/other-model',
+        attributable: true,
+        confirmed: true,
+      },
+      {
+        amount: 10,
+        currency: 'SYN',
+        population: 'outside/model',
+        attributable: true,
+        confirmed: true,
+      },
+    ])
+    const cost = withForeign.cost as {
+      billingCoverage: number
+      totals: Array<{ mode: string; unit: string; amount: number }>
+    }
+    expect(cost.billingCoverage).toBe(0)
+    expect(cost.totals).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ mode: 'resource', unit: 'tokens', amount: 1000 }),
+      ]),
+    )
+    expect(withForeign.effectiveness).toMatchObject({
+      known: false,
+      verifiedResults: 10,
+    })
+    expect((withForeign.effectiveness as { value?: number }).value).toBeUndefined()
+  })
+
+  it('keeps the start-time cohort measurable when a boundary-start episode has incomplete components', async () => {
+    for (const [label, days] of [
+      ['recent', 7],
+      ['historical', 30],
+    ] as const) {
+      const from = T - days * DAY
+      const inside = T - 3 * HOUR
+      const eligible = [0, 1, 2].map((index) => {
+        const at = inside + index * 1000
+        return fixtureSession(
+          `r4-cohort-${label}-${String(index)}`,
+          [
+            human(at),
+            ...step(1, at, 2 * MINUTE),
+            message(at + 30_000, 1000, { output: 0 }),
+            checkpointDone(at + MINUTE),
+            closer('completed', at + 90_000),
+          ],
+          { cwd: project },
+        )
+      })
+      const boundaryStart = from - 4000
+      const boundary = fixtureSession(
+        `r4-boundary-${label}`,
+        [
+          human(boundaryStart),
+          ...step(1, boundaryStart, 2 * MINUTE),
+          event(
+            'assistant/message',
+            {
+              turn: 1,
+              step: 1,
+              usage: { inputTokens: 4000, cacheReadTokens: 0, outputTokens: 0 },
+              message: {
+                role: 'assistant',
+                source: { provider: 'synthetic-provider', model: 'synthetic-model' },
+              },
+            },
+            from + 2000,
+          ),
+          checkpointDone(from + 10_000),
+          closer('completed', from + 60_000),
+        ],
+        { cwd: project },
+      )
+      const result = await collectTokenomicsEvidence(
+        { window: label },
+        issueDeps({ source: collectedSource([...eligible, boundary]) }),
+      )
+      expect(result.ok, label).toBe(true)
+      if (!result.ok) continue
+      expect(result.coverage, label).toMatchObject({ componentCoverage: 0.75 })
+      expect(result.missing, label).toEqual(
+        expect.arrayContaining([expect.objectContaining({ area: 'usage.components' })]),
+      )
+      expect(result.outcomes, label).toMatchObject({
+        total: 3,
+        completed: 3,
+        verifiedResult: 3,
+        outsideWindow: 1,
+        cohortTokens: 3000,
+      })
+      expect(result.effectiveness, label).toMatchObject({
+        known: true,
+        mode: 'resource',
+        unit: 'tokens',
+        verifiedResults: 3,
+        value: 1000,
+      })
+    }
+  })
+
+  it('confirms a single current firing without a matched current control pair', async () => {
+    const readRow: Row = {
+      id: 'read',
+      label: 'Read signal',
+      kind: 'signal',
+      match: [{ tool: 'read' }],
+    }
+    const oldBase = T - 3 * DAY
+    const today = T - 3 * HOUR
+    const fixtures: Array<ReturnType<typeof fixtureSession>> = []
+    for (let index = 0; index < 10; index += 1) {
+      const at = oldBase + index * 1000
+      for (const side of ['control', 'treated'] as const) {
+        const treated = side === 'treated'
+        fixtures.push(
+          fixtureSession(
+            `r4-history-${side}-${String(index)}`,
+            [
+              human(at),
+              ...step(1, at, (treated ? 10 : 20) * MINUTE),
+              ...(treated
+                ? [
+                    event(
+                      'tool/call',
+                      {
+                        turn: 1,
+                        step: 1,
+                        callId: `r4-read-${String(index)}`,
+                        name: 'read',
+                        arguments: '{}',
+                      },
+                      at + 30_000,
+                    ),
+                  ]
+                : []),
+              message(at + 2 * MINUTE, treated ? 4000 : 5000, { output: 0 }),
+              checkpointDone(at + 3 * MINUTE),
+              closer('completed', at + (treated ? 11 : 21) * MINUTE),
+            ],
+            { cwd: project },
+          ),
+        )
+      }
+    }
+    fixtures.push(
+      fixtureSession(
+        'r4-today-fired',
+        [
+          human(today),
+          ...step(1, today, 10 * MINUTE),
+          event(
+            'tool/call',
+            {
+              turn: 1,
+              step: 1,
+              callId: 'r4-today-read',
+              name: 'read',
+              arguments: '{}',
+            },
+            today + 30_000,
+          ),
+          message(today + 2 * MINUTE, 4000, { output: 0 }),
+          checkpointDone(today + 3 * MINUTE),
+          closer('completed', today + 11 * MINUTE),
+        ],
+        { cwd: project },
+      ),
+    )
+    const source = registeredObservabilitySource(fixtures, [readRow])
+    type CandidateShape = {
+      readonly id: string
+      readonly currentExposure: number
+      readonly occurrences: number
+      readonly independentSamples: number
+      readonly baselineSamples?: number
+      readonly supportedRange?: { readonly lower: number; readonly upper: number }
+    }
+    for (const label of ['recent', 'historical'] as const) {
+      const result = await collectTokenomicsEvidence({ window: label }, issueDeps({ source }))
+      expect(result.ok, label).toBe(true)
+      if (!result.ok) continue
+      const guardrails = result.guardrails as {
+        comparisons: Array<{
+          rowId: string
+          matched: boolean
+          treated: { n: number }
+          control: { n: number }
+        }>
+      }
+      expect(
+        guardrails.comparisons.find((entry) => entry.rowId === 'read'),
+        label,
+      ).toMatchObject({
+        matched: true,
+        treated: { n: 10 },
+        control: { n: 10 },
+      })
+      const candidates = result.candidates as CandidateShape[]
+      const candidate = candidates.find((entry) => entry.id === 'comparison:read')
+      expect(candidate, label).toMatchObject({
+        currentExposure: 1,
+        occurrences: 10,
+        independentSamples: 10,
+        baselineSamples: 10,
+        supportedRange: { lower: 1000, upper: 1000 },
+      })
+      const ranking = rankCandidates(candidates as never)
+      expect(
+        ranking.order.some((entry) => entry.id === 'comparison:read'),
+        label,
+      ).toBe(true)
+    }
+  })
+
+  it('sums comparative daily saving over confirmed current executions while keeping median difference comparative', async () => {
+    const readRow: Row = {
+      id: 'read',
+      label: 'Read signal',
+      kind: 'signal',
+      match: [{ tool: 'read' }],
+    }
+    const history = (firedToday: number) => {
+      const oldBase = T - 3 * DAY
+      const today = T - 3 * HOUR
+      const fixtures: Array<ReturnType<typeof fixtureSession>> = []
+      for (let index = 0; index < 10; index += 1) {
+        const at = oldBase + index * 1000
+        for (const side of ['control', 'treated'] as const) {
+          const treated = side === 'treated'
+          fixtures.push(
+            fixtureSession(
+              `r4-daily-history-${side}-${String(index)}`,
+              [
+                human(at),
+                ...step(1, at, (treated ? 10 : 20) * MINUTE),
+                ...(treated
+                  ? [
+                      event(
+                        'tool/call',
+                        {
+                          turn: 1,
+                          step: 1,
+                          callId: `r4-daily-read-${String(index)}`,
+                          name: 'read',
+                          arguments: '{}',
+                        },
+                        at + 30_000,
+                      ),
+                    ]
+                  : []),
+                message(at + 2 * MINUTE, treated ? 4000 : 5000, { output: 0 }),
+                checkpointDone(at + 3 * MINUTE),
+                closer('completed', at + (treated ? 11 : 21) * MINUTE),
+              ],
+              { cwd: project },
+            ),
+          )
+        }
+      }
+      for (let index = 0; index < firedToday; index += 1) {
+        const at = today + index * 1000
+        fixtures.push(
+          fixtureSession(
+            `r4-daily-today-${String(index)}`,
+            [
+              human(at),
+              ...step(1, at, 10 * MINUTE),
+              event(
+                'tool/call',
+                {
+                  turn: 1,
+                  step: 1,
+                  callId: `r4-daily-today-read-${String(index)}`,
+                  name: 'read',
+                  arguments: '{}',
+                },
+                at + 30_000,
+              ),
+              message(at + 2 * MINUTE, 4000, { output: 0 }),
+              checkpointDone(at + 3 * MINUTE),
+              closer('completed', at + 11 * MINUTE),
+            ],
+            { cwd: project },
+          ),
+        )
+      }
+      return fixtures
+    }
+    type CandidateShape = {
+      readonly id: string
+      readonly currentExposure: number
+      readonly observedCost: number
+      readonly baseline?: { readonly cost: number }
+      readonly supportedRange?: { readonly lower: number; readonly upper: number }
+    }
+    const run = async (firedToday: number) => {
+      const result = await collectTokenomicsEvidence(
+        { window: 'recent' },
+        issueDeps({ source: registeredObservabilitySource(history(firedToday), [readRow]) }),
+      )
+      expect(result.ok).toBe(true)
+      if (!result.ok) throw new Error('collection failed')
+      const guardrails = result.guardrails as {
+        comparisons: Array<{ rowId: string; deltas: { tokensP50?: number } }>
+      }
+      expect(guardrails.comparisons.find((entry) => entry.rowId === 'read')?.deltas.tokensP50).toBe(
+        -1000,
+      )
+      const candidate = (result.candidates as CandidateShape[]).find(
+        (entry) => entry.id === 'comparison:read',
+      )
+      if (candidate === undefined) throw new Error('comparison candidate missing')
+      return candidate
+    }
+    const low = await run(1)
+    const high = await run(3)
+    expect(low).toMatchObject({
+      currentExposure: 1,
+      supportedRange: { lower: 1000, upper: 1000 },
+    })
+    expect(high).toMatchObject({
+      currentExposure: 3,
+      supportedRange: { lower: 3000, upper: 3000 },
+    })
+    expect(high.observedCost - (high.baseline?.cost ?? 0)).toBe(3000)
+    expect(qualifyCandidate(low as never).level).toBe('measured')
+    expect(qualifyCandidate(high as never).level).toBe('measured')
+    const ranked = rankCandidates([
+      { ...low, id: 'comparison:a-low' },
+      { ...high, id: 'comparison:b-high' },
+    ] as never)
+    expect(ranked.order.map((entry) => entry.id)).toEqual(['comparison:b-high', 'comparison:a-low'])
   })
 })
 

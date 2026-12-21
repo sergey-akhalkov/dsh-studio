@@ -182,6 +182,8 @@ export interface EvidenceCohortUsage {
     readonly usage: RecordedUsageTotals;
     readonly routes: readonly RouteUsage[];
     readonly attempts: AttemptUsageSummary;
+    /** Complete component usage over start-time eligible assistant messages. */
+    readonly componentCoverage: number;
 }
 /** The aggregate project-scoped usage evidence consumed by internal tools. */
 export interface ProjectUsageEvidence {

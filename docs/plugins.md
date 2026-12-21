@@ -481,14 +481,21 @@ attempts, retries, cancellations, rework, and attributed children count once; co
 ambiguous attempts, unlinked children, and work outside episodes remain explicit separate
 categories. Effectiveness uses `CostPerVerifiedResult` over comparable seven- to thirty-day
 cohorts with a completed episode and verified `done` checkpoint; zero verified results or
-incompatible bases stay unknown.
+incompatible bases stay unknown. Cohort efficiency and component coverage use the same start-time
+eligible episodes, so incomplete crossing work stays a separate window diagnostic. Confirmed charge
+populations and measured routes or attributed attempts must match in both directions before monetary
+effectiveness is complete; an extra unmatched charge leaves monetary effectiveness unknown beside
+native resource metrics.
 
 Initial policy is one tested constant: 1 current observation, 3 independent direct observations
 within seven days, 10 per side for comparative claims, 20 per side for statistical claims, 80%
 coverage, at most 25% relative uncertainty, 7- to 30-day effectiveness horizons, a 30-minute
 investigation budget, one isolated experiment, up to three repetitions, and a five-minute
 combined experiment budget. Ranking uses current exposure and conservative daily saving within
-comparable populations, prefers controlled, comparable, historical, then demonstrably attainable
+comparable populations, counts actual current-window eligible firings (not matched sample size) for
+confirmed current exposure, and sums comparative per-episode cost differences over those current
+executions while keeping the median difference as the comparative metric. It prefers controlled,
+comparable, historical, then demonstrably attainable
 budget baselines, and requires preserved verified and overall completion, failures/cuts, active
 time p50/p90, verification, owner autonomy, and process effort. Scorecards establish association
 only; unavailable material guardrails block a verified optimization. Research sessions,

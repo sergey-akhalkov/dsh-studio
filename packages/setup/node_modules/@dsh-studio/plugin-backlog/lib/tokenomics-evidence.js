@@ -5,7 +5,7 @@ import { derivePublicationWindow, publicationRecurrenceOf, publicationWindowBoun
 import { backlogTaskMarker, registryIdOf } from './schedule.js';
 import { accountModes, estimateComponentCost } from './tokenomics-accounting.js';
 import { TOKENOMICS_JOB, TOKENOMICS_POLICY, TOKENOMICS_WINDOW_LABELS, } from './tokenomics-contract.js';
-import { evaluateGuardrails } from './tokenomics-ranking.js';
+import { dailySaving, evaluateGuardrails } from './tokenomics-ranking.js';
 import { loadTokenomicsConfig, resolveTariff, } from './tokenomics-tariffs.js';
 function failure(reason, remedy) {
     return { ok: false, reason, remedy };
@@ -176,6 +176,9 @@ function costSummary(input) {
         charge.amount >= 0 &&
         charge.currency.trim() !== '');
     const billedPopulations = new Set(validBilled.map((charge) => charge.population ?? 'default'));
+    const measuredRoutePopulations = new Set(evidence.routes.flatMap((route) => route.provider !== undefined && route.model !== undefined
+        ? [`${route.provider}/${route.model}`]
+        : []));
     const defaultBilled = billedPopulations.has('default');
     const routeBilled = (route) => defaultBilled ||
         (route.provider !== undefined &&
@@ -313,6 +316,12 @@ function costSummary(input) {
         attemptUsage.cacheReadTokens +
         attemptUsage.cacheWriteTokens +
         attemptUsage.outputTokens;
+    const attemptsMeasured = attemptTokens > 0;
+    const unmatchedBilled = [...billedPopulations].some((population) => population === 'default'
+        ? false
+        : population === 'attempts'
+            ? !attemptsMeasured
+            : !measuredRoutePopulations.has(population));
     if (attemptTokens > 0 && !attemptsBilled) {
         estimated.push({
             population: 'attempts',
@@ -353,15 +362,19 @@ function costSummary(input) {
     const coveredTokens = defaultBilled
         ? measuredTokens
         : evidence.routes.reduce((sum, route) => (routeBilled(route) ? sum + routeTokens(route) : sum), 0) + (attemptsBilled ? attemptTokens : 0);
+    const coveredRouteGroups = evidence.routes.filter(routeBilled).length;
+    const measuredAttemptGroup = attemptsMeasured ? 1 : 0;
+    const coveredAttemptGroup = attemptsMeasured && attemptsBilled ? 1 : 0;
+    const measuredGroupCount = evidence.routes.length + measuredAttemptGroup;
+    const groupCoverage = measuredGroupCount === 0 ? 0 : (coveredRouteGroups + coveredAttemptGroup) / measuredGroupCount;
+    const tokenCoverage = measuredTokens > 0 ? Math.min(1, coveredTokens / measuredTokens) : groupCoverage;
     const billingCoverage = validBilled.length === 0
         ? 0
-        : defaultBilled
-            ? 1
-            : measuredTokens > 0
-                ? Math.min(1, coveredTokens / measuredTokens)
-                : evidence.routes.length === 0
-                    ? 0
-                    : evidence.routes.filter(routeBilled).length / evidence.routes.length;
+        : unmatchedBilled
+            ? 0
+            : defaultBilled
+                ? 1
+                : Math.min(tokenCoverage, groupCoverage);
     return {
         summary: {
             mode: accounted.mode,
@@ -509,7 +522,19 @@ function comparisonCandidates(evidence, comparisons, currentEvidence) {
         if (!(saving > 0) || !Number.isFinite(saving))
             continue;
         const rowId = comparison.rowId.trim() === '' ? 'signal' : comparison.rowId.trim();
-        const currentTreated = currentEvidence?.comparisons?.find((entry) => entry.rowId === rowId)?.treated?.n ?? 0;
+        const fired = currentEvidence?.comparisons?.find((entry) => entry.rowId === rowId)?.fired;
+        const currentExposure = typeof fired === 'number' && Number.isFinite(fired) && fired >= 0 ? Math.floor(fired) : 0;
+        const daily = currentExposure > 0
+            ? dailySaving(Array.from({ length: currentExposure }, () => ({
+                observedCost: controlMedian,
+                baselineCost: treatedMedian,
+                unit: 'tokens',
+            })))
+            : undefined;
+        const dailySavingValue = daily !== undefined && daily.unit === 'tokens' && !daily.incompatibleUnits
+            ? daily.saving
+            : undefined;
+        const dailyConfirmed = dailySavingValue !== undefined;
         candidates.push({
             id: `comparison:${rowId}`,
             type: 'optimization',
@@ -521,10 +546,10 @@ function comparisonCandidates(evidence, comparisons, currentEvidence) {
             occurrences: treatedN,
             independentSamples: treatedN,
             baselineSamples: controlN,
-            currentExposure: currentTreated,
-            observedCost: controlMedian,
+            currentExposure,
+            observedCost: dailyConfirmed ? controlMedian * currentExposure : controlMedian,
             baseline: {
-                cost: treatedMedian,
+                cost: dailyConfirmed ? treatedMedian * currentExposure : treatedMedian,
                 unit: 'tokens',
                 source: 'comparable',
                 samples: controlN,
@@ -533,7 +558,9 @@ function comparisonCandidates(evidence, comparisons, currentEvidence) {
                     'tool-call-size-bin-matched',
                 ],
             },
-            supportedRange: { lower: saving, upper: saving },
+            ...(dailySavingValue === undefined
+                ? {}
+                : { supportedRange: { lower: dailySavingValue, upper: dailySavingValue } }),
             coverage: evidence.coverage.coverage,
             guardrails: comparisonChecks(comparison),
             persistence: 1,
@@ -810,6 +837,12 @@ export async function collectTokenomicsEvidence(request, deps) {
         at: bounds.to - 1,
         ...(deps.billedCharges === undefined ? {} : { billed: deps.billedCharges }),
     }).summary;
+    const cohortComponentCoverage = evidence.cohort === undefined
+        ? evidence.coverage.componentCoverage
+        : (evidence.cohort.componentCoverage ??
+            (evidence.cohort.usage.messages === 0
+                ? 0
+                : Math.min(1, evidence.cohort.usage.completeMessages / evidence.cohort.usage.messages)));
     const cohortEvidence = evidence.cohort === undefined
         ? evidence
         : {
@@ -822,6 +855,7 @@ export async function collectTokenomicsEvidence(request, deps) {
                     : { attempts: evidence.cohort.attempts }),
             },
             routes: evidence.cohort.routes,
+            coverage: { ...evidence.coverage, componentCoverage: cohortComponentCoverage },
         };
     const basisCost = evidence.cohort === undefined
         ? cost
@@ -884,7 +918,7 @@ export async function collectTokenomicsEvidence(request, deps) {
             evidence.episodes.every((episode) => episode.start >= bounds.from && episode.start < bounds.to);
     const resourceComplete = resourceTotal !== undefined &&
         cohortComplete &&
-        evidence.coverage.componentCoverage >= TOKENOMICS_POLICY.coverage &&
+        cohortComponentCoverage >= TOKENOMICS_POLICY.coverage &&
         evidence.unlinkedChildren === 0;
     const billedBasis = billedComplete && billedAmount !== undefined && billedCurrency !== undefined
         ? { mode: 'billed', unit: billedCurrency, amount: billedAmount }

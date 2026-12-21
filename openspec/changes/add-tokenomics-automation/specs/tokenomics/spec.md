@@ -184,7 +184,8 @@ incompatible currencies, billing arrangements, or resource units into one rankin
 - **THEN** `default` covers the whole measured cohort, route-qualified charges cover only their
   measured routes, `attempts` covers only attributed independent attempts, and an unmatched
   population establishes no coverage; route-qualified charges establish complete coverage only when
-  every measured route and attributed attempt population is covered in one compatible currency
+  every measured route and attributed attempt population is covered in one compatible currency, with
+  every confirmed charge population matching a measured route or attributed attempt population
 
 #### Scenario: Confirmed charges cover only part of the measured cohort
 
@@ -192,6 +193,14 @@ incompatible currencies, billing arrangements, or resource units into one rankin
   without a confirmed charge, or a charge population matches no measured cohort population
 - **THEN** billing coverage relative to the measured cohort is incomplete, the monetary cost per
   verified result remains unknown, and native resource metrics remain separately reported
+
+#### Scenario: Fully covered routes have an extra unmatched charge
+
+- **WHEN** confirmed charges cover every measured route in one currency but an additional confirmed
+  charge names a route outside the measured cohort
+- **THEN** billing coverage is incomplete, the unmatched charge cannot enter whole-cohort monetary
+  effectiveness, monetary cost per verified result remains unknown, and native resource metrics stay
+  separately reported
 
 #### Scenario: Only tariff-based evidence is available
 
@@ -482,6 +491,14 @@ and cutoff.
   denominator, distributions, and the cost numerator and denominator cover only episodes that
   started in the window; an otherwise complete eligible cohort remains measurable
 
+#### Scenario: Crossing work has incomplete usage components
+
+- **WHEN** an episode started before the observation window records incomplete component usage inside
+  it while the start-time eligible cohort's assistant messages have complete components
+- **THEN** the effectiveness resource basis uses component coverage of the eligible cohort and stays
+  measurable, while event-time window component coverage and the missing diagnostic disclose the
+  incomplete crossing record separately from cohort efficiency
+
 #### Scenario: A checkpoint continues work
 
 - **WHEN** a checkpoint carries verification entries with outcome `continue`
@@ -554,6 +571,14 @@ thirty-day observations with stated cutoffs.
 - **WHEN** a scenario occurred frequently in the historical window and once in the current window
 - **THEN** today's ranking uses the single confirmed current occurrence and preserves the
   requested-window and historical frequency as supporting context
+
+#### Scenario: A single current firing has no matched current control
+
+- **WHEN** a signal fires once in the current window without an eligible control episode today while
+  requested-window historical matched cohorts satisfy the comparative sample requirement
+- **THEN** confirmed current exposure is one actual current firing, the matched sample counts and
+  median comparison remain from the requested window, and the comparative candidate qualifies for
+  daily ranking without treating the current matched sample size as occurrence frequency
 
 #### Scenario: Longer-window selectors have no current manifestation
 
@@ -639,6 +664,14 @@ measurement unit.
 
 - **WHEN** cached input dominates aggregate usage without a demonstrated removable cause
 - **THEN** the investigation reports measured exposure and leaves recoverable savings unknown
+
+#### Scenario: Comparative daily saving sums current executions
+
+- **WHEN** two comparative candidates have the same matched per-episode median cost difference but
+  different confirmed current-window firing counts
+- **THEN** `DailySaving` sums the difference over each candidate's confirmed current-window affected
+  executions, the per-episode median difference remains the comparative metric, ranking orders by
+  conservative daily saving, and daily saving stays unknown when current exposure is unconfirmed
 
 ### Requirement: Evidence qualification and deterministic ranking
 

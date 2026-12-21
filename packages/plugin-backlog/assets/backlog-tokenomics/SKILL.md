@@ -146,19 +146,29 @@ private record lives in the automation checkout's git-ignored `.dsh/backlog/toke
 - When comparable attributable confirmed charges cover the measured cohort, use those charges as the
   confirmed primary cost per verified result basis. An unqualified `default` charge covers the whole
   measured cohort; route-qualified charges cover only their measured routes and `attempts` covers
-  only attributed independent attempts; unmatched populations establish no coverage. Keep native
-  resource metrics separate beside supported monetary values, and refuse incompatible currencies or
-  partial or incomplete confirmed-charge bases rather than blending modes or populations.
+  only attributed independent attempts; unmatched populations establish no coverage. Charge
+  populations and measured groups must match in both directions, so an extra unmatched charge leaves
+  whole-cohort monetary effectiveness unknown even when measured routes are otherwise fully covered.
+  Keep native resource metrics separate beside supported monetary values, and refuse incompatible
+  currencies or partial or incomplete confirmed-charge bases rather than blending modes or
+  populations. Use component coverage over the same start-time eligible cohort as the effectiveness
+  numerator and denominator; incomplete component usage in boundary-crossing work remains a separate
+  window diagnostic.
 
 ## Ranking, baselines, and guardrails
 
 - Daily ranking uses the current window's actual exposure and occurrence frequency; historical
   frequency is supporting context only and never transfers into today's count. Requested-window
   observations keep observed exposure and sample counts as history, while confirmed current-day
-  exposure is collected only from the current `[T-24h, T)` window for every selector; historical-only
-  candidates and measurement gaps with zero current exposure stay private and unranked, and gaps rank
-  by confirmed current exposure. Preserve the sign and unit of
-  `DailySaving = Sum(ObservedCost - AttainableBaselineCost)`; an increase is negative saving.
+  exposure is collected only from the current `[T-24h, T)` window for every selector and counts
+  actual eligible current-window firings rather than the matched sample size; a single current firing
+  can confirm exposure without a current control pair, while comparative matched counts and
+  sufficiency stay with the requested window. Historical-only candidates and measurement gaps with
+  zero current exposure stay private and unranked, and gaps rank by confirmed current exposure.
+  Preserve the sign and unit of `DailySaving = Sum(ObservedCost - AttainableBaselineCost)`; an
+  increase is negative saving. Sum comparative per-episode differences over confirmed current-window
+  affected executions, keep the median difference as the comparative metric, and leave daily saving
+  unknown when current exposure is unconfirmed.
   Prefer baselines in order: controlled cause removal, comparable successful execution, confirmed
   historical performance under comparable conditions, then a demonstrably attainable budget. A
   budget without demonstrated attainability is a private signal only. Never sum overlapping
