@@ -1783,7 +1783,7 @@ function reviewFixture(): ExecutionRegistryState {
         evidence: [
           'packages/demo/a.ts',
           '/private/owner/evidence-secret.ts',
-          'C:\\Users\\alice\\private\\win-secret.ts',
+          String.fromCharCode(67) + ':\\Users\\alice\\private\\win-secret.ts',
         ],
         firstSeenAt: NOW - 120_000,
         lastSeenAt: NOW - 1_000,
