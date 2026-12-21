@@ -8134,86 +8134,88 @@ export function apply(
             executionService.sessionReviewEnabled &&
             !executionService.isReviewProcessSession(sessionId)
           ) {
-            try {
-              executionService.registerWorkspace(activeWorkspace)
-              if (origin === 'subagent') {
-                const parentSession =
-                  session.header.parentSession === undefined
-                    ? undefined
-                    : String(session.header.parentSession)
-                await executionService.observeSessionPrompt({
-                  workspaceId: activeWorkspace,
-                  repositoryId: activeWorkspace,
-                  sessionId,
-                  ...(parentSession === undefined ? {} : { parentSessionId: parentSession }),
-                  role: 'subagent',
-                  requestEventId: `subagent-step:${sessionId}`,
-                  observedAt: journal.time(),
-                })
-              } else {
-                const events = session.snapshotEvents() as unknown
-                if (Array.isArray(events)) {
-                  let eventTurn = 0
-                  for (const [index, event] of events.entries()) {
-                    if (!isRecord(event)) continue
-                    const data = isRecord(event.data) ? event.data : undefined
-                    if (event.type === 'turn/start') {
-                      if (typeof data?.turn === 'number') eventTurn = data.turn
-                      continue
-                    }
-                    if (event.type !== 'user/message' || data === undefined) continue
-                    const source = isRecord(data.source) ? data.source : undefined
-                    const direct = source?.kind === 'user'
-                    const clarification = source?.kind === 'user-question-reply'
-                    if (!direct && !clarification) continue
-                    const turn = typeof data.turn === 'number' ? data.turn : eventTurn
-                    if (turn !== payload.turn) continue
-                    const text =
-                      typeof data.text === 'string' ? data.text : contentText(data.content)
-                    if (text === undefined) continue
-                    let childDelegation: 'allowed' | 'forbidden' | undefined
-                    for (const holder of [
-                      payload.agent.options as unknown,
-                      session.header as unknown,
-                      session as unknown,
-                    ]) {
-                      if (
-                        isRecord(holder) &&
-                        (holder.childDelegation === 'allowed' ||
-                          holder.childDelegation === 'forbidden')
-                      ) {
-                        childDelegation = holder.childDelegation
-                        break
+            executionService.registerWorkspace(activeWorkspace)
+            backgroundTask(activeWorkspace, 'session-review-observation', async () => {
+              try {
+                if (origin === 'subagent') {
+                  const parentSession =
+                    session.header.parentSession === undefined
+                      ? undefined
+                      : String(session.header.parentSession)
+                  await executionService.observeSessionPrompt({
+                    workspaceId: activeWorkspace,
+                    repositoryId: activeWorkspace,
+                    sessionId,
+                    ...(parentSession === undefined ? {} : { parentSessionId: parentSession }),
+                    role: 'subagent',
+                    requestEventId: `subagent-step:${sessionId}`,
+                    observedAt: journal.time(),
+                  })
+                } else {
+                  const events = session.snapshotEvents() as unknown
+                  if (Array.isArray(events)) {
+                    let eventTurn = 0
+                    for (const [index, event] of events.entries()) {
+                      if (!isRecord(event)) continue
+                      const data = isRecord(event.data) ? event.data : undefined
+                      if (event.type === 'turn/start') {
+                        if (typeof data?.turn === 'number') eventTurn = data.turn
+                        continue
                       }
+                      if (event.type !== 'user/message' || data === undefined) continue
+                      const source = isRecord(data.source) ? data.source : undefined
+                      const direct = source?.kind === 'user'
+                      const clarification = source?.kind === 'user-question-reply'
+                      if (!direct && !clarification) continue
+                      const turn = typeof data.turn === 'number' ? data.turn : eventTurn
+                      if (turn !== payload.turn) continue
+                      const text =
+                        typeof data.text === 'string' ? data.text : contentText(data.content)
+                      if (text === undefined) continue
+                      let childDelegation: 'allowed' | 'forbidden' | undefined
+                      for (const holder of [
+                        payload.agent.options as unknown,
+                        session.header as unknown,
+                        session as unknown,
+                      ]) {
+                        if (
+                          isRecord(holder) &&
+                          (holder.childDelegation === 'allowed' ||
+                            holder.childDelegation === 'forbidden')
+                        ) {
+                          childDelegation = holder.childDelegation
+                          break
+                        }
+                      }
+                      const sequence =
+                        typeof event.seq === 'number' ? String(event.seq) : String(index)
+                      await executionService.observeSessionPrompt({
+                        workspaceId: activeWorkspace,
+                        repositoryId: activeWorkspace,
+                        sessionId,
+                        rootSessionId: sessionId,
+                        role: 'root',
+                        ownerRequest: text,
+                        requestEventId: `${direct ? 'user' : 'clarification'}:${sequence}`,
+                        ...(childDelegation === undefined
+                          ? {}
+                          : { childDelegation, delegationSource: 'session_policy' as const }),
+                        observedAt: journal.time(),
+                      })
                     }
-                    const sequence =
-                      typeof event.seq === 'number' ? String(event.seq) : String(index)
-                    await executionService.observeSessionPrompt({
-                      workspaceId: activeWorkspace,
-                      repositoryId: activeWorkspace,
-                      sessionId,
-                      rootSessionId: sessionId,
-                      role: 'root',
-                      ownerRequest: text,
-                      requestEventId: `${direct ? 'user' : 'clarification'}:${sequence}`,
-                      ...(childDelegation === undefined
-                        ? {}
-                        : { childDelegation, delegationSource: 'session_policy' as const }),
-                      observedAt: journal.time(),
-                    })
                   }
                 }
+                await executionService.recordSessionActivity({
+                  workspaceId: activeWorkspace,
+                  sessionId,
+                  kind: 'pre_step',
+                  observedAt: journal.time(),
+                  progress: false,
+                })
+              } catch {
+                // Universal observation is contained and never breaks the turn.
               }
-              await executionService.recordSessionActivity({
-                workspaceId: activeWorkspace,
-                sessionId,
-                kind: 'pre_step',
-                observedAt: journal.time(),
-                progress: false,
-              })
-            } catch {
-              // Universal observation is contained and never breaks the turn.
-            }
+            })
           }
           if (origin === 'root' && executionService.enabled) {
             try {
