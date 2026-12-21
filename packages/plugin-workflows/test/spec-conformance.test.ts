@@ -794,13 +794,14 @@ describe('integration conformance verdict validation', () => {
   })
 })
 
-function testFinding(): Record<string, unknown> {
+function testFinding(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     severity: 'P1',
     class: 'missing-test',
     title: 'Observation',
     evidence: 'evidence',
     fix: 'fix',
+    ...overrides,
   }
 }
 
