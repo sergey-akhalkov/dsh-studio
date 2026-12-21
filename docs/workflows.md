@@ -768,8 +768,11 @@ ambiguous or in-flight operation must be reconciled before retry, and stale oper
 the change. An owner stop suspends subordinate admissions and preserves worktrees and obligations;
 resuming requires renewed authorization covering the change, and completed operations are not
 replayed. Execution status projects a bounded per-change portfolio with phase, lead, readiness,
-dependency blockers, review state and outstanding obligations, and root completion is refused while
-any authorized change remains undelivered, unverified, unarchived, unmerged or obligated.
+dependency blockers, review state and outstanding obligations. Completion evaluates each
+authorized change against its owning execution's completion boundary: `implement` requires the
+implementation and covering verification, `archive` requires the verified archived candidate, and
+only `integrate` requires the verified merge; prerequisites apply only to the boundary that needs
+them, and an execution never gains archive or merge authority from another execution's wider goal.
 
 The Host exposes the root queue through the `workflows` tool actions `integration_enqueue`,
 `integration_status`, `integration_verify` and `integration_integrate`, and the read-only

@@ -21,6 +21,7 @@ import { commandMatches, ignoredWrite, lastCodeWriteAt, readWorkspaceFile, sameC
 import { ASSESSMENT_INTERVAL_LIMITS, CONTINUOUS_EXECUTION_DEFAULTS, HOST_EXECUTION_QUALIFICATION, resolveSessionReviewConfig, SESSION_REVIEW_DEFAULTS, SESSION_REVIEW_INTERVAL_LIMITS, } from './execution/contracts.js';
 import { checkpointIdFor } from './execution/dispatch.js';
 import { createContinuousExecutionManager } from './execution/manager.js';
+import { routeManagedFindings, submitManagedReviewStarts, verifyChangeLeadExitReadiness, } from './execution/reviews.js';
 import { ExecutionMetrics } from './execution/metrics.js';
 import { resolveContinuousExecutionSettings } from './execution/scope.js';
 import { adaptUserQuestions, OwnedCalls, requestMainStep, } from './executors.js';
@@ -2021,18 +2022,26 @@ export function apply(ctx, config = {}, observers) {
                 const tasks = numberedTasks(markdown).map((task) => ({ id: task.id, text: task.text }));
                 const owned = reviewOwnedPaths(markdown);
                 let dependencies;
+                let dependenciesBlocked;
                 try {
-                    const raw = JSON.parse(await readFile(join(workspace, 'openspec', 'changes', change, 'dependencies.json'), 'utf8'));
+                    const text = await readFile(join(workspace, 'openspec', 'changes', change, 'dependencies.json'), 'utf8');
+                    const raw = JSON.parse(text);
                     if (Array.isArray(raw)) {
-                        dependencies = raw.flatMap((entry) => {
-                            if (typeof entry !== 'object' || entry === null)
-                                return [];
+                        dependencies = [];
+                        for (const entry of raw) {
+                            if (typeof entry !== 'object' || entry === null) {
+                                dependenciesBlocked = `dependencies.json for "${change}" contains an invalid declaration`;
+                                dependencies = undefined;
+                                break;
+                            }
                             const record = entry;
                             const predecessor = typeof record.predecessor === 'string' ? record.predecessor : '';
                             const kind = record.kind;
                             if (predecessor === '' ||
                                 (kind !== 'contract' && kind !== 'implementation' && kind !== 'completion')) {
-                                return [];
+                                dependenciesBlocked = `dependencies.json for "${change}" contains an invalid declaration`;
+                                dependencies = undefined;
+                                break;
                             }
                             const id = typeof record.id === 'string' && record.id.trim() !== ''
                                 ? record.id.trim()
@@ -2040,31 +2049,34 @@ export function apply(ctx, config = {}, observers) {
                             const prerequisite = typeof record.prerequisite === 'string' && record.prerequisite.trim() !== ''
                                 ? record.prerequisite.trim()
                                 : `${kind} input`;
-                            return [
-                                {
-                                    id,
-                                    change,
-                                    predecessor,
-                                    kind,
-                                    prerequisite,
-                                    ...(typeof record.requiredRevision === 'string'
-                                        ? { requiredRevision: record.requiredRevision }
-                                        : {}),
-                                    ...(typeof record.appliedRevision === 'string'
-                                        ? { appliedRevision: record.appliedRevision }
-                                        : {}),
-                                },
-                            ];
-                        });
+                            dependencies.push({
+                                id,
+                                change,
+                                predecessor,
+                                kind,
+                                prerequisite,
+                                ...(typeof record.requiredRevision === 'string'
+                                    ? { requiredRevision: record.requiredRevision }
+                                    : {}),
+                            });
+                        }
+                    }
+                    else {
+                        dependenciesBlocked = `dependencies.json for "${change}" is not an array`;
+                        dependencies = undefined;
                     }
                 }
-                catch {
+                catch (error) {
                     dependencies = undefined;
+                    if (error.code !== 'ENOENT') {
+                        dependenciesBlocked = `dependencies.json for "${change}" is unreadable or invalid and its prerequisites cannot be verified`;
+                    }
                 }
                 return {
                     tasks,
                     paths: owned.length > 0 ? [...owned] : [`openspec/changes/${change}/`],
                     ...(dependencies === undefined ? {} : { dependencies }),
+                    ...(dependenciesBlocked === undefined ? {} : { dependenciesBlocked }),
                 };
             }
             catch {
@@ -2139,6 +2151,30 @@ export function apply(ctx, config = {}, observers) {
             }
         },
     });
+    const activeChangeLeadAssignmentFor = async (workspace, change) => {
+        const state = await executionService.snapshotState(workspace).catch(() => undefined);
+        if (state === undefined)
+            return undefined;
+        const assignment = Object.values(state.changeLeads ?? {}).find((entry) => entry.change === change);
+        return assignment !== undefined && assignment.state === 'active' ? assignment : undefined;
+    };
+    const managedExitReadinessRefusal = async (workspace, change) => {
+        const assignment = await activeChangeLeadAssignmentFor(workspace, change);
+        if (assignment === undefined)
+            return undefined;
+        const readiness = await verifyChangeLeadExitReadiness({
+            workspace: assignment.canonicalWorkspace,
+            change,
+            changeLead: { assignment, generation: assignment.generation, authoritative: true },
+        }).catch((error) => ({
+            ok: false,
+            code: 'UNVERIFIABLE',
+            reason: error instanceof Error ? error.message : String(error),
+        }));
+        if (readiness.ok)
+            return undefined;
+        return `Change Lead exit readiness refused integration review for "${change}": ${readiness.code}: ${readiness.reason}${'remedy' in readiness && readiness.remedy !== undefined ? `; ${readiness.remedy}` : ''}`;
+    };
     try {
         ctx.provide('workflowsExecution', executionService);
     }
@@ -9543,6 +9579,40 @@ export function apply(ctx, config = {}, observers) {
             }
             retainTerminalReview(targetWorkspace, result, stepId);
             if (executionService.enabled &&
+                result.record?.verdict === 'FINDINGS' &&
+                typeof result.run.context.name === 'string' &&
+                CHANGE_NAME.test(result.run.context.name) &&
+                result.run.definition.id !== 'integration-review') {
+                const changeName = result.run.context.name;
+                void (async () => {
+                    const assignment = await activeChangeLeadAssignmentFor(targetWorkspace, changeName);
+                    if (assignment?.leadSessionId === undefined)
+                        return;
+                    await loadDefinitions(targetWorkspace).catch(() => undefined);
+                    const definition = (definitionsByWorkspace.get(targetWorkspace) ?? []).find((entry) => entry.id === result.run.definition.id);
+                    if (definition === undefined)
+                        return;
+                    const routed = await routeManagedFindings({
+                        workspace: assignment.canonicalWorkspace,
+                        change: changeName,
+                        definition,
+                        record: result.record,
+                        accountableOwner: assignment.leadSessionId,
+                        changeLead: { assignment, generation: assignment.generation, authoritative: true },
+                    }).catch(() => undefined);
+                    if (routed === undefined || !routed.ok)
+                        return;
+                    await executionService
+                        .updateChangeLeadDelivery(assignment.canonicalWorkspace, {
+                        change: changeName,
+                        generation: assignment.generation,
+                        leadSessionId: assignment.leadSessionId,
+                        obligations: [`findings:${routed.route.routeKey}`],
+                    })
+                        .catch(() => undefined);
+                })();
+            }
+            if (executionService.enabled &&
                 (result.record?.verdict === 'PASS' ||
                     result.record?.verdict === 'FINDINGS' ||
                     result.record?.verdict === 'ERROR')) {
@@ -12032,6 +12102,10 @@ export function apply(ctx, config = {}, observers) {
             input.step.review?.phase === 'integration' &&
             typeof input.context.name === 'string' &&
             CHANGE_NAME.test(input.context.name)) {
+            const managedRefusal = await managedExitReadinessRefusal(input.workspace, input.context.name);
+            if (managedRefusal !== undefined) {
+                return { kind: 'refused', reason: managedRefusal };
+            }
             const readiness = await integrationReadinessOf(input.workspace, input.context.name);
             if (!readiness.ready) {
                 return {
@@ -15293,7 +15367,6 @@ export function apply(ctx, config = {}, observers) {
                 workspaceStoreKey(workspace),
                 sessionId,
                 String(generation),
-                callId,
                 exec.name,
                 paths.join(','),
                 shell.escaped ? 'escaped' : '',
@@ -15304,7 +15377,6 @@ export function apply(ctx, config = {}, observers) {
                 rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows: the Change Lead write guard is being prepared; retry the call');
                 return Promise.resolve(managedMergeFailure('workflows: the Change Lead write guard is being prepared; retry the call'));
             }
-            changeLeadProofs.delete(proofKey);
             if (proof.status === 'unavailable') {
                 return Promise.resolve(managedMergeFailure(`workflows: the Change Lead assignment cannot be verified (${proof.reason}); nothing was written`));
             }
@@ -18426,6 +18498,13 @@ export function apply(ctx, config = {}, observers) {
                         for (const candidate of queue.batch.candidates)
                             workspaces.add(candidate.workspace);
                     }
+                    // Every active or starting review this Host can interrupt participates,
+                    // including handed-off worker worktrees of other changes.
+                    for (const [reviewWorkspace] of promptRunsByWorkspace) {
+                        workspaces.add(reviewWorkspace);
+                    }
+                    for (const run of reviewStarting.values())
+                        workspaces.add(run.workspaceKey);
                     const liveEntries = new Map();
                     for (const ws of workspaces) {
                         const { live } = await reviewFeedFacts(ws);
@@ -18743,6 +18822,11 @@ export function apply(ctx, config = {}, observers) {
                     // it gates automatic admission.
                     if (definition.id === 'integration-review' &&
                         reviewStep.review?.phase === 'integration') {
+                        const managedRefusal = await managedExitReadinessRefusal(workspace, selection.change);
+                        if (cancelled())
+                            throw stoppedStartError();
+                        if (managedRefusal !== undefined)
+                            throw new Error(managedRefusal);
                         const readiness = await integrationReadinessOf(workspace, selection.change);
                         if (cancelled())
                             throw stoppedStartError();
@@ -18756,6 +18840,37 @@ export function apply(ctx, config = {}, observers) {
                     };
                     if (cancelled())
                         throw stoppedStartError();
+                    if (typeof context.name === 'string' &&
+                        CHANGE_NAME.test(context.name) &&
+                        (reviewStep.review?.scope !== 'task' ||
+                            selection.task !== undefined ||
+                            selection.section !== undefined)) {
+                        const assignment = await activeChangeLeadAssignmentFor(workspace, context.name);
+                        if (assignment !== undefined) {
+                            const target = {
+                                definition,
+                                change: context.name,
+                                ...(reviewStep.review?.scope === 'task' && selection.section !== undefined
+                                    ? { section: selection.section }
+                                    : {}),
+                                ...(reviewStep.review?.scope === 'task' && selection.task !== undefined
+                                    ? { taskId: selection.task }
+                                    : {}),
+                            };
+                            const [managedStart] = await submitManagedReviewStarts({
+                                workspace: assignment.canonicalWorkspace,
+                                targets: [target],
+                                changeLead: { assignment, generation: assignment.generation, authoritative: true },
+                                live: [],
+                                settled: [],
+                                start: async () => ({ kind: 'started' }),
+                            });
+                            if (managedStart !== undefined &&
+                                (managedStart.status === 'refused' || managedStart.status === 'blocked')) {
+                                throw new Error(`managed review start refused: ${managedStart.reason ?? managedStart.status}`);
+                            }
+                        }
+                    }
                     if (admission?.requestOwnerOverride === true) {
                         if (reviewStep.review?.scope === 'task') {
                             if (selection.task === undefined && selection.section === undefined) {

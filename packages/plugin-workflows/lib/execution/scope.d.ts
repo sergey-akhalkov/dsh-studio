@@ -44,6 +44,8 @@ export interface ChangePlanFact {
     }[];
     readonly paths: readonly string[];
     readonly dependencies?: readonly ChangeDependency[];
+    /** Set when the declared prerequisite file exists but cannot be trusted. */
+    readonly dependenciesBlocked?: string;
 }
 /** Host-owned read of accepted plan facts; tests pass an in-memory copy. */
 export interface ScopeResolver {

@@ -1,26 +1,30 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile, } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { acquireFileLock } from '../admission-lock.js';
 import { writeAtomic } from '../approval-store.js';
 import { CHANGE_NAME } from '../command-parse.js';
 import { reviewIdentityOf } from '../definitions.js';
-import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewedDigestError, } from '../evidence.js';
+import { currentSpecDigest, declaresSkipSpecs, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewedDigestError, } from '../evidence.js';
 import { defaultGit, ignoredForDigest, isAncestor, repositoryRootStrict, resolveCommit, } from '../git.js';
+import { HostAuth } from '../host-auth.js';
+import { integrationConformanceStatus } from '../integration-conformance.js';
 import { archivedChangeReadiness, evaluateIntegrationReadiness } from '../integration-readiness.js';
 import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from '../lane-handoff.js';
 import { laneRootReservations, laneRootStoreRoot, linkedWorktreeRoot, releaseLaneRoot, reserveLaneRoot, } from '../lane-roots.js';
 import { laneFingerprint, PLAN_LANE_ID } from '../lanes.js';
 import { verifyArchiveTransition } from '../merge-authorization.js';
-import { reviewDigest, sectionReviewDigest, } from '../review.js';
+import { strictPortableApprovalError } from '../parity.js';
+import { reviewDigest, reviewPhase, sectionReviewDigest, } from '../review.js';
 import { classifyFailure } from '../review-queue.js';
 import { readUnitReviewRecord } from '../review-restart.js';
 import { reviewInputTree } from '../review-snapshot.js';
 import { liveReviewCovers, reviewStartCommand, settledReviewCovers, } from '../review-status.js';
+import { integrationConformanceLedgerDetail, readExpectedConformance } from '../spec-conformance.js';
 import { findTaskOf, numberedTasks, resolveTaskSection, reviewOwnedPaths, sectionRecordId, sectionSelector, taskLanes, taskSections, } from '../tasks.js';
 import { authorizeChangeLeadOperation, } from './contracts.js';
+import { executionCoordinationPaths } from './registry.js';
 /**
  * Managed review admission, findings routing, code-only corrections and the
  * sibling handoff/lead-tick boundary. The Workflows engine remains the authority
@@ -67,6 +71,81 @@ function foldPath(value) {
     }
     const unified = resolve(canonical).replaceAll('\\', '/').replace(/\/+$/u, '');
     return process.platform === 'win32' ? unified.toLowerCase() : unified;
+}
+/**
+ * Re-read the authenticated registry before any delegated mutation so a
+ * confirmed replacement generation immediately revokes the previous physical
+ * session's handoff, tick, assembly and review rights.
+ */
+async function liveChangeLeadBinding(workspace, binding) {
+    if (binding.authoritative === true)
+        return { ok: true, binding };
+    let paths;
+    try {
+        paths = await executionCoordinationPaths(workspace);
+    }
+    catch {
+        return { ok: true, binding };
+    }
+    let text;
+    try {
+        text = await readFile(join(paths.directory, 'workflows-state.json'), 'utf8');
+    }
+    catch (error) {
+        if (error.code === 'ENOENT')
+            return { ok: true, binding };
+        return {
+            ok: false,
+            code: 'store_unreadable',
+            reason: 'the authenticated execution registry is unreadable',
+        };
+    }
+    let raw;
+    try {
+        raw = JSON.parse(text);
+    }
+    catch {
+        return {
+            ok: false,
+            code: 'store_unreadable',
+            reason: 'the authenticated execution registry is not valid JSON',
+        };
+    }
+    if (!isRecord(raw) ||
+        raw.version !== 1 ||
+        !isRecord(raw.state) ||
+        typeof raw.signature !== 'string') {
+        return {
+            ok: false,
+            code: 'store_unreadable',
+            reason: 'the authenticated execution registry is malformed',
+        };
+    }
+    const auth = await HostAuth.load().catch(() => undefined);
+    if (auth === undefined ||
+        !auth.verify('workflows/execution-state/v1', raw.state, raw.signature)) {
+        return {
+            ok: false,
+            code: 'store_unreadable',
+            reason: 'the authenticated execution registry cannot be verified',
+        };
+    }
+    const state = raw.state;
+    const live = state.changeLeads?.[binding.assignment.change];
+    if (live === undefined) {
+        return {
+            ok: false,
+            code: 'inactive_assignment',
+            reason: `change "${binding.assignment.change}" has no current authenticated Change Lead assignment`,
+        };
+    }
+    return {
+        ok: true,
+        binding: {
+            assignment: live,
+            ...(binding.generation === undefined ? {} : { generation: binding.generation }),
+        },
+    };
 }
 function changeLeadRefusal(binding, request) {
     const decision = authorizeChangeLeadOperation(binding.assignment, {
@@ -304,6 +383,18 @@ function manualStartCovers(observation, resolved) {
  * the bounded retry budget remain owned by the existing review queue.
  */
 export async function submitManagedReviewStarts(input) {
+    if (input.changeLead !== undefined) {
+        const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead);
+        if (!liveBinding.ok) {
+            return input.targets.map((target) => ({
+                target,
+                status: 'refused',
+                ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
+                reason: `${liveBinding.code}: ${liveBinding.reason}`,
+            }));
+        }
+        input = { ...input, changeLead: liveBinding.binding };
+    }
     const live = input.live ?? [];
     const settled = input.settled ?? [];
     const manualStarts = input.manualStarts ?? [];
@@ -331,28 +422,74 @@ export async function submitManagedReviewStarts(input) {
         }
         const reviewSpec = target.definition.steps.find((entry) => entry.executor === 'review')?.review;
         const canonicalReviewWorkspace = input.changeLead?.assignment.canonicalWorkspace ?? input.workspace;
-        if (target.reviewWorkspace !== undefined &&
-            foldPath(target.reviewWorkspace) !== foldPath(canonicalReviewWorkspace)) {
-            let handoffVerified = false;
-            if (input.changeLead !== undefined &&
-                reviewSpec?.scope === 'task' &&
-                target.handoffIds !== undefined &&
-                target.handoffIds.length > 0 &&
-                input.changeLead.assignment.leadSessionId !== undefined) {
-                const resolvedHandoff = await resolveHandoffReviewUnit({
-                    workspace: input.workspace,
-                    handoffIds: target.handoffIds,
-                    leadSessionId: input.changeLead.assignment.leadSessionId,
-                    definition: target.definition,
-                    change: target.change,
-                    changeLead: input.changeLead,
-                    reviewWorkspace: target.reviewWorkspace,
+        let forcedUnit;
+        let markdown;
+        if (input.changeLead !== undefined &&
+            reviewSpec?.scope === 'task' &&
+            target.handoffIds !== undefined &&
+            target.handoffIds.length > 0) {
+            const assignment = input.changeLead.assignment;
+            if (assignment.leadSessionId === undefined) {
+                submissions.push({
+                    kind: 'done',
+                    result: {
+                        target,
+                        status: 'refused',
+                        handoffIds: target.handoffIds,
+                        reason: 'the Change Lead has no active physical session for this handoff review',
+                    },
                 });
-                handoffVerified =
-                    resolvedHandoff.ok &&
-                        foldPath(resolvedHandoff.unit.reviewWorkspace) === foldPath(target.reviewWorkspace);
+                continue;
             }
-            if (!handoffVerified) {
+            const resolvedHandoff = await resolveHandoffReviewUnit({
+                workspace: input.workspace,
+                handoffIds: target.handoffIds,
+                leadSessionId: assignment.leadSessionId,
+                definition: target.definition,
+                change: target.change,
+                changeLead: input.changeLead,
+                ...(target.reviewWorkspace === undefined
+                    ? {}
+                    : { reviewWorkspace: target.reviewWorkspace }),
+            });
+            if (!resolvedHandoff.ok) {
+                submissions.push({
+                    kind: 'done',
+                    result: {
+                        target,
+                        status: 'refused',
+                        handoffIds: target.handoffIds,
+                        reason: resolvedHandoff.reason,
+                    },
+                });
+                continue;
+            }
+            const unit = resolvedHandoff.unit;
+            const unitMarkdown = await readPlan(unit.reviewWorkspace, target.change);
+            const selectorResolved = resolveManagedTarget(input.workspace, target, unitMarkdown);
+            const matchesUnit = selectorResolved.ok &&
+                selectorResolved.value.unitKey === unit.unitKey &&
+                sameIdSet(selectorResolved.value.covered, unit.covered) &&
+                (target.unitKey === undefined || target.unitKey === unit.unitKey) &&
+                (target.covered === undefined || sameIdSet([...target.covered], [...unit.covered]));
+            if (!matchesUnit) {
+                submissions.push({
+                    kind: 'done',
+                    result: {
+                        target,
+                        status: 'refused',
+                        handoffIds: target.handoffIds,
+                        reason: 'the requested review selector, unitKey or covered task set does not match the verified handoff unit',
+                    },
+                });
+                continue;
+            }
+            forcedUnit = unit;
+            markdown = unitMarkdown;
+        }
+        else {
+            if (target.reviewWorkspace !== undefined &&
+                foldPath(target.reviewWorkspace) !== foldPath(canonicalReviewWorkspace)) {
                 submissions.push({
                     kind: 'done',
                     result: {
@@ -364,10 +501,9 @@ export async function submitManagedReviewStarts(input) {
                 });
                 continue;
             }
-        }
-        let markdown;
-        if (reviewSpec?.scope === 'task') {
-            markdown = await readPlan(target.reviewWorkspace ?? input.workspace, target.change);
+            if (reviewSpec?.scope === 'task') {
+                markdown = await readPlan(target.reviewWorkspace ?? input.workspace, target.change);
+            }
         }
         const resolved = resolveManagedTarget(input.workspace, target, markdown);
         if (!resolved.ok) {
@@ -447,21 +583,36 @@ export async function submitManagedReviewStarts(input) {
             });
             continue;
         }
-        const request = {
-            explicit: true,
-            action: 'start',
-            definitionId: target.definition.id,
-            change: target.change,
-            ...(value.selector?.section === undefined ? {} : { section: value.selector.section }),
-            ...(value.selector?.task === undefined ? {} : { task: value.selector.task }),
-            unitKey: value.unitKey,
-            command: value.command,
-            reviewWorkspace: value.reviewWorkspace,
-            ...(value.covered.length === 0 ? {} : { covered: value.covered }),
-            ...(target.digest === undefined ? {} : { digest: target.digest }),
-            ...(target.scopeDigest === undefined ? {} : { scopeDigest: target.scopeDigest }),
-            ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
-        };
+        const request = forcedUnit === undefined
+            ? {
+                explicit: true,
+                action: 'start',
+                definitionId: target.definition.id,
+                change: target.change,
+                ...(value.selector?.section === undefined ? {} : { section: value.selector.section }),
+                ...(value.selector?.task === undefined ? {} : { task: value.selector.task }),
+                unitKey: value.unitKey,
+                command: value.command,
+                reviewWorkspace: value.reviewWorkspace,
+                ...(value.covered.length === 0 ? {} : { covered: value.covered }),
+                ...(target.digest === undefined ? {} : { digest: target.digest }),
+                ...(target.scopeDigest === undefined ? {} : { scopeDigest: target.scopeDigest }),
+                ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
+            }
+            : {
+                explicit: true,
+                action: 'start',
+                definitionId: forcedUnit.definitionId,
+                change: forcedUnit.change,
+                section: forcedUnit.selector,
+                unitKey: forcedUnit.unitKey,
+                command: forcedUnit.command,
+                reviewWorkspace: forcedUnit.reviewWorkspace,
+                covered: forcedUnit.covered,
+                ...(target.digest === undefined ? {} : { digest: target.digest }),
+                ...(target.scopeDigest === undefined ? {} : { scopeDigest: target.scopeDigest }),
+                handoffIds: forcedUnit.handoffIds,
+            };
         // Attach the rejection handler when the request is created so one immediate
         // failure cannot become an unhandled rejection while later targets prepare.
         const promise = Promise.resolve()
@@ -749,19 +900,25 @@ async function dirtyWorktreePaths(cwd, runGit, signal) {
  * obligation or approval.
  */
 export async function routeManagedFindings(input) {
+    let effectiveInput = input;
     const { workspace, change, definition, record } = input;
     if (!CHANGE_NAME.test(change))
         return { ok: false, reason: 'the change name is invalid' };
-    if (input.changeLead !== undefined) {
-        const refusal = changeLeadRefusal(input.changeLead, {
+    if (effectiveInput.changeLead !== undefined) {
+        const live = await liveChangeLeadBinding(workspace, effectiveInput.changeLead);
+        if (!live.ok)
+            return { ok: false, reason: live.reason };
+        const binding = live.binding;
+        effectiveInput = { ...effectiveInput, changeLead: binding };
+        const refusal = changeLeadRefusal(binding, {
             change,
             workspace,
             operation: 'findings_repair',
         });
         if (refusal !== undefined)
             return { ok: false, reason: refusal.reason };
-        if (input.changeLead.assignment.leadSessionId !== undefined &&
-            input.accountableOwner !== input.changeLead.assignment.leadSessionId) {
+        if (binding.assignment.leadSessionId !== undefined &&
+            effectiveInput.accountableOwner !== binding.assignment.leadSessionId) {
             return {
                 ok: false,
                 reason: 'findings must route to the accountable Change Lead session',
@@ -777,8 +934,12 @@ export async function routeManagedFindings(input) {
     if (step === undefined || step.review === undefined) {
         return { ok: false, reason: `definition "${definition.id}" has no review step` };
     }
-    const taskReview = step.review.scope === 'task';
-    const wholeSpec = step.review.scope === 'whole' && record.phase === 'spec';
+    const definitionPhase = reviewPhase(step.review.scope, step.review.phase);
+    const taskReview = step.review.scope === 'task' && definitionPhase === 'task';
+    const wholeSpec = step.review.scope === 'whole' &&
+        definitionPhase === 'spec' &&
+        record.scope === 'whole' &&
+        record.phase === 'spec';
     if (!taskReview && !wholeSpec) {
         return {
             ok: false,
@@ -787,6 +948,15 @@ export async function routeManagedFindings(input) {
     }
     if (record.rule !== reviewIdentityOf(definition, step)) {
         return { ok: false, reason: 'the record rule does not match the review definition' };
+    }
+    if (record.phase !== definitionPhase) {
+        return {
+            ok: false,
+            reason: `the record phase "${record.phase}" does not match the review definition phase "${definitionPhase}"`,
+        };
+    }
+    if (taskReview && record.scope !== 'task') {
+        return { ok: false, reason: 'a task-review FINDINGS record must be task scoped' };
     }
     const unit = taskReview
         ? unitIdentityOfRecord(record)
@@ -816,24 +986,61 @@ export async function routeManagedFindings(input) {
     }
     let planWorkspace = workspace;
     if (taskReview) {
-        const candidateWorkspace = input.reviewWorkspace ??
-            (record.reviewedWorktree !== undefined && record.reviewedWorktree !== ''
-                ? record.reviewedWorktree
-                : undefined);
-        if (candidateWorkspace !== undefined && foldPath(candidateWorkspace) !== foldPath(workspace)) {
+        const recordWorkspace = typeof record.workspace === 'string' && record.workspace !== '' ? record.workspace : undefined;
+        const reviewedWorktree = typeof record.reviewedWorktree === 'string' && record.reviewedWorktree !== ''
+            ? record.reviewedWorktree
+            : undefined;
+        const canonicalOrOwn = recordWorkspace !== undefined && foldPath(recordWorkspace) === foldPath(workspace);
+        const isSnapshotUnder = (root, path) => {
+            if (path === undefined)
+                return false;
+            const foldedRoot = foldPath(root);
+            const folded = foldPath(path);
+            return folded === foldedRoot || folded.startsWith(`${foldedRoot}/.dsh/workflows/snapshots/`);
+        };
+        const noProvenance = recordWorkspace === undefined &&
+            reviewedWorktree === undefined &&
+            input.reviewWorkspace === undefined;
+        if (!noProvenance && (!canonicalOrOwn || input.reviewWorkspace !== undefined)) {
             const handoffs = await readSiblingHandoffs(workspace, change);
             if (!handoffs.ok)
                 return { ok: false, reason: handoffs.reason };
-            const verifiedHandoff = handoffs.handoffs.find((entry) => entry.change === change &&
-                entry.status === 'active' &&
-                foldPath(entry.worktree) === foldPath(candidateWorkspace));
-            if (verifiedHandoff === undefined) {
+            const activeHandoffs = handoffs.handoffs.filter((entry) => entry.change === change && entry.status === 'active');
+            const verifiedHandoff = (input.reviewWorkspace === undefined
+                ? undefined
+                : activeHandoffs.find((entry) => foldPath(entry.worktree) === foldPath(input.reviewWorkspace ?? ''))) ??
+                (reviewedWorktree === undefined
+                    ? undefined
+                    : activeHandoffs.find((entry) => foldPath(entry.worktree) === foldPath(reviewedWorktree) ||
+                        (recordWorkspace !== undefined &&
+                            foldPath(recordWorkspace) === foldPath(entry.worktree) &&
+                            isSnapshotUnder(entry.worktree, reviewedWorktree)))) ??
+                (recordWorkspace !== undefined && !canonicalOrOwn
+                    ? activeHandoffs.find((entry) => foldPath(entry.worktree) === foldPath(recordWorkspace))
+                    : undefined) ??
+                (reviewedWorktree === undefined
+                    ? activeHandoffs.find((entry) => foldPath(entry.worktree) === foldPath(workspace))
+                    : undefined);
+            if (verifiedHandoff !== undefined) {
+                planWorkspace = verifiedHandoff.worktree;
+            }
+            else if (canonicalOrOwn &&
+                (input.reviewWorkspace === undefined ||
+                    (reviewedWorktree !== undefined && isSnapshotUnder(workspace, reviewedWorktree)))) {
+                planWorkspace = workspace;
+            }
+            else if (recordWorkspace !== undefined &&
+                foldPath(recordWorkspace) === foldPath(workspace) &&
+                reviewedWorktree !== undefined &&
+                isSnapshotUnder(workspace, reviewedWorktree)) {
+                planWorkspace = workspace;
+            }
+            else {
                 return {
                     ok: false,
                     reason: 'the task-review findings worktree is not a verified handoff for this change',
                 };
             }
-            planWorkspace = verifiedHandoff.worktree;
         }
     }
     const markdown = await readPlan(planWorkspace, change);
@@ -896,8 +1103,20 @@ export async function routeManagedFindings(input) {
         if (!read.ok)
             return { ok: false, reason: read.reason };
         const existing = read.state.routes[routeKey];
-        if (existing !== undefined)
-            return { ok: true, route: existing };
+        if (existing !== undefined) {
+            if (existing.accountableOwner === input.accountableOwner) {
+                return { ok: true, route: existing };
+            }
+            const rebound = {
+                ...existing,
+                accountableOwner: input.accountableOwner,
+            };
+            await writeCorrectionState(workspace, {
+                ...read.state,
+                routes: { ...read.state.routes, [routeKey]: rebound },
+            });
+            return { ok: true, route: rebound };
+        }
         const route = {
             routeKey,
             change,
@@ -1494,8 +1713,8 @@ export async function recordChildLaneDispatch(workspace, change, parentPlanKey, 
     if (key === undefined) {
         return { ok: false, reason: 'the child handoff key is not valid for the lane handoff store' };
     }
-    await recordLaneDispatch(workspace, change, key);
-    return { ok: true, key };
+    const written = await recordLaneDispatch(workspace, change, key);
+    return written.ok ? { ok: true, key } : { ok: false, key, reason: written.reason };
 }
 /** Persist one execution child's delivered head under its stable key. */
 export async function recordChildLaneDelivery(workspace, change, parentPlanKey, child, head) {
@@ -1506,8 +1725,8 @@ export async function recordChildLaneDelivery(workspace, change, parentPlanKey, 
     if (!TREE_OR_COMMIT.test(head)) {
         return { ok: false, key, reason: 'the delivered head is not a commit id' };
     }
-    await recordLaneDelivery(workspace, change, key, head);
-    return { ok: true, key };
+    const written = await recordLaneDelivery(workspace, change, key, head);
+    return written.ok ? { ok: true, key } : { ok: false, key, reason: written.reason };
 }
 async function handoffStorePath(workspace) {
     const storeRoot = await laneRootStoreRoot(workspace);
@@ -1549,10 +1768,10 @@ async function writeHandoffStore(workspace, store) {
 }
 async function recordSiblingAssembly(workspace, change, head, now) {
     try {
-        await withHandoffStoreLock(workspace, async () => {
+        return await withHandoffStoreLock(workspace, async () => {
             const read = await readHandoffStore(workspace);
             if (!read.ok)
-                return;
+                return { ok: false, reason: read.reason };
             await writeHandoffStore(workspace, {
                 ...read.store,
                 assembled: {
@@ -1560,10 +1779,14 @@ async function recordSiblingAssembly(workspace, change, head, now) {
                     [change]: { head, updatedAt: now },
                 },
             });
+            return { ok: true };
         });
     }
-    catch {
-        // A missing shared store cannot record an assembly; exit readiness stays fail-closed.
+    catch (error) {
+        return {
+            ok: false,
+            reason: error instanceof Error ? error.message : 'the sibling handoff store is unavailable',
+        };
     }
 }
 async function readSiblingAssembly(workspace, change) {
@@ -1644,6 +1867,13 @@ async function verifiedAdministrativeDescendant(input) {
  */
 async function adoptHandoffRecord(input) {
     const { record, changeLead } = input;
+    if (record.status !== 'active') {
+        return {
+            ok: false,
+            code: 'handoff_released',
+            reason: 'the sibling handoff has been released',
+        };
+    }
     const assignment = changeLead?.assignment;
     if (changeLead !== undefined && record.change !== changeLead.assignment.change) {
         return {
@@ -1807,6 +2037,12 @@ function sectionForPlanKey(markdown, planKey) {
  */
 export async function beginSiblingHandoff(input) {
     const { workspace, report } = input;
+    if (input.changeLead !== undefined) {
+        const liveBinding = await liveChangeLeadBinding(workspace, input.changeLead);
+        if (!liveBinding.ok)
+            return { ok: false, code: liveBinding.code, reason: liveBinding.reason };
+        input = { ...input, changeLead: liveBinding.binding };
+    }
     const runGit = input.runGit ?? defaultGit;
     const signal = input.signal;
     if (input.changeLead !== undefined) {
@@ -2068,6 +2304,13 @@ export async function beginSiblingHandoff(input) {
             };
         }
     }
+    if (report.checks.some((check) => check.observedByHost !== true)) {
+        return {
+            ok: false,
+            code: 'checks_unverified',
+            reason: 'the handoff verification checks are executor claims without a Host observation at the handed-off revision',
+        };
+    }
     if (!Array.isArray(report.completedTaskIds) || report.completedTaskIds.length === 0) {
         return { ok: false, code: 'no_completed_tasks', reason: 'the handoff names no completed tasks' };
     }
@@ -2174,6 +2417,7 @@ export async function beginSiblingHandoff(input) {
                     passed: check.passed,
                     ...(check.result === undefined ? {} : { result: check.result }),
                     revision: implementation,
+                    observedByHost: true,
                 })),
                 status: 'active',
                 createdAt: now,
@@ -2205,6 +2449,12 @@ export async function beginSiblingHandoff(input) {
  * may tick, and only the handoff's completed tasks.
  */
 export async function applyLeadTick(input) {
+    if (input.changeLead !== undefined) {
+        const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead);
+        if (!liveBinding.ok)
+            return { ok: false, code: liveBinding.code, reason: liveBinding.reason };
+        input = { ...input, changeLead: liveBinding.binding };
+    }
     const runGit = input.runGit ?? defaultGit;
     const signal = input.signal;
     if (input.changeLead !== undefined) {
@@ -2238,6 +2488,13 @@ export async function applyLeadTick(input) {
                     reason: `handoff "${input.handoffId}" is not recorded`,
                 };
             }
+            if (record.status !== 'active') {
+                return {
+                    ok: false,
+                    code: 'handoff_released',
+                    reason: 'the sibling handoff has been released',
+                };
+            }
             const adopted = await adoptHandoffRecord({
                 workspace: input.workspace,
                 record,
@@ -2256,13 +2513,6 @@ export async function applyLeadTick(input) {
                     ...latest.store,
                     handoffs: { ...latest.store.handoffs, [record.handoffId]: record },
                 });
-            }
-            if (record.status !== 'active') {
-                return {
-                    ok: false,
-                    code: 'handoff_released',
-                    reason: 'the sibling handoff has been released',
-                };
             }
             const conflict = liveOwnerConflict(input.liveOwners ?? [], record);
             if (conflict !== undefined)
@@ -2354,6 +2604,7 @@ export async function applyLeadTick(input) {
                 };
             }
             if (record.checks.some((check) => check.passed !== true ||
+                check.observedByHost !== true ||
                 typeof check.command !== 'string' ||
                 check.command.trim() === '' ||
                 check.revision !== record.implementationRevision)) {
@@ -2484,6 +2735,12 @@ export async function applyLeadTick(input) {
 }
 export async function releaseSiblingHandoff(input) {
     if (input.changeLead !== undefined) {
+        const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead);
+        if (!liveBinding.ok)
+            return { ok: false, code: liveBinding.code, reason: liveBinding.reason };
+        input = { ...input, changeLead: liveBinding.binding };
+    }
+    if (input.changeLead !== undefined) {
         const refusal = changeLeadRefusal(input.changeLead, {
             change: input.changeLead.assignment.change,
             workspace: input.workspace,
@@ -2500,6 +2757,13 @@ export async function releaseSiblingHandoff(input) {
             let record = read.store.handoffs[input.handoffId];
             if (record === undefined)
                 return { ok: false, code: 'handoff_missing', reason: 'the handoff is not recorded' };
+            if (record.status === 'released' && record.leadSessionId !== input.leadSessionId) {
+                return {
+                    ok: false,
+                    code: 'not_lead',
+                    reason: 'only the accepting lead may use this handoff',
+                };
+            }
             const adopted = await adoptHandoffRecord({
                 workspace: input.workspace,
                 record,
@@ -2549,6 +2813,12 @@ export async function releaseSiblingHandoff(input) {
  * and one current section unit.
  */
 export async function resolveHandoffReviewUnit(input) {
+    if (input.changeLead !== undefined) {
+        const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead);
+        if (!liveBinding.ok)
+            return { ok: false, code: liveBinding.code, reason: liveBinding.reason };
+        input = { ...input, changeLead: liveBinding.binding };
+    }
     const runGit = input.runGit ?? defaultGit;
     const signal = input.signal;
     if (input.changeLead !== undefined) {
@@ -2976,6 +3246,10 @@ export async function resolveHandoffReviewUnit(input) {
 }
 /** Accept a verified worker handoff for the accountable physical lead session. */
 export async function acceptChangeLeadHandoff(input) {
+    const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead);
+    if (!liveBinding.ok)
+        return { ok: false, code: liveBinding.code, reason: liveBinding.reason };
+    input = { ...input, changeLead: liveBinding.binding };
     const leadSessionId = input.changeLead.assignment.leadSessionId;
     if (leadSessionId === undefined) {
         return {
@@ -2992,6 +3266,10 @@ export async function acceptChangeLeadHandoff(input) {
 }
 /** Apply lead-exclusive task ticks through the accountable Change Lead binding. */
 export async function applyChangeLeadTick(input) {
+    const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead);
+    if (!liveBinding.ok)
+        return { ok: false, code: liveBinding.code, reason: liveBinding.reason };
+    input = { ...input, changeLead: liveBinding.binding };
     const leadSessionId = input.changeLead.assignment.leadSessionId;
     if (leadSessionId === undefined) {
         return {
@@ -3012,6 +3290,12 @@ export async function applyChangeLeadTick(input) {
  * lane heads are recorded for the existing readiness evaluator.
  */
 export async function assembleChangeLeadLanes(input) {
+    {
+        const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead);
+        if (!liveBinding.ok)
+            return { ok: false, code: liveBinding.code, reason: liveBinding.reason };
+        input = { ...input, changeLead: liveBinding.binding };
+    }
     const runGit = input.runGit ?? defaultGit;
     const signal = input.signal;
     const refusal = changeLeadRefusal(input.changeLead, {
@@ -3025,6 +3309,7 @@ export async function assembleChangeLeadLanes(input) {
     const read = await readSiblingHandoffs(input.workspace, input.change);
     if (!read.ok)
         return { ok: false, code: 'store_unreadable', reason: read.reason };
+    const handoffRecords = read.handoffs;
     const delivered = await readLaneHandoff(input.workspace, input.change);
     const assignmentByLane = new Map();
     if (delivered.ok) {
@@ -3082,6 +3367,64 @@ export async function assembleChangeLeadLanes(input) {
             if (paths.length === 0 ||
                 paths.some((path) => !(path.startsWith(prefix) && path.endsWith('.json')))) {
                 return undefined;
+            }
+            for (const path of paths) {
+                const taskId = path.slice(prefix.length, -'.json'.length);
+                let content;
+                try {
+                    content = await input.runGit(['show', `${commit}:${path}`], input.workspace, input.signal);
+                }
+                catch {
+                    return undefined;
+                }
+                let approval;
+                try {
+                    approval = JSON.parse(content.toString('utf8'));
+                }
+                catch {
+                    return undefined;
+                }
+                if (!isRecord(approval) ||
+                    strictPortableApprovalError(approval) !== undefined ||
+                    approval.change !== input.change ||
+                    approval.scope !== 'task' ||
+                    approval.taskId !== taskId ||
+                    approval.verdict !== 'PASS') {
+                    return undefined;
+                }
+                const recordRoots = [
+                    input.workspace,
+                    ...handoffRecords
+                        .filter((entry) => entry.change === input.change)
+                        .map((entry) => entry.worktree),
+                ];
+                let authoritative = false;
+                for (const root of recordRoots) {
+                    for (const rule of [...new Set([String(approval.rule), 'task-review'])]) {
+                        try {
+                            const local = JSON.parse(await readFile(join(root, '.dsh', 'workflows', 'records', rule, input.change, 'tasks', `${taskId}.json`), 'utf8'));
+                            if (isRecord(local) &&
+                                local.verdict === 'PASS' &&
+                                local.rule === approval.rule &&
+                                local.change === approval.change &&
+                                local.scope === 'task' &&
+                                local.taskId === approval.taskId &&
+                                local.digest === approval.digest &&
+                                (approval.worktreeDigest === undefined ||
+                                    local.worktreeDigest === approval.worktreeDigest)) {
+                                authoritative = true;
+                                break;
+                            }
+                        }
+                        catch {
+                            // A missing or unreadable local record cannot authorize the commitment.
+                        }
+                    }
+                    if (authoritative)
+                        break;
+                }
+                if (!authoritative)
+                    return undefined;
             }
         }
         return input.to;
@@ -3167,7 +3510,8 @@ export async function assembleChangeLeadLanes(input) {
         };
     }
     const included = [];
-    for (const handoff of read.handoffs
+    let mergedAny = false;
+    for (const handoff of handoffRecords
         .filter((entry) => entry.status === 'active')
         .sort((left, right) => left.createdAt - right.createdAt || left.handoffId.localeCompare(right.handoffId))) {
         if (handoff.leadAssignmentId !== undefined &&
@@ -3243,6 +3587,7 @@ export async function assembleChangeLeadLanes(input) {
         }
         try {
             await runGit(['merge', '--no-ff', '--no-edit', revision], input.workspace, signal);
+            mergedAny = true;
         }
         catch {
             const pendingAfter = await readMergeHead();
@@ -3267,7 +3612,15 @@ export async function assembleChangeLeadLanes(input) {
             };
         }
         included.push({ handoffId: handoff.handoffId, laneKey: handoff.laneKey, revision });
-        await recordLaneDelivery(input.workspace, input.change, handoff.laneKey, handoff.implementationRevision, assignmentByLane.get(handoff.laneKey));
+        const written = await recordLaneDelivery(input.workspace, input.change, handoff.laneKey, handoff.implementationRevision, handoff.childId ?? handoff.owner);
+        if (!written.ok) {
+            return {
+                ok: false,
+                code: 'store_unreadable',
+                reason: written.reason,
+                handoffId: handoff.handoffId,
+            };
+        }
     }
     const head = await resolveCommit(input.workspace, 'HEAD', runGit, signal);
     if (head === undefined) {
@@ -3277,7 +3630,42 @@ export async function assembleChangeLeadLanes(input) {
             reason: 'the assembled head cannot be resolved',
         };
     }
-    await recordSiblingAssembly(input.workspace, input.change, head, Date.now());
+    const previousAssembly = await readSiblingAssembly(input.workspace, input.change);
+    if (previousAssembly !== undefined && !mergedAny && head !== previousAssembly) {
+        const administrative = await verifiedAdministrativeDescendant({
+            workspace: input.workspace,
+            change: input.change,
+            from: previousAssembly,
+            to: head,
+            runGit,
+            ...(signal === undefined ? {} : { signal }),
+        });
+        if (!administrative) {
+            return {
+                ok: false,
+                code: 'REVISION_CHANGED',
+                reason: 'the canonical change branch moved past its recorded assembled candidate without a verified administrative transition',
+            };
+        }
+    }
+    for (const entry of included) {
+        const handoff = handoffRecords.find((candidate) => candidate.handoffId === entry.handoffId);
+        if (handoff === undefined)
+            continue;
+        const content = await verifyHandoffContentPreserved(input.workspace, handoff, head, runGit, signal);
+        if (!content.ok) {
+            return {
+                ok: false,
+                code: 'REVISION_CHANGED',
+                reason: content.reason,
+                handoffId: entry.handoffId,
+            };
+        }
+    }
+    const recorded = await recordSiblingAssembly(input.workspace, input.change, head, Date.now());
+    if (!recorded.ok) {
+        return { ok: false, code: 'store_unreadable', reason: recorded.reason };
+    }
     return { ok: true, head, included };
 }
 /**
@@ -3286,6 +3674,12 @@ export async function assembleChangeLeadLanes(input) {
  * lead tick and an ancestry path into the assembled canonical branch.
  */
 export async function verifyChangeLeadExitReadiness(input) {
+    {
+        const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead);
+        if (!liveBinding.ok)
+            return { ok: false, code: liveBinding.code, reason: liveBinding.reason };
+        input = { ...input, changeLead: liveBinding.binding };
+    }
     const runGit = input.runGit ?? defaultGit;
     const signal = input.signal;
     const refusal = changeLeadRefusal(input.changeLead, {
@@ -3356,6 +3750,31 @@ export async function verifyChangeLeadExitReadiness(input) {
                 reason: `handoff "${handoff.handoffId}" verified implementation or tick revision is not included in the assembled change branch`,
             };
         }
+        const registeredDelivery = delivered.deliveries.find((entry) => entry.lane === handoff.laneKey);
+        if (registeredDelivery === undefined || registeredDelivery.head === undefined) {
+            return {
+                ok: false,
+                code: 'MISSING_LANE_HEAD',
+                reason: `lane "${handoff.laneKey}" has a registered dispatch without a delivered head`,
+            };
+        }
+        if (registeredDelivery.head !== handoff.implementationRevision) {
+            return {
+                ok: false,
+                code: 'REVISION_CHANGED',
+                reason: `lane "${handoff.laneKey}" delivered executor revision differs from the accepted implementation revision`,
+            };
+        }
+        if (handoff.childId !== undefined &&
+            registeredDelivery.assignment !== undefined &&
+            registeredDelivery.assignment !== handoff.childId &&
+            registeredDelivery.assignment !== handoff.owner) {
+            return {
+                ok: false,
+                code: 'REVISION_CHANGED',
+                reason: `lane "${handoff.laneKey}" is owned by a different executor assignment than the accepted handoff`,
+            };
+        }
         const recorded = laneHeads.get(handoff.laneKey);
         if (recorded !== undefined && recorded !== handoff.implementationRevision) {
             return {
@@ -3380,55 +3799,17 @@ export async function verifyChangeLeadExitReadiness(input) {
         }
         lanes.push({ lane, ...(laneHead === undefined ? {} : { head: laneHead }) });
     }
-    let readiness;
     const evaluationHead = currentHead;
-    if (assembled === undefined) {
-        readiness = await evaluateIntegrationReadiness({
-            workspace: input.workspace,
-            change: input.change,
-            branch: evaluationHead,
-            lanes,
-            ...(input.live === undefined ? {} : { live: input.live }),
-            ...(input.settled === undefined ? {} : { settled: input.settled }),
-            runGit,
-            ...(signal === undefined ? {} : { signal }),
-        });
-    }
-    else {
-        const temporary = await mkdtemp(join(tmpdir(), 'dsh-change-exit-'));
-        let added = false;
-        try {
-            await runGit(['worktree', 'add', '--detach', temporary, evaluationHead], input.workspace, signal);
-            added = true;
-            await cp(join(input.workspace, '.dsh'), join(temporary, '.dsh'), {
-                recursive: true,
-                force: true,
-            }).catch(() => undefined);
-            readiness = await evaluateIntegrationReadiness({
-                workspace: temporary,
-                change: input.change,
-                branch: evaluationHead,
-                lanes,
-                ...(input.live === undefined ? {} : { live: input.live }),
-                ...(input.settled === undefined ? {} : { settled: input.settled }),
-                runGit,
-                ...(signal === undefined ? {} : { signal }),
-            });
-        }
-        catch (error) {
-            return {
-                ok: false,
-                code: 'UNVERIFIABLE',
-                reason: `the assembled candidate checkout could not be evaluated: ${error instanceof Error ? error.message : String(error)}`,
-            };
-        }
-        finally {
-            if (added) {
-                await runGit(['worktree', 'remove', '--force', temporary], input.workspace, new AbortController().signal).catch(() => undefined);
-            }
-            await rm(temporary, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }).catch(() => undefined);
-        }
-    }
+    const readiness = await evaluateIntegrationReadiness({
+        workspace: input.workspace,
+        change: input.change,
+        branch: evaluationHead,
+        lanes,
+        ...(input.live === undefined ? {} : { live: input.live }),
+        ...(input.settled === undefined ? {} : { settled: input.settled }),
+        runGit,
+        ...(signal === undefined ? {} : { signal }),
+    });
     if (!readiness.ready) {
         const code = /is (?:live|starting|waiting)\b/u.test(readiness.detail)
             ? 'LIVE_REVIEW'
@@ -3453,6 +3834,12 @@ export async function verifyChangeLeadExitReadiness(input) {
  * workspace-local integration PASS evidence.
  */
 export async function verifyArchivedChangeLeadCandidate(input) {
+    {
+        const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead);
+        if (!liveBinding.ok)
+            return { ok: false, code: liveBinding.code, reason: liveBinding.reason };
+        input = { ...input, changeLead: liveBinding.binding };
+    }
     const runGit = input.runGit ?? defaultGit;
     const signal = input.signal;
     const refusal = changeLeadRefusal(input.changeLead, {
@@ -3496,11 +3883,21 @@ export async function verifyArchivedChangeLeadCandidate(input) {
     if (!isRecord(parsed) ||
         parsed.change !== input.change ||
         parsed.rule !== 'integration-review' ||
+        parsed.phase !== 'integration' ||
+        parsed.scope !== 'whole' ||
         parsed.verdict !== 'PASS') {
         return {
             ok: false,
             code: 'MISSING_INTEGRATION_PASS',
-            reason: 'the canonical workspace does not hold a current integration-review PASS',
+            reason: 'the canonical workspace does not hold a current whole-scope integration-review PASS in the integration phase',
+        };
+    }
+    if (Array.isArray(parsed.findings) &&
+        parsed.findings.some((finding) => isRecord(finding) && finding.severity === 'P0')) {
+        return {
+            ok: false,
+            code: 'MISSING_INTEGRATION_PASS',
+            reason: 'an integration-review PASS cannot carry an unresolved P0 finding',
         };
     }
     if (typeof parsed.reviewedHead !== 'string' || parsed.reviewedHead !== input.reviewedHead) {
@@ -3524,6 +3921,41 @@ export async function verifyArchivedChangeLeadCandidate(input) {
             code: 'STALE_INTEGRATION_PASS',
             reason: `the current integration-review PASS is stale or invalid: ${digestError}`,
         };
+    }
+    const activePlan = await readPlan(input.workspace, input.change);
+    if (activePlan !== undefined) {
+        const conformance = await integrationConformanceStatus({
+            workspace: input.workspace,
+            change: input.change,
+            runGit,
+        });
+        if (!conformance.ok) {
+            return {
+                ok: false,
+                code: 'ARCHIVE_BOUNDARY_UNVERIFIED',
+                reason: `the integration-review PASS does not satisfy the archive boundary: ${conformance.detail}`,
+            };
+        }
+    }
+    else {
+        const archivedDir = join(input.workspace, ...transition.archivedPath.replaceAll('\\', '/').split('/'));
+        const skipSpecs = await declaresSkipSpecs(archivedDir).catch(() => false);
+        const derived = await readExpectedConformance(archivedDir, { skipSpecs });
+        if (!derived.ok) {
+            return {
+                ok: false,
+                code: 'ARCHIVE_BOUNDARY_UNVERIFIED',
+                reason: `the archived delta specs' conformance IDs cannot be derived: ${derived.error}`,
+            };
+        }
+        const ledgerError = integrationConformanceLedgerDetail(parsed, derived.expected);
+        if (ledgerError !== undefined) {
+            return {
+                ok: false,
+                code: 'ARCHIVE_BOUNDARY_UNVERIFIED',
+                reason: `the integration-review PASS does not satisfy the archive boundary: ${ledgerError}`,
+            };
+        }
     }
     const prereq = await archivedChangeReadiness({
         workspace: input.workspace,

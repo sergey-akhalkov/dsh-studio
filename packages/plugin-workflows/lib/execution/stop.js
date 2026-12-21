@@ -136,10 +136,8 @@ export function applyDurableStop(state, executionId, at, reason) {
     const suspendedLeads = {};
     let suspendedAny = false;
     for (const [change, assignment] of Object.entries(state.changeLeads ?? {})) {
-        if (assignment.rootExecutionId !== executionId &&
-            assignment.rootSessionId !== execution.rootSessionId) {
+        if (assignment.rootExecutionId !== executionId)
             continue;
-        }
         if (assignment.state !== 'active' && assignment.state !== 'parked')
             continue;
         const copy = {

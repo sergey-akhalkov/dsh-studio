@@ -167,10 +167,24 @@ function resolveChangesFacts(facts) {
                 ? dependency.prerequisite.trim()
                 : `${dependency.kind} input`;
             changeDependencies.push({
-                ...dependency,
                 id,
                 change,
+                predecessor: dependency.predecessor,
+                kind: dependency.kind,
                 prerequisite,
+                ...(typeof dependency.requiredRevision === 'string'
+                    ? { requiredRevision: dependency.requiredRevision }
+                    : {}),
+            });
+        }
+        if (fact.dependenciesBlocked !== undefined) {
+            changeDependencies.length = 0;
+            changeDependencies.push({
+                id: `${change}:unreadable-dependencies`,
+                change,
+                predecessor: 'unreadable-dependencies',
+                kind: 'contract',
+                prerequisite: fact.dependenciesBlocked,
             });
         }
         changeDependencies.sort((left, right) => left.id.localeCompare(right.id));
@@ -183,7 +197,12 @@ function resolveChangesFacts(facts) {
             paths,
         });
         allowedPaths[change] = paths;
-        digestChanges.push({ change, tasks, paths, dependencies: changeDependencies });
+        digestChanges.push({
+            change,
+            tasks,
+            paths,
+            ...(changeDependencies.length === 0 ? {} : { dependencies: changeDependencies }),
+        });
     }
     return {
         scopeKind: 'changes',
@@ -767,8 +786,43 @@ export class InMemoryExecutionService {
         const registeredDependencies = {
             ...(this.registry.changeDependencies ?? {}),
         };
+        const scopeChanges = new Set(inventory.units
+            .map((unit) => unit.change)
+            .filter((change) => change !== undefined));
+        // A consumer that is no longer declared no longer holds its old
+        // prerequisites; unchanged declared inputs keep their confirmed applied state.
+        for (const [key, existing] of Object.entries(registeredDependencies)) {
+            if (!scopeChanges.has(existing.change))
+                continue;
+            const stillDeclared = inventory.dependencies.some((dependency) => dependency.change === existing.change &&
+                dependency.predecessor === existing.predecessor &&
+                dependency.kind === existing.kind);
+            if (!stillDeclared)
+                delete registeredDependencies[key];
+        }
         for (const dependency of inventory.dependencies) {
-            registeredDependencies[dependency.id] = dependency;
+            const priorEntry = Object.entries(registeredDependencies).find(([, existing]) => existing.change === dependency.change &&
+                existing.predecessor === dependency.predecessor &&
+                existing.kind === dependency.kind);
+            const merged = priorEntry !== undefined && priorEntry[1].appliedRevision !== undefined
+                ? {
+                    ...dependency,
+                    requiredRevision: priorEntry[1].requiredRevision ?? dependency.requiredRevision,
+                    appliedRevision: priorEntry[1].appliedRevision,
+                }
+                : dependency;
+            if (priorEntry !== undefined) {
+                const [priorKey, priorDependency] = priorEntry;
+                if (priorKey !== merged.id && priorDependency.id !== dependency.id) {
+                    delete registeredDependencies[priorKey];
+                }
+            }
+            let key = merged.id;
+            const colliding = registeredDependencies[key];
+            if (colliding !== undefined && colliding.change !== merged.change) {
+                key = `${merged.change}:${merged.id}`;
+            }
+            registeredDependencies[key] = merged;
         }
         const nextRegistry = {
             ...this.registry,

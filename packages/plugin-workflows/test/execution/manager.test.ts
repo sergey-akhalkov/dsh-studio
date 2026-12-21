@@ -1990,6 +1990,13 @@ describe('Change Lead ownership lifecycle', () => {
     return { container, repo, base }
   }
 
+  async function leadWorkspace(
+    manager: ReturnType<typeof createContinuousExecutionManager>,
+    repo: string,
+    change: string,
+  ): Promise<string> {
+    return (await manager.getChangeLead(repo, change))?.canonicalWorkspace ?? repo
+  }
   const leadResolver: ScopeResolver = {
     activeChanges: () => ['alpha', 'beta', 'gamma'],
     readChange: (_workspace, change) => ({
@@ -2240,7 +2247,7 @@ describe('Change Lead ownership lifecycle', () => {
       expect(assigned.ok).toBe(true)
     }
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -2249,7 +2256,7 @@ describe('Change Lead ownership lifecycle', () => {
       }),
     ).toMatchObject({ ok: true })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'beta'), {
         change: 'beta',
         generation: 1,
         leadSessionId: 'lead-beta',
@@ -2263,7 +2270,7 @@ describe('Change Lead ownership lifecycle', () => {
       }),
     ).toMatchObject({ ok: true })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'gamma'), {
         change: 'gamma',
         generation: 1,
         leadSessionId: 'lead-gamma',
@@ -2277,7 +2284,7 @@ describe('Change Lead ownership lifecycle', () => {
       }),
     ).toMatchObject({ ok: true })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'gamma'), {
         change: 'gamma',
         generation: 1,
         leadSessionId: 'lead-gamma',
@@ -2382,13 +2389,16 @@ describe('Change Lead ownership lifecycle', () => {
       'utf8',
     )
 
-    const moved = await manager.updateChangeLeadDelivery(repo, {
-      change: 'alpha',
-      generation: 1,
-      leadSessionId: 'lead-alpha',
-      implementationRevision: 'impl-v2',
-      now: 23_000,
-    })
+    const moved = await manager.updateChangeLeadDelivery(
+      await leadWorkspace(manager, repo, 'alpha'),
+      {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        implementationRevision: 'impl-v2',
+        now: 23_000,
+      },
+    )
     expect(moved).toMatchObject({ ok: true })
     const beta = await manager.getChangeLead(repo, 'beta')
     const gamma = await manager.getChangeLead(repo, 'gamma')
@@ -2412,34 +2422,40 @@ describe('Change Lead ownership lifecycle', () => {
       },
     })
 
-    const stale = await manager.updateChangeLeadDelivery(repo, {
-      change: 'beta',
-      generation: 1,
-      leadSessionId: 'lead-beta',
-      milestone: 'prepared_for_verification',
-      verificationBatchId: 'batch-3',
-      verificationRevision: 'impl-v2',
-      verificationInputDigest: 'digest-3',
-      now: 23_500,
-    })
+    const stale = await manager.updateChangeLeadDelivery(
+      await leadWorkspace(manager, repo, 'beta'),
+      {
+        change: 'beta',
+        generation: 1,
+        leadSessionId: 'lead-beta',
+        milestone: 'prepared_for_verification',
+        verificationBatchId: 'batch-3',
+        verificationRevision: 'impl-v2',
+        verificationInputDigest: 'digest-3',
+        now: 23_500,
+      },
+    )
     expect(stale).toMatchObject({ ok: false, code: 'RECONCILIATION_REQUIRED' })
     expect(
       (await manager.getChangeLead(repo, 'beta'))?.delivery.verificationBatchId,
     ).toBeUndefined()
 
-    const refreshed = await manager.updateChangeLeadDelivery(repo, {
-      change: 'beta',
-      generation: 1,
-      leadSessionId: 'lead-beta',
-      milestone: 'prepared_for_verification',
-      verificationBatchId: 'batch-3',
-      verificationRevision: 'impl-v2',
-      verificationInputDigest: 'digest-3',
-      obligations: [],
-      outstanding: [],
-      completedOperations: ['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2'],
-      now: 24_000,
-    })
+    const refreshed = await manager.updateChangeLeadDelivery(
+      await leadWorkspace(manager, repo, 'beta'),
+      {
+        change: 'beta',
+        generation: 1,
+        leadSessionId: 'lead-beta',
+        milestone: 'prepared_for_verification',
+        verificationBatchId: 'batch-3',
+        verificationRevision: 'impl-v2',
+        verificationInputDigest: 'digest-3',
+        obligations: [],
+        outstanding: [],
+        completedOperations: ['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2'],
+        now: 24_000,
+      },
+    )
     expect(refreshed).toMatchObject({ ok: true })
     const confirmed = await manager.getChangeLead(repo, 'beta')
     expect(confirmed).toMatchObject({
@@ -2457,7 +2473,7 @@ describe('Change Lead ownership lifecycle', () => {
       appliedRevision: 'impl-v2',
     })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -2465,24 +2481,27 @@ describe('Change Lead ownership lifecycle', () => {
         now: 24_500,
       }),
     ).toMatchObject({ ok: true })
-    const revived = await manager.updateChangeLeadDelivery(repo, {
-      change: 'beta',
-      generation: 1,
-      leadSessionId: 'lead-beta',
-      milestone: 'prepared_for_verification',
-      verificationBatchId: 'batch-3',
-      verificationRevision: 'impl-v2',
-      verificationInputDigest: 'digest-3',
-      obligations: [],
-      outstanding: [],
-      completedOperations: ['reconcile:alpha@impl-v3', 'reverify:alpha@impl-v3'],
-      now: 25_000,
-    })
+    const revived = await manager.updateChangeLeadDelivery(
+      await leadWorkspace(manager, repo, 'beta'),
+      {
+        change: 'beta',
+        generation: 1,
+        leadSessionId: 'lead-beta',
+        milestone: 'prepared_for_verification',
+        verificationBatchId: 'batch-3',
+        verificationRevision: 'impl-v2',
+        verificationInputDigest: 'digest-3',
+        obligations: [],
+        outstanding: [],
+        completedOperations: ['reconcile:alpha@impl-v3', 'reverify:alpha@impl-v3'],
+        now: 25_000,
+      },
+    )
     expect(revived).toMatchObject({ ok: false, code: 'RECONCILIATION_REQUIRED' })
     const staleAfterRevival = await manager.getChangeLead(repo, 'beta')
     expect(staleAfterRevival?.delivery.verificationBatchId).toBeUndefined()
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'beta'), {
         change: 'beta',
         generation: 1,
         leadSessionId: 'lead-beta',
@@ -2527,7 +2546,7 @@ describe('Change Lead ownership lifecycle', () => {
     }
     await persist(withGammaDependencies)
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -2536,7 +2555,7 @@ describe('Change Lead ownership lifecycle', () => {
       }),
     ).toMatchObject({ ok: true })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'beta'), {
         change: 'beta',
         generation: 1,
         leadSessionId: 'lead-beta',
@@ -2576,7 +2595,7 @@ describe('Change Lead ownership lifecycle', () => {
     }
     await persist(withMulti)
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'gamma'), {
         change: 'gamma',
         generation: 1,
         leadSessionId: 'lead-gamma',
@@ -2604,7 +2623,7 @@ describe('Change Lead ownership lifecycle', () => {
     // A passed batch for an earlier completion input cannot be revived after
     // the parent archive revision moves, even with completed operation ids.
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -2627,7 +2646,7 @@ describe('Change Lead ownership lifecycle', () => {
       },
     })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -2650,7 +2669,7 @@ describe('Change Lead ownership lifecycle', () => {
       },
     })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'gamma'), {
         change: 'gamma',
         generation: 1,
         leadSessionId: 'lead-gamma',
@@ -2836,7 +2855,7 @@ describe('Change Lead ownership lifecycle', () => {
       })
     ).stdout.trim()
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -2848,6 +2867,7 @@ describe('Change Lead ownership lifecycle', () => {
     const queued = await manager.enqueueIntegrationBatches(repo, {
       targetBaseRef: 'main',
       changes: ['alpha'],
+      ownerSessionId: 'session-verify-fail',
     })
     expect(queued.ok).toBe(true)
     if (!queued.ok) return
@@ -2857,6 +2877,7 @@ describe('Change Lead ownership lifecycle', () => {
     expect(
       await manager.verifyQueuedIntegrationBatch(repo, {
         batchId: batch.batchId,
+        ownerSessionId: 'session-verify-fail',
         runGate: async () => ({
           exitCode: 1,
           reason: 'gate failed',
@@ -2918,7 +2939,7 @@ describe('Change Lead ownership lifecycle', () => {
       ).toMatchObject({ ok: true })
     }
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -2927,7 +2948,7 @@ describe('Change Lead ownership lifecycle', () => {
       }),
     ).toMatchObject({ ok: true })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'gamma'), {
         change: 'gamma',
         generation: 1,
         leadSessionId: 'lead-gamma',
@@ -2963,7 +2984,7 @@ describe('Change Lead ownership lifecycle', () => {
       'utf8',
     )
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -2976,7 +2997,7 @@ describe('Change Lead ownership lifecycle', () => {
       expect.arrayContaining(['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2']),
     )
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'gamma'), {
         change: 'gamma',
         generation: 1,
         leadSessionId: 'lead-gamma',
@@ -2993,6 +3014,7 @@ describe('Change Lead ownership lifecycle', () => {
     const queued = await manager.enqueueIntegrationBatches(repo, {
       targetBaseRef: 'main',
       changes: ['gamma'],
+      ownerSessionId: 'session-reverify',
     })
     expect(queued.ok, JSON.stringify(queued)).toBe(true)
     if (!queued.ok) return
@@ -3005,12 +3027,13 @@ describe('Change Lead ownership lifecycle', () => {
     })
     const verified = await manager.verifyQueuedIntegrationBatch(repo, {
       batchId: batch.batchId,
+      ownerSessionId: 'session-reverify',
       runGate: async () => ({ exitCode: 0, output: 'verified' }),
     })
     expect(verified.ok).toBe(true)
     if (!verified.ok || verified.batch.verification === undefined) return
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'gamma'), {
         change: 'gamma',
         generation: 1,
         leadSessionId: 'lead-gamma',
@@ -3073,7 +3096,7 @@ describe('Change Lead ownership lifecycle', () => {
       ).toMatchObject({ ok: true })
     }
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -3116,7 +3139,7 @@ describe('Change Lead ownership lifecycle', () => {
     })
 
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -3133,7 +3156,7 @@ describe('Change Lead ownership lifecycle', () => {
     expect(gammaAfterImplementation?.obligations).not.toContain('reconcile:alpha@contract-v2')
 
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -3205,7 +3228,7 @@ describe('Change Lead ownership lifecycle', () => {
       },
     })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'gamma'), {
         change: 'gamma',
         generation: 1,
         leadSessionId: 'lead-gamma',
@@ -3363,7 +3386,7 @@ describe('Change Lead ownership lifecycle', () => {
       }),
     ).toMatchObject({ ok: true })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -3475,7 +3498,7 @@ describe('Change Lead ownership lifecycle', () => {
       'unmet completion dependency',
     )
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'beta'), {
         change: 'beta',
         generation: 1,
         leadSessionId: 'lead-beta',
@@ -3484,7 +3507,7 @@ describe('Change Lead ownership lifecycle', () => {
       }),
     ).toMatchObject({ ok: true })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'beta'), {
         change: 'beta',
         generation: 1,
         leadSessionId: 'lead-beta',
@@ -3509,7 +3532,7 @@ describe('Change Lead ownership lifecycle', () => {
       }),
     ).toBe(goodHead)
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -3518,7 +3541,7 @@ describe('Change Lead ownership lifecycle', () => {
     ).toMatchObject({ ok: true })
     expect(await manager.changeCompletionRefusal(repo, 'beta')).toBeUndefined()
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'beta'), {
         change: 'beta',
         generation: 1,
         leadSessionId: 'lead-beta',
@@ -3692,7 +3715,7 @@ describe('Change Lead ownership lifecycle', () => {
       ).toMatchObject({ ok: true })
     }
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -3701,7 +3724,7 @@ describe('Change Lead ownership lifecycle', () => {
       }),
     ).toMatchObject({ ok: true })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'beta'), {
         change: 'beta',
         generation: 1,
         leadSessionId: 'lead-beta',
@@ -3713,6 +3736,7 @@ describe('Change Lead ownership lifecycle', () => {
     const oldQueued = await manager.enqueueIntegrationBatches(repo, {
       targetBaseRef: 'main',
       changes: ['beta'],
+      ownerSessionId: 'session-mixed-input',
     })
     expect(oldQueued.ok).toBe(true)
     if (!oldQueued.ok) return
@@ -3728,11 +3752,12 @@ describe('Change Lead ownership lifecycle', () => {
     expect(
       await manager.verifyQueuedIntegrationBatch(repo, {
         batchId: oldBatch.batchId,
+        ownerSessionId: 'session-mixed-input',
         runGate: async () => ({ exitCode: 0 }),
       }),
     ).toMatchObject({ ok: true })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'alpha'), {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -3740,7 +3765,7 @@ describe('Change Lead ownership lifecycle', () => {
       }),
     ).toMatchObject({ ok: true })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'beta'), {
         change: 'beta',
         generation: 1,
         leadSessionId: 'lead-beta',
@@ -3750,6 +3775,7 @@ describe('Change Lead ownership lifecycle', () => {
     const newQueued = await manager.enqueueIntegrationBatches(repo, {
       targetBaseRef: 'main',
       changes: ['beta'],
+      ownerSessionId: 'session-mixed-input',
     })
     expect(newQueued.ok).toBe(true)
     if (!newQueued.ok) return
@@ -3767,11 +3793,12 @@ describe('Change Lead ownership lifecycle', () => {
     expect(
       await manager.verifyQueuedIntegrationBatch(repo, {
         batchId: newBatch.batchId,
+        ownerSessionId: 'session-mixed-input',
         runGate: async () => ({ exitCode: 0 }),
       }),
     ).toMatchObject({ ok: true })
     expect(
-      await manager.updateChangeLeadDelivery(repo, {
+      await manager.updateChangeLeadDelivery(await leadWorkspace(manager, repo, 'beta'), {
         change: 'beta',
         generation: 1,
         leadSessionId: 'lead-beta',
@@ -3792,14 +3819,17 @@ describe('Change Lead ownership lifecycle', () => {
     expect(afterConfirmation.changeDependencies?.['beta->alpha-contract']).toMatchObject({
       requiredRevision: 'contract-v1',
     })
-    const stale = await manager.updateChangeLeadDelivery(repo, {
-      change: 'beta',
-      generation: 1,
-      leadSessionId: 'lead-beta',
-      milestone: 'prepared_for_verification',
-      verificationBatchId: oldBatch.batchId,
-      completedOperations: ['reconcile:alpha@impl-v1', 'reverify:alpha@impl-v1'],
-    })
+    const stale = await manager.updateChangeLeadDelivery(
+      await leadWorkspace(manager, repo, 'beta'),
+      {
+        change: 'beta',
+        generation: 1,
+        leadSessionId: 'lead-beta',
+        milestone: 'prepared_for_verification',
+        verificationBatchId: oldBatch.batchId,
+        completedOperations: ['reconcile:alpha@impl-v1', 'reverify:alpha@impl-v1'],
+      },
+    )
     expect(stale).toMatchObject({ ok: false, code: 'RECONCILIATION_REQUIRED' })
     const preserved = await manager.getChangeLead(repo, 'beta')
     expect(preserved?.delivery.verificationBatchId).toBe(newBatch.batchId)

@@ -20,6 +20,7 @@ import { submitManagedReviewStarts } from '../../src/host/execution/reviews.ts'
 import { defaultGit } from '../../src/host/git.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
 import { apply } from '../../src/host/index.ts'
+import { readExpectedConformance } from '../../src/host/spec-conformance.ts'
 import { taskIdOf } from '../../src/host/tasks.ts'
 import {
   ControlledRuntime,
@@ -68,6 +69,7 @@ describe('Change Lead portfolio projection acceptance', () => {
             : index === 6
               ? 'prepared_for_verification'
               : 'implementing',
+          ...(delivered ? { mergedRevision: 'f'.repeat(40) } : {}),
           outstanding: index === 4 ? ['tick:change-04#2'] : [],
         },
       })
@@ -154,7 +156,11 @@ describe('Change Lead portfolio projection acceptance', () => {
         canonicalWorkspace: `/worktrees/wt-${change}`,
         state: 'delivered',
         phase: 'delivered',
-        delivery: { milestone: 'merged', outstanding: [] },
+        delivery: {
+          milestone: 'merged',
+          outstanding: [],
+          mergedRevision: 'f'.repeat(40),
+        },
       }),
     )
     const complete = projectChangePortfolio(
@@ -363,6 +369,12 @@ async function prepareArchivedCandidate(
     `openspec/changes/${change}/specs/${change}/spec.md`,
     `# ${change}\n\n## ADDED Requirements\n\n### Requirement: ${change} behavior\n${change} behavior.\n`,
   )
+  const conformanceDerived = await readExpectedConformance(
+    join(worktree, 'openspec', 'changes', change),
+  )
+  const conformance = conformanceDerived.ok
+    ? conformanceDerived.expected.ids.map((id) => ({ id, status: 'met', evidence: 'test' }))
+    : []
   await write(
     worktree,
     `openspec/changes/${change}/reviews/${taskId}.json`,
@@ -411,6 +423,7 @@ async function prepareArchivedCandidate(
       reviewedHead: activeHead,
       verdict: 'PASS',
       findings: [],
+      conformance,
       target: { provider: 'spawn' },
       time: '2026-01-01T00:00:00.000Z',
     }),
@@ -800,6 +813,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       workspaceId: root,
       repositoryId: root,
       scope: { kind: 'changes', changes: ['alpha'] },
+      completion: 'integrate',
     })
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return
@@ -818,7 +832,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       { 'src/alpha.ts': 'export const alpha = 1\n' },
     )
     expect(
-      await execution.updateChangeLeadDelivery(root, {
+      await execution.updateChangeLeadDelivery(assigned.assignment.canonicalWorkspace, {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -889,6 +903,7 @@ describe('Host integration queue and Change Lead write admission', () => {
     const gateRelease = deferred<void>()
     const inFlight = execution.verifyQueuedIntegrationBatch(root, {
       batchId: batch.batchId,
+      ownerSessionId: 'session-1',
       runGate: async (request: unknown) => {
         gateRequests.push(request)
         gateStarted.resolve()
@@ -901,6 +916,7 @@ describe('Host integration queue and Change Lead write admission', () => {
     expect(
       await execution.verifyQueuedIntegrationBatch(root, {
         batchId: batch.batchId,
+        ownerSessionId: 'session-1',
         runGate: async () => {
           duplicateGateCalls += 1
           return { exitCode: 0 }
@@ -930,7 +946,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       ),
     ).toMatchObject({ status: 'passed', gateRequests: 1 })
     expect(
-      await execution.updateChangeLeadDelivery(root, {
+      await execution.updateChangeLeadDelivery(assigned.assignment.canonicalWorkspace, {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
@@ -1154,6 +1170,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       workspaceId: workspace.repo,
       repositoryId: workspace.repo,
       scope: { kind: 'changes', changes: ['backlog', 'daily', 'alpha', 'beta', 'gamma'] },
+      completion: 'integrate',
     })
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return
@@ -1389,7 +1406,7 @@ describe('Host integration queue and Change Lead write admission', () => {
     ] as const) {
       recordDeliveryMilestone(change, 'prepared_for_verification')
       expect(
-        await manager.updateChangeLeadDelivery(workspace.repo, {
+        await manager.updateChangeLeadDelivery(assignment.canonicalWorkspace, {
           change,
           generation: assignment.generation,
           leadSessionId: assignment.leadSessionId,
@@ -1405,10 +1422,12 @@ describe('Host integration queue and Change Lead write admission', () => {
     const betaBatch = await manager.enqueueIntegrationBatches(workspace.repo, {
       targetBaseRef: targetBase,
       changes: ['beta'],
+      ownerSessionId: 'root-session',
     })
     const gammaBatch = await manager.enqueueIntegrationBatches(workspace.repo, {
       targetBaseRef: targetBase,
       changes: ['gamma'],
+      ownerSessionId: 'root-session',
     })
     expect(betaBatch.ok).toBe(true)
     expect(gammaBatch.ok).toBe(true)
@@ -1417,6 +1436,7 @@ describe('Host integration queue and Change Lead write admission', () => {
     for (const batch of [...betaBatch.batches, ...gammaBatch.batches]) {
       const verified = await manager.verifyQueuedIntegrationBatch(workspace.repo, {
         batchId: batch.batchId,
+        ownerSessionId: 'root-session',
         runGate: async () => {
           verificationCount += 1
           return { exitCode: 0, output: 'gate ok' }
@@ -1430,7 +1450,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       ['gamma', gammaAssigned.assignment],
     ] as const) {
       recordDeliveryMilestone(change, 'ready_for_merge')
-      const updated = await manager.updateChangeLeadDelivery(workspace.repo, {
+      const updated = await manager.updateChangeLeadDelivery(assignment.canonicalWorkspace, {
         change,
         generation: assignment.generation,
         leadSessionId: assignment.leadSessionId,
@@ -1443,6 +1463,7 @@ describe('Host integration queue and Change Lead write admission', () => {
     const conflict = await manager.integrateQueuedChange(workspace.repo, {
       change: 'beta',
       base: targetBase,
+      ownerSessionId: 'root-session',
       authorize: async () => ({ ok: true }),
     })
     expect(conflict).toMatchObject({
@@ -1467,6 +1488,7 @@ describe('Host integration queue and Change Lead write admission', () => {
     const integrated = await manager.integrateQueuedChange(workspace.repo, {
       change: 'gamma',
       base: targetBase,
+      ownerSessionId: 'root-session',
       authorize: async () => ({ ok: true }),
     })
     expect(integrated.ok, JSON.stringify(integrated)).toBe(true)
