@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -588,6 +588,34 @@ describe('public draft, recurrence comment, and commercial disclosure boundary',
       })
       expect(result.ok, label).toBe(false)
     }
+    for (const body of [
+      'Input fee: 2.50 dollars per 1M tokens.',
+      'Input fee: 2.50 per 1M tokens.',
+      'Input fee: 2.50 euros per million tokens.',
+      'Input fee: 2.50 pounds per 1K tokens.',
+      'Input fee: 2.50 USD per 1M tokens.',
+    ]) {
+      const result = checkTokenomicsDisclosure({
+        title: '[Tokenomics][Optimize] Workflows - avoid repeated reads',
+        body,
+        mode: 'estimated',
+      })
+      expect(result.ok, body).toBe(false)
+    }
+    expect(
+      checkTokenomicsDisclosure({
+        title: '[Tokenomics][Optimize] Workflows - avoid repeated reads',
+        body: `${SAFE_BODY}\nRelative saving 20%; native use 1000000 uncached input tokens/day.`,
+        mode: 'estimated',
+      }),
+    ).toEqual({ ok: true })
+    expect(
+      checkTokenomicsDisclosure({
+        title: '[Tokenomics][Optimize] Workflows - avoid repeated context transmission',
+        body: frozenTokenomicsIntent({ mode: 'estimated' }).body,
+        mode: 'estimated',
+      }),
+    ).toEqual({ ok: true })
     const reconstructible = checkTokenomicsDisclosure({
       title: '[Tokenomics][Optimize] Workflows - avoid repeated reads',
       body: 'Resource 1000 tokens/day and 20% relative reduction.',
@@ -1203,6 +1231,130 @@ describe('publisher wiring security regressions', () => {
     expect(wiring.ghCalls()).toBe(0)
     expect(wiring.tokenCalls()).toBe(0)
     expect((await readTokenomicsWindowRecords(root))[0]?.state).toBe('pending')
+  })
+
+  it('withholds estimated-mode currency names and abbreviated rate units before any GitHub call', async () => {
+    const reproducedBody = frozenTokenomicsIntent({ mode: 'estimated' }).body.replace(
+      'Synthetic rationale.',
+      'Input fee: 2.50 dollars per 1M tokens.',
+    )
+    const directRoot = await tempRoot()
+    const directIntent = await freezePending(
+      directRoot,
+      frozenTokenomicsIntent({ mode: 'estimated', body: reproducedBody, runId: 'run-1' }),
+    )
+    const directRefusal = await tokenomicsPublishGuard({
+      root: directRoot,
+      config: TOKENOMICS_CONFIG,
+      jobId: 'tokenomics',
+      title: directIntent.title,
+      body: reproducedBody,
+      labels: ['tokenomics'],
+      occurrence: directIntent.occurrence,
+      runId: directIntent.runId,
+      callerSessionId: 'session-1',
+      now: T + 60_000,
+    })
+    expect(directRefusal).toMatch(/disclosure check rejected|withheld/u)
+    expect((await readTokenomicsWindowRecords(directRoot))[0]).toMatchObject({
+      state: 'withheld',
+      outcome: 'withheld',
+    })
+    const wiringRoot = await tempRoot()
+    const intent = await freezePending(
+      wiringRoot,
+      frozenTokenomicsIntent({ mode: 'estimated', body: reproducedBody, runId: 'run-1' }),
+    )
+    const wiring = guardedPublishTool(wiringRoot, { now: () => T + 60_000 })
+    await expect(
+      wiring.tool.execute(
+        {
+          job: 'tokenomics',
+          title: intent.title,
+          body: intent.body,
+          labels: ['tokenomics'],
+          occurrence: intent.occurrence,
+          runId: intent.runId,
+        },
+        sessionExec('session-1'),
+      ),
+    ).rejects.toThrow(/disclosure check rejected|withheld/u)
+    expect(wiring.ghCalls()).toBe(0)
+    expect(wiring.tokenCalls()).toBe(0)
+    expect((await readTokenomicsWindowRecords(wiringRoot))[0]).toMatchObject({
+      state: 'withheld',
+      outcome: 'withheld',
+    })
+  })
+
+  it('wires structured disclosure inputs and machine-local tariff values into the guard', async () => {
+    const tariffRoot = await tempRoot()
+    await mkdir(join(tariffRoot, '.dsh'), { recursive: true })
+    await writeFile(
+      join(tariffRoot, '.dsh', 'tokenomics.json'),
+      JSON.stringify({
+        tariffs: [
+          {
+            provider: 'synthetic-provider',
+            model: 'synthetic-model',
+            billingMode: 'metered',
+            currency: 'SYN',
+            effectiveFrom: '2026-01-01T00:00:00Z',
+            inputPerMillion: 2,
+          },
+        ],
+      }),
+    )
+    const tariffIntent = await freezePending(
+      tariffRoot,
+      frozenTokenomicsIntent({
+        mode: 'estimated',
+        body: 'The route synthetic-provider is disclosed here.',
+        runId: 'run-1',
+      }),
+    )
+    const tariffRefusal = await tokenomicsPublishGuard({
+      root: tariffRoot,
+      config: TOKENOMICS_CONFIG,
+      jobId: 'tokenomics',
+      title: tariffIntent.title,
+      body: tariffIntent.body,
+      labels: ['tokenomics'],
+      occurrence: tariffIntent.occurrence,
+      runId: tariffIntent.runId,
+      callerSessionId: 'session-1',
+      now: T + 60_000,
+    })
+    expect(tariffRefusal).toMatch(/private-value|disclosure check rejected|withheld/u)
+    expect((await readTokenomicsWindowRecords(tariffRoot))[0]).toMatchObject({
+      state: 'withheld',
+      outcome: 'withheld',
+    })
+    const structuredRoot = await tempRoot()
+    const structuredBody = 'Resource 1000 tokens/day and 20% relative reduction.'
+    const structuredIntent = await freezePending(
+      structuredRoot,
+      frozenTokenomicsIntent({ mode: 'estimated', body: structuredBody, runId: 'run-1' }),
+    )
+    const structuredRefusal = await tokenomicsPublishGuard({
+      root: structuredRoot,
+      config: TOKENOMICS_CONFIG,
+      jobId: 'tokenomics',
+      title: structuredIntent.title,
+      body: structuredBody,
+      labels: ['tokenomics'],
+      occurrence: structuredIntent.occurrence,
+      runId: structuredIntent.runId,
+      callerSessionId: 'session-1',
+      now: T + 60_000,
+      substitutedRates: [2],
+      resourceQuantities: [1000],
+    })
+    expect(structuredRefusal).toMatch(/reconstructible-disclosure|disclosure check rejected/u)
+    expect((await readTokenomicsWindowRecords(structuredRoot))[0]).toMatchObject({
+      state: 'withheld',
+      outcome: 'withheld',
+    })
   })
 
   it('allows the new owner session to replay the original frozen logical runId after an accepted create with a lost response', async () => {

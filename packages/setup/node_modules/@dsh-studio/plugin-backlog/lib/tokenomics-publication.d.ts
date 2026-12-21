@@ -274,6 +274,9 @@ export interface TokenomicsPublishGuardInput {
     readonly logicalRunId?: string;
     readonly callerSessionId?: string;
     readonly now?: number;
+    readonly privateValues?: readonly string[];
+    readonly substitutedRates?: readonly number[];
+    readonly resourceQuantities?: readonly number[];
 }
 /**
  * Refuse any tokenomics publication that does not match one pending frozen
