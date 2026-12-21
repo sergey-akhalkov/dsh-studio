@@ -179,6 +179,20 @@ export function reconcileExistingWork(candidate, existing) {
             relatedMeasurementIssue: relatedMeasurement.number,
             references: [`measurement:#${String(relatedMeasurement.number)}`],
         };
+    const stopsRecurrence = (verdict) => verdict?.status === 'improved' && verdict.stopRecurrence === true;
+    const improvedResult = (input) => ({
+        candidateId: candidate.id,
+        identity,
+        status: 'improved',
+        action: 'none',
+        coverage: 'full',
+        ...(input.issue === undefined ? {} : { canonicalIssue: input.issue }),
+        canonicalTitle: input.title ?? titleOfCandidate(candidate),
+        canonicalFingerprint: input.title === undefined ? candidateFingerprint : tokenomicsFingerprint(input.title),
+        reason: 'a supported follow-up improvement stops routine recurrence comments',
+        references: input.refs,
+        ...relatedFields,
+    });
     const issueMatches = (issue) => {
         const parsed = parseCanonicalTitle(issue.title);
         if (parsed !== undefined) {
@@ -242,6 +256,9 @@ export function reconcileExistingWork(candidate, existing) {
                 references: refs,
                 ...relatedFields,
             };
+        }
+        if (stopsRecurrence(issue.followUp)) {
+            return improvedResult({ refs, issue: issue.number, title: canonicalTitle });
         }
         if (issue.implemented === true || issue.merged === true) {
             return {
@@ -427,6 +444,44 @@ export function reconcileExistingWork(candidate, existing) {
                 ...relatedFields,
             };
         }
+    }
+    const issueFor = (number) => number === undefined ? undefined : issues.find((issue) => issue.number === number);
+    for (const entry of existing.followUps ?? []) {
+        if (!stopsRecurrence(entry.followUp))
+            continue;
+        if (entry.type !== undefined && entry.type !== candidate.type)
+            continue;
+        if (normalizeIdentityPart(entry.component) !== component)
+            continue;
+        if (normalizeIdentityPart(entry.mechanism) !== normalizedPart)
+            continue;
+        const linked = issueFor(entry.issue);
+        return improvedResult({
+            refs: entry.issue === undefined ? [] : [`issue:#${String(entry.issue)}`],
+            ...(entry.issue === undefined ? {} : { issue: entry.issue }),
+            ...(linked === undefined ? {} : { title: linked.title }),
+        });
+    }
+    for (const record of existing.privateRecords ?? []) {
+        if (record.association === 'uncertain' || !stopsRecurrence(record.followUp))
+            continue;
+        if (record.type !== undefined && record.type !== candidate.type)
+            continue;
+        if (normalizeIdentityPart(record.component) !== component)
+            continue;
+        if (normalizeIdentityPart(record.mechanism) !== normalizedPart)
+            continue;
+        if (!criteriaMatch(record, candidate))
+            continue;
+        const linked = issueFor(record.issue);
+        return improvedResult({
+            refs: [
+                `private:${record.id}`,
+                ...(record.issue === undefined ? [] : [`issue:#${String(record.issue)}`]),
+            ],
+            ...(record.issue === undefined ? {} : { issue: record.issue }),
+            ...(linked === undefined ? {} : { title: linked.title }),
+        });
     }
     for (const issue of issues) {
         if (!issueMatches(issue))
@@ -782,7 +837,9 @@ const RATE_CONTEXT = /\b(?:per\s+million|per\s+1[,\s]?000[,\s]?000|\/\s*(?:M|1e6
 const CURRENCY_NAME = /\b(?:dollars?|euros?|pounds?|sterling|rubles?|roubles?|yuan|renminbi|rupees?|yen|francs?|pesos?|reais|lira|dirhams?|riyals?|shekels?|zlotys?|koruna|forint|baht|ringgit|rupiah|hryvnias?|tenge|bitcoins?|cents?|bucks?|quid)\b/iu;
 const PER_UNIT_RATE = /\b(?:per|each|every)\s+(?:(?:million|thousand|billion|hundred|[KMB])\b|\d[\d,._]*\s*(?:million|thousand|billion|[KMB])?\b)[^.\n]{0,24}\btokens?\b|\b(?:per|each|every)\s+(?:[A-Za-z-]+\s+){0,2}tokens?\b|\/\s*(?:\d[\d,._]*\s*)?(?:[KMB]|million|thousand|1e[369])?\s*(?:[A-Za-z-]+\s+){0,2}tokens?\b/iu;
 const RELATIVE_IMPROVEMENT = /\b\d[\d,._]*\s*(?:%|percent\b)/giu;
-const PERCENTILE_METRIC = /\bp(?:[1-9]\d?)\b/giu;
+// Lowercase percentiles only, directly attached to a measured duration metric;
+// this covers prose lists and the same metric label in a table field.
+const MEASURED_PERCENTILE_PHRASE = /\b(?:[Aa]ctive[ \t-]*(?:[Tt]ime|[Mm]inutes?)|[Ee]xecution[ \t-]*[Tt]ime|[Dd]uration|[Ll]atency|[Pp]rocess[ \t-]*[Ee]ffort)(?:[ \t]+|-)(?:p(?:[1-9]\d?)(?:[ \t]*(?:,|\/|and)[ \t]*p(?:[1-9]\d?))*)\b/gu;
 const NATIVE_RESOURCE_UNITS = 'tokens?|requests?|calls?|minutes?|hours?|days?|count|results?|bytes?|megabytes?|gigabytes?|lines?|characters?|steps?|images?|quota-units?';
 const RESOURCE_DESCRIPTOR = '(?:uncached|cached|input|output|cache|read|write|total|native|measured|observed|repeated|verified|context|prompt|completion|reasoning|active|daily|estimated|reported|baseline|current|average|median)';
 const NATIVE_RESOURCE_QUANTITY = new RegExp(`\\b\\d[\\d,._]*\\s*(?:(?:thousand|million|billion|[KMB])\\b\\s*)?(?:${RESOURCE_DESCRIPTOR}\\s+){0,3}(?:${NATIVE_RESOURCE_UNITS})\\b`, 'giu');
@@ -791,7 +848,7 @@ const RESOURCE_QUANTITY = new RegExp(NATIVE_RESOURCE_QUANTITY.source, 'iu');
 function hasUnqualifiedAbsoluteNumber(value) {
     return /\d/u.test(value
         .replace(RELATIVE_IMPROVEMENT, '')
-        .replace(PERCENTILE_METRIC, ' ')
+        .replace(MEASURED_PERCENTILE_PHRASE, ' ')
         .replace(NATIVE_RESOURCE_QUANTITY, ''));
 }
 /**
@@ -812,7 +869,7 @@ function hasUnqualifiedNonResourceNumber(text) {
         .replace(/^[ \t]*-[ \t]*Affected results:[ \t]*Previous:[ \t]*(?:\d+|unknown)[ \t]*,[ \t]*current:[ \t]*(?:\d+|unknown)[ \t]*,[ \t]*delta:[ \t]*(?:[+-]?\d+|unknown)[ \t]*$/gmu, ' ')
         .replace(/\bv\d+(?:\.\d+)+\b/giu, ' ')
         .replace(RELATIVE_IMPROVEMENT, ' ')
-        .replace(PERCENTILE_METRIC, ' ')
+        .replace(MEASURED_PERCENTILE_PHRASE, ' ')
         .replace(NATIVE_RESOURCE_QUANTITY, ' ');
     return /\d/u.test(cleaned);
 }

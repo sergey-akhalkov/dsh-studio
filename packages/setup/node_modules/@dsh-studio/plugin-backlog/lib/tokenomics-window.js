@@ -23,6 +23,44 @@ function failure(reason, remedy) {
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+function isFollowUpRecord(value) {
+    if (!isRecord(value))
+        return false;
+    if (value.candidateId !== undefined && typeof value.candidateId !== 'string')
+        return false;
+    if (value.type !== undefined &&
+        value.type !== 'optimization' &&
+        value.type !== 'measurement-gap') {
+        return false;
+    }
+    if (typeof value.component !== 'string' || value.component.trim() === '')
+        return false;
+    if (typeof value.mechanism !== 'string' || value.mechanism.trim() === '')
+        return false;
+    if (value.issue !== undefined &&
+        (typeof value.issue !== 'number' || !Number.isSafeInteger(value.issue) || value.issue <= 0)) {
+        return false;
+    }
+    if (!isRecord(value.followUp))
+        return false;
+    const followUp = value.followUp;
+    if (typeof followUp.status !== 'string' ||
+        !['improved', 'missed-target', 'regressed', 'pending'].includes(followUp.status)) {
+        return false;
+    }
+    if (typeof followUp.reason !== 'string' || followUp.reason.trim() === '')
+        return false;
+    if (typeof followUp.stopRecurrence !== 'boolean')
+        return false;
+    if (followUp.autoClose !== false || followUp.ownerApproval !== false)
+        return false;
+    for (const key of ['remainingLoss', 'improvement']) {
+        const field = followUp[key];
+        if (field !== undefined && (typeof field !== 'number' || !Number.isFinite(field)))
+            return false;
+    }
+    return true;
+}
 const STATES = new Set([
     'claimed',
     'pending',
@@ -246,7 +284,28 @@ function isValidIntent(value) {
     return expectedMetadata === value.metadataDigest;
 }
 function sameIntent(left, right) {
-    return JSON.stringify(left) === JSON.stringify(right);
+    const sameLabels = (a, b) => {
+        const leftLabels = [...new Set(a)].sort();
+        const rightLabels = [...new Set(b)].sort();
+        return (leftLabels.length === rightLabels.length &&
+            leftLabels.every((label, index) => label === rightLabels[index]));
+    };
+    return (left.window.instant === right.window.instant &&
+        left.window.from === right.window.from &&
+        left.window.to === right.window.to &&
+        left.window.label === right.window.label &&
+        left.mode === right.mode &&
+        left.type === right.type &&
+        left.candidateId === right.candidateId &&
+        left.title === right.title &&
+        left.fingerprint === right.fingerprint &&
+        left.occurrence === right.occurrence &&
+        left.runId === right.runId &&
+        left.intent === right.intent &&
+        left.bodyDigest === right.bodyDigest &&
+        left.metadataDigest === right.metadataDigest &&
+        left.body === right.body &&
+        sameLabels(left.labels, right.labels));
 }
 function okRecords(records) {
     return [...records].sort((left, right) => left.instant - right.instant);
@@ -458,6 +517,9 @@ async function completeWindow(request, context, records) {
     if (request.outcome === 'withheld') {
         return failure('transition', 'withheld is recorded only by the trusted pre-send refusal path; complete accepts "published" or "quiet"');
     }
+    if (request.followUps !== undefined && !request.followUps.every(isFollowUpRecord)) {
+        return failure('follow-up', 'Pass private follow-up verdicts with component, mechanism, status, reason, and stopRecurrence');
+    }
     let record;
     if (request.instant !== undefined) {
         record = records.find((entry) => entry.instant === request.instant);
@@ -490,6 +552,7 @@ async function completeWindow(request, context, records) {
             outcome: 'quiet',
             updatedAt: nowIso,
             ...(request.report === undefined ? {} : { report: request.report }),
+            ...(request.followUps === undefined ? {} : { followUps: request.followUps }),
         };
         await writeJsonFile(tokenomicsWindowFile(context.checkoutPath, record.instant), quiet);
         return {
@@ -516,6 +579,7 @@ async function completeWindow(request, context, records) {
         outcome: request.outcome,
         updatedAt: nowIso,
         ...(request.report === undefined ? {} : { report: request.report }),
+        ...(request.followUps === undefined ? {} : { followUps: request.followUps }),
     };
     await writeJsonFile(tokenomicsWindowFile(context.checkoutPath, record.instant), terminal);
     return {
@@ -694,6 +758,10 @@ function requestFromArgs(args) {
             !['published', 'quiet', 'withheld'].includes(String(args.outcome))) {
             return undefined;
         }
+        if (args.followUps !== undefined &&
+            (!Array.isArray(args.followUps) || !args.followUps.every(isFollowUpRecord))) {
+            return undefined;
+        }
         return {
             action,
             runId: args.runId,
@@ -702,6 +770,7 @@ function requestFromArgs(args) {
             ...(typeof args.instant === 'number' ? { instant: args.instant } : {}),
             ...(typeof args.report === 'string' ? { report: args.report } : {}),
             ...(typeof args.reason === 'string' ? { reason: args.reason } : {}),
+            ...(args.followUps === undefined ? {} : { followUps: args.followUps }),
         };
     }
     if (action === 'recover' || action === 'read')
@@ -731,6 +800,10 @@ export function buildTokenomicsWindowTool(seams) {
                 outcome: { type: 'string', enum: ['published', 'quiet', 'withheld'] },
                 reason: { type: 'string' },
                 intent: { type: 'object', additionalProperties: true },
+                followUps: {
+                    type: 'array',
+                    items: { type: 'object', additionalProperties: true },
+                },
             },
             required: ['action'],
         },

@@ -11,6 +11,7 @@ import {
   type TokenomicsCandidate,
   type TokenomicsFollowUp,
   type TokenomicsFollowUpObservation,
+  type TokenomicsFollowUpRecord,
   type TokenomicsFollowUpTarget,
   type TokenomicsFrozenIntent,
   type TokenomicsWindowLabel,
@@ -126,6 +127,7 @@ export interface TokenomicsExistingIssue {
   readonly covered?: boolean
   readonly implemented?: boolean
   readonly merged?: boolean
+  readonly followUp?: TokenomicsFollowUp
   readonly coverage?: 'full' | 'partial'
   readonly remainder?: {
     readonly mechanism: string
@@ -177,6 +179,7 @@ export interface TokenomicsExistingPrivateRecord {
   readonly issue?: number
   readonly association?: 'certain' | 'uncertain'
   readonly implemented?: boolean
+  readonly followUp?: TokenomicsFollowUp
   readonly remainder?: {
     readonly mechanism: string
     readonly acceptance: readonly string[]
@@ -209,6 +212,7 @@ export interface TokenomicsExistingWork {
   readonly pullRequests?: readonly TokenomicsExistingPullRequest[]
   readonly privateRecords?: readonly TokenomicsExistingPrivateRecord[]
   readonly performanceFindings?: readonly TokenomicsPerformanceFinding[]
+  readonly followUps?: readonly TokenomicsFollowUpRecord[]
   readonly appLogin?: string
 }
 
@@ -218,6 +222,7 @@ export type ReconciliationState =
   | 'partial'
   | 'foreign'
   | 'implemented'
+  | 'improved'
   | 'uncertain'
 
 export type ReconciliationAction = 'create' | 'comment' | 'reopen' | 'none'
@@ -381,6 +386,26 @@ export function reconcileExistingWork(
           relatedMeasurementIssue: relatedMeasurement.number,
           references: [`measurement:#${String(relatedMeasurement.number)}`],
         }
+  const stopsRecurrence = (verdict: TokenomicsFollowUp | undefined): boolean =>
+    verdict?.status === 'improved' && verdict.stopRecurrence === true
+  const improvedResult = (input: {
+    readonly refs: readonly string[]
+    readonly issue?: number
+    readonly title?: string
+  }): TokenomicsReconciliationResult => ({
+    candidateId: candidate.id,
+    identity,
+    status: 'improved',
+    action: 'none',
+    coverage: 'full',
+    ...(input.issue === undefined ? {} : { canonicalIssue: input.issue }),
+    canonicalTitle: input.title ?? titleOfCandidate(candidate),
+    canonicalFingerprint:
+      input.title === undefined ? candidateFingerprint : tokenomicsFingerprint(input.title),
+    reason: 'a supported follow-up improvement stops routine recurrence comments',
+    references: input.refs,
+    ...relatedFields,
+  })
   const issueMatches = (issue: TokenomicsExistingIssue): boolean => {
     const parsed = parseCanonicalTitle(issue.title)
     if (parsed !== undefined) {
@@ -447,6 +472,9 @@ export function reconcileExistingWork(
         references: refs,
         ...relatedFields,
       }
+    }
+    if (stopsRecurrence(issue.followUp)) {
+      return improvedResult({ refs, issue: issue.number, title: canonicalTitle })
     }
     if (issue.implemented === true || issue.merged === true) {
       return {
@@ -643,6 +671,36 @@ export function reconcileExistingWork(
         ...relatedFields,
       }
     }
+  }
+  const issueFor = (number: number | undefined): TokenomicsExistingIssue | undefined =>
+    number === undefined ? undefined : issues.find((issue) => issue.number === number)
+  for (const entry of existing.followUps ?? []) {
+    if (!stopsRecurrence(entry.followUp)) continue
+    if (entry.type !== undefined && entry.type !== candidate.type) continue
+    if (normalizeIdentityPart(entry.component) !== component) continue
+    if (normalizeIdentityPart(entry.mechanism) !== normalizedPart) continue
+    const linked = issueFor(entry.issue)
+    return improvedResult({
+      refs: entry.issue === undefined ? [] : [`issue:#${String(entry.issue)}`],
+      ...(entry.issue === undefined ? {} : { issue: entry.issue }),
+      ...(linked === undefined ? {} : { title: linked.title }),
+    })
+  }
+  for (const record of existing.privateRecords ?? []) {
+    if (record.association === 'uncertain' || !stopsRecurrence(record.followUp)) continue
+    if (record.type !== undefined && record.type !== candidate.type) continue
+    if (normalizeIdentityPart(record.component) !== component) continue
+    if (normalizeIdentityPart(record.mechanism) !== normalizedPart) continue
+    if (!criteriaMatch(record, candidate)) continue
+    const linked = issueFor(record.issue)
+    return improvedResult({
+      refs: [
+        `private:${record.id}`,
+        ...(record.issue === undefined ? [] : [`issue:#${String(record.issue)}`]),
+      ],
+      ...(record.issue === undefined ? {} : { issue: record.issue }),
+      ...(linked === undefined ? {} : { title: linked.title }),
+    })
   }
   for (const issue of issues) {
     if (!issueMatches(issue)) continue
@@ -1056,7 +1114,10 @@ const CURRENCY_NAME =
 const PER_UNIT_RATE =
   /\b(?:per|each|every)\s+(?:(?:million|thousand|billion|hundred|[KMB])\b|\d[\d,._]*\s*(?:million|thousand|billion|[KMB])?\b)[^.\n]{0,24}\btokens?\b|\b(?:per|each|every)\s+(?:[A-Za-z-]+\s+){0,2}tokens?\b|\/\s*(?:\d[\d,._]*\s*)?(?:[KMB]|million|thousand|1e[369])?\s*(?:[A-Za-z-]+\s+){0,2}tokens?\b/iu
 const RELATIVE_IMPROVEMENT = /\b\d[\d,._]*\s*(?:%|percent\b)/giu
-const PERCENTILE_METRIC = /\bp(?:[1-9]\d?)\b/giu
+// Lowercase percentiles only, directly attached to a measured duration metric;
+// this covers prose lists and the same metric label in a table field.
+const MEASURED_PERCENTILE_PHRASE =
+  /\b(?:[Aa]ctive[ \t-]*(?:[Tt]ime|[Mm]inutes?)|[Ee]xecution[ \t-]*[Tt]ime|[Dd]uration|[Ll]atency|[Pp]rocess[ \t-]*[Ee]ffort)(?:[ \t]+|-)(?:p(?:[1-9]\d?)(?:[ \t]*(?:,|\/|and)[ \t]*p(?:[1-9]\d?))*)\b/gu
 const NATIVE_RESOURCE_UNITS =
   'tokens?|requests?|calls?|minutes?|hours?|days?|count|results?|bytes?|megabytes?|gigabytes?|lines?|characters?|steps?|images?|quota-units?'
 const RESOURCE_DESCRIPTOR =
@@ -1072,7 +1133,7 @@ function hasUnqualifiedAbsoluteNumber(value: string): boolean {
   return /\d/u.test(
     value
       .replace(RELATIVE_IMPROVEMENT, '')
-      .replace(PERCENTILE_METRIC, ' ')
+      .replace(MEASURED_PERCENTILE_PHRASE, ' ')
       .replace(NATIVE_RESOURCE_QUANTITY, ''),
   )
 }
@@ -1107,7 +1168,7 @@ function hasUnqualifiedNonResourceNumber(text: string): boolean {
     )
     .replace(/\bv\d+(?:\.\d+)+\b/giu, ' ')
     .replace(RELATIVE_IMPROVEMENT, ' ')
-    .replace(PERCENTILE_METRIC, ' ')
+    .replace(MEASURED_PERCENTILE_PHRASE, ' ')
     .replace(NATIVE_RESOURCE_QUANTITY, ' ')
   return /\d/u.test(cleaned)
 }

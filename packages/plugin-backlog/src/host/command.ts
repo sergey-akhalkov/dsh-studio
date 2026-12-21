@@ -13,6 +13,12 @@ export interface CommandResult {
   readonly stderr: string
   /** The runner killed the process at its time bound, so its outcome is unknown. */
   readonly timedOut?: boolean
+  /**
+   * The runner proved that no process was started, so the request never left
+   * this host. Uncertain failures (timeouts, lost responses, non-zero exits)
+   * must not set this.
+   */
+  readonly notDispatched?: boolean
 }
 
 /** Run one program with fixed arguments and no shell. */
@@ -81,11 +87,22 @@ export const defaultCommandRunner: CommandRunner = {
         },
         (error, stdout, stderr) => {
           const code = error === null ? 0 : typeof error.code === 'number' ? error.code : 1
+          const syscall =
+            error === null ? undefined : (error as { readonly syscall?: unknown }).syscall
+          // A spawn-syscall failure happens before the child exists; a numeric
+          // exit, timeout, abort, or lost response never proves non-dispatch.
+          const notDispatched =
+            error !== null &&
+            error.killed !== true &&
+            typeof error.code === 'string' &&
+            typeof syscall === 'string' &&
+            /^spawn\b/u.test(syscall)
           resolve({
             exitCode: code,
             stdout: typeof stdout === 'string' ? stdout : '',
             stderr: typeof stderr === 'string' ? stderr : '',
             ...(error !== null && error.killed === true ? { timedOut: true } : {}),
+            ...(notDispatched ? { notDispatched: true } : {}),
           })
         },
       )

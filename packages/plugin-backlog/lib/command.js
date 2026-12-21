@@ -41,11 +41,20 @@ export const defaultCommandRunner = {
                 encoding: 'utf8',
             }, (error, stdout, stderr) => {
                 const code = error === null ? 0 : typeof error.code === 'number' ? error.code : 1;
+                const syscall = error === null ? undefined : error.syscall;
+                // A spawn-syscall failure happens before the child exists; a numeric
+                // exit, timeout, abort, or lost response never proves non-dispatch.
+                const notDispatched = error !== null &&
+                    error.killed !== true &&
+                    typeof error.code === 'string' &&
+                    typeof syscall === 'string' &&
+                    /^spawn\b/u.test(syscall);
                 resolve({
                     exitCode: code,
                     stdout: typeof stdout === 'string' ? stdout : '',
                     stderr: typeof stderr === 'string' ? stderr : '',
                     ...(error !== null && error.killed === true ? { timedOut: true } : {}),
+                    ...(notDispatched ? { notDispatched: true } : {}),
                 });
             });
         });

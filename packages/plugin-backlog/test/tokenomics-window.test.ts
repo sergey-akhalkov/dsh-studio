@@ -466,6 +466,59 @@ describe('durable window claim, freeze, complete, and replay', () => {
     expect(quiet.ok && quiet.record?.report).toBe('quiet-report')
   })
 
+  it('replays a reordered validated frozen selection by structural comparison instead of property order', async () => {
+    const root = await tempCheckout()
+    await executeTokenomicsWindow(
+      { action: 'claim', runId: 'run-1', attempt: 'attempt-1' },
+      context(root, { now: T + 60_000 }),
+    )
+    const intent = frozenTokenomicsIntent({
+      runId: 'run-1',
+      labels: ['tokenomics', 'priority:1'],
+    })
+    const frozen = await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'run-1', attempt: 'attempt-1', intent },
+      context(root, { now: T + 60_100 }),
+    )
+    expect(frozen.ok).toBe(true)
+    const reordered = {
+      labels: [...intent.labels].reverse(),
+      body: intent.body,
+      bodyDigest: intent.bodyDigest,
+      metadataDigest: intent.metadataDigest,
+      intent: intent.intent,
+      runId: intent.runId,
+      occurrence: intent.occurrence,
+      fingerprint: intent.fingerprint,
+      title: intent.title,
+      candidateId: intent.candidateId,
+      type: intent.type,
+      mode: intent.mode,
+      window: {
+        label: intent.window.label,
+        to: intent.window.to,
+        from: intent.window.from,
+        instant: intent.window.instant,
+      },
+    }
+    const replay = await executeTokenomicsWindow(
+      { action: 'freeze', runId: 'run-1', attempt: 'attempt-1', intent: reordered },
+      context(root, { now: T + 60_200 }),
+    )
+    expect(replay).toMatchObject({ ok: true, replayed: true })
+    expect(replay.ok && replay.record?.selection).toEqual(intent)
+    const changed = await executeTokenomicsWindow(
+      {
+        action: 'freeze',
+        runId: 'run-1',
+        attempt: 'attempt-1',
+        intent: { ...reordered, candidateId: 'candidate-2' },
+      },
+      context(root, { now: T + 60_300 }),
+    )
+    expect(changed).toMatchObject({ ok: false, reason: 'frozen-intent' })
+  })
+
   it('matches a rejection by its unique occurrence without requiring the logical run id to equal the Host session id', async () => {
     const root = await tempCheckout()
     await executeTokenomicsWindow(

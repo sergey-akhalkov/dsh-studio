@@ -182,8 +182,10 @@ private record lives in the automation checkout's git-ignored `.dsh/backlog/toke
   improvement (stop routine recurrence comments), a missed target (remaining supported loss may
   enter normal ranking), a demonstrated regression (evaluate under ordinary selection), and
   insufficient follow-up evidence (stay pending, leave the issue unchanged). A merged or archived
-  change, lower token volume, or absent observations never proves success. Never close an issue or
-  grant approval automatically.
+  change, lower token volume, or absent observations never proves success. Record each private
+  verdict in the window completion's `followUps` and pass stored verdicts into existing-work
+  reconciliation; an improved finding has no public action, while missed-target and regressed
+  findings stay eligible. Never close an issue or grant approval automatically.
 
 ## Investigation budget and research isolation
 

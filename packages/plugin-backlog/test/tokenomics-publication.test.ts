@@ -1789,4 +1789,366 @@ describe('publisher wiring security regressions', () => {
     )
     expect(completed.ok && completed.record?.state).toBe('published')
   })
+
+  it('withholds a subscription price written with P50 in both monetary modes while keeping scoped measured percentiles', async () => {
+    for (const mode of ['estimated', 'billed'] as const) {
+      const body = frozenTokenomicsIntent({ mode }).body.replace(
+        'Synthetic rationale.',
+        'Monthly subscription price (Botswana pula): P50.',
+      )
+      const root = await tempRoot()
+      const intent = await freezePending(
+        root,
+        frozenTokenomicsIntent({ mode, body, runId: 'run-1' }),
+      )
+      const wiring = guardedPublishTool(root, { now: () => T + 60_000 })
+      await expect(
+        wiring.tool.execute(
+          {
+            job: 'tokenomics',
+            title: intent.title,
+            body: intent.body,
+            labels: ['tokenomics'],
+            occurrence: intent.occurrence,
+            runId: intent.runId,
+          },
+          sessionExec('session-1'),
+        ),
+      ).rejects.toThrow(/disclosure check rejected|withheld/u)
+      expect(wiring.ghCalls()).toBe(0)
+      expect(wiring.tokenCalls()).toBe(0)
+      const records = await readTokenomicsWindowRecords(root)
+      expect(records[0]).toMatchObject({
+        state: 'withheld',
+        outcome: 'withheld',
+        selection: intent,
+      })
+      expect(records[0]?.rejection).toMatch(/disclosure/u)
+      for (const rejected of [
+        'Monthly subscription price (Botswana pula): P50.',
+        'Monthly subscription price (Botswana pula): p50.',
+        'active time P50 monthly subscription price.',
+      ]) {
+        expect(
+          checkTokenomicsDisclosure({ title: intent.title, body: rejected, mode }).ok,
+          rejected,
+        ).toBe(false)
+      }
+      for (const safe of [
+        '- active time p50 and p90 do not worsen',
+        '| Active time p50 | 20 minutes | 18 minutes | -2 minutes |',
+      ]) {
+        expect(checkTokenomicsDisclosure({ title: intent.title, body: safe, mode }).ok, safe).toBe(
+          true,
+        )
+      }
+    }
+  })
+})
+
+describe('follow-up verdict reconciliation and guarded recurrence publication', () => {
+  it('persists a confirmed improvement, suppresses routine recurrence, and keeps missed target and regression eligible', async () => {
+    const leader = tokenomicsCandidate({
+      id: 'leader',
+      component: 'Workflows',
+      mechanism: 'avoid repeated context transmission',
+      supportedRange: { lower: 450, upper: 500 },
+    })
+    const next = tokenomicsCandidate({
+      id: 'next',
+      component: 'Observability',
+      mechanism: 'avoid repeated child recomputation',
+      supportedRange: { lower: 300, upper: 400 },
+    })
+    const leaderTitle = canonicalTitleFor({
+      type: 'optimization',
+      component: leader.component,
+      mechanism: leader.mechanism,
+    })
+    const leaderFingerprint = tokenomicsFingerprint(leaderTitle)
+    const recurrence = buildRecurrenceComment({
+      type: 'optimization',
+      metrics: [{ label: 'Tokens/day', previous: '1400', current: '1200', delta: '-200' }],
+      affectedResults: { previous: 5, current: 5, delta: 0 },
+      coverageDelta: 'unchanged',
+    })
+    const target = {
+      candidateId: leader.id,
+      baselineCost: 100,
+      targetCost: 80,
+      unit: 'tokens',
+      mode: 'resource' as const,
+      guardrails: preservedGuardrails(),
+    }
+    const observation = {
+      comparable: true,
+      observedCost: 70,
+      samples: 3,
+      unit: 'tokens',
+      mode: 'resource' as const,
+      guardrails: preservedGuardrails(),
+    }
+    const improved = verifyTokenomicsFollowUp(target, observation)
+    const missed = verifyTokenomicsFollowUp(target, { ...observation, observedCost: 90 })
+    const regressed = verifyTokenomicsFollowUp(target, { ...observation, observedCost: 120 })
+    expect(improved).toMatchObject({ status: 'improved', stopRecurrence: true })
+    expect(missed).toMatchObject({ status: 'missed-target', stopRecurrence: false })
+    expect(regressed).toMatchObject({ status: 'regressed', stopRecurrence: false })
+
+    // The durable window record persists the verdict for a fresh session.
+    const savedRoot = await tempRoot()
+    expect(
+      (
+        await executeTokenomicsWindow(
+          { action: 'claim', runId: 'run-1', attempt: 'attempt-1' },
+          ctx(savedRoot, { now: T + 60_000, runStart: T + 60_000 }),
+        )
+      ).ok,
+    ).toBe(true)
+    const saved = await executeTokenomicsWindow(
+      {
+        action: 'complete',
+        runId: 'run-1',
+        attempt: 'attempt-1',
+        outcome: 'quiet',
+        followUps: [
+          {
+            candidateId: leader.id,
+            type: 'optimization',
+            component: leader.component,
+            mechanism: leader.mechanism,
+            issue: 100,
+            followUp: improved,
+          },
+        ],
+      },
+      ctx(savedRoot, { now: T + 120_000 }),
+    )
+    expect(saved.ok).toBe(true)
+    const storedFollowUps = (await readTokenomicsWindowRecords(savedRoot)).flatMap(
+      (record) => record.followUps ?? [],
+    )
+    expect(storedFollowUps).toHaveLength(1)
+    expect(storedFollowUps[0]).toMatchObject({
+      component: leader.component,
+      mechanism: leader.mechanism,
+      issue: 100,
+      followUp: { status: 'improved', stopRecurrence: true },
+    })
+
+    const issueRecord = (state: 'OPEN' | 'CLOSED') => ({
+      number: 100,
+      title: leaderTitle,
+      body: `Canonical recurrence body.\n\n<!-- dsh-studio:backlog job=tokenomics fingerprint=${leaderFingerprint} -->`,
+      appAuthor: true,
+      author: 'synthetic-app[bot]',
+      state,
+      labels: ['tokenomics'],
+    })
+    const nextReconciled = {
+      candidateId: next.id,
+      identity: canonicalFindingIdentity({
+        type: 'optimization',
+        component: next.component,
+        mechanism: next.mechanism,
+      }),
+      status: 'eligible' as const,
+      action: 'create' as const,
+      coverage: 'none' as const,
+      reason: 'no existing work covers this finding',
+      references: [],
+    }
+    const ranking = rankCandidates([leader, next])
+    expect(ranking.order.map((entry) => entry.id)).toEqual(['leader', 'next'])
+    for (const state of ['OPEN', 'CLOSED'] as const) {
+      const improvedReconciled = reconcileExistingWork(leader, {
+        issues: [issueRecord(state)],
+        followUps: storedFollowUps,
+      })
+      expect(improvedReconciled).toMatchObject({
+        status: 'improved',
+        action: 'none',
+        canonicalIssue: 100,
+      })
+      expect(
+        reconcileExistingWork(leader, {
+          issues: [{ ...issueRecord(state), followUp: improved }],
+        }),
+      ).toMatchObject({ status: 'improved', action: 'none', canonicalIssue: 100 })
+      expect(
+        reconcileExistingWork(leader, {
+          issues: [issueRecord(state)],
+          privateRecords: [
+            {
+              id: 'private-follow-up',
+              component: leader.component,
+              mechanism: leader.mechanism,
+              issue: 100,
+              followUp: improved,
+            },
+          ],
+        }),
+      ).toMatchObject({ status: 'improved', action: 'none', canonicalIssue: 100 })
+      // The suppressed leader is skipped and the next candidate is selected at its actual rank.
+      expect(
+        selectNextEligible(ranking, [leader, next], [improvedReconciled, nextReconciled]),
+      ).toMatchObject({ candidate: { id: next.id }, rank: 2 })
+      expect(
+        selectNextEligible(rankCandidates([leader]), [leader], [improvedReconciled]),
+      ).toBeUndefined()
+    }
+
+    // A missed target or demonstrated regression stays eligible for its canonical recurrence.
+    for (const verdict of [missed, regressed]) {
+      for (const state of ['OPEN', 'CLOSED'] as const) {
+        const reconciled = reconcileExistingWork(leader, {
+          issues: [issueRecord(state)],
+          followUps: [
+            {
+              candidateId: leader.id,
+              type: 'optimization',
+              component: leader.component,
+              mechanism: leader.mechanism,
+              issue: 100,
+              followUp: verdict,
+            },
+          ],
+        })
+        expect(reconciled).toMatchObject({
+          status: 'full',
+          action: state === 'OPEN' ? 'comment' : 'reopen',
+          canonicalIssue: 100,
+        })
+        expect(
+          selectNextEligible(ranking, [leader, next], [reconciled, nextReconciled]),
+        ).toMatchObject({ candidate: { id: leader.id }, rank: 1 })
+
+        const root = await tempRoot()
+        await writeIdentity(root, {
+          appLogin: 'synthetic-app[bot]',
+          ownerLogin: 'owner',
+          monitorLogin: 'synthetic-app[bot]',
+        })
+        const intent = buildFrozenIntent({
+          window: { instant: T, from: T - DAY, to: T, label: 'current' },
+          mode: 'resource',
+          type: 'optimization',
+          candidateId: leader.id,
+          title: leaderTitle,
+          runId: 'run-1',
+          intent: state === 'OPEN' ? 'comment' : 'reopen',
+          body: recurrence,
+          labels: ['tokenomics'],
+        })
+        await freezePending(root, intent)
+        const githubIssue = {
+          number: 100,
+          title: leaderTitle,
+          body: issueRecord(state).body,
+          state,
+          labels: ['tokenomics'],
+          author: { login: 'synthetic-app[bot]', type: 'Bot' },
+          comments: [] as Array<{ body: string; author: { login: string; type: string } }>,
+        }
+        const wiring = guardedPublishTool(root, {
+          now: () => T + 60_000,
+          ghRun: (args) => {
+            if (args[0] === 'issue' && args[1] === 'list') {
+              const labelIndex = args.indexOf('--label')
+              const label = labelIndex === -1 ? undefined : args[labelIndex + 1]
+              const issues =
+                label === undefined || githubIssue.labels.includes(label) ? [githubIssue] : []
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify(
+                  issues.map((issue) => ({
+                    number: issue.number,
+                    title: issue.title,
+                    body: issue.body,
+                    state: issue.state,
+                    labels: issue.labels.map((name) => ({ name })),
+                    author: issue.author,
+                  })),
+                ),
+                stderr: '',
+              }
+            }
+            if (args[0] === 'issue' && args[1] === 'view') {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  number: githubIssue.number,
+                  title: githubIssue.title,
+                  body: githubIssue.body,
+                  state: githubIssue.state,
+                  labels: githubIssue.labels.map((name) => ({ name })),
+                  author: githubIssue.author,
+                  comments: githubIssue.comments,
+                }),
+                stderr: '',
+              }
+            }
+            if (args[0] === 'issue' && args[1] === 'comment') {
+              githubIssue.comments.push({
+                body: args[args.indexOf('--body') + 1] ?? '',
+                author: { login: 'synthetic-app[bot]', type: 'Bot' },
+              })
+              return { exitCode: 0, stdout: 'ok', stderr: '' }
+            }
+            if (args[0] === 'issue' && args[1] === 'reopen') {
+              githubIssue.state = 'OPEN'
+              return { exitCode: 0, stdout: 'ok', stderr: '' }
+            }
+            if (args[0] === 'issue' && args[1] === 'edit') {
+              return { exitCode: 0, stdout: 'ok', stderr: '' }
+            }
+            return { exitCode: 1, stdout: '', stderr: `unexpected ${args.join(' ')}` }
+          },
+        })
+        const published = await wiring.tool.execute(
+          {
+            job: 'tokenomics',
+            title: intent.title,
+            body: intent.body,
+            labels: ['tokenomics'],
+            occurrence: intent.occurrence,
+            runId: intent.runId,
+          },
+          sessionExec('session-1'),
+        )
+        expect(published).toMatchObject({
+          action: state === 'OPEN' ? 'commented' : 'reopened',
+          issue: 100,
+        })
+        expect(githubIssue.comments).toHaveLength(1)
+        expect(githubIssue.state).toBe('OPEN')
+        expect(wiring.ghCalls()).toBeGreaterThan(0)
+      }
+    }
+
+    // With no eligible candidate the improved recurrence never freezes; an attempted guarded
+    // publication for that occurrence is refused before any GitHub or token call.
+    const improvedRoot = await tempRoot()
+    await writeIdentity(improvedRoot, {
+      appLogin: 'synthetic-app[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'synthetic-app[bot]',
+    })
+    const improvedWiring = guardedPublishTool(improvedRoot, { now: () => T + 60_000 })
+    await expect(
+      improvedWiring.tool.execute(
+        {
+          job: 'tokenomics',
+          title: leaderTitle,
+          body: recurrence,
+          labels: ['tokenomics'],
+          occurrence: '20261214T040000Z',
+          runId: 'run-1',
+        },
+        sessionExec('session-1'),
+      ),
+    ).rejects.toThrow(/no frozen tokenomics publication intent/u)
+    expect(improvedWiring.ghCalls()).toBe(0)
+    expect(improvedWiring.tokenCalls()).toBe(0)
+  })
 })

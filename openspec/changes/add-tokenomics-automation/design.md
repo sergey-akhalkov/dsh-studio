@@ -794,6 +794,11 @@ A supported improvement stops routine recurrence comments. A remaining verified 
 regression may enter the normal ranking and publication process. An inactive window keeps verification
 pending.
 
+Persist the verdict in the private window record and pass stored verdicts into existing-work
+reconciliation. An improved finding reconciles to no public action (no comment, reopen, or create)
+so the next eligible candidate is selected; missed-target and regressed findings keep their normal
+recurrence or ranking eligibility. Never rewrite the frozen selection or close an issue.
+
 Never infer success from a merged pull request, an archived change, reduced aggregate token volume,
 or the absence of subsequent observations. Never close an issue or grant approval automatically.
 
@@ -846,6 +851,36 @@ the limitation.
 The complete candidate register, commercial calculations, supporting references, rejected candidates,
 coverage limitations, experiment outcomes, follow-up comparisons, research expense, and publication
 diagnostics remain in the private run report.
+
+### Disclosure boundary
+
+The public finding contract is a fixed template: the canonical title prefix and the exact eight
+section headings for the frozen finding type. Only those fixed template strings are exempt from
+scanning; every variable slot — title component and mechanism, prose, table labels and values,
+labels, recurrence metrics, and comments — is user-authored and is scanned raw. Structure
+validation refuses missing, added, or reordered headings before any publication.
+
+The boundary is fail-closed and layered before the publisher sanitizer:
+
+- Private-value scanning checks every variable value against literal private values (tariff fields,
+  configuration values, and operational identifiers) and against the sanitizer rules for secrets,
+  machine paths, session identifiers, and session content. Exact canonical heading lines are the
+  only text removed from this scan, by whole-line equality; template words never exempt
+  user-authored text elsewhere.
+- Commercial and monetary terms are refused in every mode. In estimated and billed modes the
+  numeric scan fails closed on any absolute number not qualified as a structural exception: it
+  rejects currency amounts and names, per-unit rates, monetary claims, commercial-word lines with
+  unqualified numbers, and any remaining non-resource digit in prose or table cells.
+- The only numeric exceptions are context-scoped, structurally tokenized values: fixed template
+  heading and list ordinals, ISO dates and timestamps, issue and pull-request references, explicit
+  semantic versions, relative percentages attached to a measured metric, native resource
+  quantities in their natural unit, the fixed template table rows for affected results, rank,
+  occurrences, and independent samples, and lowercase percentile notation only when directly
+  attached to a measured duration metric (for example `active time p50 and p90`,
+  `active time p50/p90`, or that metric label in an allowed table field). Percentile tokens are
+  never stripped case-insensitively or globally: uppercase `P50` and any `pNN` outside an allowed
+  measured-metric context remain unqualified digits and are refused, including after commercial
+  wording such as a subscription price or tariff.
 
 ## Risks / Trade-offs
 
