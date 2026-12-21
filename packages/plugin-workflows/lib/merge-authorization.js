@@ -1,7 +1,7 @@
 import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
-import { MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewedDigestError, verifyEvidence, workspaceFilePresence, } from './evidence.js';
+import { committedChangeSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewedDigestError, verifyEvidence, workspaceFilePresence, } from './evidence.js';
 import { automaticMergeOutcome, automaticMergeTree, commitChanges, commitIdentity, defaultGit, firstParentCommits, GitError, isAncestor, readBlob, resolveCommit, treeBlobs, unmergedPaths, } from './git.js';
 import { archivedChangeReadiness, evaluateIntegrationReadiness, } from './integration-readiness.js';
 import { bindingAcceptsProvider, reviewerBinding } from './parity.js';
@@ -9,7 +9,9 @@ import { localRecordError } from './projection.js';
 import { pendingRollbackBlocks } from './publication-journal.js';
 import { concentratedClassSuffix, isTerminalReviewError } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
+import { reviewInputTree, scopedCommitTree, scopedReviewTree } from './review-snapshot.js';
 import { normalizeBlock, parseDelta, parseSpec } from './spec-conformance.js';
+import { reviewOwnedPaths } from './tasks.js';
 /**
  * The durable merge state and the managed change-merge decision. The state is a
  * workspace-local companion record beside the integration review record: it
@@ -932,6 +934,35 @@ export async function verifyCleanIntegrationCoverage(input) {
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     return digestError === undefined ? { ok: true } : { ok: false, detail: digestError };
+}
+/**
+ * A clean base update may preserve a PASS, but only while the current reviewed
+ * worktree still matches the resulting branch head. A committed or uncommitted
+ * self edit to the reviewed scope is not part of that automatic merge.
+ */
+export async function cleanTransitionWorktreeCurrent(workspace, change, currentDigest, record, runGit) {
+    if (currentDigest === undefined)
+        return false;
+    const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`);
+    if (plan === undefined)
+        return false;
+    const scoped = typeof record.scopeDigest === 'string';
+    const owned = scoped ? reviewOwnedPaths(plan.text, {}) : undefined;
+    if (scoped && (owned === undefined || owned.length === 0))
+        return false;
+    const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined);
+    if (head === undefined)
+        return false;
+    const committedDigest = await committedChangeSpecDigest(workspace, change, head, runGit).catch(() => undefined);
+    if (committedDigest === undefined || committedDigest !== currentDigest)
+        return false;
+    const changeDir = join(workspace, 'openspec', 'changes', change);
+    const signal = AbortSignal.timeout(60_000);
+    const worktree = owned === undefined
+        ? await reviewInputTree(workspace, { dir: changeDir }, runGit, signal).catch(() => undefined)
+        : await scopedReviewTree(workspace, changeDir, owned, runGit, signal);
+    const committed = await scopedCommitTree(workspace, changeDir, owned, head, runGit, signal);
+    return worktree !== undefined && committed !== undefined && worktree === committed;
 }
 /**
  * Read the standard integration record and decide whether its PASS covers the

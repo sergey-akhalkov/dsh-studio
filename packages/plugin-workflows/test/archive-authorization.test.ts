@@ -11,6 +11,7 @@ import { currentSpecDigest, reviewDigest } from '../src/host/evidence.ts'
 import { evaluateArchiveGate } from '../src/host/gates.ts'
 import { defaultGit } from '../src/host/git.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
+import { runManagedBaseUpdate } from '../src/host/merge-authorization.ts'
 import type { WorkflowReceipt } from '../src/host/receipts.ts'
 import { issueAdoptionReceipt } from '../src/host/receipts.ts'
 import { reviewInputTree } from '../src/host/review-snapshot.ts'
@@ -528,5 +529,59 @@ describe('agent archive conformance gate', () => {
     })
     expect(agent.kind).toBe('deny')
     expect(await authorizeUserArchive(workspace, 'auth', auth)).toEqual({ ok: true })
+  })
+
+  it('keeps the archive PASS through a clean base update and refuses a later edit', async () => {
+    const { workspace, changeDir, specDigest, auth } = await conformanceWorkspace()
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
+    }
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    }).trim()
+    const tree = await reviewInputTree(
+      workspace,
+      { dir: changeDir },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    const digest = reviewDigest({ scope: 'whole', specDigest, tree })
+    await writeIntegrationConformance(workspace, digest, { reviewedHead: head })
+    expect(
+      (await decideArchiveAuthorization(workspace, 'auth', { auth, definitions: [] })).kind,
+    ).toBe('allow')
+    git('branch', 'work', head)
+    git('branch', 'base', head)
+    git('checkout', 'base')
+    await writeFile(join(workspace, 'src', 'alpha.ts'), 'export const alpha = 2\n', 'utf8')
+    execFileSync('git', ['add', '-A'], { cwd: workspace, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'base advances alpha'], {
+      cwd: workspace,
+      stdio: 'ignore',
+    })
+    git('checkout', 'work')
+    const updated = await runManagedBaseUpdate({
+      workspace,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: defaultGit,
+    })
+    expect(updated).toMatchObject({ ok: true, transition: 'updated' })
+    const clean = await decideArchiveAuthorization(workspace, 'auth', {
+      auth,
+      definitions: [],
+    })
+    expect(clean.kind, clean.kind === 'deny' ? clean.reason : '').toBe('allow')
+    await writeFile(join(workspace, 'src', 'alpha.ts'), 'export const alpha = 3\n', 'utf8')
+    git('add', '-A')
+    git('commit', '-m', 'independent edit')
+    const edited = await decideArchiveAuthorization(workspace, 'auth', {
+      auth,
+      definitions: [],
+    })
+    expect(edited.kind).toBe('deny')
+    if (edited.kind === 'deny') expect(edited.reason).toContain('stale')
   })
 })

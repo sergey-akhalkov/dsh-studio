@@ -2,6 +2,7 @@ import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promise
 import { dirname, join } from 'node:path'
 import { CHANGE_NAME } from './command-parse.js'
 import {
+  committedChangeSpecDigest,
   MAX_REVIEW_RECORD_BYTES,
   readWorkspaceFile,
   reviewedDigestError,
@@ -33,8 +34,10 @@ import { localRecordError } from './projection.js'
 import { pendingRollbackBlocks } from './publication-journal.js'
 import { concentratedClassSuffix, isTerminalReviewError } from './review.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
+import { reviewInputTree, scopedCommitTree, scopedReviewTree } from './review-snapshot.js'
 import type { ReviewLiveEntry, ReviewSettledEntry } from './review-status.js'
 import { normalizeBlock, parseDelta, parseSpec } from './spec-conformance.js'
+import { reviewOwnedPaths } from './tasks.js'
 
 /**
  * The durable merge state and the managed change-merge decision. The state is a
@@ -1235,6 +1238,40 @@ export async function verifyCleanIntegrationCoverage(input: {
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   return digestError === undefined ? { ok: true } : { ok: false, detail: digestError }
+}
+
+/**
+ * A clean base update may preserve a PASS, but only while the current reviewed
+ * worktree still matches the resulting branch head. A committed or uncommitted
+ * self edit to the reviewed scope is not part of that automatic merge.
+ */
+export async function cleanTransitionWorktreeCurrent(
+  workspace: string,
+  change: string,
+  currentDigest: string | undefined,
+  record: Record<string, unknown>,
+  runGit: GitRunner,
+): Promise<boolean> {
+  if (currentDigest === undefined) return false
+  const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`)
+  if (plan === undefined) return false
+  const scoped = typeof record.scopeDigest === 'string'
+  const owned = scoped ? reviewOwnedPaths(plan.text, {}) : undefined
+  if (scoped && (owned === undefined || owned.length === 0)) return false
+  const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined)
+  if (head === undefined) return false
+  const committedDigest = await committedChangeSpecDigest(workspace, change, head, runGit).catch(
+    () => undefined,
+  )
+  if (committedDigest === undefined || committedDigest !== currentDigest) return false
+  const changeDir = join(workspace, 'openspec', 'changes', change)
+  const signal = AbortSignal.timeout(60_000)
+  const worktree =
+    owned === undefined
+      ? await reviewInputTree(workspace, { dir: changeDir }, runGit, signal).catch(() => undefined)
+      : await scopedReviewTree(workspace, changeDir, owned, runGit, signal)
+  const committed = await scopedCommitTree(workspace, changeDir, owned, head, runGit, signal)
+  return worktree !== undefined && committed !== undefined && worktree === committed
 }
 
 /**

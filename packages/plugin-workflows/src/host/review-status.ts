@@ -11,7 +11,6 @@ import {
   type Step,
 } from './definitions.js'
 import {
-  committedChangeSpecDigest,
   currentSpecDigest,
   MAX_REVIEW_RECORD_BYTES,
   readWorkspaceFile,
@@ -23,11 +22,16 @@ import {
   workspaceFilePresence,
 } from './evidence.js'
 import { isInside } from './fs-change.js'
-import { defaultGit, type GitRunner, resolveCommit } from './git.js'
+import type { GitRunner } from './git.js'
+import { defaultGit } from './git.js'
 import type { IntegrationReadiness } from './integration-readiness.js'
 import { SESSION_ID } from './involvement.js'
 import type { MergeConflictIdentity, MergeStateStatus } from './merge-authorization.js'
-import { conflictObligationStatus, verifyIntegrationCoverage } from './merge-authorization.js'
+import {
+  cleanTransitionWorktreeCurrent,
+  conflictObligationStatus,
+  verifyIntegrationCoverage,
+} from './merge-authorization.js'
 import {
   checkedTaskLines,
   portableTaskReview,
@@ -49,8 +53,6 @@ import { isCyberPolicyRecord } from './review-policy.js'
 import {
   reviewInputTree,
   type SnapshotFallbackCategory,
-  scopedCommitTree,
-  scopedReviewTree,
   snapshotFallbackCategoryOf,
 } from './review-snapshot.js'
 import {
@@ -64,7 +66,6 @@ import {
 import {
   numberedTasks,
   resolveTaskSection,
-  reviewOwnedPaths,
   sectionRecordId,
   type TaskSection,
   taskOf,
@@ -655,40 +656,6 @@ async function readSpecState(
     reviewer: nonEmpty(raw.reviewer) ?? nonEmpty(target.provider) ?? 'reviewer',
     ...(model === undefined ? {} : { model }),
   }
-}
-
-/**
- * A clean base update may preserve a PASS, but only while the current reviewed
- * worktree still matches the resulting branch head. A committed or uncommitted
- * self edit to the reviewed scope is not part of that automatic merge.
- */
-async function cleanTransitionWorktreeCurrent(
-  workspace: string,
-  change: string,
-  currentDigest: string | undefined,
-  record: Record<string, unknown>,
-  runGit: GitRunner,
-): Promise<boolean> {
-  if (currentDigest === undefined) return false
-  const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`)
-  if (plan === undefined) return false
-  const scoped = typeof record.scopeDigest === 'string'
-  const owned = scoped ? reviewOwnedPaths(plan.text, {}) : undefined
-  if (scoped && (owned === undefined || owned.length === 0)) return false
-  const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined)
-  if (head === undefined) return false
-  const committedDigest = await committedChangeSpecDigest(workspace, change, head, runGit).catch(
-    () => undefined,
-  )
-  if (committedDigest === undefined || committedDigest !== currentDigest) return false
-  const changeDir = join(workspace, 'openspec', 'changes', change)
-  const signal = AbortSignal.timeout(60_000)
-  const worktree =
-    owned === undefined
-      ? await reviewInputTree(workspace, { dir: changeDir }, runGit, signal).catch(() => undefined)
-      : await scopedReviewTree(workspace, changeDir, owned, runGit, signal)
-  const committed = await scopedCommitTree(workspace, changeDir, owned, head, runGit, signal)
-  return worktree !== undefined && committed !== undefined && worktree === committed
 }
 
 /**

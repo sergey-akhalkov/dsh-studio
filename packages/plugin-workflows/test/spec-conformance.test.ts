@@ -8,11 +8,13 @@ import {
   type FindingClass,
   normalizeFindingClass,
   parseReviewVerdict,
+  renderReviewPrompt,
 } from '../src/host/review.ts'
 import {
   conformanceRowsError,
   deriveExpectedConformance,
   deriveExpectedConformanceFromSpec,
+  isSafeConformanceId,
   normalizeConformanceKey,
   readExpectedConformance,
 } from '../src/host/spec-conformance.ts'
@@ -231,6 +233,105 @@ describe('expected conformance ID derivation', () => {
 
   it('normalizes heading keys by whitespace, case, and trimming', () => {
     expect(normalizeConformanceKey('  Foo   Bar  ')).toBe('foo bar')
+  })
+
+  it('accepts a comment before the first requirement and keeps composite keys distinct', () => {
+    const commented = [
+      '## ADDED Requirements',
+      '',
+      '<!-- Test coverage -->',
+      '',
+      '### Requirement: Alpha',
+      'Text.',
+      '',
+      '#### Scenario: One',
+      'Text.',
+      '',
+    ].join('\n')
+    const accepted = deriveExpectedConformanceFromSpec('workflows', commented)
+    expect(accepted.ok).toBe(true)
+    if (accepted.ok) {
+      expect(accepted.expected.ids).toEqual(['workflows::alpha', 'workflows::alpha::one'])
+    }
+
+    const first = deriveExpectedConformanceFromSpec('API', '### Requirement: Start::Ready\nText.\n')
+    const second = deriveExpectedConformanceFromSpec(
+      'API::Start',
+      '### Requirement: Ready\nText.\n',
+    )
+    expect(first.ok).toBe(true)
+    expect(second.ok).toBe(true)
+    if (first.ok && second.ok) {
+      expect(first.expected.ids[0]).not.toBe(second.expected.ids[0])
+    }
+    expect(
+      deriveExpectedConformanceFromSpec(
+        'API',
+        '### Requirement: Start::Ready\nText.\n### Requirement: start::ready\nText.\n',
+      ),
+    ).toMatchObject({ ok: false, error: expect.stringContaining('duplicate conformance ID') })
+  })
+
+  it('redacts sensitive heading values in stable IDs while keeping distinct keys distinct', () => {
+    const spec = [
+      '### Requirement: Reject token=alpha-secret',
+      'Text.',
+      '',
+      '#### Scenario: Deny password=beta-secret',
+      'Text.',
+      '',
+    ].join('\n')
+    const derived = deriveExpectedConformanceFromSpec('workflows', spec)
+    expect(derived.ok).toBe(true)
+    if (!derived.ok) return
+    for (const id of derived.expected.ids) {
+      expect(id).toContain('[secret]')
+      expect(id).not.toContain('alpha-secret')
+      expect(id).not.toContain('beta-secret')
+      expect(isSafeConformanceId(id)).toBe(true)
+    }
+    const variant = deriveExpectedConformanceFromSpec(
+      'workflows',
+      spec.replace('token=alpha-secret', 'token=gamma-secret'),
+    )
+    expect(variant.ok).toBe(true)
+    if (variant.ok) {
+      expect(variant.expected.ids[0]).not.toBe(derived.expected.ids[0])
+      expect(variant.expected.ids[0]).not.toContain('gamma-secret')
+    }
+    // A replay or record carrying the raw secret value in an ID is unsafe.
+    expect(isSafeConformanceId('workflows::reject token=alpha-secret')).toBe(false)
+    expect(
+      localRecordError(
+        baseLedgerRecord({
+          conformance: [
+            { id: 'workflows::reject token=alpha-secret', status: 'met', evidence: 'evidence' },
+          ],
+        }),
+      ),
+    ).toContain('sensitive')
+    const prompt = renderReviewPrompt({
+      instruction: 'review-integration',
+      rule: 'integration-review',
+      change: 'auth',
+      scope: 'whole',
+      phase: 'integration',
+      digest: DIGEST,
+      snapshot: true,
+      conformance: {
+        expected: derived.expected.ids,
+        prior: [
+          {
+            id: derived.expected.ids[0] ?? '',
+            status: 'met',
+            evidence: 'token=delta-secret implementation; test',
+          },
+        ],
+      },
+    })
+    expect(prompt).not.toContain('alpha-secret')
+    expect(prompt).not.toContain('delta-secret')
+    expect(prompt).toContain('[secret]')
   })
 })
 
@@ -487,15 +588,14 @@ describe('integration conformance verdict validation', () => {
     if (ordinary.ok) expect(ordinary.verdict).toBe('PASS')
   })
 
-  it('applies sanitization and text bounds to conformance evidence', () => {
-    const longEvidence = `token=supersecret ${'x'.repeat(3000)}`
-    const parsed = parseReviewVerdict(
+  it('rejects overlong evidence before truncation, accepts the bound, and sanitizes secrets', () => {
+    const overlong = parseReviewVerdict(
       fenced({
         digest: DIGEST,
         verdict: 'PASS',
         findings: [],
         conformance: [
-          { id: 'workflows::alpha', status: 'met', evidence: longEvidence },
+          { id: 'workflows::alpha', status: 'met', evidence: 'x'.repeat(2001) },
           allMet()[1],
         ],
       }),
@@ -503,13 +603,61 @@ describe('integration conformance verdict validation', () => {
       undefined,
       EXPECTED,
     )
-    expect(parsed.ok).toBe(true)
-    if (parsed.ok) {
-      const evidence = parsed.conformance?.[0]?.evidence ?? ''
+    expect(overlong.ok).toBe(false)
+    if (!overlong.ok) expect(overlong.error).toContain('2000')
+    const boundary = parseReviewVerdict(
+      fenced({
+        digest: DIGEST,
+        verdict: 'PASS',
+        findings: [],
+        conformance: [
+          { id: 'workflows::alpha', status: 'met', evidence: 'x'.repeat(2000) },
+          allMet()[1],
+        ],
+      }),
+      DIGEST,
+      undefined,
+      EXPECTED,
+    )
+    expect(boundary.ok).toBe(true)
+    const secret = parseReviewVerdict(
+      fenced({
+        digest: DIGEST,
+        verdict: 'PASS',
+        findings: [],
+        conformance: [
+          {
+            id: 'workflows::alpha',
+            status: 'met',
+            evidence: 'token=supersecret src/alpha.ts; test/alpha.test.ts passes',
+          },
+          allMet()[1],
+        ],
+      }),
+      DIGEST,
+      undefined,
+      EXPECTED,
+    )
+    expect(secret.ok).toBe(true)
+    if (secret.ok) {
+      const evidence = secret.conformance?.[0]?.evidence ?? ''
       expect(evidence).toContain('[secret]')
       expect(evidence).not.toContain('supersecret')
-      expect(evidence.length).toBeLessThanOrEqual(2000)
     }
+    expect(
+      localRecordError(
+        baseLedgerRecord({
+          conformance: [{ id: 'workflows::alpha', status: 'met', evidence: 'x'.repeat(2001) }],
+        }),
+      ),
+    ).toContain('2000')
+    expect(
+      localRecordError(
+        baseLedgerRecord({
+          findings: [{ ...testFinding(), evidence: 'x'.repeat(2001) }],
+        }),
+      ),
+    ).toContain('2000')
   })
 
   it('keeps an open prior conformance P1 blocking while an ordinary open P1 permits PASS', () => {
@@ -541,6 +689,108 @@ describe('integration conformance verdict validation', () => {
     const ordinary = passWithOpen('missing-test')
     expect(ordinary.ok).toBe(true)
     if (ordinary.ok) expect(ordinary.verdict).toBe('PASS')
+  })
+
+  it('keeps the blocking conformance link and class through intermediate FINDINGS', () => {
+    const gapFinding = {
+      severity: 'P1',
+      class: 'missing-test',
+      title: 'Gap linked through conformanceId',
+      evidence: 'the scenario fails',
+      fix: 'repair it',
+      previousId: 'f1',
+      conformanceId: 'workflows::alpha::one',
+    }
+    const prior = [
+      {
+        id: 'f1',
+        severity: 'P1' as const,
+        class: 'missing-test' as const,
+        conformanceId: 'workflows::alpha::one',
+      },
+    ]
+    // Any round that drops the gap link for an open confirmation is invalid.
+    const dropped = parseReviewVerdict(
+      fenced({
+        digest: DIGEST,
+        verdict: 'FINDINGS',
+        previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+        findings: [
+          { ...gapFinding, conformanceId: undefined },
+          { ...testFinding({ severity: 'P0', previousId: undefined }) },
+        ],
+        conformance: [
+          {
+            id: 'workflows::alpha',
+            status: 'met',
+            evidence: 'src/alpha.ts and test/alpha.test.ts',
+          },
+          { id: 'workflows::alpha::one', status: 'gap', evidence: 'the scenario fails' },
+        ],
+      }),
+      DIGEST,
+      prior,
+      EXPECTED,
+    )
+    expect(dropped.ok).toBe(false)
+    if (!dropped.ok) expect(dropped.error).toContain('conformanceId')
+    const kept = parseReviewVerdict(
+      fenced({
+        digest: DIGEST,
+        verdict: 'FINDINGS',
+        previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+        findings: [gapFinding],
+        conformance: [
+          {
+            id: 'workflows::alpha',
+            status: 'met',
+            evidence: 'src/alpha.ts and test/alpha.test.ts',
+          },
+          { id: 'workflows::alpha::one', status: 'gap', evidence: 'the scenario fails' },
+        ],
+      }),
+      DIGEST,
+      prior,
+      EXPECTED,
+    )
+    expect(kept.ok).toBe(true)
+    // A later PASS cannot close that link by dropping conformanceId or changing class.
+    const pass = parseReviewVerdict(
+      fenced({
+        digest: DIGEST,
+        verdict: 'PASS',
+        previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+        findings: [{ ...gapFinding, conformanceId: undefined }],
+        conformance: allMet(),
+      }),
+      DIGEST,
+      prior,
+      EXPECTED,
+    )
+    expect(pass.ok).toBe(false)
+    if (!pass.ok) expect(pass.error).toContain('blocking conformance')
+    const classChanged = parseReviewVerdict(
+      fenced({
+        digest: DIGEST,
+        verdict: 'FINDINGS',
+        previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+        findings: [
+          {
+            severity: 'P1',
+            class: 'missing-test',
+            title: 'Proposal contradiction downgraded',
+            evidence: 'evidence',
+            fix: 'repair',
+            previousId: 'f1',
+          },
+        ],
+        conformance: allMet(),
+      }),
+      DIGEST,
+      [{ id: 'f1', severity: 'P1', class: 'spec-conformance' }],
+      EXPECTED,
+    )
+    expect(classChanged.ok).toBe(false)
   })
 })
 

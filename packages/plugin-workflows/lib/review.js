@@ -8,15 +8,17 @@ import { retryReviewDefinitionId, reviewIdentityOf, reviewStoreOf, } from './def
 import { currentSpecDigest, declaresSkipSpecs, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewDigest, verifyEvidence, } from './evidence.js';
 import { isInside } from './fs-change.js';
 import { defaultGit, repositoryRoot, resolveCommit, worktreeDigest } from './git.js';
-import { reconcileConflictObligation, verifyCleanIntegrationCoverage, } from './merge-authorization.js';
+import { cleanTransitionWorktreeCurrent, reconcileConflictObligation, verifyCleanIntegrationCoverage, } from './merge-authorization.js';
 import { localRecordError } from './projection.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { cyberPolicyError, cyberPolicyGuidance, isCyberPolicyDiagnostic, isCyberPolicyRecord, } from './review-policy.js';
 import { classifyFailure } from './review-queue.js';
 import { reviewInputTree, scopedReviewTree } from './review-snapshot.js';
+import { MAX_FIELD_CHARS, reviewTextTooLong, sanitizeReviewText } from './review-text.js';
 import { setRunStatus, settleStep } from './runs.js';
-import { conformanceLedgerError, conformanceRowsError, readExpectedConformance, } from './spec-conformance.js';
+import { conformanceLedgerError, conformanceRowsError, integrationConformanceRecordError, isSafeConformanceId, readExpectedConformance, } from './spec-conformance.js';
 import { reviewOwnedPaths, sectionCoverage, sectionSelector } from './tasks.js';
+export { sanitizeReviewText } from './review-text.js';
 /**
  * The native review executor. It resolves a reviewer from the row's
  * `reviewers` map, renders a bundled instruction with the change, task and
@@ -414,24 +416,6 @@ export function sectionReviewDigest(section, artifactDigest, tree) {
         tree ?? '',
     ]);
 }
-const MAX_FIELD_CHARS = 2_000;
-/** Redact machine paths and credentials, then bound the result. */
-export function sanitizeReviewText(text, maximum = MAX_FIELD_CHARS) {
-    const redacted = text
-        .replace(/\bauthorization(?:\\?["'])?\s*[=:][\s\S]*?(?=\r?\n|$)/gi, '[secret]')
-        .replace(/\b(?:cookie|set-cookie)(?:\\?["'])?\s*[=:][\s\S]*?(?=\r?\n|$)/gi, '[secret]')
-        .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[secret]@')
-        .replace(/\bfile:\/\/[^\s"'`)]*/gi, '[path]')
-        .replace(/\b[A-Za-z]:[\\/][^\s"'`)]*/g, '[path]')
-        .replace(/\\\\[^\s"'`)]+/g, '[path]')
-        .replace(/~[/\\][^\s"'`)]*/g, '[path]')
-        .replace(/(^|[\s"'=([{<`])\/[^\s"'`)\]}<>]+/g, '$1[path]')
-        .replace(/\b[A-Za-z0-9_.-]*(?:token|password|passwd|secret|passphrase|api[_-]?key|apikey|private[_-]?key|cookie|session)[A-Za-z0-9_.-]*(?:\\?["'])?\s*[=:]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\\"(?:[^"\\]|\\.)*?\\"|\\'(?:[^'\\]|\\.)*?\\'|[^\s"',;}]+)/gi, '[secret]')
-        .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[secret]')
-        .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{12,}|ghp_[A-Za-z0-9]{20,}|xox[bap]-[A-Za-z0-9-]{10,})\b/g, '[secret]')
-        .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[secret]');
-    return redacted.length <= maximum ? redacted : `${redacted.slice(0, maximum - 1)}…`;
-}
 /** A bare JSON object carrying the verdict shape, when the reply has exactly one. */
 function bareVerdictPayload(text) {
     const trimmed = text.trim();
@@ -561,6 +545,14 @@ export function parseReviewVerdict(text, expectedDigest, prior, expectedConforma
         if (typeof raw.fix !== 'string' || raw.fix.trim() === '') {
             return { ok: false, error: `${position}.fix must be a non-empty string` };
         }
+        for (const field of ['title', 'evidence', 'fix']) {
+            if (reviewTextTooLong(raw[field])) {
+                return {
+                    ok: false,
+                    error: `${position}.${field} is over the ${String(MAX_FIELD_CHARS)}-character review text bound`,
+                };
+            }
+        }
         if (raw.conformanceId !== undefined &&
             (typeof raw.conformanceId !== 'string' || raw.conformanceId.trim() === '')) {
             return { ok: false, error: `${position}.conformanceId must be a non-empty string` };
@@ -600,15 +592,15 @@ export function parseReviewVerdict(text, expectedDigest, prior, expectedConforma
     }
     if (prior !== undefined) {
         const priorSeverities = new Map();
-        const priorClasses = new Map();
+        const priorEntries = new Map();
         for (const entry of prior) {
             if (typeof entry === 'string') {
                 priorSeverities.set(entry, undefined);
-                priorClasses.set(entry, undefined);
+                priorEntries.set(entry, undefined);
             }
             else {
                 priorSeverities.set(entry.id, entry.severity);
-                priorClasses.set(entry.id, entry.class);
+                priorEntries.set(entry.id, entry);
             }
         }
         const priorOrder = [...priorSeverities.keys()];
@@ -701,7 +693,7 @@ export function parseReviewVerdict(text, expectedDigest, prior, expectedConforma
             const confirmation = confirmed.find((entry) => entry.id === id);
             const finding = findings.find((entry) => entry.previousId === id);
             const original = priorSeverities.get(id);
-            const priorClass = priorClasses.get(id);
+            const priorEntry = priorEntries.get(id);
             if (confirmation === undefined || finding === undefined) {
                 return { ok: false, error: `the open prior finding "${id}" has no linked confirmation` };
             }
@@ -726,6 +718,30 @@ export function parseReviewVerdict(text, expectedDigest, prior, expectedConforma
                     error: `the open prior finding "${id}" confirmation and linked finding disagree on severity`,
                 };
             }
+            if (priorEntry !== undefined) {
+                if (priorEntry.conformanceId !== undefined) {
+                    if (finding.conformanceId !== priorEntry.conformanceId) {
+                        return {
+                            ok: false,
+                            error: `prior finding "${id}" repairs conformance gap "${priorEntry.conformanceId}", but its linked finding does not keep that conformanceId; preserve the blocking conformance link`,
+                        };
+                    }
+                }
+                else if (priorEntry.blockingConformance === true) {
+                    if (finding.class !== 'spec-conformance' && finding.conformanceId === undefined) {
+                        return {
+                            ok: false,
+                            error: `prior finding "${id}" is a blocking conformance finding; its linked finding must stay blocking`,
+                        };
+                    }
+                }
+                if (priorEntry.class === 'spec-conformance' && finding.class !== 'spec-conformance') {
+                    return {
+                        ok: false,
+                        error: `prior finding "${id}" is a blocking spec-conformance finding, but its linked finding changed class; preserve the blocking conformance class`,
+                    };
+                }
+            }
             if (verdict === 'PASS' &&
                 ((original ?? confirmation.severity ?? finding.severity) !== 'P1' ||
                     confirmation.severity !== 'P1' ||
@@ -735,7 +751,11 @@ export function parseReviewVerdict(text, expectedDigest, prior, expectedConforma
                     error: 'verdict PASS requires every open prior finding to be severity "P1"',
                 };
             }
-            if (verdict === 'PASS' && priorClass === 'spec-conformance') {
+            const priorBlocking = priorEntry !== undefined &&
+                (priorEntry.class === 'spec-conformance' ||
+                    priorEntry.conformanceId !== undefined ||
+                    priorEntry.blockingConformance === true);
+            if (verdict === 'PASS' && priorBlocking) {
                 return {
                     ok: false,
                     error: 'verdict PASS cannot leave a prior blocking conformance gap open; report it as FINDINGS',
@@ -762,6 +782,12 @@ export function parseReviewVerdict(text, expectedDigest, prior, expectedConforma
             if (typeof raw.id !== 'string' || raw.id.trim() === '') {
                 return { ok: false, error: `${position}.id must be a non-empty string` };
             }
+            if (!isSafeConformanceId(raw.id)) {
+                return {
+                    ok: false,
+                    error: `${position}.id carries a sensitive value; use the expected IDs`,
+                };
+            }
             if (!expectedSet.has(raw.id)) {
                 return {
                     ok: false,
@@ -779,6 +805,12 @@ export function parseReviewVerdict(text, expectedDigest, prior, expectedConforma
             }
             if (typeof raw.evidence !== 'string' || raw.evidence.trim() === '') {
                 return { ok: false, error: `${position}.evidence must be a non-empty string` };
+            }
+            if (reviewTextTooLong(raw.evidence)) {
+                return {
+                    ok: false,
+                    error: `${position}.evidence is over the ${String(MAX_FIELD_CHARS)}-character review text bound`,
+                };
             }
             seen.add(raw.id);
             conformance.push({
@@ -900,7 +932,8 @@ function previousFindingsBlock(previous) {
         lines.push('(none)');
     for (const entry of previous) {
         const finding = entry.finding;
-        lines.push(`- ${entry.id} [${finding.severity}] (${finding.class}) ${finding.title}`, `  - Evidence: ${finding.evidence}`, `  - Fix: ${finding.fix}`);
+        const gap = finding.conformanceId === undefined ? '' : ` [conformance gap: ${finding.conformanceId}]`;
+        lines.push(`- ${entry.id} [${finding.severity}] (${finding.class}) ${finding.title}${gap}`, `  - Evidence: ${finding.evidence}`, `  - Fix: ${finding.fix}`);
     }
     return lines.join('\n');
 }
@@ -938,8 +971,9 @@ function priorConformanceBlock(prior) {
     const lines = ['## Prior conformance ledger', ''];
     if (prior.length === 0)
         lines.push('(none)');
-    for (const row of prior)
-        lines.push(`- ${row.id} [${row.status}] ${row.evidence}`);
+    for (const row of prior) {
+        lines.push(`- ${sanitizeReviewText(row.id)} [${row.status}] ${sanitizeReviewText(row.evidence)}`);
+    }
     return lines.join('\n');
 }
 /** Render the bundled instruction with the review's digest-bound context. */
@@ -1008,7 +1042,7 @@ export function renderReviewPrompt(input) {
         if (input.conformance.expected.length === 0)
             lines.push('(none)');
         for (const id of input.conformance.expected)
-            lines.push(`- ${id}`);
+            lines.push(`- ${sanitizeReviewText(id)}`);
         if (input.conformance.prior !== undefined) {
             lines.push('', priorConformanceBlock(input.conformance.prior), '', 'This focused re-review must return the complete current conformance ledger: re-verify rows affected by the diff against the current tree and retain the prior evidence for unaffected rows.');
         }
@@ -2093,12 +2127,27 @@ export async function readSettledReviewRound(input) {
                 });
                 if (!clean.ok)
                     return undefined;
+                const currentDigest = await currentSpecDigest(input.workspace, input.change);
+                const worktreeCurrent = await cleanTransitionWorktreeCurrent(input.workspace, input.change, currentDigest, record, defaultGit);
+                if (!worktreeCurrent)
+                    return undefined;
                 coveredByClean = true;
             }
         }
         if (!coveredByClean && !digests.includes(record.digest) && !scoped) {
             return undefined;
         }
+    }
+    if (record.verdict === 'PASS' &&
+        spec.scope !== 'task' &&
+        reviewPhase(spec.scope, spec.phase) === 'integration') {
+        const ledgerError = await integrationConformanceRecordError({
+            workspace: input.workspace,
+            change: input.change,
+            record: record,
+        });
+        if (ledgerError !== undefined)
+            return undefined;
     }
     return {
         record,
@@ -2149,15 +2198,37 @@ export async function settleStoredReviewRound(input) {
                 runGit: context.runGit ?? defaultGit,
             });
             if (clean.ok) {
-                accepted = true;
-                acceptedEvidence = {
-                    kind: 'record',
-                    path: settled.recordPath,
-                    digest: settled.digest,
-                };
+                const currentDigest = await currentSpecDigest(context.workspace, settled.record.change);
+                const worktreeCurrent = await cleanTransitionWorktreeCurrent(context.workspace, settled.record.change, currentDigest, settled.record, context.runGit ?? defaultGit);
+                if (worktreeCurrent) {
+                    accepted = true;
+                    acceptedEvidence = {
+                        kind: 'record',
+                        path: settled.recordPath,
+                        digest: settled.digest,
+                    };
+                }
+                else {
+                    cleanDetail = 'the worktree has changes after the clean base update';
+                }
             }
             else {
                 cleanDetail = clean.detail;
+            }
+        }
+        if (accepted &&
+            settled.record.verdict === 'PASS' &&
+            step.review !== undefined &&
+            step.review.scope !== 'task' &&
+            reviewPhase(step.review.scope, step.review.phase) === 'integration') {
+            const ledgerError = await integrationConformanceRecordError({
+                workspace: context.workspace,
+                change: settled.record.change,
+                record: settled.record,
+            });
+            if (ledgerError !== undefined) {
+                accepted = false;
+                cleanDetail = ledgerError;
             }
         }
         if (accepted) {
@@ -2563,6 +2634,7 @@ async function focusedAttempt(input, record, expectedConformance) {
                 id,
                 severity: finding.severity,
                 class: finding.class,
+                ...(finding.conformanceId === undefined ? {} : { conformanceId: finding.conformanceId }),
             })),
             context: {
                 previous,
@@ -2608,6 +2680,7 @@ async function focusedAttempt(input, record, expectedConformance) {
             id,
             severity: finding.severity,
             class: finding.class,
+            ...(finding.conformanceId === undefined ? {} : { conformanceId: finding.conformanceId }),
         })),
         context: {
             previous,

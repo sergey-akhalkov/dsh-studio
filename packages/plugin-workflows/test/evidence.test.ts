@@ -1328,6 +1328,7 @@ describe('reviewed revision evidence', () => {
         scopeDigest: digest,
         reviewedHead: reviewed,
         verdict: 'PASS',
+        conformance: [],
         findings: [
           {
             severity: 'P1',
@@ -1388,6 +1389,72 @@ describe('reviewed revision evidence', () => {
       await verifyEvidence(integrationEvidence, { workspace: root, values, runGit: defaultGit }),
     ).toMatchObject({ ok: true })
     await writeArtifact(root, path, `${JSON.stringify({ ...record, reviewedHead: reviewed })}\n`)
+    expect(await verifyEvidence(integrationEvidence, explicit)).toMatchObject({ ok: true })
+  })
+
+  it('refuses explicit reuse of an integration PASS with a missing or incomplete ledger', async () => {
+    const root = await gitRepository()
+    await writeArtifact(
+      root,
+      'openspec/changes/auth/tasks.md',
+      '# Tasks\n\n- [x] 1.1 Add the engine\n',
+    )
+    await writeArtifact(
+      root,
+      'openspec/changes/auth/specs/workflows/spec.md',
+      '## ADDED Requirements\n\n### Requirement: Alpha\nText.\n\n#### Scenario: One\nText.\n',
+    )
+    await writeArtifact(root, 'src/app.ts', 'one\n')
+    const reviewed = await commit(root, 'reviewed')
+    const specDigest = await currentSpecDigest(root, 'auth')
+    if (specDigest === undefined) throw new Error('the spec digest is unavailable')
+    const tree = await reviewInputTree(
+      root,
+      { dir: join(root, 'openspec', 'changes', 'auth') },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    const digest = reviewDigest({ scope: 'whole', specDigest, tree })
+    const path = '.dsh/workflows/records/integration-review/auth/integration.json'
+    const base = {
+      rule: 'integration-review',
+      change: 'auth',
+      phase: 'integration',
+      scope: 'whole',
+      digest,
+      reviewedHead: reviewed,
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+    }
+    const explicit = {
+      workspace: root,
+      values: { ...values, explicitReview: true },
+      runGit: defaultGit,
+    }
+    await writeArtifact(root, path, `${JSON.stringify(base)}\n`)
+    expect(await verifyEvidence(integrationEvidence, explicit)).toMatchObject({ ok: false })
+    await writeArtifact(
+      root,
+      path,
+      `${JSON.stringify({
+        ...base,
+        conformance: [{ id: 'workflows::alpha', status: 'met', evidence: 'src/app.ts; test' }],
+      })}\n`,
+    )
+    expect(await verifyEvidence(integrationEvidence, explicit)).toMatchObject({ ok: false })
+    await writeArtifact(
+      root,
+      path,
+      `${JSON.stringify({
+        ...base,
+        conformance: [
+          { id: 'workflows::alpha', status: 'met', evidence: 'src/app.ts; test' },
+          { id: 'workflows::alpha::one', status: 'met', evidence: 'src/app.ts; test' },
+        ],
+      })}\n`,
+    )
     expect(await verifyEvidence(integrationEvidence, explicit)).toMatchObject({ ok: true })
   })
 

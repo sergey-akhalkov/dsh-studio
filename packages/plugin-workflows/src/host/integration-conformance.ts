@@ -1,18 +1,15 @@
 import { join } from 'node:path'
 import { CHANGE_NAME } from './command-parse.js'
 import {
+  currentSpecDigest,
   declaresSkipSpecs,
   MAX_REVIEW_RECORD_BYTES,
   readWorkspaceFile,
-  verifyEvidence,
 } from './evidence.js'
 import { defaultGit, type GitRunner } from './git.js'
+import { cleanTransitionWorktreeCurrent, verifyIntegrationCoverage } from './merge-authorization.js'
 import { localRecordError } from './projection.js'
-import {
-  conformanceLedgerError,
-  type ReviewConformanceRow,
-  readExpectedConformance,
-} from './spec-conformance.js'
+import { integrationConformanceLedgerDetail, readExpectedConformance } from './spec-conformance.js'
 
 /**
  * The agent archive conformance gate: the current integration PASS must carry
@@ -108,66 +105,35 @@ export async function integrationConformanceStatus(
           : `the current integration-review verdict is ${String(parsed.verdict)}, not PASS; run a fresh integration review`,
     }
   }
-  if (parsed.conformance === undefined) {
-    return {
-      ok: false,
-      detail:
-        'the current integration-review PASS predates the conformance ledger and needs a fresh integration review',
-    }
-  }
-  const ledgerError = conformanceLedgerError(
-    parsed.conformance,
-    parsed.findings as readonly { readonly class?: unknown; readonly conformanceId?: unknown }[],
-    'PASS',
-  )
+  const ledgerError = integrationConformanceLedgerDetail(parsed, derived.expected)
   if (ledgerError !== undefined) {
     return {
       ok: false,
-      detail: `the integration-review PASS conformance ledger is invalid (${ledgerError}); run a fresh integration review`,
+      detail: ledgerError,
     }
   }
-  const rows = parsed.conformance as readonly ReviewConformanceRow[]
-  const expectedIds = derived.expected.ids
-  const seen = new Set(rows.map((row) => row.id))
-  const missing = expectedIds.filter((id) => !seen.has(id))
-  const unknown = rows.map((row) => row.id).filter((id) => !expectedIds.includes(id))
-  const gaps = rows.filter((row) => row.status !== 'met').map((row) => row.id)
-  if (gaps.length > 0) {
+  const coverage = await verifyIntegrationCoverage({ workspace, change, runGit })
+  if (!coverage.ok) {
     return {
       ok: false,
-      detail: `the integration-review PASS conformance ledger has unresolved conformance gap(s): ${gaps.slice(0, 5).join(', ')}${gaps.length > 5 ? '…' : ''}; repair the gaps and run a fresh integration review`,
+      detail: `the integration-review PASS is stale for the current plan or worktree: ${coverage.detail ?? 'the reviewed evidence is not current'}`,
     }
   }
-  if (missing.length > 0 || unknown.length > 0) {
-    const parts: string[] = []
-    if (missing.length > 0) {
-      parts.push(`missing ${missing.slice(0, 5).join(', ')}${missing.length > 5 ? '…' : ''}`)
-    }
-    if (unknown.length > 0) {
-      parts.push(`unknown ${unknown.slice(0, 5).join(', ')}${unknown.length > 5 ? '…' : ''}`)
-    }
-    return {
-      ok: false,
-      detail: `the integration-review PASS conformance ledger does not match the current expected IDs (${parts.join('; ')}); run a fresh integration review`,
-    }
-  }
-  const current = await verifyEvidence(
-    {
-      kind: 'record',
-      rule: 'integration-review',
-      change: '{name}',
-      phase: 'integration',
-      scope: 'whole',
-      verdict: 'PASS',
-      digest: 'current-worktree',
-      path,
-    },
-    { workspace, values: { name: change }, runGit },
-  )
-  if (!current.ok) {
-    return {
-      ok: false,
-      detail: `the integration-review PASS is stale for the current plan or worktree: ${current.failure.detail}`,
+  if (coverage.cleanTransition) {
+    const currentDigest = await currentSpecDigest(workspace, change)
+    const worktreeCurrent = await cleanTransitionWorktreeCurrent(
+      workspace,
+      change,
+      currentDigest,
+      parsed,
+      runGit,
+    )
+    if (!worktreeCurrent) {
+      return {
+        ok: false,
+        detail:
+          'the integration-review PASS is stale for the current plan or worktree: the worktree carries changes after the clean base update',
+      }
     }
   }
   return { ok: true }

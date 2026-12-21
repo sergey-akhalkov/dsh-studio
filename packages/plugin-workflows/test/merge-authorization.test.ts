@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { currentSpecDigest, scopedCurrentWorktreeDigest } from '../src/host/evidence.ts'
 import { defaultGit, type GitRunner } from '../src/host/git.ts'
+import { integrationConformanceStatus } from '../src/host/integration-conformance.ts'
 import {
   authorizeMerge,
   conflictObligationStatus,
@@ -134,6 +135,7 @@ async function integrationPass(
       reviewedHead,
       verdict: 'PASS',
       findings: [],
+      conformance: [],
       target: { provider: 'spawn' },
       time: '2026-01-01T00:00:00.000Z',
       ...extra,
@@ -1072,6 +1074,9 @@ describe('managed merge authorization', () => {
         runGit: defaultGit,
       }),
     ).toMatchObject({ ok: true, cleanTransition: true })
+    expect(
+      await integrationConformanceStatus({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toEqual({ ok: true })
     const cleanAuthorized = await authorizeMerge({
       workspace: root,
       change: 'auth',
@@ -1082,7 +1087,13 @@ describe('managed merge authorization', () => {
     if (!cleanAuthorized.ok) throw new Error(cleanAuthorized.reason)
     // A normal commit after the reviewed revision is not a clean base merge.
     await write(root, 'src/engine.ts', 'export const engine = 3\n')
+    expect(
+      await integrationConformanceStatus({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ok: false, detail: expect.stringContaining('stale') })
     await commit(root, 'unreviewed edit')
+    expect(
+      await integrationConformanceStatus({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ok: false, detail: expect.stringContaining('stale') })
     expect(
       await authorizeMerge({
         workspace: root,

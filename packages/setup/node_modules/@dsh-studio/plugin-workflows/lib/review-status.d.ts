@@ -1,5 +1,5 @@
 import { type Definition, type RecordEvidence } from './definitions.js';
-import { type GitRunner } from './git.js';
+import type { GitRunner } from './git.js';
 import type { IntegrationReadiness } from './integration-readiness.js';
 import type { MergeConflictIdentity, MergeStateStatus } from './merge-authorization.js';
 import { type SnapshotFallbackCategory } from './review-snapshot.js';

@@ -5,6 +5,7 @@ import { type GitRunner } from './git.js';
 import { type FailureClass } from './review-queue.js';
 import { type WorkflowRun } from './runs.js';
 import { type ReviewConformanceRow } from './spec-conformance.js';
+export { sanitizeReviewText } from './review-text.js';
 export type { ReviewConformanceRow } from './spec-conformance.js';
 /**
  * The native review executor. It resolves a reviewer from the row's
@@ -95,6 +96,10 @@ export interface ReviewPriorFinding {
     readonly severity: 'P0' | 'P1';
     /** A prior blocking conformance finding stays blocking while open. */
     readonly class?: FindingClass;
+    /** The conformance gap row this blocking finding repairs, when it has one. */
+    readonly conformanceId?: string;
+    /** An explicit blocking-conformance marker survives a class or link change. */
+    readonly blockingConformance?: boolean;
 }
 export type ReviewVerdict = 'PASS' | 'FINDINGS' | 'ERROR';
 /** Where a reviewer comes from: a profile target id, never a provider. */
@@ -280,8 +285,6 @@ export interface ReviewRecord {
     /** The actual publication time; older records lack it and fall back to `time`. */
     readonly settledAt?: string;
 }
-/** Redact machine paths and credentials, then bound the result. */
-export declare function sanitizeReviewText(text: string, maximum?: number): string;
 export type ParsedVerdict = {
     readonly ok: true;
     readonly verdict: 'PASS' | 'FINDINGS';

@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { parseDocument } from 'yaml';
 import { CHANGE_NAME, parseOpenspecCommand } from './command-parse.js';
 import { globMatches } from './evaluate.js';
 import { isInside } from './fs-change.js';
@@ -10,7 +9,9 @@ import { COMMIT_ID, commitChanges, ignoredForDigest, isAncestor, readBlob, resol
 import { bindingAcceptsProvider, readPortableApproval, reviewerBinding, taskReviewCoverage, } from './parity.js';
 import { checkpointRecordError, localRecordError, portableRecordError } from './projection.js';
 import { containsHarnessState, reviewInputTree, scopedCommitTree, scopedReviewTree, } from './review-snapshot.js';
+import { declaresSkipSpecs, declaresSkipSpecsText, integrationConformanceRecordError, } from './spec-conformance.js';
 import { reviewOwnedPaths } from './tasks.js';
+export { declaresSkipSpecs, declaresSkipSpecsText } from './spec-conformance.js';
 /** A validated checkpoint record path a host-computed context value may carry. */
 const CHECKPOINT_PATH = /^\.dsh\/work-checkpoints\/[a-f0-9]{16}\/[0-9]+\.json$/u;
 /** A portable review task id a host-computed context value may carry. */
@@ -386,45 +387,6 @@ function hashParts(parts) {
         hash.update('\0');
     }
     return hash.digest('hex');
-}
-/**
- * Whether the metadata text declares the boolean `skip_specs: true`. The YAML
- * document is parsed and resolved the way OpenSpec parses it: duplicate keys
- * (including a quoted or escaped spelling of the same key) are invalid metadata
- * and fail closed, quoted keys and aliases decode to the same field, and a
- * string `"true"` is not the boolean.
- */
-export function declaresSkipSpecsText(text) {
-    try {
-        const document = parseDocument(text);
-        if (document.errors.length > 0)
-            return false;
-        const value = document.toJS();
-        return (typeof value === 'object' &&
-            value !== null &&
-            !Array.isArray(value) &&
-            value.skip_specs === true);
-    }
-    catch {
-        return false;
-    }
-}
-/**
- * Whether the change's `.openspec.yaml` declares `skip_specs: true`. The marker
- * only counts while the file resolves inside the change directory; a link out of
- * the workspace is not a declaration.
- */
-export async function declaresSkipSpecs(changeDir) {
-    try {
-        const root = await realpath(changeDir);
-        const target = await realpath(join(changeDir, '.openspec.yaml'));
-        if (!isInside(root, target))
-            return false;
-        return declaresSkipSpecsText(await readFile(target, 'utf8'));
-    }
-    catch {
-        return false;
-    }
 }
 /**
  * The change artifact digest over an already-read file set, keyed by the
@@ -866,6 +828,14 @@ async function recordCheck(evidence, context, item) {
         });
         if (digestError !== undefined) {
             return mismatch(`an explicit integration review cannot reuse a PASS whose revision binding fails: ${digestError}; dispatch a new review`, path.text, item);
+        }
+        const conformanceError = await integrationConformanceRecordError({
+            workspace: context.workspace,
+            change: changeText,
+            record,
+        });
+        if (conformanceError !== undefined) {
+            return mismatch(`an explicit integration review cannot reuse a PASS without a complete current conformance ledger: ${conformanceError}; dispatch a new review`, path.text, item);
         }
     }
     // An explicit review start reopens an earlier ERROR so a retry can dispatch a
