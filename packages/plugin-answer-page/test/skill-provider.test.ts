@@ -431,7 +431,7 @@ describe('answer-page plugin', () => {
       'If the render still fails after two fixes, preserve the chat answer, answer in text and say that no page was produced, and omit any report link or presentation card; never present a missing or stale report, and leave any existing report unchanged rather than presenting it as the current result.',
     )
     expect(suffix).toContain(
-      'If Node.js is missing or older than 20, tell the user the renderer requires Node.js 20 or newer and stop.',
+      'If Node.js is missing or older than 20, tell the user the renderer requires Node.js 20 or newer, write no report artifacts, and do not invoke the packaged renderer directly; preserve the chat answer, say that no report was produced, and omit any report link or presentation card; never present a missing or stale report, and leave any existing report unchanged rather than presenting it as the current result.',
     )
   })
 
