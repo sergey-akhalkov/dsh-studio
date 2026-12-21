@@ -165,6 +165,7 @@ export function reconcileExistingWork(candidate, existing) {
     const normalizedPart = normalizeIdentityPart(part);
     const candidateFingerprint = tokenomicsFingerprint(titleOfCandidate(candidate));
     const issues = existing.issues ?? [];
+    const issueFor = (number) => number === undefined ? undefined : issues.find((issue) => issue.number === number);
     const relatedMeasurement = candidate.type === 'optimization'
         ? issues.find((issue) => {
             const parsed = parseCanonicalTitle(issue.title);
@@ -193,6 +194,20 @@ export function reconcileExistingWork(candidate, existing) {
         references: input.refs,
         ...relatedFields,
     });
+    const pendingResult = (input) => ({
+        candidateId: candidate.id,
+        identity,
+        status: 'implemented',
+        action: 'none',
+        coverage: 'full',
+        ...(input.issue === undefined ? {} : { canonicalIssue: input.issue }),
+        canonicalTitle: input.title ?? titleOfCandidate(candidate),
+        canonicalFingerprint: input.title === undefined ? candidateFingerprint : tokenomicsFingerprint(input.title),
+        reason: 'follow-up verification is pending on insufficient comparable observations; the existing issue stays unchanged',
+        references: input.refs,
+        ...relatedFields,
+    });
+    let recurrenceVerdict = false;
     const issueMatches = (issue) => {
         const parsed = parseCanonicalTitle(issue.title);
         if (parsed !== undefined) {
@@ -260,7 +275,7 @@ export function reconcileExistingWork(candidate, existing) {
         if (stopsRecurrence(issue.followUp)) {
             return improvedResult({ refs, issue: issue.number, title: canonicalTitle });
         }
-        if (issue.implemented === true || issue.merged === true) {
+        if (!recurrenceVerdict && (issue.implemented === true || issue.merged === true)) {
             return {
                 candidateId: candidate.id,
                 identity,
@@ -369,6 +384,80 @@ export function reconcileExistingWork(candidate, existing) {
             ...relatedFields,
         };
     }
+    const latestVerdict = (() => {
+        const followUps = existing.followUps ?? [];
+        for (let index = followUps.length - 1; index >= 0; index -= 1) {
+            const entry = followUps[index];
+            if (entry === undefined)
+                continue;
+            if (entry.type !== undefined && entry.type !== candidate.type)
+                continue;
+            if (normalizeIdentityPart(entry.component) !== component)
+                continue;
+            if (!mechanismsEquivalent(entry.mechanism, normalizedPart))
+                continue;
+            const linked = issueFor(entry.issue);
+            return {
+                verdict: entry.followUp,
+                ...(entry.issue === undefined ? {} : { issue: entry.issue }),
+                ...(linked === undefined ? {} : { title: linked.title }),
+                refs: entry.issue === undefined ? [] : [`issue:#${String(entry.issue)}`],
+            };
+        }
+        const issueEntries = issues.filter((issue) => issue.followUp !== undefined && issueMatches(issue));
+        for (let index = issueEntries.length - 1; index >= 0; index -= 1) {
+            const issue = issueEntries[index];
+            if (issue?.followUp === undefined)
+                continue;
+            return {
+                verdict: issue.followUp,
+                issue: issue.number,
+                title: issue.title,
+                refs: [`issue:#${String(issue.number)}`],
+            };
+        }
+        const recordEntries = (existing.privateRecords ?? []).filter((record) => record.association !== 'uncertain' &&
+            record.followUp !== undefined &&
+            (record.type === undefined || record.type === candidate.type) &&
+            normalizeIdentityPart(record.component) === component &&
+            normalizeIdentityPart(record.mechanism) === normalizedPart &&
+            criteriaMatch(record, candidate));
+        for (let index = recordEntries.length - 1; index >= 0; index -= 1) {
+            const record = recordEntries[index];
+            if (record?.followUp === undefined)
+                continue;
+            const linked = issueFor(record.issue);
+            return {
+                verdict: record.followUp,
+                ...(record.issue === undefined ? {} : { issue: record.issue }),
+                ...(linked === undefined ? {} : { title: linked.title }),
+                refs: [
+                    `private:${record.id}`,
+                    ...(record.issue === undefined ? [] : [`issue:#${String(record.issue)}`]),
+                ],
+            };
+        }
+        return undefined;
+    })();
+    if (latestVerdict !== undefined) {
+        if (latestVerdict.verdict.status === 'improved' && latestVerdict.verdict.stopRecurrence) {
+            return improvedResult({
+                refs: latestVerdict.refs,
+                ...(latestVerdict.issue === undefined ? {} : { issue: latestVerdict.issue }),
+                ...(latestVerdict.title === undefined ? {} : { title: latestVerdict.title }),
+            });
+        }
+        if (latestVerdict.verdict.status === 'pending' || latestVerdict.verdict.status === 'improved') {
+            return pendingResult({
+                refs: latestVerdict.refs,
+                ...(latestVerdict.issue === undefined ? {} : { issue: latestVerdict.issue }),
+                ...(latestVerdict.title === undefined ? {} : { title: latestVerdict.title }),
+            });
+        }
+    }
+    recurrenceVerdict =
+        latestVerdict?.verdict.status === 'missed-target' ||
+            latestVerdict?.verdict.status === 'regressed';
     // Implemented work in a pull request, active change, or private record wins over
     // commenting on or reopening an older canonical issue.
     const changeMatches = (entry) => (entry.type === undefined || entry.type === candidate.type) &&
@@ -376,7 +465,8 @@ export function reconcileExistingWork(candidate, existing) {
         (entry.mechanism === undefined || normalizeIdentityPart(entry.mechanism) === normalizedPart) &&
         criteriaMatch(entry, candidate);
     for (const change of existing.activeChanges ?? []) {
-        if (change.association !== 'uncertain' &&
+        if (!recurrenceVerdict &&
+            change.association !== 'uncertain' &&
             change.coverage === 'full' &&
             (change.implemented === true || change.archived === true) &&
             changeMatches(change)) {
@@ -393,7 +483,9 @@ export function reconcileExistingWork(candidate, existing) {
         }
     }
     for (const pull of existing.pullRequests ?? []) {
-        if (pull.association === 'uncertain' || (pull.merged !== true && pull.implemented !== true)) {
+        if (recurrenceVerdict ||
+            pull.association === 'uncertain' ||
+            (pull.merged !== true && pull.implemented !== true)) {
             continue;
         }
         const text = `${pull.title}\n${pull.body ?? ''}`;
@@ -426,7 +518,8 @@ export function reconcileExistingWork(candidate, existing) {
         }
     }
     for (const record of existing.privateRecords ?? []) {
-        if (record.association !== 'uncertain' &&
+        if (!recurrenceVerdict &&
+            record.association !== 'uncertain' &&
             record.implemented === true &&
             (record.type === undefined || record.type === candidate.type) &&
             normalizeIdentityPart(record.component) === component &&
@@ -445,44 +538,6 @@ export function reconcileExistingWork(candidate, existing) {
             };
         }
     }
-    const issueFor = (number) => number === undefined ? undefined : issues.find((issue) => issue.number === number);
-    for (const entry of existing.followUps ?? []) {
-        if (!stopsRecurrence(entry.followUp))
-            continue;
-        if (entry.type !== undefined && entry.type !== candidate.type)
-            continue;
-        if (normalizeIdentityPart(entry.component) !== component)
-            continue;
-        if (normalizeIdentityPart(entry.mechanism) !== normalizedPart)
-            continue;
-        const linked = issueFor(entry.issue);
-        return improvedResult({
-            refs: entry.issue === undefined ? [] : [`issue:#${String(entry.issue)}`],
-            ...(entry.issue === undefined ? {} : { issue: entry.issue }),
-            ...(linked === undefined ? {} : { title: linked.title }),
-        });
-    }
-    for (const record of existing.privateRecords ?? []) {
-        if (record.association === 'uncertain' || !stopsRecurrence(record.followUp))
-            continue;
-        if (record.type !== undefined && record.type !== candidate.type)
-            continue;
-        if (normalizeIdentityPart(record.component) !== component)
-            continue;
-        if (normalizeIdentityPart(record.mechanism) !== normalizedPart)
-            continue;
-        if (!criteriaMatch(record, candidate))
-            continue;
-        const linked = issueFor(record.issue);
-        return improvedResult({
-            refs: [
-                `private:${record.id}`,
-                ...(record.issue === undefined ? [] : [`issue:#${String(record.issue)}`]),
-            ],
-            ...(record.issue === undefined ? {} : { issue: record.issue }),
-            ...(linked === undefined ? {} : { title: linked.title }),
-        });
-    }
     for (const issue of issues) {
         if (!issueMatches(issue))
             continue;
@@ -493,6 +548,8 @@ export function reconcileExistingWork(candidate, existing) {
     const matchChange = changeMatches;
     for (const change of existing.activeChanges ?? []) {
         if (!matchChange(change))
+            continue;
+        if (recurrenceVerdict && (change.implemented === true || change.archived === true))
             continue;
         if (change.association === 'uncertain') {
             return {
@@ -574,6 +631,8 @@ export function reconcileExistingWork(candidate, existing) {
                 (candidate.type === 'optimization' ? /optimi[sz]/iu : /measur/iu).test(text));
         if (!matches)
             continue;
+        if (recurrenceVerdict && (pull.merged === true || pull.implemented === true))
+            continue;
         if (pull.association === 'uncertain') {
             return {
                 candidateId: candidate.id,
@@ -616,6 +675,8 @@ export function reconcileExistingWork(candidate, existing) {
                     ...relatedFields,
                 };
             }
+            if (recurrenceVerdict && record.implemented === true)
+                continue;
             if (record.implemented === true) {
                 return {
                     candidateId: candidate.id,

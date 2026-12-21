@@ -109,10 +109,16 @@ independently of a cap above one; a published, quiet, or withheld window is term
 GitHub result stays `pending` and replays the same frozen intent; a definitive pre-send sanitizer
 or commercial disclosure refusal becomes `withheld` and frees only the next daily occurrence.
 Recovery resumes a claimed or pending occurrence, treats multiple unmatched missed recurrences as
-ambiguous with a remedy, and never reconsiders a terminal occurrence. Rollback is to disable the
-job and run sync, preserving historical issues, private window records, unresolved publication
-intents, and owner-managed tariffs; package downgrade follows the setup rollback procedure and
-never modifies provider billing.
+ambiguous with a remedy, and never reconsiders a terminal occurrence. Overlapping general and detail
+confirmed charges that reference the same expenses count once, and unprovable independence leaves
+monetary effectiveness unknown without a fabricated total; comparative candidates are comparable by
+measured population and basis rather than signal id. Existing-work reconciliation uses the latest
+confirmed follow-up verdict for the identity before merged or implemented flags, keeping pending
+observations unchanged and missed-target or regressed findings eligible; measurement requests apply the
+same reconciliation eligibility while preserving actual ranks and returning quiet when none eligible.
+Rollback is to disable the job and run sync, preserving historical issues, private window records,
+unresolved publication intents, and owner-managed tariffs; package downgrade follows the setup
+rollback procedure and never modifies provider billing.
 
 ## The registry
 
@@ -136,9 +142,9 @@ never modifies provider billing.
 - `jobs` merges by `id` over the shipped defaults: a field present in the file wins; a new id is
   added; an id omitted from the file keeps its default. Disable a default job with
   `"enabled": false`.
-- Every job has a `kind` (`proposal`, `discovery`, `implementation`, `monitor`), a `skill`, an
-  `enabled` flag, an rrule (one `DTSTART` line and one `RRULE` line), and a `cap`. Exactly one
-  monitor entry is allowed.
+- Every job has a `kind` (`proposal`, `discovery`, `implementation`, `dependency-update`, `monitor`,
+  or `release`), a `skill`, an `enabled` flag, an rrule (one `DTSTART` line and one `RRULE` line), and
+  a `cap`. Exactly one monitor entry is allowed.
 - `app` is required for the preflight; `repository` defaults to `gh repo view`; `checkout` defaults to
   a sibling directory `<main>-automation`.
 - `labels.approval` is the owner's selection gate. The automation never sets it.

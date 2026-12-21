@@ -106,6 +106,54 @@ describe('backlog registry', () => {
     expect(DEFAULT_LABELS.dependencies).toBe('dependencies-updates')
   })
 
+  it('loads release, dependency-update, and tokenomics together with all six supported kinds', () => {
+    const resolved = config(
+      JSON.stringify({
+        jobs: [
+          { id: 'release', enabled: true },
+          { id: 'dependency-update', enabled: true },
+          { id: 'tokenomics', enabled: true },
+        ],
+      }),
+    )
+    expect(resolved.jobs.filter((job) => job.enabled && job.id !== 'monitor')).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'tokenomics', kind: 'discovery', enabled: true }),
+        expect.objectContaining({
+          id: 'dependency-update',
+          kind: 'dependency-update',
+          enabled: true,
+        }),
+        expect.objectContaining({ id: 'release', kind: 'release', enabled: true }),
+      ]),
+    )
+    expect(new Set(resolved.jobs.map((job) => job.kind))).toEqual(
+      new Set([
+        'proposal',
+        'discovery',
+        'implementation',
+        'dependency-update',
+        'monitor',
+        'release',
+      ]),
+    )
+    expect(resolved.jobs.filter((job) => job.kind === 'monitor')).toHaveLength(1)
+    expect(() =>
+      config(
+        JSON.stringify({
+          jobs: [
+            {
+              id: 'extra',
+              kind: 'publish',
+              skill: 'backlog-x',
+              rrule: 'DTSTART:20270101T000000Z\nRRULE:FREQ=DAILY',
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/jobs\[0\]\.kind.*publish.*release/u)
+  })
+
   it('ships the release job disabled with backlog-release, 06:15 UTC daily, and cap 1', () => {
     const resolved = config(undefined)
     expect(resolved.jobs.filter((job) => job.kind === 'release')).toEqual([

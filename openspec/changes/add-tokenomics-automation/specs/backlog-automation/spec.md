@@ -5,8 +5,8 @@
 ### Requirement: Job registry
 
 The machine-local `.dsh/backlog.json` registry SHALL define each job by its id, kind (`proposal`,
-`discovery`, `implementation`, `monitor`, or `dependency-update`), skill, enabled flag, recurrence
-rule, and applicable publication or execution limits. The registry SHALL contain exactly one entry
+`discovery`, `implementation`, `dependency-update`, `monitor`, or `release`), skill, enabled flag,
+recurrence rule, and applicable publication or execution limits. The registry SHALL contain exactly one entry
 of kind `monitor`.
 A new job SHALL require one configuration entry and one skill. The scheduler, publisher, and monitor
 MUST NOT require changes for each new job of a supported kind.
@@ -78,6 +78,11 @@ separate ownership records and MUST NOT require an entry in the configured job r
 - **WHEN** the owner enables the existing `dependency-update` job with its skill and cap
 - **THEN** the bootstrap creates its task and the other jobs are unchanged
 
+#### Scenario: Supported optional jobs load together
+
+- **WHEN** the registry enables the existing `release`, `dependency-update`, and `tokenomics` jobs together
+- **THEN** the loader accepts all six supported kinds with one monitor entry and preserves every configured job
+
 #### Scenario: Performance discovery is opt-in
 
 - **WHEN** the owner bootstraps a registry that omits `performance-tuning`
@@ -119,7 +124,7 @@ separate ownership records and MUST NOT require an entry in the configured job r
 
 #### Scenario: An unknown kind is refused
 
-- **WHEN** the configuration names a kind outside the five supported kinds
+- **WHEN** the configuration names a kind outside the six supported kinds
 - **THEN** the loader stops with the offending key and the accepted kinds
 
 #### Scenario: The registry requires one monitor entry
