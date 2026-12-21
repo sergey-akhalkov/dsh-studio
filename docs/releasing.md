@@ -4,6 +4,8 @@ A push to `main` with an unchanged setup version is not a release request: bump 
 pushed commit to release, and do not wait for CI when the local checks pass. The release below is the
 whole procedure for that ask.
 
+The **pushed tip commit itself** must change `packages/setup/package.json` (and the shared version) from its parent. Never push follow-up fixes after a version-bump commit under that same already-bumped version: CI classifies the tip against its parent, sees an unchanged version, and skips publish even though validation is green. If fixes are needed after bumping locally, amend/squash them into the release commit, or bump to a fresh patch version in a new tip commit and push that; then let CI tag and publish it.
+
 Each release publishes one artifact: the static plugin market directory (`index.json` plus icons)
 that the Discover tab reads. GitHub Pages serves it from the tagged commit, and every listed version
 is pinned to that commit. The release also publishes the one-command installer at

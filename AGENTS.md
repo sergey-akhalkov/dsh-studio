@@ -134,10 +134,7 @@ Detail: [docs/contributing.md](docs/contributing.md#change-dsh-support).
 
 ## 8. Release
 
-**A push without a new version is not a release request.** One release after a green affected-module gate.
-The pushed version bump is the request; tag `v<version>`: `pnpm release:prepare --version X.Y.Z`
-(bumps versions, runs `gen` + `verify:changed`), stage, `git diff --exit-code`, commit, push; CI tags
-and publishes. Run `validate:composition`/`validate:installer` only when setup/composition inputs change.
+**A push without a new version is not a release request.** The pushed tip must bump the shared version from its parent; never add fixes under an already-bumped version. After a green affected-module gate: `pnpm release:prepare --version X.Y.Z` (bumps, `gen` + `verify:changed`), stage, `git diff --exit-code`, commit, push; CI tags `v<version>` and publishes. Run `validate:composition`/`validate:installer` only when setup inputs change.
 Detail: [docs/releasing.md](docs/releasing.md).
 
 ## 9. Tests
