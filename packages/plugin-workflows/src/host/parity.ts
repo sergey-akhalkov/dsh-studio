@@ -730,13 +730,11 @@ export function readPortableApproval(
   workspace: string,
   change: string,
   taskId: string,
+  changeDirectory = join(workspace, 'openspec', 'changes', change),
 ): PortableApproval | undefined {
   try {
     const raw = JSON.parse(
-      readFileSync(
-        join(workspace, 'openspec', 'changes', change, 'reviews', `${taskId}.json`),
-        'utf8',
-      ),
+      readFileSync(join(changeDirectory, 'reviews', `${taskId}.json`), 'utf8'),
     ) as unknown
     if (!isRecord(raw)) return undefined
     return strictPortableApprovalError(raw) === undefined ? (raw as PortableApproval) : undefined
@@ -1014,8 +1012,9 @@ export function portableTaskReview(
   task: TaskLine,
   rule: string,
   reviewer: ReviewApprovalBinding | undefined,
+  changeDirectory?: string,
 ): PortableTaskReview {
-  const record = readPortableApproval(workspace, change, task.id)
+  const record = readPortableApproval(workspace, change, task.id, changeDirectory)
   const mismatch: string[] = []
   if (record === undefined) mismatch.push('no portable PASS record')
   else {

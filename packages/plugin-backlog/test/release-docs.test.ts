@@ -24,7 +24,7 @@ describe('daily release documentation and skills', () => {
       'never selects a major',
       'docs/release-notes/v<V>.md',
       'pnpm build',
-      'pnpm validate',
+      'pnpm verify:changed',
       'pnpm reviews:check --all',
       'pnpm validate:composition',
       'pnpm validate:installer',

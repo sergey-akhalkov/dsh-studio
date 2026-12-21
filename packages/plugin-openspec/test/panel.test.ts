@@ -2368,6 +2368,51 @@ describe('OpenSpec root view', () => {
     expect(nodes(card).filter((node) => node.type === 'button')).toHaveLength(0)
   })
 
+  it('shows archived review facts read-only without repair actions', () => {
+    const archivedRow = row('2026-10-27-add-admin-indicator', 'complete', 5, 5, EMPTY_PRESENCE, {
+      archived: true,
+      archivedAt: '2026-10-27',
+      summary: 'Add the admin indicator to the app.',
+      commit: COMMIT,
+      phase: 'archived',
+      review: {
+        spec: {
+          verdict: 'PASS',
+          current: true,
+          at: '2026-11-05T15:00:00',
+          findings: 0,
+          reviewer: 'codex',
+          model: 'gpt-5.1-codex',
+        },
+        integration: null,
+        tasks: { checked: 5, passed: 4, missing: ['5'] },
+      },
+    })
+    const tree = RootView(
+      rootProps({
+        segment: 'archive',
+        changes: { phase: 'ready', value: listOf([], [archivedRow], { archived: 1 }) },
+        now: NOW,
+      }),
+    )
+    const card = cardButtons(tree)[0]
+    if (card === undefined) throw new Error('archived card missing')
+    const text = textOf(card)
+    expect(String(card.props.className)).toContain('dsh-openspec-change-row-review')
+    expect(text).toContain('90%')
+    expect(text).toContain('5/5 implemented')
+    expect(text).toContain('4/5 reviewed by AI')
+    expect(text).toContain('archived')
+    expect(text).toContain('AI spec review passed')
+    expect(text).toContain('AI integration review not run')
+    expect(text).not.toContain('Click to ask')
+    expect(
+      nodes(card).filter((node) =>
+        String(node.props.className ?? '').includes('dsh-openspec-change-repair-action'),
+      ),
+    ).toHaveLength(0)
+  })
+
   it('opens an archived artifact from the Archive segment', () => {
     const onOpenArtifact = vi.fn()
     const archivedRow = row(

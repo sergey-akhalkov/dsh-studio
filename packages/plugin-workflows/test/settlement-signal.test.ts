@@ -155,12 +155,27 @@ function fakeHost(workspace: string, options: { readonly subagents?: unknown } =
     async emit(name: string, ...args: unknown[]): Promise<unknown> {
       if (name === 'tools/pre-execute') {
         const [payload, finalNext] = args
-        let next: () => unknown = finalNext as () => unknown
-        for (const listener of [...(listeners.get(name) ?? [])].reverse()) {
-          const following = next
-          next = () => listener(payload, following)
+        let outcome: unknown
+        for (let attempt = 0; attempt < 1000; attempt += 1) {
+          let next: () => unknown = finalNext as () => unknown
+          for (const listener of [...(listeners.get(name) ?? [])].reverse()) {
+            const following = next
+            next = () => listener(payload, following)
+          }
+          outcome = await next()
+          const reason =
+            typeof outcome === 'object' && outcome !== null && 'reason' in outcome
+              ? String((outcome as { reason?: unknown }).reason ?? '')
+              : ''
+          if (
+            !reason.includes('workflows state is being prepared') &&
+            !reason.includes('run history could not be read completely')
+          ) {
+            return outcome
+          }
+          await new Promise((resolve) => setTimeout(resolve, 5))
         }
-        return next()
+        return outcome
       }
       let result: unknown
       for (const listener of listeners.get(name) ?? []) result = await listener(...args)

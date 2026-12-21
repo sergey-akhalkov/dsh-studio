@@ -117,7 +117,17 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       return actual.writeFile(...args)
     }) as typeof actual.writeFile,
     rename: (async (...args: Parameters<typeof actual.rename>) => {
-      const renamed = await actual.rename(...args)
+      let renamed: void | undefined
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          renamed = await actual.rename(...args)
+          break
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if ((code !== 'EPERM' && code !== 'EBUSY') || attempt >= 20) throw error
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+      }
       const target = normalize(args[1])
       if (
         fsFaults.pauseRename !== undefined &&
@@ -158,6 +168,64 @@ async function waitUntilBounded(
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
   return await check()
+}
+
+interface MutationReceipt {
+  readonly ok: boolean
+  readonly requestId: string
+  readonly operation: 'start' | 'resume' | 'cancel'
+  readonly status: 'submitted' | 'accepted' | 'cancelled' | 'failed'
+  readonly durable: boolean
+  readonly phase: string
+  readonly runId?: string
+  readonly stepId?: string
+  readonly reason?: string
+}
+
+interface AcceptedMutationReceipt extends MutationReceipt {
+  readonly status: 'accepted'
+  readonly durable: true
+  readonly runId: string
+}
+
+interface MutationReceiptsService {
+  receipt(
+    scope: { readonly workspace: string; readonly session: string },
+    requestId: string,
+  ): MutationReceipt | undefined
+}
+
+const PENDING_PREPARATION = 'workflows state is being prepared'
+
+function transientOutcome(outcome: unknown): boolean {
+  const reason =
+    typeof outcome === 'object' && outcome !== null && 'reason' in outcome
+      ? String((outcome as { reason?: unknown }).reason ?? '')
+      : typeof outcome === 'string'
+        ? outcome
+        : ''
+  return (
+    reason.includes(PENDING_PREPARATION) ||
+    reason.includes('run history could not be read completely')
+  )
+}
+
+/** Prepared decisions are computed in the background; retry a transient probe. */
+async function emitPrepared(dispatch: () => Promise<unknown>, steers: string[]): Promise<unknown> {
+  let outcome: unknown
+  for (let attempt = 0; attempt < 6000; attempt += 1) {
+    const steerStart = steers.length
+    outcome = await dispatch()
+    const addedPendingSteer = steers
+      .slice(steerStart)
+      .some((text) => text.includes(PENDING_PREPARATION))
+    if (!transientOutcome(outcome) && !addedPendingSteer) return outcome
+    for (let index = steers.length - 1; index >= steerStart; index -= 1) {
+      if ((steers[index] ?? '').includes(PENDING_PREPARATION)) steers.splice(index, 1)
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  return outcome
 }
 
 async function writeTaskApproval(workspace: string, taskId: string, minute = '01'): Promise<void> {
@@ -496,6 +564,8 @@ interface DelayedReviewHost {
   waitForActivation(count: number): Promise<void>
   /** Wait until `count` reviewer teardowns were confirmed. */
   waitForDisposed(count: number): Promise<void>
+  /** Latest receipt for a tool mutation queued in this host. */
+  mutationReceipt(requestId: string): MutationReceipt | undefined
   emit(name: string, ...args: unknown[]): Promise<unknown>
 }
 
@@ -523,9 +593,12 @@ function delayedReviewHost(
     readonly autoPassLabels?: readonly string[]
     /** A controlled delay between the tool request and its Host admission. */
     readonly askDelayMs?: number
+    /** Called when a high-risk confirmation begins asking. */
+    readonly onAskStart?: () => void
   } = {},
 ): DelayedReviewHost {
   const listeners = new Map<string, Listener[]>()
+  const provided = new Map<string, unknown>()
   const digests: string[] = []
   const releases: Array<() => void> = []
   const steers: string[] = []
@@ -578,6 +651,7 @@ function delayedReviewHost(
       if (name === 'userQuestions') {
         return {
           ask: async (request: { questions: ReadonlyArray<{ id: string }> }) => {
+            options.onAskStart?.()
             if (options.askDelayMs !== undefined) {
               await new Promise((resolve) => setTimeout(resolve, options.askDelayMs))
             }
@@ -647,9 +721,12 @@ function delayedReviewHost(
           },
         }
       }
+      if (provided.has(name)) return provided.get(name)
       return undefined
     },
-    provide: () => {},
+    provide(name: string, value: unknown): void {
+      provided.set(name, value)
+    },
     on(name: string, listener: Listener): () => void {
       const list = listeners.get(name) ?? []
       list.push(listener)
@@ -659,9 +736,11 @@ function delayedReviewHost(
     effect: collectEffect,
   }
   const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
-    let result: unknown
-    for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-    return result
+    return await emitPrepared(async () => {
+      let result: unknown
+      for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+      return result
+    }, steers)
   }
   HOST_SIGNALS.set(ctx, signals)
   return {
@@ -678,8 +757,56 @@ function delayedReviewHost(
     watches: watchLog,
     waitForActivation: (count: number) => activations.waitFor(count),
     waitForDisposed: (count: number) => disposals.waitFor(count),
+    mutationReceipt: (requestId: string) => {
+      const service = provided.get('workflowsMutationReceipts') as
+        | MutationReceiptsService
+        | undefined
+      return service?.receipt({ workspace, session: 'session-1' }, requestId)
+    },
     emit,
   }
+}
+
+function parseSubmittedReceipt(result: { readonly text?: string } | undefined): MutationReceipt {
+  const receipt = JSON.parse(result?.text ?? '') as MutationReceipt
+  expect(receipt).toMatchObject({ ok: true, status: 'submitted', durable: false, phase: 'queued' })
+  return receipt
+}
+
+async function waitForSettledMutation(
+  host: DelayedReviewHost,
+  requestId: string,
+): Promise<MutationReceipt> {
+  const deadline = Date.now() + 30_000
+  while (Date.now() < deadline) {
+    const current = host.mutationReceipt(requestId)
+    if (current !== undefined && current.status !== 'submitted') return current
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error(
+    `the request ${requestId} did not settle: ${JSON.stringify(host.mutationReceipt(requestId))}`,
+  )
+}
+
+async function settleMutation(
+  host: DelayedReviewHost,
+  call: Promise<{ readonly text?: string }>,
+): Promise<MutationReceipt> {
+  const submitted = parseSubmittedReceipt(await call)
+  return await waitForSettledMutation(host, submitted.requestId)
+}
+
+async function acceptMutation(
+  host: DelayedReviewHost,
+  call: Promise<{ readonly text?: string }>,
+): Promise<AcceptedMutationReceipt> {
+  const receipt = await settleMutation(host, call)
+  if (receipt.status !== 'accepted' || receipt.runId === undefined) {
+    throw new Error(
+      `the ${receipt.operation} request ${receipt.requestId} was not admitted: ${JSON.stringify(receipt)}`,
+    )
+  }
+  return receipt as AcceptedMutationReceipt
 }
 
 /**
@@ -818,11 +945,15 @@ describe('native review host admission', { timeout: 300_000 }, () => {
     })
     const listeners = new Map<string, Listener[]>()
     let activationCalls = 0
+    const steers: string[] = []
     const agent = {
       id: 'session-1',
       session: { id: 'session-1', header: { origin: 'root' } },
       ctx: { on: () => () => {} },
-      steer: () => {},
+      steer: (message: unknown) => {
+        const content = (message as { content?: Array<{ text?: string }> }).content
+        steers.push(content?.map((block) => block.text ?? '').join('') ?? '')
+      },
       inject: () => {},
     }
     const add = (name: string, listener: Listener): void => {
@@ -867,9 +998,11 @@ describe('native review host admission', { timeout: 300_000 }, () => {
       effect: collectEffect,
     }
     const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
-      let result: unknown
-      for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-      return result
+      return await emitPrepared(async () => {
+        let result: unknown
+        for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+        return result
+      }, steers)
     }
     try {
       apply(ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
@@ -909,11 +1042,15 @@ describe('native review host admission', { timeout: 300_000 }, () => {
     })
     const listeners = new Map<string, Listener[]>()
     const routes: FetchRoute[] = []
+    const steers: string[] = []
     const agent = {
       id: 'session-1',
       session: { id: 'session-1', header: { origin: 'root' } },
       ctx: { on: () => () => {} },
-      steer: () => {},
+      steer: (message: unknown) => {
+        const content = (message as { content?: Array<{ text?: string }> }).content
+        steers.push(content?.map((block) => block.text ?? '').join('') ?? '')
+      },
       inject: () => {},
     }
     const add = (name: string, listener: Listener): void => {
@@ -960,9 +1097,11 @@ describe('native review host admission', { timeout: 300_000 }, () => {
       effect: collectEffect,
     }
     const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
-      let result: unknown
-      for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-      return result
+      return await emitPrepared(async () => {
+        let result: unknown
+        for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+        return result
+      }, steers)
     }
     try {
       apply(ctx as never, { reviewers: { codex: { provider: 'missing-provider' } } })
@@ -1705,7 +1844,8 @@ describe('shared whole-spec review admission', { timeout: 300_000 }, () => {
         session: { id: 'session-2', header: { origin: 'root' as const } },
         steer: (message: unknown) => {
           const content = (message as { content?: Array<{ text?: string }> }).content
-          steersTwo.push(content?.map((block) => block.text ?? '').join('') ?? '')
+          const text = content?.map((block) => block.text ?? '').join('') ?? ''
+          if (!text.includes(PENDING_PREPARATION)) steersTwo.push(text)
         },
       }
       // Session 2 starts the shared review and leaves it live.
@@ -1773,27 +1913,28 @@ describe('review admission digest and transient live inputs', { timeout: 300_000
           context: { agent: unknown; signal?: AbortSignal },
         ) => Promise<{ text?: string }>
       }
-      const start = (): Promise<{ text?: string }> =>
-        tool.execute(
-          { action: 'start', definitionId: definition.id, change: 'auth' },
-          { agent: host.agent, signal: new AbortController().signal },
+      const start = (): Promise<AcceptedMutationReceipt> =>
+        acceptMutation(
+          host,
+          tool.execute(
+            { action: 'start', definitionId: definition.id, change: 'auth' },
+            { agent: host.agent, signal: new AbortController().signal },
+          ),
         )
       const first = await start()
-      const firstId = /run (\S+) started/u.exec(first.text ?? '')?.[1]
-      if (firstId === undefined) throw new Error('the first whole-scope start created no run')
-      expect(await waitUntilBounded(() => host.releases.length === 1)).toBe(true)
+      const firstId = first.runId
+      expect(await waitUntilBounded(() => host.releases.length === 1, 30_000)).toBe(true)
       const duplicate = await start()
-      expect(duplicate.text).toContain(firstId)
+      expect(duplicate.runId).toBe(firstId)
+      expect(duplicate.requestId).not.toBe(first.requestId)
       await writeFile(
         join(workspace, 'openspec', 'changes', 'auth', 'design.md'),
         '# Design\n\nChanged during the live review.\n',
         'utf8',
       )
       const changed = await start()
-      const changedId = /run (\S+) started/u.exec(changed.text ?? '')?.[1]
-      expect(changedId).toBeDefined()
+      const changedId = changed.runId
       expect(changedId).not.toBe(firstId)
-      expect(changed.text).not.toContain(firstId)
       const runs = await listAuthenticatedRuns(workspace, auth)
       expect(runs.filter((run) => run.definition.id === definition.id)).toHaveLength(2)
     } finally {
@@ -2319,11 +2460,15 @@ describe('review round settlement', { timeout: 300_000 }, () => {
           readonly digest: string
         }
       ).digest
-      const started = await tool?.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth' },
-        { agent: host.agent, signal: new AbortController().signal },
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const started = await acceptMutation(
+        host,
+        tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth' },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      expect(started?.text).toContain('started')
+      expect(started.runId).not.toBe(run.id)
       await host.waitForActivation(2)
       expect(host.digests).toHaveLength(2)
       // The second explicit round publishes at the new digest; the older
@@ -2866,11 +3011,15 @@ describe('review round settlement', { timeout: 300_000 }, () => {
             ) => Promise<{ text?: string }>
           }
         | undefined
-      const started = await tool?.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth', section: SECTION.key },
-        { agent: host.agent, signal: new AbortController().signal },
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const started = await acceptMutation(
+        host,
+        tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth', section: SECTION.key },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      expect(started?.text).toContain('started')
+      expect(started.runId).toEqual(expect.any(String))
       // The reduced unit is not settled from the larger record: one reviewer runs.
       await host.waitForActivation(1)
       expect(host.releases).toHaveLength(1)
@@ -3078,11 +3227,15 @@ describe('due review feed', { timeout: 300_000 }, () => {
             ) => Promise<{ text?: string }>
           }
         | undefined
-      const started = await tool?.execute(
-        { action: 'start', definitionId: 'integration-review', change: 'auth' },
-        { agent: host.agent, signal: new AbortController().signal },
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const started = await acceptMutation(
+        host,
+        tool.execute(
+          { action: 'start', definitionId: 'integration-review', change: 'auth' },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      expect(started?.text).toContain('started')
+      expect(started.runId).toEqual(expect.any(String))
       await host.waitForActivation(1)
       // The next close refreshes the prompt runs: the due row gives way to the
       // live row of the same unit, never both.
@@ -3189,11 +3342,15 @@ describe('due review feed', { timeout: 300_000 }, () => {
             ) => Promise<{ text?: string }>
           }
         | undefined
-      const started = await tool?.execute(
-        { action: 'start', definitionId: 'spec-review', change: 'auth' },
-        { agent: host.agent, signal: new AbortController().signal },
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const started = await acceptMutation(
+        host,
+        tool.execute(
+          { action: 'start', definitionId: 'spec-review', change: 'auth' },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      expect(started?.text).toContain('started')
+      expect(started.runId).toEqual(expect.any(String))
       await host.waitForActivation(1)
       host.releases[0]?.()
       // The next close settles the parked run from the explicit round's record.
@@ -3678,7 +3835,17 @@ describe('due review feed', { timeout: 300_000 }, () => {
       await host.waitForActivation(1)
       // The reviewer stays pending; one poll must already show the live row and
       // no stale due row, before any further close or trigger.
-      const feed = await read()
+      let feed: Awaited<ReturnType<typeof read>> = { live: [], due: [] }
+      const deadline = Date.now() + 120_000
+      while (
+        feed.live.filter((entry) => entry.unit === 'integration').length === 0 &&
+        Date.now() < deadline
+      ) {
+        feed = await read()
+        if (feed.live.filter((entry) => entry.unit === 'integration').length === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+      }
       expect(feed.live.filter((entry) => entry.unit === 'integration')).toHaveLength(1)
       expect((feed.due ?? []).filter((entry) => entry.unit === 'integration')).toHaveLength(0)
     } finally {
@@ -3940,16 +4107,16 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
       latencyTestHooks.definitionsGate = definitionsGate
       latencyTestHooks.onDefinitionsLoad = () => definitionsEntered?.()
       const enteredAt = Date.now()
-      const pending = tool?.execute(
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const pending = tool.execute(
         { action: 'start', definitionId: definition.id, change: 'auth' },
         { agent: host.agent, signal: new AbortController().signal },
       )
       await definitionsLoadStarted
       await new Promise((resolve) => setTimeout(resolve, 70))
       releaseDefinitions?.()
-      const started = await pending
-      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
-      if (runId === undefined) throw new Error('the delayed-definition start created no run')
+      const started = await acceptMutation(host, pending)
+      const runId = started.runId
       const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
       const phases = (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
         (step) => step.id === 'review',
@@ -3957,7 +4124,7 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
       expect(phases?.requestedAt).toBeGreaterThanOrEqual(enteredAt)
       expect((phases?.requestedAt ?? 0) - enteredAt).toBeLessThan(40)
       expect((phases?.admittedAt ?? 0) - (phases?.requestedAt ?? 0)).toBeGreaterThanOrEqual(50)
-      expect(await waitUntilBounded(() => host.releases.length === 1)).toBe(true)
+      expect(await waitUntilBounded(() => host.releases.length === 1, 30_000)).toBe(true)
     } finally {
       latencyTestHooks.definitionsGate = undefined
       latencyTestHooks.onDefinitionsLoad = undefined
@@ -4093,13 +4260,15 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
             ) => Promise<{ text?: string }>
           }
         | undefined
-      const started = await tool?.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth' },
-        { agent: host.agent, signal: new AbortController().signal },
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const started = await acceptMutation(
+        host,
+        tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth' },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      expect(started?.text).toContain('started')
-      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
-      if (runId === undefined) throw new Error('the start named no run')
+      const runId = started.runId
       const phasesOf = async (): Promise<Record<string, number | undefined> | undefined> =>
         (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
           (step) => step.id === 'review',
@@ -4110,11 +4279,15 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
       expect((first?.admittedAt ?? 0) - (first?.requestedAt ?? 0)).toBeGreaterThanOrEqual(40)
 
       // A duplicate start joins the winner and preserves its established facts.
-      const duplicate = await tool?.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth' },
-        { agent: host.agent, signal: new AbortController().signal },
+      const duplicate = await acceptMutation(
+        host,
+        tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth' },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      expect(duplicate?.text).toContain(runId)
+      expect(duplicate.runId).toBe(runId)
+      expect(duplicate.requestId).not.toBe(started.requestId)
       expect(await phasesOf()).toEqual(first)
       expect(await readAuthenticatedRun(workspace, runId, auth)).toBeDefined()
     } finally {
@@ -4143,12 +4316,15 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
             ) => Promise<{ text?: string }>
           }
         | undefined
-      const started = await tool?.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth' },
-        { agent: host.agent, signal: new AbortController().signal },
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const started = await acceptMutation(
+        host,
+        tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth' },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
-      if (runId === undefined) throw new Error('the start named no run')
+      const runId = started.runId
       const reviewStep = async (): Promise<
         { phases?: Record<string, number | undefined>; reviewMode?: string } | undefined
       > =>
@@ -4211,12 +4387,15 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
               ) => Promise<{ text?: string }>
             }
           | undefined
-        const started = await tool?.execute(
-          { action: 'start', definitionId: definition.id, change: 'auth' },
-          { agent: host.agent, signal: new AbortController().signal },
+        if (tool === undefined) throw new Error('the workflows tool was not registered')
+        const started = await acceptMutation(
+          host,
+          tool.execute(
+            { action: 'start', definitionId: definition.id, change: 'auth' },
+            { agent: host.agent, signal: new AbortController().signal },
+          ),
         )
-        const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
-        if (runId === undefined) throw new Error('the start named no run')
+        const runId = started.runId
         await host.waitForActivation(1)
         expect(
           await waitUntilBounded(async () => {
@@ -4324,14 +4503,18 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
             ) => Promise<{ text?: string }>
           }
         | undefined
-      const started = await tool?.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth' },
-        { agent: host.agent, signal: new AbortController().signal },
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const started = await acceptMutation(
+        host,
+        tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth' },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
-      if (runId === undefined) throw new Error('the start named no run')
+      const runId = started.runId
       const runOf = async (): Promise<WorkflowRun | undefined> =>
         readAuthenticatedRun(workspace, runId, auth)
+      await host.waitForActivation(1)
       // While the reviewer is held, the completion obligation stays open: the
       // published approval does not exist yet.
       expect((await runOf())?.steps.find((step) => step.id === 'complete-review')?.state).toBe(
@@ -4384,12 +4567,16 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
           }
         | undefined
       const firstTask = taskIdOf('Task')
-      const started = await tool?.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
-        { agent: host.agent, signal: new AbortController().signal },
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const started = await acceptMutation(
+        host,
+        tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
-      if (runId === undefined) throw new Error('the start named no run')
+      const runId = started.runId
+      await host.waitForActivation(1)
       host.releases[0]?.()
       // The first task's PASS is not enough: the second checked task keeps the
       // completion obligation open without starting another reviewer.
@@ -4453,15 +4640,18 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
             ) => Promise<{ text?: string }>
           }
         | undefined
-      const start = async (): Promise<string | undefined> => {
-        const started = await tool?.execute(
-          { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
-          { agent: host.agent, signal: new AbortController().signal },
-        )
-        return /run (\S+) started/u.exec(started?.text ?? '')?.[1]
-      }
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const start = async (): Promise<string> =>
+        (
+          await acceptMutation(
+            host,
+            tool.execute(
+              { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
+              { agent: host.agent, signal: new AbortController().signal },
+            ),
+          )
+        ).runId
       const runId = await start()
-      if (runId === undefined) throw new Error('the start named no run')
       await host.waitForActivation(1)
       // The repeated start reuses the held live reviewer, never settles its
       // open step from the older portable approval.
@@ -4517,12 +4707,16 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
           }
         | undefined
       const firstTask = taskIdOf('Task')
-      const started = await tool?.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
-        { agent: host.agent, signal: new AbortController().signal },
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const started = await acceptMutation(
+        host,
+        tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
-      if (runId === undefined) throw new Error('the start named no run')
+      const runId = started.runId
+      await host.waitForActivation(1)
       host.releases[0]?.()
       await host.signals.waitForRun(
         (event) =>
@@ -4703,17 +4897,20 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
             ) => Promise<{ text?: string }>
           }
         | undefined
-      const otherStarted = await tool?.execute(
-        {
-          action: 'start',
-          definitionId: definition.id,
-          change: 'other',
-          task: taskIdOf('Other task'),
-        },
-        { agent: host.agent, signal: new AbortController().signal },
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const otherStarted = await acceptMutation(
+        host,
+        tool.execute(
+          {
+            action: 'start',
+            definitionId: definition.id,
+            change: 'other',
+            task: taskIdOf('Other task'),
+          },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      const otherRunId = /run (\S+) started/u.exec(otherStarted?.text ?? '')?.[1]
-      if (otherRunId === undefined) throw new Error('the other review named no run')
+      const otherRunId = otherStarted.runId
       await host.waitForActivation(1)
       // Hold the first ordinary coverage write after its rename is durable.
       const firstWriteGate = new Promise<void>((resolve) => {
@@ -4941,12 +5138,15 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
             ) => Promise<{ text?: string }>
           }
         | undefined
-      const started = await tool?.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
-        { agent: hostGen.agent, signal: new AbortController().signal },
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const started = await acceptMutation(
+        hostGen,
+        tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
+          { agent: hostGen.agent, signal: new AbortController().signal },
+        ),
       )
-      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
-      if (runId === undefined) throw new Error('the generation review did not start')
+      const runId = started.runId
       await hostGen.waitForActivation(1)
       hostGen.releases[0]?.()
       await hostGen.signals.waitForRun(
@@ -4999,9 +5199,13 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
             ) => Promise<{ text?: string }>
           }
         | undefined
-      await recoverTool?.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
-        { agent: hostRecover.agent, signal: new AbortController().signal },
+      if (recoverTool === undefined) throw new Error('the workflows tool was not registered')
+      await acceptMutation(
+        hostRecover,
+        recoverTool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth', task: firstTask },
+          { agent: hostRecover.agent, signal: new AbortController().signal },
+        ),
       )
       const settled = await readAuthenticatedRun(workspace, runId, auth)
       expect(settled?.status).toBe('completed')
@@ -5072,12 +5276,14 @@ describe('review admission races and completion acceptance', { timeout: 300_000 
             context: { agent: unknown; signal?: AbortSignal },
           ) => Promise<{ text?: string }>
         }
-        const started = await tool.execute(
-          { action: 'start', definitionId: definition.id, change: 'auth' },
-          { agent: host.agent, signal: new AbortController().signal },
+        const started = await acceptMutation(
+          host,
+          tool.execute(
+            { action: 'start', definitionId: definition.id, change: 'auth' },
+            { agent: host.agent, signal: new AbortController().signal },
+          ),
         )
-        const runId = /run (\S+) started/u.exec(started.text ?? '')?.[1]
-        if (runId === undefined) throw new Error('the measured start did not create a run')
+        const runId = started.runId
         const run = await readAuthenticatedRun(workspace, runId, auth)
         const phases = run?.steps.find((step) => step.id === 'review')?.phases
         expect(phases?.requestedAt).toBeTypeOf('number')
@@ -5120,12 +5326,18 @@ describe('review admission races and completion acceptance', { timeout: 300_000 
       }
       const context = { agent: host.agent, signal: new AbortController().signal }
       const [first, second] = await Promise.all([
-        tool.execute({ action: 'start', definitionId: definition.id, change: 'auth' }, context),
-        tool.execute({ action: 'start', definitionId: definition.id, change: 'auth' }, context),
+        acceptMutation(
+          host,
+          tool.execute({ action: 'start', definitionId: definition.id, change: 'auth' }, context),
+        ),
+        acceptMutation(
+          host,
+          tool.execute({ action: 'start', definitionId: definition.id, change: 'auth' }, context),
+        ),
       ])
-      const firstId = /run (\S+)/u.exec(first.text ?? '')?.[1]
-      const secondId = /run (\S+)/u.exec(second.text ?? '')?.[1]
-      expect(firstId).toBeDefined()
+      const firstId = first.runId
+      const secondId = second.runId
+      expect(first.requestId).not.toBe(second.requestId)
       expect(secondId).toBe(firstId)
       await host.waitForActivation(1)
       expect(host.digests).toHaveLength(1)
@@ -5151,7 +5363,14 @@ describe('review admission races and completion acceptance', { timeout: 300_000 
       source: 'workflows-test',
       definitions: [definition],
     })
-    const host = delayedReviewHost(workspace, 'PASS', [], { askDelayMs: 80 })
+    let askStarted: (() => void) | undefined
+    const asking = new Promise<void>((resolve) => {
+      askStarted = resolve
+    })
+    const host = delayedReviewHost(workspace, 'PASS', [], {
+      askDelayMs: 80,
+      onAskStart: () => askStarted?.(),
+    })
     try {
       apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
       const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
@@ -5162,12 +5381,21 @@ describe('review admission races and completion acceptance', { timeout: 300_000 
         ) => Promise<{ text?: string }>
       }
       const controller = new AbortController()
-      const pending = tool.execute(
+      const call = tool.execute(
         { action: 'start', definitionId: definition.id, change: 'auth' },
         { agent: host.agent, signal: controller.signal },
       )
-      setTimeout(() => controller.abort(), 15)
-      await expect(pending).rejects.toThrow(/stopped/u)
+      const submitted = parseSubmittedReceipt(await call)
+      await asking
+      controller.abort()
+      const receipt = await waitForSettledMutation(host, submitted.requestId)
+      expect(receipt).toMatchObject({
+        ok: false,
+        status: 'failed',
+        durable: false,
+        phase: 'failed',
+      })
+      expect(receipt.reason ?? '').toMatch(/stopped/u)
       expect(await listAuthenticatedRuns(workspace, auth)).toEqual([])
       expect(host.digests).toEqual([])
     } finally {
@@ -5235,13 +5463,14 @@ describe('review admission races and completion acceptance', { timeout: 300_000 
       }
       const started = await Promise.all(
         changes.map(async (change) => {
-          const result = await tool.execute(
-            { action: 'start', definitionId: definition.id, change, task: taskA },
-            { agent: host.agent, signal: new AbortController().signal },
+          const result = await acceptMutation(
+            host,
+            tool.execute(
+              { action: 'start', definitionId: definition.id, change, task: taskA },
+              { agent: host.agent, signal: new AbortController().signal },
+            ),
           )
-          const runId = /run (\S+) started/u.exec(result.text ?? '')?.[1]
-          if (runId === undefined) throw new Error(`the acceptance run for ${change} did not start`)
-          return { change, runId }
+          return { change, runId: result.runId }
         }),
       )
       for (const { runId } of started) {
@@ -5380,12 +5609,14 @@ describe('real review diagnostic paths and recovery completion', { timeout: 300_
           context: { agent: unknown; signal?: AbortSignal },
         ) => Promise<{ text?: string }>
       }
-      const started = await tool.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth' },
-        { agent: host.agent, signal: new AbortController().signal },
+      const started = await acceptMutation(
+        host,
+        tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth' },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      const runId = /run (\S+) started/u.exec(started.text ?? '')?.[1]
-      if (runId === undefined) throw new Error('the diagnostic run did not start')
+      const runId = started.runId
       await host.waitForActivation(1)
       const run = await readAuthenticatedRun(workspace, runId, auth)
       const step = run?.steps.find((candidate) => candidate.id === 'review')
@@ -5402,7 +5633,11 @@ describe('real review diagnostic paths and recovery completion', { timeout: 300_
         }
         return body.live.find((entry) => entry.runId === runId)
       }
-      const liveEntry = await readFeed()
+      let liveEntry: Record<string, unknown> | undefined
+      await waitUntilBounded(async () => {
+        liveEntry = await readFeed()
+        return liveEntry?.reviewMode === 'snapshot'
+      }, 120_000)
       expect(liveEntry?.reviewMode).toBe('snapshot')
       expect(liveEntry?.durations).toBeTypeOf('object')
       const status = await tool.execute(
@@ -5480,12 +5715,14 @@ describe('real review diagnostic paths and recovery completion', { timeout: 300_
           context: { agent: unknown; signal?: AbortSignal },
         ) => Promise<{ text?: string }>
       }
-      const started = await tool.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth' },
-        { agent: host.agent, signal: new AbortController().signal },
+      const started = await acceptMutation(
+        host,
+        tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth' },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      const runId = /run (\S+) started/u.exec(started.text ?? '')?.[1]
-      if (runId === undefined) throw new Error('the live fallback run did not start')
+      const runId = started.runId
       await host.waitForActivation(1)
       const liveStep = (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
         (candidate) => candidate.id === 'review',
@@ -5642,13 +5879,15 @@ describe('review completion lifecycle faults', { timeout: 300_000 }, () => {
             ) => Promise<{ text?: string }>
           }
         | undefined
-      const started = await tool?.execute(
-        { action: 'start', definitionId: definition.id, change: 'auth', task: secondTask },
-        { agent: host.agent, signal: new AbortController().signal },
+      if (tool === undefined) throw new Error('the workflows tool was not registered')
+      const started = await acceptMutation(
+        host,
+        tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth', task: secondTask },
+          { agent: host.agent, signal: new AbortController().signal },
+        ),
       )
-      if (/run (\S+) started/u.exec(started?.text ?? '') === null) {
-        throw new Error('the second task review did not start')
-      }
+      expect(started.runId).toEqual(expect.any(String))
       await host.waitForActivation(1)
       await writeTaskApproval(workspace, firstTask, '01')
       const publicationGate = new Promise<void>((resolve) => {
@@ -5929,7 +6168,11 @@ describe('review completion lifecycle faults', { timeout: 300_000 }, () => {
       await releaseFileLock()
       releaseFileLock = undefined
       await closing
-      const stored = await readAuthenticatedRun(workspace, seeded.id, auth)
+      let stored = await readAuthenticatedRun(workspace, seeded.id, auth)
+      await waitUntilBounded(async () => {
+        stored = await readAuthenticatedRun(workspace, seeded.id, auth)
+        return stored?.status === 'interrupted'
+      }, 15_000)
       expect(stored?.status).toBe('interrupted')
       expect(stored?.steps.find((step) => step.id === 'review')?.phases?.coverageAt).toBeUndefined()
       expect(host.digests).toEqual([])

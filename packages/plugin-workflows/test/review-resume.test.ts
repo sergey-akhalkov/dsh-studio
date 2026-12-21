@@ -437,10 +437,32 @@ async function gitWorkspace(): Promise<string> {
 
 interface ResumeHost {
   readonly ctx: Record<string, unknown>
+  readonly workspace: string
   readonly agent: Record<string, unknown>
   readonly activations: Array<{ prompt: string; digest: string }>
   readonly releases: Array<() => void>
   readonly toolDefinitions: Array<Record<string, unknown>>
+  /** Latest receipt for a tool mutation queued in this host. */
+  mutationReceipt(requestId: string): MutationReceipt | undefined
+}
+
+interface MutationReceipt {
+  readonly ok: boolean
+  readonly requestId: string
+  readonly operation: 'start' | 'resume' | 'cancel'
+  readonly status: 'submitted' | 'accepted' | 'cancelled' | 'failed'
+  readonly durable: boolean
+  readonly phase: string
+  readonly runId?: string
+  readonly stepId?: string
+  readonly reason?: string
+}
+
+interface MutationReceiptsService {
+  receipt(
+    scope: { readonly workspace: string; readonly session: string },
+    requestId: string,
+  ): MutationReceipt | undefined
 }
 
 function resumeHost(
@@ -454,6 +476,7 @@ function resumeHost(
     onActivation?: (cwd: string | undefined) => Promise<void> | void
   } = {},
 ): ResumeHost {
+  const provided = new Map<string, unknown>()
   const activations: Array<{ prompt: string; digest: string }> = []
   const releases: Array<() => void> = []
   const toolDefinitions: Array<Record<string, unknown>> = []
@@ -542,40 +565,69 @@ function resumeHost(
           },
         }
       }
+      if (provided.has(name)) return provided.get(name)
       return undefined
     },
-    provide: () => {},
+    provide(name: string, value: unknown): void {
+      provided.set(name, value)
+    },
     on: () => () => {},
     effect(callback: () => () => void): () => void {
       callback()
       return () => {}
     },
   }
-  return { ctx, agent, activations, releases, toolDefinitions }
+  return {
+    ctx,
+    workspace,
+    agent,
+    activations,
+    releases,
+    toolDefinitions,
+    mutationReceipt: (requestId: string) => {
+      const service = provided.get('workflowsMutationReceipts') as
+        | MutationReceiptsService
+        | undefined
+      return service?.receipt({ workspace, session: 'session-1' }, requestId)
+    },
+  }
 }
 
-async function startWorkflows(host: ResumeHost, args: Record<string, unknown>): Promise<void> {
+async function startWorkflows(
+  host: ResumeHost,
+  args: Record<string, unknown>,
+): Promise<MutationReceipt> {
   const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
     | {
         execute: (
           input: Record<string, unknown>,
           context: { agent: unknown; signal?: AbortSignal },
-        ) => Promise<unknown>
+        ) => Promise<{ text?: string }>
       }
     | undefined
   if (tool === undefined) throw new Error('the workflows tool was not registered')
   // The live pipeline always supplies a cancellation signal; ordinary starts
   // here exercise the bound-turn path, not the unbound deferral.
-  await tool.execute(args, { agent: host.agent, signal: new AbortController().signal })
-}
-
-async function waitBounded(check: () => boolean | Promise<boolean>, ms = 5_000): Promise<boolean> {
-  const deadline = Date.now() + ms
+  const result = await tool.execute(args, {
+    agent: host.agent,
+    signal: new AbortController().signal,
+  })
+  const submitted = JSON.parse(result?.text ?? '') as MutationReceipt
+  expect(submitted).toMatchObject({
+    ok: true,
+    status: 'submitted',
+    durable: false,
+    phase: 'queued',
+  })
+  const deadline = Date.now() + 30_000
   while (Date.now() < deadline) {
-    if (await check()) return true
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    const current = host.mutationReceipt(submitted.requestId)
+    if (current !== undefined && current.status !== 'submitted') return current
+    await new Promise((resolve) => setTimeout(resolve, 10))
   }
-  return await check()
+  throw new Error(
+    `the ${submitted.operation} request ${submitted.requestId} did not settle: ${JSON.stringify(host.mutationReceipt(submitted.requestId))}`,
+  )
 }
 
 function interruptedReview(workspace: string, now = 1_000): WorkflowRun {
@@ -634,15 +686,13 @@ describe('resume start paths', () => {
         change: 'auth',
         section: '1',
       })
-      expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+      await waitFor(() => host.activations.length === 1)
       expect(host.activations).toHaveLength(1)
       const recordPath = await recordPathOf(workspace)
-      expect(
-        await waitBounded(async () => {
-          const text = await readFile(recordPath, 'utf8').catch(() => undefined)
-          return text !== undefined
-        }),
-      ).toBe(true)
+      await waitFor(async () => {
+        const text = await readFile(recordPath, 'utf8').catch(() => undefined)
+        return text !== undefined
+      })
       const record = JSON.parse(await readFile(recordPath, 'utf8')) as { runId?: string }
       expect(record.runId).toBe(run.id)
       const runs = await listAuthenticatedRuns(workspace, auth)
@@ -672,7 +722,7 @@ describe('resume start paths', () => {
         change: 'auth',
         section: '1',
       })
-      expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+      await waitFor(() => host.activations.length === 1)
       const recordPath = await recordPathOf(workspace)
       expect(await readFile(recordPath, 'utf8').catch(() => undefined)).toBeUndefined()
       const current = await readAuthenticatedRun(workspace, run.id, auth)
@@ -708,7 +758,13 @@ describe('resume start paths', () => {
         change: 'auth',
         section: '1',
       })
-      expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+      await waitFor(() => host.activations.length === 1)
+      await waitFor(async () => {
+        const phases = (await readAuthenticatedRun(workspace, run.id, auth))?.steps.find(
+          (step) => step.id === 'review',
+        )?.phases
+        return phases?.snapshotPreparedAt !== undefined && phases.activationAt !== undefined
+      })
       const phases = (await readAuthenticatedRun(workspace, run.id, auth))?.steps.find(
         (step) => step.id === 'review',
       )?.phases
@@ -762,7 +818,7 @@ describe('resume start paths', () => {
           change: 'auth',
           section: '1',
         })
-        expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+        await waitFor(() => host.activations.length === 1)
         const live = (await readAuthenticatedRun(workspace, run.id, auth))?.steps.find(
           (step) => step.id === 'review',
         )
@@ -771,12 +827,10 @@ describe('resume start paths', () => {
         else expect(live?.fallbackReason).toBeUndefined()
         host.releases[0]?.()
         const recordPath = await recordPathOf(workspace)
-        expect(
-          await waitBounded(async () => {
-            const text = await readFile(recordPath, 'utf8').catch(() => undefined)
-            return text !== undefined
-          }),
-        ).toBe(true)
+        await waitFor(async () => {
+          const text = await readFile(recordPath, 'utf8').catch(() => undefined)
+          return text !== undefined
+        })
         const settled = (await readAuthenticatedRun(workspace, run.id, auth))?.steps.find(
           (step) => step.id === 'review',
         )
@@ -813,7 +867,7 @@ describe('resume start paths', () => {
         change: 'auth',
         section: '1',
       })
-      expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+      await waitFor(() => host.activations.length === 1)
       const runs = await listAuthenticatedRuns(workspace, auth)
       expect(runs).toHaveLength(2)
       const foreignStored = runs.find((entry) => entry.id === foreign.id)
@@ -947,7 +1001,7 @@ describe('resume start paths', () => {
           change: 'auth',
           section: '1',
         })
-        expect(await waitBounded(() => host.activations.length === 1)).toBe(true)
+        await waitFor(() => host.activations.length === 1)
         expect(host.activations).toHaveLength(1)
         const runs = await listAuthenticatedRuns(workspace, auth)
         expect(runs).toHaveLength(2)
@@ -1064,18 +1118,19 @@ describe('resume start paths', () => {
       // Drop the fixture's seeded involvement: the rejected request must not add
       // a new record before its admission bound is checked.
       await rm(involvementPath(workspace, 'session-1'), { force: true })
-      let failure: unknown
-      try {
-        await startWorkflows(host, {
-          action: 'start',
-          definitionId: 'task-review',
-          change: 'auth',
-          section: '1',
-        })
-      } catch (error) {
-        failure = error
-      }
-      expect(String(failure)).toContain('over the 4096-byte context limit')
+      const receipt = await startWorkflows(host, {
+        action: 'start',
+        definitionId: 'task-review',
+        change: 'auth',
+        section: '1',
+      })
+      expect(receipt).toMatchObject({
+        ok: false,
+        status: 'failed',
+        durable: false,
+        phase: 'failed',
+      })
+      expect(receipt.reason ?? '').toContain('over the 4096-byte context limit')
       // The rejected start persists no run and activates no reviewer.
       expect(
         (await listAuthenticatedRuns(workspace, auth)).filter(

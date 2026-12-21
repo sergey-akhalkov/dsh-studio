@@ -1,0 +1,251 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { acquireFileLock } from '../../src/host/admission-lock.ts'
+import {
+  preparedCloseSteers,
+  type TurnCloseBoundaries,
+  turnCloseRevision,
+} from '../../src/host/handlers/close-state.ts'
+import { apply, type WorkflowsObservers } from '../../src/host/index.ts'
+import type { HandlerSpan } from '../../src/host/runtime/contracts.ts'
+
+type Listener = (...args: unknown[]) => unknown
+
+const KEY = 'a'.repeat(64)
+const WATERFALL_EVENTS = new Set(['agent/pre-step', 'tools/pre-execute', 'tools/execute'])
+const TEMP_DIRECTORIES: string[] = []
+
+let now = 1_000
+
+beforeEach(() => {
+  now = 1_000
+  process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+  vi.spyOn(performance, 'now').mockImplementation(() => now)
+})
+
+afterEach(async () => {
+  vi.restoreAllMocks()
+  delete process.env.DSH_WORKFLOWS_HOST_KEY
+  for (const directory of TEMP_DIRECTORIES.splice(0)) {
+    await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }).catch(
+      () => undefined,
+    )
+  }
+})
+
+async function tempWorkspace(): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), 'workflows-handler-cutover-'))
+  TEMP_DIRECTORIES.push(directory)
+  return directory
+}
+
+async function waitFor(check: () => boolean | Promise<boolean>, ms = 10_000): Promise<void> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (await check()) return
+    await new Promise((done) => setTimeout(done, 10))
+  }
+  throw new Error('condition did not settle in time')
+}
+
+function fakeHost(workspace: string) {
+  const listeners = new Map<string, Listener[]>()
+  const disposers: Array<() => void> = []
+  const steers: unknown[] = []
+  const tools = new Map<string, unknown>()
+  const add = (name: string, listener: Listener): (() => void) => {
+    const list = listeners.get(name) ?? []
+    list.push(listener)
+    listeners.set(name, list)
+    return () => {}
+  }
+  const agent = {
+    id: 'session-1',
+    status: 'idle',
+    session: { id: 'session-1', header: { origin: 'root' as const, cwd: workspace } },
+    ctx: { on: () => () => {} },
+    steer: (message: unknown) => {
+      steers.push(message)
+    },
+    inject: () => {},
+    inbox: { remove: () => true },
+  }
+  const ctx = {
+    get(name: string): unknown {
+      if (name === 'agents') {
+        return { get: (id: string) => (id === agent.id ? agent : undefined), list: () => [agent] }
+      }
+      if (name === 'workingDirectory') return { get: () => workspace }
+      if (name === 'fs') {
+        return {
+          resolve: async (path: string) => ({ targetKey: path }),
+          watch: async () => async () => {},
+        }
+      }
+      if (name === 'connection') return { fetch: { register: () => () => {} } }
+      if (name === 'tools') {
+        return {
+          get: (toolName: string) => tools.get(toolName),
+          register: (definition: { name: string }) => {
+            tools.set(definition.name, definition)
+            return () => tools.delete(definition.name)
+          },
+        }
+      }
+      return undefined
+    },
+    provide: () => {},
+    on: add,
+    effect(callback: () => () => void): () => void {
+      const cleanup = callback()
+      if (typeof cleanup === 'function') disposers.push(cleanup)
+      return () => {}
+    },
+  }
+  const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
+    const registered = [...(listeners.get(name) ?? [])]
+    if (WATERFALL_EVENTS.has(name)) {
+      const payload = args[0]
+      let next = args[1] as () => unknown
+      for (const listener of [...registered].reverse()) {
+        const following = next
+        next = () => listener(payload, following)
+      }
+      return await next()
+    }
+    let result: unknown
+    for (const listener of registered) result = await listener(...args)
+    return result
+  }
+  return {
+    ctx,
+    agent,
+    listeners,
+    steers,
+    emit,
+    dispose(): void {
+      for (const cleanup of disposers.splice(0).reverse()) cleanup()
+      listeners.clear()
+    },
+  }
+}
+
+function steerTexts(steers: readonly unknown[]): string[] {
+  return steers.map((message) =>
+    ((message as { content?: Array<{ text?: string }> }).content ?? [])
+      .map((block) => block.text ?? '')
+      .join(''),
+  )
+}
+
+function closeBoundaries(): TurnCloseBoundaries {
+  return {
+    sessionGeneration: 1,
+    externalActivityEpoch: 2,
+    workspaceActivityEpoch: 3,
+    turn: 6,
+    currentTurn: 6,
+    definitionsRevision: 'defs-1',
+    definitionsFailed: false,
+  }
+}
+
+describe('turn close prepared decision boundaries', () => {
+  it('binds the revision to store, mutation, observation and baseline changes', () => {
+    const base = closeBoundaries()
+    const revision = turnCloseRevision(base)
+    expect(turnCloseRevision({ ...base })).toBe(revision)
+    const changes: Array<Partial<TurnCloseBoundaries>> = [
+      { sessionGeneration: 9 },
+      { externalActivityEpoch: 9 },
+      { workspaceActivityEpoch: 9 },
+      { turn: 9 },
+      { currentTurn: 9 },
+      { definitionsRevision: 'defs-2' },
+      { definitionsFailed: true },
+    ]
+    for (const change of changes) {
+      expect(turnCloseRevision({ ...base, ...change }), JSON.stringify(change)).not.toBe(revision)
+    }
+  })
+
+  it('delivers prepared steers only for the exact current live generation', () => {
+    const prepared = { externalRevision: 'rev-1', steers: ['gate steer'] }
+    const gate = {
+      externalRevision: 'rev-1',
+      cancelled: false,
+      currentGeneration: true,
+      disposed: false,
+    }
+    expect(preparedCloseSteers(prepared, gate)).toEqual(['gate steer'])
+    expect(preparedCloseSteers(undefined, gate)).toBeUndefined()
+    expect(preparedCloseSteers(prepared, { ...gate, externalRevision: 'rev-2' })).toBeUndefined()
+    expect(preparedCloseSteers(prepared, { ...gate, cancelled: true })).toBeUndefined()
+    expect(preparedCloseSteers(prepared, { ...gate, currentGeneration: false })).toBeUndefined()
+    expect(preparedCloseSteers(prepared, { ...gate, disposed: true })).toBeUndefined()
+  })
+})
+
+describe('handler zero-latency cutover', () => {
+  it('keeps turn-stopping synchronous under a held admission lock', async () => {
+    const workspace = await tempWorkspace()
+    const spans: HandlerSpan[] = []
+    const observers: WorkflowsObservers = {
+      handlerSpan: (span) => spans.push(span),
+    }
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, {}, observers)
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+    try {
+      const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
+      expect(turnStopping).toBeDefined()
+      const payload = {
+        agent: host.agent,
+        turn: 1,
+        signal: new AbortController().signal,
+      }
+      const returned = turnStopping?.(payload)
+      expect(returned).toBeUndefined()
+      expect(steerTexts(host.steers)).toContain('workflows state is being prepared; retry close')
+      const span = spans.filter((entry) => entry.handler === 'agent/turn-stopping').at(-1)
+      expect(span).toMatchObject({ ownWorkMs: 0, budgetMs: 15, exceeded: false })
+    } finally {
+      await release().catch(() => undefined)
+      host.dispose()
+    }
+  })
+
+  it('moves the send_message cold-resume guard to a prepared background decision', async () => {
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    try {
+      const preExecute = host.listeners.get('tools/pre-execute')?.at(-1)
+      expect(preExecute).toBeDefined()
+      let nextCalls = 0
+      const next = async (): Promise<unknown> => {
+        nextCalls += 1
+        return { kind: 'continue' }
+      }
+      const exec = {
+        agent: host.agent,
+        callId: 'call-message',
+        name: 'send_message',
+        arguments: { agent: 'someone', message: 'hello' },
+      }
+      const first = await preExecute?.(exec, next)
+      expect(first).toMatchObject({ kind: 'deny' })
+      expect((first as { reason?: string }).reason).toContain('workflows state is being prepared')
+      expect(nextCalls).toBe(0)
+      await waitFor(async () => {
+        const retry = await preExecute?.(exec, next)
+        return (retry as { kind?: string } | undefined)?.kind === 'continue'
+      })
+      expect(nextCalls).toBe(1)
+    } finally {
+      host.dispose()
+    }
+  })
+})

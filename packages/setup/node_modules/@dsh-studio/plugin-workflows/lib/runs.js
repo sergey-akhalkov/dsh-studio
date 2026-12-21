@@ -3,6 +3,7 @@ import { mkdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from '
 import { mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile, } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { acquireFileLock } from './admission-lock.js';
 import { isInside } from './fs-change.js';
 /**
  * Durable workflow obligation runs. A run is one JSON file under
@@ -800,13 +801,32 @@ export async function listAuthenticatedRunsReporting(workspace, auth, options = 
     }
     await options.onFullVerification?.();
     abortIfStopped(options.stopped);
+    // Verification is file I/O plus parsing per run; on Windows a sequential
+    // 2000-file store takes minutes. Keep bounded parallelism and collect in
+    // listing order so the result stays deterministic.
+    const verified = new Array(entries.length);
+    let next = 0;
+    const worker = async () => {
+        for (;;) {
+            const index = next;
+            next += 1;
+            const entry = entries[index];
+            if (entry === undefined)
+                return;
+            abortIfStopped(options.stopped);
+            verified[index] = await readStoredVerified(workspace, entry);
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(16, entries.length) }, () => worker().catch((error) => {
+        throw error;
+    })));
+    abortIfStopped(options.stopped);
     const runs = [];
     let complete = true;
     let bound = contained;
-    for (const entry of entries) {
-        abortIfStopped(options.stopped);
-        const read = await readStoredVerified(workspace, entry);
-        abortIfStopped(options.stopped);
+    for (const read of verified) {
+        if (read === undefined)
+            continue;
         if (!read.complete)
             complete = false;
         if (!read.bound)
@@ -962,9 +982,26 @@ export async function pruneRuns(workspace, options) {
     const retentionMs = options.retentionMs ?? RUN_RETENTION_DAYS * DAY_MS;
     const maxBytes = options.maxBytes ?? RUN_RETENTION_BYTES;
     const entries = await storedRuns(workspace);
+    const totalBytes = entries.reduce((sum, entry) => sum + entry.size, 0);
+    const hasExpired = entries.some((entry) => now - entry.mtimeMs > retentionMs);
+    // Most boots have no expired file and fit the byte budget: proving every run
+    // through readAuthenticatedRun here used to stall the whole host for minutes.
+    if (totalBytes <= maxBytes && !hasExpired) {
+        return { removed: [], retained: entries.map((entry) => entry.id) };
+    }
     const runs = new Map();
-    for (const entry of entries) {
-        runs.set(entry.id, await readAuthenticatedRun(workspace, entry.id, options.auth));
+    if (totalBytes > maxBytes || hasExpired) {
+        const listing = await listAuthenticatedRunsReporting(workspace, options.auth).catch(() => undefined);
+        if (listing === undefined ||
+            !listing.complete ||
+            listing.revision === undefined ||
+            listing.revision !== listingRevision(entries)) {
+            return { removed: [], retained: entries.map((entry) => entry.id) };
+        }
+        for (const entry of entries)
+            runs.set(entry.id, undefined);
+        for (const run of listing.runs)
+            runs.set(run.id, run);
     }
     const terminal = (id) => {
         const run = runs.get(id);
@@ -989,10 +1026,35 @@ export async function pruneRuns(workspace, options) {
             return error.code === 'ENOENT';
         }
     };
+    /** Re-prove a terminal run under its lock before unlinking it. */
+    const removeIfUnchanged = async (entry) => {
+        const expected = runs.get(entry.id);
+        if (expected === undefined)
+            return false;
+        let release;
+        try {
+            release = await acquireFileLock(workspace, `run-${entry.id.replace(/[^A-Za-z0-9._-]+/gu, '_')}`);
+            const fresh = await readAuthenticatedRun(workspace, entry.id, options.auth);
+            if (fresh === undefined ||
+                fresh.status !== expected.status ||
+                fresh.updatedAt !== expected.updatedAt) {
+                return false;
+            }
+            return await remove(entry.id);
+        }
+        catch {
+            return false;
+        }
+        finally {
+            await release?.().catch(() => undefined);
+        }
+    };
     const removed = [];
     const kept = [];
     for (const entry of entries) {
-        if (terminal(entry.id) && now - entry.mtimeMs > retentionMs && (await remove(entry.id))) {
+        if (terminal(entry.id) &&
+            now - entry.mtimeMs > retentionMs &&
+            (await removeIfUnchanged(entry))) {
             removed.push(entry.id);
         }
         else {
@@ -1005,7 +1067,7 @@ export async function pruneRuns(workspace, options) {
             break;
         if (!terminal(entry.id))
             continue;
-        if (!(await remove(entry.id)))
+        if (!(await removeIfUnchanged(entry)))
             continue;
         total -= entry.size;
         removed.push(entry.id);

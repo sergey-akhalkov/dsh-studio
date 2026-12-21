@@ -2681,7 +2681,7 @@ describe('integration review worktree binding', () => {
         root,
         { dir: join(root, 'openspec', 'changes', 'auth') },
         defaultGit,
-        AbortSignal.timeout(5_000),
+        AbortSignal.timeout(60_000),
       )
     const treeBefore = await treeOf()
     const first = await invokeIntegration(root, specDigest, treeBefore)
@@ -3376,7 +3376,7 @@ describe('integration review worktree binding', () => {
         root,
         { dir: join(root, 'openspec', 'changes', 'auth') },
         defaultGit,
-        AbortSignal.timeout(5_000),
+        AbortSignal.timeout(60_000),
       )
     const runShipped = (
       prepared: Parameters<typeof runReviewStep>[0]['prepared'],

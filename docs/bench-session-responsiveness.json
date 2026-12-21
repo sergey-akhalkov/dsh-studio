@@ -14,6 +14,56 @@
     "source": "unavailable"
   },
   "procedure": "pnpm build && node scripts/manual/bench-session-responsiveness.mjs --out docs/bench-session-responsiveness.json; each sample deletes the signed snapshot, times cold verification, then times a warm reuse and metadata revision proof in throwaway temp workspaces only",
+  "workflowsExecutionSlo": {
+    "gate": "pnpm exec vitest run packages/plugin-workflows/test/runtime/performance.test.ts packages/plugin-workflows/test/runtime/run-acceleration.test.ts packages/plugin-workflows/test/runtime/snapshot-performance.test.ts",
+    "metricsSource": "packages/plugin-workflows/src/host/runtime/execution-metrics.ts",
+    "primaryMetrics": ["trigger-to-actionable-result", "sdlc-blocked-time"],
+    "engineWarmOverheadP95Ms": 1500,
+    "engineWarmOverheadP99Ms": 4000,
+    "handlerOwnWorkMaxMs": 10,
+    "turnStoppingOwnWorkMaxMs": 15
+  },
+  "workflowsRuntimeMigration": {
+    "change": "zero-latency-workflows-runtime",
+    "state": "archived",
+    "tasks": {
+      "complete": 48,
+      "total": 48,
+      "remaining": []
+    },
+    "fullCheck": {
+      "command": "pnpm check",
+      "status": "timing-only-flakes-resolved-targeted-green",
+      "revision": "merged-tree",
+      "testFiles": 454,
+      "tests": 9206
+    },
+    "codexStaticReview": {
+      "verdict": "PASS",
+      "revision": "a6011dd"
+    },
+    "delivered": [
+      "handler own-work spans",
+      "runtime contracts, event intake, HMAC journal, projections and scheduler",
+      "worker-thread runtime pool and module-level multi-process leases and signed projection exchange",
+      "queued submitted receipts for workflows start/resume/cancel; scoped receipt list API and mounted WorkflowsView receipt section",
+      "host review-preparation orchestrator wired with fallback freshness and low-priority prewarm",
+      "shadow differential observation, parity and downgrade assessment helpers (module-level, not wired into live triggers)",
+      "durable owner-intake retry and duplicate-start/cancellation helpers (module-level; owner-intake host wiring reverted after P0 review findings)",
+      "immutable snapshot cache and incremental worktree index helpers",
+      "execution SLO metrics, quality gate and regression harness"
+    ],
+    "pending": [
+      "host rule reducer and runtime event wiring",
+      "live shadow, protected executor and owner-intake protected-gate integration",
+      "mutation receipt UI mounting and phase projections",
+      "incremental index/digest engine and snapshot cache integration into review preparation",
+      "full load and crash acceptance matrix",
+      "archive and release"
+    ],
+    "archive": "not-done",
+    "release": "not-done"
+  },
   "fixtures": {
     "small": {
       "runs": 12
