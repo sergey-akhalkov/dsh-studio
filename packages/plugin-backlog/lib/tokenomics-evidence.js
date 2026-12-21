@@ -5,6 +5,7 @@ import { derivePublicationWindow, publicationRecurrenceOf, publicationWindowBoun
 import { backlogTaskMarker, registryIdOf } from './schedule.js';
 import { accountModes, estimateComponentCost } from './tokenomics-accounting.js';
 import { TOKENOMICS_JOB, TOKENOMICS_POLICY, TOKENOMICS_WINDOW_LABELS, } from './tokenomics-contract.js';
+import { evaluateGuardrails } from './tokenomics-ranking.js';
 import { loadTokenomicsConfig, resolveTariff, } from './tokenomics-tariffs.js';
 function failure(reason, remedy) {
     return { ok: false, reason, remedy };
@@ -54,6 +55,36 @@ function emptyCounter() {
 }
 function outcomeSummary(evidence) {
     const counts = emptyCounter();
+    if (evidence.outcomes !== undefined) {
+        const full = evidence.outcomes;
+        const distributionOf = (value) => {
+            if (value.n === 0)
+                return { n: 0 };
+            return {
+                n: value.n,
+                p50: value.p50 ?? 0,
+                p90: value.p90 ?? 0,
+                p95: value.p95 ?? 0,
+            };
+        };
+        return {
+            completed: full.completed,
+            verified: full.verified,
+            verifiedResult: full.verifiedResult,
+            unverifiedCompleted: full.unverifiedCompleted,
+            failed: full.failed,
+            cut: full.cut,
+            blocked: full.blocked,
+            other: full.other,
+            open: full.open,
+            total: full.total,
+            percentiles: {
+                activeMinutes: distributionOf(full.activeMinutes),
+                durationMinutes: distributionOf(full.durationMinutes),
+                tokensPerEpisode: distributionOf(full.tokensPerEpisode),
+            },
+        };
+    }
     for (const episode of evidence.episodes) {
         counts.total += 1;
         switch (episode.outcome) {
@@ -115,11 +146,32 @@ function usageComponentsFromTotals(usage) {
         outputTokens: observed(usage.outputTokens),
     };
 }
+function usageComponentsFromRecorded(usage) {
+    const observed = (value) => value ?? { status: 'absent' };
+    return {
+        inputTokens: observed(usage.inputTokens),
+        cacheReadTokens: observed(usage.cacheReadTokens),
+        cacheWriteTokens: observed(usage.cacheWriteTokens),
+        outputTokens: observed(usage.outputTokens),
+        ...(usage.totalTokens === undefined ? {} : { totalTokens: usage.totalTokens }),
+    };
+}
 function costSummary(input) {
     const { evidence, entries, at } = input;
     const estimated = [];
     const resource = [];
     const routeCoverage = [];
+    const validBilled = (input.billed ?? []).filter((charge) => charge.attributable === true &&
+        charge.confirmed === true &&
+        Number.isFinite(charge.amount) &&
+        charge.amount >= 0 &&
+        charge.currency.trim() !== '');
+    const billedPopulations = new Set(validBilled.map((charge) => charge.population ?? 'default'));
+    const billedWholeCohort = validBilled.length > 0 &&
+        (billedPopulations.has('default') ||
+            !evidence.routes.some((route) => route.provider !== undefined &&
+                route.model !== undefined &&
+                billedPopulations.has(`${route.provider}/${route.model}`)));
     for (const route of evidence.routes) {
         const usage = route.usage;
         const components = usageComponentsFromTotals(usage);
@@ -136,6 +188,75 @@ function costSummary(input) {
                 ...(model === undefined ? {} : { model }),
                 status: 'unknown-route',
                 coverage: 0,
+            });
+            continue;
+        }
+        if (billedWholeCohort) {
+            routeCoverage.push({
+                provider,
+                model,
+                status: 'billed',
+                coverage: usage.completeMessages === usage.messages ? 1 : 0,
+            });
+            continue;
+        }
+        if (route.consumption !== undefined) {
+            const consumption = route.consumption;
+            let failedReason;
+            const byCurrency = new Map();
+            if (consumption.length !== usage.messages) {
+                failedReason = 'one or more assistant messages lack complete component usage';
+            }
+            if (failedReason === undefined) {
+                for (const entry of consumption) {
+                    const resolved = resolveTariff(entries, { provider, model }, entry.time);
+                    if (!resolved.ok) {
+                        failedReason =
+                            resolved.reason === 'ambiguous'
+                                ? 'overlapping or ambiguous tariff interval'
+                                : resolved.reason === 'invalid'
+                                    ? 'invalid tariff interval'
+                                    : 'no applicable owner tariff';
+                        break;
+                    }
+                    const cost = estimateComponentCost(usageComponentsFromRecorded(entry.usage), resolved.tariff);
+                    if (!cost.ok) {
+                        failedReason = cost.reason;
+                        break;
+                    }
+                    const currency = resolved.tariff.currency ?? '';
+                    byCurrency.set(currency, (byCurrency.get(currency) ?? 0) + cost.cost);
+                }
+            }
+            if (failedReason !== undefined) {
+                estimated.push({
+                    population: `${provider}/${model}`,
+                    complete: false,
+                    reason: failedReason,
+                });
+                routeCoverage.push({
+                    provider,
+                    model,
+                    status: failedReason === 'no applicable owner tariff'
+                        ? 'no-match'
+                        : 'incomplete-usage-or-price',
+                    coverage: 0,
+                });
+                continue;
+            }
+            for (const [currency, amount] of [...byCurrency.entries()].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)) {
+                estimated.push({
+                    amount,
+                    currency,
+                    population: `${provider}/${model}`,
+                    complete: true,
+                });
+            }
+            routeCoverage.push({
+                provider,
+                model,
+                status: 'estimated',
+                coverage: usage.completeMessages === usage.messages ? 1 : 0,
             });
             continue;
         }
@@ -182,7 +303,7 @@ function costSummary(input) {
         attemptUsage.cacheReadTokens +
         attemptUsage.cacheWriteTokens +
         attemptUsage.outputTokens;
-    if (attemptTokens > 0) {
+    if (attemptTokens > 0 && !billedWholeCohort) {
         estimated.push({
             population: 'attempts',
             complete: false,
@@ -326,6 +447,71 @@ function measurementCandidates(evidence) {
     }
     return candidates;
 }
+function comparisonChecks(comparison) {
+    return evaluateGuardrails({ scorecards: [comparison] }).checks;
+}
+/**
+ * Turn matched scorecard associations into bounded, comparative resource
+ * candidates. They stay association-only: workload, route, tariff, cache, and
+ * mechanism evidence remain unknown unless separately established.
+ */
+function comparisonCandidates(evidence, comparisons) {
+    const candidates = [];
+    for (const comparison of comparisons) {
+        if (comparison.matched === false || comparison.insufficient === true)
+            continue;
+        const treated = comparison.treated;
+        const control = comparison.control;
+        const treatedMedian = treated?.tokens?.p50;
+        const controlMedian = control?.tokens?.p50;
+        const delta = treatedMedian !== undefined && controlMedian !== undefined
+            ? treatedMedian - controlMedian
+            : comparison.deltas?.tokensP50;
+        if (delta === undefined || !(delta < 0))
+            continue;
+        if (treatedMedian === undefined || controlMedian === undefined)
+            continue;
+        const treatedN = treated?.n ?? comparison.cohorts?.treated?.completed ?? 0;
+        const controlN = control?.n ?? 0;
+        if (!(treatedN > 0) || !(controlN > 0))
+            continue;
+        const saving = controlMedian - treatedMedian;
+        if (!(saving > 0) || !Number.isFinite(saving))
+            continue;
+        const rowId = comparison.rowId.trim() === '' ? 'signal' : comparison.rowId.trim();
+        candidates.push({
+            id: `comparison:${rowId}`,
+            type: 'optimization',
+            component: comparison.label.trim() === '' ? rowId : comparison.label.trim(),
+            mechanism: `matched signal cohort ${rowId} uses fewer tokens per comparable episode`,
+            mode: 'resource',
+            unit: 'tokens',
+            claim: 'comparative',
+            occurrences: treatedN,
+            independentSamples: treatedN,
+            baselineSamples: controlN,
+            currentExposure: treatedN,
+            observedCost: controlMedian,
+            baseline: {
+                cost: treatedMedian,
+                unit: 'tokens',
+                source: 'comparable',
+                samples: controlN,
+                conditions: [
+                    comparison.weekRelaxed === true ? 'week-relaxed' : 'week-matched',
+                    'tool-call-size-bin-matched',
+                ],
+            },
+            supportedRange: { lower: saving, upper: saving },
+            coverage: evidence.coverage.coverage,
+            guardrails: comparisonChecks(comparison),
+            persistence: 1,
+            population: rowId,
+            refs: [`scorecard:${rowId}`],
+        });
+    }
+    return candidates;
+}
 /** Collect the bounded tokenomics evidence bundle for one authorized scheduled window. */
 export async function collectTokenomicsEvidence(request, deps) {
     const label = request.window ?? 'current';
@@ -461,6 +647,12 @@ export async function collectTokenomicsEvidence(request, deps) {
         };
     }
     const missing = [];
+    const billedInput = deps.billedCharges ?? [];
+    const validBilled = billedInput.filter((charge) => charge.attributable === true &&
+        charge.confirmed === true &&
+        Number.isFinite(charge.amount) &&
+        charge.amount >= 0 &&
+        charge.currency.trim() !== '').length;
     const sources = [
         {
             name: 'sessions',
@@ -474,6 +666,18 @@ export async function collectTokenomicsEvidence(request, deps) {
             provenance: '.dsh/tokenomics.json',
             observations: tariffs.entries.length,
         },
+        {
+            name: 'billing',
+            status: validBilled > 0 ? 'read' : 'missing',
+            provenance: 'attributable confirmed charges',
+            observations: validBilled,
+        },
+        {
+            name: 'workflows',
+            status: 'missing',
+            provenance: 'workflow review and verification evidence',
+            observations: 0,
+        },
     ];
     for (const diagnostic of tariffs.diagnostics) {
         missing.push({ area: `tariffs.${diagnostic.path}`, reason: diagnostic.message });
@@ -483,11 +687,40 @@ export async function collectTokenomicsEvidence(request, deps) {
             area: 'tariffs',
             reason: 'no owner tariff configuration; resource analysis remains available and monetary expenditure stays unknown',
         });
-    if (evidence.coverage.componentCoverage < 1)
+    if (validBilled === 0)
+        missing.push({
+            area: 'billing',
+            reason: 'no attributable confirmed provider charges; billed mode is unavailable and confirmed expenditure stays unknown',
+        });
+    missing.push({
+        area: 'workflows',
+        reason: 'workflow and review verification evidence is unavailable to this bounded evidence bundle',
+    });
+    if (evidence.coverage.componentCoverage < 1) {
+        let absent = 0;
+        let invalid = 0;
+        for (const route of evidence.routes) {
+            for (const entry of route.consumption ?? []) {
+                for (const field of [
+                    entry.usage.inputTokens,
+                    entry.usage.cacheReadTokens,
+                    entry.usage.cacheWriteTokens,
+                    entry.usage.outputTokens,
+                ]) {
+                    if (field.status === 'absent')
+                        absent += 1;
+                    else if (field.status === 'invalid')
+                        invalid += 1;
+                }
+            }
+        }
         missing.push({
             area: 'usage.components',
-            reason: 'one or more assistant messages lack complete component usage',
+            reason: absent + invalid > 0
+                ? `usage components are incomplete: ${String(absent)} absent and ${String(invalid)} invalid component value(s)`
+                : 'one or more assistant messages lack complete component usage',
         });
+    }
     if (evidence.coverage.routeCoverage < 1)
         missing.push({
             area: 'usage.routes',
@@ -541,22 +774,52 @@ export async function collectTokenomicsEvidence(request, deps) {
     const estimatedAmount = estimatedComplete
         ? estimatedTotals.reduce((sum, entry) => sum + entry.amount, 0)
         : undefined;
+    const billedEntries = cost.entries.filter((entry) => entry.mode === 'billed');
+    const billedTotals = cost.totals.filter((entry) => entry.mode === 'billed');
+    const billedCurrencies = new Set(billedTotals
+        .map((entry) => entry.currency)
+        .filter((value) => value !== undefined));
+    const billedCurrency = billedCurrencies.size === 1 ? [...billedCurrencies][0] : undefined;
+    const supportedEstimated = cost.entries.some((entry) => entry.mode === 'estimated' && entry.status === 'supported');
+    const billedComplete = billedEntries.length > 0 &&
+        billedEntries.every((entry) => entry.status === 'supported') &&
+        billedTotals.every((entry) => entry.unit === 'currency') &&
+        billedTotals.length > 0 &&
+        billedCurrency !== undefined &&
+        billedCurrency !== '' &&
+        billedTotals.every((entry) => entry.currency === billedCurrency &&
+            !cost.unknown.includes('unconfirmed-or-invalid-billed-charge')) &&
+        cost.billingCoverage === 1 &&
+        !supportedEstimated &&
+        cost.compatible &&
+        evidence.unlinkedChildren === 0;
+    const billedAmount = billedComplete
+        ? billedTotals.reduce((sum, entry) => sum + entry.amount, 0)
+        : undefined;
     const resourceTotal = cost.totals.find((entry) => entry.mode === 'resource' && entry.unit === 'tokens');
-    const cohortComplete = evidence.omittedEpisodes === 0 &&
-        evidence.episodes.every((episode) => episode.start >= bounds.from && episode.start < bounds.to);
+    const cohortComplete = evidence.outcomes !== undefined
+        ? (evidence.outcomes.outsideWindow ?? 0) === 0
+        : evidence.omittedEpisodes === 0 &&
+            evidence.episodes.every((episode) => episode.start >= bounds.from && episode.start < bounds.to);
     const resourceComplete = resourceTotal !== undefined &&
         cohortComplete &&
         evidence.coverage.componentCoverage >= TOKENOMICS_POLICY.coverage &&
         evidence.unlinkedChildren === 0;
-    const basis = estimatedComplete && estimatedAmount !== undefined
+    const billedBasis = billedComplete && billedAmount !== undefined && billedCurrency !== undefined
+        ? { mode: 'billed', unit: billedCurrency, amount: billedAmount }
+        : undefined;
+    const supportedBilledPresent = billedEntries.length > 0;
+    const estimatedBasis = estimatedComplete && estimatedAmount !== undefined
         ? {
             mode: 'estimated',
             unit: estimatedCurrency ?? 'currency',
             amount: estimatedAmount,
         }
-        : resourceComplete && resourceTotal !== undefined
-            ? { mode: 'resource', unit: 'tokens', amount: resourceTotal.amount }
-            : undefined;
+        : undefined;
+    const resourceBasis = resourceComplete && resourceTotal !== undefined
+        ? { mode: 'resource', unit: 'tokens', amount: resourceTotal.amount }
+        : undefined;
+    const basis = billedBasis ?? (supportedBilledPresent ? undefined : (estimatedBasis ?? resourceBasis));
     const effectivenessValue = basis !== undefined &&
         cohortComplete &&
         outcomes.verifiedResult >= minimumVerified &&
@@ -583,57 +846,23 @@ export async function collectTokenomicsEvidence(request, deps) {
                     ? 'zero verified results in the cohort; value is unknown without division by zero'
                     : outcomes.verifiedResult < minimumVerified
                         ? 'insufficient verified results for an effectiveness comparison'
-                        : 'pricing or component/attribution coverage is incomplete for the verified-result cohort',
+                        : supportedBilledPresent && billedBasis === undefined
+                            ? 'confirmed charge basis is incomplete or incompatible for the verified-result cohort'
+                            : 'pricing or component/attribution coverage is incomplete for the verified-result cohort',
     };
+    const comparisons = evidence.comparisons ?? [];
+    const guardrailEvaluation = evaluateGuardrails({ scorecards: comparisons });
     const guardrails = {
-        comparison: 'current-window-only',
-        checks: [
-            {
-                name: 'verified-completion',
-                status: 'unknown',
-                current: outcomes.completed === 0 ? undefined : outcomes.verifiedResult / outcomes.completed,
-                detail: 'no comparable baseline window in this aggregate response',
-            },
-            {
-                name: 'overall-completion',
-                status: 'unknown',
-                detail: 'no comparable baseline window in this aggregate response',
-            },
-            {
-                name: 'failures-and-cuts',
-                status: outcomes.failed + outcomes.cut > 0 ? 'observed-nonzero' : 'unknown',
-                current: outcomes.failed + outcomes.cut,
-            },
-            {
-                name: 'active-time-p50',
-                status: 'unknown',
-                detail: 'active-time distributions are available from observability but no matched comparison is embedded',
-            },
-            { name: 'active-time-p90', status: 'unknown' },
-            {
-                name: 'verification',
-                status: 'unknown',
-                detail: 'checkpoints are verified at cutoff only for verifiedResult classification',
-            },
-            {
-                name: 'owner-autonomy',
-                status: 'unknown',
-                detail: 'no matched autonomy comparison in this bounded bundle',
-            },
-            {
-                name: 'process-effort',
-                status: 'unknown',
-                detail: 'no matched process-effort comparison in this bounded bundle',
-            },
-            {
-                name: 'cost-per-verified-result',
-                status: effectiveness.known ? 'available-current-window' : 'unknown',
-                current: effectivenessValue,
-            },
-        ],
+        comparison: comparisons.length > 0 ? 'matched-scorecards' : 'current-window-only',
+        comparisons,
+        ...guardrailEvaluation,
         outcome: outcomes,
     };
-    const candidates = [...measurementCandidates(evidence), ...(deps.candidates ?? [])];
+    const candidates = [
+        ...comparisonCandidates(evidence, comparisons),
+        ...measurementCandidates(evidence),
+        ...(deps.candidates ?? []),
+    ];
     const researchCost = researchEvidence === undefined
         ? undefined
         : costSummary({ evidence: researchEvidence, entries: tariffs.entries, at: deps.now - 1 })
@@ -641,7 +870,7 @@ export async function collectTokenomicsEvidence(request, deps) {
     const research = {
         available: researchEvidence !== undefined,
         usage: researchEvidence?.usage.attributed ?? zeroUsage(),
-        routes: researchEvidence?.routes ?? [],
+        routes: (researchEvidence?.routes ?? []).map(({ consumption: _consumption, ...route }) => route),
         coverage: researchEvidence?.coverage ?? {
             coverage: 0,
             routeCoverage: 0,
@@ -668,7 +897,9 @@ export async function collectTokenomicsEvidence(request, deps) {
             tariffCoverage: cost.tariffCoverage,
             attributionCoverage: evidence.unlinkedChildren === 0 ? 1 : 0,
             outcomeCoverage: evidence.coverage.outcomeCoverage,
-            comparisonCoverage: effectivenessApplicable ? 1 : 0,
+            comparisonCoverage: comparisons.length === 0
+                ? 0
+                : comparisons.filter((comparison) => comparison.matched !== false && comparison.insufficient !== true).length / comparisons.length,
         },
         usage: {
             components: evidence.usage.attributed,
@@ -678,8 +909,8 @@ export async function collectTokenomicsEvidence(request, deps) {
             outsideEpisodes: evidence.usage.outsideEpisodes,
             unlinked: evidence.usage.unlinked,
             attempts: evidence.usage.attempts,
-            byRoute: evidence.routes,
-            routes: evidence.routes,
+            byRoute: evidence.routes.map(({ consumption: _consumption, ...route }) => route),
+            routes: evidence.routes.map(({ consumption: _consumption, ...route }) => route),
         },
         cost,
         outcomes,
@@ -742,7 +973,7 @@ export async function collectTokenomicsEvidence(request, deps) {
                 byRoute: [],
             },
             cost: { ...cost, entries: [], routeCoverage: [] },
-            guardrails: { ...guardrails, checks: [] },
+            guardrails: { ...guardrails, comparisons: [], checks: [] },
             candidates: [],
             research: { ...research, routes: [] },
             missing: missing
@@ -777,7 +1008,7 @@ export async function collectTokenomicsEvidence(request, deps) {
                 unknown: ['response size cap'],
                 compatible: cost.compatible,
             },
-            guardrails: { comparison: 'current-window-only', checks: [] },
+            guardrails: { comparison: guardrails.comparison, comparisons: [], checks: [] },
             candidates: [],
             research: {
                 available: false,

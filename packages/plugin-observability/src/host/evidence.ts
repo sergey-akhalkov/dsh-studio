@@ -1,6 +1,8 @@
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionRecord } from '@deepseek-ai/dsh-session-query'
+import { builtinRows, testableRow } from './builtins.js'
 import type { SessionCache } from './cache.js'
+import { DEFAULT_MIN_EPISODES } from './config.js'
 import type { Episode, EpisodeOutcome } from './episodes.js'
 import {
   buildEpisodes,
@@ -16,19 +18,24 @@ import type {
   AttemptUsageSummary,
   EvidenceCheckpoint,
   EvidenceCoverage,
+  EvidenceDistribution,
+  EvidenceOutcomeSummary,
   Observed,
   ProjectUsageEpisode,
   ProjectUsageEvidence,
   ProjectUsageResult,
   RecordedUsage,
   RecordedUsageTotals,
+  RouteConsumption,
   RouteUsage,
   UnlinkedChildEvidence,
 } from './evidence-types.js'
 import type { UsageCoverage, Window } from './metrics.js'
-import { distribution, episodeWork, percentile, usageCoverage } from './metrics.js'
+import { distribution, episodeWork, percentile, startsIn, usageCoverage } from './metrics.js'
 import { addDescendants, readSessions, type SessionQueryService } from './reader.js'
 import { type ArgumentFieldMap, normalizedPath, pathIsWithin } from './records.js'
+import type { Row } from './rows.js'
+import { scorecards as buildScorecards, type DetailedScorecard } from './scorecards.js'
 
 export { activeIntervals, checkpointEvidence, outcomeOf } from './episodes.js'
 export * from './evidence-types.js'
@@ -86,16 +93,8 @@ export function evidenceWindow(label: EvidenceWindowLabel, instant: number): Evi
 /** How many episode samples one response carries; aggregates stay whole-window. */
 export const EVIDENCE_EPISODE_LIMIT = 200
 
-/**
- * A percentile set. An empty sample reports `n` only: a missing sample is
- * unknown, never a zero percentile.
- */
-export interface EvidenceDistribution {
-  readonly n: number
-  readonly p50?: number
-  readonly p90?: number
-  readonly p95?: number
-}
+/** Bounded scorecard comparisons carried per response. */
+export const EVIDENCE_COMPARISON_LIMIT = 20
 
 /** The p50/p90/p95 of a value list, or unknown percentiles when it is empty. */
 export function evidenceDistribution(values: readonly number[]): EvidenceDistribution {
@@ -392,6 +391,8 @@ export interface ProjectUsageOptions extends Omit<ProjectEvidenceOptions, 'exclu
   readonly include?: readonly string[]
   readonly exclude?: readonly string[]
   readonly kind?: 'workload' | 'research'
+  readonly rows?: readonly Row[]
+  readonly minEpisodes?: number
 }
 
 function emptyTotals(): RecordedUsageTotals {
@@ -515,12 +516,20 @@ function usageOfRoute(
   const sample = matching[0]
   const provider = sample?.route?.provider
   const model = sample?.route?.model
+  const consumption: RouteConsumption[] = matching
+    .filter((record) => record.usageObservation !== undefined)
+    .sort((left, right) => left.time - right.time || left.seq - right.seq)
+    .map((record) => ({
+      time: record.time,
+      usage: record.usageObservation as RecordedUsage,
+    }))
   return {
     ...(provider?.status === 'value' ? { provider: provider.value } : {}),
     ...(model?.status === 'value' ? { model: model.value } : {}),
     resolved: sample?.route?.resolved === true,
     usage: sumRecorded(matching),
     attempts: matching.reduce((sum, record) => sum + (record.attempts?.length ?? 0), 0),
+    consumption,
   }
 }
 
@@ -569,6 +578,66 @@ function episodeOf(entry: ReturnType<typeof episodeWork>, window: Window): Proje
     finalOutcome: final.outcome,
     finalVerified: finalCheckpoints.verified > 0,
     finalVerifiedResult: final.outcome === 'completed' && finalCheckpoints.verified > 0,
+  }
+}
+
+function summarizeOutcomes(
+  episodes: readonly ProjectUsageEpisode[],
+  outsideWindow: number,
+): EvidenceOutcomeSummary {
+  const counts = {
+    completed: 0,
+    verified: 0,
+    verifiedResult: 0,
+    unverifiedCompleted: 0,
+    failed: 0,
+    cut: 0,
+    blocked: 0,
+    other: 0,
+    open: 0,
+    total: episodes.length,
+  }
+  for (const episode of episodes) {
+    switch (episode.outcome) {
+      case 'completed':
+        counts.completed += 1
+        if (episode.verifiedResult) counts.verifiedResult += 1
+        else counts.unverifiedCompleted += 1
+        if (episode.verified) counts.verified += 1
+        break
+      case 'failed':
+        counts.failed += 1
+        break
+      case 'cut':
+        counts.cut += 1
+        break
+      case 'blocked':
+        counts.blocked += 1
+        break
+      case 'open':
+        counts.open += 1
+        break
+      default:
+        counts.other += 1
+        break
+    }
+  }
+  return {
+    ...counts,
+    outsideWindow,
+    activeMinutes: evidenceDistribution(episodes.map((episode) => episode.activeMs / 60_000)),
+    durationMinutes: evidenceDistribution(episodes.map((episode) => episode.durationMs / 60_000)),
+    tokensPerEpisode: evidenceDistribution(
+      episodes
+        .filter((episode) => episode.usage.messagesWithUsage > 0)
+        .map(
+          (episode) =>
+            episode.usage.inputTokens +
+            episode.usage.cacheReadTokens +
+            episode.usage.cacheWriteTokens +
+            episode.usage.outputTokens,
+        ),
+    ),
   }
 }
 
@@ -715,10 +784,38 @@ export async function collectProjectUsageEvidence(
   ).length
   const resolvedRoutes = assistantRecords.filter((record) => record.route?.resolved === true).length
   const attempted = attributableAttempts.length + unresolvedAttempts.length
-  const episodes = work
-    .sort((left, right) => right.episode.start - left.episode.start)
-    .slice(0, EVIDENCE_EPISODE_LIMIT)
-    .map((entry) => episodeOf(entry, window))
+  const sortedWork = [...work].sort((left, right) => right.episode.start - left.episode.start)
+  const allEpisodes = sortedWork.map((entry) => episodeOf(entry, window))
+  const episodes = allEpisodes.slice(0, EVIDENCE_EPISODE_LIMIT)
+  const outcomes = summarizeOutcomes(
+    allEpisodes,
+    sortedWork.filter((entry) => !startsIn(entry.episode, window)).length,
+  )
+  const configured = options.rows ?? []
+  const configuredRows = configured.map(testableRow)
+  const seenRows = new Set<string>()
+  const rowSource = configured.length > 0 ? configuredRows : builtinRows(read.records)
+  const signalRows = rowSource.filter((entry) => {
+    if (seenRows.has(entry.row.id)) return false
+    seenRows.add(entry.row.id)
+    return true
+  })
+  const cohortWork = work.filter((entry) => startsIn(entry.episode, window))
+  const scored = buildScorecards(
+    signalRows,
+    cohortWork,
+    options.minEpisodes ?? DEFAULT_MIN_EPISODES,
+    { cohorts: true },
+  )
+  const rankedComparisons = [...scored].sort((left, right) => {
+    const leftReady = left.matched && !left.insufficient ? 0 : 1
+    const rightReady = right.matched && !right.insufficient ? 0 : 1
+    return (
+      leftReady - rightReady || (left.rowId < right.rowId ? -1 : left.rowId > right.rowId ? 1 : 0)
+    )
+  })
+  const comparisons: DetailedScorecard[] = rankedComparisons.slice(0, EVIDENCE_COMPARISON_LIMIT)
+  const omittedComparisons = Math.max(0, rankedComparisons.length - comparisons.length)
   const coverage: EvidenceCoverage = {
     steps: coverageBase.steps,
     stepsWithUsage: coverageBase.stepsWithUsage,
@@ -730,9 +827,9 @@ export async function collectProjectUsageEvidence(
     routeCoverage: messages === 0 ? 0 : resolvedRoutes / messages,
     attemptCoverage: attempted === 0 ? 0 : attributableAttempts.length / attempted,
     outcomeCoverage:
-      episodes.length === 0
+      allEpisodes.length === 0
         ? 0
-        : episodes.filter((episode) => episode.outcome !== 'open').length / episodes.length,
+        : allEpisodes.filter((episode) => episode.outcome !== 'open').length / allEpisodes.length,
     coverage: Math.min(coverageBase.coverage, messages === 0 ? 0 : complete / messages),
   }
   const sessions = new Set(
@@ -765,6 +862,9 @@ export async function collectProjectUsageEvidence(
       attempts: attemptSummary.summary,
     },
     routes,
+    comparisons,
+    omittedComparisons,
+    outcomes,
     attempts: attributableAttempts.concat(unresolvedAttempts),
     unlinked,
     outsideEpisodes: [...outsideBySession.entries()]

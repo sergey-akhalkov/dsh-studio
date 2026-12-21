@@ -228,13 +228,18 @@ and incompatible currencies, quota units, or billing arrangements remain separat
 total. Four components are priced independently with
 `(I * Pi + R * Pr + W * Pw + O * Po) / 1000000`; `totalTokens` is never a pricing input. Missing
 or invalid components and unknown prices for positive usage leave the complete estimate unknown,
-while explicit zeros are preserved. Routes come from the assistant message's execution source,
+while explicit zeros are preserved. Each assistant message is priced at its own consumption time, so
+tariff changes apply separately on each side of an interval boundary. Routes come from the assistant message's execution source,
 not title generation, and sentinels such as `codex-default` remain unresolved without explicit
 applicability. Failed attempts, retries, cancellations with reported usage, rework, and attributed
 children count exactly once; ambiguous attempts, inherited prefixes, unlinked children, and work
 outside episodes remain separate. Effectiveness is `CostPerVerifiedResult` over comparable
 seven- to thirty-day cohorts; a verified result needs a completed episode and verified `done`
-checkpoint, and zero verified results or incompatible bases remain unknown.
+checkpoint, and zero verified results or incompatible bases remain unknown. Outcome counts and
+cost per verified result cover the full eligible cohort even when the returned episode detail list
+is capped at 200, and the response reports the omitted count. When comparable confirmed billed
+charges cover the cohort, cost per verified result uses those charges; native resource metrics stay
+separate and incompatible confirmed charges leave the monetary value unknown.
 
 Ranking uses current daily exposure, attainable baselines in controlled, comparable, historical,
 then demonstrably attainable budget precedence, and conservative daily saving inside comparable
@@ -244,6 +249,10 @@ uncertainty, seven- to thirty-day horizons, 30 minutes, one experiment, three re
 five minutes. Material guardrails cover verified and overall completion, failures/cuts, p50/p90
 active time, verification, owner autonomy, process effort, and cost per verified result; missing
 or regressed guardrails block a verified optimization, and scorecards establish association only.
+Matched scorecard comparisons are computed through the shared observability source with configured
+signal rows, carried into the evidence guardrails and comparative candidates, and preserve
+tool-call size matching, week matching, relaxed-week disclosure, and cohort statistics. Unavailable
+optional workflow and billing sources are named in `missing`.
 Research excludes itself from ordinary exposure and never produces an unsupported net saving.
 The investigation prefers a verified optimization, then a specific measurement gap with measured
 exposure, a blocked decision, checked sources, minimal measurement, bounded acceptance, and

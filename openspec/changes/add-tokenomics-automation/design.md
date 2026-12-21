@@ -135,8 +135,14 @@ The common boundary covers:
 - Validated project selection and explicit time bounds.
 - Session ancestry, descendants, inherited-event exclusion, and research exclusions.
 - Episode reconstruction, event-time clipping, child attribution, and unlinked work.
-- Recorded usage, original component presence, and available execution-route metadata.
-- Outcome classification, merged active intervals, distributions, and coverage.
+- Recorded usage, original component presence, available execution-route metadata, and each assistant
+  message's own consumption time so a tariff resolves at that message's instant rather than one rate
+  at the window end.
+- Outcome classification, merged active intervals, distributions, and coverage computed over the
+  full eligible cohort before any bounded detail list is truncated.
+- Bounded matched scorecard comparisons from the existing observability scorecards, with their
+  tool-call size and week matching, relaxed-week disclosure, sample counts, and cohort outcome and
+  active-time distributions.
 - Bounded evidence references and explicit omissions.
 
 Keep job-specific interpretation in `packages/plugin-backlog/`. The tokenomics Host exposes
@@ -183,8 +189,8 @@ Return one size-capped aggregate bundle per call.
 | `cost` | Supported charges, estimates, native units, and unknown values |
 | `outcomes` | Episode counts and outcome classifications |
 | `effectiveness` | Cost per verified result, horizon, sample size, and applicability |
-| `guardrails` | Quality, speed, verification, and autonomy comparisons |
-| `candidates` | Bounded candidate register |
+| `guardrails` | Quality, speed, verification, and autonomy comparisons from matched scorecards |
+| `candidates` | Bounded candidate register, including matched scorecard associations |
 | `research` | Separately accounted investigation consumption |
 | `missing` | Unavailable sources, dimensions, and calculations |
 | `omitted` | Counts withheld by the response bound |
@@ -210,6 +216,12 @@ Use three measurement modes.
 A confirmed charge takes precedence over an estimate for the same consumption. Never count the charge
 and its estimated equivalent together. Resource quantities remain available beside supported monetary
 values.
+
+When a confirmed charge covers the measured cohort, cost per verified result uses the full
+comparable confirmed charges for that cohort and the cohort's verified-result denominator. It does
+not fall back to an estimate or resource basis while supported billed entries exist; incompatible
+currencies, incomplete billing coverage, or mixed populations leave the monetary effectiveness value
+unknown and resource metrics separately visible.
 
 Every candidate and comparison records its mode, unit, coverage, applicable population, and
 limitations. Preserve separate rankings where currencies, billing arrangements, or resource units
@@ -256,6 +268,11 @@ Use these recorded components.
 For applicable component prices per million tokens `Pi`, `Pr`, `Pw`, and `Po`, calculate:
 
 `EstimatedCost = (I * Pi + R * Pr + W * Pw + O * Po) / 1000000`
+
+Resolve the applicable tariff at each assistant message's own consumption time before aggregating,
+or aggregate only within explicit tariff interval boundaries, so a rate change applies to
+consumption on each side of the boundary and redistributing volume between messages changes the
+estimate accordingly.
 
 DSH input counts uncached input. The Codex adapter already subtracts cache reads and cache writes
 from the provider's input count. Reasoning already included in output must not be added again.
@@ -382,6 +399,10 @@ For comparable cohort `C`, calculate:
 The numerator includes supported unsuccessful work attributable to the cohort. The numerator and
 denominator share eligibility criteria, observation horizon, cost mode, and cutoff. Use the same
 principle for a resource comparison and identify its native unit per verified result.
+
+Compute the numerator, denominator, outcome distribution, and percentiles over the complete eligible
+cohort before limiting the returned episode detail. The episode detail cap reports its omitted count
+without truncating cohort measurements.
 
 Keep work in progress, unlinked consumption, and work outside the selected cohort visible separately.
 Report their effect on coverage and comparability. Do not divide the entire workspace's daily
@@ -528,6 +549,11 @@ by gross consumption would systematically overstate recoverable savings.
 Reuse the existing observability scorecards for eligible episodes where a signal fired and comparable
 eligible episodes where it did not. Preserve matching by tool-call size bin and week, including the
 disclosure when matching is relaxed across weeks.
+
+Carry the bounded matched scorecard results through the shared evidence source and reflect their
+deltas in the response guardrail checks and comparison candidates. A matched association may surface
+a measured comparative candidate, but it cannot by itself establish the causal mechanism or satisfy
+the unavailable material guardrails needed for a verified optimization.
 
 Check the additional conditions relevant to an economic comparison. These include task type, route,
 tariff interval, cache state, required verification, and workload differences. When routing itself
@@ -1021,9 +1047,10 @@ within the supported envelope.
 - **P2 — hardening.** A theoretical interleaving or hypothetical failure without a reproduction.
   Record it in prose and follow the repository's issue procedure without spending a review round on it.
 
-A unit passes when it has no open in-envelope P0. After its third review round, only a new P0 with a
-reproduction blocks the unit. Defer remaining P1 findings to the change's `issues.md` and do not reopen
-a deferred class during review.
+A unit passes when it has no open in-envelope P0. The review policy allows one initial review plus at
+most one repair and re-review: fix reproduced P0s and demonstrated conformance gaps in repair order,
+defer non-blocking P1 findings, and accept only a current `PASS`. Deferred P1 findings move to the
+archived change's `issues.md` after archive rather than rewriting an active change's issue list.
 
 The existing `workflows` review ownership and archive requirements remain unchanged. The tokenomics
 job has no authority to issue a review verdict, override a stop, approve work, or close an approval gate.
