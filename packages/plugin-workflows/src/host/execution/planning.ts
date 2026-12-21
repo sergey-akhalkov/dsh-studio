@@ -2765,7 +2765,8 @@ export function captureAssessmentInputs(
   if (schedule.terminal !== null || schedule.suspended !== null) {
     return { schedule, capture: null, triggers: [] }
   }
-  const next = schedule.nextAssessmentAt === null ? schedule : { ...schedule, nextAssessmentAt: null }
+  const next =
+    schedule.nextAssessmentAt === null ? schedule : { ...schedule, nextAssessmentAt: null }
   if (next.pendingTriggerIds.length === 0) {
     return { schedule: next, capture: null, triggers: [] }
   }

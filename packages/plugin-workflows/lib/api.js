@@ -2,7 +2,7 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { loadShippedDefinitions } from './definitions.js';
 import { MAX_REVIEW_RECORD_BYTES } from './evidence.js';
-import { unavailableExecutionProjection } from './execution/projection.js';
+import { scopeExecutionProjectionToSession, unavailableExecutionProjection, } from './execution/projection.js';
 import { isInside } from './fs-change.js';
 import { parseMutationReceipt } from './mutation-status.js';
 import { sanitizePhaseSpans } from './phases.js';
@@ -305,7 +305,12 @@ export function createWorkflowRoutes(services) {
             const run = url.searchParams.get('run');
             const executionLookup = services.executionStatusFor === undefined
                 ? undefined
-                : () => services.executionStatusFor?.(resolved.workspace);
+                : async () => {
+                    const execution = await services.executionStatusFor?.(resolved.workspace, resolved.session);
+                    return execution === undefined
+                        ? undefined
+                        : scopeExecutionProjectionToSession(execution, resolved.session);
+                };
             let runs = await sessionRuns(resolved.workspace, resolved.session, services.readAuthenticatedRun, executionLookup);
             if (source !== null && source !== '')
                 runs = runs.filter((entry) => entry.source === source);
@@ -627,7 +632,11 @@ export function createWorkflowRoutes(services) {
             let execution;
             if (services.executionStatusFor !== undefined) {
                 try {
-                    execution = await services.executionStatusFor(resolved.workspace);
+                    const projected = await services.executionStatusFor(resolved.workspace, resolved.session);
+                    execution =
+                        projected === undefined
+                            ? undefined
+                            : scopeExecutionProjectionToSession(projected, resolved.session);
                 }
                 catch {
                     // An unreadable execution source is an explicit unknown, never a raw error leak.

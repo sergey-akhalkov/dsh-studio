@@ -103,7 +103,7 @@ export interface WorkflowApiServices {
      * Read-only continuous execution projection for one workspace. The provider
      * only reads registry/observations; it never starts work or mutates state.
      */
-    readonly executionStatusFor?: (workspace: string) => Promise<ExecutionProjection | undefined> | ExecutionProjection | undefined;
+    readonly executionStatusFor?: (workspace: string, sessionId?: string) => Promise<ExecutionProjection | undefined> | ExecutionProjection | undefined;
 }
 /** One measured step as the phases route serves it: pairs only, never prompt text. */
 export interface PhaseStepEntry {

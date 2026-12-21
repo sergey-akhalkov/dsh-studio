@@ -1220,3 +1220,173 @@ describe('durable review roles', () => {
     },
   )
 })
+
+describe('bounded assessment launch enforcement', () => {
+  it('enforces read-only, no-review-authority, no-delegation and effective output bounds at start', async () => {
+    const captured: Captured = { spec: {}, disposed: 0 }
+    const startedChildren: string[] = []
+    const runtime = {
+      getProvider: () => ({ name: 'spawn', capabilities: { agentOptions: true } }),
+      startActivation: async (spec: Record<string, unknown>) => {
+        captured.spec = spec
+        return {
+          childId: 'assess-child-9',
+          name: 'assessment',
+          result: Promise.resolve({
+            stopReason: 'completed',
+            output: [{ type: 'text', text: '{}' }],
+          }),
+          dispose: async () => {
+            captured.disposed += 1
+          },
+        }
+      },
+    } as unknown as SubagentRuntime
+    const runner = hostSubagentRunner(runtime, agent)
+    const result = await runner.run({
+      provider: 'spawn',
+      prompt: 'bounded assessment',
+      label: 'workflows session review review-1',
+      delivery: 'caller',
+      model: 'deepseek-flash',
+      agentOptions: { provider: 'spawn', model: 'deepseek-flash', maxTokens: 8192 },
+      readOnly: true,
+      reviewAuthority: false,
+      delegation: 'none',
+      bounds: { maxOutputTokens: 4096 },
+      onChildStarted: (childId: string) => {
+        startedChildren.push(childId)
+      },
+    } as never)
+    expect(result).toMatchObject({ childId: 'assess-child-9', completed: true, text: '{}' })
+    expect(captured.spec).toMatchObject({
+      provider: 'spawn',
+      delivery: 'caller',
+      readOnly: true,
+      reviewAuthority: false,
+      delegation: 'none',
+      maxDepth: 0,
+      toolFilter: { allow: [] },
+    })
+    expect(captured.spec.agentOptions).toMatchObject({
+      provider: 'spawn',
+      model: 'deepseek-flash',
+      maxTokens: 4096,
+    })
+    expect(startedChildren).toEqual(['assess-child-9'])
+    expect(captured.spec).not.toHaveProperty('reviewer')
+    expect(captured.spec).not.toHaveProperty('role')
+  })
+
+  it('caps the effective output token limit to the assessment bound even when no agentOptions limit is requested', async () => {
+    const captured: Captured = { spec: {}, disposed: 0 }
+    const runner = hostSubagentRunner(
+      fakeRuntime(
+        captured,
+        Promise.resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text: '{}' }],
+        }),
+      ),
+      agent,
+    )
+    await runner.run({
+      provider: 'codex-subagent',
+      prompt: 'bounded assessment',
+      delivery: 'caller',
+      readOnly: true,
+      reviewAuthority: false,
+      delegation: 'none',
+      bounds: { maxOutputTokens: 2048 },
+    } as never)
+    expect(captured.spec.agentOptions).toMatchObject({ maxTokens: 2048 })
+  })
+
+  it('refuses prompt-only or incomplete assessment restrictions and provider capability gaps without starting', async () => {
+    const captured: Captured = { spec: {}, disposed: 0 }
+    const runner = hostSubagentRunner(
+      fakeRuntime(
+        captured,
+        Promise.resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text: '{}' }],
+        }),
+      ),
+      agent,
+    )
+    const base = {
+      provider: 'codex-subagent',
+      prompt: 'You are read-only and must not delegate or claim review authority.',
+      delivery: 'caller',
+    }
+    for (const request of [
+      { ...base, readOnly: true, reviewAuthority: false, delegation: 'none' },
+      { ...base, bounds: { maxOutputTokens: 4096 }, delegation: 'none' },
+      {
+        ...base,
+        readOnly: true,
+        reviewAuthority: true,
+        delegation: 'none',
+        bounds: { maxOutputTokens: 4096 },
+      },
+      {
+        ...base,
+        readOnly: true,
+        reviewAuthority: false,
+        delegation: 'allowed',
+        bounds: { maxOutputTokens: 4096 },
+      },
+      {
+        ...base,
+        readOnly: true,
+        reviewAuthority: false,
+        delegation: 'none',
+        bounds: { maxOutputTokens: 0 },
+      },
+    ]) {
+      await expect(runner.run(request as never)).rejects.toThrow(
+        /bounded assessment launch refused/u,
+      )
+    }
+    expect(captured.spec).toEqual({})
+
+    let weakStarts = 0
+    const weakRuntime = {
+      getProvider: () => ({ name: 'spawn', capabilities: { agentOptions: false } }),
+      startActivation: async () => {
+        weakStarts += 1
+        throw new Error('must not start')
+      },
+    } as unknown as SubagentRuntime
+    await expect(
+      hostSubagentRunner(weakRuntime, agent).run({
+        ...base,
+        provider: 'spawn',
+        readOnly: true,
+        reviewAuthority: false,
+        delegation: 'none',
+        bounds: { maxOutputTokens: 4096 },
+      } as never),
+    ).rejects.toThrow(/bounded assessment launch refused/u)
+    expect(weakStarts).toBe(0)
+
+    let opaqueStarts = 0
+    const opaqueRuntime = {
+      startActivation: async () => {
+        opaqueStarts += 1
+        throw new Error('must not start')
+      },
+    } as unknown as SubagentRuntime
+    await expect(
+      hostSubagentRunner(opaqueRuntime, agent).run({
+        ...base,
+        provider: 'spawn',
+        readOnly: true,
+        reviewAuthority: false,
+        delegation: 'none',
+        bounds: { maxOutputTokens: 4096 },
+      } as never),
+    ).rejects.toThrow(/bounded assessment launch refused/u)
+    expect(opaqueStarts).toBe(0)
+  })
+})

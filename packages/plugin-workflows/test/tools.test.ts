@@ -5,6 +5,11 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { runWorkflowCommand } from '../src/host/commands.ts'
 import { type Definition, validateDefinition } from '../src/host/definitions.ts'
 import type { ExecutionResponse } from '../src/host/execution/contracts.ts'
+import {
+  captureAssessmentInputs,
+  createAssessmentSchedule,
+  recordAssessmentTrigger,
+} from '../src/host/execution/planning.ts'
 import type {
   ExecutionBeginResult,
   ExecutionStatusResult,
@@ -12,6 +17,7 @@ import type {
 } from '../src/host/execution/scope.ts'
 import { createInMemoryExecutionService, type ScopeResolver } from '../src/host/execution/scope.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
+import { Config } from '../src/host/index.ts'
 import { registerActiveRunsContext, renderActiveRunsContext } from '../src/host/prompt.ts'
 import { createRun, type WorkflowRun } from '../src/host/runs.ts'
 import {
@@ -569,6 +575,44 @@ describe('workflows tool', () => {
   })
 })
 
+describe('execution review scheduler compatibility', () => {
+  it('accepts legacy continuousExecution alongside sessionReview and arms no second periodic timer', () => {
+    const config = Config({
+      continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 1 },
+      sessionReview: { activeIntervalMinutes: 30 },
+    }) as unknown as {
+      continuousExecution: Record<string, unknown>
+      sessionReview: Record<string, unknown>
+    }
+    expect(config.continuousExecution).toEqual({
+      enabled: true,
+      maxWriteLanes: 8,
+      assessmentIntervalSeconds: 1,
+    })
+    expect(config.sessionReview).toEqual({ enabled: true, activeIntervalMinutes: 30 })
+    let schedule = createAssessmentSchedule({
+      executionId: 'exec-1',
+      scopeRevision: 1,
+      intervalSeconds: 1,
+    })
+    expect(schedule.nextAssessmentAt).toBeNull()
+    schedule = recordAssessmentTrigger(schedule, {
+      triggerId: 'intake-1',
+      kind: 'intake',
+      observedAt: 0,
+      scopeRevision: 1,
+    }).schedule
+    const captured = captureAssessmentInputs(schedule, 0, { inputDigest: 'd0' })
+    expect(captured.capture?.triggerIds).toEqual(['intake-1'])
+    const later = captureAssessmentInputs(captured.schedule, 3_600_000, { inputDigest: 'd-hour' })
+    expect(later.capture).toBeNull()
+    expect(later.schedule.nextAssessmentAt).toBeNull()
+    expect(later.schedule.expiryCount).toBe(0)
+    expect(later.schedule.triggers.some((trigger) => trigger.kind === 'progress_expiry')).toBe(
+      false,
+    )
+  })
+})
 describe('batch review start', () => {
   function settings(allowModelStart = true): Record<string, unknown> {
     return { allowModelStart, risk: 'low', gateOwnership: 'own', maxBlocks: 3, allowIntent: false }

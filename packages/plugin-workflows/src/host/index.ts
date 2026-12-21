@@ -96,11 +96,11 @@ import {
 import {
   ASSESSMENT_INTERVAL_LIMITS,
   CONTINUOUS_EXECUTION_DEFAULTS,
+  type ContinuousExecutionConfig,
+  resolveSessionReviewConfig,
   SESSION_REVIEW_DEFAULTS,
   SESSION_REVIEW_INTERVAL_LIMITS,
-  type ContinuousExecutionConfig,
   type SessionReviewConfig,
-  resolveSessionReviewConfig,
 } from './execution/contracts.js'
 import { checkpointIdFor } from './execution/dispatch.js'
 import { createContinuousExecutionManager } from './execution/manager.js'
@@ -231,6 +231,7 @@ import {
   withVerifySettings,
 } from './parity.js'
 import { listenerAfterPhase, listenerBeforePhase, PhaseTrace } from './phases.js'
+import { readLocalReviewRecords } from './projection.js'
 import { registerActiveRunsContext, renderActiveRunsContext } from './prompt.js'
 import { issueCompletionReceipt, listReceipts } from './receipts.js'
 import { definitionsRegistry, type WorkflowsDefinitionsService } from './registry.js'
@@ -5468,6 +5469,94 @@ export function apply(
     return next
   }
   const sessionShellResults = new Map<string, ShellResultObservation[]>()
+  const refreshSessionReviewRedFlags = (workspace: string, sessionId: string): void => {
+    if (!executionService.sessionReviewEnabled) return
+    void (async () => {
+      try {
+        const read = await readLocalReviewRecords(workspace)
+        const reviewRounds: Array<{
+          id: string
+          unitId: string
+          verdict: 'PASS' | 'FINDINGS' | 'ERROR' | 'PENDING'
+          digest: string
+          at: number
+          worktreeDigest?: string
+          findings?: number
+        }> = []
+        for (const { file, record } of read.records) {
+          const at = typeof record.time === 'string' ? Date.parse(record.time) : Number.NaN
+          const digest =
+            typeof record.digest === 'string'
+              ? record.digest
+              : typeof record.worktreeDigest === 'string'
+                ? record.worktreeDigest
+                : ''
+          if (!Number.isFinite(at) || digest === '') continue
+          const verdict =
+            record.verdict === 'PASS' || record.verdict === 'FINDINGS' || record.verdict === 'ERROR'
+              ? record.verdict
+              : 'PENDING'
+          const unitId =
+            typeof record.taskId === 'string'
+              ? record.taskId
+              : typeof record.change === 'string'
+                ? record.change
+                : typeof record.definition === 'string'
+                  ? record.definition
+                  : file
+          reviewRounds.push({
+            id: `review:${unitId}:${String(at)}:${file}`,
+            unitId,
+            verdict,
+            digest,
+            at,
+            ...(typeof record.worktreeDigest === 'string'
+              ? { worktreeDigest: record.worktreeDigest }
+              : {}),
+            findings: Array.isArray(record.findings) ? record.findings.length : 0,
+          })
+        }
+        const commandAttempts = (sessionShellResults.get(sessionId) ?? []).map((result) => {
+          const command = result.command.trim()
+          const kind: 'command' | 'build' | 'test' = /\b(?:build|tsc)\b/iu.test(command)
+            ? 'build'
+            : /\b(?:vitest|jest|test|pytest)\b/iu.test(command)
+              ? 'test'
+              : 'command'
+          const failed =
+            result.exitCode !== 0 ||
+            result.timedOut === true ||
+            result.sandboxDenied === true ||
+            result.aborted === true
+          const failureSignature = failed
+            ? [
+                'exit:' + String(result.exitCode),
+                result.timedOut === true ? 'timeout' : '',
+                result.sandboxDenied === true ? 'sandbox' : '',
+                result.aborted === true ? 'aborted' : '',
+                result.signal === undefined ? '' : 'signal:' + result.signal,
+              ]
+                .filter((part) => part !== '')
+                .join('|')
+            : undefined
+          return {
+            callId: result.callId,
+            command,
+            at: result.at,
+            exitCode: result.exitCode,
+            kind,
+            ...(failureSignature === undefined ? {} : { failureSignature }),
+          }
+        })
+        await executionService.recordSessionReviewSignals(workspace, {
+          reviewRounds,
+          commandAttempts,
+        })
+      } catch {
+        // Deterministic red-flag collection is contained and never breaks a turn.
+      }
+    })()
+  }
   /** The turn-start implementation fingerprint, so a shell-only code edit still counts. */
   const implementationBaseline = new Map<
     string,
@@ -7365,7 +7454,7 @@ export function apply(
   /** A direct user stop also stops every managed execution owned by the session. */
   const stopManagedExecution = (workspace: string, sessionId: string): void => {
     revokePreparedProtected({ workspace, session: sessionId }, 'the managed execution was stopped')
-    if (!executionService.enabled) return
+    if (!executionService.enabled && !executionService.sessionReviewEnabled) return
     void executionService.stopSession(workspace, sessionId, 'owner_stop').catch(() => undefined)
   }
   /**
@@ -7764,7 +7853,10 @@ export function apply(
           turnSteps.set(sessionId, payload.step)
           metricsFor(sessionId, payload.turn)
           const origin = session.header.origin === 'subagent' ? 'subagent' : 'root'
-          if (executionService.sessionReviewEnabled) {
+          if (
+            executionService.sessionReviewEnabled &&
+            !executionService.isReviewProcessSession(sessionId)
+          ) {
             try {
               executionService.registerWorkspace(activeWorkspace)
               if (origin === 'subagent') {
@@ -7776,9 +7868,7 @@ export function apply(
                   workspaceId: activeWorkspace,
                   repositoryId: activeWorkspace,
                   sessionId,
-                  ...(parentSession === undefined
-                    ? {}
-                    : { parentSessionId: parentSession }),
+                  ...(parentSession === undefined ? {} : { parentSessionId: parentSession }),
                   role: 'subagent',
                   requestEventId: `subagent-step:${sessionId}`,
                   observedAt: journal.time(),
@@ -7801,7 +7891,8 @@ export function apply(
                     if (!direct && !clarification) continue
                     const turn = typeof data.turn === 'number' ? data.turn : eventTurn
                     if (turn !== payload.turn) continue
-                    const text = typeof data.text === 'string' ? data.text : contentText(data.content)
+                    const text =
+                      typeof data.text === 'string' ? data.text : contentText(data.content)
                     if (text === undefined) continue
                     let childDelegation: 'allowed' | 'forbidden' | undefined
                     for (const holder of [
@@ -7818,7 +7909,8 @@ export function apply(
                         break
                       }
                     }
-                    const sequence = typeof event.seq === 'number' ? String(event.seq) : String(index)
+                    const sequence =
+                      typeof event.seq === 'number' ? String(event.seq) : String(index)
                     await executionService.observeSessionPrompt({
                       workspaceId: activeWorkspace,
                       repositoryId: activeWorkspace,
@@ -7971,7 +8063,7 @@ export function apply(
                     implementationBaseline.set(sessionId, { turn: payload.turn, tainted: true })
                   }
                   if (payload.signal?.aborted === true) {
-                    if (executionService.enabled) {
+                    if (executionService.enabled || executionService.sessionReviewEnabled) {
                       void executionService
                         .stopSession(activeWorkspace, sessionId, 'owner_stop')
                         .catch(() => undefined)
@@ -8009,7 +8101,7 @@ export function apply(
           )
           void recorder.catch((error: unknown) => publishListenerError(activeWorkspace, error))
           if (payload.signal?.aborted === true) {
-            if (executionService.enabled) {
+            if (executionService.enabled || executionService.sessionReviewEnabled) {
               void executionService
                 .stopSession(activeWorkspace, sessionId, 'owner_stop')
                 .catch(() => undefined)
@@ -8489,7 +8581,7 @@ export function apply(
           )
         }
         if (payload.signal?.aborted === true) {
-          if (executionService.enabled) {
+          if (executionService.enabled || executionService.sessionReviewEnabled) {
             void executionService
               .stopSession(stopWorkspace, stopSessionId, 'owner_stop')
               .catch(() => undefined)
@@ -8504,6 +8596,17 @@ export function apply(
             undefined,
             `turn:${String(payload.turn)}`,
           )
+        }
+        if (!executionService.isReviewProcessSession(String(session.id))) {
+          void executionService
+            .recordSessionActivity({
+              workspaceId: workspace,
+              sessionId: String(session.id),
+              kind: 'turn_close',
+              observedAt: journal.time(),
+            })
+            .catch(() => undefined)
+          refreshSessionReviewRedFlags(workspace, String(session.id))
         }
         void record(
           workspace,
@@ -8979,6 +9082,16 @@ export function apply(
             },
           )
         }
+        if (exec.name === 'work_checkpoint' && observation.ok) {
+          void executionService
+            .recordSessionActivity({
+              workspaceId: workspace,
+              sessionId,
+              kind: 'checkpoint',
+              observedAt: journal.time(),
+            })
+            .catch(() => undefined)
+        }
         const command = isShellTool ? shellCommandOf(exec) : undefined
         if (
           command !== undefined &&
@@ -9008,6 +9121,7 @@ export function apply(
           })
           if (results.length > 50) results.shift()
           sessionShellResults.set(sessionId, results)
+          refreshSessionReviewRedFlags(workspace, sessionId)
         }
         const resultSession = String(session.id)
         const resultTurn = turns.get(resultSession)
@@ -9189,7 +9303,10 @@ export function apply(
                 subagentRuntime === undefined
                   ? undefined
                   : capturedAssignmentIdForChild(subagentRuntime, String(info.id))
-              if (executionService.sessionReviewEnabled) {
+              if (
+                executionService.sessionReviewEnabled &&
+                !executionService.isReviewProcessSession(String(info.id))
+              ) {
                 void executionService
                   .observeSessionPrompt({
                     workspaceId: workspace,
@@ -9324,11 +9441,22 @@ export function apply(
                     stopReason: describe((info as SubagentRunEndInfo).stopReason),
                   })
                   .then(async () => {
-                    if (executionService.sessionReviewEnabled) {
+                    const reviewChild = executionService.isReviewProcessSession(String(info.id))
+                    if (executionService.sessionReviewEnabled && !reviewChild) {
                       await executionService
                         .pauseExitedSubagentSession(endWorkspace, String(info.id))
                         .catch(() => undefined)
+                      await executionService
+                        .recordSessionActivity({
+                          workspaceId: endWorkspace,
+                          sessionId: endParent,
+                          kind: 'worker_end',
+                          observedAt: journal.time(),
+                        })
+                        .catch(() => undefined)
+                      refreshSessionReviewRedFlags(endWorkspace, endParent)
                     }
+                    if (reviewChild) return
                     await executionService.recordSessionMilestone(
                       endWorkspace,
                       endParent,
@@ -9587,7 +9715,19 @@ export function apply(
       revokePreparedProtected({ session: String(agent.session.id) }, 'the session was disposed')
       cancelSessionMutations(String(agent.session.id), 'the session was disposed')
       const disposedWorkspace = workspaceFor(services, agent.session)
-      if (disposedWorkspace !== undefined) heavyTasks.fence(disposedWorkspace)
+      if (disposedWorkspace !== undefined) {
+        heavyTasks.fence(disposedWorkspace)
+        if (executionService.sessionReviewEnabled) {
+          void executionService
+            .closeSessionReview(
+              disposedWorkspace,
+              String(agent.session.id),
+              'completed',
+              'completion',
+            )
+            .catch(() => undefined)
+        }
+      }
       const expectedGenerations = new Map(runGenerations)
       // Runs created after this event belong to the replacement agent.
       const disposalSeq = creationCounter

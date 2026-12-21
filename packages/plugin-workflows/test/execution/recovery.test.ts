@@ -31,6 +31,15 @@ import {
   type ScopeResolver,
 } from '../../src/host/execution/scope.ts'
 import {
+  advanceSessionReviewClocks,
+  claimDueSessions,
+  closeSessionReview,
+  emptySessionReviewState,
+  observeSessionReview,
+  rebaseSessionReviewClocks,
+  recordSessionReviewActivity,
+} from '../../src/host/execution/session-review.ts'
+import {
   admitOperation,
   applyDurableStop,
   durableStop,
@@ -43,6 +52,52 @@ import {
   stoppedGeneration,
 } from '../../src/host/execution/stop.ts'
 import { changeLeadAssignmentFixture } from './fixtures.ts'
+
+describe('session execution review recovery and stop precedence', () => {
+  it('restores persisted active time without offline duplication and stops without losing records', () => {
+    const interval = 30 * 60_000
+    let state = emptySessionReviewState()
+    state = observeSessionReview(
+      state,
+      {
+        workspaceId: 'ws',
+        sessionId: 'root-r',
+        ownerRequest: 'Resume after restart',
+        obligations: [{ id: 'ob-r', description: 'Work' }],
+      },
+      1_000,
+      interval,
+    ).state
+    state = recordSessionReviewActivity(
+      state,
+      { workspaceId: 'ws', sessionId: 'root-r' },
+      1_000 + 20 * 60_000,
+      interval,
+    ).state
+    const persisted = JSON.parse(JSON.stringify(state)) as typeof state
+    const rebased = rebaseSessionReviewClocks(persisted, 1_000 + 65 * 60_000)
+    expect(rebased.sessions['root-r']?.activeMs).toBe(20 * 60_000)
+    const resumed = advanceSessionReviewClocks(rebased, 1_000 + 75 * 60_000, interval)
+    expect(resumed.sessions['root-r']?.activeMs).toBe(30 * 60_000)
+    expect(resumed.sessions['root-r']?.due).toBe(true)
+    const claimed = claimDueSessions(resumed, 'root-r', 1_000 + 75 * 60_000)
+    const stopped = closeSessionReview(claimed, 'root-r', 'stopped', 1_000 + 76 * 60_000, 'stop')
+    expect(stopped.sessions['root-r']?.status).toBe('stopped')
+    expect(stopped.sessions['root-r']?.due).toBe(false)
+    expect(stopped.sessions['root-r']?.obligations).toHaveLength(1)
+    const after = recordSessionReviewActivity(
+      stopped,
+      { workspaceId: 'ws', sessionId: 'root-r' },
+      1_000 + 200 * 60_000,
+      interval,
+    )
+    expect(after.dueRoots).toEqual([])
+    expect(after.state.sessions['root-r']?.activeMs).toBe(30 * 60_000)
+    const late = advanceSessionReviewClocks(stopped, 1_000 + 300 * 60_000, interval)
+    expect(late.sessions['root-r']?.due).toBe(false)
+    expect(late.sessions['root-r']?.nextReviewAt).toBeNull()
+  })
+})
 
 const EXECUTION_ID = 'exec-auth'
 const AUTH_ID = 'auth-1'

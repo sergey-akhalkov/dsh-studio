@@ -22,6 +22,11 @@ export const EXECUTION_PROJECTION_LIMITS = {
     decisions: 50,
     reviews: 100,
     integration: 50,
+    sessionReviews: 50,
+    sessionRedFlags: 100,
+    sessionFindings: 100,
+    sessionActions: 100,
+    sessionRemedyOutcomes: 100,
     stringList: 100,
     text: 240,
     identity: 120,
@@ -621,6 +626,642 @@ function projectIntegration(observations, executionId) {
     return views.sort((left, right) => (left.receivedAt ?? left.startedAt ?? 0) - (right.receivedAt ?? right.startedAt ?? 0) ||
         compareText(left.id, right.id));
 }
+const SESSION_REVIEW_STATUSES = [
+    'pending',
+    'validated',
+    'invalid',
+    'overdue',
+    'stopped',
+];
+const SESSION_REVIEW_SEVERITIES = [
+    'low',
+    'medium',
+    'high',
+    'critical',
+];
+const SESSION_REVIEW_SESSION_STATUSES = [
+    'active',
+    'paused',
+    'stopped',
+    'completed',
+];
+const SESSION_REVIEW_ROLES = [
+    'root',
+    'subagent',
+    'worker',
+    'assessor',
+    'reviewer',
+];
+const SESSION_REVIEW_RED_FLAG_KINDS = [
+    'repeated_review_without_fix',
+    'repeated_round_without_change',
+    'identical_failed_command',
+    'stalled_agent',
+    'idle_agent',
+    'unused_capacity',
+    'long_wait',
+    'blocked_gate_without_action',
+    'cyclic_workflow',
+    'recurrence_after_fix',
+    'effort_without_progress',
+    'stale_obligation',
+    'unresolved_owner_decision',
+];
+const SESSION_REVIEW_ACTION_KINDS = [
+    'dispatch_lane',
+    'unblock_dependency',
+    'queue_worker',
+    'agent_steer',
+    'owner_clarification',
+    'flag_process_failure',
+    'no_action',
+];
+const SESSION_REVIEW_DELIVERIES = [
+    'direct_mechanical',
+    'agent_steer',
+    'owner_clarification',
+    'no_action',
+];
+const SESSION_REVIEW_OUTCOMES = [
+    'released',
+    'persisted',
+    'changed',
+];
+const SESSION_REVIEW_OBLIGATION_SOURCES = new Set(['owner_request', 'plan', 'review', 'observed']);
+const SESSION_REVIEW_ACTION_STATUSES = new Set([
+    'pending',
+    'executed',
+    'refused',
+    'blocked',
+    'no_action',
+]);
+const PRIVATE_PATH_PATTERN = /(?<![\w.~-])(?:[A-Za-z]:[\\/]|\\\\|\/)(?:[^\s"'`<>|,;]*[\\/])*[^\s"'`<>|,;]*/gu;
+/** Replace an absolute private path with its bounded basename. */
+function redactPrivatePaths(text) {
+    return text.replace(PRIVATE_PATH_PATTERN, (match) => {
+        const trimmed = match.replace(/[).:]+$/u, '');
+        const trailing = match.slice(trimmed.length);
+        const normalized = trimmed.replaceAll('\\', '/').replace(/\/+$/u, '');
+        const base = normalized.split('/').at(-1) ?? '';
+        return `${base === '' ? '[REDACTED PATH]' : base}${trailing}`;
+    });
+}
+function reviewText(value, max = EXECUTION_PROJECTION_LIMITS.text) {
+    if (typeof value !== 'string' || value === '')
+        return undefined;
+    return safeText(redactPrivatePaths(value), max);
+}
+function reviewIdentity(value) {
+    return reviewText(value, EXECUTION_PROJECTION_LIMITS.identity);
+}
+function reviewList(values, max = EXECUTION_PROJECTION_LIMITS.stringList, maxText = EXECUTION_PROJECTION_LIMITS.text) {
+    if (!Array.isArray(values))
+        return [];
+    const result = [];
+    for (const value of values) {
+        if (typeof value !== 'string')
+            continue;
+        const clean = reviewText(value, maxText);
+        if (clean === undefined)
+            continue;
+        result.push(clean);
+        if (result.length >= max)
+            break;
+    }
+    return result;
+}
+function emptyProjected() {
+    return { items: [], total: 0, truncated: false };
+}
+function sessionReviewSeverity(value) {
+    return SESSION_REVIEW_SEVERITIES.includes(value)
+        ? value
+        : 'medium';
+}
+function sessionReviewStatus(value) {
+    return SESSION_REVIEW_STATUSES.includes(value)
+        ? value
+        : 'invalid';
+}
+function severityRank(value) {
+    return value === 'critical' ? 4 : value === 'high' ? 3 : value === 'medium' ? 2 : 1;
+}
+function projectSessionReviewObligation(obligation) {
+    const observedAt = finiteNumber(obligation.observedAt) ?? 0;
+    const updatedAt = finiteNumber(obligation.updatedAt) ?? observedAt;
+    const source = SESSION_REVIEW_OBLIGATION_SOURCES.has(obligation.source)
+        ? obligation.source
+        : 'observed';
+    const owner = reviewText(obligation.owner);
+    const nextAction = reviewText(obligation.nextAction);
+    const completedAt = finiteNumber(obligation.completedAt);
+    return {
+        id: reviewIdentity(obligation.id) ?? 'unknown',
+        ...(obligation.sessionId === undefined
+            ? {}
+            : { sessionId: reviewIdentity(obligation.sessionId) ?? 'unknown' }),
+        description: reviewText(obligation.description) ?? 'unknown',
+        status: obligation.status === 'completed' ? 'completed' : 'open',
+        source,
+        observedAt,
+        updatedAt,
+        ...(completedAt === undefined ? {} : { completedAt }),
+        ...(owner === undefined ? {} : { owner }),
+        ...(nextAction === undefined ? {} : { nextAction }),
+        ...(obligation.requiresOwnerDecision === undefined
+            ? {}
+            : { requiresOwnerDecision: obligation.requiresOwnerDecision }),
+        evidence: reviewList(obligation.evidence),
+    };
+}
+function sortSessionReviewRedFlags(flags) {
+    return [...flags].sort((left, right) => Number(right.active) - Number(left.active) ||
+        severityRank(right.severity) - severityRank(left.severity) ||
+        right.lastSeenAt - left.lastSeenAt ||
+        compareText(left.id, right.id));
+}
+function projectSessionReviewRedFlag(flag) {
+    const firstSeenAt = finiteNumber(flag.firstSeenAt) ?? 0;
+    const lastSeenAt = finiteNumber(flag.lastSeenAt) ?? firstSeenAt;
+    const suggestedOwner = reviewText(flag.suggestedOwner);
+    const suggestedAction = reviewText(flag.suggestedAction);
+    const fingerprint = reviewIdentity(flag.fingerprint);
+    return {
+        id: reviewIdentity(flag.id) ?? 'unknown',
+        kind: SESSION_REVIEW_RED_FLAG_KINDS.includes(flag.kind) ? flag.kind : 'unknown',
+        severity: sessionReviewSeverity(flag.severity),
+        subject: reviewText(flag.subject) ?? 'unknown',
+        summary: reviewText(flag.summary) ?? 'unknown',
+        evidence: reviewList(flag.evidence),
+        firstSeenAt,
+        lastSeenAt,
+        ...(suggestedOwner === undefined ? {} : { suggestedOwner }),
+        ...(suggestedAction === undefined ? {} : { suggestedAction }),
+        ...(fingerprint === undefined ? {} : { fingerprint }),
+        active: flag.active === true,
+    };
+}
+function projectSessionReviewFinding(finding) {
+    const obligationId = reviewIdentity(finding.obligationId);
+    const bottleneckId = reviewIdentity(finding.bottleneckId);
+    const owner = reviewText(finding.owner);
+    const suggestedAction = reviewText(finding.suggestedAction);
+    return {
+        id: reviewIdentity(finding.id) ?? 'unknown',
+        severity: sessionReviewSeverity(finding.severity),
+        title: reviewText(finding.title) ?? 'unknown',
+        description: reviewText(finding.description) ?? 'unknown',
+        evidence: reviewList(finding.evidence),
+        ...(obligationId === undefined ? {} : { obligationId }),
+        ...(bottleneckId === undefined ? {} : { bottleneckId }),
+        ...(owner === undefined ? {} : { owner }),
+        ...(suggestedAction === undefined ? {} : { suggestedAction }),
+    };
+}
+function projectSessionReviewAction(action) {
+    const reason = reviewText(action.reason);
+    const obligationId = reviewIdentity(action.obligationId);
+    const bottleneckId = reviewIdentity(action.bottleneckId);
+    const laneId = reviewIdentity(action.laneId);
+    const expectedEffect = reviewText(action.expectedEffect);
+    const verificationCriterion = reviewText(action.verificationCriterion);
+    const blockedReason = reviewText(action.blockedReason);
+    const executedAt = finiteNumber(action.executedAt);
+    return {
+        id: reviewIdentity(action.id) ?? 'unknown',
+        kind: SESSION_REVIEW_ACTION_KINDS.includes(action.kind) ? action.kind : 'unknown',
+        delivery: SESSION_REVIEW_DELIVERIES.includes(action.delivery) ? action.delivery : 'unknown',
+        description: reviewText(action.description) ?? 'unknown',
+        ...(reason === undefined ? {} : { reason }),
+        owner: reviewText(action.owner) ?? 'unknown',
+        status: SESSION_REVIEW_ACTION_STATUSES.has(action.status) ? action.status : 'pending',
+        ...(obligationId === undefined ? {} : { obligationId }),
+        ...(bottleneckId === undefined ? {} : { bottleneckId }),
+        ...(laneId === undefined ? {} : { laneId }),
+        ...(expectedEffect === undefined ? {} : { expectedEffect }),
+        ...(verificationCriterion === undefined ? {} : { verificationCriterion }),
+        ...(blockedReason === undefined ? {} : { blockedReason }),
+        createdAt: finiteNumber(action.createdAt) ?? 0,
+        ...(executedAt === undefined ? {} : { executedAt }),
+    };
+}
+function projectSessionReviewRemedyOutcome(outcome) {
+    const actionId = reviewIdentity(outcome.actionId);
+    return {
+        bottleneckId: reviewIdentity(outcome.bottleneckId) ?? 'unknown',
+        ...(actionId === undefined ? {} : { actionId }),
+        outcome: SESSION_REVIEW_OUTCOMES.includes(outcome.outcome) ? outcome.outcome : 'unknown',
+        observedAt: finiteNumber(outcome.observedAt) ?? 0,
+        evidence: reviewText(outcome.evidence) ?? 'unknown',
+    };
+}
+function projectSessionReviewUsageBucket(bucket) {
+    const runs = nonNegativeCount(bucket?.runs);
+    const inputTokens = bucket?.inputTokens === null || bucket?.inputTokens === undefined
+        ? null
+        : nonNegativeCount(bucket.inputTokens);
+    const outputTokens = bucket?.outputTokens === null || bucket?.outputTokens === undefined
+        ? null
+        : nonNegativeCount(bucket.outputTokens);
+    return {
+        runs,
+        inputTokens,
+        outputTokens,
+        unknownUsage: bucket?.unknown === true || runs === null || inputTokens === null || outputTokens === null,
+    };
+}
+function projectSessionReviewUsage(usage) {
+    const timer = projectSessionReviewUsageBucket(usage?.timer);
+    const events = projectSessionReviewUsageBucket(usage?.events);
+    const retries = nonNegativeCount(usage?.retries);
+    return {
+        timer,
+        events,
+        retries,
+        unknownUsage: timer.unknownUsage || events.unknownUsage || retries === null,
+    };
+}
+function resolveSessionReviewRedFlags(ids, state) {
+    if (!Array.isArray(ids))
+        return [];
+    const seen = new Set();
+    const flags = [];
+    for (const id of ids) {
+        if (seen.has(id))
+            continue;
+        seen.add(id);
+        const raw = state.redFlags?.[id];
+        if (raw === undefined)
+            continue;
+        flags.push(projectSessionReviewRedFlag(raw));
+    }
+    return sortSessionReviewRedFlags(flags);
+}
+function resolveSessionReviewFindings(ids, state) {
+    if (!Array.isArray(ids))
+        return [];
+    const seen = new Set();
+    const findings = [];
+    for (const id of ids) {
+        if (seen.has(id))
+            continue;
+        seen.add(id);
+        const raw = state.findings?.[id];
+        if (raw === undefined)
+            continue;
+        findings.push(projectSessionReviewFinding(raw));
+    }
+    return findings.sort((left, right) => severityRank(right.severity) - severityRank(left.severity) || compareText(left.id, right.id));
+}
+function resolveSessionReviewActions(ids, state) {
+    if (!Array.isArray(ids))
+        return [];
+    const seen = new Set();
+    const actions = [];
+    for (const id of ids) {
+        if (seen.has(id))
+            continue;
+        seen.add(id);
+        const raw = state.actions?.[id];
+        if (raw === undefined)
+            continue;
+        actions.push(projectSessionReviewAction(raw));
+    }
+    return actions.sort((left, right) => left.createdAt - right.createdAt || compareText(left.id, right.id));
+}
+function projectSessionReviewRecord(record, state) {
+    const coveredObligations = Array.isArray(record.coveredObligations)
+        ? record.coveredObligations
+        : [];
+    const uncoveredObligations = Array.isArray(record.uncoveredObligations)
+        ? record.uncoveredObligations
+        : [];
+    const missingObligations = Array.isArray(record.missingObligations)
+        ? record.missingObligations.map(projectSessionReviewObligation)
+        : [];
+    const remedyOutcomes = Array.isArray(record.remedyOutcomes)
+        ? record.remedyOutcomes.map(projectSessionReviewRemedyOutcome)
+        : [];
+    const validatedAt = finiteNumber(record.validatedAt);
+    const overdueSince = finiteNumber(record.overdueSince);
+    const overdueCause = reviewText(record.overdueCause);
+    const provider = reviewText(record.provider);
+    const model = reviewText(record.model);
+    const summary = reviewText(record.summary);
+    const error = reviewText(record.error);
+    const capabilityGap = reviewText(record.capabilityGap);
+    return {
+        reviewId: reviewIdentity(record.reviewId) ?? 'unknown',
+        rootSessionId: reviewIdentity(record.rootSessionId) ?? 'unknown',
+        cause: record.cause === 'timer' || record.cause === 'event' || record.cause === 'coalesced'
+            ? record.cause
+            : 'event',
+        status: sessionReviewStatus(record.status),
+        capturedAt: finiteNumber(record.capturedAt) ?? 0,
+        ...(validatedAt === undefined ? {} : { validatedAt }),
+        nextReviewAt: finiteNumber(record.nextReviewAt) ?? null,
+        ...(overdueSince === undefined ? {} : { overdueSince }),
+        ...(overdueCause === undefined ? {} : { overdueCause }),
+        ...(record.routeKind === 'flash_subagent' || record.routeKind === 'lead_read_only'
+            ? { routeKind: record.routeKind }
+            : {}),
+        ...(provider === undefined ? {} : { provider }),
+        ...(model === undefined ? {} : { model }),
+        attempts: nonNegativeCount(record.attempts) ?? 0,
+        retries: nonNegativeCount(record.retries) ?? 0,
+        coveredSessionIds: reviewList(record.coveredSessionIds, 100, EXECUTION_PROJECTION_LIMITS.identity),
+        coveredObligations: reviewList(coveredObligations),
+        uncoveredObligations: reviewList(uncoveredObligations),
+        coveredObligationCount: coveredObligations.length,
+        uncoveredObligationCount: uncoveredObligations.length,
+        missingObligations: projectedList(missingObligations, EXECUTION_PROJECTION_LIMITS.obligations),
+        redFlags: projectedList(resolveSessionReviewRedFlags(record.redFlagIds, state), EXECUTION_PROJECTION_LIMITS.sessionRedFlags),
+        findings: projectedList(resolveSessionReviewFindings(record.findingIds, state), EXECUTION_PROJECTION_LIMITS.sessionFindings),
+        actions: projectedList(resolveSessionReviewActions(record.actionIds, state), EXECUTION_PROJECTION_LIMITS.sessionActions),
+        remedyOutcomes: projectedList(remedyOutcomes, EXECUTION_PROJECTION_LIMITS.sessionRemedyOutcomes),
+        usage: projectSessionReviewUsage(record.usage),
+        ...(summary === undefined ? {} : { summary }),
+        ...(error === undefined ? {} : { error }),
+        ...(capabilityGap === undefined ? {} : { capabilityGap }),
+    };
+}
+function sessionReviewMatchesScope(session, sessionId) {
+    if (sessionId === undefined)
+        return true;
+    return session.sessionId === sessionId || session.rootSessionId === sessionId;
+}
+function reviewRecordMatchesScope(review, sessionId) {
+    if (sessionId === undefined)
+        return true;
+    return (review.rootSessionId === sessionId ||
+        (Array.isArray(review.treeSessionIds) && review.treeSessionIds.includes(sessionId)) ||
+        (Array.isArray(review.triggerSessionIds) && review.triggerSessionIds.includes(sessionId)) ||
+        (Array.isArray(review.coveredSessionIds) && review.coveredSessionIds.includes(sessionId)));
+}
+function projectSessionReviewSession(session, state, rootReviews, rootReviewViews, now) {
+    const sortedReviews = [...rootReviews].sort((left, right) => (finiteNumber(left.capturedAt) ?? 0) - (finiteNumber(right.capturedAt) ?? 0) ||
+        compareText(left.reviewId, right.reviewId));
+    const latestRaw = sortedReviews.at(-1);
+    const latestReview = latestRaw === undefined ? undefined : rootReviewViews.get(latestRaw.reviewId);
+    const activeValue = finiteNumber(session.activeMs);
+    const activeMs = activeValue !== undefined && activeValue >= 0 ? activeValue : 0;
+    const nextDueActiveValue = finiteNumber(session.nextDueActiveMs);
+    const nextDueActiveMs = nextDueActiveValue !== undefined && nextDueActiveValue >= 0 ? nextDueActiveValue : 0;
+    const remainingActiveMs = Math.max(0, nextDueActiveMs - activeMs);
+    const recordedNextReviewAt = finiteNumber(session.nextReviewAt);
+    const nextReviewAt = recordedNextReviewAt ?? latestReview?.nextReviewAt ?? null;
+    const due = session.due === true;
+    const dueSince = finiteNumber(session.dueSince);
+    const nextDueAt = due
+        ? (dueSince ?? recordedNextReviewAt ?? latestReview?.nextReviewAt ?? now)
+        : (nextReviewAt ?? (session.status === 'active' ? now + remainingActiveMs : null));
+    const obligations = Array.isArray(session.obligations)
+        ? session.obligations
+            .map(projectSessionReviewObligation)
+            .sort((left, right) => Number(left.status === 'completed') - Number(right.status === 'completed') ||
+            compareText(left.id, right.id))
+        : [];
+    const flagIds = [
+        ...(Array.isArray(session.redFlagIds) ? session.redFlagIds : []),
+        ...(Array.isArray(latestRaw?.redFlagIds) ? (latestRaw?.redFlagIds ?? []) : []),
+    ];
+    const redFlags = sortSessionReviewRedFlags(resolveSessionReviewRedFlags(flagIds, state));
+    const firstSeenAt = finiteNumber(session.firstSeenAt) ?? 0;
+    const updatedAt = finiteNumber(session.updatedAt) ?? firstSeenAt;
+    const lastAccountedAt = finiteNumber(session.lastAccountedAt) ?? 0;
+    const parentSessionId = reviewIdentity(session.parentSessionId);
+    const pauseReason = session.pauseReason === 'owner_decision' ||
+        session.pauseReason === 'external_wait' ||
+        session.pauseReason === 'completion' ||
+        session.pauseReason === 'stop' ||
+        session.pauseReason === 'disabled'
+        ? session.pauseReason
+        : undefined;
+    const stoppedAt = finiteNumber(session.stoppedAt);
+    const completedAt = finiteNumber(session.completedAt);
+    const lastProgressAt = finiteNumber(session.lastProgressAt);
+    const lastMilestoneAt = finiteNumber(session.lastMilestoneAt);
+    const lastReviewAt = finiteNumber(session.lastReviewAt);
+    const lastActivityKind = reviewText(session.lastActivityKind);
+    const status = SESSION_REVIEW_SESSION_STATUSES.includes(session.status)
+        ? session.status
+        : 'paused';
+    const role = SESSION_REVIEW_ROLES.includes(session.role) ? session.role : 'root';
+    const reviewState = latestReview?.status ?? (status === 'stopped' ? 'stopped' : due ? 'overdue' : 'pending');
+    const findings = latestReview?.findings ?? emptyProjected();
+    const actions = latestReview?.actions ?? emptyProjected();
+    const remedyOutcomes = latestReview?.remedyOutcomes ?? emptyProjected();
+    const usage = latestReview?.usage ?? projectSessionReviewUsage(undefined);
+    return {
+        sessionId: reviewIdentity(session.sessionId) ?? 'unknown',
+        rootSessionId: reviewIdentity(session.rootSessionId) ?? 'unknown',
+        ...(parentSessionId === undefined ? {} : { parentSessionId }),
+        role,
+        status,
+        reviewState,
+        activeMs,
+        nextDueActiveMs,
+        remainingActiveMs,
+        nextDueAt,
+        nextReviewAt,
+        lastAccountedAt,
+        due,
+        ...(dueSince === undefined ? {} : { dueSince }),
+        ...(pauseReason === undefined ? {} : { pauseReason }),
+        childDelegation: session.childDelegation === 'allowed' ? 'allowed' : 'forbidden',
+        delegationSource: session.delegationSource === 'direct_owner_event' ||
+            session.delegationSource === 'structured_owner_action' ||
+            session.delegationSource === 'authenticated_clarification' ||
+            session.delegationSource === 'session_policy' ||
+            session.delegationSource === 'inherited'
+            ? session.delegationSource
+            : 'inherited',
+        firstSeenAt,
+        updatedAt,
+        ...(stoppedAt === undefined ? {} : { stoppedAt }),
+        ...(completedAt === undefined ? {} : { completedAt }),
+        ...(lastProgressAt === undefined ? {} : { lastProgressAt }),
+        ...(lastMilestoneAt === undefined ? {} : { lastMilestoneAt }),
+        ...(lastReviewAt === undefined ? {} : { lastReviewAt }),
+        ...(lastActivityKind === undefined ? {} : { lastActivityKind }),
+        obligations: projectedList(obligations, EXECUTION_PROJECTION_LIMITS.obligations),
+        coveredObligations: latestReview?.coveredObligations ?? [],
+        uncoveredObligations: latestReview?.uncoveredObligations ?? [],
+        redFlags: projectedList(redFlags, EXECUTION_PROJECTION_LIMITS.sessionRedFlags),
+        findings,
+        actions,
+        remedyOutcomes,
+        usage,
+        ...(latestReview === undefined ? {} : { latestReview }),
+    };
+}
+export function emptySessionReviewsView(generatedAt = 0) {
+    return {
+        generatedAt,
+        sessions: emptyProjected(),
+        reviews: emptyProjected(),
+        totals: {
+            sessions: 0,
+            reviews: 0,
+            obligations: 0,
+            coveredObligations: 0,
+            uncoveredObligations: 0,
+            redFlags: 0,
+            activeRedFlags: 0,
+            findings: 0,
+            actions: 0,
+            remedyOutcomes: 0,
+        },
+    };
+}
+/** Read-only Session Execution Review projection, isolated by workspace and session. */
+export function projectSessionReviews(state, workspaceId, now, sessionId) {
+    if (state === undefined || state === null)
+        return emptySessionReviewsView(now);
+    const rawSessions = Object.values(state.sessions ?? {}).filter((session) => session !== null &&
+        typeof session === 'object' &&
+        session.workspaceId === workspaceId &&
+        sessionReviewMatchesScope(session, sessionId));
+    const rawReviews = Object.values(state.reviews ?? {}).filter((review) => review !== null &&
+        typeof review === 'object' &&
+        review.workspaceId === workspaceId &&
+        reviewRecordMatchesScope(review, sessionId));
+    const reviewViews = new Map();
+    for (const review of rawReviews) {
+        reviewViews.set(review.reviewId, projectSessionReviewRecord(review, state));
+    }
+    const reviewsByRoot = new Map();
+    for (const review of rawReviews) {
+        const list = reviewsByRoot.get(review.rootSessionId) ?? [];
+        list.push(review);
+        reviewsByRoot.set(review.rootSessionId, list);
+    }
+    const sessionViews = [...rawSessions]
+        .sort((left, right) => compareText(left.sessionId, right.sessionId))
+        .map((session) => projectSessionReviewSession(session, state, reviewsByRoot.get(session.rootSessionId) ?? [], reviewViews, now));
+    const reviewItems = [...reviewViews.values()].sort((left, right) => left.capturedAt - right.capturedAt || compareText(left.reviewId, right.reviewId));
+    const flagIds = new Set();
+    const activeFlagIds = new Set();
+    const noteFlag = (id) => {
+        const flag = state.redFlags?.[id];
+        if (flag === undefined)
+            return;
+        flagIds.add(id);
+        if (flag.active === true)
+            activeFlagIds.add(id);
+    };
+    for (const session of rawSessions) {
+        for (const id of Array.isArray(session.redFlagIds) ? session.redFlagIds : [])
+            noteFlag(id);
+    }
+    for (const review of rawReviews) {
+        for (const id of Array.isArray(review.redFlagIds) ? review.redFlagIds : [])
+            noteFlag(id);
+    }
+    const findingIds = new Set();
+    const actionIds = new Set();
+    let remedyOutcomeCount = 0;
+    for (const review of rawReviews) {
+        for (const id of Array.isArray(review.findingIds) ? review.findingIds : []) {
+            if (state.findings?.[id] !== undefined)
+                findingIds.add(id);
+        }
+        for (const id of Array.isArray(review.actionIds) ? review.actionIds : []) {
+            if (state.actions?.[id] !== undefined)
+                actionIds.add(id);
+        }
+        if (Array.isArray(review.remedyOutcomes))
+            remedyOutcomeCount += review.remedyOutcomes.length;
+    }
+    return {
+        generatedAt: now,
+        sessions: projectedList(sessionViews, EXECUTION_PROJECTION_LIMITS.sessionReviews),
+        reviews: projectedList(reviewItems, EXECUTION_PROJECTION_LIMITS.reviews),
+        totals: {
+            sessions: rawSessions.length,
+            reviews: rawReviews.length,
+            obligations: rawSessions.reduce((sum, session) => sum + (Array.isArray(session.obligations) ? session.obligations.length : 0), 0),
+            coveredObligations: rawReviews.reduce((sum, review) => sum + (Array.isArray(review.coveredObligations) ? review.coveredObligations.length : 0), 0),
+            uncoveredObligations: rawReviews.reduce((sum, review) => sum +
+                (Array.isArray(review.uncoveredObligations) ? review.uncoveredObligations.length : 0), 0),
+            redFlags: flagIds.size,
+            activeRedFlags: activeFlagIds.size,
+            findings: findingIds.size,
+            actions: actionIds.size,
+            remedyOutcomes: remedyOutcomeCount,
+        },
+    };
+}
+/**
+ * Defensive session scope for a projection returned by an older provider.
+ * Returns a new projection; the provider's value is never mutated.
+ */
+export function scopeExecutionProjectionToSession(projection, sessionId) {
+    const reviews = projection.sessionReviews;
+    if (reviews === undefined)
+        return projection;
+    const sessions = reviews.sessions.items.filter((session) => session.sessionId === sessionId || session.rootSessionId === sessionId);
+    const roots = new Set([sessionId, ...sessions.map((session) => session.rootSessionId)]);
+    const reviewItems = reviews.reviews.items.filter((review) => roots.has(review.rootSessionId));
+    const sessionsChanged = sessions.length !== reviews.sessions.items.length;
+    const reviewsChanged = reviewItems.length !== reviews.reviews.items.length;
+    if (!sessionsChanged && !reviewsChanged)
+        return projection;
+    const flagIds = new Set();
+    const activeFlagIds = new Set();
+    for (const session of sessions) {
+        for (const flag of session.redFlags.items) {
+            flagIds.add(flag.id);
+            if (flag.active)
+                activeFlagIds.add(flag.id);
+        }
+    }
+    const findingIds = new Set();
+    const actionIds = new Set();
+    let remedyOutcomes = 0;
+    for (const review of reviewItems) {
+        for (const id of review.redFlags.items.map((flag) => flag.id))
+            flagIds.add(id);
+        for (const id of review.findings.items.map((finding) => finding.id))
+            findingIds.add(id);
+        for (const id of review.actions.items.map((action) => action.id))
+            actionIds.add(id);
+        remedyOutcomes += review.remedyOutcomes.total;
+    }
+    for (const review of reviewItems) {
+        for (const flag of review.redFlags.items)
+            if (flag.active)
+                activeFlagIds.add(flag.id);
+    }
+    return {
+        ...projection,
+        sessionReviews: {
+            ...reviews,
+            sessions: {
+                items: sessions,
+                total: sessionsChanged ? sessions.length : reviews.sessions.total,
+                truncated: sessionsChanged ? false : reviews.sessions.truncated,
+            },
+            reviews: {
+                items: reviewItems,
+                total: reviewsChanged ? reviewItems.length : reviews.reviews.total,
+                truncated: reviewsChanged ? false : reviews.reviews.truncated,
+            },
+            totals: {
+                sessions: sessions.length,
+                reviews: reviewItems.length,
+                obligations: sessions.reduce((sum, session) => sum + session.obligations.total, 0),
+                coveredObligations: reviewItems.reduce((sum, review) => sum + review.coveredObligationCount, 0),
+                uncoveredObligations: reviewItems.reduce((sum, review) => sum + review.uncoveredObligationCount, 0),
+                redFlags: flagIds.size,
+                activeRedFlags: activeFlagIds.size,
+                findings: findingIds.size,
+                actions: actionIds.size,
+                remedyOutcomes,
+            },
+        },
+    };
+}
 function indexRegistryLanes(registry) {
     const byExecution = new Map();
     for (const lane of Object.values(registry.lanes)) {
@@ -1052,10 +1693,11 @@ function emptyWorkspaceObservations() {
     };
 }
 export function unavailableExecutionProjection(generatedAt = Date.now(), reason = 'execution observations are unavailable') {
+    const at = finiteNumber(generatedAt) ?? 0;
     return {
         availability: 'unavailable',
         reason: safeText(reason) ?? 'execution observations are unavailable',
-        generatedAt: finiteNumber(generatedAt) ?? 0,
+        generatedAt: at,
         executions: { items: [], total: 0, truncated: false },
         workspace: emptyWorkspaceObservations(),
         capacity: {
@@ -1082,6 +1724,7 @@ export function unavailableExecutionProjection(generatedAt = Date.now(), reason 
             },
         },
         foreignPressure: emptyForeignPressure(),
+        sessionReviews: emptySessionReviewsView(at),
     };
 }
 /**
@@ -1240,6 +1883,7 @@ export function projectExecutionStatus(source, scope) {
         generatedAt: now,
         executions: projectedList(executionViews, EXECUTION_PROJECTION_LIMITS.executions),
         workspace,
+        sessionReviews: projectSessionReviews(registry.sessionReviews, workspaceId, now, scope.sessionId),
         capacity: {
             repository: {
                 limit: repositoryLimit,

@@ -54,13 +54,13 @@ import {
   validateExecutionPartition,
   validateProposedPartitions,
 } from '../../src/host/execution/planning.ts'
-import { hostSubagentRunner } from '../../src/host/subagent-adapter.ts'
 import {
   advanceSessionReviewClocks,
   claimDueSessions,
   emptySessionReviewState,
   observeSessionReview,
 } from '../../src/host/execution/session-review.ts'
+import { hostSubagentRunner } from '../../src/host/subagent-adapter.ts'
 
 const shippedReviewers = {
   codex: {
@@ -2151,7 +2151,9 @@ describe('assessment triggers, deadlines and suspension', () => {
       expect(quiet.capture, String(at)).toBeNull()
       expect(quiet.schedule.nextAssessmentAt).toBeNull()
       expect(quiet.schedule.expiryCount).toBe(0)
-      expect(quiet.schedule.triggers.some((trigger) => trigger.kind === 'progress_expiry')).toBe(false)
+      expect(quiet.schedule.triggers.some((trigger) => trigger.kind === 'progress_expiry')).toBe(
+        false,
+      )
       schedule = quiet.schedule
     }
     const kinds: readonly AssessmentTrigger['kind'][] = [

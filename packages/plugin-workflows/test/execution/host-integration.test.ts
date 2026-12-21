@@ -1377,7 +1377,9 @@ describe('continuous execution Host integration', () => {
           { triggers: Array<{ kind: string }>; coveredTriggerIds: string[]; expiryCount: number }
         >
       }
-      expect(stateBefore.triggers[executionId]?.some((t) => t.kind === 'progress_expiry')).toBe(false)
+      expect(stateBefore.triggers[executionId]?.some((t) => t.kind === 'progress_expiry')).toBe(
+        false,
+      )
       expect(
         stateBefore.assessmentSchedules[executionId]?.triggers.some(
           (trigger) => trigger.kind === 'progress_expiry',
@@ -1447,19 +1449,31 @@ describe('continuous execution Host integration', () => {
         ownerRequest: 'Implement alpha with tests',
       })
       const startAt = Date.now()
-      await service.recordSessionActivity({ workspaceId: workspace, sessionId: 'ordinary-boundary' })
+      await service.recordSessionActivity({
+        workspaceId: workspace,
+        sessionId: 'ordinary-boundary',
+      })
       vi.setSystemTime(startAt + 29 * 60_000)
-      await service.recordSessionActivity({ workspaceId: workspace, sessionId: 'ordinary-boundary' })
+      await service.recordSessionActivity({
+        workspaceId: workspace,
+        sessionId: 'ordinary-boundary',
+      })
       let reviewState = await service.snapshotState(workspace)
       expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.due).toBe(false)
       vi.setSystemTime(startAt + 30 * 60_000)
-      await service.recordSessionActivity({ workspaceId: workspace, sessionId: 'ordinary-boundary' })
+      await service.recordSessionActivity({
+        workspaceId: workspace,
+        sessionId: 'ordinary-boundary',
+      })
       reviewState = await service.snapshotState(workspace)
       expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.due).toBe(true)
       expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.activeMs).toBe(30 * 60_000)
       await service.reconcileNow(workspace)
       vi.setSystemTime(startAt + 60 * 60_000)
-      await service.recordSessionActivity({ workspaceId: workspace, sessionId: 'ordinary-boundary' })
+      await service.recordSessionActivity({
+        workspaceId: workspace,
+        sessionId: 'ordinary-boundary',
+      })
       reviewState = await service.snapshotState(workspace)
       expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.due).toBe(true)
       expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.activeMs).toBe(60 * 60_000)

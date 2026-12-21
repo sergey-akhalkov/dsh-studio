@@ -1003,7 +1003,7 @@ class ContinuousHarness {
     if (this.schedule.terminal !== null || this.schedule.suspended !== null) return
     if (this.legacyNextDeadline !== null && at >= this.legacyNextDeadline) {
       while (this.legacyNextDeadline !== null && at >= this.legacyNextDeadline) {
-        const deadline = this.legacyNextDeadline
+        const deadline: number = this.legacyNextDeadline
         this.legacyExpiryOrdinal += 1
         this.recordTrigger({
           triggerId: `${EXECUTION_ID}:progress_expiry:${String(this.legacyExpiryOrdinal)}`,

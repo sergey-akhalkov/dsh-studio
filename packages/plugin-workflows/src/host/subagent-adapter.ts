@@ -250,7 +250,9 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
           Number.isSafeInteger(maxTokens) &&
           maxTokens > 0 &&
           (requestedMaxTokens === undefined ||
-            (typeof requestedMaxTokens === 'number' && Number.isFinite(requestedMaxTokens) && requestedMaxTokens > 0))
+            (typeof requestedMaxTokens === 'number' &&
+              Number.isFinite(requestedMaxTokens) &&
+              requestedMaxTokens > 0))
         if (
           assessmentRequest.readOnly !== true ||
           assessmentRequest.reviewAuthority !== false ||
@@ -444,6 +446,9 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
         }
         activation = await runtime.startActivation(activationSpec as never)
         resolveActivation(activation)
+        ;(
+          request as unknown as { readonly onChildStarted?: (childId: string) => void }
+        ).onChildStarted?.(String(activation.childId))
         unresolved.dispose = () => activation.dispose()
       } catch (error) {
         rejectActivation(error)

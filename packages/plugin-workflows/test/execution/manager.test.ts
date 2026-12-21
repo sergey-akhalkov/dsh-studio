@@ -3074,7 +3074,12 @@ describe('session execution review', () => {
 
   it('keeps accumulated active time across events, pause/resume, and restart', async () => {
     const dir = await workspace()
-    const clock = { value: 1_000_000, now() { return this.value } }
+    const clock = {
+      value: 1_000_000,
+      now() {
+        return this.value
+      },
+    }
     const calls: SessionReviewModelRequest[] = []
     const runner = {
       async run(request: SessionReviewModelRequest) {
@@ -3091,11 +3096,19 @@ describe('session execution review', () => {
     })
     await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-active' })
     clock.value += 29 * 60_000
-    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-active', kind: 'checkpoint' })
+    await manager.recordSessionActivity({
+      workspaceId: dir,
+      sessionId: 'root-active',
+      kind: 'checkpoint',
+    })
     await manager.reconcileNow(dir)
     expect(calls).toHaveLength(0)
     clock.value += 60_000
-    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-active', kind: 'turn_close' })
+    await manager.recordSessionActivity({
+      workspaceId: dir,
+      sessionId: 'root-active',
+      kind: 'turn_close',
+    })
     await manager.reconcileNow(dir)
     expect(calls).toHaveLength(1)
     clock.value += 10 * 60_000
@@ -3105,11 +3118,19 @@ describe('session execution review', () => {
       ownerRequest: 'A new prompt must not reset active time',
       obligations: [{ id: 'ob-2', description: 'Second prompt obligation' }],
     })
-    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-active', kind: 'worker_end' })
+    await manager.recordSessionActivity({
+      workspaceId: dir,
+      sessionId: 'root-active',
+      kind: 'worker_end',
+    })
     await manager.reconcileNow(dir)
     expect(calls).toHaveLength(1)
     clock.value += 20 * 60_000
-    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-active', kind: 'checkpoint' })
+    await manager.recordSessionActivity({
+      workspaceId: dir,
+      sessionId: 'root-active',
+      kind: 'checkpoint',
+    })
     await manager.reconcileNow(dir)
     expect(calls).toHaveLength(2)
     clock.value += 30 * 60_000
@@ -3119,9 +3140,11 @@ describe('session execution review', () => {
     let state = await manager.snapshotState(dir)
     const history = state.sessionReviews?.history['root-active'] ?? []
     expect(history).toHaveLength(3)
-    expect(
-      history.map((id) => state.sessionReviews?.reviews[id]?.status),
-    ).toEqual(['validated', 'validated', 'validated'])
+    expect(history.map((id) => state.sessionReviews?.reviews[id]?.status)).toEqual([
+      'validated',
+      'validated',
+      'validated',
+    ])
     expect(state.sessionReviews?.sessions['root-active']?.activeMs).toBe(90 * 60_000)
 
     await manager.observeSessionPrompt({
@@ -3137,9 +3160,9 @@ describe('session execution review', () => {
     await manager.reconcileNow(dir)
     const callsBeforeResume = calls.filter((call) => call.rootSessionId === 'root-paused').length
     expect(callsBeforeResume).toBe(0)
-    expect((await manager.snapshotState(dir)).sessionReviews?.sessions['root-paused']?.activeMs).toBe(
-      20 * 60_000,
-    )
+    expect(
+      (await manager.snapshotState(dir)).sessionReviews?.sessions['root-paused']?.activeMs,
+    ).toBe(20 * 60_000)
     await manager.recordSessionOwnerWait(dir, 'root-paused', false)
     clock.value += 10 * 60_000
     await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-paused' })
@@ -3175,9 +3198,8 @@ describe('session execution review', () => {
     await restarted.reconcileNow(dir)
     expect(restartCalls).toHaveLength(1)
     expect(
-      (await restarted.snapshotState(dir)).sessionReviews?.reviews[
-        restartCalls[0]?.reviewId ?? ''
-      ]?.status,
+      (await restarted.snapshotState(dir)).sessionReviews?.reviews[restartCalls[0]?.reviewId ?? '']
+        ?.status,
     ).toBe('validated')
     state = await restarted.snapshotState(dir)
     expect(state.sessionReviews?.sessions['root-restart']?.activeMs).toBe(30 * 60_000)
@@ -3185,7 +3207,12 @@ describe('session execution review', () => {
 
   it('coalesces due root and subagent sessions into one full-tree review and rolls up feedback', async () => {
     const dir = await workspace()
-    const clock = { value: 2_000_000, now() { return this.value } }
+    const clock = {
+      value: 2_000_000,
+      now() {
+        return this.value
+      },
+    }
     const calls: SessionReviewModelRequest[] = []
     const steers: Array<{ sessionId: string; text: string }> = []
     const runtime = {
@@ -3234,7 +3261,9 @@ describe('session execution review', () => {
         sessionId: `child-${String(index)}`,
         parentSessionId: 'root-coalesce',
         role: 'subagent',
-        obligations: [{ id: `child-${String(index)}-ob`, description: `Child task ${String(index)}` }],
+        obligations: [
+          { id: `child-${String(index)}-ob`, description: `Child task ${String(index)}` },
+        ],
       })
     }
     clock.value += 30 * 60_000
@@ -3256,12 +3285,19 @@ describe('session execution review', () => {
     expect(steers[0]?.text).toContain('repeated a failed attempt')
     expect(record?.actionIds.length).toBeGreaterThan(0)
     const actions = record?.actionIds.map((id) => state.sessionReviews?.actions[id]) ?? []
-    expect(actions.some((action) => action?.delivery === 'agent_steer' && action.status === 'executed')).toBe(true)
+    expect(
+      actions.some((action) => action?.delivery === 'agent_steer' && action.status === 'executed'),
+    ).toBe(true)
   })
 
   it('routes forbidden child delegation to lead-only review and preserves it across restart', async () => {
     const dir = await workspace()
-    const clock = { value: 3_000_000, now() { return this.value } }
+    const clock = {
+      value: 3_000_000,
+      now() {
+        return this.value
+      },
+    }
     let starts = 0
     const runtime = {
       runtime: () => ({
@@ -3292,7 +3328,9 @@ describe('session execution review', () => {
       childDelegation: 'forbidden',
     })
     expect(intake.status).toBe('ignored')
-    expect((await first.snapshotState(dir)).sessionReviews?.sessions['root-forbidden']).toMatchObject({
+    expect(
+      (await first.snapshotState(dir)).sessionReviews?.sessions['root-forbidden'],
+    ).toMatchObject({
       childDelegation: 'forbidden',
       rootSessionId: 'root-forbidden',
     })
@@ -3321,7 +3359,12 @@ describe('session execution review', () => {
 
   it('keeps unavailable Flash overdue with bounded retry and rejects invalid coverage before retrying', async () => {
     const dir = await workspace()
-    const clock = { value: 4_000_000, now() { return this.value } }
+    const clock = {
+      value: 4_000_000,
+      now() {
+        return this.value
+      },
+    }
     const unavailable = sessionManager(clock, { reviewers: {} })
     await unavailable.observeSessionPrompt({
       workspaceId: dir,
@@ -3331,7 +3374,8 @@ describe('session execution review', () => {
     clock.value += 30 * 60_000
     await unavailable.recordSessionActivity({ workspaceId: dir, sessionId: 'root-unavailable' })
     await unavailable.reconcileNow(dir)
-    let recordId = (await unavailable.snapshotState(dir)).sessionReviews?.history['root-unavailable']?.[0] ?? ''
+    let recordId =
+      (await unavailable.snapshotState(dir)).sessionReviews?.history['root-unavailable']?.[0] ?? ''
     let record = (await unavailable.snapshotState(dir)).sessionReviews?.reviews[recordId]
     expect(record?.status).toBe('overdue')
     expect(record?.attempts).toBe(1)
@@ -3342,11 +3386,18 @@ describe('session execution review', () => {
     expect(record?.attempts).toBe(2)
     clock.value += 6_000
     await unavailable.reconcileNow(dir)
-    expect((await unavailable.snapshotState(dir)).sessionReviews?.reviews[recordId]?.attempts).toBe(2)
+    expect((await unavailable.snapshotState(dir)).sessionReviews?.reviews[recordId]?.attempts).toBe(
+      2,
+    )
     await unavailable.dispose()
 
     const dir2 = await workspace()
-    const clock2 = { value: 5_000_000, now() { return this.value } }
+    const clock2 = {
+      value: 5_000_000,
+      now() {
+        return this.value
+      },
+    }
     let modelCalls = 0
     const retrying = sessionManager(clock2, {
       runner: {
@@ -3380,7 +3431,8 @@ describe('session execution review', () => {
     clock2.value += 30 * 60_000
     await retrying.recordSessionActivity({ workspaceId: dir2, sessionId: 'root-invalid' })
     await retrying.reconcileNow(dir2)
-    recordId = (await retrying.snapshotState(dir2)).sessionReviews?.history['root-invalid']?.[0] ?? ''
+    recordId =
+      (await retrying.snapshotState(dir2)).sessionReviews?.history['root-invalid']?.[0] ?? ''
     record = (await retrying.snapshotState(dir2)).sessionReviews?.reviews[recordId]
     expect(record?.status).toBe('invalid')
     expect(record?.coveredObligations).toEqual([])
@@ -3395,7 +3447,12 @@ describe('session execution review', () => {
 
   it('records missed ordinary work without fabricating authorization and strips secrets', async () => {
     const dir = await workspace()
-    const clock = { value: 6_000_000, now() { return this.value } }
+    const clock = {
+      value: 6_000_000,
+      now() {
+        return this.value
+      },
+    }
     const prompts: string[] = []
     const steers: string[] = []
     const runtime = {
@@ -3476,9 +3533,9 @@ describe('session execution review', () => {
     const state = await manager.snapshotState(dir)
     const session = state.sessionReviews?.sessions['root-missing']
     expect(session?.obligations).toHaveLength(3)
-    expect(session?.obligations.filter((entry) => entry.status === 'open').map((entry) => entry.id)).toEqual(
-      expect.arrayContaining(['missing-outcome-2', 'missing-outcome-3']),
-    )
+    expect(
+      session?.obligations.filter((entry) => entry.status === 'open').map((entry) => entry.id),
+    ).toEqual(expect.arrayContaining(['missing-outcome-2', 'missing-outcome-3']))
     expect(state.authorizations).toEqual({})
     expect(state.executions).toEqual({})
     expect(JSON.stringify(state.sessionReviews)).not.toContain('secret-token-123')
@@ -3489,7 +3546,12 @@ describe('session execution review', () => {
 
   it('collects deterministic red flags before a due review without extra model calls', async () => {
     const dir = await workspace()
-    const clock = { value: 7_000_000, now() { return this.value } }
+    const clock = {
+      value: 7_000_000,
+      now() {
+        return this.value
+      },
+    }
     const calls: SessionReviewModelRequest[] = []
     let capturedPrompt = ''
     const manager = sessionManager(clock, {
@@ -3526,7 +3588,9 @@ describe('session execution review', () => {
     })
     let state = await manager.snapshotState(dir)
     const flags = Object.values(state.sessionReviews?.redFlags ?? {}).filter((flag) => flag.active)
-    expect(flags.some((flag) => flag.kind === 'repeated_review_without_fix' && flag.severity === 'high')).toBe(true)
+    expect(
+      flags.some((flag) => flag.kind === 'repeated_review_without_fix' && flag.severity === 'high'),
+    ).toBe(true)
     expect(calls).toHaveLength(0)
     clock.value += 30 * 60_000
     await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-redflag' })
@@ -3540,7 +3604,12 @@ describe('session execution review', () => {
 
   it('suppresses late validation and new reviews after stop or completion while retaining records', async () => {
     const dir = await workspace()
-    const clock = { value: 8_000_000, now() { return this.value } }
+    const clock = {
+      value: 8_000_000,
+      now() {
+        return this.value
+      },
+    }
     let release: (() => void) | undefined
     const gate = new Promise<void>((resolve) => {
       release = resolve
@@ -3579,5 +3648,205 @@ describe('session execution review', () => {
     state = await manager.snapshotState(dir)
     expect(state.sessionReviews?.history['root-stop']).toHaveLength(1)
     expect(state.sessionReviews?.reviews[recordId]).toBeDefined()
+  })
+  it('coalesces an offset subagent threshold into a full-tree review and rejects a subagent-only slice', async () => {
+    const dir = await workspace()
+    const clock = {
+      value: 20_000_000,
+      now() {
+        return this.value
+      },
+    }
+    const requests: SessionReviewModelRequest[] = []
+    let calls = 0
+    const manager = sessionManager(clock, {
+      runner: {
+        async run(request) {
+          requests.push(request)
+          calls += 1
+          if (calls === 2) {
+            const parsed = parsePrompt(request.prompt)
+            return {
+              completed: true,
+              result: {
+                reviewId: parsed.shape.reviewId,
+                inputDigest: parsed.shape.inputDigest,
+                summary: 'Only the subagent slice was examined.',
+                coveredSessionIds: parsed.input.sessions.map((session) => session.sessionId),
+                obligations: [{ id: 'child-A', status: 'covered', evidence: ['slice evidence'] }],
+                findings: [],
+                actions: [],
+                bottlenecks: [],
+              },
+            }
+          }
+          return { completed: true, result: validReviewResult(request.prompt) }
+        },
+      },
+    })
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'root-offset',
+      ownerRequest: 'Implement A and B',
+      obligations: [{ id: 'root-B', description: 'Outcome B' }],
+    })
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-offset' })
+    clock.value += 10 * 60_000
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'child-offset',
+      parentSessionId: 'root-offset',
+      role: 'subagent',
+      obligations: [{ id: 'child-A', description: 'Outcome A' }],
+    })
+    clock.value += 20 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'child-offset' })
+    await manager.reconcileNow(dir)
+    expect(calls).toBe(1)
+    let state = await manager.snapshotState(dir)
+    expect(state.sessionReviews?.sessions['root-offset']?.due).toBe(false)
+    expect(state.sessionReviews?.sessions['root-offset']?.nextDueActiveMs).toBe(60 * 60_000)
+    expect(state.sessionReviews?.sessions['child-offset']?.due).toBe(false)
+    clock.value += 10 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'child-offset' })
+    await manager.reconcileNow(dir)
+    expect(calls).toBe(2)
+    expect(requests[1]?.prompt).toContain('root-B')
+    expect(requests[1]?.prompt).toContain('child-A')
+    state = await manager.snapshotState(dir)
+    let history = state.sessionReviews?.history['root-offset'] ?? []
+    expect(history).toHaveLength(2)
+    let record = state.sessionReviews?.reviews[history[1] ?? '']
+    expect(record?.status).toBe('invalid')
+    expect(record?.error ?? '').toContain('omits captured obligation root-B')
+    expect(record?.coveredObligations).toEqual([])
+    expect(record?.triggerSessionIds).toEqual(['child-offset'])
+    expect(record?.treeSessionIds).toHaveLength(2)
+    clock.value += 6_000
+    await manager.reconcileNow(dir)
+    expect(calls).toBe(3)
+    state = await manager.snapshotState(dir)
+    history = state.sessionReviews?.history['root-offset'] ?? []
+    expect(history).toHaveLength(2)
+    record = state.sessionReviews?.reviews[history[1] ?? '']
+    expect(record?.status).toBe('validated')
+    expect(record?.treeSessionIds).toHaveLength(2)
+    expect(record?.triggerSessionIds).toEqual(['child-offset'])
+    expect(record?.coveredObligations).toEqual(expect.arrayContaining(['root-B', 'child-A']))
+    expect(record?.coveredSessionIds).toEqual(
+      expect.arrayContaining(['root-offset', 'child-offset']),
+    )
+  })
+
+  it('executes authorized direct mechanical actions without a steer and keeps no-action reviews silent', async () => {
+    const dir = await workspace()
+    const clock = {
+      value: 30_000_000,
+      now() {
+        return this.value
+      },
+    }
+    const steers: unknown[] = []
+    const calls: SessionReviewModelRequest[] = []
+    let mode: 'dispatch' | 'silent' = 'dispatch'
+    let laneId = ''
+    const runtime = {
+      runtime: () => undefined,
+      agent: () => undefined,
+      deliverSessionReview: async (input: unknown) => {
+        steers.push(input)
+        return { delivered: true, messageId: 'msg-1' }
+      },
+    }
+    const manager = sessionManager(clock, {
+      enabled: true,
+      runtime,
+      runner: {
+        async run(request) {
+          calls.push(request)
+          if (mode === 'dispatch') {
+            const parsed = parsePrompt(request.prompt)
+            return {
+              completed: true,
+              result: validReviewResult(request.prompt, {
+                obligations: parsed.input.obligations.map((obligation) => ({
+                  id: obligation.id,
+                  status: 'covered',
+                  evidence: ['verified evidence'],
+                })),
+                actions: [
+                  {
+                    kind: 'dispatch_lane',
+                    laneId,
+                    description: 'Start the ready alpha lane',
+                    owner: 'lead',
+                    expectedEffect: 'Lane starts',
+                    verificationCriterion: 'Lane confirms',
+                  },
+                ],
+              }),
+            }
+          }
+          return { completed: true, result: validReviewResult(request.prompt) }
+        },
+      },
+    })
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'event-atomic',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'root-mechanical',
+      originTurn: 1,
+      workspaceId: dir,
+      repositoryId: dir,
+      text: 'implement alpha',
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const before = await manager.snapshotState(dir)
+    const execution = before.executions[intake.executionId]
+    expect(execution).toBeDefined()
+    const lane =
+      execution?.lanes.find((entry) => entry.state === 'planned' || entry.state === 'ready') ??
+      execution?.lanes[0]
+    expect(lane).toBeDefined()
+    laneId = lane?.id ?? ''
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'root-mechanical',
+      ownerRequest: 'implement alpha',
+      obligations: [{ id: 'ob-alpha', description: 'Implement alpha' }],
+    })
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-mechanical' })
+    clock.value += 30 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-mechanical' })
+    await manager.reconcileNow(dir)
+    expect(calls).toHaveLength(1)
+    expect(steers).toHaveLength(0)
+    let state = await manager.snapshotState(dir)
+    const history = state.sessionReviews?.history['root-mechanical'] ?? []
+    expect(history).toHaveLength(1)
+    const record = state.sessionReviews?.reviews[history[0] ?? '']
+    expect(record?.status).toBe('validated')
+    const actions = (record?.actionIds ?? []).map((id) => state.sessionReviews?.actions[id])
+    expect(
+      actions.some(
+        (action) => action?.delivery === 'direct_mechanical' && action.status === 'executed',
+      ),
+    ).toBe(true)
+    expect(actions.some((action) => action?.delivery === 'agent_steer')).toBe(false)
+    mode = 'silent'
+    clock.value += 30 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-mechanical' })
+    await manager.reconcileNow(dir)
+    expect(calls).toHaveLength(2)
+    expect(steers).toHaveLength(0)
+    state = await manager.snapshotState(dir)
+    const later = state.sessionReviews?.history['root-mechanical'] ?? []
+    expect(later).toHaveLength(2)
+    const silentRecord = state.sessionReviews?.reviews[later[1] ?? '']
+    expect(silentRecord?.status).toBe('validated')
+    expect(silentRecord?.summary ?? '').toContain('covered')
+    expect(silentRecord?.findingIds).toEqual([])
   })
 })

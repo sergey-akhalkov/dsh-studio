@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto'
-import { ASSESSMENT_BOUNDS } from './planning.js'
+import { redactText, redactValue } from '../redact.js'
 import {
   EMPTY_SESSION_REVIEW_REGISTRY,
   type ExecutionRegistryState,
   type SessionReviewAction,
   type SessionReviewBottleneck,
   type SessionReviewFinding,
-  type SessionReviewObservationInput,
   type SessionReviewObligation,
+  type SessionReviewObservationInput,
   type SessionReviewObservedSession,
   type SessionReviewRecord,
   type SessionReviewRedFlag,
@@ -18,7 +18,7 @@ import {
   type SessionReviewSeverity,
   type SessionReviewUsage,
 } from './contracts.js'
-import { redactText, redactValue } from '../redact.js'
+import { ASSESSMENT_BOUNDS } from './planning.js'
 
 const LIMITS = {
   ownerRequest: 2_000,
@@ -93,7 +93,10 @@ function treeSessions(
 ): SessionReviewObservedSession[] {
   return Object.values(review.sessions)
     .filter((session) => session.rootSessionId === rootSessionId)
-    .sort((left, right) => left.firstSeenAt - right.firstSeenAt || left.sessionId.localeCompare(right.sessionId))
+    .sort(
+      (left, right) =>
+        left.firstSeenAt - right.firstSeenAt || left.sessionId.localeCompare(right.sessionId),
+    )
 }
 
 export interface SessionReviewMutation {
@@ -151,7 +154,7 @@ export function advanceSessionReviewClocks(
       continue
     }
     const elapsed = Math.max(0, now - session.lastAccountedAt)
-    let activeMs = session.activeMs + elapsed
+    const activeMs = session.activeMs + elapsed
     let nextDueActiveMs = session.nextDueActiveMs
     let due = session.due
     let dueSince = session.dueSince
@@ -234,7 +237,10 @@ function addObligation(
       : { nextAction: sanitizeSessionReviewText(input.nextAction, LIMITS.description) }),
     ...(input.requiresOwnerDecision === true ? { requiresOwnerDecision: true } : {}),
   }
-  let obligations = existing === undefined ? [...session.obligations, obligation] : session.obligations.map((entry) => entry.id === id ? obligation : entry)
+  let obligations =
+    existing === undefined
+      ? [...session.obligations, obligation]
+      : session.obligations.map((entry) => (entry.id === id ? obligation : entry))
   if (obligations.length > LIMITS.obligations) obligations = obligations.slice(-LIMITS.obligations)
   return {
     state: {
@@ -267,7 +273,8 @@ export function observeSessionReview(
   const delegation =
     input.childDelegation ??
     existing?.childDelegation ??
-    (parentSession?.childDelegation ?? rootSession?.childDelegation ?? 'allowed')
+    parentSession?.childDelegation ?? rootSession?.childDelegation ??
+    'allowed'
   const delegationSource =
     input.delegationSource ??
     existing?.delegationSource ??
@@ -282,8 +289,7 @@ export function observeSessionReview(
       : sanitizeSessionReviewText(input.ownerRequest, LIMITS.ownerRequest)
   const ownerRequestDigest =
     ownerRequest === undefined ? existing?.ownerRequestDigest : stableHash(ownerRequest)
-  const ownerRequestSourceEventId =
-    input.requestEventId ?? existing?.ownerRequestSourceEventId
+  const ownerRequestSourceEventId = input.requestEventId ?? existing?.ownerRequestSourceEventId
   const workspaceId = bounded(input.workspaceId, LIMITS.text)
   const repositoryId = bounded(input.repositoryId ?? input.workspaceId, LIMITS.text)
   const next: SessionReviewObservedSession = {
@@ -298,7 +304,10 @@ export function observeSessionReview(
     workspaceId,
     repositoryId,
     role,
-    status: existing?.status === 'stopped' || existing?.status === 'completed' ? existing.status : 'active',
+    status:
+      existing?.status === 'stopped' || existing?.status === 'completed'
+        ? existing.status
+        : 'active',
     activeMs: existing?.activeMs ?? 0,
     nextDueActiveMs: existing?.nextDueActiveMs ?? intervalMs,
     lastAccountedAt: existing?.lastAccountedAt ?? now,
@@ -312,14 +321,20 @@ export function observeSessionReview(
     bottleneckIds: existing?.bottleneckIds ?? [],
     due: existing?.due ?? false,
     ...(existing?.dueSince === undefined ? {} : { dueSince: existing.dueSince }),
-    ...(existing?.firstSeenAt === undefined ? { firstSeenAt: now } : { firstSeenAt: existing.firstSeenAt }),
+    ...(existing?.firstSeenAt === undefined
+      ? { firstSeenAt: now }
+      : { firstSeenAt: existing.firstSeenAt }),
     updatedAt: now,
     ...(existing?.lastProgressAt === undefined ? {} : { lastProgressAt: existing.lastProgressAt }),
-    ...(existing?.lastMilestoneAt === undefined ? {} : { lastMilestoneAt: existing.lastMilestoneAt }),
+    ...(existing?.lastMilestoneAt === undefined
+      ? {}
+      : { lastMilestoneAt: existing.lastMilestoneAt }),
     ...(existing?.lastReviewAt === undefined ? {} : { lastReviewAt: existing.lastReviewAt }),
     ...(existing?.nextReviewAt === undefined ? {} : { nextReviewAt: existing.nextReviewAt }),
     ...(existing?.tokens === undefined ? {} : { tokens: existing.tokens }),
-    ...(existing?.lastActivityKind === undefined ? {} : { lastActivityKind: existing.lastActivityKind }),
+    ...(existing?.lastActivityKind === undefined
+      ? {}
+      : { lastActivityKind: existing.lastActivityKind }),
   }
   const resumed: SessionReviewObservedSession =
     next.status === 'active' && existing?.status === 'paused'
@@ -353,7 +368,7 @@ export function observeSessionReview(
       ).state
     }
   }
-  let nextState = advanceSessionReviewClocks(review, now, intervalMs, rootSessionId)
+  const nextState = advanceSessionReviewClocks(review, now, intervalMs, rootSessionId)
   // A new ordinary prompt is an event, not a periodic timer; it does not make
   // an otherwise idle session due merely because time passed while paused.
   const session = nextState.sessions[input.sessionId]
@@ -373,7 +388,11 @@ export function recordSessionReviewActivity(
     readonly workspaceId: string
     readonly sessionId: string
     readonly kind?: string
-    readonly tokens?: { readonly input: number; readonly output: number; readonly unknown?: boolean }
+    readonly tokens?: {
+      readonly input: number
+      readonly output: number
+      readonly unknown?: boolean
+    }
     readonly progress?: boolean
     readonly waitingForOwner?: boolean
     readonly observedAt?: number
@@ -508,7 +527,11 @@ export function closeSessionReview(
   while (grew) {
     grew = false
     for (const entry of Object.values(review.sessions)) {
-      if (entry.parentSessionId !== undefined && rootIds.has(entry.parentSessionId) && !rootIds.has(entry.sessionId)) {
+      if (
+        entry.parentSessionId !== undefined &&
+        rootIds.has(entry.parentSessionId) &&
+        !rootIds.has(entry.sessionId)
+      ) {
         rootIds.add(entry.sessionId)
         grew = true
       }
@@ -537,7 +560,11 @@ export function closeSessionReview(
   for (const [id, record] of Object.entries(reviews)) {
     if (record.rootSessionId !== current.rootSessionId) continue
     if (record.status !== 'pending' && record.status !== 'overdue') continue
-    reviews[id] = { ...record, status: 'stopped', error: 'session stopped or completed before validation' }
+    reviews[id] = {
+      ...record,
+      status: 'stopped',
+      error: 'session stopped or completed before validation',
+    }
   }
   return { ...review, sessions, reviews }
 }
@@ -639,7 +666,8 @@ export function captureSessionReview(
     tree.filter((session) => session.status === 'active').map((session) => session.sessionId),
   )
   const triggerSessionIds = (
-    options.triggerSessionIds ?? tree.filter((session) => session.due).map((session) => session.sessionId)
+    options.triggerSessionIds ??
+    tree.filter((session) => session.due).map((session) => session.sessionId)
   ).filter((id) => activeIds.has(id))
   if (tree.length === 0 || triggerSessionIds.length === 0) {
     return {
@@ -699,10 +727,17 @@ export function captureSessionReview(
     .filter((entry): entry is SessionReviewAction => entry !== undefined)
     .slice(-30)
   const bottlenecks = Object.values(state.bottlenecks)
-    .filter((entry) => entry.status === 'open' && (entry.subject === rootSessionId || tree.some((session) => session.sessionId === entry.subject) || tree.some((session) => session.bottleneckIds.includes(entry.id))))
+    .filter(
+      (entry) =>
+        entry.status === 'open' &&
+        (entry.subject === rootSessionId ||
+          tree.some((session) => session.sessionId === entry.subject) ||
+          tree.some((session) => session.bottleneckIds.includes(entry.id))),
+    )
     .slice(-LIMITS.bottlenecks)
   const remedyOutcomes = priorRecords.flatMap((record) => record.remedyOutcomes).slice(-30)
-  const allSessions = options.executionState === undefined ? [] : Object.values(options.executionState.executions)
+  const allSessions =
+    options.executionState === undefined ? [] : Object.values(options.executionState.executions)
   const lanes = allSessions.flatMap((summary) => summary.lanes)
   const waits = allSessions.flatMap((summary) =>
     summary.lanes
@@ -727,7 +762,9 @@ export function captureSessionReview(
     obligations,
     sessions: tree.map((session) => ({
       sessionId: session.sessionId,
-      ...(session.parentSessionId === undefined ? {} : { parentSessionId: session.parentSessionId }),
+      ...(session.parentSessionId === undefined
+        ? {}
+        : { parentSessionId: session.parentSessionId }),
       role: session.role,
       activeMs: session.activeMs,
       due: session.due,
@@ -761,25 +798,37 @@ export function captureSessionReview(
     redFlags: redFlags.map((flag) => [flag.id, flag.fingerprint]),
   }
   const inputDigest = stableHash(digestPayload)
-  const promptBody = `${JSON.stringify(sanitized)}\nReturn one JSON object with this exact shape:\n${JSON.stringify({
-    reviewId,
-    inputDigest,
-    summary: 'concise factual summary',
-    coveredSessionIds: triggerSessionIds,
-    obligations: obligations.map((obligation) => ({
-      id: obligation.id,
-      status: 'covered|completed|open|missing|unresolved',
-      evidence: ['bounded evidence reference'],
-      description: 'required when missing/unresolved',
-      owner: 'responsible owner when open/missing',
-      nextAction: 'concrete next action',
-      requiresOwnerDecision: false,
-    })),
-    findings: [{ severity: 'low|medium|high|critical', title: '', description: '', evidence: [''] }],
-    actions: [{ kind: 'agent_steer|owner_clarification|dispatch_lane|no_action', description: '', owner: '', expectedEffect: '', verificationCriterion: '' }],
-    bottlenecks: [{ cause: '', description: '', subject: '' }],
-    usage: { inputTokens: 0, outputTokens: 0, unknown: false },
-  })}`
+  const promptBody = `${JSON.stringify(sanitized)}\nReturn one JSON object with this exact shape:\n${JSON.stringify(
+    {
+      reviewId,
+      inputDigest,
+      summary: 'concise factual summary',
+      coveredSessionIds: triggerSessionIds,
+      obligations: obligations.map((obligation) => ({
+        id: obligation.id,
+        status: 'covered|completed|open|missing|unresolved',
+        evidence: ['bounded evidence reference'],
+        description: 'required when missing/unresolved',
+        owner: 'responsible owner when open/missing',
+        nextAction: 'concrete next action',
+        requiresOwnerDecision: false,
+      })),
+      findings: [
+        { severity: 'low|medium|high|critical', title: '', description: '', evidence: [''] },
+      ],
+      actions: [
+        {
+          kind: 'agent_steer|owner_clarification|dispatch_lane|no_action',
+          description: '',
+          owner: '',
+          expectedEffect: '',
+          verificationCriterion: '',
+        },
+      ],
+      bottlenecks: [{ cause: '', description: '', subject: '' }],
+      usage: { inputTokens: 0, outputTokens: 0, unknown: false },
+    },
+  )}`
   const prompt = [
     'You are a bounded read-only Session Execution Review assessor.',
     'Do not edit files, run mutating commands, launch agents, grant approvals, or claim review authority.',
@@ -808,7 +857,16 @@ export function captureSessionReview(
     }
   }
   const storedPreview = sanitizeSessionReviewText(
-    JSON.stringify({ ...sanitized, redFlags: sanitized.redFlags.map((flag) => ({ id: flag.id, kind: flag.kind, severity: flag.severity, subject: flag.subject, summary: flag.summary })) }),
+    JSON.stringify({
+      ...sanitized,
+      redFlags: sanitized.redFlags.map((flag) => ({
+        id: flag.id,
+        kind: flag.kind,
+        severity: flag.severity,
+        subject: flag.subject,
+        summary: flag.summary,
+      })),
+    }),
     4_000,
   )
   return {
@@ -877,7 +935,10 @@ export type SessionReviewValidation =
 
 function parseSemanticValue(raw: unknown): unknown {
   if (typeof raw !== 'string') return raw
-  const trimmed = raw.trim().replace(/^```(?:json)?\s*/iu, '').replace(/\s*```$/u, '')
+  const trimmed = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/iu, '')
+    .replace(/\s*```$/u, '')
   try {
     return JSON.parse(trimmed) as unknown
   } catch {
@@ -899,24 +960,39 @@ export function validateSessionReviewResult(
     return { ok: false, reason: 'semantic review output is not a JSON object' }
   }
   const record = parsed as Record<string, unknown>
-  if (record.reviewId !== capture.reviewId) return { ok: false, reason: 'reviewId does not match the frozen capture' }
-  if (record.inputDigest !== capture.inputDigest) return { ok: false, reason: 'inputDigest does not match the frozen capture' }
-  const summary = typeof record.summary === 'string' ? sanitizeSessionReviewText(record.summary, LIMITS.summary) : ''
+  if (record.reviewId !== capture.reviewId)
+    return { ok: false, reason: 'reviewId does not match the frozen capture' }
+  if (record.inputDigest !== capture.inputDigest)
+    return { ok: false, reason: 'inputDigest does not match the frozen capture' }
+  const summary =
+    typeof record.summary === 'string'
+      ? sanitizeSessionReviewText(record.summary, LIMITS.summary)
+      : ''
   if (summary === '') return { ok: false, reason: 'summary is required' }
-  if (!Array.isArray(record.coveredSessionIds)) return { ok: false, reason: 'coveredSessionIds must be an array' }
-  const coveredSessionIds = [...new Set(record.coveredSessionIds.filter((value): value is string => typeof value === 'string'))]
+  if (!Array.isArray(record.coveredSessionIds))
+    return { ok: false, reason: 'coveredSessionIds must be an array' }
+  const coveredSessionIds = [
+    ...new Set(
+      record.coveredSessionIds.filter((value): value is string => typeof value === 'string'),
+    ),
+  ]
   for (const id of capture.triggerSessionIds) {
-    if (!coveredSessionIds.includes(id)) return { ok: false, reason: `coverage omits trigger session ${id}` }
+    if (!coveredSessionIds.includes(id))
+      return { ok: false, reason: `coverage omits trigger session ${id}` }
   }
   for (const id of capture.treeSessionIds) {
-    const sessionObligations = capture.obligations.filter((obligation) => obligation.sessionId === id)
+    const sessionObligations = capture.obligations.filter(
+      (obligation) => obligation.sessionId === id,
+    )
     const ownerRequest = capture.ownerRequests.some((request) => request.sessionId === id)
     if ((sessionObligations.length > 0 || ownerRequest) && !coveredSessionIds.includes(id)) {
       return { ok: false, reason: `coverage omits tree session ${id}` }
     }
   }
-  if (!Array.isArray(record.obligations)) return { ok: false, reason: 'obligations must be an array' }
-  if (record.obligations.length > LIMITS.obligations + 50) return { ok: false, reason: 'obligations exceed bound' }
+  if (!Array.isArray(record.obligations))
+    return { ok: false, reason: 'obligations must be an array' }
+  if (record.obligations.length > LIMITS.obligations + 50)
+    return { ok: false, reason: 'obligations exceed bound' }
   const required = new Map(capture.obligations.map((obligation) => [obligation.id, obligation]))
   const seen = new Set<string>()
   const normalizedObligations: SessionReviewSemanticObligation[] = []
@@ -929,7 +1005,8 @@ export function validateSessionReviewResult(
     }
     const item = entry as Record<string, unknown>
     const id = typeof item.id === 'string' ? bounded(item.id, LIMITS.text) : ''
-    if (id === '' || seen.has(id)) return { ok: false, reason: 'obligation ids must be unique and non-empty' }
+    if (id === '' || seen.has(id))
+      return { ok: false, reason: 'obligation ids must be unique and non-empty' }
     seen.add(id)
     if (!VALID_OBLIGATION_STATUS.has(item.status as SessionReviewSemanticObligation['status'])) {
       return { ok: false, reason: `obligation ${id} has an invalid status` }
@@ -944,9 +1021,7 @@ export function validateSessionReviewResult(
       // A completed captured obligation may still be checked against evidence.
     }
     const descriptionRaw =
-      typeof item.description === 'string'
-        ? item.description
-        : (known?.description ?? '')
+      typeof item.description === 'string' ? item.description : (known?.description ?? '')
     const description = sanitizeSessionReviewText(descriptionRaw, LIMITS.description)
     if (status === 'missing' && description === '') {
       return { ok: false, reason: `missing obligation ${id} requires a description` }
@@ -1007,19 +1082,31 @@ export function validateSessionReviewResult(
   for (const [index, entry] of findingsRaw.entries()) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
     const item = entry as Record<string, unknown>
-    const title = typeof item.title === 'string' ? sanitizeSessionReviewText(item.title, LIMITS.description) : ''
+    const title =
+      typeof item.title === 'string'
+        ? sanitizeSessionReviewText(item.title, LIMITS.description)
+        : ''
     const description =
-      typeof item.description === 'string' ? sanitizeSessionReviewText(item.description, LIMITS.summary) : ''
+      typeof item.description === 'string'
+        ? sanitizeSessionReviewText(item.description, LIMITS.summary)
+        : ''
     if (title === '' && description === '') continue
     const evidence = sanitizeList(item.evidence as readonly unknown[] | undefined, 8)
     findings.push({
-      id: typeof item.id === 'string' && item.id.trim() !== '' ? bounded(item.id, LIMITS.text) : `finding:${stableHash({ title, description, index }).slice(0, 12)}`,
+      id:
+        typeof item.id === 'string' && item.id.trim() !== ''
+          ? bounded(item.id, LIMITS.text)
+          : `finding:${stableHash({ title, description, index }).slice(0, 12)}`,
       severity: normalizeSeverity(item.severity),
       title: title === '' ? description.slice(0, 120) : title,
       description: description === '' ? title : description,
       evidence,
-      ...(typeof item.obligationId === 'string' ? { obligationId: bounded(item.obligationId, LIMITS.text) } : {}),
-      ...(typeof item.owner === 'string' && item.owner.trim() !== '' ? { owner: bounded(redactText(item.owner), LIMITS.text) } : {}),
+      ...(typeof item.obligationId === 'string'
+        ? { obligationId: bounded(item.obligationId, LIMITS.text) }
+        : {}),
+      ...(typeof item.owner === 'string' && item.owner.trim() !== ''
+        ? { owner: bounded(redactText(item.owner), LIMITS.text) }
+        : {}),
       ...(typeof item.suggestedAction === 'string' && item.suggestedAction.trim() !== ''
         ? { suggestedAction: sanitizeSessionReviewText(item.suggestedAction, LIMITS.description) }
         : {}),
@@ -1034,7 +1121,10 @@ export function validateSessionReviewResult(
     const kind = VALID_ACTION_KINDS.has(item.kind as SessionReviewAction['kind'])
       ? (item.kind as SessionReviewAction['kind'])
       : 'no_action'
-    const description = typeof item.description === 'string' ? sanitizeSessionReviewText(item.description, LIMITS.description) : ''
+    const description =
+      typeof item.description === 'string'
+        ? sanitizeSessionReviewText(item.description, LIMITS.description)
+        : ''
     if (description === '') continue
     const delivery =
       kind === 'owner_clarification'
@@ -1045,39 +1135,72 @@ export function validateSessionReviewResult(
             ? 'no_action'
             : 'direct_mechanical'
     actions.push({
-      id: typeof item.id === 'string' && item.id.trim() !== '' ? bounded(item.id, LIMITS.text) : `action:${stableHash({ kind, description, index }).slice(0, 12)}`,
+      id:
+        typeof item.id === 'string' && item.id.trim() !== ''
+          ? bounded(item.id, LIMITS.text)
+          : `action:${stableHash({ kind, description, index }).slice(0, 12)}`,
       kind,
       delivery,
       description,
-      owner: typeof item.owner === 'string' && item.owner.trim() !== '' ? bounded(redactText(item.owner), LIMITS.text) : capture.rootSessionId,
+      owner:
+        typeof item.owner === 'string' && item.owner.trim() !== ''
+          ? bounded(redactText(item.owner), LIMITS.text)
+          : capture.rootSessionId,
       status: 'pending',
       createdAt: now,
-      ...(typeof item.obligationId === 'string' ? { obligationId: bounded(item.obligationId, LIMITS.text) } : {}),
+      ...(typeof item.obligationId === 'string'
+        ? { obligationId: bounded(item.obligationId, LIMITS.text) }
+        : {}),
       ...(typeof item.laneId === 'string' ? { laneId: bounded(item.laneId, LIMITS.text) } : {}),
       ...(typeof item.expectedEffect === 'string' && item.expectedEffect.trim() !== ''
         ? { expectedEffect: sanitizeSessionReviewText(item.expectedEffect, LIMITS.description) }
         : {}),
       ...(typeof item.verificationCriterion === 'string' && item.verificationCriterion.trim() !== ''
-        ? { verificationCriterion: sanitizeSessionReviewText(item.verificationCriterion, LIMITS.description) }
+        ? {
+            verificationCriterion: sanitizeSessionReviewText(
+              item.verificationCriterion,
+              LIMITS.description,
+            ),
+          }
         : {}),
     })
   }
   const bottlenecksRaw = Array.isArray(record.bottlenecks) ? record.bottlenecks : []
-  if (bottlenecksRaw.length > LIMITS.bottlenecks) return { ok: false, reason: 'bottlenecks exceed bound' }
+  if (bottlenecksRaw.length > LIMITS.bottlenecks)
+    return { ok: false, reason: 'bottlenecks exceed bound' }
   const bottlenecks: SessionReviewBottleneck[] = []
   for (const [index, entry] of bottlenecksRaw.entries()) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
     const item = entry as Record<string, unknown>
-    const cause = typeof item.cause === 'string' ? sanitizeSessionReviewText(item.cause, LIMITS.description) : ''
+    const cause =
+      typeof item.cause === 'string'
+        ? sanitizeSessionReviewText(item.cause, LIMITS.description)
+        : ''
     if (cause === '') continue
     const prior = Object.values(stateBottlenecks(record)).find((entry) => entry.cause === cause)
     bottlenecks.push({
-      id: typeof item.id === 'string' && item.id.trim() !== '' ? bounded(item.id, LIMITS.text) : `sb:${stableHash({ root: capture.rootSessionId, cause }).slice(0, 14)}`,
-      signature: stableHash({ root: capture.rootSessionId, cause, subject: item.subject ?? capture.rootSessionId }).slice(0, 16),
+      id:
+        typeof item.id === 'string' && item.id.trim() !== ''
+          ? bounded(item.id, LIMITS.text)
+          : `sb:${stableHash({ root: capture.rootSessionId, cause }).slice(0, 14)}`,
+      signature: stableHash({
+        root: capture.rootSessionId,
+        cause,
+        subject: item.subject ?? capture.rootSessionId,
+      }).slice(0, 16),
       cause,
-      description: typeof item.description === 'string' ? sanitizeSessionReviewText(item.description, LIMITS.summary) : cause,
-      subject: typeof item.subject === 'string' && item.subject.trim() !== '' ? bounded(item.subject, LIMITS.text) : capture.rootSessionId,
-      owner: typeof item.owner === 'string' && item.owner.trim() !== '' ? bounded(redactText(item.owner), LIMITS.text) : capture.rootSessionId,
+      description:
+        typeof item.description === 'string'
+          ? sanitizeSessionReviewText(item.description, LIMITS.summary)
+          : cause,
+      subject:
+        typeof item.subject === 'string' && item.subject.trim() !== ''
+          ? bounded(item.subject, LIMITS.text)
+          : capture.rootSessionId,
+      owner:
+        typeof item.owner === 'string' && item.owner.trim() !== ''
+          ? bounded(redactText(item.owner), LIMITS.text)
+          : capture.rootSessionId,
       firstSeenAt: prior?.firstSeenAt ?? now,
       lastSeenAt: now,
       status: 'open',
@@ -1119,8 +1242,18 @@ export function sessionReviewUsage(
   retries: number,
 ): SessionReviewUsage {
   const entry = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {}
-  const inputTokens = typeof entry.inputTokens === 'number' && Number.isFinite(entry.inputTokens) && entry.inputTokens >= 0 ? Math.floor(entry.inputTokens) : null
-  const outputTokens = typeof entry.outputTokens === 'number' && Number.isFinite(entry.outputTokens) && entry.outputTokens >= 0 ? Math.floor(entry.outputTokens) : null
+  const inputTokens =
+    typeof entry.inputTokens === 'number' &&
+    Number.isFinite(entry.inputTokens) &&
+    entry.inputTokens >= 0
+      ? Math.floor(entry.inputTokens)
+      : null
+  const outputTokens =
+    typeof entry.outputTokens === 'number' &&
+    Number.isFinite(entry.outputTokens) &&
+    entry.outputTokens >= 0
+      ? Math.floor(entry.outputTokens)
+      : null
   const unknown = entry.unknown === true || inputTokens === null || outputTokens === null
   const bucket = { runs: 1, inputTokens, outputTokens, unknown }
   const empty = { runs: 0, inputTokens: 0, outputTokens: 0, unknown: false }
@@ -1134,8 +1267,13 @@ export function appendSessionReviewRecord(
   record: SessionReviewRecord,
 ): SessionReviewRegistryState {
   const history = state.history[record.rootSessionId] ?? []
-  const nextHistory = [...history.filter((id) => id !== record.reviewId), record.reviewId].slice(-LIMITS.history)
-  const reviews: Record<string, SessionReviewRecord> = { ...state.reviews, [record.reviewId]: record }
+  const nextHistory = [...history.filter((id) => id !== record.reviewId), record.reviewId].slice(
+    -LIMITS.history,
+  )
+  const reviews: Record<string, SessionReviewRecord> = {
+    ...state.reviews,
+    [record.reviewId]: record,
+  }
   for (const id of Object.keys(reviews)) {
     if (nextHistory.includes(id) || id === record.reviewId) continue
     if (reviews[id]?.rootSessionId === record.rootSessionId) delete reviews[id]
@@ -1165,10 +1303,13 @@ export function applyValidatedSessionReview(
       return obligation
     })
     for (const missing of value.missingObligations) {
-      if (missing.sessionId !== session.sessionId && missing.sessionId !== capture.rootSessionId) continue
-      if (!obligations.some((entry) => entry.id === missing.id)) obligations = [...obligations, { ...missing, sessionId: session.sessionId }]
+      if (missing.sessionId !== session.sessionId && missing.sessionId !== capture.rootSessionId)
+        continue
+      if (!obligations.some((entry) => entry.id === missing.id))
+        obligations = [...obligations, { ...missing, sessionId: session.sessionId }]
     }
-    if (obligations.length > LIMITS.obligations) obligations = obligations.slice(-LIMITS.obligations)
+    if (obligations.length > LIMITS.obligations)
+      obligations = obligations.slice(-LIMITS.obligations)
     const wasDue = capture.triggerSessionIds.includes(session.sessionId)
     const nextDue = {
       ...session,
@@ -1191,7 +1332,9 @@ export function applyValidatedSessionReview(
   for (const action of value.actions) actions[action.id] = action
   const bottlenecks: Record<string, SessionReviewBottleneck> = { ...next.bottlenecks }
   for (const bottleneck of value.bottlenecks) {
-    const prior = Object.values(next.bottlenecks).find((entry) => entry.signature === bottleneck.signature)
+    const prior = Object.values(next.bottlenecks).find(
+      (entry) => entry.signature === bottleneck.signature,
+    )
     bottlenecks[bottleneck.id] = {
       ...bottleneck,
       ...(prior === undefined ? {} : { firstSeenAt: prior.firstSeenAt, lastSeenAt: now }),
@@ -1221,7 +1364,11 @@ export function replaceRedFlags(
   const activeIds = new Set(flags.map((flag) => flag.id))
   for (const [id, prior] of Object.entries(existing)) {
     if (!activeIds.has(id) && prior.active) {
-      redFlags[id] = { ...prior, active: false, lastSeenAt: Math.max(prior.lastSeenAt, prior.firstSeenAt) }
+      redFlags[id] = {
+        ...prior,
+        active: false,
+        lastSeenAt: Math.max(prior.lastSeenAt, prior.firstSeenAt),
+      }
     } else if (!activeIds.has(id)) {
       redFlags[id] = prior
     }
@@ -1234,13 +1381,21 @@ export function replaceRedFlags(
   const boundedFlags =
     keys.length <= LIMITS.redFlags
       ? redFlags
-      : Object.fromEntries(keys.slice(-LIMITS.redFlags).map((key) => [key, redFlags[key] as SessionReviewRedFlag]))
+      : Object.fromEntries(
+          keys.slice(-LIMITS.redFlags).map((key) => [key, redFlags[key] as SessionReviewRedFlag]),
+        )
   const sessions: Record<string, SessionReviewObservedSession> = {}
   for (const [id, session] of Object.entries(state.sessions)) {
     sessions[id] = {
       ...session,
       redFlagIds: Object.values(boundedFlags)
-        .filter((flag) => flag.active && (flag.subject === session.sessionId || flag.subject === session.rootSessionId || session.redFlagIds.includes(flag.id)))
+        .filter(
+          (flag) =>
+            flag.active &&
+            (flag.subject === session.sessionId ||
+              flag.subject === session.rootSessionId ||
+              session.redFlagIds.includes(flag.id)),
+        )
         .map((flag) => flag.id)
         .slice(-LIMITS.redFlags),
     }
