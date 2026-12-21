@@ -917,6 +917,49 @@ describe('presence-aware project usage source', () => {
     )
   })
 
+  it('computes cohort component coverage over start-time eligible messages separately from window coverage', async () => {
+    const base = INSTANT - 4 * HOUR
+    const eligible = [0, 1, 2].map((index) => {
+      const at = base + index * 1000
+      return session(`cohort-complete-${String(index)}`, [
+        human(at),
+        ...step(1, at),
+        richMessage(at + 10_000, 1000),
+        closer('completed', at + 20_000),
+      ])
+    })
+    const crossing = session('crossing-incomplete', [
+      human(CURRENT.from - 4000),
+      ...step(1, CURRENT.from - 4000, 2 * MINUTE),
+      richEvent(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          usage: { inputTokens: 4000, cacheReadTokens: 0, outputTokens: 0 },
+          message: {
+            role: 'assistant',
+            source: { provider: 'synthetic-provider', model: 'model-a' },
+          },
+        },
+        CURRENT.from + 2000,
+      ),
+      closer('completed', CURRENT.from + 30_000),
+    ])
+    const result = await collectProjectUsageEvidence({
+      query: new FixtureQuery([...eligible, crossing]),
+      root: PROJECT,
+      from: CURRENT.from,
+      to: CURRENT.to,
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.evidence.coverage.componentCoverage).toBeCloseTo(0.75)
+    expect(result.evidence.cohort?.componentCoverage).toBe(1)
+    expect(result.evidence.usage.attributed.inputTokens).toBe(7000)
+    expect(result.evidence.cohort?.usage.inputTokens).toBe(3000)
+  })
+
   it('refuses unrelated or unresolved roots without event reads, narrows with exclusions, and isolates research from workload', async () => {
     const research = richSession('research', INSTANT - 6 * HOUR)
     const researchChild = session(

@@ -103,6 +103,7 @@ export interface ProjectUsageEvidenceShape {
     readonly cohort?: {
         readonly usage: UsageTotalShape;
         readonly routes: readonly RouteUsageShape[];
+        readonly componentCoverage?: number;
         readonly attempts: {
             readonly attributed: UsageTotalShape;
             readonly unresolved: UsageTotalShape;
@@ -150,6 +151,8 @@ export interface ComparisonShape {
     readonly matched: boolean;
     readonly weekRelaxed?: boolean;
     readonly insufficient?: boolean;
+    /** Eligible episodes where the signal fired in this observation window. */
+    readonly fired?: number;
     readonly deltas?: {
         readonly verifiedShare?: number;
         readonly tokensP50?: number;

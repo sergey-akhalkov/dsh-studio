@@ -224,10 +224,14 @@ measured cohort, a route-qualified population covers only its measured `${provid
 and an `attempts` population covers only attributed independent attempts. Route-qualified charges
 cover the whole cohort only when every measured route and attributed attempt population is covered in
 one compatible currency. An unmatched population or any uncovered measured population is incomplete
-billing coverage and is never treated as whole-cohort coverage. It does not fall back to an estimate
-or resource basis while supported billed entries exist; incompatible currencies, incomplete billing
-coverage, or mixed populations leave the monetary effectiveness value unknown and resource metrics
-separately visible.
+billing coverage and is never treated as whole-cohort coverage. Charge coverage is checked in both directions
+against the measured cohort: every measured route and attributed attempt population must be covered,
+and every confirmed charge population must match a measured group. An extra charge for a route outside
+the measured cohort makes billing coverage incomplete even when other charges cover every measured
+route, so its amount cannot enter whole-cohort monetary effectiveness. It does not fall back to an
+estimate or resource basis while supported billed entries exist; incompatible currencies, incomplete
+billing coverage, or mixed populations leave the monetary effectiveness value unknown and resource
+metrics separately visible.
 
 Every candidate and comparison records its mode, unit, coverage, applicable population, and
 limitations. Preserve separate rankings where currencies, billing arrangements, or resource units
@@ -412,7 +416,11 @@ distribution, and percentiles over that complete eligible cohort before limiting
 detail. The episode detail cap reports its omitted count without truncating cohort measurements.
 Event-time window spend still includes in-window work from episodes that started before the window;
 that crossing work stays outside the eligible-cohort efficiency aggregates and is reported separately
-by count and spend instead of invalidating an otherwise complete eligible cohort.
+by count and spend instead of invalidating an otherwise complete eligible cohort. Component coverage
+for the effectiveness basis uses the same start-time eligible cohort as the numerator and denominator:
+complete component messages over eligible assistant messages. Incomplete components in crossing work
+stay visible in event-time window coverage and its diagnostic without lowering the eligible cohort's
+component coverage or invalidating its otherwise complete resource metric.
 
 Keep work in progress, unlinked consumption, and work outside the selected cohort visible separately.
 Report their effect on coverage and comparability. Do not divide the entire workspace's daily
@@ -478,7 +486,11 @@ historical occurrence counts into the current day. Requested-window observations
 exposure and evidence samples, while `currentExposure` is confirmed only from the current-window
 `[T-24h, T)` observation for every selector. When the current window has no manifestation, a
 historical candidate or measurement gap has zero confirmed current exposure and remains private. An
-unavailable current-window observation fails closed with zero confirmed current exposure.
+unavailable current-window observation fails closed with zero confirmed current exposure. Confirmed
+current exposure counts the actual eligible firings observed in the current window, not the matched
+current sample size. A single current firing confirms one occurrence even when no current control pair
+exists; comparative statistics, matched sample counts, and sufficiency requirements continue to come
+from the requested-window matched cohorts.
 
 The recent and historical windows overlap. Do not use their overlapping observations as independent
 comparison samples.
@@ -512,7 +524,10 @@ For the affected executions in the current window, calculate:
 `DailySaving = Sum(ObservedCost - AttainableBaselineCost)`
 
 For resource comparisons, retain the native unit throughout the calculation. Preserve a measured
-increase as a negative saving.
+increase as a negative saving. For an association-derived comparative candidate, aggregate the matched
+per-episode cost difference over confirmed current-window affected executions with the same
+`dailySaving` calculation. Keep the per-episode median difference as the comparative statistic; when
+current exposure is unconfirmed, daily saving stays unknown.
 
 Evaluate each candidate against the same observed state. Group symptoms that share a demonstrated
 mechanism. Never sum overlapping candidate estimates into a promised total.

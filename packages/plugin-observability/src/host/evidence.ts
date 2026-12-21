@@ -799,10 +799,14 @@ export async function collectProjectUsageEvidence(
   const cohortRoutes = [...new Set(cohortAssistant.map(routeKey))]
     .sort()
     .map((key) => usageOfRoute(cohortAssistant, key))
+  const cohortComplete = cohortAssistant.filter(
+    (record) => record.usageObservation !== undefined && isCompleteUsage(record.usageObservation),
+  ).length
   const cohortUsage = {
     usage: sumRecorded(cohortRecords),
     routes: cohortRoutes,
     attempts: summarizeAttempts(cohortRecords).summary,
+    componentCoverage: cohortAssistant.length === 0 ? 0 : cohortComplete / cohortAssistant.length,
   }
   const configured = options.rows ?? []
   const configuredRows = configured.map(testableRow)

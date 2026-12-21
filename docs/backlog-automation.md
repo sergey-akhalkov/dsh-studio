@@ -240,18 +240,27 @@ spend, and cost per verified result cover the full eligible start-time cohort ev
 episode detail list is capped at 200, and the response reports the omitted count. Event-time window
 spend stays separate from start-time cohort efficiency: boundary-start episodes remain in window
 spend totals and are reported outside the eligible cohort without invalidating an otherwise complete
-cohort. When comparable confirmed billed charges cover the measured cohort, cost per verified result
-uses those charges: an unqualified `default` charge covers the whole cohort, while route- and
-attempts-qualified charges must cover every measured population in one compatible currency. Native
-resource metrics stay separate; route-partial or unmatched charge populations leave monetary
+cohort. Cohort resource completeness uses component coverage of the same start-time eligible messages
+as its numerator and denominator, while incomplete crossing work remains a separate window diagnostic.
+When comparable confirmed billed charges cover the measured cohort, cost per verified result uses
+those charges: an unqualified `default` charge covers the whole cohort, while route- and
+attempts-qualified charges must cover every measured population in one compatible currency. Charge
+populations and measured groups must match in both directions, so an extra unmatched charge
+invalidates whole-cohort monetary effectiveness even when other charges cover every measured route.
+Native resource metrics stay separate; route-partial or unmatched charge populations leave monetary
 effectiveness unknown, as do incompatible confirmed charges.
 
 Ranking uses current daily exposure, attainable baselines in controlled, comparable, historical,
 then demonstrably attainable budget precedence, and conservative daily saving inside comparable
 populations. Requested-window observations supply observed exposure and evidence samples, while
-confirmed current-day exposure comes only from the current `[T-24h, T)` window for every selector;
-historical-only candidates and measurement gaps have zero confirmed current exposure, stay private,
-and cannot enter daily ranking or selection. Measurement gaps rank by confirmed current exposure. Initial policy remains 3 independent direct observations, 10 per side for
+confirmed current-day exposure comes only from the current `[T-24h, T)` window for every selector and
+counts actual eligible firings rather than the matched sample size; a single current firing can
+confirm exposure without a current control pair, while comparative sufficiency and matched counts
+stay with the requested window. Historical-only candidates and measurement gaps have zero confirmed
+current exposure, stay private, and cannot enter daily ranking or selection. Comparative daily saving
+sums per-episode differences over confirmed current-window affected executions, keeping the median
+difference as the comparative metric and leaving daily saving unknown without confirmed current
+exposure. Measurement gaps rank by confirmed current exposure. Initial policy remains 3 independent direct observations, 10 per side for
 comparative claims, 20 per side for statistical claims, 80% coverage, 25% maximum relative
 uncertainty, seven- to thirty-day horizons, 30 minutes, one experiment, three repetitions, and
 five minutes. Material guardrails cover verified and overall completion, failures/cuts, p50/p90

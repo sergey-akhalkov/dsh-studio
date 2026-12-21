@@ -43,7 +43,9 @@ owns shared Host registration, package delivery, and generated output.
       from start-time eligible-cohort outcomes, denominators, distributions, and cohort spend; keep
       boundary-start episodes out of cohort efficiency while retaining their in-window consumption.
       Compute these cohort aggregates before the 200-episode detail cap and report omissions without
-      truncating them.
+      truncating them. Compute cohort component coverage over the same start-time eligible assistant
+      messages as the cohort numerator and denominator, keeping incomplete crossing work visible as
+      a separate event-time window diagnostic.
 - [x] 1.6 Add project and research population tests in `packages/plugin-observability/test/reader.test.ts`.
       Verify that an unrelated or unresolved root cannot broaden collection, additional exclusions only
       narrow the population, investigation descendants remain outside ordinary workload evidence, and
@@ -111,19 +113,24 @@ owns shared Host registration, package delivery, and generated output.
       mixed-currency or mixed-mode comparisons. Establish confirmed-charge coverage relative to the
       measured cohort: an unqualified whole-cohort population, route- and attempts-qualified
       populations, and exclusion of unmatched populations; partial or unmatched coverage leaves
-      monetary effectiveness unknown while resource metrics remain separate. Compute the
-      effectiveness numerator from the eligible start-time cohort's in-window spend. Verify the
-      bounded 200-episode detail cap does not truncate cohort outcomes, verified results, or cost per
-      verified result.
+      monetary effectiveness unknown while resource metrics remain separate. Require confirmed charge
+      populations and measured routes or attributed attempts to match in both directions, so an extra
+      unmatched charge invalidates whole-cohort monetary efficiency even when the measured routes are
+      otherwise fully covered. Compute the effectiveness numerator from the eligible start-time
+      cohort's in-window spend and threshold resource completeness by cohort component coverage over
+      the same start-time eligible messages. Verify the bounded 200-episode detail cap does not
+      truncate cohort outcomes, verified results, or cost per verified result.
 - [x] 2.10 Complete the bounded evidence response in `tokenomics-evidence.ts`. Test every response
       field, source provenance, component and attempt coverage, per-route aggregation, absent
       percentiles, omitted counts, required-source failure, and optional-source degradation.
       Carry the bounded matched scorecard comparisons into guardrail checks and comparative
       candidates, and name unavailable optional workflow and billing sources in `missing`. Carry
       requested-window observed exposure and evidence samples separately from confirmed current-day
-      exposure for every selector, failing closed when current-window observations are unavailable.
-      Verify the response contains no transcripts, raw events, tool arguments, private tariff table,
-      credentials, or private machine paths.
+      exposure for every selector, using actual current-window eligible firing counts rather than the
+      matched current sample size, failing closed when current-window observations are unavailable.
+      Keep comparative sample sufficiency and matched historical counts separate from that confirmed
+      firing count. Verify the response contains no transcripts, raw events, tool arguments, private
+      tariff table, credentials, or private machine paths.
 - [x] 2.11 Implement separate research consumption accounting through the authorized evidence source.
       Test investigation descendants, isolated experiment activity, incomplete research coverage, and
       incompatible operating-cost units. Simulate a late run with activity after `T` and verify the
@@ -152,7 +159,11 @@ owns shared Host registration, package delivery, and generated output.
 - [x] 3.4 Implement deterministic ordering by conservative daily saving, evidence quality,
       persistence, and stable identity. Test input permutations, ties, different currencies, quota
       and monetary candidates, unknown factors, and excluded material contenders. Verify separate
-      comparable populations retain their rankings and an unsupported global winner is withheld.
+      comparable populations retain their rankings and an unsupported global winner is withheld. For
+      association-derived comparative candidates, sum per-episode cost differences over confirmed
+      current-window affected executions through `DailySaving`, keep the median per-episode
+      difference as the comparative metric, and leave daily saving unknown when current exposure is
+      unconfirmed; test equal unit cost with different current frequency.
 - [x] 3.5 Connect the committed scorecard and hypothesis evidence to the guardrail checks in
       `tokenomics-ranking.ts`. Test matched and relaxed weeks, workload differences, comparable
       routing interventions, lower expenditure with higher cost per verified result, increased
@@ -168,7 +179,9 @@ owns shared Host registration, package delivery, and generated output.
       independently supported exposure ordering by confirmed current exposure. Assert measurement
       findings preserve unknown savings. Verify historical-only gaps and comparative candidates with
       zero current exposure across all four selectors stay private, keep requested-window exposure as
-      supporting history, and cannot enter daily selection or ranking.
+      supporting history, and cannot enter daily selection or ranking. Verify a single confirmed
+      current firing without a current control pair qualifies for daily ranking from actual current
+      frequency while comparative samples remain matched historical counts.
 - [x] 3.7 Add a synthetic child-attribution investigation to `tokenomics-ranking.test.ts` representing
       the observed class of 53 unlinked children, 49 with recorded usage and 252,148,939 recorded
       tokens. Verify that an existing supported relationship avoids unnecessary instrumentation,
@@ -289,7 +302,11 @@ owns shared Host registration, package delivery, and generated output.
       confirmed charge and unmatched charge populations leaving monetary effectiveness unknown while
       native resources stay visible, a boundary-start episode spending inside the window alongside
       more than 200 eligible episodes, and historical-only exposure and matched occurrences returning
-      zero confirmed current exposure for current, previous, recent, and historical selectors.
+      zero confirmed current exposure for current, previous, recent, and historical selectors. Add
+      regressions for fully covered route charges plus an extra unmatched foreign charge, recent and
+      historical cohorts with an incomplete boundary-start episode, a single today firing with no
+      today control, and equal unit cost with different current frequency ranking by summed daily
+      saving.
 - [x] 5.7 Extend the isolated acceptance to cover both finding types, quality and speed regressions,
       quiet completion, canonical recurrence, concurrent delivery, interrupted publication, a lost
       GitHub response, failed read-back, commercial disclosure rejection, fresh-session replay, and
@@ -349,6 +366,18 @@ owns shared Host registration, package delivery, and generated output.
 - Requested-window exposure and samples stay separate from confirmed current-day exposure; every
   selector confirms current exposure from the current `[T-24h, T)` observation, and historical-only
   candidates or gaps remain private and unranked.
+- Charge populations and measured cohort groups must match in both directions: an extra unmatched
+  charge leaves billing coverage incomplete and monetary effectiveness unknown even when measured
+  routes are otherwise fully covered, while resource metrics stay visible.
+- Cohort effectiveness resource completeness uses component coverage of the same start-time eligible
+  cohort as its numerator and denominator; incomplete component usage in crossing work stays a
+  separate event-time window diagnostic without invalidating the eligible cohort.
+- Confirmed current exposure counts actual current-window eligible firings rather than matched
+  current sample size, so one current firing without a current control pair still qualifies from
+  historical matched cohorts while comparative sufficiency stays historical.
+- Comparative candidates compute daily saving by summing per-episode cost differences over confirmed
+  current-window affected executions with `DailySaving`; the median difference stays the comparative
+  metric, and daily saving is unknown without confirmed current exposure.
 
 ## Workflow follow-up
 
