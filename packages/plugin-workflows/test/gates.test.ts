@@ -1632,6 +1632,9 @@ describe('authorization write guard', () => {
     expect(
       patch('*** Update File: src/a.ts', ' *** Update File: .dsh/workflows/approved.json'),
     ).toMatchObject({ kind: 'deny' })
+    expect(
+      patch('*** Update File: src/a.ts', '\u0085*** Update File: .dsh/workflows/approved.json'),
+    ).toMatchObject({ kind: 'deny' })
     expect(patch('*** Update File: src/a.ts', '*** Move to: ../outside.ts')).toMatchObject({
       kind: 'deny',
     })

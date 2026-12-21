@@ -4843,6 +4843,7 @@ export function apply(ctx, config = {}, observers) {
         const stopped = () => cancelled?.() === true;
         const eventRequestedAt = requestedAt ?? journal.time();
         const explicitTargets = new Map();
+        const pendingWholeScopeDue = [];
         const health = healthFor(workspace);
         activeSession.set(workspace, input.session);
         const entrySessionGeneration = sessionGeneration(input.session);
@@ -5676,22 +5677,7 @@ export function apply(ctx, config = {}, observers) {
                                 definition.settings.gate === 'review' &&
                                 dueStep !== undefined &&
                                 dueStep.review?.scope !== 'task') {
-                                // The gate's phase-specific reviewed-inputs digest is the whole-
-                                // scope obligation identity a settlement must match to cover it.
-                                const scopeDigest = await currentWholeScopeDigest(workspace, dueStep, contextName, reviewTimeoutMs()).catch(() => undefined);
-                                const conflictAt = dueStep.review?.phase === 'integration'
-                                    ? await currentConflictAt(workspace, contextName).catch(() => undefined)
-                                    : undefined;
-                                recordDueReview(workspace, {
-                                    session: input.session,
-                                    change: contextName,
-                                    definition: definition.id,
-                                    unit: dueStep.review?.phase === 'integration' ? 'integration' : 'spec',
-                                    title: definition.name,
-                                    ...(scopeDigest === undefined ? {} : { digest: scopeDigest }),
-                                    ...(conflictAt === undefined ? {} : { conflictAt }),
-                                    command: reviewStartCommand(contextName, definition.id),
-                                });
+                                pendingWholeScopeDue.push({ definition, dueStep, contextName });
                             }
                             if ((started.kind === 'skipped' || started.kind === 'deferred') &&
                                 contextName !== undefined) {
@@ -5752,6 +5738,27 @@ export function apply(ctx, config = {}, observers) {
                             ...(row.runId === undefined ? {} : { runId: row.runId }),
                         });
                     }
+                }
+            }
+            if (pendingWholeScopeDue.length > 0) {
+                // Whole-scope digests can walk Git trees; compute and record these due
+                // rows only after the trigger decision has released admission.
+                await releaseForPreparation();
+                for (const pending of pendingWholeScopeDue) {
+                    const scopeDigest = await currentWholeScopeDigest(workspace, pending.dueStep, pending.contextName, reviewTimeoutMs()).catch(() => undefined);
+                    const conflictAt = pending.dueStep.review?.phase === 'integration'
+                        ? await currentConflictAt(workspace, pending.contextName).catch(() => undefined)
+                        : undefined;
+                    recordDueReview(workspace, {
+                        session: input.session,
+                        change: pending.contextName,
+                        definition: pending.definition.id,
+                        unit: pending.dueStep.review?.phase === 'integration' ? 'integration' : 'spec',
+                        title: pending.definition.name,
+                        ...(scopeDigest === undefined ? {} : { digest: scopeDigest }),
+                        ...(conflictAt === undefined ? {} : { conflictAt }),
+                        command: reviewStartCommand(pending.contextName, pending.definition.id),
+                    });
                 }
             }
             const evaluations = [...records, ...definitionRows];
