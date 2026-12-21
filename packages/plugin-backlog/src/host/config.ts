@@ -515,9 +515,19 @@ export function parseBacklogConfig(text: string | undefined, root: string): Back
       // new job; keep its new-job defaults (enabled=true) when its kind differs.
       jobs.push(newJob(base.id, override))
     } else {
-      // Standard ids keep the old field-merge behavior, including the base
-      // enabled flag and rrule when a file entry changes only part of the job.
-      jobs.push(validateJob({ ...base, ...override }))
+      // Standard ids keep field-merge behavior, except a kind change to release
+      // needs explicit enabled: true instead of inheriting the old enabled flag.
+      jobs.push(
+        validateJob({
+          ...base,
+          ...(base.kind !== 'release' &&
+          override?.kind === 'release' &&
+          override.enabled === undefined
+            ? { enabled: false }
+            : {}),
+          ...override,
+        }),
+      )
     }
   }
   for (const [id, override] of overrides) {

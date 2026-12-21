@@ -262,6 +262,7 @@ describe('isolated release pipeline end to end', () => {
       gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
+      jobId: 'release',
       runId: 'run-e2e',
       now: NOW,
     })
@@ -325,6 +326,7 @@ describe('isolated release pipeline end to end', () => {
       gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
+      jobId: 'release',
       runId: 'run-e2e',
       now: NOW,
     })
@@ -354,6 +356,7 @@ describe('isolated release pipeline end to end', () => {
       gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
+      jobId: 'release',
       runId: 'run-e2e',
       now: NOW,
     })
@@ -368,6 +371,7 @@ describe('isolated release pipeline end to end', () => {
       gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
+      jobId: 'release',
       runId: 'run-e2e',
       now: NOW + 30_000,
     })
@@ -464,6 +468,7 @@ describe('isolated release pipeline end to end', () => {
       gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: parseBacklogConfig(undefined, fixture.automation),
+      jobId: 'release',
       runId: 'run-e2e',
       now: NOW,
     })
@@ -477,6 +482,7 @@ describe('isolated release pipeline end to end', () => {
       gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
+      jobId: 'release',
       runId: 'run-e2e',
       now: NOW,
     })

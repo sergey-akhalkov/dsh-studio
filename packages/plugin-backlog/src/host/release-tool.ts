@@ -288,7 +288,8 @@ export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
       }
       if (action === 'publish') {
         const binding = await requireTaskBinding(root)
-        if (enabledReleaseJob(config, binding, exec, root) === undefined) {
+        const authorized = enabledReleaseJob(config, binding, exec, root)
+        if (authorized === undefined) {
           return {
             ok: false,
             reason:
@@ -305,6 +306,7 @@ export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
           token,
           config,
           readConfig,
+          jobId: authorized.id,
           runId,
           now: now(),
           ...(signal === undefined ? {} : { signal }),

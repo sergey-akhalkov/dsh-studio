@@ -56,6 +56,24 @@ function configAt(root: string, enabled: boolean) {
   )
 }
 
+function releasePairConfig(root: string, disabled?: 'release' | 'extra-release') {
+  return parseBacklogConfig(
+    JSON.stringify({
+      jobs: [
+        { id: 'release', enabled: disabled !== 'release' },
+        {
+          id: 'extra-release',
+          kind: 'release',
+          skill: 'backlog-release',
+          enabled: disabled !== 'extra-release',
+          rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY',
+        },
+      ],
+    }),
+    root,
+  )
+}
+
 async function preparedRoot(root: string): Promise<void> {
   await updateReleaseState(root, () =>
     initialReleaseState({
@@ -168,9 +186,11 @@ function missingReleaseGh(): CommandRunner {
 }
 
 function publishPreparedRelease(
-  input: Parameters<typeof publishPreparedReleaseWithDeps>[0],
+  input: Omit<Parameters<typeof publishPreparedReleaseWithDeps>[0], 'jobId'> & {
+    readonly jobId?: string
+  },
 ): ReturnType<typeof publishPreparedReleaseWithDeps> {
-  return publishPreparedReleaseWithDeps({ gh: missingReleaseGh(), ...input })
+  return publishPreparedReleaseWithDeps({ gh: missingReleaseGh(), jobId: 'release', ...input })
 }
 
 describe('guarded release publication', () => {
@@ -339,6 +359,54 @@ describe('guarded release publication', () => {
     expect(result.reason).toContain('disabled immediately before push')
     expect(pushCalls(gitCalls)).toEqual([])
     expect((await readReleaseState(root))?.phase).toBe('prepared')
+  })
+
+  it('rechecks the authorized caller task when another release task stays enabled', async () => {
+    for (const caller of ['release', 'extra-release'] as const) {
+      const root = await tempRoot()
+      await preparedRoot(root)
+      const both = releasePairConfig(root)
+      const callerDisabled = releasePairConfig(root, caller)
+      let reads = 0
+      const readConfig = () => {
+        reads += 1
+        return reads < 4 ? both : callerDisabled
+      }
+      const { git, calls } = gitStub({ push: ok() })
+      const result = await publishPreparedRelease({
+        root,
+        git,
+        token: 'app-token',
+        readConfig,
+        jobId: caller,
+        runId: 'run-1',
+        now: NOW,
+      })
+      expect(result.ok).toBe(false)
+      expect(result.reason).toContain('disabled immediately before push')
+      expect(pushCalls(calls)).toEqual([])
+      expect((await readReleaseState(root))?.phase).toBe('prepared')
+    }
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const both = releasePairConfig(root)
+    const otherDisabled = releasePairConfig(root, 'extra-release')
+    let reads = 0
+    const readConfig = () => {
+      reads += 1
+      return reads < 4 ? both : otherDisabled
+    }
+    const { git, calls } = gitStub({ push: ok() })
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      token: 'app-token',
+      readConfig,
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending' })
+    expect(pushCalls(calls)).toHaveLength(1)
   })
 
   it('keeps push_pending and refuses a blind retry after a lost response, then reconciles acceptance', async () => {

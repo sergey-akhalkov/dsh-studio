@@ -257,6 +257,44 @@ describe('backlog registry', () => {
     expect(resolved.jobs.some((job) => job.kind === 'release' && job.enabled)).toBe(false)
   })
 
+  it('requires explicit enabled true when a standard task changes kind to release', () => {
+    const rrule = 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY'
+    const implicit = config(
+      JSON.stringify({
+        jobs: [
+          { id: 'release', enabled: false },
+          { id: 'proposal', kind: 'release', skill: 'backlog-release', rrule },
+        ],
+      }),
+    )
+    expect(implicit.jobs.find((job) => job.id === 'proposal')).toEqual({
+      id: 'proposal',
+      kind: 'release',
+      skill: 'backlog-release',
+      enabled: false,
+      rrule,
+      cap: 1,
+    })
+    expect(implicit.jobs.some((job) => job.kind === 'release' && job.enabled)).toBe(false)
+    const explicit = config(
+      JSON.stringify({
+        jobs: [
+          { id: 'release', enabled: false },
+          { id: 'proposal', kind: 'release', skill: 'backlog-release', rrule, enabled: true },
+        ],
+      }),
+    )
+    expect(explicit.jobs.find((job) => job.id === 'proposal')?.enabled).toBe(true)
+    const merged = config(JSON.stringify({ jobs: [{ id: 'proposal', kind: 'release' }] }))
+    expect(merged.jobs.find((job) => job.id === 'proposal')).toMatchObject({
+      kind: 'release',
+      skill: 'backlog-proposal',
+      enabled: false,
+      rrule: 'DTSTART:20260101T033000Z\nRRULE:FREQ=DAILY',
+      cap: 1,
+    })
+  })
+
   it('ships the performance-tuning discovery job disabled with its daily 03:00 UTC rule', () => {
     const resolved = config(undefined)
     expect(resolved.jobs.filter((job) => job.id === 'performance-tuning')).toEqual([

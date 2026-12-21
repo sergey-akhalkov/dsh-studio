@@ -239,7 +239,8 @@ export function buildReleaseTool(deps) {
             }
             if (action === 'publish') {
                 const binding = await requireTaskBinding(root);
-                if (enabledReleaseJob(config, binding, exec, root) === undefined) {
+                const authorized = enabledReleaseJob(config, binding, exec, root);
+                if (authorized === undefined) {
                     return {
                         ok: false,
                         reason: 'the release job is disabled in .dsh/backlog.json; no release commit was published',
@@ -256,6 +257,7 @@ export function buildReleaseTool(deps) {
                     token,
                     config,
                     readConfig,
+                    jobId: authorized.id,
                     runId,
                     now: now(),
                     ...(signal === undefined ? {} : { signal }),

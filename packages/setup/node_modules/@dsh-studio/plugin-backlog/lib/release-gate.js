@@ -158,8 +158,8 @@ async function repositoryFromGh(input) {
     }
     return undefined;
 }
-export function releaseJobEnabled(config) {
-    return config.jobs.some((job) => job.kind === 'release' && job.enabled);
+export function releaseJobEnabled(config, jobId) {
+    return config.jobs.some((job) => job.kind === 'release' && job.enabled && (jobId === undefined || job.id === jobId));
 }
 function activePhase(phase) {
     return (phase === 'planned' ||

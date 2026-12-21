@@ -263,8 +263,10 @@ async function repositoryFromGh(input: {
   return undefined
 }
 
-export function releaseJobEnabled(config: BacklogConfig): boolean {
-  return config.jobs.some((job) => job.kind === 'release' && job.enabled)
+export function releaseJobEnabled(config: BacklogConfig, jobId?: string): boolean {
+  return config.jobs.some(
+    (job) => job.kind === 'release' && job.enabled && (jobId === undefined || job.id === jobId),
+  )
 }
 
 function activePhase(phase: ReleasePhase): boolean {
