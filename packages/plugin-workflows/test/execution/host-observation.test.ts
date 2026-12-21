@@ -382,7 +382,13 @@ describe('session execution review Host observation', () => {
       async () => ({ kind: 'continue' }),
     )
     const service = executionOf(host)
-    const state = await service.snapshotState(workspace)
+    const state = await waitForState(service, workspace, (current) => {
+      const session = current.sessionReviews?.sessions['session-1']
+      return (
+        session?.ownerRequest?.includes('Implement release notes and tests') === true &&
+        (session.obligations?.length ?? 0) >= 2
+      )
+    })
     const session = state.sessionReviews?.sessions['session-1']
     expect(session?.role).toBe('root')
     expect(session?.ownerRequest).toContain('Implement release notes and tests')
@@ -436,7 +442,9 @@ describe('session execution review Host observation', () => {
     let state = await waitForState(
       service,
       workspace,
-      (current) => current.sessionReviews?.sessions['child-auto'] !== undefined,
+      (current) =>
+        current.sessionReviews?.sessions['child-auto'] !== undefined &&
+        current.sessionReviews?.sessions['child-manual'] !== undefined,
     )
     for (const childId of ['child-manual', 'child-auto']) {
       expect(state.sessionReviews?.sessions[childId]).toMatchObject({
