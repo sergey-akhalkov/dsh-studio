@@ -535,7 +535,7 @@ Backlog automation SHALL use the same integration readiness, conflict obligation
 #### Scenario: Archived head change restores the active change
 
 - **WHEN** a clean base update or local implementation commit moves an archived head
-- **THEN** `branchHead` is not recorded, the revision is never classified as a clean successor, and the next decision restores the active change
+- **THEN** `branchHead` is not recorded, the revision is never classified as a clean successor, and the next decision restores the active change with `unarchive` even when a completed local resolution is unpublished, preserving the review obligation until the restored branch is published
 
 #### Scenario: Conflict precedes checks and remarks
 
@@ -544,8 +544,13 @@ Backlog automation SHALL use the same integration readiness, conflict obligation
 
 #### Scenario: Completed local resolution schedules publication
 
-- **WHEN** the recorded conflict obligation has a confirmed completed local resolution that is not published yet
+- **WHEN** an active change's recorded conflict obligation has a confirmed completed local resolution that is not published yet
 - **THEN** the scheduler returns `update`, the ordinary push publishes it without force, and a fresh integration review is still required
+
+#### Scenario: Completed local resolution of archived change restores first
+
+- **WHEN** an archived change's recorded conflict obligation has a confirmed completed local resolution that is not published yet
+- **THEN** the scheduler returns `unarchive` before any `update`, preserves the fresh review obligation, and the ordinary update publishes the restored branch without force
 
 #### Scenario: Restoration preserves an independent sibling scenario
 

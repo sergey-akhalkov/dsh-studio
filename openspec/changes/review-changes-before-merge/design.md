@@ -419,9 +419,11 @@ the active change for fresh reviews and approval.
 
 Conflict handling precedes waiting for checks on a stale presentation and precedes remark
 processing. An unresolved conflict escalates once without consuming an outstanding remark; the
-remark stays for the subsequent update. When local resolution is confirmed complete and still
-unpublished, the scheduler returns `update` so the ordinary push publishes it and a fresh
-integration PASS remains required.
+remark stays for the subsequent update. For an active change, when local resolution is confirmed
+complete and still unpublished, the scheduler returns `update` so the ordinary push publishes it
+and a fresh integration PASS remains required. For an archived change, `unarchive` takes priority:
+the next decision restores the active change while preserving the review obligation, and a later
+ordinary update publishes the restored branch without force-pushing.
 
 Archive restoration verifies the exact reverse of the H1–H2 spec transition relative to the
 pre-restore state rather than replaying the original delta block. Independent edits to another
