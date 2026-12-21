@@ -2698,6 +2698,64 @@ describe('owned task-review definition', () => {
     await rm(workspace, { recursive: true, force: true })
   })
 
+  it('withholds portable approvals during pending exceptional-publication rollback', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'workflows-retire-'))
+    const changeDir = join(workspace, 'openspec/changes/auth')
+    await mkdir(join(changeDir, 'reviews'), { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Foreign\n', 'utf8')
+    const id = (await import('../src/host/tasks.ts')).taskIdOf('Foreign')
+    await writeFile(
+      join(changeDir, 'reviews', `${id}.json`),
+      JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId: id,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time: '2026-11-08T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    const journalDir = join(workspace, '.dsh/workflows')
+    await mkdir(journalDir, { recursive: true })
+    const journal = join(journalDir, 'pending-publications.json')
+    const context = { workspace, values: { name: 'auth' } }
+    const evidence = { kind: 'check' as const, source: 'task-review-coverage' as const }
+    expect(taskReviewCoverage(workspace, 'auth').ok).toBe(true)
+    expect(taskReviewCompletion(workspace, 'auth')?.ok).toBe(true)
+    expect((await verifyEvidence(evidence, context)).ok).toBe(true)
+    await writeFile(
+      journal,
+      JSON.stringify({
+        v: 1,
+        publications: [
+          {
+            change: 'auth',
+            runId: 'run-1',
+            paths: [{ path: `openspec/changes/auth/reviews/${id}.json` }],
+          },
+        ],
+      }),
+      'utf8',
+    )
+    const pendingCoverage = taskReviewCoverage(workspace, 'auth')
+    expect(pendingCoverage.ok).toBe(false)
+    expect(pendingCoverage.gaps.join('; ')).toContain('pending exceptional-publication rollback')
+    expect(taskReviewCompletion(workspace, 'auth')?.ok).toBe(false)
+    expect((await verifyEvidence(evidence, context)).ok).toBe(false)
+    await writeFile(journal, '{broken', 'utf8')
+    expect(taskReviewCoverage(workspace, 'auth').ok).toBe(false)
+    expect(taskReviewCompletion(workspace, 'auth')?.ok).toBe(false)
+    expect((await verifyEvidence(evidence, context)).ok).toBe(false)
+    await rm(journal)
+    expect(taskReviewCoverage(workspace, 'auth').ok).toBe(true)
+    expect(taskReviewCompletion(workspace, 'auth')?.ok).toBe(true)
+    await rm(workspace, { recursive: true, force: true })
+  })
+
   it('defers completion coverage for an intermediate close and steers the final one', async () => {
     const workspace = await mkdtemp(join(tmpdir(), 'workflows-retire-'))
     const changeDir = join(workspace, 'openspec', 'changes', 'auth')

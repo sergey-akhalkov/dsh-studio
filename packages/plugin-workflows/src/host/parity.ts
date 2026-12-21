@@ -26,7 +26,11 @@ import {
   startTagsOf,
   tagNamesLane,
 } from './lanes.js'
-import { pendingRollbackBlocks } from './publication-journal.js'
+import {
+  pendingRollbackBlocks,
+  readPendingPublications,
+  stagedApprovalPending,
+} from './publication-journal.js'
 import type { ConcentratedClassSummary } from './review.js'
 import {
   type NumberedTaskLine,
@@ -732,6 +736,13 @@ export function readPortableApproval(
   taskId: string,
   changeDirectory = join(workspace, 'openspec', 'changes', change),
 ): PortableApproval | undefined {
+  const pending = readPendingPublications(workspace)
+  if (
+    pending.kind === 'malformed' ||
+    stagedApprovalPending(pending, `openspec/changes/${change}/reviews/${taskId}.json`)
+  ) {
+    return undefined
+  }
   try {
     const raw = JSON.parse(
       readFileSync(join(changeDirectory, 'reviews', `${taskId}.json`), 'utf8'),
@@ -1021,9 +1032,21 @@ export function portableTaskReview(
   reviewer: ReviewApprovalBinding | undefined,
   changeDirectory?: string,
 ): PortableTaskReview {
-  const record = readPortableApproval(workspace, change, task.id, changeDirectory)
+  const approvalPath = `openspec/changes/${change}/reviews/${task.id}.json`
+  const pending = readPendingPublications(workspace)
+  const pendingProblem =
+    pending.kind === 'malformed'
+      ? 'pending exceptional-publication rollback data is unreadable'
+      : stagedApprovalPending(pending, approvalPath)
+        ? 'pending exceptional-publication rollback'
+        : undefined
+  const record =
+    pendingProblem === undefined
+      ? readPortableApproval(workspace, change, task.id, changeDirectory)
+      : undefined
   const mismatch: string[] = []
-  if (record === undefined) mismatch.push('no portable PASS record')
+  if (pendingProblem !== undefined) mismatch.push(pendingProblem)
+  else if (record === undefined) mismatch.push('no portable PASS record')
   else {
     if (record.rule !== rule) mismatch.push(`rule "${String(record.rule)}"`)
     if (record.change !== change) mismatch.push(`change "${String(record.change)}"`)
