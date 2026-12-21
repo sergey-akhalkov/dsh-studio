@@ -27,10 +27,7 @@ import { defaultGit, type GitRunner } from './git.js'
 import type { IntegrationReadiness } from './integration-readiness.js'
 import { SESSION_ID } from './involvement.js'
 import type { MergeConflictIdentity, MergeStateStatus } from './merge-authorization.js'
-import {
-  conflictObligationStatus,
-  verifyIntegrationCoverage,
-} from './merge-authorization.js'
+import { conflictObligationStatus, verifyIntegrationCoverage } from './merge-authorization.js'
 import {
   checkedTaskLines,
   portableTaskReview,
