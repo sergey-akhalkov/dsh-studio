@@ -320,7 +320,7 @@ function under(prefix, path) {
  * ADDED appends it, and the rest of the file is untouched. Undefined when the
  * main spec did not exist before the archive (a new capability).
  */
-function syncedSpec(main, delta) {
+export function syncedSpec(main, delta) {
     const requirements = parseDelta(delta);
     if (requirements === undefined)
         return undefined;
@@ -350,7 +350,7 @@ function syncedSpec(main, delta) {
     return parsed.preamble === '' ? body : `${parsed.preamble}\n\n${body}`;
 }
 /** Compare a delta's requirements against a main spec created by the archive. */
-function newCapabilityMatches(delta, main) {
+export function newCapabilityMatches(delta, main) {
     const requirements = parseDelta(delta);
     if (requirements === undefined)
         return false;

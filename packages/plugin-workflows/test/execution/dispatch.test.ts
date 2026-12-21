@@ -1957,6 +1957,13 @@ describe('assignment bindings and runtime identity evidence', () => {
     expect(residentSubagent(runtime, ROOT, 'child-other')).toBe(false)
     expect(subagentRuntimeObservable(runtime)).toBe(true)
     expect(subagentRuntimeObservable({} as SubagentRuntime)).toBe(false)
+    expect(subagentRuntimeObservable({ manager: {} } as unknown as SubagentRuntime)).toBe(false)
+    expect(
+      subagentRuntimeObservable({
+        manager: { resident: new Map() },
+      } as unknown as SubagentRuntime),
+    ).toBe(false)
+    expect(observeSubagentRuntime({ manager: {} } as unknown as SubagentRuntime, ROOT)).toEqual([])
   })
 
   it('rejects a wrong parent before any runtime call and records adapter failures', async () => {

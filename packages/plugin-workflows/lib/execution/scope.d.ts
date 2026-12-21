@@ -1,4 +1,4 @@
-import { type AssessmentTrigger, type AssessmentTriggerKind, type AssignmentAttempt, type AuthorizationRecord, type AuthorizationSourceKind, type AuthorizedOutcome, type BottleneckRecord, type ChangeLeadRuntimeCapability, type CompletionBoundary, type ContinuousExecutionConfig, type ContinuousExecutionConfigIssue, type ExecutableUnit, type ExecutionError, type ExecutionFailureCode, type ExecutionLane, type ExecutionRegistryState, type ExecutionResponse, type ExecutionState, type ExecutionSummary, type ScopeInput } from './contracts.js';
+import { type AssessmentTrigger, type AssessmentTriggerKind, type AssignmentAttempt, type AuthorizationRecord, type AuthorizationSourceKind, type AuthorizedOutcome, type BottleneckRecord, type ChangeDependency, type ChangeLeadRuntimeCapability, type CompletionBoundary, type ContinuousExecutionConfig, type ContinuousExecutionConfigIssue, type ExecutableUnit, type ExecutionError, type ExecutionFailureCode, type ExecutionLane, type ExecutionRegistryState, type ExecutionResponse, type ExecutionState, type ExecutionSummary, type ScopeInput } from './contracts.js';
 import type { ChangePortfolioView } from './projection.js';
 /** Persisted intake facts kept alongside the execution registry state. */
 export interface ProcessedOwnerEvent {
@@ -43,6 +43,7 @@ export interface ChangePlanFact {
         readonly text: string;
     }[];
     readonly paths: readonly string[];
+    readonly dependencies?: readonly ChangeDependency[];
 }
 /** Host-owned read of accepted plan facts; tests pass an in-memory copy. */
 export interface ScopeResolver {

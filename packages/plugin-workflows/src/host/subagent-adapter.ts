@@ -1168,12 +1168,37 @@ interface RuntimeManagerShape {
   readonly materializations?: ReadonlySet<{ readonly root?: { readonly id?: unknown } }>
 }
 
-function runtimeManager(runtime: SubagentRuntime): RuntimeManagerShape | undefined {
-  const manager = (runtime as unknown as { manager?: RuntimeManagerShape }).manager
-  return manager !== null && typeof manager === 'object' ? manager : undefined
+function isOccupancyMap(value: unknown): value is ReadonlyMap<string, ResidentEntryShape> {
+  return (
+    value instanceof Map ||
+    (typeof value === 'object' &&
+      value !== null &&
+      typeof (value as { get?: unknown }).get === 'function' &&
+      typeof (value as { entries?: unknown }).entries === 'function')
+  )
 }
 
-/** Whether the runtime's residency table is readable; an unreadable runtime must withhold admission. */
+function isOccupancySet(
+  value: unknown,
+): value is ReadonlySet<{ readonly root?: { readonly id?: unknown } }> {
+  return (
+    value instanceof Set ||
+    (typeof value === 'object' &&
+      value !== null &&
+      typeof (value as { has?: unknown }).has === 'function' &&
+      typeof (value as { [Symbol.iterator]?: unknown })[Symbol.iterator] === 'function')
+  )
+}
+
+function runtimeManager(runtime: SubagentRuntime): RuntimeManagerShape | undefined {
+  const manager = (runtime as unknown as { manager?: RuntimeManagerShape }).manager
+  if (manager === null || typeof manager !== 'object') return undefined
+  if (!isOccupancyMap(manager.resident) || !isOccupancySet(manager.materializations))
+    return undefined
+  return manager
+}
+
+/** Whether the runtime's residency tables are readable; an unreadable runtime must withhold admission. */
 export function subagentRuntimeObservable(runtime: SubagentRuntime): boolean {
   return runtimeManager(runtime) !== undefined
 }

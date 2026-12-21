@@ -49,7 +49,7 @@ export interface SubmitAssignmentRequest {
  * tag and assignment metadata are captured before the runtime is called.
  */
 export declare function submitAssignment(request: SubmitAssignmentRequest): Promise<AssignmentSubmissionAck>;
-/** Whether the runtime's residency table is readable; an unreadable runtime must withhold admission. */
+/** Whether the runtime's residency tables are readable; an unreadable runtime must withhold admission. */
 export declare function subagentRuntimeObservable(runtime: SubagentRuntime): boolean;
 export declare function capturedAssignmentIdForChild(runtime: SubagentRuntime, childId: string): string | undefined;
 /**

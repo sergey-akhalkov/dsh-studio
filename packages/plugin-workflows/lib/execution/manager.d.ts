@@ -382,6 +382,8 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     /** Persist one authenticated Change Lead delivery milestone or evidence update. */
     updateChangeLeadDelivery(workspace: string, input: UpdateChangeLeadDeliveryInput): Promise<UpdateChangeLeadDeliveryResult>;
     /** Resolve the current active Change Lead assignment bound to one session. */
+    /** Completion-dependency refusal for a dependent synchronization, archive or confirmation. */
+    changeCompletionRefusal(workspace: string, change: string): Promise<string | undefined>;
     resolveChangeLeadBySession(workspace: string, sessionId: string): Promise<ChangeLeadAssignment | undefined>;
     /**
      * Admit one direct Change Lead write through the shared repository writing

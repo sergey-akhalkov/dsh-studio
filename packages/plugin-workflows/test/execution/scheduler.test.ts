@@ -237,6 +237,44 @@ describe('shared Change Lead capacity accounting', () => {
     expect(withObservedLead.trees[ROOT]?.occupied).toBe(15)
   })
 
+  it('does not count logical assignments without physical lead sessions as resident runtime sessions', () => {
+    const leads = Array.from({ length: 15 }, (_, index) => {
+      const { leadSessionId: _omitted, ...rest } = leadFixture(index, false)
+      return rest as ChangeLeadAssignment
+    })
+    const state = stateWithLeads(leads)
+    const environment: SchedulerEnvironment = {
+      runtime: [{ treeId: ROOT, limit: 12, occupants: [] }],
+      repositoryWritingLimit: 8,
+    }
+    const capacity = computeSchedulingCapacity(state, environment)
+    expect(capacity.trees[ROOT]).toMatchObject({
+      limit: 12,
+      occupied: 0,
+      assessmentReserved: 1,
+      reviewReserved: 1,
+      newSlots: 10,
+    })
+    const activated = replaceChangeLeadOwner({
+      state,
+      change: 'change-00',
+      leadSessionId: 'lead-change-00-activated',
+      confirmedInactiveAssignmentIds: [leads[0]?.assignmentId ?? ''],
+      environment,
+      now: 30_000,
+    })
+    expect(activated).toMatchObject({ ok: true })
+    if (!activated.ok) return
+    expect(computeSchedulingCapacity(activated.state, environment).trees[ROOT]).toMatchObject({
+      occupied: 1,
+      newSlots: 9,
+    })
+    const activatedLeads = Array.from({ length: 15 }, (_, index) => leadFixture(index, false))
+    expect(
+      computeSchedulingCapacity(stateWithLeads(activatedLeads), environment).trees[ROOT],
+    ).toMatchObject({ occupied: 15, newSlots: 0 })
+  })
+
   it('releases confirmed inactive lead sessions while keeping obligations recoverable and prevents overlapping resumed sessions', () => {
     const alpha = leadFixture(0, true)
     const beta = leadFixture(1, false)

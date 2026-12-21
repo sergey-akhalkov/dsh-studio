@@ -682,6 +682,10 @@ export function computeIntegrationBatchDigest(input: {
       hash.update('\0')
       hash.update(inputs[key] ?? '')
     }
+    for (const obligation of [...(candidate.obligations ?? [])].sort()) {
+      hash.update('\0obligation\0')
+      hash.update(obligation)
+    }
   }
   return hash.digest('hex')
 }
@@ -845,15 +849,10 @@ export async function freezeIntegrationBatch(input: {
         reason: 'the frozen integration revision cannot be resolved',
       }
     }
-    const batchId = `batch-${createHash('sha256')
-      .update(
-        `${base}\0${input.candidates
-          .map((entry) => `${entry.change}:${entry.head}`)
-          .sort()
-          .join('\0')}`,
-      )
-      .digest('hex')
-      .slice(0, 20)}`
+    const batchId = `batch-${computeIntegrationBatchDigest({
+      baseHead: base,
+      candidates: resolvedCandidates,
+    }).slice(0, 20)}`
     return {
       ok: true,
       batch: {

@@ -614,7 +614,7 @@ function dependencyVerificationInputs(state, change) {
             ? dependencyAppliedRevision(dependency)
             : parentInputRevisionFor(dependency.kind, parent.delivery);
         if (revision !== undefined)
-            inputs[dependency.predecessor] = revision;
+            inputs[`${dependency.predecessor}:${dependency.kind}`] = revision;
     }
     return inputs;
 }
@@ -4283,20 +4283,7 @@ export class ContinuousExecutionManager {
             ]),
         ];
         const checkouts = {};
-        for (const execution of Object.values(state.executions)) {
-            for (const lane of execution.lanes) {
-                const unit = execution.units.find((entry) => entry.id === lane.unitId);
-                const change = unit?.change;
-                if (change === undefined || checkouts[change] !== undefined)
-                    continue;
-                const observed = observedLaneRevision(lane);
-                if (observed !== undefined)
-                    checkouts[change] = observed;
-            }
-        }
         for (const lead of Object.values(state.changeLeads ?? {})) {
-            if (checkouts[lead.change] !== undefined)
-                continue;
             try {
                 const observed = execFileSync('git', ['rev-parse', 'HEAD'], {
                     cwd: lead.canonicalWorkspace,
@@ -4309,7 +4296,7 @@ export class ContinuousExecutionManager {
                     checkouts[lead.change] = observed;
             }
             catch {
-                // An unreadable checkout stays unobserved and fails closed.
+                // An unreadable canonical checkout stays unobserved and fails closed.
             }
         }
         const commitParents = verifiedDependencyCommitParents(state, checkouts);
@@ -5004,6 +4991,25 @@ export class ContinuousExecutionManager {
                         };
                     }
                 }
+                if (input.writing === true) {
+                    const capacity = computeSchedulingCapacity(state, {
+                        ...(this.runtimeEnvironment(workspace, state) ?? {}),
+                        repositoryWritingLimit: this.options.config.maxWriteLanes,
+                    });
+                    const repositoryId = input.repositoryId ?? owner.repositoryId;
+                    const repository = capacity.repositories[repositoryId];
+                    if (repository === undefined || repository.available <= 0) {
+                        return {
+                            state: base,
+                            changed: false,
+                            result: {
+                                ok: false,
+                                code: 'CAPACITY_WAIT',
+                                reason: `the repository writing limit ${String(repository?.limit ?? this.options.config.maxWriteLanes)} is saturated; Change Lead "${input.change}" cannot receive a direct writing permit`,
+                            },
+                        };
+                    }
+                }
                 let prepared;
                 try {
                     prepared = await prepareChangeLeadWorkspace({
@@ -5406,12 +5412,26 @@ export class ContinuousExecutionManager {
                 ].filter(isInputReconciliationObligation);
                 const nextCompleted = new Set(input.completedOperations ?? existing.completedOperations);
                 const remainingPending = existingPending.filter((id) => !nextCompleted.has(id));
+                const completionConfirmation = input.archivedRevision !== undefined || input.milestone === 'ready_for_merge';
+                if (completionConfirmation) {
+                    const completionBlocker = this.changeCompletionBlocker(state, [input.change]);
+                    if (completionBlocker !== undefined) {
+                        return {
+                            state: base,
+                            changed: false,
+                            result: {
+                                ok: false,
+                                code: 'DEPENDENCY_UNSATISFIED',
+                                reason: completionBlocker,
+                            },
+                        };
+                    }
+                }
                 if (remainingPending.length > 0 &&
                     (input.verificationBatchId !== undefined ||
                         input.verificationRevision !== undefined ||
                         input.verificationInputDigest !== undefined ||
-                        input.archivedRevision !== undefined ||
-                        input.milestone === 'ready_for_merge')) {
+                        completionConfirmation)) {
                     return {
                         state: base,
                         changed: false,
@@ -5422,6 +5442,12 @@ export class ContinuousExecutionManager {
                         },
                     };
                 }
+                const nextOutstanding = [
+                    ...new Set([
+                        ...(input.outstanding ?? existing.delivery.outstanding),
+                        ...remainingPending,
+                    ]),
+                ].filter((id) => !nextCompleted.has(id));
                 let delivery = {
                     ...existing.delivery,
                     ...(input.milestone === undefined ? {} : { milestone: input.milestone }),
@@ -5446,15 +5472,7 @@ export class ContinuousExecutionManager {
                     ...(input.verificationInputDigest === undefined
                         ? {}
                         : { verificationInputDigest: input.verificationInputDigest }),
-                    ...(input.outstanding === undefined
-                        ? remainingPending.length > 0
-                            ? {
-                                outstanding: [
-                                    ...new Set([...existing.delivery.outstanding, ...remainingPending]),
-                                ],
-                            }
-                            : {}
-                        : { outstanding: [...new Set([...input.outstanding, ...remainingPending])] }),
+                    outstanding: nextOutstanding,
                 };
                 if (remainingPending.length > 0) {
                     const cleared = { ...delivery };
@@ -5482,7 +5500,13 @@ export class ContinuousExecutionManager {
                         continue;
                     changedInputs.push({ dependency, currentParent, reconcileId, reverifyId });
                 }
-                if (changedInputs.length > 0) {
+                const verificationReplacementRequested = input.verificationBatchId !== undefined ||
+                    input.verificationRevision !== undefined ||
+                    input.verificationInputDigest !== undefined;
+                const completedReconciliationRequested = input.completedOperations?.some((id) => isInputReconciliationObligation(id)) === true;
+                const replacementNeedsBatch = appliedDependencies.length > 0 &&
+                    (verificationReplacementRequested || completedReconciliationRequested);
+                if (changedInputs.length > 0 || replacementNeedsBatch) {
                     const batchId = input.verificationBatchId ?? existing.delivery.verificationBatchId;
                     const batch = batchId === undefined ? undefined : state.integrationBatches?.[batchId];
                     if (batch === undefined) {
@@ -5492,7 +5516,7 @@ export class ContinuousExecutionManager {
                             result: {
                                 ok: false,
                                 code: 'RECONCILIATION_REQUIRED',
-                                reason: 'closing re-verification obligations requires a recorded integration batch result',
+                                reason: 'confirmation requires a recorded integration batch result covering the current inputs',
                             },
                         };
                     }
@@ -5520,7 +5544,7 @@ export class ContinuousExecutionManager {
                             result: {
                                 ok: false,
                                 code: 'RECONCILIATION_REQUIRED',
-                                reason: `the saved integration batch does not cover the changed inputs: ${coverage.code}: ${coverage.reason}`,
+                                reason: `the saved integration batch does not cover the current inputs: ${coverage.code}: ${coverage.reason}`,
                             },
                         };
                     }
@@ -5534,6 +5558,19 @@ export class ContinuousExecutionManager {
                                     ok: false,
                                     code: 'RECONCILIATION_REQUIRED',
                                     reason: `the saved integration batch does not cover ${changed.dependency.predecessor}@${changed.currentParent}`,
+                                },
+                            };
+                        }
+                    }
+                    for (const id of input.completedOperations ?? []) {
+                        if (isInputReconciliationObligation(id) && !covered.has(id)) {
+                            return {
+                                state: base,
+                                changed: false,
+                                result: {
+                                    ok: false,
+                                    code: 'RECONCILIATION_REQUIRED',
+                                    reason: `the saved integration batch does not cover completed obligation ${id}`,
                                 },
                             };
                         }
@@ -5648,11 +5685,9 @@ export class ContinuousExecutionManager {
                         archivedPath: verified.archivedPath,
                     };
                 }
-                const nextObligations = input.obligations === undefined
-                    ? remainingPending.length > 0
-                        ? [...new Set([...existing.obligations, ...remainingPending])]
-                        : existing.obligations
-                    : [...new Set([...input.obligations, ...remainingPending])];
+                const nextObligations = [
+                    ...new Set([...(input.obligations ?? existing.obligations), ...remainingPending]),
+                ].filter((id) => !nextCompleted.has(id));
                 const updated = {
                     ...existing,
                     ...(input.phase === undefined ? {} : { phase: input.phase }),
@@ -5693,6 +5728,18 @@ export class ContinuousExecutionManager {
         }
     }
     /** Resolve the current active Change Lead assignment bound to one session. */
+    /** Completion-dependency refusal for a dependent synchronization, archive or confirmation. */
+    async changeCompletionRefusal(workspace, change) {
+        if (!this.enabled || this.disposed)
+            return undefined;
+        const loaded = await this.readVerified(workspace);
+        if (loaded.status === 'missing')
+            return undefined;
+        if (loaded.status === 'unavailable') {
+            return `change "${change}" completion dependencies cannot be verified: ${loaded.reason}`;
+        }
+        return this.changeCompletionBlocker(loaded.state, [change]);
+    }
     async resolveChangeLeadBySession(workspace, sessionId) {
         if (sessionId.trim() === '')
             return undefined;

@@ -2013,9 +2013,51 @@ export function apply(ctx, config = {}, observers) {
                 const markdown = await readFile(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8');
                 const tasks = numberedTasks(markdown).map((task) => ({ id: task.id, text: task.text }));
                 const owned = reviewOwnedPaths(markdown);
+                let dependencies;
+                try {
+                    const raw = JSON.parse(await readFile(join(workspace, 'openspec', 'changes', change, 'dependencies.json'), 'utf8'));
+                    if (Array.isArray(raw)) {
+                        dependencies = raw.flatMap((entry) => {
+                            if (typeof entry !== 'object' || entry === null)
+                                return [];
+                            const record = entry;
+                            const predecessor = typeof record.predecessor === 'string' ? record.predecessor : '';
+                            const kind = record.kind;
+                            if (predecessor === '' ||
+                                (kind !== 'contract' && kind !== 'implementation' && kind !== 'completion')) {
+                                return [];
+                            }
+                            const id = typeof record.id === 'string' && record.id.trim() !== ''
+                                ? record.id.trim()
+                                : `${change}->${predecessor}:${kind}`;
+                            const prerequisite = typeof record.prerequisite === 'string' && record.prerequisite.trim() !== ''
+                                ? record.prerequisite.trim()
+                                : `${kind} input`;
+                            return [
+                                {
+                                    id,
+                                    change,
+                                    predecessor,
+                                    kind,
+                                    prerequisite,
+                                    ...(typeof record.requiredRevision === 'string'
+                                        ? { requiredRevision: record.requiredRevision }
+                                        : {}),
+                                    ...(typeof record.appliedRevision === 'string'
+                                        ? { appliedRevision: record.appliedRevision }
+                                        : {}),
+                                },
+                            ];
+                        });
+                    }
+                }
+                catch {
+                    dependencies = undefined;
+                }
                 return {
                     tasks,
                     paths: owned.length > 0 ? [...owned] : [`openspec/changes/${change}/`],
+                    ...(dependencies === undefined ? {} : { dependencies }),
                 };
             }
             catch {
@@ -2120,6 +2162,13 @@ export function apply(ctx, config = {}, observers) {
                 const workerRefusal = protectedWorkerRefusal('archive');
                 if (workerRefusal !== undefined) {
                     return { ok: false, reason: workerRefusal };
+                }
+                const dependencyRefusal = await executionService.changeCompletionRefusal(workspace, change);
+                if (dependencyRefusal !== undefined) {
+                    return {
+                        ok: false,
+                        reason: `the archive of "${change}" is refused: ${dependencyRefusal}`,
+                    };
                 }
                 const outcome = await protectedActions.runProtected({
                     workspace,
@@ -13611,6 +13660,13 @@ export function apply(ctx, config = {}, observers) {
                         if (cancelled()) {
                             return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
                         }
+                        const archiveDependencyRefusal = await executionService.changeCompletionRefusal(workspace, archive.change);
+                        if (archiveDependencyRefusal !== undefined) {
+                            return {
+                                kind: 'deny',
+                                reason: `the archive of "${archive.change}" is refused: ${archiveDependencyRefusal}`,
+                            };
+                        }
                         const decision = await decideArchiveAuthorization(workspace, archive.change, {
                             ...(archiveAuth === undefined ? {} : { auth: archiveAuth }),
                             definitions,
@@ -14916,6 +14972,14 @@ export function apply(ctx, config = {}, observers) {
                                         return {
                                             allow: false,
                                             reason: 'the archive command cannot be re-authorized; retry the call',
+                                            status: 'DENY',
+                                        };
+                                    }
+                                    const archiveDependencyRefusal = await executionService.changeCompletionRefusal(workspace, archive.change);
+                                    if (archiveDependencyRefusal !== undefined) {
+                                        return {
+                                            allow: false,
+                                            reason: `the archive of "${archive.change}" is refused: ${archiveDependencyRefusal}`,
                                             status: 'DENY',
                                         };
                                     }
