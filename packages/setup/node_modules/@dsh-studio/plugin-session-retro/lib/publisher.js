@@ -705,12 +705,10 @@ function awaitingRelease(input) {
     // completed close and a later reopen. A completion newer than that release
     // (a later implementation merge) starts another pending-release period.
     const timeline = readTimelineReleaseFacts(command, repository, issue.number, policy.applyDoneLabel);
-    if (timeline === undefined) {
-        // shortcut: when the timeline is unavailable, an open issue carrying a
-        // closeout marker is treated as released; upgrade if a failed close must
-        // stay excluded without GitHub timeline access.
-        return false;
-    }
+    // Release needs confirmed close and later reopen history; an unavailable
+    // timeline stays excluded instead of trusting a closeout comment alone.
+    if (timeline === undefined)
+        return true;
     const latestRelease = timeline.releaseReopens.slice().sort().at(-1);
     if (latestRelease === undefined)
         return true;
