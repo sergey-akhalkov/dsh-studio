@@ -30,7 +30,7 @@ This change depends on `add-backlog-automation`. Activation requires resolution 
 
 ### Modified Capabilities
 
-None.
+- `plugin-market`: Automated releases publish the prepared tracked notes, while manual releases retain GitHub-generated notes and the `v2.0.0` migration note; existing releases remain unchanged on rerun.
 
 The prerequisite `add-backlog-automation` change has no archived main specification yet. This change defines its additional registry, scheduling, and release coordination requirements under `daily-release`.
 

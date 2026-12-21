@@ -76,7 +76,7 @@
 
 ## 7. Integration verification
 
-- [x] 7.1 Validate the OpenSpec change and confirm the `daily-release` delta contains only added requirements with complete scenarios and no dependency on an unarchived main specification.
+- [x] 7.1 Validate the OpenSpec change and confirm the `daily-release` delta contains complete added requirements and the `plugin-market` delta updates only the GitHub Release publication requirement for prepared automated notes, with no dependency on an unarchived main specification.
 - [x] 7.2 Verify the integrated plugin against the completed `add-backlog-automation` contracts, including registry compatibility, checkout locking, GitHub App identity, and existing monitor behavior.
 - [x] 7.3 Run the repository generation and build checks on the integrated revision and verify committed generated outputs match their sources without unrelated drift.
 - [x] 7.4 Run one full `pnpm check` on the pinned integration revision with the configured worker pool, followed by `pnpm gen:check`, repository validation, review checks, composition validation, and installer validation. Verify every gate passes.

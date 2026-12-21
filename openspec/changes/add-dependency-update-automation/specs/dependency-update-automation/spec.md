@@ -191,13 +191,14 @@ twice-failed dependency pull request SHALL escalate once.
 
 ### Requirement: Release boundary
 
-A merged dependency pull request MUST NOT by itself become a release candidate and MUST NOT trigger a release
-pull request. The release planner SHALL keep counting only merged `automation/impl/<change>` branches.
+A merged dependency pull request MUST NOT by itself trigger an implementation release request or open a managed release pull request. The shared release planner SHALL include merged compatible dependency updates in the unreleased window as compatible maintenance classified as a patch, together with implementation commits; an enabled scheduled or daily release job MAY prepare that patch from the shared plan.
 
 #### Scenario: Dependency merge after a release
 
 - **WHEN** a dependency pull request merges after the last release and no implementation merged
-- **THEN** the release planner reports no candidate and opens no release pull request
+- **THEN** the shared planner includes the dependency maintenance and classifies a patch candidate
+- **AND** it opens no managed implementation release pull request solely for the dependency merge
+- **AND** an enabled daily release job may prepare the patch release
 
 ### Requirement: Nightly schedule
 

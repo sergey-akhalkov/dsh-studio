@@ -112,6 +112,18 @@ The Host SHALL select the next version using the strongest applicable classifica
 - **WHEN** the release window contains only documentation or internal test changes after version `6.1.0`
 - **THEN** the planner selects `6.1.1`
 
+#### Scenario: Compatible dependency maintenance is in the window
+
+- **WHEN** the unreleased window contains only merged compatible dependency update commits after version `6.1.0`
+- **THEN** the shared planner includes those commits and selects `6.1.1` as compatible maintenance
+- **AND** an implementation release request alone opens no managed release pull request for that dependency-only window
+- **AND** an enabled daily release job may prepare the patch release
+
+#### Scenario: Dependency maintenance accompanies a feature
+
+- **WHEN** the unreleased window contains merged compatible dependency updates and a substantive new capability
+- **THEN** the shared planner uses the strongest classification and selects the next minor version
+
 #### Scenario: A compatible feature accompanies maintenance changes
 
 - **WHEN** the release window contains a substantive new capability and maintenance changes after version `6.1.0`

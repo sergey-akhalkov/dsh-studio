@@ -163,6 +163,10 @@ Require the expected notes file and consistent release metadata for automated re
 
 **Alternative considered:** Relying exclusively on GitHub-generated notes. Those notes cannot guarantee coverage of direct commits or agreement with the repository's archived-proposal issue attribution.
 
+Prepared notes apply to automated releases. Manual releases retain GitHub-generated notes, the
+`v2.0.0` migration exception, and the rule that an existing Release is never rewritten; the
+`plugin-market` delta records this narrower publication contract.
+
 ### D6. Prepare one validated release commit and push it directly
 
 Use the existing dedicated automation checkout and checkout lock for operations affecting HEAD, the index, or the working tree.
@@ -297,6 +301,22 @@ A release commit already accepted by GitHub continues through the existing CI pi
 The existing plugin row remains the global automation switch.
 
 **Alternative considered:** Enabling daily releases automatically for every installation. Multiple independent schedulers would increase publication races and extend direct push authority beyond the designated installation.
+
+## Risk posture
+
+The deployment model is one owner-designated machine with a dedicated automation checkout, a
+GitHub App limited to the configured repository, and GitHub Actions as the sole tag, Pages and
+Release publisher. Git history, validated release trees, the configured remote repository and
+authenticated GitHub responses are trusted; agent-authored summaries, local diagnostics and remote
+claims are untrusted inputs. The token is exposed only to the configured git/gh child processes and
+is redacted from persisted evidence.
+
+Loss or corruption of unreleased state, publication of a tree or target different from the
+validated release commit, overwriting an existing Release, or disclosure of App credentials is a
+blocking defect inside the declared posture. Outside it, report a P1 with evidence and the smallest
+containment step without widening authority. The admissible P1 budget is zero unresolved defects
+that can publish unintended content, lose release recovery state or expose credentials; other P1
+observations are deferred to the archived issues list.
 
 ## Risks / Trade-offs
 
