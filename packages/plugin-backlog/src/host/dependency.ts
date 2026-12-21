@@ -368,6 +368,31 @@ interface Procedure {
 const ISSUE_CLOSING_REF =
   /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)(?:#\d+|[\w.-]+\/[\w.-]+#\d+|https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+)\b/iu
 
+/** Private data that must never be published in a dependency pull request body. */
+const PRIVATE_BODY_DATA: readonly { readonly label: string; readonly pattern: RegExp }[] = [
+  {
+    label: 'an absolute local path',
+    pattern: /(?:^|[\s(`'"[])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\)/u,
+  },
+  {
+    label: 'an absolute local path',
+    pattern: /(?:^|[\s(`'"[])(?:\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+|~(?:[\\/]|$))/u,
+  },
+  {
+    label: 'a credential token',
+    pattern:
+      /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b/u,
+  },
+  {
+    label: 'private session data',
+    pattern: /(?:<!--\s*dsh-studio:|\b(?:sessionId|session_id)\s*[:=]\s*[A-Za-z0-9_.-]{6,})/u,
+  },
+]
+
+function privateBodyData(text: string): string | undefined {
+  return PRIVATE_BODY_DATA.find((entry) => entry.pattern.test(text))?.label
+}
+
 /**
  * Rows deferred with a retirement even when they are not selected themselves.
  * The DSH engine target can supply desktop Computer Use, whose migration removes
@@ -903,18 +928,12 @@ const PROCEDURES: ReadonlyMap<string, Procedure> = new Map(
       row: 'playwright',
       inventory: [],
       steps: [],
-      commands: [
+      ownerActions: [
         {
-          kind: 'machine',
-          program: 'python',
-          args: () => ['-m', 'pip', 'install', '--upgrade', 'playwright'],
-          label: () => 'python -m pip install --upgrade playwright',
-        },
-        {
-          kind: 'machine',
-          program: 'python',
-          args: () => ['-m', 'playwright', 'install', 'chromium'],
-          label: () => 'python -m playwright install chromium',
+          action: () =>
+            'Install or update Playwright from the project installation guide with a confirmed exact version, then run python -m playwright install chromium and verify a screenshot and a PPTX export',
+          reason:
+            'The inventory documents only an unpinned Playwright install; no confirmed version target or exact versioned command is declared.',
         },
       ],
     },
@@ -1095,10 +1114,10 @@ interface BatchOwnership {
  */
 async function stillOwns(
   root: string,
-  seams: DependencySeams,
+  seams: { readonly now: () => number },
   ownership: BatchOwnership,
 ): Promise<boolean> {
-  const lease = await readLease(root, JOB, seams.now)
+  const lease = await readLease(root, ownership.job, seams.now)
   if (lease === undefined || !lease.active) return false
   return (
     lease.lease.job === ownership.job &&
@@ -1122,7 +1141,7 @@ function leaseLost(action: string): RunOutcome {
 /** Write one owned report through compare-and-set on the stored report. */
 async function ownedReportWrite(
   root: string,
-  seams: DependencySeams,
+  seams: { readonly now: () => number },
   ownership: BatchOwnership,
   action: string,
   expected: DependencyReport | undefined,
@@ -1130,7 +1149,7 @@ async function ownedReportWrite(
 ): Promise<RunOutcome | undefined> {
   // Hold the lease's own state lock around the ownership check and the report
   // CAS: an expired attempt can never write after a takeover acquired the lease.
-  return withStateLock(leaseFile(root, JOB), async () => {
+  return withStateLock(leaseFile(root, ownership.job), async () => {
     let current: DependencyReport | undefined | null = expected
     for (let attempt = 0; attempt < 4; attempt += 1) {
       if (!(await stillOwns(root, seams, ownership))) return leaseLost(action)
@@ -1292,13 +1311,13 @@ function automationRow(row: CheckedRow, inventory: InventoryRowDocument | undefi
       }
     }
   }
-  if (inventory?.shape === 'presence') {
-    const procedure = PROCEDURES.get(row.id)
-    const automatic =
-      procedure !== undefined &&
-      ((procedure.commands ?? []).length > 0 || procedure.steps.length > 0)
-    if (row.state === 'not-installed' && automatic) {
-      return { ...row, state: 'update', current: 'not-installed', target: 'latest' }
+  if (inventory?.shape === 'presence' && (row.state === 'update' || row.target !== null)) {
+    return {
+      ...row,
+      state: row.state === 'update' ? 'decision' : row.state,
+      target: null,
+      detail:
+        'Presence rows carry no confirmed version target; the documented command stays an owner action.',
     }
   }
   return row
@@ -3031,7 +3050,9 @@ export async function dependencyMergeGate(
  * Bind a refreshed dependency pull-request head to the saved report after the
  * monitor updated or observed the branch under the checkout lock. The saved
  * applied documents, assessments, and pull request must still match; otherwise
- * fresh research and publication are required.
+ * fresh research and publication are required. The write is authorized by the
+ * writer's live lease attempt and compare-and-set under that lease's state
+ * lock; the report records the owning pair and attempt that wrote it.
  */
 export async function confirmDependencyHead(
   root: string,
@@ -3040,96 +3061,160 @@ export async function confirmDependencyHead(
     readonly number: number
     readonly branch: string
     readonly head: string
+    readonly ownership: {
+      readonly job: string
+      readonly runId: string
+      readonly attempt: string
+    }
+    readonly now?: () => number
   },
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
-  let report: DependencyReport | undefined
-  try {
-    report = await readReport(root)
-  } catch (error) {
-    return { ok: false, reason: `the saved dependency report is unreadable: ${messageOf(error)}` }
-  }
-  if (report === undefined) {
-    return { ok: false, reason: 'no saved dependency report exists in this checkout' }
-  }
-  if (report.pullRequest !== input.number) {
-    return {
-      ok: false,
-      reason: `the saved dependency report belongs to pull request ${String(report.pullRequest ?? 'none')} rather than #${String(input.number)}`,
-    }
-  }
-  if (report.head === input.head) return { ok: true }
-  if (!COMMIT.test(report.sha) || !COMMIT.test(input.head)) {
-    return {
-      ok: false,
-      reason: 'the saved or refreshed dependency revision is not a full commit id',
-    }
-  }
-  if ((report.mismatches ?? []).length > 0) {
-    return { ok: false, reason: 'the saved dependency batch carries a document mismatch' }
-  }
-  const branch = await input.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: root })
-  if (branch.exitCode !== 0 || branch.stdout.trim() !== input.branch) {
-    return {
-      ok: false,
-      reason: `the automation checkout is not on the refreshed dependency branch "${input.branch}"`,
-    }
-  }
-  const local = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: root })
-  const localHead = local.stdout.trim()
-  if (local.exitCode !== 0 || localHead !== input.head) {
-    return {
-      ok: false,
-      reason: `the automation checkout head ${localHead || 'unreadable'} differs from the refreshed head ${input.head}`,
-    }
-  }
-  const containsBase = await input.git.run(
-    'git',
-    ['merge-base', '--is-ancestor', report.sha, input.head],
-    { cwd: root },
-  )
-  if (containsBase.exitCode !== 0) {
-    return {
-      ok: false,
-      reason: `the refreshed head ${input.head} does not contain the fetched base ${report.sha}`,
-    }
-  }
-  const drift = await appliedDrift(root, report)
-  if (drift !== undefined) {
-    return { ok: false, reason: driftRemedy(drift) }
-  }
-  if (report.procedures.length === 0) {
-    return { ok: false, reason: 'the saved dependency report carries no applied update' }
-  }
-  const assessment = storedAssessments(report)
-  if (assessment !== undefined) return { ok: false, reason: assessment }
-  for (const procedure of report.procedures) {
-    const row = report.rows.find((entry) => entry.id === procedure.row)
-    if (row === undefined || row.current === null || row.target !== procedure.target) {
+  const seams = { now: input.now ?? Date.now }
+  const authorityReason = `the refreshed dependency head cannot be bound without the active ${input.ownership.job} lease of run "${input.ownership.runId}" attempt "${input.ownership.attempt}"`
+  const lostAuthority = async (): Promise<
+    { readonly ok: false; readonly reason: string } | undefined
+  > =>
+    (await stillOwns(root, seams, input.ownership))
+      ? undefined
+      : { ok: false, reason: authorityReason }
+  const unauthorized = await lostAuthority()
+  if (unauthorized !== undefined) return unauthorized
+
+  for (let round = 0; round < 4; round += 1) {
+    let report: DependencyReport | undefined
+    try {
+      report = await readReport(root)
+    } catch (error) {
       return {
         ok: false,
-        reason: `the saved dependency report has no checked update pair for applied row "${procedure.row}"`,
+        reason: `the saved dependency report is unreadable: ${messageOf(error)}`,
       }
     }
-    const record = report.assessments.find((entry) => entry.row === procedure.row)
-    if (
-      record === undefined ||
-      record.sha !== report.sha ||
-      record.current !== row.current ||
-      record.target !== procedure.target
-    ) {
+    if (report === undefined) {
+      return { ok: false, reason: 'no saved dependency report exists in this checkout' }
+    }
+    if (report.pullRequest !== input.number) {
       return {
         ok: false,
-        reason: `row "${procedure.row}" has no current assessment for ${row.current} -> ${procedure.target}`,
+        reason: `the saved dependency report belongs to pull request ${String(report.pullRequest ?? 'none')} rather than #${String(input.number)}`,
       }
     }
-  }
-  const next: DependencyReport = { ...report, head: input.head, gates: [] }
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    if (await compareAndSwapJsonFile(dependencyReportFile(root), report, next)) {
+    if (!COMMIT.test(report.sha) || !COMMIT.test(input.head)) {
+      return {
+        ok: false,
+        reason: 'the saved or refreshed dependency revision is not a full commit id',
+      }
+    }
+    if ((report.mismatches ?? []).length > 0) {
+      return { ok: false, reason: 'the saved dependency batch carries a document mismatch' }
+    }
+    const branch = await input.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: root })
+    if (branch.exitCode !== 0 || branch.stdout.trim() !== input.branch) {
+      return {
+        ok: false,
+        reason: `the automation checkout is not on the refreshed dependency branch "${input.branch}"`,
+      }
+    }
+    const local = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: root })
+    const localHead = local.stdout.trim()
+    if (local.exitCode !== 0 || localHead !== input.head) {
+      return {
+        ok: false,
+        reason: `the automation checkout head ${localHead || 'unreadable'} differs from the refreshed head ${input.head}`,
+      }
+    }
+    const containsBase = await input.git.run(
+      'git',
+      ['merge-base', '--is-ancestor', report.sha, input.head],
+      { cwd: root },
+    )
+    if (containsBase.exitCode !== 0) {
+      return {
+        ok: false,
+        reason: `the refreshed head ${input.head} does not contain the fetched base ${report.sha}`,
+      }
+    }
+    const drift = await appliedDrift(root, report)
+    if (drift !== undefined) {
+      return { ok: false, reason: driftRemedy(drift) }
+    }
+    if (report.procedures.length === 0) {
+      return { ok: false, reason: 'the saved dependency report carries no applied update' }
+    }
+    const assessment = storedAssessments(report)
+    if (assessment !== undefined) return { ok: false, reason: assessment }
+    for (const procedure of report.procedures) {
+      const row = report.rows.find((entry) => entry.id === procedure.row)
+      if (row === undefined || row.current === null || row.target !== procedure.target) {
+        return {
+          ok: false,
+          reason: `the saved dependency report has no checked update pair for applied row "${procedure.row}"`,
+        }
+      }
+      const record = report.assessments.find((entry) => entry.row === procedure.row)
+      if (
+        record === undefined ||
+        record.sha !== report.sha ||
+        record.current !== row.current ||
+        record.target !== procedure.target
+      ) {
+        return {
+          ok: false,
+          reason: `row "${procedure.row}" has no current assessment for ${row.current} -> ${procedure.target}`,
+        }
+      }
+    }
+    if (report.head === input.head) {
+      const still = await lostAuthority()
+      if (still !== undefined) return still
       return { ok: true }
     }
-    report = await readReport(root)
-    if (report === undefined || report.head === input.head) return { ok: true }
+    const next: DependencyReport = {
+      ...report,
+      head: input.head,
+      gates: [],
+      owner: { job: input.ownership.job, runId: input.ownership.runId },
+      attempt: input.ownership.attempt,
+    }
+    const swap = await withStateLock(leaseFile(root, input.ownership.job), async () => {
+      if (!(await stillOwns(root, seams, input.ownership))) return 'lost' as const
+      const current = await readReport(root)
+      if (current === undefined) return 'missing' as const
+      if (JSON.stringify(current) !== JSON.stringify(report)) return 'conflict' as const
+      if (!(await compareAndSwapJsonFile(dependencyReportFile(root), report, next))) {
+        return 'conflict' as const
+      }
+      const stored = await readReport(root)
+      if (
+        stored === undefined ||
+        stored.head !== input.head ||
+        stored.sha !== report.sha ||
+        stored.pullRequest !== report.pullRequest ||
+        stored.owner?.job !== input.ownership.job ||
+        stored.owner?.runId !== input.ownership.runId ||
+        stored.attempt !== input.ownership.attempt ||
+        (stored.gates ?? []).length !== 0 ||
+        stored.procedures.length !== report.procedures.length ||
+        stored.assessments.length !== report.assessments.length
+      ) {
+        return 'proof' as const
+      }
+      if ((await appliedDrift(root, stored)) !== undefined) return 'proof' as const
+      if (storedAssessments(stored) !== undefined) return 'proof' as const
+      return 'ok' as const
+    })
+    if (swap === 'ok') return { ok: true }
+    if (swap === 'lost') return { ok: false, reason: authorityReason }
+    if (swap === 'missing') {
+      return { ok: false, reason: 'no saved dependency report exists in this checkout' }
+    }
+    if (swap === 'proof') {
+      return {
+        ok: false,
+        reason:
+          'the saved dependency report read-back does not bind the refreshed head to intact saved evidence',
+      }
+    }
   }
   return { ok: false, reason: 'the saved dependency report changed while confirming the head' }
 }
@@ -3586,7 +3671,8 @@ async function approvedPullRequestReadback(
     ['## Updated', '## Checks', '## Machine actions', '## Skipped', '## Risks'].every((heading) =>
       readbackBody.includes(heading),
     ) &&
-    !ISSUE_CLOSING_REF.test(readbackBody)
+    !ISSUE_CLOSING_REF.test(readbackBody) &&
+    privateBodyData(readbackBody) === undefined
   if (
     readback.number !== number ||
     readback.headRefName !== branch ||
@@ -3928,6 +4014,17 @@ async function openAction(
         'open',
         'publication',
         'The dependency pull request body contains a GitHub issue-closing keyword (Fixes, Closes, Resolves); remove it from the saved assessment or inventory text before publishing, nothing was committed, pushed, or opened',
+      ),
+      finished: false,
+    }
+  }
+  const privateData = privateBodyData(pullRequestBodyText)
+  if (privateData !== undefined) {
+    return {
+      result: failure(
+        'open',
+        'publication',
+        `The dependency pull request body contains ${privateData}; remove private local paths, credentials, or session data from the saved assessment or inventory text before publishing, nothing was committed, pushed, or opened`,
       ),
       finished: false,
     }

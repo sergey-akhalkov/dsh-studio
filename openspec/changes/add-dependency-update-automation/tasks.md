@@ -35,13 +35,15 @@
 - [x] 3.4 Implement the script, commit, and fork procedures (`openspec-assets` linked with `openspec-cli`,
       `ponytail-assets`, `answer-page-assets`, `huashu-design`, `codex-fork`) and verify the documented
       command runs, the linked pair requires the same admissible target, the fork tests run, and a missing
-      script or a conflict fails the row with one remedy.
+      script or a conflict fails the row with one remedy. Verify the OpenSpec updater stages and validates the
+      complete generated asset set and lock before atomically replacing the live pair, preserves user and
+      unrelated files, and keeps the previous set on any preparation failure.
 - [x] 3.5 Implement the installer, engine, and machine procedures (`hindsight-embed`, `dsh-engine`, `node`,
       `uv`, `rtk`, `python`, `playwright`, `ffmpeg`; the historical `nuphus-mcp` retirement fixture is routed
       through `retire` and is not a current inventory row); verify exact idempotent commands bind a confirmed
-      version target, a documentation-only row (including `uv`) is reported as an owner action instead of
-      being guessed or executed, and missing owner tools never enter the applied procedures or block
-      publication of independent routine rows.
+      version target, a documentation-only row (including `uv` and `playwright`) is reported as an owner
+      action instead of being guessed or executed, `latest` never executes a command, and missing owner tools
+      never enter the applied procedures or block publication of independent routine rows.
 - [x] 3.6 Implement `prepare` to apply only a selected row's supported procedure and `open` to refuse an
       unsupported row, an already-open dependency pull request, or a failed gate; verify the refusal messages.
 - [x] 3.7 Accept the skill's assessments in `prepare` and persist them in the dependency report before
@@ -62,18 +64,23 @@
       `pnpm validate:composition`, `pnpm validate:installer`, per-row verify) and verify a non-zero exit
       opens no pull request and names the command.
 - [x] 4.2 Implement the branch, title, configured label defaults, body sections, app author, read-back,
-      no-version-bump, no issue-closing reference (ordinary technical prose allowed), pre-push verified-SHA
-      journaling, and one-open-pull-request rule; verify with the existing stubbed `gh` fixtures.
+      no-version-bump, no issue-closing reference (ordinary technical prose allowed), private-data refusal,
+      pre-push verified-SHA journaling, and one-open-pull-request rule; verify with the existing stubbed `gh`
+      fixtures.
 
 ## 5. Monitor, board, and release boundary
 
 - [x] 5.1 Add `automation/dependencies/` to `pullRequestKind` and the monitor's presentation/approval path;
       verify the owner APPROVED review on the presented head merges on green, a new head invalidates it, a
-      refreshed head is rebound to intact saved evidence under the checkout lock before presentation/merge,
+      refreshed head is rebound to intact saved evidence under the checkout lock before presentation/merge
+      through the writer's active lease attempt and report compare-and-set recording its owner pair and
+      attempt with post-write evidence proof, a rebind without authority is refused with the report preserved,
       and app/foreign reviews merge nothing.
 - [x] 5.2 Implement the dependency remark, base-merge conflict, stall, and repeated-failure paths; verify a
       changes-requested remark or comment requiring a fix updates the branch, an answer-only question keeps
-      the head, and a force-push is never attempted.
+      the head (routed to the original issue session only when the pull request carries an issue binding, and
+      through the monitor's owner-reply confirmation for a standalone dependency pull request with no issue
+      session), and a force-push is never attempted.
 - [x] 5.3 Add the dependency row to the owner board and verify it lists the open pull request, its state, and
       the next owner action without a change.
 - [x] 5.4 Verify the shared release planner includes merged compatible dependency updates as compatible

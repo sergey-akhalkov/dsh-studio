@@ -54,18 +54,19 @@ The procedure groups:
 | Rows | Procedure |
 | --- | --- |
 | `hindsight-package`, `fflate`, `mcp-client`, `yaml`, `schemastery`, `openai-codex`, `serena-agent`, `pnpm` | Edit the owning pin (and `NOTICE`, `defaults.yml`, or `packageManager` where the row owns it), edit the inventory, run `pnpm install`/`pnpm gen`/`pnpm build`. Only a row that owns a package created by `pnpm install` updates `pnpm-lock.yaml`; the PyPI `serena-agent` pin in `defaults.yml` leaves the lockfile unchanged. |
-| `openspec-assets`, `openspec-cli`, `ponytail-assets`, `answer-page-assets` | Run the row's update script with `--version <target>`, edit the inventory and the documented CLI version where the row owns it, run `pnpm gen`/`pnpm build`. `openspec-assets` and `openspec-cli` are linked: both must carry the same admissible target or neither enters the batch. |
+| `openspec-assets`, `openspec-cli`, `ponytail-assets`, `answer-page-assets` | Run the row's update script with `--version <target>`, edit the inventory and the documented CLI version where the row owns it, run `pnpm gen`/`pnpm build`. The OpenSpec updater stages and validates the complete generated asset set and provenance lock before atomically replacing the live pair, preserves user and unrelated files, and keeps the previous set on any preparation failure. `openspec-assets` and `openspec-cli` are linked: both must carry the same admissible target or neither enters the batch. |
 | `huashu-design` | Pin `dsh.json` and `install.ps1`, edit the inventory, re-sync the adapter description, run `pnpm build`/`pnpm gen`/`pnpm validate:repo`. |
 | `codex-fork` | Run the fork README rebase procedure, update `NOTICE` and the bundled `@openai/codex` pin, run the fork tests and `pnpm build`/`pnpm gen`/`pnpm validate:repo`; a conflict stops the row. |
 | `hindsight-embed` | Edit `install.ps1` `$ToolVersion` and `$ApiVersion`, edit the inventory, and report the installer command for an ordinary PowerShell; the session never runs the installer. |
 | `dsh-engine`, `node` | Update the repository's supported range, the repository range floor and related manifests, linked client devDependencies, and the `dsh-engine` covers entries coherently, separate from the running application version; report the application or runtime installation for the owner. |
-| `playwright` | Run the documented exact idempotent tool command (`python -m pip install --upgrade playwright`, `python -m playwright install chromium`) only when the row's procedure executes; keep the row out of publication when only its owner-documented prerequisite is missing. |
+| `playwright` | Run a documented exact idempotent tool command installing a confirmed concrete target only when the row's procedure has one; the current presence-only row has none, so record its documented install and browser setup as an owner action, never run an unpinned install, and keep the row out of applied procedures and publication. |
 | `uv`, `rtk`, `python`, `ffmpeg` | These are documentation-only rows: record the documented owner action in the report and the pull request, never run an unpinned `uv self update` or guessed installer, and never add the missing tool to the applied procedures or block publication of independent routine rows. |
 
 A versioned machine command runs only for a confirmed source and allowed concrete target, and the command
 installs exactly that researched target; when the version or exact command is unavailable, the row is a
-decision or owner action instead. Presence rows with only a documentation link never get an automatic
-`installed -> latest` or `not-installed -> latest` update pair.
+decision or owner action instead. Presence rows never get an automatic `installed -> latest` or
+`not-installed -> latest` update pair; `latest` is never a confirmed target and never executes a command,
+and a missing owner tool never blocks publication of independent routine rows.
 
 ### D3. Shared read-only checker
 
@@ -90,7 +91,8 @@ Branch `automation/dependencies/<YYYY-MM-DD>`, app-authored, configured labels `
 title `chore(deps): update plugin dependencies — <date>`. At most one open. The body has `## Updated`,
 `## Checks`, `## Machine actions`, `## Skipped`, and `## Risks`. No version bump, no issue-closing reference
 such as `Fixes #N` or `Closes #N` (ordinary technical prose is allowed), and no release notes. The body is
-validated before commit and on read-back. A new batch waits for the open pull request to close or merge; a
+validated before commit and on read-back, and a body carrying private local paths, credentials, or session
+data is refused before commit and publication. A new batch waits for the open pull request to close or merge; a
 closed unmerged pull request starts a fresh batch with the latest admissible target regardless of the base
 SHA while preserving pending migrations.
 
@@ -108,10 +110,14 @@ the owner's APPROVED review on that head after the presentation, ignores app and
 green checks, and merges with the app token. No receipt and no whole-spec PASS are required because the
 branch carries no plan. A changes-requested review or a comment that requires a code change is a remark whose
 update or follow-up agent commit pushes a new head; a comment that only asks a question is answered in place
-and keeps the current head. A conflict is a base merge with a normal push; a stall or repeated failure
-escalates once. A refreshed dependency head is revalidated under the checkout lock against the intact saved
-procedures, assessments, and base revision and bound as the confirmed head before presentation and merge; a
-changed comparison or drifted pin requires fresh research, and new-head approval is required. The shared
+and keeps the current head, through the original issue session when the pull request carries an issue
+binding and through the monitor's app reply-confirmation flow for a standalone dependency pull request. A
+conflict is a base merge with a normal push; a stall or repeated failure escalates once. A refreshed
+dependency head is revalidated under the checkout lock against the intact saved procedures, assessments, and
+base revision and bound as the confirmed head before presentation and merge through a report write
+authorized by the monitor's live lease attempt and compare-and-set under that lease's state lock, recording
+the writing owner and attempt; a changed comparison or drifted pin requires fresh research, and new-head
+approval is required. The shared
 release planner includes merged compatible dependency updates in the unreleased window as compatible
 maintenance classified as a patch together with implementation commits, while no managed release pull
 request opens solely because a dependency pull request merged; an enabled scheduled release job may prepare
@@ -186,6 +192,10 @@ The report write holds the lease's state lock while it re-reads the exact lease 
 compare-and-set on the stored report. An expired attempt therefore cannot write after a takeover acquired
 the lease, and a newer owner's report is never lost to an in-flight earlier write. The shared journal records
 the batch confirmed, expired, and consumed facts; `open` journals an expired handoff before its first write.
+The monitor's confirmed-head binding is the same kind of report write: it requires the writer's active lease
+owner and attempt, holds that lease's state lock around the ownership check and report compare-and-set,
+records its own owning pair and attempt, and reads the stored head and intact evidence back before reporting
+success. A binding without that authority is refused and the saved report is preserved.
 
 ### D12. Re-check continuity and publication guards
 
@@ -208,9 +218,12 @@ request is found by the `automation/dependencies/` branch prefix, never by the c
   text, and the GitHub App token is minted per run and never written to tracked files.
 - **Permitted machine changes.** Only documented exact idempotent commands for confirmed targets run; the
   running Harness, Node runtime, documentation-only tools, and the PowerShell installer remain owner actions.
-- **Data loss and disclosure.** A batch never resets local work, force-pushes, deletes files, or clears the
-  Harness home; a failed gate leaves edits uncommitted and report evidence on disk, and no private paths,
-  credentials, or session data are published to the pull request or branch.
+- **Data loss and disclosure.** A batch never resets local work, force-pushes, or clears the Harness home,
+  and never deletes user or unrelated files; generated-output regeneration stages and validates the complete
+  generated set before atomically replacing the previous set, which it preserves on any preparation failure,
+  and a failed gate leaves edits uncommitted and report evidence on disk. No private paths, credentials, or
+  session data are published to the pull request or branch; the publication check refuses a body carrying
+  them.
 - **P1 budget.** Non-blocking P1 findings are deferred to the archived change's `issues.md`; reproduced P0
   and conformance gaps are repaired before archive.
 

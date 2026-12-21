@@ -78,13 +78,21 @@ export declare function dependencyMergeGate(root: string, pullRequest: {
  * Bind a refreshed dependency pull-request head to the saved report after the
  * monitor updated or observed the branch under the checkout lock. The saved
  * applied documents, assessments, and pull request must still match; otherwise
- * fresh research and publication are required.
+ * fresh research and publication are required. The write is authorized by the
+ * writer's live lease attempt and compare-and-set under that lease's state
+ * lock; the report records the owning pair and attempt that wrote it.
  */
 export declare function confirmDependencyHead(root: string, input: {
     readonly git: CommandRunner;
     readonly number: number;
     readonly branch: string;
     readonly head: string;
+    readonly ownership: {
+        readonly job: string;
+        readonly runId: string;
+        readonly attempt: string;
+    };
+    readonly now?: () => number;
 }): Promise<{
     readonly ok: true;
 } | {

@@ -46,6 +46,9 @@ run each planned action once.
 - Owner remarks are tracked by GitHub event identity and revision, never by one newest timestamp:
   two comments with equal timestamps are both routed, an edited remark is a new revision, and an app
   reply carrying the matching reply marker must be confirmed before the remark is recorded handled.
+  Remarks on a pull request with an issue binding route to its original issue session; a standalone
+  dependency pull request with no issue binding answers an answer-only question in place through the
+  monitor's app reply-confirmation flow, keeping the current head and approval without an issue session.
 - `scan` also enumerates every page of issue label events and accepts `openspec-explore`,
   `openspec-propose`, or `openspec-apply` only from an authenticated owner event, delivering the
   request to the issue's persistent session. An incomplete page stops the affected decision.

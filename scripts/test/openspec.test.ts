@@ -1,5 +1,15 @@
-import { readdirSync, readFileSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import {
@@ -17,6 +27,7 @@ import {
   serializeLock,
   skillAssetPath,
 } from '../lib/openspec.ts'
+import { writeOpenSpecAssets } from '../update-openspec.ts'
 
 const packageDir = fileURLToPath(new URL('../../packages/plugin-openspec/', import.meta.url))
 const lockText = readFileSync(join(packageDir, OPENSPEC_LOCK_FILE), 'utf8')
@@ -100,5 +111,135 @@ describe('vendored openspec provenance', () => {
     const mutated = `${content.slice(0, -1)}${content.endsWith('x') ? 'y' : 'x'}`
     expect(mutated).toHaveLength(content.length)
     expect(() => assertFileBytes(record, mutated)).toThrow(/does not match its provenance record/)
+  })
+})
+
+describe('openspec atomic asset replacement', () => {
+  function committedInput(): {
+    skills: Array<{ name: string; content: string }>
+    licenseText: string
+    lockText: string
+  } {
+    const committedLockText = readFileSync(join(packageDir, OPENSPEC_LOCK_FILE), 'utf8')
+    const committed = parseLock(JSON.parse(committedLockText))
+    return {
+      skills: committed.skills.map((record) => ({
+        name: record.name,
+        content: readFileSync(assetPath(record.path), 'utf8'),
+      })),
+      licenseText: readFileSync(assetPath(committed.license.path), 'utf8'),
+      lockText: committedLockText,
+    }
+  }
+
+  function fixture(): string {
+    const directory = mkdtempSync(join(tmpdir(), 'openspec-assets-'))
+    const input = committedInput()
+    for (const skill of input.skills) {
+      const target = join(directory, OPENSPEC_ASSETS_DIRECTORY, skill.name, 'SKILL.md')
+      mkdirSync(dirname(target), { recursive: true })
+      writeFileSync(target, skill.content, 'utf8')
+    }
+    const license = parseLock(JSON.parse(input.lockText)).license.path
+    const licenseTarget = join(directory, license)
+    mkdirSync(dirname(licenseTarget), { recursive: true })
+    writeFileSync(licenseTarget, input.licenseText, 'utf8')
+    writeFileSync(join(directory, OPENSPEC_LOCK_FILE), input.lockText, 'utf8')
+    return directory
+  }
+
+  function filesOf(directory: string): Record<string, string> {
+    const found: Record<string, string> = {}
+    const walk = (current: string, prefix: string): void => {
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        const path = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+        const absolute = join(current, entry.name)
+        if (entry.isDirectory()) walk(absolute, path)
+        else found[path] = readFileSync(absolute, 'utf8')
+      }
+    }
+    walk(directory, '')
+    return found
+  }
+
+  it('replaces the generated asset set and lock as a pair while preserving unrelated files', () => {
+    const root = fixture()
+    try {
+      const input = committedInput()
+      const unrelated = join(root, OPENSPEC_ASSETS_DIRECTORY, 'notes', 'user.txt')
+      const nested = join(root, OPENSPEC_ASSETS_DIRECTORY, 'openspec-explore', 'local.md')
+      mkdirSync(dirname(unrelated), { recursive: true })
+      mkdirSync(dirname(nested), { recursive: true })
+      writeFileSync(unrelated, 'keep me\n', 'utf8')
+      writeFileSync(nested, 'keep nested\n', 'utf8')
+      writeFileSync(
+        join(root, OPENSPEC_ASSETS_DIRECTORY, 'LICENSE'),
+        'stale generated license\n',
+        'utf8',
+      )
+      writeFileSync(join(root, OPENSPEC_LOCK_FILE), '{"stale":true}\n', 'utf8')
+      writeOpenSpecAssets(root, input)
+      const files = filesOf(root)
+      expect(files['assets/openspec/notes/user.txt']).toBe('keep me\n')
+      expect(files['assets/openspec/openspec-explore/local.md']).toBe('keep nested\n')
+      expect(files[licenseAssetPath()]).toBe(input.licenseText)
+      expect(files[OPENSPEC_LOCK_FILE]).toBe(input.lockText)
+      for (const skill of input.skills) {
+        expect(files[skillAssetPath(skill.name)]).toBe(skill.content)
+      }
+      expect(readdirSync(root).filter((name) => name.startsWith('.openspec-update-'))).toEqual([])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves the previous set when preparation validation fails', () => {
+    const root = fixture()
+    try {
+      const input = committedInput()
+      const unrelated = join(root, OPENSPEC_ASSETS_DIRECTORY, 'user.txt')
+      writeFileSync(unrelated, 'user file\n', 'utf8')
+      writeFileSync(join(root, OPENSPEC_LOCK_FILE), '{"old":true}\n', 'utf8')
+      writeFileSync(join(root, OPENSPEC_ASSETS_DIRECTORY, 'LICENSE'), 'old license\n', 'utf8')
+      const before = filesOf(root)
+      const mutated = {
+        ...input,
+        skills: input.skills.map((skill, index) =>
+          index === 0 ? { ...skill, content: `${skill.content}x` } : skill,
+        ),
+      }
+      expect(() => writeOpenSpecAssets(root, mutated)).toThrow(/bytes|SHA-256/u)
+      expect(filesOf(root)).toEqual(before)
+      expect(readdirSync(root).filter((name) => name.startsWith('.openspec-update-'))).toEqual([])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('restores the previous set when the atomic swap fails midway', () => {
+    const root = fixture()
+    try {
+      const input = committedInput()
+      const unrelated = join(root, OPENSPEC_ASSETS_DIRECTORY, 'user.txt')
+      writeFileSync(unrelated, 'user file\n', 'utf8')
+      writeFileSync(join(root, OPENSPEC_LOCK_FILE), '{"old":true}\n', 'utf8')
+      const before = filesOf(root)
+      let calls = 0
+      expect(() =>
+        writeOpenSpecAssets(root, input, {
+          rename: (from, to) => {
+            calls += 1
+            if (calls === 4) throw new Error('simulated swap failure')
+            renameSync(from, to)
+          },
+        }),
+      ).toThrow(/simulated swap failure/u)
+      expect(calls).toBeGreaterThanOrEqual(6)
+      expect(filesOf(root)).toEqual(before)
+      expect(readdirSync(root).filter((name) => name.startsWith('.openspec-update-'))).toEqual([])
+      expect(existsSync(join(root, OPENSPEC_ASSETS_DIRECTORY))).toBe(true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })

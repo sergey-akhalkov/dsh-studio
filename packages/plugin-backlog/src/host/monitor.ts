@@ -3078,6 +3078,10 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                   ),
                 )
                 .filter((binding): binding is NonNullable<typeof binding> => binding !== undefined)
+              // Only a pull request bound to an issue routes to its original
+              // issue session. A standalone dependency pull request has no issue
+              // session; its answer uses the monitor's app reply-confirmation flow.
+              if (coveredBindings.length === 0) continue
               const shared = sharedChangeOf(coveredBindings)
               const targets =
                 shared !== undefined
@@ -3441,12 +3445,21 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         if (action === 'present') {
           if (live.decision.action !== 'present') return refusal('presented')
           const head = live.entry.pullRequest.headRefOid
-          if (pullRequestKind(live.entry.pullRequest.headRefName)?.kind === 'dependency') {
+          const kind = pullRequestKind(live.entry.pullRequest.headRefName)?.kind
+          if (kind === 'dependency') {
+            const lostBeforeBind = await lostLease()
+            if (lostBeforeBind !== undefined) return lostBeforeBind
             const bound = await confirmDependencyHead(root, {
               git: deps.git,
               number,
               branch: live.entry.pullRequest.headRefName,
               head,
+              ownership: {
+                job: 'monitor',
+                runId: leaseRunId,
+                attempt: lease.lease.attempt,
+              },
+              now,
             })
             if (!bound.ok) {
               return {
@@ -4662,11 +4675,25 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             }
           }
           if (dependency) {
+            const lostBeforeBind = await lostLease()
+            if (lostBeforeBind !== undefined) {
+              return {
+                ...lostBeforeBind,
+                head,
+                reason: `${lostBeforeBind.reason}; the refreshed dependency head was not bound`,
+              }
+            }
             const bound = await confirmDependencyHead(root, {
               git: deps.git,
               number,
               branch,
               head,
+              ownership: {
+                job: 'monitor',
+                runId: leaseRunId,
+                attempt: lease.lease.attempt,
+              },
+              now,
             })
             if (!bound.ok) {
               return {

@@ -115,7 +115,10 @@ pull request with labels `automation` and `dependencies-updates`, base `main`, t
 `chore(deps): update plugin dependencies — <date>`, and body sections `## Updated`, `## Checks`,
 `## Machine actions`, `## Skipped`, and `## Risks`. The Host reads it back and verifies the app
 author, labels, branch/base, and body before reporting it ready. The shared setup version is
-never bumped, no release notes are added, and no `Fixes`/`Closes` line is written.
+never bumped, no release notes are added, no `Fixes`/`Closes` line is written, and a body carrying
+private local paths, credentials, or session data is refused before commit. A presence-only row
+without a confirmed concrete target and exact versioned command stays an owner action; `latest`
+never executes a machine command, and a missing owner tool never blocks independent routine rows.
 
 Do not call `backlog_publish` for this job: the dependency pull request is created by the
 Host-owned `open` action. A batch with no routine row opens nothing and keeps each retirement as
@@ -126,9 +129,11 @@ its own pending item.
 The owner approves with a standard GitHub `APPROVED` review on the head the monitor presented.
 `backlog_monitor` merges `automation/dependencies/` only after that review on the presented head
 and green CI; it needs no receipt and no whole-spec `PASS`. A new head invalidates the approval,
-app and foreign reviews are ignored, and a red check blocks the merge. An owner remark updates the
-branch; a conflict is resolved by merging the base with a normal push and the checks are re-run,
-and the monitor never force-pushes. A stall or two consecutive failed attempts escalates once.
+app and foreign reviews are ignored, and a red check blocks the merge. An owner remark that
+requires a change updates the branch; an answer-only question keeps the head, answered in place
+through the monitor's owner-reply confirmation without requiring an issue session; a conflict is
+resolved by merging the base with a normal push and the checks are re-run, and the monitor never
+force-pushes. A stall or two consecutive failed attempts escalates once.
 Use `backlog_board` to see every open dependency pull request with its state and the next owner
 action outside the change rows.
 
