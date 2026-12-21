@@ -4606,6 +4606,7 @@ export function apply(ctx, config = {}, observers) {
                         : undefined;
                     return {
                         callId: result.callId,
+                        sessionId,
                         command,
                         at: result.at,
                         exitCode: result.exitCode,
@@ -4613,7 +4614,7 @@ export function apply(ctx, config = {}, observers) {
                         ...(failureSignature === undefined ? {} : { failureSignature }),
                     };
                 });
-                await executionService.recordSessionReviewSignals(workspace, {
+                await executionService.recordSessionReviewSignals(workspace, sessionId, {
                     reviewRounds,
                     commandAttempts,
                 });

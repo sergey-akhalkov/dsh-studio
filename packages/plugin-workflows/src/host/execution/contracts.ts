@@ -947,6 +947,21 @@ export interface SessionReviewRedFlag {
   /** Deterministic identity so repeated detection preserves firstSeenAt and evidence. */
   readonly fingerprint: string
   readonly active: boolean
+  /** Root session tree that observed the evidence; reviews only include their own tree. */
+  readonly rootSessionId: string
+  /** Observed session that produced the evidence, when the check is session-scoped. */
+  readonly sessionId?: string
+}
+
+/** One authenticated owner request or clarification retained for a session. */
+export interface SessionReviewOwnerRequest {
+  readonly id: string
+  readonly text: string
+  readonly digest: string
+  readonly observedAt: number
+  readonly sourceEventId?: string
+  /** False when the stored text was bounded and cannot verify the full requirement. */
+  readonly complete: boolean
 }
 
 export interface SessionReviewObligation {
@@ -1066,6 +1081,10 @@ export interface SessionReviewObservedSession {
   readonly ownerRequest?: string
   readonly ownerRequestDigest?: string
   readonly ownerRequestSourceEventId?: string
+  /** Every distinct owner request/clarification, never overwritten by a later one. */
+  readonly ownerRequests?: readonly SessionReviewOwnerRequest[]
+  /** Visible coverage gap when a request could not be stored completely. */
+  readonly ownerRequestGap?: string
   readonly childDelegation: SessionReviewDelegationPolicy
   readonly delegationSource: SessionReviewDelegationSource
   readonly obligations: readonly SessionReviewObligation[]

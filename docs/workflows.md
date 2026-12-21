@@ -463,16 +463,22 @@ compatible free capacity while an independent ready lane waits; long waits for r
 or decisions; active time and token usage increasing without verified progress; blocked gates with
 no next action and cyclic workflow transitions without result change; recurrence after a claimed
 fix; and unresolved owner decisions or stale obligations that block completion. Each flag records
-its kind, severity, subject, evidence references, first-seen time, and suggested owner or action.
-Flags are visible immediately and included in the next semantic review, but they never reset or
-replace the active-time schedule and never invoke a model call on their own.
+its kind, severity, subject, evidence references, first-seen time, suggested owner or action, and the
+root session tree that owns its evidence; command attempts retain their observing session, never
+combine across sessions, and flags from another root in the same repository are excluded from the
+review input, stored capture, and projections. Flags are visible immediately and included in the
+next semantic review, but they never reset or replace the active-time schedule and never invoke a
+model call on their own.
 
 ### Bounded semantic review and route
 
-At each due threshold the Host freezes a bounded, minimized review input: the authenticated owner
-request or requests, current scope and unresolved obligations, plan/tasks and worktree/commit
-evidence, session tree and active-time totals, deterministic red flags, capacity and reservations,
-and previous findings, actions, and remedy outcomes. Credentials, secret values, private keys,
+At each due threshold the Host freezes a bounded, minimized review input: every authenticated owner
+request and clarification retained as its own requirement record, current scope and unresolved
+obligations, plan/tasks and worktree/commit evidence, session tree and active-time totals,
+deterministic red flags owned by the verified tree, capacity and reservations, and previous
+findings, actions, and remedy outcomes. A later clarification never overwrites an earlier open
+requirement; when a storage bound prevents complete retention, the review stays visibly overdue with
+the coverage gap instead of validating truncated content. Credentials, secret values, private keys,
 unrelated sessions, and unrelated workspace content are stripped or redacted before the request
 reaches the reviewer and before snapshots, records, or projections are stored.
 

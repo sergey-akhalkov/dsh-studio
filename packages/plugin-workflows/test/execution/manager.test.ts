@@ -4404,7 +4404,7 @@ describe('session execution review', () => {
       sessionId: 'root-redflag',
       ownerRequest: 'Finish work without repeating reviews',
     })
-    await manager.recordSessionReviewSignals(dir, {
+    await manager.recordSessionReviewSignals(dir, 'root-redflag', {
       reviewRounds: [
         {
           id: 'round-1',
@@ -4436,6 +4436,208 @@ describe('session execution review', () => {
     state = await manager.snapshotState(dir)
     const recordId = state.sessionReviews?.history['root-redflag']?.[0] ?? ''
     expect(state.sessionReviews?.reviews[recordId]?.redFlagIds.length).toBeGreaterThan(0)
+  })
+
+  it('keeps red flags owned by their verified root tree when roots share a repository', async () => {
+    const dir = await workspace()
+    const clock = {
+      value: 9_000_000,
+      now() {
+        return this.value
+      },
+    }
+    const requests: SessionReviewModelRequest[] = []
+    const manager = sessionManager(clock, {
+      runner: {
+        async run(request) {
+          requests.push(request)
+          return { completed: true, result: validReviewResult(request.prompt) }
+        },
+      },
+    })
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'root-a',
+      ownerRequest: 'Implement team A work',
+      obligations: [{ id: 'a-obligation', description: 'Team A delivery' }],
+    })
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'root-b',
+      ownerRequest: 'Implement team B work',
+      obligations: [{ id: 'b-obligation', description: 'Team B delivery' }],
+    })
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'child-b',
+      parentSessionId: 'root-b',
+      role: 'subagent',
+      obligations: [{ id: 'child-b-obligation', description: 'Team B child delivery' }],
+    })
+    await manager.recordSessionReviewSignals(dir, 'root-b', {
+      commandAttempts: [
+        {
+          callId: 'B-case-1',
+          sessionId: 'root-b',
+          command: 'pnpm test team-b-only',
+          at: clock.value + 1_000,
+          exitCode: 1,
+          kind: 'test',
+          failureSignature: 'exit:1',
+          changeDigest: 'tree-b',
+        },
+        {
+          callId: 'B-case-2',
+          sessionId: 'root-b',
+          command: 'pnpm test team-b-only',
+          at: clock.value + 2_000,
+          exitCode: 1,
+          kind: 'test',
+          failureSignature: 'exit:1',
+          changeDigest: 'tree-b',
+        },
+      ],
+    })
+    await manager.recordSessionReviewSignals(dir, 'child-b', {
+      commandAttempts: [
+        {
+          callId: 'child-b-case-1',
+          sessionId: 'child-b',
+          command: 'pnpm test child-b-only',
+          at: clock.value + 3_000,
+          exitCode: 1,
+          kind: 'test',
+          failureSignature: 'exit:1',
+          changeDigest: 'tree-child-b',
+        },
+        {
+          callId: 'child-b-case-2',
+          sessionId: 'child-b',
+          command: 'pnpm test child-b-only',
+          at: clock.value + 4_000,
+          exitCode: 1,
+          kind: 'test',
+          failureSignature: 'exit:1',
+          changeDigest: 'tree-child-b',
+        },
+      ],
+    })
+    let state = await manager.snapshotState(dir)
+    const activeFlags = Object.values(state.sessionReviews?.redFlags ?? {}).filter(
+      (flag) => flag.active,
+    )
+    const bFlags = activeFlags.filter((flag) => flag.rootSessionId === 'root-b')
+    expect(bFlags).toHaveLength(2)
+    expect(bFlags.every((flag) => flag.kind === 'identical_failed_command')).toBe(true)
+    expect(bFlags.map((flag) => flag.subject).sort()).toEqual([
+      'pnpm test child-b-only',
+      'pnpm test team-b-only',
+    ])
+    expect(bFlags.map((flag) => flag.sessionId).sort()).toEqual(['child-b', 'root-b'])
+    expect(bFlags.flatMap((flag) => flag.evidence)).toEqual(
+      expect.arrayContaining(['command-attempt:B-case-1', 'command-attempt:child-b-case-1']),
+    )
+    expect(activeFlags.filter((flag) => flag.rootSessionId === 'root-a')).toEqual([])
+    clock.value += 30 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-a' })
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-b' })
+    await manager.reconcileNow(dir)
+    expect(requests).toHaveLength(2)
+    const aRequest = requests.find((request) => request.rootSessionId === 'root-a')
+    const bRequest = requests.find((request) => request.rootSessionId === 'root-b')
+    expect(aRequest?.prompt).not.toContain('team-b-only')
+    expect(aRequest?.prompt).not.toContain('B-case-1')
+    expect(aRequest?.prompt).not.toContain('child-b-only')
+    expect(aRequest?.prompt).not.toContain('identical_failed_command')
+    expect(bRequest?.prompt).toContain('team-b-only')
+    expect(bRequest?.prompt).toContain('B-case-1')
+    expect(bRequest?.prompt).toContain('child-b-only')
+    expect(bRequest?.prompt).toContain('child-b-case-1')
+    state = await manager.snapshotState(dir)
+    const recordOf = (root: string) => {
+      const id = state.sessionReviews?.history[root]?.[0] ?? ''
+      return state.sessionReviews?.reviews[id]
+    }
+    const aRecord = recordOf('root-a')
+    const bRecord = recordOf('root-b')
+    expect(aRecord?.treeSessionIds).toEqual(['root-a'])
+    expect(bRecord?.treeSessionIds).toHaveLength(2)
+    expect(bRecord?.treeSessionIds).toEqual(expect.arrayContaining(['root-b', 'child-b']))
+    const bFlagIds = bFlags.map((flag) => flag.id).sort()
+    expect(aRecord?.redFlagIds ?? []).not.toEqual(expect.arrayContaining(bFlagIds))
+    const aRecordFlags = (aRecord?.redFlagIds ?? []).map((id) => state.sessionReviews?.redFlags[id])
+    expect(aRecordFlags.every((flag) => flag?.kind !== 'identical_failed_command')).toBe(true)
+    expect(aRecordFlags.every((flag) => flag?.rootSessionId === 'root-a')).toBe(true)
+    expect((bRecord?.redFlagIds ?? []).filter((id) => bFlagIds.includes(id)).sort()).toEqual(
+      bFlagIds,
+    )
+    expect(
+      (bRecord?.redFlagIds ?? [])
+        .map((id) => state.sessionReviews?.redFlags[id])
+        .every((flag) => flag?.rootSessionId === 'root-b'),
+    ).toBe(true)
+  })
+
+  it('preserves the complete original owner request when a clarification arrives', async () => {
+    const dir = await workspace()
+    const clock = {
+      value: 10_000_000,
+      now() {
+        return this.value
+      },
+    }
+    const prompts: string[] = []
+    const manager = sessionManager(clock, {
+      runner: {
+        async run(request) {
+          prompts.push(request.prompt)
+          return { completed: true, result: validReviewResult(request.prompt) }
+        },
+      },
+    })
+    const prefix = 'Work through the release checklist. '
+    const original = `${prefix}${'x'.repeat(732 - prefix.length - 'REPORT_B'.length)}REPORT_B`
+    expect(original).toHaveLength(732)
+    const clarification = 'Clarification: keep REPORT_B open until it is verified.'
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'root-clarify',
+      ownerRequest: original,
+      requestEventId: 'user:1',
+    })
+    clock.value += 10 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-clarify' })
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'root-clarify',
+      ownerRequest: clarification,
+      requestEventId: 'clarification:2',
+    })
+    let state = await manager.snapshotState(dir)
+    const session = state.sessionReviews?.sessions['root-clarify']
+    expect(session?.ownerRequests?.map((request) => request.text)).toEqual([
+      original,
+      clarification,
+    ])
+    expect(session?.ownerRequests?.every((request) => request.complete)).toBe(true)
+    expect(session?.obligations.filter((entry) => entry.status === 'open')).toHaveLength(2)
+    clock.value += 20 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-clarify' })
+    await manager.reconcileNow(dir)
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]).toContain('REPORT_B')
+    expect(prompts[0]).toContain(clarification)
+    const parsed = parsePrompt(prompts[0] ?? '')
+    expect(parsed.input.rootSessionId).toBe('root-clarify')
+    expect(
+      (parsed.input as unknown as { ownerRequests: readonly { text: string }[] }).ownerRequests.map(
+        (request) => request.text,
+      ),
+    ).toEqual([original, clarification])
+    state = await manager.snapshotState(dir)
+    const recordId = state.sessionReviews?.history['root-clarify']?.[0] ?? ''
+    expect(state.sessionReviews?.reviews[recordId]?.status).toBe('validated')
+    expect(state.sessionReviews?.reviews[recordId]?.coveredObligations).toHaveLength(2)
   })
 
   it('suppresses late validation and new reviews after stop or completion while retaining records', async () => {

@@ -5902,6 +5902,7 @@ export function apply(
             : undefined
           return {
             callId: result.callId,
+            sessionId,
             command,
             at: result.at,
             exitCode: result.exitCode,
@@ -5909,7 +5910,7 @@ export function apply(
             ...(failureSignature === undefined ? {} : { failureSignature }),
           }
         })
-        await executionService.recordSessionReviewSignals(workspace, {
+        await executionService.recordSessionReviewSignals(workspace, sessionId, {
           reviewRounds,
           commandAttempts,
         })

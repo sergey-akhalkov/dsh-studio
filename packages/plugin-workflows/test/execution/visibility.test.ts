@@ -1801,6 +1801,7 @@ function reviewFixture(): ExecutionRegistryState {
         suggestedAction: 'fix the repeated review',
         fingerprint: 'fp-flag-a',
         active: true,
+        rootSessionId: 'session-a',
       },
       'flag-b': {
         id: 'flag-b',
@@ -1813,6 +1814,7 @@ function reviewFixture(): ExecutionRegistryState {
         lastSeenAt: NOW - 2_000,
         fingerprint: 'fp-flag-b',
         active: true,
+        rootSessionId: 'session-b',
       },
       'flag-foreign': {
         id: 'flag-foreign',
@@ -1825,6 +1827,7 @@ function reviewFixture(): ExecutionRegistryState {
         lastSeenAt: NOW - 2_000,
         fingerprint: 'fp-flag-foreign',
         active: true,
+        rootSessionId: 'session-foreign',
       },
     },
     findings: {
@@ -2036,6 +2039,7 @@ describe('session execution review visibility', () => {
           lastSeenAt: NOW - 1_000,
           fingerprint: `fp-${id}`,
           active: index % 2 === 0,
+          rootSessionId: 'session-many',
         },
       ]),
     )

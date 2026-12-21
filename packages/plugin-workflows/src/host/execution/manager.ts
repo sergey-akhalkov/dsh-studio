@@ -70,6 +70,7 @@ import {
   type SessionReviewFinding,
   type SessionReviewObservationInput,
   type SessionReviewRecord,
+  type SessionReviewRedFlag,
 } from './contracts.js'
 import {
   acceptedMainSpecRevision,
@@ -121,7 +122,12 @@ import {
   projectExecutionStatus,
   unavailableExecutionProjection,
 } from './projection.js'
-import { collectSessionReviewRedFlags, type SessionReviewRedFlagInput } from './redflags.js'
+import {
+  collectSessionReviewRedFlags,
+  type RedFlagCommandAttempt,
+  type RedFlagReviewRound,
+  type SessionReviewRedFlagInput,
+} from './redflags.js'
 import { executionCoordinationPaths } from './registry.js'
 import { verifyArchivedChangeLeadCandidate } from './reviews.js'
 import {
@@ -228,7 +234,8 @@ type ManagerRegistryState = ExecutionRegistryState & {
   readonly assessmentSchedules?: Readonly<Record<string, AssessmentSchedule>>
   readonly leadObligations?: Readonly<Record<string, LeadReturnObligation>>
   readonly queuedLeadMessages?: Readonly<Record<string, readonly string[]>>
-  readonly sessionReviewSignals?: SessionReviewSignals
+  /** Observation signals keyed by the observing session; never merged across roots. */
+  readonly sessionReviewSignals?: Readonly<Record<string, SessionReviewSignals>>
 }
 
 type SessionReviewSignals = Omit<
@@ -626,6 +633,10 @@ function mergePreservingStops(
     }
     assessmentSchedules[id] = keepProposed ? proposedSchedule : previousSchedule
   }
+  const sessionReviewSignals: Readonly<Record<string, SessionReviewSignals>> = {
+    ...(previousManager.sessionReviewSignals ?? {}),
+    ...(proposedManager.sessionReviewSignals ?? {}),
+  }
   const leadObligations: Record<string, LeadReturnObligation> = {
     ...(previousManager.leadObligations ?? {}),
     ...(proposedManager.leadObligations ?? {}),
@@ -693,6 +704,7 @@ function mergePreservingStops(
     ...(Object.keys(changeLeads).length === 0 ? {} : { changeLeads }),
     ...(Object.keys(changeDependencies).length === 0 ? {} : { changeDependencies }),
     ...(Object.keys(integrationBatches).length === 0 ? {} : { integrationBatches }),
+    ...(Object.keys(sessionReviewSignals).length === 0 ? {} : { sessionReviewSignals }),
     ...((proposed.sessionReviews ?? previous.sessionReviews) === undefined
       ? {}
       : { sessionReviews: proposed.sessionReviews ?? previous.sessionReviews }),
@@ -1477,8 +1489,14 @@ export class ContinuousExecutionManager implements ExecutionService {
     base: ExecutionRegistryState,
     now: number,
     signals: SessionReviewSignals | undefined,
+    rootSessionId?: string,
   ): SessionReviewRedFlagInput {
-    const sessions = Object.values(review.sessions)
+    const allSessions = Object.values(review.sessions)
+    const sessions =
+      rootSessionId === undefined
+        ? allSessions
+        : allSessions.filter((session) => session.rootSessionId === rootSessionId)
+    const treeSessionIds = new Set(sessions.map((session) => session.sessionId))
     const agents = sessions.map((session) => ({
       sessionId: session.sessionId,
       ...(session.parentSessionId === undefined
@@ -1508,17 +1526,24 @@ export class ContinuousExecutionManager implements ExecutionService {
     const obligations = sessions.flatMap((session) =>
       session.obligations.filter((obligation) => obligation.status === 'open'),
     )
-    const ownerDecisions = Object.values(review.ownerDecisions).map((decision) => ({
-      id: decision.id,
-      sessionId: decision.sessionId,
-      question: decision.question,
-      requestedAt: decision.requestedAt,
-      status: decision.status,
-      ...(decision.answer === undefined ? {} : { answer: decision.answer }),
-      ...(decision.releaseCondition === undefined
-        ? {}
-        : { releaseCondition: decision.releaseCondition }),
-    }))
+    const ownerDecisions = Object.values(review.ownerDecisions)
+      .filter(
+        (decision) =>
+          rootSessionId === undefined ||
+          decision.sessionId === rootSessionId ||
+          treeSessionIds.has(decision.sessionId),
+      )
+      .map((decision) => ({
+        id: decision.id,
+        sessionId: decision.sessionId,
+        question: decision.question,
+        requestedAt: decision.requestedAt,
+        status: decision.status,
+        ...(decision.answer === undefined ? {} : { answer: decision.answer }),
+        ...(decision.releaseCondition === undefined
+          ? {}
+          : { releaseCondition: decision.releaseCondition }),
+      }))
     const efforts = sessions
       .filter((session) => session.status === 'active' && session.activeMs > 0)
       .map((session) => ({
@@ -1544,6 +1569,12 @@ export class ContinuousExecutionManager implements ExecutionService {
             ? []
             : [{ at: session.lastProgressAt, evidence: 'verified progress observed' }],
       }))
+    const scopedExecutions =
+      rootSessionId === undefined
+        ? Object.values(base.executions)
+        : Object.values(base.executions).filter(
+            (summary) => summary.rootSessionId === rootSessionId,
+          )
     const waits = [
       ...sessions
         .filter(
@@ -1558,7 +1589,7 @@ export class ContinuousExecutionManager implements ExecutionService {
           owner: session.rootSessionId,
           subject: session.sessionId,
         })),
-      ...Object.values(base.executions).flatMap((summary) =>
+      ...scopedExecutions.flatMap((summary) =>
         summary.lanes.flatMap((lane) =>
           lane.capacityWait === undefined
             ? []
@@ -1576,7 +1607,7 @@ export class ContinuousExecutionManager implements ExecutionService {
         ),
       ),
     ]
-    const executions = Object.values(base.executions).filter(
+    const executions = scopedExecutions.filter(
       (summary) =>
         summary.state !== 'stopped' &&
         summary.state !== 'stopping' &&
@@ -1618,16 +1649,75 @@ export class ContinuousExecutionManager implements ExecutionService {
     }
   }
 
+  private mergeSessionReviewSignals(
+    signals: Readonly<Record<string, SessionReviewSignals>> | undefined,
+    sessionIds: ReadonlySet<string>,
+  ): SessionReviewSignals | undefined {
+    if (signals === undefined) return undefined
+    const entries = [...sessionIds]
+      .sort()
+      .map((id) => signals[id])
+      .filter((entry): entry is SessionReviewSignals => entry !== undefined)
+    if (entries.length === 0) return undefined
+    let merged: SessionReviewSignals = {}
+    const reviewRounds: RedFlagReviewRound[] = []
+    const seenRounds = new Set<string>()
+    const commandAttempts: RedFlagCommandAttempt[] = []
+    const seenAttempts = new Set<string>()
+    for (const entry of entries) {
+      merged = { ...merged, ...entry }
+      for (const round of entry.reviewRounds ?? []) {
+        if (seenRounds.has(round.id)) continue
+        seenRounds.add(round.id)
+        reviewRounds.push(round)
+      }
+      for (const attempt of entry.commandAttempts ?? []) {
+        const key = `${attempt.sessionId}\u0000${attempt.callId}`
+        if (seenAttempts.has(key)) continue
+        seenAttempts.add(key)
+        commandAttempts.push(attempt)
+      }
+    }
+    return {
+      ...merged,
+      ...(reviewRounds.length === 0 ? {} : { reviewRounds }),
+      ...(commandAttempts.length === 0 ? {} : { commandAttempts }),
+    }
+  }
+
   private refreshSessionReviewFlags(
     review: ReturnType<typeof sessionReviewState>,
     base: ExecutionRegistryState,
     now: number,
-    signals: SessionReviewSignals | undefined,
+    signals: Readonly<Record<string, SessionReviewSignals>> | undefined,
   ): ReturnType<typeof sessionReviewState> {
-    const collection = collectSessionReviewRedFlags(
-      this.redFlagInputFor(review, base, now, signals),
-    )
-    return replaceRedFlags(review, collection.active)
+    const roots = [
+      ...new Set(Object.values(review.sessions).map((session) => session.rootSessionId)),
+    ].sort()
+    const active: SessionReviewRedFlag[] = []
+    for (const rootSessionId of roots) {
+      const sessionIds = new Set(
+        Object.values(review.sessions)
+          .filter((session) => session.rootSessionId === rootSessionId)
+          .map((session) => session.sessionId),
+      )
+      const previousFlags = Object.values(review.redFlags).filter(
+        (flag) => flag.rootSessionId === rootSessionId,
+      )
+      const collection = collectSessionReviewRedFlags({
+        ...this.redFlagInputFor(
+          review,
+          base,
+          now,
+          this.mergeSessionReviewSignals(signals, sessionIds),
+          rootSessionId,
+        ),
+        rootSessionId,
+        previousFlags,
+      })
+      active.push(...collection.active)
+    }
+    return replaceRedFlags(review, active)
   }
 
   private async stateFile(workspace: string): Promise<string> {
@@ -2221,6 +2311,7 @@ export class ContinuousExecutionManager implements ExecutionService {
    */
   async recordSessionReviewSignals(
     workspace: string,
+    sessionId: string,
     signals: SessionReviewSignals,
   ): Promise<void> {
     if (this.disposed || !this.sessionReviewEnabled) return
@@ -2229,9 +2320,13 @@ export class ContinuousExecutionManager implements ExecutionService {
     try {
       await this.mutateLocked(workspace, async (base) => {
         const managerState = base as ManagerRegistryState
-        const merged = {
-          ...(managerState.sessionReviewSignals ?? {}),
-          ...signals,
+        const existing = managerState.sessionReviewSignals ?? {}
+        const merged: Readonly<Record<string, SessionReviewSignals>> = {
+          ...existing,
+          [sessionId]: {
+            ...(existing[sessionId] ?? {}),
+            ...signals,
+          },
         }
         const review = this.refreshSessionReviewFlags(sessionReviewState(base), base, now, merged)
         return {
@@ -2790,7 +2885,19 @@ export class ContinuousExecutionManager implements ExecutionService {
               : { reviewId: existing.reviewId, triggerSessionIds: existing.triggerSessionIds }),
           })
           if (!captureResult.ok) {
-            if (existing === undefined && dueRoots.includes(rootSessionId)) {
+            if (existing !== undefined) {
+              next = appendSessionReviewRecord(next, {
+                ...existing,
+                status: 'overdue',
+                overdueSince: existing.overdueSince ?? now,
+                overdueCause: captureResult.reason,
+                error: captureResult.reason,
+                capabilityGap: captureResult.reason,
+              })
+              changed = true
+              continue
+            }
+            if (dueRoots.includes(rootSessionId)) {
               const blockedRecord: SessionReviewRecord = {
                 reviewId: `session-review:${rootSessionId}:blocked:${String(now)}`,
                 rootSessionId,

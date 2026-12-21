@@ -10,8 +10,9 @@ export const SESSION_REVIEW_RED_FLAG_DEFAULTS = {
 function digestOf(value) {
     return createHash('sha256').update(value).digest('hex');
 }
-function fingerprintFor(kind, subject, discriminator) {
-    return `${kind}:${digestOf(`${kind}\u0000${subject}\u0000${discriminator}`).slice(0, 32)}`;
+function fingerprintFor(kind, subject, discriminator, rootSessionId = '') {
+    const identity = rootSessionId === '' ? discriminator : `${rootSessionId}\u0000${discriminator}`;
+    return `${kind}:${digestOf(`${kind}\u0000${subject}\u0000${identity}`).slice(0, 32)}`;
 }
 function redFlagIdFor(fingerprint) {
     return `rf-${digestOf(fingerprint).slice(0, 16)}`;
@@ -182,9 +183,11 @@ function failureSignatureOf(attempt) {
 function detectCommandAttempts(attempts, thresholds) {
     if (attempts === undefined || attempts.length === 0)
         return [];
-    const byCommand = new Map();
+    const bySession = new Map();
     for (const attempt of attempts) {
-        if (!Number.isFinite(attempt.at) ||
+        const sessionId = attempt.sessionId?.trim() ?? '';
+        if (sessionId === '' ||
+            !Number.isFinite(attempt.at) ||
             !Number.isFinite(attempt.exitCode) ||
             attempt.callId.trim() === '') {
             continue;
@@ -192,66 +195,74 @@ function detectCommandAttempts(attempts, thresholds) {
         const commandKey = commandKeyOf(attempt.command);
         if (commandKey === '')
             continue;
+        const byCommand = bySession.get(sessionId) ?? new Map();
         const list = byCommand.get(commandKey) ?? [];
         list.push(attempt);
         byCommand.set(commandKey, list);
+        bySession.set(sessionId, byCommand);
     }
     const flags = [];
-    for (const commandKey of [...byCommand.keys()].sort(compareText)) {
-        const commandAttempts = byCommand.get(commandKey) ?? [];
-        commandAttempts.sort((left, right) => left.at - right.at || compareText(left.callId, right.callId));
-        const label = cleanText(commandKey, 200);
-        let currentChange;
-        const streaks = new Map();
-        for (const attempt of commandAttempts) {
-            const change = attempt.changeDigest ?? '';
-            if (currentChange === undefined)
-                currentChange = change;
-            else if (change !== currentChange) {
-                streaks.clear();
-                currentChange = change;
+    for (const sessionId of [...bySession.keys()].sort(compareText)) {
+        const byCommand = bySession.get(sessionId);
+        const sessionLabel = cleanText(sessionId, 120);
+        for (const commandKey of [...byCommand.keys()].sort(compareText)) {
+            const commandAttempts = byCommand.get(commandKey) ?? [];
+            commandAttempts.sort((left, right) => left.at - right.at || compareText(left.callId, right.callId));
+            const label = cleanText(commandKey, 200);
+            let currentChange;
+            const streaks = new Map();
+            for (const attempt of commandAttempts) {
+                const change = attempt.changeDigest ?? '';
+                if (currentChange === undefined)
+                    currentChange = change;
+                else if (change !== currentChange) {
+                    streaks.clear();
+                    currentChange = change;
+                }
+                if (attempt.exitCode === 0) {
+                    streaks.clear();
+                    continue;
+                }
+                const signature = failureSignatureOf(attempt);
+                let streak = streaks.get(signature);
+                if (streak === undefined) {
+                    streak = {
+                        ids: [],
+                        kind: attempt.kind ?? 'command',
+                        lastAt: attempt.at,
+                        lastExitCode: attempt.exitCode,
+                    };
+                    streaks.set(signature, streak);
+                }
+                streak.ids.push(attempt.callId);
+                streak.lastAt = attempt.at;
+                streak.lastExitCode = attempt.exitCode;
             }
-            if (attempt.exitCode === 0) {
-                streaks.clear();
-                continue;
+            for (const signature of [...streaks.keys()].sort(compareText)) {
+                const streak = streaks.get(signature);
+                if (streak === undefined || streak.ids.length < thresholds.failedCommandRepeats)
+                    continue;
+                const summary = `Identical ${streak.kind} command "${label}" failed ${String(streak.ids.length)} times with failure signature ${signature} and no relevant change between attempts.`;
+                flags.push({
+                    kind: 'identical_failed_command',
+                    severity: 'medium',
+                    subject: label,
+                    summary,
+                    evidence: [
+                        ...streak.ids.map((id) => `command-attempt:${cleanText(id, 100)}`),
+                        `failure-signature:${signature}`,
+                        `repeat-count:${String(streak.ids.length)}`,
+                        `exit-code:${String(streak.lastExitCode)}`,
+                        `command-kind:${streak.kind}`,
+                        `session:${sessionLabel}`,
+                    ],
+                    suggestedOwner: 'worker',
+                    suggestedAction: `Fix the cause of the repeated ${streak.kind} failure or change the command inputs before retrying.`,
+                    discriminator: `${commandKey}\u0000${signature}\u0000${sessionId}`,
+                    observedAt: streak.lastAt,
+                    sessionId: sessionLabel,
+                });
             }
-            const signature = failureSignatureOf(attempt);
-            let streak = streaks.get(signature);
-            if (streak === undefined) {
-                streak = {
-                    ids: [],
-                    kind: attempt.kind ?? 'command',
-                    lastAt: attempt.at,
-                    lastExitCode: attempt.exitCode,
-                };
-                streaks.set(signature, streak);
-            }
-            streak.ids.push(attempt.callId);
-            streak.lastAt = attempt.at;
-            streak.lastExitCode = attempt.exitCode;
-        }
-        for (const signature of [...streaks.keys()].sort(compareText)) {
-            const streak = streaks.get(signature);
-            if (streak === undefined || streak.ids.length < thresholds.failedCommandRepeats)
-                continue;
-            const summary = `Identical ${streak.kind} command "${label}" failed ${String(streak.ids.length)} times with failure signature ${signature} and no relevant change between attempts.`;
-            flags.push({
-                kind: 'identical_failed_command',
-                severity: 'medium',
-                subject: label,
-                summary,
-                evidence: [
-                    ...streak.ids.map((id) => `command-attempt:${cleanText(id, 100)}`),
-                    `failure-signature:${signature}`,
-                    `repeat-count:${String(streak.ids.length)}`,
-                    `exit-code:${String(streak.lastExitCode)}`,
-                    `command-kind:${streak.kind}`,
-                ],
-                suggestedOwner: 'worker',
-                suggestedAction: `Fix the cause of the repeated ${streak.kind} failure or change the command inputs before retrying.`,
-                discriminator: `${commandKey}\u0000${signature}`,
-                observedAt: streak.lastAt,
-            });
         }
     }
     return flags;
@@ -290,6 +301,7 @@ function detectAgents(agents, now, thresholds) {
                     suggestedAction: 'Inspect the stalled agent and unblock, replace, or reassign its unfinished obligations.',
                     discriminator: '',
                     observedAt: now,
+                    sessionId,
                 });
             }
         }
@@ -311,6 +323,7 @@ function detectAgents(agents, now, thresholds) {
                 suggestedAction: 'Reassign the unfinished obligations of the idle agent or close them with evidence.',
                 discriminator: '',
                 observedAt: now,
+                sessionId,
             });
         }
     }
@@ -561,6 +574,7 @@ function detectEfforts(efforts, thresholds) {
             suggestedAction: 'Stop or redirect the work until a verified change or completed obligation is recorded.',
             discriminator: '',
             observedAt: current.at,
+            ...(effort.sessionId === undefined ? {} : { sessionId: cleanText(effort.sessionId, 120) }),
         });
     }
     return flags;
@@ -600,6 +614,9 @@ function detectObligations(obligations, ownerDecisions, now, thresholds) {
             suggestedAction: cleanText(nextAction, 240),
             discriminator: '',
             observedAt: now,
+            ...(decision.sessionId === undefined
+                ? {}
+                : { sessionId: cleanText(decision.sessionId, 120) }),
         });
     }
     for (const obligation of [...(obligations ?? [])].sort((left, right) => compareText(left.id, right.id))) {
@@ -634,6 +651,9 @@ function detectObligations(obligations, ownerDecisions, now, thresholds) {
                 suggestedAction: cleanText(nextAction, 240),
                 discriminator: '',
                 observedAt: now,
+                ...(obligation.sessionId === undefined
+                    ? {}
+                    : { sessionId: cleanText(obligation.sessionId, 120) }),
             });
             continue;
         }
@@ -661,16 +681,19 @@ function detectObligations(obligations, ownerDecisions, now, thresholds) {
             suggestedAction: cleanText(nextAction, 240),
             discriminator: '',
             observedAt: now,
+            ...(obligation.sessionId === undefined
+                ? {}
+                : { sessionId: cleanText(obligation.sessionId, 120) }),
         });
     }
     return flags;
 }
-function withRecurrence(drafts, claimedFixes) {
+function withRecurrence(drafts, claimedFixes, rootSessionId) {
     if (claimedFixes === undefined || claimedFixes.length === 0)
         return [...drafts];
     const result = [...drafts];
     for (const draft of drafts) {
-        const draftFingerprint = fingerprintFor(draft.kind, draft.subject, draft.discriminator);
+        const draftFingerprint = fingerprintFor(draft.kind, draft.subject, draft.discriminator, rootSessionId);
         let match;
         for (const fix of claimedFixes) {
             if (fix.id.trim() === '' || !Number.isFinite(fix.claimedAt))
@@ -706,11 +729,12 @@ function withRecurrence(drafts, claimedFixes) {
             suggestedAction: 'Reopen the problem and verify the claimed fix with fresh evidence before treating it as resolved.',
             discriminator: `${draft.kind}\u0000${match.id}`,
             observedAt: draft.observedAt,
+            ...(draft.sessionId === undefined ? {} : { sessionId: draft.sessionId }),
         });
     }
     return result;
 }
-function finalize(drafts, now, previous) {
+function finalize(drafts, now, previous, rootSessionId) {
     const sortedDrafts = [...drafts].sort((left, right) => compareText(left.kind, right.kind) ||
         compareText(left.subject, right.subject) ||
         compareText(left.discriminator, right.discriminator) ||
@@ -723,7 +747,7 @@ function finalize(drafts, now, previous) {
     }
     const activeByFingerprint = new Map();
     for (const draft of sortedDrafts) {
-        const fingerprint = fingerprintFor(draft.kind, draft.subject, draft.discriminator);
+        const fingerprint = fingerprintFor(draft.kind, draft.subject, draft.discriminator, rootSessionId);
         if (activeByFingerprint.has(fingerprint))
             continue;
         const id = redFlagIdFor(fingerprint);
@@ -743,6 +767,8 @@ function finalize(drafts, now, previous) {
             suggestedAction: draft.suggestedAction,
             fingerprint,
             active: true,
+            rootSessionId,
+            ...(draft.sessionId === undefined ? {} : { sessionId: draft.sessionId }),
         });
     }
     const closed = [];
@@ -777,7 +803,8 @@ export function collectSessionReviewRedFlags(input) {
         throw new TypeError('collectSessionReviewRedFlags requires a finite now timestamp');
     }
     const thresholds = resolveThresholds(input);
-    const previous = previousFlagsOf(input);
+    const rootSessionId = typeof input.rootSessionId === 'string' ? input.rootSessionId : '';
+    const previous = previousFlagsOf(input).filter((flag) => (flag.rootSessionId ?? '') === rootSessionId);
     const drafts = withRecurrence([
         ...detectReviewRounds(input.reviewRounds),
         ...detectCommandAttempts(input.commandAttempts, thresholds),
@@ -788,6 +815,6 @@ export function collectSessionReviewRedFlags(input) {
         ...detectWorkflowCycles(input.transitions),
         ...detectEfforts(input.efforts, thresholds),
         ...detectObligations(input.obligations, input.ownerDecisions, input.now, thresholds),
-    ], input.claimedFixes);
-    return finalize(drafts, input.now, previous);
+    ], input.claimedFixes, rootSessionId);
+    return finalize(drafts, input.now, previous, rootSessionId);
 }

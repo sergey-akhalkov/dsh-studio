@@ -51,6 +51,8 @@ export interface RedFlagReviewRound {
 /** One tool/job command observation, mapped from ShellResultObservation. */
 export interface RedFlagCommandAttempt {
   readonly callId: string
+  /** Observed session that ran the command; attempts never combine across sessions. */
+  readonly sessionId: string
   readonly command: string
   readonly at: number
   readonly exitCode: number
@@ -177,6 +179,8 @@ export interface RedFlagOwnerDecisionObservation {
 
 export interface SessionReviewRedFlagInput {
   readonly now: number
+  /** Root tree owning the observed facts; emitted flags carry this ownership. */
+  readonly rootSessionId?: string
   readonly thresholds?: Partial<SessionReviewRedFlagThresholds>
   readonly previousFlags?:
     | readonly SessionReviewRedFlag[]
@@ -217,6 +221,7 @@ interface DraftFlag {
   readonly suggestedAction: string
   readonly discriminator: string
   readonly observedAt: number
+  readonly sessionId?: string
 }
 
 function digestOf(value: string): string {
@@ -227,8 +232,10 @@ function fingerprintFor(
   kind: SessionReviewRedFlagKind,
   subject: string,
   discriminator: string,
+  rootSessionId = '',
 ): string {
-  return `${kind}:${digestOf(`${kind}\u0000${subject}\u0000${discriminator}`).slice(0, 32)}`
+  const identity = rootSessionId === '' ? discriminator : `${rootSessionId}\u0000${discriminator}`
+  return `${kind}:${digestOf(`${kind}\u0000${subject}\u0000${identity}`).slice(0, 32)}`
 }
 
 function redFlagIdFor(fingerprint: string): string {
@@ -414,9 +421,11 @@ function detectCommandAttempts(
   thresholds: SessionReviewRedFlagThresholds,
 ): DraftFlag[] {
   if (attempts === undefined || attempts.length === 0) return []
-  const byCommand = new Map<string, RedFlagCommandAttempt[]>()
+  const bySession = new Map<string, Map<string, RedFlagCommandAttempt[]>>()
   for (const attempt of attempts) {
+    const sessionId = attempt.sessionId?.trim() ?? ''
     if (
+      sessionId === '' ||
       !Number.isFinite(attempt.at) ||
       !Number.isFinite(attempt.exitCode) ||
       attempt.callId.trim() === ''
@@ -425,74 +434,82 @@ function detectCommandAttempts(
     }
     const commandKey = commandKeyOf(attempt.command)
     if (commandKey === '') continue
+    const byCommand = bySession.get(sessionId) ?? new Map<string, RedFlagCommandAttempt[]>()
     const list = byCommand.get(commandKey) ?? []
     list.push(attempt)
     byCommand.set(commandKey, list)
+    bySession.set(sessionId, byCommand)
   }
   const flags: DraftFlag[] = []
-  for (const commandKey of [...byCommand.keys()].sort(compareText)) {
-    const commandAttempts = byCommand.get(commandKey) ?? []
-    commandAttempts.sort(
-      (left, right) => left.at - right.at || compareText(left.callId, right.callId),
-    )
-    const label = cleanText(commandKey, 200)
-    let currentChange: string | undefined
-    const streaks = new Map<
-      string,
-      {
-        readonly ids: string[]
-        readonly kind: string
-        lastAt: number
-        lastExitCode: number
-      }
-    >()
-    for (const attempt of commandAttempts) {
-      const change = attempt.changeDigest ?? ''
-      if (currentChange === undefined) currentChange = change
-      else if (change !== currentChange) {
-        streaks.clear()
-        currentChange = change
-      }
-      if (attempt.exitCode === 0) {
-        streaks.clear()
-        continue
-      }
-      const signature = failureSignatureOf(attempt)
-      let streak = streaks.get(signature)
-      if (streak === undefined) {
-        streak = {
-          ids: [],
-          kind: attempt.kind ?? 'command',
-          lastAt: attempt.at,
-          lastExitCode: attempt.exitCode,
+  for (const sessionId of [...bySession.keys()].sort(compareText)) {
+    const byCommand = bySession.get(sessionId) as Map<string, RedFlagCommandAttempt[]>
+    const sessionLabel = cleanText(sessionId, 120)
+    for (const commandKey of [...byCommand.keys()].sort(compareText)) {
+      const commandAttempts = byCommand.get(commandKey) ?? []
+      commandAttempts.sort(
+        (left, right) => left.at - right.at || compareText(left.callId, right.callId),
+      )
+      const label = cleanText(commandKey, 200)
+      let currentChange: string | undefined
+      const streaks = new Map<
+        string,
+        {
+          readonly ids: string[]
+          readonly kind: string
+          lastAt: number
+          lastExitCode: number
         }
-        streaks.set(signature, streak)
+      >()
+      for (const attempt of commandAttempts) {
+        const change = attempt.changeDigest ?? ''
+        if (currentChange === undefined) currentChange = change
+        else if (change !== currentChange) {
+          streaks.clear()
+          currentChange = change
+        }
+        if (attempt.exitCode === 0) {
+          streaks.clear()
+          continue
+        }
+        const signature = failureSignatureOf(attempt)
+        let streak = streaks.get(signature)
+        if (streak === undefined) {
+          streak = {
+            ids: [],
+            kind: attempt.kind ?? 'command',
+            lastAt: attempt.at,
+            lastExitCode: attempt.exitCode,
+          }
+          streaks.set(signature, streak)
+        }
+        streak.ids.push(attempt.callId)
+        streak.lastAt = attempt.at
+        streak.lastExitCode = attempt.exitCode
       }
-      streak.ids.push(attempt.callId)
-      streak.lastAt = attempt.at
-      streak.lastExitCode = attempt.exitCode
-    }
-    for (const signature of [...streaks.keys()].sort(compareText)) {
-      const streak = streaks.get(signature)
-      if (streak === undefined || streak.ids.length < thresholds.failedCommandRepeats) continue
-      const summary = `Identical ${streak.kind} command "${label}" failed ${String(streak.ids.length)} times with failure signature ${signature} and no relevant change between attempts.`
-      flags.push({
-        kind: 'identical_failed_command',
-        severity: 'medium',
-        subject: label,
-        summary,
-        evidence: [
-          ...streak.ids.map((id) => `command-attempt:${cleanText(id, 100)}`),
-          `failure-signature:${signature}`,
-          `repeat-count:${String(streak.ids.length)}`,
-          `exit-code:${String(streak.lastExitCode)}`,
-          `command-kind:${streak.kind}`,
-        ],
-        suggestedOwner: 'worker',
-        suggestedAction: `Fix the cause of the repeated ${streak.kind} failure or change the command inputs before retrying.`,
-        discriminator: `${commandKey}\u0000${signature}`,
-        observedAt: streak.lastAt,
-      })
+      for (const signature of [...streaks.keys()].sort(compareText)) {
+        const streak = streaks.get(signature)
+        if (streak === undefined || streak.ids.length < thresholds.failedCommandRepeats) continue
+        const summary = `Identical ${streak.kind} command "${label}" failed ${String(streak.ids.length)} times with failure signature ${signature} and no relevant change between attempts.`
+        flags.push({
+          kind: 'identical_failed_command',
+          severity: 'medium',
+          subject: label,
+          summary,
+          evidence: [
+            ...streak.ids.map((id) => `command-attempt:${cleanText(id, 100)}`),
+            `failure-signature:${signature}`,
+            `repeat-count:${String(streak.ids.length)}`,
+            `exit-code:${String(streak.lastExitCode)}`,
+            `command-kind:${streak.kind}`,
+            `session:${sessionLabel}`,
+          ],
+          suggestedOwner: 'worker',
+          suggestedAction: `Fix the cause of the repeated ${streak.kind} failure or change the command inputs before retrying.`,
+          discriminator: `${commandKey}\u0000${signature}\u0000${sessionId}`,
+          observedAt: streak.lastAt,
+          sessionId: sessionLabel,
+        })
+      }
     }
   }
   return flags
@@ -536,6 +553,7 @@ function detectAgents(
             'Inspect the stalled agent and unblock, replace, or reassign its unfinished obligations.',
           discriminator: '',
           observedAt: now,
+          sessionId,
         })
       }
     }
@@ -558,6 +576,7 @@ function detectAgents(
           'Reassign the unfinished obligations of the idle agent or close them with evidence.',
         discriminator: '',
         observedAt: now,
+        sessionId,
       })
     }
   }
@@ -820,6 +839,7 @@ function detectEfforts(
         'Stop or redirect the work until a verified change or completed obligation is recorded.',
       discriminator: '',
       observedAt: current.at,
+      ...(effort.sessionId === undefined ? {} : { sessionId: cleanText(effort.sessionId, 120) }),
     })
   }
   return flags
@@ -864,6 +884,9 @@ function detectObligations(
       suggestedAction: cleanText(nextAction, 240),
       discriminator: '',
       observedAt: now,
+      ...(decision.sessionId === undefined
+        ? {}
+        : { sessionId: cleanText(decision.sessionId, 120) }),
     })
   }
   for (const obligation of [...(obligations ?? [])].sort((left, right) =>
@@ -897,6 +920,9 @@ function detectObligations(
         suggestedAction: cleanText(nextAction, 240),
         discriminator: '',
         observedAt: now,
+        ...(obligation.sessionId === undefined
+          ? {}
+          : { sessionId: cleanText(obligation.sessionId, 120) }),
       })
       continue
     }
@@ -925,6 +951,9 @@ function detectObligations(
       suggestedAction: cleanText(nextAction, 240),
       discriminator: '',
       observedAt: now,
+      ...(obligation.sessionId === undefined
+        ? {}
+        : { sessionId: cleanText(obligation.sessionId, 120) }),
     })
   }
   return flags
@@ -933,11 +962,17 @@ function detectObligations(
 function withRecurrence(
   drafts: readonly DraftFlag[],
   claimedFixes: readonly RedFlagClaimedFix[] | undefined,
+  rootSessionId: string,
 ): DraftFlag[] {
   if (claimedFixes === undefined || claimedFixes.length === 0) return [...drafts]
   const result = [...drafts]
   for (const draft of drafts) {
-    const draftFingerprint = fingerprintFor(draft.kind, draft.subject, draft.discriminator)
+    const draftFingerprint = fingerprintFor(
+      draft.kind,
+      draft.subject,
+      draft.discriminator,
+      rootSessionId,
+    )
     let match: RedFlagClaimedFix | undefined
     for (const fix of claimedFixes) {
       if (fix.id.trim() === '' || !Number.isFinite(fix.claimedAt)) continue
@@ -970,6 +1005,7 @@ function withRecurrence(
         'Reopen the problem and verify the claimed fix with fresh evidence before treating it as resolved.',
       discriminator: `${draft.kind}\u0000${match.id}`,
       observedAt: draft.observedAt,
+      ...(draft.sessionId === undefined ? {} : { sessionId: draft.sessionId }),
     })
   }
   return result
@@ -979,6 +1015,7 @@ function finalize(
   drafts: readonly DraftFlag[],
   now: number,
   previous: readonly SessionReviewRedFlag[],
+  rootSessionId: string,
 ): SessionReviewRedFlagCollection {
   const sortedDrafts = [...drafts].sort(
     (left, right) =>
@@ -995,7 +1032,12 @@ function finalize(
   }
   const activeByFingerprint = new Map<string, SessionReviewRedFlag>()
   for (const draft of sortedDrafts) {
-    const fingerprint = fingerprintFor(draft.kind, draft.subject, draft.discriminator)
+    const fingerprint = fingerprintFor(
+      draft.kind,
+      draft.subject,
+      draft.discriminator,
+      rootSessionId,
+    )
     if (activeByFingerprint.has(fingerprint)) continue
     const id = redFlagIdFor(fingerprint)
     const prior = previousById.get(id) ?? previousByFingerprint.get(fingerprint)
@@ -1014,6 +1056,8 @@ function finalize(
       suggestedAction: draft.suggestedAction,
       fingerprint,
       active: true,
+      rootSessionId,
+      ...(draft.sessionId === undefined ? {} : { sessionId: draft.sessionId }),
     })
   }
   const closed: SessionReviewRedFlag[] = []
@@ -1049,7 +1093,10 @@ export function collectSessionReviewRedFlags(
     throw new TypeError('collectSessionReviewRedFlags requires a finite now timestamp')
   }
   const thresholds = resolveThresholds(input)
-  const previous = previousFlagsOf(input)
+  const rootSessionId = typeof input.rootSessionId === 'string' ? input.rootSessionId : ''
+  const previous = previousFlagsOf(input).filter(
+    (flag) => (flag.rootSessionId ?? '') === rootSessionId,
+  )
   const drafts = withRecurrence(
     [
       ...detectReviewRounds(input.reviewRounds),
@@ -1063,6 +1110,7 @@ export function collectSessionReviewRedFlags(
       ...detectObligations(input.obligations, input.ownerDecisions, input.now, thresholds),
     ],
     input.claimedFixes,
+    rootSessionId,
   )
-  return finalize(drafts, input.now, previous)
+  return finalize(drafts, input.now, previous, rootSessionId)
 }
