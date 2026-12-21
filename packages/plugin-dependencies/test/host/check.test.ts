@@ -545,6 +545,17 @@ describe('fork rows', () => {
     expect(resultFor(outcome, 'fork').state).toBe('current')
   })
 
+  it('reports a decision for a new upstream major instead of accepting it', async () => {
+    const { outcome } = await check([fork], {
+      [npmUrl]: { versions: { '0.2.1-rc.3': {}, '1.0.0': {} } },
+    })
+    const result = resultFor(outcome, 'fork')
+    expect(result.state).toBe('decision')
+    expect(result.target).toBeNull()
+    expect(result.latest).toBe('1.0.0')
+    expect(result.detail).toContain('major version')
+  })
+
   it('reports current and says the fork is ahead when upstream is older', async () => {
     const { outcome } = await check([fork], {
       [npmUrl]: { versions: { '0.2.0': {} } },
@@ -654,6 +665,32 @@ describe('range rows', () => {
     expect(result.latestPrerelease).toBe(false)
     expect(result.detail).toContain('newest release inside the window is 0.2.2')
     expect(result.detail).not.toContain('0.2.3-rc.1')
+  })
+
+  it('offers an automation candidate when a newer admissible release is inside the window', async () => {
+    const engine = row({
+      id: 'engine',
+      shape: 'range',
+      runtime: 'dsh',
+      range: '>=0.2.2-rc.2 <0.3.0',
+      includePrerelease: true,
+      source: { kind: 'github', repository: 'o/r' },
+    })
+    const { outcome } = await check(
+      [engine],
+      {
+        [GITHUB_RELEASES]: [
+          { tag_name: 'v0.3.0', html_url: 'https://github.com/o/r/releases/tag/v0.3.0' },
+          { tag_name: 'v0.2.3', html_url: 'https://github.com/o/r/releases/tag/v0.2.3' },
+        ],
+      },
+      { runtimes: { dsh: '0.2.2-rc.2' } },
+    )
+    const result = resultFor(outcome, 'engine')
+    expect(result.state).toBe('current')
+    expect(result.target).toBeNull()
+    expect(result.candidate).toBe('0.2.3')
+    expect(result.latest).toBe('0.3.0')
   })
 
   it('keeps the local state when the release source is unreachable', async () => {

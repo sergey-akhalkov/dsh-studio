@@ -30,12 +30,16 @@ export interface CommandRunner {
       readonly cwd?: string
       readonly env?: NodeJS.ProcessEnv
       readonly signal?: AbortSignal
+      /** Override the runner's wall-clock bound for one call. */
+      readonly timeoutMs?: number
     },
   ): Promise<CommandResult>
 }
 
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024
-const TIMEOUT_MS = 120_000
+export const DEFAULT_TIMEOUT_MS = 120_000
+/** Publication gates such as `pnpm check` legitimately run longer than two minutes. */
+export const DEPENDENCY_TIMEOUT_MS = 30 * 60_000
 
 /**
  * Quote one argument for a Windows `cmd.exe /c` line. cmd re-parses the line,
@@ -82,7 +86,7 @@ export const defaultCommandRunner: CommandRunner = {
           ...(windowsShim ? { windowsVerbatimArguments: true } : {}),
           windowsHide: true,
           maxBuffer: MAX_OUTPUT_BYTES,
-          timeout: TIMEOUT_MS,
+          timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
           encoding: 'utf8',
         },
         (error, stdout, stderr) => {
@@ -109,3 +113,18 @@ export const defaultCommandRunner: CommandRunner = {
     })
   },
 }
+
+/** Wrap a runner with a default wall-clock bound for long dependency work. */
+export function withTimeout(runner: CommandRunner, timeoutMs: number): CommandRunner {
+  return {
+    run(command, args, options = {}) {
+      return runner.run(command, args, { ...options, timeoutMs: options.timeoutMs ?? timeoutMs })
+    },
+  }
+}
+
+/** The dependency job's runner: long gates while preserving cancellation and ownership. */
+export const dependencyCommandRunner: CommandRunner = withTimeout(
+  defaultCommandRunner,
+  DEPENDENCY_TIMEOUT_MS,
+)

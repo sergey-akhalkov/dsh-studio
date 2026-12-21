@@ -802,6 +802,9 @@ describe('bootstrap and sync', () => {
     expect(creates).toHaveLength(1)
     expect(creates[0]?.rrule).toBe('DTSTART:20260101T000000Z\nRRULE:FREQ=DAILY')
     expect(creates[0]?.prompt).toContain('"backlog-dependency-update" skill')
+    expect(creates[0]?.prompt).toContain('backlog_dependency')
+    expect(creates[0]?.prompt).toContain('let backlog_dependency acquire and release')
+    expect(creates[0]?.prompt).not.toContain('backlog_lock')
     expect(creates[0]?.prompt).toContain(backlogTaskMarker('dependency-update', checkout, REGISTRY))
     expect(creates[0]?.cwd).toBe(checkout)
     // The already scheduled jobs keep their tasks and are neither rewritten nor removed.

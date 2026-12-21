@@ -23,8 +23,13 @@ export interface CommandRunner {
         readonly cwd?: string;
         readonly env?: NodeJS.ProcessEnv;
         readonly signal?: AbortSignal;
+        /** Override the runner's wall-clock bound for one call. */
+        readonly timeoutMs?: number;
     }): Promise<CommandResult>;
 }
+export declare const DEFAULT_TIMEOUT_MS = 120000;
+/** Publication gates such as `pnpm check` legitimately run longer than two minutes. */
+export declare const DEPENDENCY_TIMEOUT_MS: number;
 /**
  * Resolve one external CLI for `execFile`. A Windows CLI installed as a
  * `.cmd`/`.ps1` shim (`openspec`) cannot be spawned directly, so it runs
@@ -36,3 +41,7 @@ export declare function commandInvocation(command: string, args: readonly string
 };
 /** The real runner: no shell, bounded time and output, errors reported as exit codes. */
 export declare const defaultCommandRunner: CommandRunner;
+/** Wrap a runner with a default wall-clock bound for long dependency work. */
+export declare function withTimeout(runner: CommandRunner, timeoutMs: number): CommandRunner;
+/** The dependency job's runner: long gates while preserving cancellation and ownership. */
+export declare const dependencyCommandRunner: CommandRunner;

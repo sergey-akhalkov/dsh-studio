@@ -42,6 +42,11 @@ export interface CheckRow {
     /** Release tag for a commit row's target. */
     readonly tag?: string;
     readonly presence: PresenceFact | null;
+    /**
+     * The newest admissible release inside a range row's declared window that is
+     * newer than the running value. Automation-only; the dashboard ignores it.
+     */
+    readonly candidate?: string | null;
 }
 /** The result of one complete check. */
 export interface CheckOutcome {

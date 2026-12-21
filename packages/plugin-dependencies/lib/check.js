@@ -212,6 +212,7 @@ async function evaluateRange(row, budget, runtimes, presence) {
     let information = '';
     let latest = null;
     let latestPrerelease = false;
+    let candidate = null;
     try {
         const releases = await releasesFor(row, new RowBudget(budget, 1));
         const normalized = normalizeRange(range);
@@ -237,6 +238,12 @@ async function evaluateRange(row, budget, runtimes, presence) {
             if (newest !== undefined && compareVersions(newest.version, inside.version) > 0) {
                 information += ` ${newest.release.version} is outside the window.`;
             }
+            const runningVersion = parseVersion(running);
+            if (position === 'inside' &&
+                runningVersion !== undefined &&
+                compareVersions(inside.version, runningVersion) > 0) {
+                candidate = inside.release.version;
+            }
         }
         else if (newest !== undefined) {
             information = ` The newest release ${newest.release.version} is outside the window.`;
@@ -258,6 +265,7 @@ async function evaluateRange(row, budget, runtimes, presence) {
             releaseAvailable,
             releaseUrl,
             presence,
+            candidate,
         };
     }
     return {
@@ -297,6 +305,14 @@ async function evaluateFork(row, budget, presence) {
         presence,
     };
     if (compareVersions(newest.version, pinned) > 0) {
+        if (newest.version.major !== pinned.major) {
+            return {
+                ...base,
+                state: 'decision',
+                target: null,
+                detail: `Upstream ${newest.release.version} changes the major version from ${row.pinned}; rebasing the fork is a decision.`,
+            };
+        }
         return {
             ...base,
             state: 'update',
