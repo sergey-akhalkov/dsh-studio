@@ -314,9 +314,13 @@ Represent policy refusal as a terminal review outcome for its affected inputs.
 Extend the existing terminal-error decision in `review.ts` to evaluate the
 failure class together with the trusted persisted diagnostic.
 
-An `invalid-output` error retains its existing terminal behavior. A confirmed
-policy refusal receives the additional admission restriction. Other
-permission failures retain their existing handling.
+An `invalid-output` error retains its existing terminal behavior. When an
+owner-authorized exceptional unchanged round ends without a new verdict, the
+prior authoritative `FINDINGS` or terminal `ERROR` record remains unchanged
+and the failure diagnostic stays on the run; mandatory publication of a
+malformed-output `ERROR` record applies only when no prior blocking verdict is
+preserved. A confirmed policy refusal receives the additional admission
+restriction. Other permission failures retain their existing handling.
 
 Apply the same record-aware decision wherever terminal review state is
 interpreted, including:
@@ -976,8 +980,11 @@ failures do not become findings.
 ### Review budget
 
 The existing budget of one initial review and at most one repair and
-re-review applies to each unit. Only a reproduced in-envelope P0 blocks
-approval. The additional P1-only repair budget is zero.
+re-review applies to each unit. Approval is blocked for a reproduced
+in-envelope P0 or a confirmed nonconformance to approved requirements,
+including a blocking conformance gap whose general severity is P1 such as a
+`spec-conformance` finding or a conformance ledger `gap` row. The additional
+repair budget applies only to non-blocking P1 observations and is zero.
 
 The policy admission restriction is an outcome-specific safety rule.
 It does not impose a numerical cap on otherwise eligible engine review
@@ -1288,6 +1295,9 @@ Verify phase-specific evidence selection, shared severity consistency,
 read-only boundaries, required artifact coverage, digest and unit-key
 placement, `input.extra`, complete prior findings, focused confirmations,
 conflict evidence, and the existing verdict schema.
+
+Prompt acceptance verifies that a single P1 `spec-conformance` finding
+requires `FINDINGS` rather than `PASS`.
 
 Use a synthetic workspace coordination example with an eligible manager,
 a workspace transition, a successor, previously accepted history, and

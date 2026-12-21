@@ -6007,6 +6007,49 @@ describe('review prompt guidance', () => {
     expect(withoutConformance).not.toContain('## Conformance ledger')
     expect(withoutConformance).not.toContain('## Prior conformance ledger')
   })
+
+  it('requires FINDINGS for a single P1 spec-conformance finding in every rendered instruction', () => {
+    const prompts = [
+      renderReviewPrompt({
+        instruction: 'review-spec',
+        rule: 'spec-review',
+        change: 'auth',
+        scope: 'whole',
+        phase: 'spec',
+        digest: TASK_DIGEST,
+        snapshot: false,
+      }),
+      renderReviewPrompt({
+        instruction: 'review-task',
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        digest: TASK_DIGEST,
+        snapshot: false,
+        task: { id: TASK_ID, number: '1.1', text: 'Do the thing' },
+      }),
+      renderReviewPrompt({
+        instruction: 'review-integration',
+        rule: 'integration-review',
+        change: 'auth',
+        scope: 'whole',
+        phase: 'integration',
+        digest: TASK_DIGEST,
+        snapshot: false,
+      }),
+    ]
+    for (const prompt of prompts) {
+      expect(prompt).toContain(
+        'a P1 finding of class `spec-conformance` (a demonstrated failure of an approved requirement, scenario, proposal goal, or design decision) forces FINDINGS even at severity P1 and is never deferred',
+      )
+      expect(prompt).toContain(
+        'FINDINGS is required for at least one reproduced P0 or blocking conformance gap',
+      )
+      expect(prompt).toContain(
+        'repair only reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records',
+      )
+    }
+  })
 })
 
 describe('mixed findings guidance', () => {

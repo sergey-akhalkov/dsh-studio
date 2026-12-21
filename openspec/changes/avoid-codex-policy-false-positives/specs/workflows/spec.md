@@ -244,6 +244,11 @@ incomplete, or malformed required conformance coverage as invalid output; and ne
 An explicit `CYBER_POLICY` refusal SHALL settle the affected review as a terminal `ERROR` without
 accepting partial reviewer output as a verdict.
 
+An owner-authorized exceptional unchanged round that ends without a new verdict SHALL preserve any
+prior authoritative `FINDINGS` or terminal `ERROR` record unchanged and SHALL record its failure
+diagnostic on the run. Mandatory publication of an `ERROR` record with the `invalid-output` failure
+class for a malformed response applies only when no prior blocking verdict is preserved.
+
 When a host-confirmed policy recovery attempt fails transiently while the original refusal
 remains current, the engine SHALL settle the recovery run once with its own failure diagnostics
 and MUST NOT publish a replacement review record or approval. This exception takes precedence
@@ -264,7 +269,15 @@ The original refusal SHALL remain authoritative.
 #### Scenario: Malformed verdict
 
 - **WHEN** the reviewer returns no single matching verdict, an invalid severity, missing, incomplete, or malformed required conformance coverage, or prose only
+- **AND** no prior blocking verdict is preserved by an owner-authorized exceptional unchanged round
 - **THEN** an `ERROR` record with the `invalid-output` failure class is written, no `PASS` exists, and the run names the failure and the next action
+
+#### Scenario: Exceptional restart with a malformed response preserves the prior verdict
+
+- **WHEN** an owner-authorized exceptional unchanged round ends without a new verdict because the reviewer returns prose only or another malformed response
+- **THEN** the prior authoritative `FINDINGS` or terminal `ERROR` record remains byte-for-byte unchanged and no replacement `ERROR` record is published
+- **AND** the failed run records the `invalid-output` failure diagnostic
+- **AND** no subsequent ordinary start activates a reviewer for the unchanged unit
 
 #### Scenario: A P1 conformance gap is blocking
 
@@ -467,7 +480,8 @@ start — MUST NOT count as a settled round. Subject to policy refusal admission
 blocking settlement exists the next start for that unit SHALL resume the interrupted verdict-less
 run when it is resumable; otherwise the next eligible close starts one fresh round and supersedes
 the predecessor. When a prior `FINDINGS` or terminal `ERROR` exists, an owner-authorized exceptional
-round that ends without a new verdict preserves that prior settlement and ordinary suppression.
+round that ends without a new verdict, including a malformed response, preserves that prior
+settlement and ordinary suppression.
 A published round is never resumed as verdict-less, even when the crash left the run file unstamped.
 
 A current `CYBER_POLICY` refusal without a valid host-confirmed authorization for the pending
