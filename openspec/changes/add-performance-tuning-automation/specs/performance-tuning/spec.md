@@ -411,9 +411,10 @@ independently and MUST NOT combine them into a weighted score.
 
 #### Scenario: Concurrent results have unequal critical paths
 
-- **WHEN** two concurrent tasks each review for 12 minutes with an attainable six-minute baseline, one
-  is followed by mandatory 12-minute tests and the other by six-minute tests, and the owner waits for
-  both results in confirmed or estimated mode
+  - **WHEN** two concurrent tasks each review for 12 minutes with an attainable six-minute baseline,
+    the first task's mandatory 12-minute tests and the second task's six-minute tests start simultaneously
+    with their respective reviews rather than after them, and the owner waits for both results in
+    confirmed or estimated mode
 - **THEN** each wait is capped by its own task's proven critical-path reduction before the intervals are
   unioned, owner impact is zero, the candidate carries `no-positive-impact`, and selection is quiet
 
