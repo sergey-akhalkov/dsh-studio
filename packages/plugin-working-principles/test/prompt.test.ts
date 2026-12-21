@@ -199,9 +199,9 @@ describe('effective defaultOnPending in the working contract', () => {
     const assembled = assemble(prompt, 'enabled (reversible)').replace(/\s+/gu, ' ')
     expect(prompt.sections).toHaveLength(1)
     expect(assembled).toContain(
-      'Managed: Host auto-intake, whole-scope reassessment (milestones, always-on Session Execution Review every 30 accumulated active minutes)',
+      'Managed: Host auto-intake, whole-scope reassessment (milestones, Session Execution Review per 30 active minutes)',
     )
-    expect(assembled).toContain('early/late standalone lanes, worker reuse, review requests')
+    expect(assembled).toContain('early/late lanes, worker reuse, review requests')
     expect(assembled).toContain('Host-confirmed assignments/verified waits')
     expect(assembled).toContain(
       'check coverage, split independent work, resolve gaps, decide semantics',
@@ -254,9 +254,7 @@ describe('effective defaultOnPending in the working contract', () => {
       const assembled = assemble(prompt, mode.name)
       expect(Buffer.byteLength(assembled, 'utf8'), mode.name).toBeLessThanOrEqual(6300)
       expect(Buffer.byteLength(assembled, 'utf8') / 4, mode.name).toBeLessThanOrEqual(1575)
-      expect(assembled).toContain(
-        'always-on Session Execution Review every 30 accumulated active minutes',
-      )
+      expect(assembled).toContain('Session Execution Review per 30 active minutes')
     }
   })
 })

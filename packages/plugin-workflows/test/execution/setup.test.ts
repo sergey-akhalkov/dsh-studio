@@ -64,6 +64,8 @@ const EXPECTED_WORKFLOWS_CONFIG = {
 
 const EXPECTED_GOAL_CONTINUITY_CONFIG = {
   enabled: true,
+  // The legacy supervisor is checkpoint-only; the Goal Controller owns execution.
+  supervise: false,
   resumeAfterRestart: 'unattended',
   resumeAfterUserStop: 'never',
   autoGoal: 'substantial',

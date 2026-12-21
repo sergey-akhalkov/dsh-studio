@@ -120,10 +120,11 @@ describe('setup lazy MCP configuration', () => {
     expect(patch).not.toContain('@dsh-studio/plugin-nuphus-mcp')
     expect(patch).not.toContain('nuphus-mcp')
     expect(patch).not.toContain('ui-cua')
-    // The telegram bridge, the opt-in session-retro row, and the backlog
-    // automation row are the disabled rows.
+    // The telegram bridge, the opt-in session-retro row, the backlog
+    // automation row, and the retired stock goal-round-driver row (goal
+    // execution now belongs to the Goal Controller) are the disabled rows.
     expect(patch).not.toContain('- id: dsh-studio-verification-gate')
-    expect(patch.match(/disabled:/g)?.length).toBe(3)
+    expect(patch.match(/disabled:/g)?.length).toBe(4)
     expect(patch).toContain('serverName: serena')
   })
 
