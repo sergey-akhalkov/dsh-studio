@@ -6,9 +6,9 @@ import { reviewStoreOf } from './definitions.js';
 import { reviewDigest } from './evidence.js';
 import { reconcileConflictObligation } from './merge-authorization.js';
 import { beginPendingPublication, completePendingPublicationPath, priorApprovalBytes, readPendingPublications, replacePendingPublications, rollbackPendingPublication, settlePendingPublication, withPendingPublicationJournalLock, } from './publication-journal.js';
-import { beginReviewAttempt, concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, containedRecordTarget, isTerminalReviewRecord, policyRefusalFor, policyRefusalGuidance, portableApprovalPath, preparedReviewDigest, publishReviewOutcome, readReviewRecordFingerprint, readSettledReviewRound, recordReviewFailure, reviewDisposition, reviewRecordPathOf, sectionReviewDigest, settleStoredReviewRound, } from './review.js';
+import { beginReviewAttempt, concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, containedRecordTarget, exceptionalPolicyRefusalEvidence, isTerminalReviewRecord, policyRefusalFor, policyRefusalGuidance, portableApprovalPath, preparedReviewDigest, publishReviewOutcome, readReviewRecordFingerprint, readSettledReviewRound, recordReviewFailure, reviewDisposition, reviewRecordPathOf, sectionReviewDigest, settleStoredReviewRound, } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
-import { isCyberPolicyRecord, policyReviewerFingerprint, } from './review-policy.js';
+import { isCyberPolicyRecord, policyRecordFingerprint, policyReviewerFingerprint, } from './review-policy.js';
 import { ReviewQueue, retryDelayMs, } from './review-queue.js';
 import { readReviewThreadEntry, readReviewThreadSequenceStrict, reviewThreadSettlementSequence, } from './review-snapshot.js';
 import { sameWorkspace, setRunStatus, settleStep, stampReviewPhase, workspaceStoreKey, } from './runs.js';
@@ -1080,10 +1080,19 @@ export class ReviewScheduler {
                     const at = Date.now();
                     const message = error instanceof Error ? error.message : String(error);
                     const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${message}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`;
+                    const attempts = Math.max(1, entry.file.attempts ?? this.queue.attemptsOf(entry.file.id));
+                    const policyRefusal = await exceptionalPolicyRefusalEvidence({
+                        request: { ...entry.request, attempts },
+                        failureClass,
+                        error,
+                        attempts,
+                    });
                     const failed = setRunStatus(settleStep(entry.run, entry.request.step.id, 'failed', {
                         at,
                         reason,
                         failureClass,
+                        attempts,
+                        ...(policyRefusal === undefined ? {} : { policyRefusal }),
                     }), 'failed', at, reason);
                     await this.host.persistRun(entry.workspace, failed).catch(() => undefined);
                     this.host.releaseOwnerOverride?.(entry.run.id);
@@ -1220,7 +1229,7 @@ export class ReviewScheduler {
         // queued or supervisor retry must not start another reviewer on unchanged
         // inputs. An unconsumed explicit request stays the owner's fresh round, so a
         // rejected stored PASS leaves it to dispatch instead of consuming it.
-        const stored = await this.storedVerdictFor(entry, entry.policyRecovery !== undefined, policyChanged);
+        const stored = await this.storedVerdictFor(entry, entry.policyRecovery !== undefined, policyChanged, refusal);
         if (stored !== undefined && (await this.settleStoredVerdict(entry, stored)))
             return;
         // The stored-verdict read may have awaited; disposal or a successor can
@@ -1377,6 +1386,7 @@ export class ReviewScheduler {
         if (request.step.review === undefined)
             return undefined;
         const recordId = request.prepared.section?.recordId ?? entry.taskId;
+        const listRuns = this.host.listRuns;
         return policyRefusalFor({
             workspace: entry.workspace,
             definition: request.definition,
@@ -1390,6 +1400,7 @@ export class ReviewScheduler {
                 ? {}
                 : { conflictAt: request.prepared.resolutionRevision.conflictAt }),
             ...(request.signal === undefined ? {} : { signal: request.signal }),
+            ...(listRuns === undefined ? {} : { readRuns: () => listRuns(entry.workspace) }),
         }).catch(() => undefined);
     }
     policyBindingFor(entry, refusal) {
@@ -1405,7 +1416,7 @@ export class ReviewScheduler {
             reviewerFingerprint: policyReviewerFingerprint(entry.request.reviewer),
         };
     }
-    async storedVerdictFor(entry, policyAuthorized = false, policyChanged = false) {
+    async storedVerdictFor(entry, policyAuthorized = false, policyChanged = false, policyRefusal) {
         const request = entry.request;
         if (request.step.review === undefined)
             return undefined;
@@ -1496,6 +1507,14 @@ export class ReviewScheduler {
             return undefined;
         if (isCyberPolicyRecord(matched.record)) {
             return policyAuthorized || policyChanged ? undefined : matched;
+        }
+        if (policyAuthorized &&
+            policyRefusal?.basis === 'run-diagnostic' &&
+            policyRefusal.blocked === true &&
+            policyRefusal.recordPath === matched.recordPath &&
+            policyRefusal.record.digest === matched.digest &&
+            policyRefusal.recordFingerprint === policyRecordFingerprint(matched.record)) {
+            return undefined;
         }
         // A direct owner confirmation authorizes one exceptional unchanged round;
         // the host revalidates it against the exact settled verdict here, under the
@@ -1778,8 +1797,22 @@ export class ReviewScheduler {
     /** Preserve the prior verdict when an exceptional attempt ends without one. */
     async settleExceptionalWithoutVerdict(entry, error, failureClass, quarantine) {
         const at = Date.now();
+        const request = this.attemptRequest(entry);
+        const attempts = request.attempts ?? 1;
+        const policyRefusal = await exceptionalPolicyRefusalEvidence({
+            request: { ...request, attempts },
+            failureClass,
+            error,
+            attempts,
+        });
         const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${error}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`;
-        const failed = setRunStatus(settleStep(entry.run, entry.request.step.id, 'failed', { at, reason, failureClass }), 'failed', at, reason);
+        const failed = setRunStatus(settleStep(entry.run, entry.request.step.id, 'failed', {
+            at,
+            reason,
+            failureClass,
+            attempts,
+            ...(policyRefusal === undefined ? {} : { policyRefusal }),
+        }), 'failed', at, reason);
         await this.host.persistRun(entry.workspace, failed).catch(() => undefined);
         this.host.releaseOwnerOverride?.(entry.run.id);
         this.lastSettled.set(entry.run.id, {
@@ -2010,10 +2043,21 @@ export class ReviewScheduler {
                 const now = Date.now();
                 const failure = finalOutcome.result;
                 const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failure.failureClass}: ${failure.error}); the prior blocking verdict is preserved and the failure diagnostic stays on the run`;
+                const request = this.attemptRequest(entry);
+                const attempts = request.attempts ?? 1;
+                const policyRefusal = await exceptionalPolicyRefusalEvidence({
+                    request: { ...request, attempts },
+                    failureClass: failure.failureClass,
+                    error: failure.error,
+                    priorRecordText: priorRecordBytes,
+                    attempts,
+                });
                 const failedRun = setRunStatus(settleStep(entry.run, entry.request.step.id, 'failed', {
                     at: now,
                     reason,
                     failureClass: failure.failureClass,
+                    attempts,
+                    ...(policyRefusal === undefined ? {} : { policyRefusal }),
                 }), 'failed', now, reason);
                 await this.host.persistRun(entry.workspace, failedRun).catch(() => undefined);
                 this.host.releaseOwnerOverride?.(entry.run.id);
