@@ -5,9 +5,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { localRecordError } from '../src/host/projection.ts'
 import {
   FINDING_CLASSES,
+  type FindingClass,
   normalizeFindingClass,
   parseReviewVerdict,
-  type FindingClass,
 } from '../src/host/review.ts'
 import {
   conformanceRowsError,

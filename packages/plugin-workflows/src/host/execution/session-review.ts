@@ -273,7 +273,8 @@ export function observeSessionReview(
   const delegation =
     input.childDelegation ??
     existing?.childDelegation ??
-    parentSession?.childDelegation ?? rootSession?.childDelegation ??
+    parentSession?.childDelegation ??
+    rootSession?.childDelegation ??
     'allowed'
   const delegationSource =
     input.delegationSource ??
