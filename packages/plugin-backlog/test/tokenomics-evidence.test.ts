@@ -266,6 +266,7 @@ describe('tokenomics evidence authorization and refusal order', () => {
       expect.arrayContaining(['extra-session', 'research-session', 'caller-session']),
     )
     expect(sourceCalls.find((query) => query.kind === 'research')).toMatchObject({
+      root: AUTOMATION_CHECKOUT,
       kind: 'research',
       include: expect.arrayContaining(['research-session', 'caller-session']),
     })
@@ -786,7 +787,7 @@ describe('separate research accounting at its own cutoff', () => {
     expect(workloadQuery).toMatchObject({ root: BOUND_ROOT, from: T - DAY, to: T })
     expect(workloadQuery?.exclude).toEqual(expect.arrayContaining(['research-investigation']))
     expect(researchQuery).toMatchObject({
-      root: BOUND_ROOT,
+      root: AUTOMATION_CHECKOUT,
       from: T - DAY,
       to: now,
       include: ['research-investigation'],

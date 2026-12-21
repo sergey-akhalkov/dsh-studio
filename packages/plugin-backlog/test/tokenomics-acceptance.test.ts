@@ -12,7 +12,7 @@ import {
   step,
 } from '../../plugin-observability/test/fixtures/evidence.ts'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
-import { parseBacklogConfig } from '../src/host/config.ts'
+import { parseBacklogConfig, resolveCheckoutPath } from '../src/host/config.ts'
 import { buildPublishTool, type PublishInput } from '../src/host/publisher.ts'
 import {
   applyBacklogTasks,
@@ -111,7 +111,7 @@ beforeEach(() => {
   cleanups.push(() => rmSync(base, { recursive: true, force: true }))
   dshHome = join(base, 'dsh-home')
   project = join(base, 'main')
-  automation = join(base, 'automation')
+  automation = resolveCheckoutPath(project)
   mkdirSync(dshHome, { recursive: true })
   mkdirSync(join(project, '.dsh', 'workflows', 'runs'), { recursive: true })
   mkdirSync(automation, { recursive: true })
@@ -250,7 +250,7 @@ const acceptanceSessions = Array.from({ length: 0 }, (_unused, index) =>
   fixtureSession(`placeholder-${String(index)}`, [], { cwd: '/placeholder' }),
 )
 
-function seedSessions(cwd: string) {
+function seedSessions() {
   const workEvents = [
     human(T - 3 * HOUR),
     ...step(1, T - 3 * HOUR, 10 * MINUTE),
@@ -268,9 +268,9 @@ function seedSessions(cwd: string) {
     event('step/start', { turn: 2, step: 1 }, T - 2 * HOUR - 40 * MINUTE),
     message(T - 2 * HOUR - 39 * MINUTE, 50_000, { output: 1000 }),
   ]
-  const work1 = fixtureSession('work-1', workEvents, { cwd })
+  const work1 = fixtureSession('work-1', workEvents, { cwd: project })
   const child = fixtureSession('child-1', [...workEvents, ...childOwn], {
-    cwd,
+    cwd: project,
     parent: 'work-1',
     inheritedEventCount: workEvents.length,
   })
@@ -292,7 +292,7 @@ function seedSessions(cwd: string) {
       }),
       closer('completed', T - 2 * HOUR + 4 * MINUTE),
     ],
-    { cwd },
+    { cwd: project },
   )
   const orphan = fixtureSession(
     'orphan-child',
@@ -301,7 +301,7 @@ function seedSessions(cwd: string) {
       message(T - HOUR + MINUTE, 1000, { output: 100 }),
       closer('completed', T - HOUR + 2 * MINUTE),
     ],
-    { cwd, parent: 'missing-parent' },
+    { cwd: project, parent: 'missing-parent' },
   )
   const old = fixtureSession(
     'old-work',
@@ -311,33 +311,33 @@ function seedSessions(cwd: string) {
       message(T - 30 * HOUR + MINUTE, 500),
       closer('completed', T - 30 * HOUR + 2 * MINUTE),
     ],
-    { cwd },
+    { cwd: project },
   )
   const research = fixtureSession(
     'research-1',
     [
-      human(T - 45 * MINUTE),
-      ...step(1, T - 45 * MINUTE, 2 * MINUTE),
-      message(T - 44 * MINUTE, 900),
-      closer('completed', T - 43 * MINUTE),
+      human(T + 2 * MINUTE),
+      ...step(1, T + 2 * MINUTE, 2 * MINUTE),
+      message(T + 3 * MINUTE, 900),
+      closer('completed', T + 4 * MINUTE),
     ],
-    { cwd },
+    { cwd: automation },
   )
   const researchChild = fixtureSession(
     'research-child',
     [
-      ...step(1, T - 45 * MINUTE + MINUTE, MINUTE),
-      message(T - 45 * MINUTE + 90_000, 50),
-      closer('completed', T - 43 * MINUTE),
+      ...step(1, T + 2 * MINUTE + 30_000, MINUTE),
+      message(T + 3 * MINUTE + 30_000, 50),
+      closer('completed', T + 4 * MINUTE),
     ],
-    { cwd, parent: 'research-1' },
+    { cwd: automation, parent: 'research-1' },
   )
   return [work1, child, work2, orphan, old, research, researchChild]
 }
 
 describe('tokenomics isolated acceptance: collection and accounting', () => {
   it('exercises all three measurement modes, four components, tariffs, boundaries, subscription limits, attempts, unlinked children, adjacent windows, and insufficient outcomes', async () => {
-    const sessions = seedSessions(project)
+    const sessions = seedSessions()
     acceptanceSessions.splice(0, acceptanceSessions.length, ...sessions)
     writeFileSync(
       join(project, '.dsh', 'tokenomics.json'),
