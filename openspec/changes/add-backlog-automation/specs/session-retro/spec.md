@@ -41,3 +41,17 @@ windows.
 
 - **WHEN** the skill runs in a checkout other than this repository
 - **THEN** the publication entry point loads from the bundle and no repository-local script is required
+
+### Requirement: Quiet issues close and returning ideas reopen
+
+After four consecutive fully evaluated windows without recurrence, the run SHALL close an open retro issue with one `retro:one-off` comment. A missed, failed, or insufficiently observed window MUST NOT count as a quiet observation. An open issue carrying `openspec-apply-done` awaits backlog release closeout and MUST NOT be closed or counted as a quiet observation by the retrospective; its closure remains part of release closeout. A later recurrence SHALL reopen the canonical issue with one marked evidence comment and apply its earned priority labels.
+
+#### Scenario: A quiet idea returns
+
+- **WHEN** four verified quiet windows close an issue and a later window independently supports it again
+- **THEN** the same issue reopens with one new comment, and replaying that window preserves its comment count
+
+#### Scenario: An implemented issue awaits release closeout
+
+- **WHEN** an open `retro` issue carries `openspec-apply-done` through four consecutive fully observed quiet windows before the release closes it
+- **THEN** the retrospective adds no `retro:one-off` comment, does not close it, and leaves closure to release closeout

@@ -34,13 +34,14 @@ Live GitHub App credentials, the Desktop profile, and the owner's `~/.dsh` are n
   the pinned rerun below records the current count and revision); `pnpm validate:repo` — no
   problems; `pnpm validate:composition` — setup composes on DSH 0.2.2-rc.2;
   `pnpm validate:installer` — install.ps1 enables setup on DSH 0.2.2-rc.2.
-- `openspec validate add-backlog-automation --strict` — exit 1 only on long-requirement
-  warnings (no structural errors reported).
+- `openspec validate add-backlog-automation --strict` — exit 0 with no errors or warnings after the R3
+  backlog-spec repair (45 long-requirement warnings before, 0 after).
 
-## Pinned integrated-revision verification (docs-lane revision f480152)
+## Pinned integrated-revision verification (earlier docs-lane revision f480152)
 
 Revision: `f4801522e602d241b84812caeb5764828b7949e4` (branch `lead/fix-docs`, based on `main`
-`71df21b53`; clean tracked tree). All commands were run on this one revision:
+`71df21b53`; clean tracked tree). This is historical evidence only; it does not bind the final
+integrated revision after the repair lanes. All commands were run on this one revision:
 
 - `pnpm gen:check` — exit 0: `gen:check: 1066 generated files match (29 plugin(s))`.
 - `pnpm validate:repo` — exit 0: 2560 files scanned, 29 plugin packages, AGENTS.md 16000 bytes
@@ -123,5 +124,6 @@ lead.
   recovery, second tick reporting existing PR without another worker).
 - Run 10.6 integrated #55 and migration regressions in that same environment and record
   results plus deployment prerequisites before lifting the activation hold.
-- 10.1 full `pnpm check` on the pinned integrated revision (with the configured worker pool)
-  and resolution/acceptance of the strict openspec warning output remain lead-owned.
+- 10.1 full `pnpm check` on the final pinned integrated revision (with the configured worker pool)
+  and recording that revision SHA remain lead-owned; the change's strict validation now exits 0 without
+  warnings after the R3 repair.

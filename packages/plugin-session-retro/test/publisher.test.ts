@@ -1639,6 +1639,35 @@ describe('session-retro publication', () => {
     expect(issue.state).toBe('CLOSED')
   })
 
+  it('keeps an implemented issue awaiting release open through four quiet windows while an ordinary retro issue closes', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const awaitingRelease = fake.seed({
+      number: 21,
+      labels: ['retro', 'openspec-apply-done'],
+      body: '<!-- dsh-studio:retro-key=idea-implemented-1 -->',
+    })
+    const ordinary = fake.seed({
+      number: 22,
+      labels: ['retro'],
+      body: '<!-- dsh-studio:retro-key=idea-quiet-1 -->',
+    })
+    for (let index = 0; index < 4; index += 1) {
+      const now = NOW + index * DAY
+      const window = windowFor(loadProgress(progressFile(root)), now)
+      const planFile = await writePlan(root, planFor(window, []))
+      const { result, error } = runPublish(fake, root, planFile, now)
+      expect(error).toBeUndefined()
+      if (index < 3) expect(result?.closed).toEqual([])
+      else expect(result?.closed).toEqual([22])
+    }
+    expect(awaitingRelease.state).toBe('OPEN')
+    expect(awaitingRelease.comments).toEqual([])
+    expect(ordinary.state).toBe('CLOSED')
+    expect(ordinary.comments).toHaveLength(1)
+    expect(ordinary.comments[0]).toContain('retro:one-off')
+  })
+
   it('does not count a gap as a quiet window and resets the streak', async () => {
     const root = await tempRepo()
     const fake = new FakeGitHub()

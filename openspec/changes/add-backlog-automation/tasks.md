@@ -463,10 +463,11 @@ task without its current PASS.
       and `packages/setup/`. Run `openspec validate add-backlog-automation --strict` and one `pnpm check`
       on the pinned integrated revision; verify the change validates, the full gate passes at the configured
       worker pool, and the tested revision is recorded.
-- [x] 10.2 Run `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`, and
-      `pnpm validate:installer` on that revision and inspect `git diff --exit-code`; verify the committed
-      build and setup output matches its sources, the packaged skills and Host services are current, the
-      backlog row remains disabled, and no unrelated generated file drifts.
+- [ ] 10.2 After 10.1 records the final integrated revision SHA, run `pnpm gen:check`,
+      `pnpm validate:repo`, `pnpm validate:composition`, and `pnpm validate:installer` on that exact SHA
+      and inspect `git diff --exit-code`; verify the committed build and setup output matches its sources,
+      the packaged skills and Host services are current, the backlog row remains disabled, and no unrelated
+      generated file drifts. Record that final SHA in `acceptance.md`.
 - [ ] 10.3 Run an isolated end-to-end acceptance round using `packages/plugin-backlog/`,
       `packages/plugin-workflows/`, a throwaway OpenSpec repository, dedicated automation checkout,
       throwaway `DSH_HOME`, and a GitHub App test boundary. Verify idle installation, explicit bootstrap,

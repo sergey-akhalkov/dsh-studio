@@ -87,7 +87,8 @@ Fixes #55
   read-only in the working tree and publish their findings through the issue publisher.
 - Modify `session-retro` to use the configured cadence, the checkout's repository, and the bundled checked
   publisher. Preserve the main checkout's existing progress and resume completed or pending windows when
-  migrating from the disabled weekly task.
+  migrating from the disabled weekly task. Exclude open issues awaiting backlog release closeout from
+  automatic quiet close.
 - Reuse the existing `plugin-worktrees` cleanup schedule and safe removal policy unchanged. Keep
   `add-autobatch` retired as history without syncing its deltas. Its implementation, archive, and release
   responsibilities belong to this capability.
@@ -104,7 +105,7 @@ Fixes #55
 ### Modified Capabilities
 
 - `session-retro`: configured scheduling cadence, checkout-derived publication target, bundled publisher,
-  and preserved main-checkout progress.
+  preserved main-checkout progress, and quiet-close exclusion for issues awaiting backlog release closeout.
 - `workflows`: host-authenticated automation approval receipts for proposal and direct implementation
   entry, read-only receipt verification, current section review evidence, and archive-gate receipt-digest
   comparison.

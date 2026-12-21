@@ -308,6 +308,8 @@ issue with one comment containing `retro:one-off` and records the quiet state pr
 - An interrupted run, a coverage gap, a missed scheduled invocation, or a window with incomplete
   coverage (including positions lost by a repeat collection) cannot close an issue and does not
   count as a quiet window.
+- An open issue carrying `openspec-apply-done` awaits backlog release closeout; the run does not
+  count it as quiet or close it automatically.
 - Replaying a window preserves its counts; it does not add another `retro:one-off` comment.
 
 ## The cap and overflow
