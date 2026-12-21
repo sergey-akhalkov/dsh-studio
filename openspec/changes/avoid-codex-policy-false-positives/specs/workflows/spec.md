@@ -233,9 +233,10 @@ suspected false positives.
 
 A review SHALL compute the scope digest, run the resolved reviewer with the bundled instruction
 and change, task, and digest context, and accept one fenced JSON verdict echoing that digest.
-The reviewer SHALL return `FINDINGS` for any reproducible in-envelope P0 and `PASS` otherwise,
-listing remaining P1 observations in either case. The engine SHALL validate focused confirmations,
-reject a `PASS` containing a P0, and never convert `FINDINGS` or `ERROR` into approval.
+The reviewer SHALL return `FINDINGS` for any reproducible in-envelope P0 or blocking conformance
+gap and `PASS` otherwise when the conformance ledger is met, listing non-blocking P1 observations
+in either case. The engine SHALL validate focused confirmations, reject a `PASS` containing a P0
+or blocking conformance gap, and never convert `FINDINGS` or `ERROR` into approval.
 An explicit `CYBER_POLICY` refusal SHALL settle the affected review as a terminal `ERROR` without
 accepting partial reviewer output as a verdict.
 
@@ -252,7 +253,7 @@ The original refusal SHALL remain authoritative.
 
 #### Scenario: Findings
 
-- **WHEN** the reviewer reproduces at least one in-envelope P0
+- **WHEN** the reviewer reproduces at least one in-envelope P0 or blocking conformance gap
 - **THEN** the engine writes a `FINDINGS` record and reports every blocking finding with evidence and fix
 - **AND** the record retains any additional P1 observations and the unit remains unapproved
 
@@ -469,9 +470,10 @@ when eligible and with its policy recovery conditions when a current refusal pre
 
 #### Scenario: Explicit start begins a fresh round
 
-- **WHEN** a user or the model calls `workflows start` for a unit settled on `FINDINGS` or a terminal `ERROR` other than a current `CYBER_POLICY` refusal
+- **WHEN** a user or the model calls `workflows start` for a unit settled on `FINDINGS` or a terminal `ERROR` other than a current `CYBER_POLICY` refusal and the existing review restart rules authorize a new round, including owner confirmation where required for unchanged `FINDINGS` or invalid output
 - **THEN** one round starts for that unit and no automatic path is required
 - **AND** a unit settled on a matching `PASS` still reuses that record instead of re-reviewing it
+- **AND** without the required authorization no reviewer starts
 
 #### Scenario: An explicit start settles after its verdict
 
@@ -547,8 +549,9 @@ authorization from an interrupted run or its explicit request markers.
 
 #### Scenario: Automatic resume preserves the explicit request
 
-- **WHEN** the close resumes an interrupted unconsumed explicit round against an older `FINDINGS` or terminal `ERROR` other than a current `CYBER_POLICY` refusal and rebinds its coverage without an explicit flag in the start selection
+- **WHEN** the existing review restart rules authorize resuming an interrupted unconsumed explicit round against an older `FINDINGS` or terminal `ERROR` other than a current `CYBER_POLICY` refusal and rebind its coverage without an explicit flag in the start selection
 - **THEN** the provider activates once for that run and the following close does not repeat it
+- **AND** unchanged `FINDINGS` or invalid output without required owner authorization remains refused with zero activations
 
 #### Scenario: A policy refusal prevents recovery of an explicit request
 

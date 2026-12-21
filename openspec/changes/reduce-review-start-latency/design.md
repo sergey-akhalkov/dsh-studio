@@ -187,7 +187,10 @@ When a prepared read is stale, refresh outside the shared hold where possible an
 
 Keep snapshot construction and provider execution outside the shared reservation decision. Preserve per-unit thread serialization, independent-unit parallelism, and the existing scheduler's identity rules.
 
-Two concurrent starts for the same unit must return the winning live run id and produce one reviewer activation. A partial overlap must retain its existing refusal. A stored run without a live executor must retain its existing recovery or fresh-start behavior.
+Two concurrent starts for a unit that needs a new round must return the winning live run id and
+produce one reviewer activation; a unit already settled on a current accepted PASS reuses that
+record with zero activations. A partial overlap must retain its existing refusal. A stored run
+without a live executor must retain its existing recovery or fresh-start behavior.
 
 **Alternatives considered**
 
