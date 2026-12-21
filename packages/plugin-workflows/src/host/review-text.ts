@@ -5,8 +5,8 @@ export const MAX_FIELD_CHARS = 2_000
 /** Redact machine paths and credentials without bounding the result. */
 export function redactReviewText(text: string): string {
   return text
-    .replace(/\bauthorization(?:\\?["'])?\s*[=:][\s\S]*?(?=\r?\n|$)/gi, '[secret]')
-    .replace(/\b(?:cookie|set-cookie)(?:\\?["'])?\s*[=:][\s\S]*?(?=\r?\n|$)/gi, '[secret]')
+    .replace(/\bauthorization(?:\\?["'])?\s*(?:=|:(?!:))[\s\S]*?(?=\r?\n|$)/gi, '[secret]')
+    .replace(/\b(?:cookie|set-cookie)(?:\\?["'])?\s*(?:=|:(?!:))[\s\S]*?(?=\r?\n|$)/gi, '[secret]')
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[secret]@')
     .replace(/\bfile:\/\/[^\s"'`)]*/gi, '[path]')
     .replace(/\b[A-Za-z]:[\\/][^\s"'`)]*/g, '[path]')
@@ -14,7 +14,7 @@ export function redactReviewText(text: string): string {
     .replace(/~[/\\][^\s"'`)]*/g, '[path]')
     .replace(/(^|[\s"'=([{<`])\/[^\s"'`)\]}<>]+/g, '$1[path]')
     .replace(
-      /\b[A-Za-z0-9_.-]*(?:token|password|passwd|secret|passphrase|api[_-]?key|apikey|private[_-]?key|cookie|session)[A-Za-z0-9_.-]*(?:\\?["'])?\s*[=:]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\\"(?:[^"\\]|\\.)*?\\"|\\'(?:[^'\\]|\\.)*?\\'|[^\s"',;}]+)/gi,
+      /\b[A-Za-z0-9_.-]*(?:token|password|passwd|secret|passphrase|api[_-]?key|apikey|private[_-]?key|cookie|session)[A-Za-z0-9_.-]*(?:\\?["'])?\s*(?:=|:(?!:))\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\\"(?:[^"\\]|\\.)*?\\"|\\'(?:[^'\\]|\\.)*?\\'|[^\s"',;}]+)/gi,
       '[secret]',
     )
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[secret]')

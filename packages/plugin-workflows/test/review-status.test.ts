@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   type Definition,
   loadShippedDefinitions,
@@ -64,8 +64,33 @@ import { resolveTaskSection, reviewOwnedPaths, sectionRecordId } from '../src/ho
 
 const TEMP_DIRECTORIES: string[] = []
 const CHANGE = 'show-review-status'
+const fsFaults = vi.hoisted(() => ({
+  readdir: undefined as string | undefined,
+  readdirFor: undefined as ((path: string) => boolean) | undefined,
+}))
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    readdir: (async (...args: Parameters<typeof actual.readdir>) => {
+      const target = String(args[0]).replaceAll('\\', '/')
+      if (
+        fsFaults.readdir !== undefined &&
+        (fsFaults.readdirFor === undefined || fsFaults.readdirFor(target))
+      ) {
+        throw Object.assign(new Error('simulated review record read failure'), {
+          code: fsFaults.readdir,
+        })
+      }
+      return actual.readdir(...args)
+    }) as typeof actual.readdir,
+  }
+})
 
 afterEach(async () => {
+  fsFaults.readdir = undefined
+  fsFaults.readdirFor = undefined
   await Promise.all(
     TEMP_DIRECTORIES.splice(0).map(async (directory) => {
       await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
@@ -2367,8 +2392,9 @@ describe('durable settled reviews', () => {
       digest: 'a'.repeat(64),
       session: 'session-1',
       runId: 'run-auth-00000001',
-      settledAt: '2026-11-18T20:00:00.000Z',
-      time: '2026-11-18T19:50:00.000Z',
+      target: { provider: 'codex-subagent' },
+      settledAt: '2025-11-01T20:00:00.000Z',
+      time: '2025-11-01T19:50:00.000Z',
     })
     for (let index = 0; index < MAX_RETAINED_REVIEWS + 5; index += 1) {
       await writeJson(
@@ -2402,6 +2428,77 @@ describe('durable settled reviews', () => {
     )
     expect(await settledReviewsForChange(workspace, 'auth', shipped)).toMatchObject({ ok: false })
   }, 60_000)
+
+  it('fails closed when a change record cannot be read or violates the local record contract', async () => {
+    const workspace = await tempWorkspace()
+    const taskId = 'e7ad7f91daa6b9d2'
+    const recordPath = `.dsh/workflows/records/task-review/auth/tasks/${taskId}.json`
+    const base: Record<string, unknown> = {
+      definition: 'task-review',
+      rule: 'task-review',
+      change: 'auth',
+      phase: 'task',
+      scope: 'task',
+      taskId,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'stale-input',
+          title: 'A finding',
+          evidence: 'evidence',
+          fix: 'fix',
+        },
+      ],
+      digest: 'a'.repeat(64),
+      session: 'session-1',
+      runId: 'run-auth-00000002',
+      target: { provider: 'codex-subagent' },
+      time: '2025-11-01T19:50:00.000Z',
+    }
+    await writeJson(workspace, recordPath, base)
+    const valid = await settledReviewsForChange(workspace, 'auth', shipped)
+    expect(valid.ok).toBe(true)
+    if (valid.ok) expect(valid.entries).toMatchObject([{ verdict: 'FINDINGS', unit: 'tasks' }])
+
+    fsFaults.readdir = 'EIO'
+    fsFaults.readdirFor = (path) => path.includes('/task-review/auth/tasks')
+    try {
+      expect(await settledReviewsForChange(workspace, 'auth', shipped)).toMatchObject({
+        ok: false,
+        reason: expect.stringContaining('EIO'),
+      })
+    } finally {
+      fsFaults.readdir = undefined
+      fsFaults.readdirFor = undefined
+    }
+
+    const withoutScope = { ...base }
+    delete withoutScope.scope
+    await writeJson(workspace, recordPath, withoutScope)
+    expect(await settledReviewsForChange(workspace, 'auth', shipped)).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('scope'),
+    })
+
+    await writeJson(workspace, recordPath, { ...base, change: 'other' })
+    expect(await settledReviewsForChange(workspace, 'auth', shipped)).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('another change'),
+    })
+
+    await writeJson(workspace, recordPath, { ...base, scope: 'whole' })
+    expect(await settledReviewsForChange(workspace, 'auth', shipped)).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('task-scoped'),
+    })
+
+    await writeJson(workspace, recordPath, { ...base, target: undefined })
+    expect(await settledReviewsForChange(workspace, 'auth', shipped)).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('target'),
+    })
+  })
 
   it('skips a record without a change name and never carries a prompt', async () => {
     const workspace = await tempWorkspace()

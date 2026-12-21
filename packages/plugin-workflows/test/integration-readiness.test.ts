@@ -195,6 +195,66 @@ describe('integration readiness', () => {
     expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
     expect(await recordLaneDispatch(root, 'auth', 'auth#2')).toMatchObject({ ok: false })
     expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
+
+    // A provisional record cannot carry a delivered head or omit its reservation,
+    // and a delivery cannot confirm a provisional launch by itself.
+    const handoffPath = '.dsh/workflows/lane-handoff/auth.json'
+    await write(
+      root,
+      handoffPath,
+      JSON.stringify({
+        version: 1,
+        change: 'auth',
+        lanes: [
+          {
+            lane: 'auth#1',
+            head: approvalHead,
+            assignment: 'reservation-1',
+            provisional: { previous: { head: approvalHead, assignment: 'worker-old' } },
+          },
+        ],
+      }),
+    )
+    expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
+    await write(
+      root,
+      handoffPath,
+      JSON.stringify({
+        version: 1,
+        change: 'auth',
+        lanes: [
+          {
+            lane: 'auth#1',
+            provisional: { previous: { head: approvalHead, assignment: 'worker-old' } },
+          },
+        ],
+      }),
+    )
+    expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
+    await write(
+      root,
+      handoffPath,
+      JSON.stringify({
+        version: 1,
+        change: 'auth',
+        lanes: [
+          {
+            lane: 'auth#1',
+            assignment: 'reservation-1',
+            provisional: { previous: { head: approvalHead, assignment: 'worker-old' } },
+          },
+        ],
+      }),
+    )
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-1' }],
+    })
+    await recordLaneDelivery(root, 'auth', 'auth#1', approvalHead, 'reservation-1')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-1' }],
+    })
   })
 
   it('rolls back only its provisional lane dispatch and restores the prior delivered head', async () => {

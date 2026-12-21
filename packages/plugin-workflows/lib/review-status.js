@@ -1645,13 +1645,33 @@ async function settledRecordsCore(workspace, definitions, authenticatedRun, opti
     for (const file of files) {
         // One malformed record never fails the scan or hides the valid history.
         try {
-            const read = await readWorkspaceFile(workspace, relative(workspace, file).replaceAll('\\', '/'), MAX_REVIEW_RECORD_BYTES);
+            const relativePath = relative(workspace, file).replaceAll('\\', '/');
+            const read = await readWorkspaceFile(workspace, relativePath, MAX_REVIEW_RECORD_BYTES);
             if (read === undefined) {
                 if (options.strict)
-                    errors.push(`the local review record "${relative(workspace, file)}" is unreadable`);
+                    errors.push(`the local review record "${relativePath}" is unreadable`);
                 continue;
             }
             const raw = JSON.parse(read.text);
+            if (options.strict) {
+                if (!isRecord(raw)) {
+                    errors.push(`the local review record "${relativePath}" is not a JSON object`);
+                    continue;
+                }
+                const invalid = localRecordError(raw);
+                if (invalid !== undefined) {
+                    errors.push(`the local review record "${relativePath}" is invalid: ${invalid}`);
+                    continue;
+                }
+                if (options.expectedChange !== undefined && raw.change !== options.expectedChange) {
+                    errors.push(`the local review record "${relativePath}" belongs to another change`);
+                    continue;
+                }
+                if (raw.scope !== 'task') {
+                    errors.push(`the local review record "${relativePath}" is not a task-scoped review`);
+                    continue;
+                }
+            }
             if (!isRecord(raw))
                 continue;
             const verdict = raw.verdict;
@@ -1872,19 +1892,32 @@ export async function settledFromRecords(workspace, definitions, authenticatedRu
 }
 async function changeRecordFiles(directory, files, depth) {
     if (depth > 4 || files.length >= 5000)
-        return;
-    const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
+        return undefined;
+    let entries;
+    try {
+        entries = await readdir(directory, { withFileTypes: true });
+    }
+    catch (error) {
+        // Only a confirmed missing directory is an empty store; any other read
+        // failure leaves settlements unverifiable instead of looking approved.
+        if (error.code === 'ENOENT')
+            return undefined;
+        return error.code ?? 'unreadable';
+    }
     for (const entry of entries) {
         if (files.length >= 5000)
-            return;
+            return undefined;
         const path = join(directory, entry.name);
         if (entry.isDirectory()) {
-            await changeRecordFiles(path, files, depth + 1);
+            const failure = await changeRecordFiles(path, files, depth + 1);
+            if (failure !== undefined)
+                return failure;
             continue;
         }
         if (entry.isFile() && entry.name.endsWith('.json'))
             files.push(path);
     }
+    return undefined;
 }
 /**
  * The current task and section settlements of one change, read from its own
@@ -1910,11 +1943,18 @@ export async function settledReviewsForChange(workspace, change, definitions, au
     }
     const files = [];
     for (const store of stores) {
-        await changeRecordFiles(join(workspace, '.dsh', 'workflows', 'records', store, change), files, 0);
+        const failure = await changeRecordFiles(join(workspace, '.dsh', 'workflows', 'records', store, change), files, 0);
+        if (failure !== undefined) {
+            return {
+                ok: false,
+                reason: `the local review records for "${change}" could not be read (${failure})`,
+            };
+        }
     }
     const result = await settledRecordsCore(workspace, definitions, authenticatedRun, {
         files,
         strict: true,
+        expectedChange: change,
     });
     if (result.errors.length > 0) {
         return { ok: false, reason: result.errors[0] ?? 'a local review record is unreadable' };

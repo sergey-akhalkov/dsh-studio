@@ -1,3 +1,4 @@
+import type { Dirent } from 'node:fs'
 import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { CHANGE_NAME } from './command-parse.js'
@@ -2355,6 +2356,8 @@ export function createSettledReviewCache(options: SettledReviewCacheOptions): Se
 interface SettledRecordsCoreOptions {
   readonly files?: readonly string[]
   readonly strict?: boolean
+  /** The change that must own every strict local record. */
+  readonly expectedChange?: string
 }
 
 async function settledRecordsCore(
@@ -2441,17 +2444,32 @@ async function settledRecordsCore(
   for (const file of files) {
     // One malformed record never fails the scan or hides the valid history.
     try {
-      const read = await readWorkspaceFile(
-        workspace,
-        relative(workspace, file).replaceAll('\\', '/'),
-        MAX_REVIEW_RECORD_BYTES,
-      )
+      const relativePath = relative(workspace, file).replaceAll('\\', '/')
+      const read = await readWorkspaceFile(workspace, relativePath, MAX_REVIEW_RECORD_BYTES)
       if (read === undefined) {
-        if (options.strict)
-          errors.push(`the local review record "${relative(workspace, file)}" is unreadable`)
+        if (options.strict) errors.push(`the local review record "${relativePath}" is unreadable`)
         continue
       }
       const raw: unknown = JSON.parse(read.text)
+      if (options.strict) {
+        if (!isRecord(raw)) {
+          errors.push(`the local review record "${relativePath}" is not a JSON object`)
+          continue
+        }
+        const invalid = localRecordError(raw)
+        if (invalid !== undefined) {
+          errors.push(`the local review record "${relativePath}" is invalid: ${invalid}`)
+          continue
+        }
+        if (options.expectedChange !== undefined && raw.change !== options.expectedChange) {
+          errors.push(`the local review record "${relativePath}" belongs to another change`)
+          continue
+        }
+        if (raw.scope !== 'task') {
+          errors.push(`the local review record "${relativePath}" is not a task-scoped review`)
+          continue
+        }
+      }
       if (!isRecord(raw)) continue
       const verdict = raw.verdict
       if (verdict !== 'PASS' && verdict !== 'FINDINGS' && verdict !== 'ERROR') continue
@@ -2694,18 +2712,32 @@ export async function settledFromRecords(
   return result.entries.slice(0, MAX_RETAINED_REVIEWS)
 }
 
-async function changeRecordFiles(directory: string, files: string[], depth: number): Promise<void> {
-  if (depth > 4 || files.length >= 5000) return
-  const entries = await readdir(directory, { withFileTypes: true }).catch(() => [])
+async function changeRecordFiles(
+  directory: string,
+  files: string[],
+  depth: number,
+): Promise<string | undefined> {
+  if (depth > 4 || files.length >= 5000) return undefined
+  let entries: Dirent[]
+  try {
+    entries = await readdir(directory, { withFileTypes: true })
+  } catch (error) {
+    // Only a confirmed missing directory is an empty store; any other read
+    // failure leaves settlements unverifiable instead of looking approved.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    return (error as NodeJS.ErrnoException).code ?? 'unreadable'
+  }
   for (const entry of entries) {
-    if (files.length >= 5000) return
+    if (files.length >= 5000) return undefined
     const path = join(directory, entry.name)
     if (entry.isDirectory()) {
-      await changeRecordFiles(path, files, depth + 1)
+      const failure = await changeRecordFiles(path, files, depth + 1)
+      if (failure !== undefined) return failure
       continue
     }
     if (entry.isFile() && entry.name.endsWith('.json')) files.push(path)
   }
+  return undefined
 }
 
 export type ChangeSettledReviews =
@@ -2739,15 +2771,22 @@ export async function settledReviewsForChange(
   }
   const files: string[] = []
   for (const store of stores) {
-    await changeRecordFiles(
+    const failure = await changeRecordFiles(
       join(workspace, '.dsh', 'workflows', 'records', store, change),
       files,
       0,
     )
+    if (failure !== undefined) {
+      return {
+        ok: false,
+        reason: `the local review records for "${change}" could not be read (${failure})`,
+      }
+    }
   }
   const result = await settledRecordsCore(workspace, definitions, authenticatedRun, {
     files,
     strict: true,
+    expectedChange: change,
   })
   if (result.errors.length > 0) {
     return { ok: false, reason: result.errors[0] ?? 'a local review record is unreadable' }

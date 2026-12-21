@@ -28,6 +28,10 @@ function validEntry(value) {
     if (value.assignment !== undefined && !validOwner(value.assignment))
         return false;
     if (value.provisional !== undefined) {
+        // A provisional launch is unconfirmed: it owns a reservation id and can
+        // never carry a delivered head beside that marker.
+        if (value.assignment === undefined || value.head !== undefined)
+            return false;
         if (!isRecord(value.provisional))
             return false;
         if (Object.keys(value.provisional).some((key) => key !== 'previous'))
@@ -252,6 +256,8 @@ export async function recordLaneDelivery(workspace, change, lane, head, assignme
         }
         return lanes.map((entry) => {
             if (entry.lane !== lane)
+                return entry;
+            if (entry.provisional !== undefined)
                 return entry;
             if (entry.assignment !== undefined && entry.assignment !== assignment)
                 return entry;

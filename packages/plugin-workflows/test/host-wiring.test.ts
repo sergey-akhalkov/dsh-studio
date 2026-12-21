@@ -7,6 +7,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
@@ -21,6 +22,8 @@ import {
   recordLaneDelivery,
   recordLaneDispatch,
 } from '../src/host/lane-handoff.ts'
+import { laneRootReservations, laneRootStoreRoot } from '../src/host/lane-roots.ts'
+import { rememberRetiredRoot } from '../src/host/retired-roots.ts'
 import { sectionRecordId } from '../src/host/tasks.ts'
 
 const parityMock = vi.hoisted(() => ({
@@ -858,6 +861,8 @@ const runStoreFaults = vi.hoisted(() => ({
   onTargetPaused: undefined as (() => void) | undefined,
   /** The message a synchronous run-store write throws; `undefined` passes through. */
   syncWriteFile: undefined as string | undefined,
+  /** A rename failure code injected for lane-handoff publication. */
+  handoffRename: undefined as string | undefined,
 }))
 
 // `writeRunSync` persists a run with the synchronous fs API, so the async
@@ -995,6 +1000,16 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       }
       return actual.writeFile(...args)
     }) as typeof actual.writeFile,
+    rename: (async (...args: Parameters<typeof actual.rename>) => {
+      const target = String(args[1]).replaceAll('\\', '/')
+      if (
+        runStoreFaults.handoffRename !== undefined &&
+        target.includes('/workflows/lane-handoff/')
+      ) {
+        return reject(runStoreFaults.handoffRename)
+      }
+      return actual.rename(...args)
+    }) as typeof actual.rename,
   }
 })
 
@@ -1029,6 +1044,7 @@ afterEach(async () => {
   runStoreFaults.pauseTargetFor = undefined
   runStoreFaults.onTargetPaused = undefined
   runStoreFaults.syncWriteFile = undefined
+  runStoreFaults.handoffRename = undefined
   for (const cleanup of DEFINITION_CLEANUPS.splice(0)) cleanup()
   for (const host of HOSTS.splice(0)) host.dispose()
   await Promise.all(
@@ -17913,6 +17929,167 @@ describe('lane root guard and liveness', { timeout: 120_000 }, () => {
       async () =>
         JSON.stringify(await readLaneHandoff(workspace, 'auth')) === JSON.stringify(restored),
     )
+  })
+
+  it('keeps the reservation and provisional assignment when an initial rollback rename fails', async () => {
+    const workspace = await gitGateWorkspace()
+    const host = await engineGateHost(
+      workspace,
+      { taskProgress: false, laneFanout: false },
+      { checkpointApplicability: { minToolCalls: 1000 } },
+    )
+    try {
+      try {
+        execFileSync(
+          'git',
+          ['worktree', 'add', '../wt-rollback-initial', '-b', 'wt-rollback-initial'],
+          { cwd: workspace, stdio: 'ignore' },
+        )
+      } catch {
+        // An existing sibling worktree is reused.
+      }
+      const args = {
+        description: 'lane-tag: auth#1. Take lane one.',
+        cwd: '../wt-rollback-initial',
+      }
+      const callId = 'call-rollback-initial'
+      expect(await gatePreExecute(host, args, callId)).toMatchObject({ kind: 'continue' })
+      await waitFor(async () => {
+        const read = await readLaneHandoff(workspace, 'auth')
+        return read.ok && read.deliveries.some((entry) => entry.assignment === callId)
+      })
+      runStoreFaults.handoffRename = 'EIO'
+      await host.emit(
+        'tools/result',
+        { agent: host.agent, callId, name: 'subagent', arguments: args },
+        { isError: true, content: [{ type: 'text', text: 'the child could not start' }] },
+      )
+      const statusService = (host.ctx.get as (name: string) => unknown)('workflowsReviewStatus') as
+        | {
+            integrationStatus: (
+              workspace: string,
+              change: string,
+            ) => Promise<{ readonly readiness?: { readonly detail?: string } }>
+          }
+        | undefined
+      await waitFor(async () => {
+        const status = await statusService?.integrationStatus(workspace, 'auth')
+        return String(status?.readiness?.detail ?? '').includes(
+          'lane dispatch assignment could not be persisted',
+        )
+      })
+      expect(await readLaneHandoff(workspace, 'auth')).toEqual({
+        ok: true,
+        deliveries: [{ lane: 'auth#1', assignment: callId }],
+      })
+      const reservations = await laneRootReservations(workspace)
+      expect(
+        reservations.some(
+          (entry) => entry.callId === callId && entry.change === 'auth' && entry.lane === 'auth#1',
+        ),
+      ).toBe(true)
+      runStoreFaults.handoffRename = undefined
+      const retry = await gatePreExecute(host, args, 'call-rollback-initial-retry')
+      expect(retry).toMatchObject({ kind: 'deny' })
+      expect((retry as { reason?: string }).reason).toContain('already reserved')
+    } finally {
+      runStoreFaults.handoffRename = undefined
+    }
+  })
+
+  it('keeps the reservation and provisional assignment when a resume rollback rename fails', async () => {
+    const workspace = await gitGateWorkspace()
+    const host = await engineGateHost(
+      workspace,
+      {
+        taskProgress: false,
+        laneFanout: false,
+        subagents: {
+          resolveName: async (_agent: unknown, name: string) =>
+            name === 'worker-resume' ? 'child-resume' : Promise.reject(new Error('unknown')),
+        },
+      },
+      { checkpointApplicability: { minToolCalls: 1000 } },
+    )
+    try {
+      try {
+        execFileSync(
+          'git',
+          ['worktree', 'add', '../wt-resume-rollback', '-b', 'wt-resume-rollback'],
+          { cwd: workspace, stdio: 'ignore' },
+        )
+      } catch {
+        // An existing sibling worktree is reused.
+      }
+      const root = await realpath(join(workspace, '..', 'wt-resume-rollback'))
+      const session = String((host.agent.session as { readonly id?: unknown }).id)
+      await rememberRetiredRoot(await laneRootStoreRoot(workspace), 'child-resume', root, session, {
+        change: 'auth',
+        lane: 'auth#1',
+      })
+      const callId = 'call-resume-rollback'
+      const args = { agent: 'worker-resume', message: 'continue lane' }
+      const next = async (): Promise<{ readonly kind: 'continue' }> => ({ kind: 'continue' })
+      await waitFor(async () => {
+        const decision = await host.emit(
+          'tools/pre-execute',
+          { agent: host.agent, callId, name: 'send_message', arguments: args },
+          next,
+        )
+        return (decision as { readonly kind?: string } | undefined)?.kind === 'continue'
+      })
+      await waitFor(async () => {
+        const read = await readLaneHandoff(workspace, 'auth')
+        return read.ok && read.deliveries.some((entry) => entry.assignment === callId)
+      })
+      runStoreFaults.handoffRename = 'EIO'
+      await host.emit(
+        'tools/result',
+        { agent: host.agent, callId, name: 'send_message', arguments: args },
+        { isError: true, content: [{ type: 'text', text: 'the message failed' }] },
+      )
+      const statusService = (host.ctx.get as (name: string) => unknown)('workflowsReviewStatus') as
+        | {
+            integrationStatus: (
+              workspace: string,
+              change: string,
+            ) => Promise<{ readonly readiness?: { readonly detail?: string } }>
+          }
+        | undefined
+      await waitFor(async () => {
+        const status = await statusService?.integrationStatus(workspace, 'auth')
+        return String(status?.readiness?.detail ?? '').includes(
+          'lane dispatch assignment could not be persisted',
+        )
+      })
+      expect(await readLaneHandoff(workspace, 'auth')).toEqual({
+        ok: true,
+        deliveries: [{ lane: 'auth#1', assignment: callId }],
+      })
+      const reservations = await laneRootReservations(workspace)
+      expect(
+        reservations.some(
+          (entry) => entry.callId === callId && entry.change === 'auth' && entry.lane === 'auth#1',
+        ),
+      ).toBe(true)
+      runStoreFaults.handoffRename = undefined
+      await waitFor(async () => {
+        const decision = await host.emit(
+          'tools/pre-execute',
+          {
+            agent: host.agent,
+            callId: 'call-resume-rollback-retry',
+            name: 'send_message',
+            arguments: args,
+          },
+          next,
+        )
+        const refused = decision as { readonly kind?: string; readonly reason?: string } | undefined
+        return refused?.kind === 'deny' && String(refused.reason).includes('already reserved')
+      })
+    } finally {
+      runStoreFaults.handoffRename = undefined
+    }
   })
 })
 

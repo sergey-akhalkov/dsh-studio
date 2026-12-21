@@ -9202,6 +9202,7 @@ export function apply(
             }
             pendingLaneResumes.delete(key)
             void (async () => {
+              let rolledBack = true
               if (resumed.change !== undefined && resumed.lane !== undefined) {
                 const written = await rollbackProvisionalLaneDispatch(
                   workspace,
@@ -9209,11 +9210,16 @@ export function apply(
                   resumed.lane,
                   resumed.callId,
                 )
+                rolledBack = written.ok
                 if (!written.ok) {
                   rememberLaneDispatchFailure(workspace, resumed.change, written.reason)
                 }
               }
-              await releaseLaneRoot(workspace, callId, resumed.session, resumed.store)
+              // The reservation stays held until the provisional rollback is
+              // durably persisted; otherwise a restart would admit a new writer.
+              if (rolledBack) {
+                await releaseLaneRoot(workspace, resumed.callId, resumed.session, resumed.store)
+              }
             })().catch(() => undefined)
           }
           // A child that already started keeps its root until its scoped exit;
@@ -9225,6 +9231,7 @@ export function apply(
           // unrelated failed tool call must not touch the lane store.
           if (affected && !started) {
             void (async () => {
+              let rolledBack = true
               if (failedPending !== undefined && failedPending.change !== '') {
                 const change = failedPending.change
                 const written = await rollbackProvisionalLaneDispatch(
@@ -9233,16 +9240,20 @@ export function apply(
                   failedPending.planTag ?? failedPending.laneKey,
                   failedPending.reservationCallId ?? failedPending.callId,
                 )
+                rolledBack = written.ok
                 if (!written.ok) {
                   rememberLaneDispatchFailure(workspace, change, written.reason)
                 }
               }
-              await releaseLaneRoot(
-                workspace,
-                failedPending?.reservationCallId ?? callId,
-                sessionId,
-                failedPending?.store,
-              )
+              // Keep the rooted reservation linked until rollback persistence.
+              if (rolledBack) {
+                await releaseLaneRoot(
+                  workspace,
+                  failedPending?.reservationCallId ?? callId,
+                  sessionId,
+                  failedPending?.store,
+                )
+              }
             })().catch(() => undefined)
           }
         }

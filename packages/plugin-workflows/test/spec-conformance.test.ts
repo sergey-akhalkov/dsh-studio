@@ -333,6 +333,92 @@ describe('expected conformance ID derivation', () => {
     expect(prompt).not.toContain('delta-secret')
     expect(prompt).toContain('[secret]')
   })
+
+  it('keeps composite IDs with sensitive-looking components through prompt and verdict', () => {
+    const spec = [
+      '### Requirement: Managed change merge authorization',
+      'Text.',
+      '',
+      '#### Scenario: auth::restore session::restart',
+      'Text.',
+      '',
+    ].join('\n')
+    const derived = deriveExpectedConformanceFromSpec('session-responsiveness', spec)
+    expect(derived.ok).toBe(true)
+    if (!derived.ok) return
+    const requirementId = 'session-responsiveness::managed change merge authorization'
+    const scenarioId = `${requirementId}::auth%3a%3arestore session%3a%3arestart`
+    expect(derived.expected.ids).toEqual([requirementId, scenarioId])
+    for (const id of derived.expected.ids) expect(isSafeConformanceId(id)).toBe(true)
+    expect(isSafeConformanceId('auth::restore session::restart')).toBe(true)
+    expect(isSafeConformanceId('workflows::token:alpha-secret')).toBe(false)
+    expect(isSafeConformanceId('workflows::authorization: Bearer alpha-secret')).toBe(false)
+
+    const prompt = renderReviewPrompt({
+      instruction: 'review-integration',
+      rule: 'integration-review',
+      change: 'auth',
+      scope: 'whole',
+      phase: 'integration',
+      digest: DIGEST,
+      snapshot: true,
+      conformance: {
+        expected: derived.expected.ids,
+        prior: [
+          { id: 'auth::restore session::restart', status: 'met', evidence: 'implementation; test' },
+        ],
+      },
+    })
+    expect(prompt).toContain(`- ${requirementId}`)
+    expect(prompt).toContain(`- ${scenarioId}`)
+    expect(prompt).toContain('- auth::restore session::restart [met] implementation; test')
+    expect(prompt).not.toContain('[secret]')
+
+    const verdict = fenced({
+      digest: DIGEST,
+      verdict: 'PASS',
+      findings: [],
+      conformance: [
+        {
+          id: requirementId,
+          status: 'met',
+          evidence: 'src/merge.ts implements authorization; test/merge.test.ts passes',
+        },
+        {
+          id: scenarioId,
+          status: 'met',
+          evidence: 'src/session.ts restores the session; test/session.test.ts passes',
+        },
+      ],
+    })
+    const parsed = parseReviewVerdict(verdict, DIGEST, undefined, derived.expected.ids)
+    expect(parsed.ok).toBe(true)
+    if (parsed.ok) expect(parsed.conformance?.map((row) => row.id)).toEqual(derived.expected.ids)
+    const secret = parseReviewVerdict(
+      fenced({
+        digest: DIGEST,
+        verdict: 'PASS',
+        findings: [],
+        conformance: [
+          {
+            id: requirementId,
+            status: 'met',
+            evidence: 'src/merge.ts implements authorization; test/merge.test.ts passes',
+          },
+          {
+            id: `${requirementId}::token:alpha-secret`,
+            status: 'met',
+            evidence: 'implementation; test',
+          },
+        ],
+      }),
+      DIGEST,
+      undefined,
+      derived.expected.ids,
+    )
+    expect(secret.ok).toBe(false)
+    if (!secret.ok) expect(secret.error).toContain('sensitive')
+  })
 })
 
 function baseLedgerRecord(overrides: Record<string, unknown> = {}): Record<string, unknown> {
