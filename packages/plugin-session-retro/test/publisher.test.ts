@@ -102,6 +102,7 @@ class FakeGitHub {
   readonly issues: FakeIssue[] = []
   /** Timestamp appended to timeline events recorded by fake mutations. */
   clock = '2026-12-08T12:00:00.000Z'
+  readonly timelineReads: string[] = []
   labels = ['retro', 'retro:repeat', 'retro:hot']
   pageSize = 100
   nextNumber = 100
@@ -153,8 +154,9 @@ class FakeGitHub {
       if (this.labelListFailure) return failed('label list unavailable')
       return ok(JSON.stringify(this.labels.map((name) => ({ name }))))
     }
-    if (group === 'api' && action === '--paginate' && rest.includes('timeline')) {
+    if (group === 'api' && action === '--paginate' && rest.at(-1)?.endsWith('/timeline') === true) {
       const url = rest.at(-1) ?? ''
+      this.timelineReads.push(url)
       const number = Number(/\/issues\/(\d+)\/timeline/u.exec(url)?.[1] ?? Number.NaN)
       const issue = this.issue(number)
       if (issue?.timeline === undefined) return failed('timeline unavailable')
@@ -1842,6 +1844,90 @@ describe('session-retro publication', () => {
     expect(released.state).toBe('CLOSED')
     expect(released.comments).toHaveLength(3)
     expect(released.comments.at(-1)).toContain('retro:one-off')
+    expect(fake.timelineReads.length).toBeGreaterThan(0)
+    expect(fake.timelineReads.every((url) => url.endsWith('/issues/51/timeline'))).toBe(true)
+  })
+
+  it('keeps an issue with a closeout marker excluded when timeline history is unavailable', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const closeout = [
+      'Shipped in v1.0.0.',
+      '',
+      `- Release: https://github.com/${REPOSITORY}/releases/tag/v1.0.0`,
+      '- Change: `openspec/changes/archive/2026-12-01-idea-unclosed`',
+      '',
+      'If this is still present, please reopen this issue.',
+      '',
+      '<!-- dsh-studio:closed-by=v1.0.0 -->',
+    ].join('\n')
+    const issue = fake.seed({
+      number: 61,
+      labels: ['retro', 'openspec-apply-done'],
+      body: '<!-- dsh-studio:retro-key=idea-unclosed-1 -->',
+      comments: [closeout],
+    })
+    const window = firstWindow()
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: { 61: { windows: ['window-1', 'window-2', 'window-3'] } },
+      recentWindows: [],
+      pending: window,
+    })
+    const planFile = await writePlan(root, planFor(window, []))
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(result?.closed).toEqual([])
+    expect(issue.state).toBe('OPEN')
+    expect(issue.comments).toEqual([closeout])
+    expect(result?.quiet['61']).toEqual(['window-1', 'window-2', 'window-3'])
+    expect(fake.timelineReads).toEqual([`repos/${REPOSITORY}/issues/61/timeline`])
+  })
+
+  it('keeps an issue excluded after its marker was posted but the completed close failed', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const closeout = [
+      'Shipped in v1.0.0.',
+      '',
+      `- Release: https://github.com/${REPOSITORY}/releases/tag/v1.0.0`,
+      '- Change: `openspec/changes/archive/2026-12-01-idea-unclosed`',
+      '',
+      'If this is still present, please reopen this issue.',
+      '',
+      '<!-- dsh-studio:closed-by=v1.0.0 -->',
+    ].join('\n')
+    const issue = fake.seed({
+      number: 62,
+      labels: ['retro', 'openspec-apply-done'],
+      body: '<!-- dsh-studio:retro-key=idea-failedclose-1 -->',
+      comments: [closeout],
+      timeline: [
+        {
+          event: 'labeled',
+          label: { name: 'openspec-apply-done' },
+          created_at: '2026-12-01T10:00:00Z',
+        },
+        { event: 'commented', body: closeout, created_at: '2026-12-02T10:00:00Z' },
+      ],
+    })
+    const window = firstWindow()
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: { 62: { windows: ['window-1', 'window-2', 'window-3'] } },
+      recentWindows: [],
+      pending: window,
+    })
+    const planFile = await writePlan(root, planFor(window, []))
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(result?.closed).toEqual([])
+    expect(issue.state).toBe('OPEN')
+    expect(issue.comments).toEqual([closeout])
+    expect(result?.quiet['62']).toEqual(['window-1', 'window-2', 'window-3'])
+    expect(fake.timelineReads).toEqual([`repos/${REPOSITORY}/issues/62/timeline`])
   })
 
   it('does not count a gap as a quiet window and resets the streak', async () => {
