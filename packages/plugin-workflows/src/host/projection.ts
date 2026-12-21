@@ -11,6 +11,7 @@ import type {
 import { isInside } from './fs-change.js'
 import { redactPayload, redactText } from './redact.js'
 import { type SnapshotFallbackCategory, snapshotFallbackCategoryOf } from './review-snapshot.js'
+import { MAX_FIELD_CHARS, reviewTextTooLong } from './review-text.js'
 import {
   definitionRefOf,
   type ReviewDurationsView,
@@ -492,6 +493,14 @@ export function localRecordError(record: Record<string, unknown>): string | unde
   }
   if (!Array.isArray(record.findings) || !record.findings.every(validFinding)) {
     return 'field "findings" must be a list of P0/P1 findings'
+  }
+  for (const [index, finding] of record.findings.entries()) {
+    const raw = finding as Record<string, unknown>
+    for (const field of ['title', 'evidence', 'fix'] as const) {
+      if (typeof raw[field] === 'string' && reviewTextTooLong(raw[field] as string)) {
+        return `finding #${String(index + 1)}.${field} is over the ${String(MAX_FIELD_CHARS)}-character review text bound`
+      }
+    }
   }
   if (record.verdict === 'PASS' && record.findings.length > 0) {
     // A PASS may list the remaining P1 observations; a P0 finding invalidates it.

@@ -1,5 +1,9 @@
-import { lstat, readdir, readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
+import { parseDocument } from 'yaml';
+import { isInside } from './fs-change.js';
+import { MAX_FIELD_CHARS, redactReviewText, reviewTextTooLong } from './review-text.js';
 export function normalizeBlock(text) {
     return text
         .split('\n')
@@ -22,7 +26,7 @@ export function parseSpec(markdown) {
     }
     return { preamble, blocks };
 }
-export function parseDelta(markdown) {
+export function parseDelta(markdown, options = {}) {
     const sections = [...markdown.matchAll(/^## (ADDED|MODIFIED|REMOVED) Requirements[ \t]*$/gmu)];
     const result = new Map();
     for (const [index, section] of sections.entries()) {
@@ -30,23 +34,45 @@ export function parseDelta(markdown) {
         const start = (section.index ?? 0) + section[0].length;
         const end = sections[index + 1]?.index ?? markdown.length;
         const parsed = parseSpec(markdown.slice(start, end));
-        if (parsed.preamble !== '')
-            return undefined;
+        if (parsed.preamble !== '') {
+            const orphanScenario = parsed.preamble
+                .split(/\r?\n/u)
+                .some((line) => ANY_SCENARIO_HEADING.test(line));
+            if (options.allowPreamble !== true || orphanScenario)
+                return undefined;
+        }
         result.set(kind, [...(result.get(kind) ?? []), ...parsed.blocks]);
     }
     return sections.length === 0 ? undefined : result;
 }
 /** A heading key: trimmed, whitespace-collapsed, case-folded. */
 export function normalizeConformanceKey(heading) {
-    return heading.trim().replace(/\s+/gu, ' ').toLowerCase();
+    return redactedKey(heading).trim().replace(/\s+/gu, ' ').toLowerCase();
+}
+/** Redact sensitive heading values, keeping distinct original keys distinct. */
+function redactedKey(text) {
+    const redacted = redactReviewText(text);
+    if (redacted === text)
+        return text;
+    const canonical = text.trim().replace(/\s+/gu, ' ').toLowerCase();
+    const hash = createHash('sha256').update(canonical).digest('hex').slice(0, 12);
+    return `${redacted}~${hash}`;
+}
+/** Preserve ordinary IDs while escaping the `::` separator inside components. */
+function encodeConformanceComponent(value) {
+    return value.replace(/%/gu, '%25').replace(/:/gu, '%3a');
+}
+/** Whether a stored or returned ID is free of redaction-triggering text. */
+export function isSafeConformanceId(id) {
+    return redactReviewText(id) === id;
 }
 /** Stable requirement ID: capability path plus normalized requirement key. */
 export function conformanceRequirementId(capability, requirement) {
-    return `${capability}::${normalizeConformanceKey(requirement)}`;
+    return `${encodeConformanceComponent(redactedKey(capability))}::${encodeConformanceComponent(normalizeConformanceKey(requirement))}`;
 }
 /** Stable scenario ID: the requirement ID plus the normalized scenario key. */
 export function conformanceScenarioId(capability, requirement, scenario) {
-    return `${conformanceRequirementId(capability, requirement)}::${normalizeConformanceKey(scenario)}`;
+    return `${conformanceRequirementId(capability, requirement)}::${encodeConformanceComponent(normalizeConformanceKey(scenario))}`;
 }
 const REQUIREMENT_HEADING = /^### Requirement:[ \t]*(.+?)[ \t]*$/u;
 const SCENARIO_HEADING = /^#### Scenario:[ \t]*(.+?)[ \t]*$/u;
@@ -86,7 +112,7 @@ export function deriveExpectedConformanceFromSpec(capability, markdown) {
     const deltaSections = [...markdown.matchAll(DELTA_HEADING)];
     let blocks;
     if (deltaSections.length > 0) {
-        const parsed = parseDelta(markdown);
+        const parsed = parseDelta(markdown, { allowPreamble: true });
         if (parsed === undefined) {
             return {
                 ok: false,
@@ -141,6 +167,45 @@ export function deriveExpectedConformanceFromSpec(capability, markdown) {
         }
     }
     return { ok: true, expected: { rows, ids: rows.map((row) => row.id) } };
+}
+/**
+ * Whether the metadata text declares the boolean `skip_specs: true`. The YAML
+ * document is parsed and resolved the way OpenSpec parses it: duplicate keys
+ * (including a quoted or escaped spelling of the same key) are invalid metadata
+ * and fail closed, quoted keys and aliases decode to the same field, and a
+ * string `"true"` is not the boolean.
+ */
+export function declaresSkipSpecsText(text) {
+    try {
+        const document = parseDocument(text);
+        if (document.errors.length > 0)
+            return false;
+        const value = document.toJS();
+        return (typeof value === 'object' &&
+            value !== null &&
+            !Array.isArray(value) &&
+            value.skip_specs === true);
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * Whether the change's `.openspec.yaml` declares `skip_specs: true`. The marker
+ * only counts while the file resolves inside the change directory; a link out of
+ * the workspace is not a declaration.
+ */
+export async function declaresSkipSpecs(changeDir) {
+    try {
+        const root = await realpath(changeDir);
+        const target = await realpath(join(changeDir, '.openspec.yaml'));
+        if (!isInside(root, target))
+            return false;
+        return declaresSkipSpecsText(await readFile(target, 'utf8'));
+    }
+    catch {
+        return false;
+    }
 }
 /** Derive the expected set from every provided capability spec, in path order. */
 export function deriveExpectedConformance(specs) {
@@ -244,6 +309,12 @@ export function conformanceRowsError(value) {
         if (!isConformanceRow(row)) {
             return `conformance row #${String(index + 1)} must carry a non-empty id, status "met" or "gap", and non-empty evidence`;
         }
+        if (!isSafeConformanceId(row.id)) {
+            return `conformance row #${String(index + 1)} id carries a sensitive value`;
+        }
+        if (reviewTextTooLong(row.evidence)) {
+            return `conformance row #${String(index + 1)} evidence is over the ${String(MAX_FIELD_CHARS)}-character review text bound`;
+        }
         if (seen.has(row.id))
             return `conformance row repeats id "${row.id}"`;
         seen.add(row.id);
@@ -291,4 +362,58 @@ export function conformanceLedgerError(value, findings, verdict) {
         }
     }
     return undefined;
+}
+/**
+ * The archive and reuse gate's ledger-only refusal for one integration PASS:
+ * the ledger must exist, be well formed, be all `met`, and cover the current
+ * expected IDs exactly. Currency is checked separately by the caller.
+ */
+export function integrationConformanceLedgerDetail(record, expected) {
+    if (record.conformance === undefined) {
+        return 'the current integration-review PASS predates the conformance ledger and needs a fresh integration review';
+    }
+    if (!Array.isArray(record.findings)) {
+        return 'the integration-review PASS record is invalid (findings must be a list); run a fresh integration review';
+    }
+    const findings = record.findings.filter((entry) => typeof entry === 'object' && entry !== null && !Array.isArray(entry));
+    const ledgerError = conformanceLedgerError(record.conformance, findings, record.verdict);
+    if (ledgerError !== undefined) {
+        return `the integration-review PASS conformance ledger is invalid (${ledgerError}); run a fresh integration review`;
+    }
+    const rows = record.conformance;
+    const gaps = rows.filter((row) => row.status !== 'met').map((row) => row.id);
+    if (gaps.length > 0) {
+        return `the integration-review PASS conformance ledger has unresolved conformance gap(s): ${gaps.slice(0, 5).join(', ')}${gaps.length > 5 ? '…' : ''}; repair the gaps and run a fresh integration review`;
+    }
+    const expectedIds = expected.ids;
+    const seen = new Set(rows.map((row) => row.id));
+    const missing = expectedIds.filter((id) => !seen.has(id));
+    const unknown = rows.map((row) => row.id).filter((id) => !expectedIds.includes(id));
+    if (missing.length > 0 || unknown.length > 0) {
+        const parts = [];
+        if (missing.length > 0) {
+            parts.push(`missing ${missing.slice(0, 5).join(', ')}${missing.length > 5 ? '…' : ''}`);
+        }
+        if (unknown.length > 0) {
+            parts.push(`unknown ${unknown.slice(0, 5).join(', ')}${unknown.length > 5 ? '…' : ''}`);
+        }
+        return `the integration-review PASS conformance ledger does not match the current expected IDs (${parts.join('; ')}); run a fresh integration review`;
+    }
+    return undefined;
+}
+/**
+ * Validate an integration PASS's complete conformance ledger against the
+ * change's current frozen delta specs. Used before any reuse or archive.
+ */
+export async function integrationConformanceRecordError(input) {
+    const changeDir = join(input.workspace, 'openspec', 'changes', input.change);
+    const skipSpecs = await declaresSkipSpecs(changeDir);
+    const derived = await readExpectedConformance(changeDir, { skipSpecs });
+    if (!derived.ok) {
+        return `the delta specs' conformance IDs cannot be derived: ${derived.error}; fix the spec headings and run a fresh integration review`;
+    }
+    if (input.record.verdict !== 'PASS') {
+        return `the current integration verdict is ${String(input.record.verdict)}, not PASS`;
+    }
+    return integrationConformanceLedgerDetail(input.record, derived.expected);
 }

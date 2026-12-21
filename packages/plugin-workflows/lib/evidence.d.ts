@@ -1,6 +1,7 @@
 import type { Evidence } from './definitions.js';
 import { type GitRunner } from './git.js';
 import type { RunEvidence } from './runs.js';
+export { declaresSkipSpecs, declaresSkipSpecsText } from './spec-conformance.js';
 /**
  * The evidence verifier. It is a pure-ish function over the workspace and the
  * DSH observations: it never calls a model, and a step completes only when the
@@ -117,20 +118,6 @@ export interface GlobExpansion {
  * partial result it happened to see.
  */
 export declare function expandGlob(root: string, pattern: string): Promise<GlobExpansion>;
-/**
- * Whether the metadata text declares the boolean `skip_specs: true`. The YAML
- * document is parsed and resolved the way OpenSpec parses it: duplicate keys
- * (including a quoted or escaped spelling of the same key) are invalid metadata
- * and fail closed, quoted keys and aliases decode to the same field, and a
- * string `"true"` is not the boolean.
- */
-export declare function declaresSkipSpecsText(text: string): boolean;
-/**
- * Whether the change's `.openspec.yaml` declares `skip_specs: true`. The marker
- * only counts while the file resolves inside the change directory; a link out of
- * the workspace is not a declaration.
- */
-export declare function declaresSkipSpecs(changeDir: string): Promise<boolean>;
 /**
  * The change artifact digest over an already-read file set, keyed by the
  * change-relative slash path. The caller excludes `reviews/` and harness state.

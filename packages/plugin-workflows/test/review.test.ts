@@ -3843,6 +3843,173 @@ describe('integration review worktree binding', () => {
         failureClass: 'invalid-output',
       })
     })
+
+    it('refuses to reuse an integration PASS with a missing or incomplete ledger', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const specPath = join(root, 'openspec', 'changes', 'auth', 'specs', 'workflows', 'spec.md')
+      await mkdir(join(specPath, '..'), { recursive: true })
+      await writeFile(specPath, CONFORMANCE_SPEC, 'utf8')
+      const definition = integrationDefinition()
+      const step = definition.steps[0]
+      if (step === undefined) throw new Error('integration step missing')
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_BEFORE)
+      const input = {
+        workspace: root,
+        definition,
+        step,
+        change: 'auth',
+        digests: [digest],
+        scopeDigests: [],
+      }
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: { conformance: undefined },
+      })
+      expect(await readSettledReviewRound(input)).toBeUndefined()
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: { conformance: [metRows[0]] },
+      })
+      expect(await readSettledReviewRound(input)).toBeUndefined()
+      await writeIntegrationPrior(root, { verdict: 'PASS', overrides: { conformance: metRows } })
+      expect(await readSettledReviewRound(input)).toBeDefined()
+    })
+
+    it('rejects focused rounds that drop a prior gap link or blocking class', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const reviewCwd = await snapshotDir()
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+      const runGit = fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit
+      const gapFinding = {
+        severity: 'P1' as const,
+        class: 'missing-test' as const,
+        title: 'Scenario gap',
+        evidence: 'src/alpha.ts skips the scenario; the probe reproduces it',
+        fix: 'implement the scenario',
+        conformanceId: ALPHA_SCENARIO,
+      }
+      const gapRow = {
+        id: ALPHA_SCENARIO,
+        status: 'gap' as const,
+        evidence: 'src/alpha.ts skips the scenario; the probe reproduces it',
+      }
+      await writeIntegrationPrior(root, {
+        verdict: 'FINDINGS',
+        findings: [gapFinding],
+        overrides: { conformance: [metRows[0], gapRow] },
+      })
+      const dropped = await integrationAttempt(
+        root,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        {
+          text: fenced({
+            digest,
+            verdict: 'PASS',
+            previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+            findings: [{ ...gapFinding, previousId: 'f1', conformanceId: undefined }],
+            conformance: metRows,
+          }),
+          runGit,
+        },
+      )
+      expect(dropped.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+      const kept = await integrationAttempt(
+        root,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        {
+          text: fenced({
+            digest,
+            verdict: 'PASS',
+            previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+            findings: [{ ...gapFinding, previousId: 'f1' }],
+            conformance: metRows,
+          }),
+          runGit,
+        },
+      )
+      expect(kept.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+      const classRoot = await workspace()
+      roots.push(classRoot)
+      await writeIntegrationPrior(classRoot, {
+        verdict: 'FINDINGS',
+        findings: [
+          {
+            severity: 'P1',
+            class: 'spec-conformance',
+            title: 'Proposal contradiction',
+            evidence: 'src/alpha.ts contradicts the proposal goal',
+            fix: 'repair the behavior',
+          },
+        ],
+        overrides: { conformance: metRows },
+      })
+      const downgraded = await integrationAttempt(
+        classRoot,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        {
+          text: fenced({
+            digest,
+            verdict: 'FINDINGS',
+            previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+            findings: [
+              {
+                severity: 'P1',
+                class: 'missing-test',
+                title: 'Downgraded finding',
+                evidence: 'src/alpha.ts contradicts the proposal goal',
+                fix: 'repair the behavior',
+                previousId: 'f1',
+              },
+            ],
+            conformance: metRows,
+          }),
+          runGit,
+        },
+      )
+      expect(downgraded.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+    })
+
+    it('excludes a stored overlong conformance record from focused context', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const reviewCwd = await snapshotDir()
+      const overlong = 'x'.repeat(2001)
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: {
+          conformance: [{ id: ALPHA, status: 'met', evidence: overlong }, metRows[1]],
+        },
+      })
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+      const { prompt, outcome } = await integrationAttempt(
+        root,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        {
+          text: fenced({
+            digest,
+            verdict: 'PASS',
+            findings: [],
+            conformance: metRows,
+          }),
+          runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+        },
+      )
+      expect(prompt).not.toContain('## Changes since the last review')
+      expect(prompt).not.toContain('## Prior conformance ledger')
+      expect(prompt).not.toContain('x'.repeat(100))
+      expect(outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
+    })
   })
 })
 
