@@ -541,9 +541,22 @@ export async function collectProjectUsageEvidence(options) {
     const resolvedRoutes = assistantRecords.filter((record) => record.route?.resolved === true).length;
     const attempted = attributableAttempts.length + unresolvedAttempts.length;
     const sortedWork = [...work].sort((left, right) => right.episode.start - left.episode.start);
-    const allEpisodes = sortedWork.map((entry) => episodeOf(entry, window));
+    const cohortWork = work.filter((entry) => startsIn(entry.episode, window));
+    const allEpisodes = [...cohortWork]
+        .sort((left, right) => right.episode.start - left.episode.start)
+        .map((entry) => episodeOf(entry, window));
     const episodes = allEpisodes.slice(0, EVIDENCE_EPISODE_LIMIT);
     const outcomes = summarizeOutcomes(allEpisodes, sortedWork.filter((entry) => !startsIn(entry.episode, window)).length);
+    const cohortRecords = cohortWork.flatMap((entry) => [...entry.ownRecords, ...entry.childRecords]);
+    const cohortAssistant = cohortRecords.filter((record) => record.eventType === 'assistant/message');
+    const cohortRoutes = [...new Set(cohortAssistant.map(routeKey))]
+        .sort()
+        .map((key) => usageOfRoute(cohortAssistant, key));
+    const cohortUsage = {
+        usage: sumRecorded(cohortRecords),
+        routes: cohortRoutes,
+        attempts: summarizeAttempts(cohortRecords).summary,
+    };
     const configured = options.rows ?? [];
     const configuredRows = configured.map(testableRow);
     const seenRows = new Set();
@@ -554,7 +567,6 @@ export async function collectProjectUsageEvidence(options) {
         seenRows.add(entry.row.id);
         return true;
     });
-    const cohortWork = work.filter((entry) => startsIn(entry.episode, window));
     const scored = buildScorecards(signalRows, cohortWork, options.minEpisodes ?? DEFAULT_MIN_EPISODES, { cohorts: true });
     const rankedComparisons = [...scored].sort((left, right) => {
         const leftReady = left.matched && !left.insufficient ? 0 : 1;
@@ -596,7 +608,7 @@ export async function collectProjectUsageEvidence(options) {
         excluded,
         unlinkedChildren: index.unlinked.length,
         episodes,
-        omittedEpisodes: Math.max(0, work.length - EVIDENCE_EPISODE_LIMIT),
+        omittedEpisodes: Math.max(0, cohortWork.length - EVIDENCE_EPISODE_LIMIT),
         usage: {
             attributed: attributedUsage,
             own: ownUsage,
@@ -609,6 +621,7 @@ export async function collectProjectUsageEvidence(options) {
         comparisons,
         omittedComparisons,
         outcomes,
+        cohort: cohortUsage,
         attempts: attributableAttempts.concat(unresolvedAttempts),
         unlinked,
         outsideEpisodes: [...outsideBySession.entries()]

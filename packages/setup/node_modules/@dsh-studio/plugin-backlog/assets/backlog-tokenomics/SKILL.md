@@ -131,25 +131,34 @@ private record lives in the automation checkout's git-ignored `.dsh/backlog/toke
 - Measure `CostPerVerifiedResult = Sum(AttributedCostOfAllAttemptsInCohort) / VerifiedResultsInCohort`.
   A verified result requires a completed episode and a verified `done` checkpoint with non-empty
   verification; a `continue` checkpoint or a completed episode without verification does not count.
-  Include unsuccessful attributable work in the numerator; numerator and denominator share cohort
-  eligibility, basis, observation horizon, and cutoff. Zero verified results, incompatible bases,
-  or insufficient observations leave effectiveness unknown. Compare seven- to thirty-day
-  comparable cohorts; later completions never leak into an earlier cutoff. Resource effectiveness
-  identifies its native unit per verified result. Reviews, merges, or archived changes alone never
-  establish a verified result or human acceptance.
+  Select episodes by start time and attribute consumption by event time; the eligible cohort
+  numerator uses only those episodes' in-window spend, while boundary-start episodes stay outside
+  cohort efficiency yet remain in event-time window spend totals. Include unsuccessful attributable
+  work in the numerator; numerator and denominator share cohort eligibility, basis, observation
+  horizon, and cutoff. Zero verified results, incompatible bases, or insufficient observations leave
+  effectiveness unknown. Compare seven- to thirty-day comparable cohorts; later completions never
+  leak into an earlier cutoff. Resource effectiveness identifies its native unit per verified
+  result. Reviews, merges, or archived changes alone never establish a verified result or human
+  acceptance.
 - Compute outcome counts, percentiles, verified-result denominators, and cost per verified result
-  over the complete eligible cohort before any bounded episode detail cap; report the omitted detail
-  count without truncating those measurements.
-- When comparable attributable confirmed charges cover the cohort, use those charges as the
-  confirmed primary cost per verified result basis. Keep native resource metrics separate beside
-  supported monetary values, and refuse incompatible currencies or incomplete confirmed-charge
-  bases rather than blending modes or populations.
+  over the complete start-time eligible cohort before any bounded episode detail cap; report the
+  omitted detail count without truncating those measurements.
+- When comparable attributable confirmed charges cover the measured cohort, use those charges as the
+  confirmed primary cost per verified result basis. An unqualified `default` charge covers the whole
+  measured cohort; route-qualified charges cover only their measured routes and `attempts` covers
+  only attributed independent attempts; unmatched populations establish no coverage. Keep native
+  resource metrics separate beside supported monetary values, and refuse incompatible currencies or
+  partial or incomplete confirmed-charge bases rather than blending modes or populations.
 
 ## Ranking, baselines, and guardrails
 
 - Daily ranking uses the current window's actual exposure and occurrence frequency; historical
-  frequency is supporting context only and never transfers into today's count. Preserve the sign and
-  unit of `DailySaving = Sum(ObservedCost - AttainableBaselineCost)`; an increase is negative saving.
+  frequency is supporting context only and never transfers into today's count. Requested-window
+  observations keep observed exposure and sample counts as history, while confirmed current-day
+  exposure is collected only from the current `[T-24h, T)` window for every selector; historical-only
+  candidates and measurement gaps with zero current exposure stay private and unranked, and gaps rank
+  by confirmed current exposure. Preserve the sign and unit of
+  `DailySaving = Sum(ObservedCost - AttainableBaselineCost)`; an increase is negative saving.
   Prefer baselines in order: controlled cause removal, comparable successful execution, confirmed
   historical performance under comparable conditions, then a demonstrably attainable budget. A
   budget without demonstrated attainability is a private signal only. Never sum overlapping

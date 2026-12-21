@@ -100,6 +100,18 @@ export interface ProjectUsageEvidenceShape {
     readonly comparisons?: readonly ComparisonShape[];
     readonly omittedComparisons?: number;
     readonly outcomes?: OutcomeAggregateShape;
+    readonly cohort?: {
+        readonly usage: UsageTotalShape;
+        readonly routes: readonly RouteUsageShape[];
+        readonly attempts: {
+            readonly attributed: UsageTotalShape;
+            readonly unresolved: UsageTotalShape;
+            readonly independentDeltas: number;
+            readonly cumulativeSnapshots: number;
+            readonly alreadyRepresented: number;
+            readonly ambiguous: number;
+        };
+    };
     readonly attempts: readonly {
         readonly id: string;
         readonly sessionId: string;
@@ -229,6 +241,7 @@ export interface OutcomeAggregateShape {
         readonly p90?: number;
         readonly p95?: number;
     };
+    readonly cohortTokens?: number;
 }
 export interface ProjectUsageQueryShape {
     readonly root: string;

@@ -567,7 +567,9 @@ export function rankMeasurementGaps(gaps) {
     }
     const out = [];
     for (const unit of [...byUnit.keys()].sort()) {
-        const list = (byUnit.get(unit) ?? []).sort((left, right) => right.observedExposure - left.observedExposure ||
+        const current = (gap) => gap.currentExposure ?? gap.observedExposure;
+        const list = (byUnit.get(unit) ?? []).sort((left, right) => current(right) - current(left) ||
+            right.observedExposure - left.observedExposure ||
             (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
         list.forEach((gap, index) => {
             out.push({ ...gap, comparableUnit: unit, rank: index + 1 });

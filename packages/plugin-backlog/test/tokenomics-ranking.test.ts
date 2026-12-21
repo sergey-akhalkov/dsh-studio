@@ -699,6 +699,11 @@ describe('finding selection and actionable measurement gaps', () => {
       ['small', 2],
     ])
     expect(ranked.find((gap) => gap.id === 'other-unit')?.comparableUnit).toBe('quota-units')
+    const currentRanked = rankMeasurementGaps([
+      tokenomicsGap({ id: 'historical-exposure', observedExposure: 9000, currentExposure: 100 }),
+      tokenomicsGap({ id: 'current-exposure', observedExposure: 1000, currentExposure: 500 }),
+    ])
+    expect(currentRanked.map((gap) => gap.id)).toEqual(['current-exposure', 'historical-exposure'])
     const oneUnit = selectFinding({
       ranking: rankCandidates([]),
       gaps: [

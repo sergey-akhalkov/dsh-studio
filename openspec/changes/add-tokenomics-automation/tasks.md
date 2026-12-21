@@ -39,9 +39,11 @@ owns shared Host registration, package delivery, and generated output.
       Extend `packages/plugin-observability/test/metrics.test.ts` and `episodes.test.ts` with events
       exactly on both boundaries, crossing activity, parent activity preceding the window, incomplete
       history, and completion after a baseline cutoff. Verify adjacent consumption totals reconcile
-      and later outcomes cannot leak into an earlier comparison. Compute full-cohort outcome counts,
-      denominators, and distributions before the bounded episode detail cap and report omissions
-      without truncating the cohort measurements.
+      and later outcomes cannot leak into an earlier comparison. Separate event-time window totals
+      from start-time eligible-cohort outcomes, denominators, distributions, and cohort spend; keep
+      boundary-start episodes out of cohort efficiency while retaining their in-window consumption.
+      Compute these cohort aggregates before the 200-episode detail cap and report omissions without
+      truncating them.
 - [x] 1.6 Add project and research population tests in `packages/plugin-observability/test/reader.test.ts`.
       Verify that an unrelated or unresolved root cannot broaden collection, additional exclusions only
       narrow the population, investigation descendants remain outside ordinary workload evidence, and
@@ -106,13 +108,20 @@ owns shared Host registration, package delivery, and generated output.
       and the denominator uses only verified results from the same cohort and cutoff. Tie the primary
       evidence basis to the D4 accounting result: use full comparable confirmed charges for the
       cohort when billed evidence covers it, keep resource metrics separate, and refuse unsupported
-      mixed-currency or mixed-mode comparisons. Verify the bounded 200-episode detail cap does not
-      truncate cohort outcomes, verified results, or cost per verified result.
+      mixed-currency or mixed-mode comparisons. Establish confirmed-charge coverage relative to the
+      measured cohort: an unqualified whole-cohort population, route- and attempts-qualified
+      populations, and exclusion of unmatched populations; partial or unmatched coverage leaves
+      monetary effectiveness unknown while resource metrics remain separate. Compute the
+      effectiveness numerator from the eligible start-time cohort's in-window spend. Verify the
+      bounded 200-episode detail cap does not truncate cohort outcomes, verified results, or cost per
+      verified result.
 - [x] 2.10 Complete the bounded evidence response in `tokenomics-evidence.ts`. Test every response
       field, source provenance, component and attempt coverage, per-route aggregation, absent
       percentiles, omitted counts, required-source failure, and optional-source degradation.
       Carry the bounded matched scorecard comparisons into guardrail checks and comparative
-      candidates, and name unavailable optional workflow and billing sources in `missing`.
+      candidates, and name unavailable optional workflow and billing sources in `missing`. Carry
+      requested-window observed exposure and evidence samples separately from confirmed current-day
+      exposure for every selector, failing closed when current-window observations are unavailable.
       Verify the response contains no transcripts, raw events, tool arguments, private tariff table,
       credentials, or private machine paths.
 - [x] 2.11 Implement separate research consumption accounting through the authorized evidence source.
@@ -156,7 +165,10 @@ owns shared Host registration, package delivery, and generated output.
 - [x] 3.6 Implement optimization-first selection, measurement-gap fallback, and `quiet` in
       `tokenomics-ranking.ts`. Test missing telemetry without measured exposure, absent tariffs alone,
       count-only coverage, unavailable current exposure, simultaneous qualifying finding types, and
-      independently supported exposure ordering. Assert measurement findings preserve unknown savings.
+      independently supported exposure ordering by confirmed current exposure. Assert measurement
+      findings preserve unknown savings. Verify historical-only gaps and comparative candidates with
+      zero current exposure across all four selectors stay private, keep requested-window exposure as
+      supporting history, and cannot enter daily selection or ranking.
 - [x] 3.7 Add a synthetic child-attribution investigation to `tokenomics-ranking.test.ts` representing
       the observed class of 53 unlinked children, 49 with recorded usage and 252,148,939 recorded
       tokens. Verify that an existing supported relationship avoids unnecessary instrumentation,
@@ -273,7 +285,11 @@ owns shared Host registration, package delivery, and generated output.
       and insufficient outcome evidence. Verify end-to-end message-time pricing across a tariff
       boundary, full-cohort effectiveness past the 200-episode detail cap, confirmed billed cost per
       verified result through the evidence interface, and matched scorecard comparison and candidate
-      qualification through the registered source.
+      qualification through the registered source. Add regressions for a two-route cohort with one
+      confirmed charge and unmatched charge populations leaving monetary effectiveness unknown while
+      native resources stay visible, a boundary-start episode spending inside the window alongside
+      more than 200 eligible episodes, and historical-only exposure and matched occurrences returning
+      zero confirmed current exposure for current, previous, recent, and historical selectors.
 - [x] 5.7 Extend the isolated acceptance to cover both finding types, quality and speed regressions,
       quiet completion, canonical recurrence, concurrent delivery, interrupted publication, a lost
       GitHub response, failed read-back, commercial disclosure rejection, fresh-session replay, and
@@ -323,6 +339,16 @@ owns shared Host registration, package delivery, and generated output.
   component presence distinguishes absent and invalid values during pricing.
 - Deferred P1 items do not change the checked task scope; the draft cleanup rule and review-policy
   wording are aligned with the current publisher and Workflows one-repair policy.
+- Billed coverage is measured against the measured cohort: unqualified charges cover it whole,
+  route- and attempts-qualified charges cover only their measured populations, unmatched records
+  establish no coverage, and partial coverage leaves monetary effectiveness unknown beside resource
+  metrics.
+- Event-time window spend stays separate from start-time eligible-cohort outcomes, distributions,
+  and effectiveness numerators; boundary-start episodes remain outside cohort efficiency and are
+  reported separately without invalidating a complete eligible cohort before the detail cap.
+- Requested-window exposure and samples stay separate from confirmed current-day exposure; every
+  selector confirms current exposure from the current `[T-24h, T)` observation, and historical-only
+  candidates or gaps remain private and unranked.
 
 ## Workflow follow-up
 

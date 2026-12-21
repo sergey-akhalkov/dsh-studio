@@ -177,6 +177,22 @@ incompatible currencies, billing arrangements, or resource units into one rankin
 - **THEN** the monetary cost per verified result remains unknown and no fabricated combined total is
   returned
 
+#### Scenario: Confirmed charge populations scope measured coverage
+
+- **WHEN** confirmed charges use an unqualified `default` population, a measured route population,
+  an `attempts` population, or a population matching no measured cohort member
+- **THEN** `default` covers the whole measured cohort, route-qualified charges cover only their
+  measured routes, `attempts` covers only attributed independent attempts, and an unmatched
+  population establishes no coverage; route-qualified charges establish complete coverage only when
+  every measured route and attributed attempt population is covered in one compatible currency
+
+#### Scenario: Confirmed charges cover only part of the measured cohort
+
+- **WHEN** attributable confirmed charges leave any measured route or attributed attempt population
+  without a confirmed charge, or a charge population matches no measured cohort population
+- **THEN** billing coverage relative to the measured cohort is incomplete, the monetary cost per
+  verified result remains unknown, and native resource metrics remain separately reported
+
 #### Scenario: Only tariff-based evidence is available
 
 - **WHEN** the relevant usage components and applicable owner tariffs are available without confirmed
@@ -457,6 +473,15 @@ and cutoff.
 - **THEN** the cost numerator, verified-result denominator, outcome distribution, and percentiles
   still cover the complete eligible cohort
 
+#### Scenario: An episode starts before the window and spends inside it
+
+- **WHEN** an episode started before the observation window records consumption, completes, and has
+  verified evidence inside the window
+- **THEN** its in-window consumption remains in event-time window totals and is reported separately
+  as outside the start-time eligible cohort, while cohort outcome counts, verified-result
+  denominator, distributions, and the cost numerator and denominator cover only episodes that
+  started in the window; an otherwise complete eligible cohort remains measurable
+
 #### Scenario: A checkpoint continues work
 
 - **WHEN** a checkpoint carries verification entries with outcome `continue`
@@ -493,8 +518,9 @@ and cutoff.
 
 For scheduled UTC instant `T`, the investigation SHALL use `current` `[T-24h, T)`, `previous`
 `[T-48h, T-24h)`, `recent` `[T-7d, T)`, and `historical` `[T-30d, T)`. It SHALL attribute work by event
-time, select episodes by start, and evaluate effectiveness over comparable seven- to thirty-day
-observations with stated cutoffs.
+time, select episodes by start, report event-time window spend separately from start-time
+eligible-cohort effectiveness aggregates, and evaluate effectiveness over comparable seven- to
+thirty-day observations with stated cutoffs.
 
 #### Scenario: Consumption crosses a daily boundary
 
@@ -526,8 +552,23 @@ observations with stated cutoffs.
 #### Scenario: Historical frequency exceeds current exposure
 
 - **WHEN** a scenario occurred frequently in the historical window and once in the current window
-- **THEN** today's ranking uses the single current occurrence and preserves the historical frequency
-  as supporting context
+- **THEN** today's ranking uses the single confirmed current occurrence and preserves the
+  requested-window and historical frequency as supporting context
+
+#### Scenario: Longer-window selectors have no current manifestation
+
+- **WHEN** current, previous, recent, and historical evidence selectors are collected while the
+  scenario has no manifestation in the current `[T-24h, T)` window
+- **THEN** every selector reports zero confirmed current exposure for the historical-only candidate
+  or gap, preserves requested-window observed exposure and sample counts as history, ranks nothing
+  from that candidate as current, and selects no public finding
+
+#### Scenario: A boundary-start episode spends inside a daily window
+
+- **WHEN** an episode starts before a window and records consumption inside it
+- **THEN** event-time window totals include that in-window consumption, the episode stays outside the
+  start-time eligible cohort, and cohort outcome counts, distributions, and effectiveness remain
+  measured over the complete eligible cohort
 
 ### Requirement: Scheduled occurrence derivation
 
@@ -733,8 +774,10 @@ of an alternative finding.
 
 #### Scenario: A historical candidate has no current exposure
 
-- **WHEN** recent history supports a candidate but its scenario does not occur in the current window
-- **THEN** the candidate remains private and cannot consume the current publication allowance
+- **WHEN** recent history supports a comparative or measurement-gap candidate but its scenario does
+  not occur in the current window
+- **THEN** the candidate has zero confirmed current exposure, remains private, and cannot consume the
+  current publication allowance
 
 ### Requirement: Actionable measurement gaps and initial child attribution investigation
 

@@ -212,6 +212,13 @@ export interface EvidenceOutcomeSummary {
   readonly tokensPerEpisode: EvidenceDistribution
 }
 
+/** Attributed in-window consumption of episodes whose start lies in the window. */
+export interface EvidenceCohortUsage {
+  readonly usage: RecordedUsageTotals
+  readonly routes: readonly RouteUsage[]
+  readonly attempts: AttemptUsageSummary
+}
+
 /** The aggregate project-scoped usage evidence consumed by internal tools. */
 export interface ProjectUsageEvidence {
   readonly root: string
@@ -236,6 +243,8 @@ export interface ProjectUsageEvidence {
   readonly omittedComparisons?: number
   /** Full-cohort outcome aggregates independent of the bounded episode detail list. */
   readonly outcomes?: EvidenceOutcomeSummary
+  /** Start-time eligible cohort consumption, separated from event-time window totals. */
+  readonly cohort?: EvidenceCohortUsage
   readonly attempts: readonly AttemptUsageObservation[]
   readonly unlinked: readonly UnlinkedChildEvidence[]
   readonly outsideEpisodes: readonly {

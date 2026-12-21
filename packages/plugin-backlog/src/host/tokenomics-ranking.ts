@@ -981,8 +981,10 @@ export function rankMeasurementGaps(
   }
   const out: RankedMeasurementGap[] = []
   for (const unit of [...byUnit.keys()].sort()) {
+    const current = (gap: MeasurementGap): number => gap.currentExposure ?? gap.observedExposure
     const list = (byUnit.get(unit) ?? []).sort(
       (left, right) =>
+        current(right) - current(left) ||
         right.observedExposure - left.observedExposure ||
         (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
     )
