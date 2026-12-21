@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -381,6 +381,89 @@ describe('openspec archive route', () => {
     expect(response.status).toBe(409)
     expect((await bodyOf(response)).error).toBe(reason)
     expect(archiveMock).not.toHaveBeenCalled()
+  })
+
+  it('fails closed on a malformed rollback journal even without the engine gate', async () => {
+    const cwd = workspace()
+    const journalDir = join(cwd, '.dsh', 'workflows')
+    mkdirSync(journalDir, { recursive: true })
+    writeFileSync(
+      join(journalDir, 'pending-publications.json'),
+      JSON.stringify({ v: 1, publications: [{ change: 'add-auth' }] }),
+      'utf8',
+    )
+    rowsMock.mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+    const target = harness(new Map([['s1', cwd]]))
+    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(response.status).toBe(409)
+    expect(String((await bodyOf(response)).error)).toMatch(/malformed/u)
+    expect(archiveMock).not.toHaveBeenCalled()
+  })
+
+  it('refuses a pending rollback journal without the engine gate', async () => {
+    const cwd = workspace()
+    const journalDir = join(cwd, '.dsh', 'workflows')
+    mkdirSync(journalDir, { recursive: true })
+    writeFileSync(
+      join(journalDir, 'pending-publications.json'),
+      JSON.stringify({
+        v: 1,
+        publications: [
+          {
+            change: 'add-auth',
+            runId: 'run-1',
+            paths: [{ path: 'openspec/changes/add-auth/reviews/0123456789abcdef.json' }],
+          },
+        ],
+      }),
+      'utf8',
+    )
+    rowsMock.mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+    const target = harness(new Map([['s1', cwd]]))
+    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(response.status).toBe(409)
+    expect(String((await bodyOf(response)).error)).toMatch(/rollback is pending/u)
+    expect(archiveMock).not.toHaveBeenCalled()
+  })
+
+  it('lets the engine gate complete rollback recovery before archiving', async () => {
+    const cwd = workspace()
+    const journalDir = join(cwd, '.dsh', 'workflows')
+    mkdirSync(journalDir, { recursive: true })
+    const journal = join(journalDir, 'pending-publications.json')
+    writeFileSync(
+      journal,
+      JSON.stringify({
+        v: 1,
+        publications: [
+          {
+            change: 'add-auth',
+            runId: 'run-1',
+            paths: [{ path: 'openspec/changes/add-auth/reviews/0123456789abcdef.json' }],
+          },
+        ],
+      }),
+      'utf8',
+    )
+    rowsMock
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValueOnce(
+        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
+      )
+    archiveMock.mockResolvedValue(undefined)
+    const gate: Gate = {
+      authorizeAndCheck: async () => {
+        // The real gate settles pending rollbacks first; a completed recovery
+        // clears the journal and then authorizes the click.
+        rmSync(journal, { force: true })
+        return { ok: true }
+      },
+    }
+    const target = harness(new Map([['s1', cwd]]), gate)
+    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(response.status).toBe(200)
+    expect(target.gateCalls).toEqual([{ workspace: canonicalWorkspace(cwd), change: 'add-auth' }])
+    expect(archiveMock).toHaveBeenCalledWith(canonicalWorkspace(cwd), 'add-auth')
   })
 
   it('proceeds with the task check only when the engine gate is absent', async () => {

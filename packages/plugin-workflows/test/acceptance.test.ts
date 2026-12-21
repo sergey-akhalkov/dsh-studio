@@ -202,12 +202,6 @@ interface MutationReceipt {
   readonly reason?: string
 }
 
-interface AcceptedMutationReceipt extends MutationReceipt {
-  readonly status: 'accepted'
-  readonly durable: true
-  readonly runId: string
-}
-
 interface MutationReceiptsService {
   receipt(
     scope: { readonly workspace: string; readonly session: string },
@@ -407,38 +401,6 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
   }
 }
 
-async function acceptMutation(
-  host: FakeHost,
-  call: Promise<{ readonly text?: string }>,
-): Promise<AcceptedMutationReceipt> {
-  const result = await call
-  const submitted = JSON.parse(result?.text ?? '') as MutationReceipt
-  expect(submitted).toMatchObject({
-    ok: true,
-    status: 'submitted',
-    durable: false,
-    phase: 'queued',
-  })
-  const deadline = Date.now() + 30_000
-  let receipt: MutationReceipt | undefined
-  while (Date.now() < deadline) {
-    receipt = host.mutationReceipt(submitted.requestId)
-    if (receipt !== undefined && receipt.status !== 'submitted') break
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-  if (receipt === undefined || receipt.status === 'submitted') {
-    throw new Error(
-      `the ${submitted.operation} request ${submitted.requestId} did not settle: ${JSON.stringify(receipt)}`,
-    )
-  }
-  if (receipt.status !== 'accepted' || receipt.runId === undefined) {
-    throw new Error(
-      `the ${receipt.operation} request ${receipt.requestId} was not admitted: ${JSON.stringify(receipt)}`,
-    )
-  }
-  return receipt as AcceptedMutationReceipt
-}
-
 async function acceptanceWorkspace(): Promise<string> {
   const workspace = await mkdtemp(join(tmpdir(), 'workflows-acceptance-ws-'))
   TEMP_DIRECTORIES.push(workspace)
@@ -560,44 +522,18 @@ describe('local acceptance: the lane review loop', () => {
     // starts and no record exists yet.
     expect(await readFile(integrationRecord, 'utf8').catch(() => '')).toBe('')
 
-    // Close 2: the lane FINDINGS is historical — a code fix does not restart it;
-    // the close refuses with the verdict and the documented explicit remedy. The
-    // integration unit is still not ready: its retried lane has no approval yet.
+    // Close 2: the owned source change reopens the lane that settled FINDINGS
+    // exactly once under reviewAutostart; the unchanged PASSed lane and the
+    // whole-spec PASS start nothing, and integration is still not ready.
     const laneOneKey = firstRound.find((entry) => entry.key.endsWith(':section:1'))?.key
     await writeFile(join(workspace, 'src', 'lane.txt'), 'lane one fixed\n', 'utf8')
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-    expect(reviewer.activations).toHaveLength(firstRound.length)
-    // The close never releases the settled lane unit: the refusal names the
-    // verdict and its explicit fresh round.
-    const steerText = host.steers
-      .map((message) => (message.content ?? []).map((block) => block.text ?? '').join(''))
-      .join('\n')
-    expect(steerText).toContain('due review unit(s) have no live review')
-    expect(steerText).toContain('only a current PASS ends the review')
-    // The documented remedy starts exactly one fresh lane round on its unit key.
-    const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
-      | {
-          execute: (
-            args: Record<string, unknown>,
-            context: { agent: unknown },
-          ) => Promise<{ text?: string }>
-        }
-      | undefined
-    if (tool === undefined) throw new Error('the workflows tool was not registered')
-    const started = await acceptMutation(
-      host,
-      tool.execute(
-        { action: 'start', definitionId: 'task-review', change: CHANGE, section: '1' },
-        { agent: host.agent },
-      ),
-    )
-    expect(started.runId).not.toBe('')
-    await waitFor(() => reviewer.activations.length >= 4, 60_000)
-    const laneOneAgain = reviewer.activations.find(
-      (entry) => entry.key === laneOneKey && entry.round === 2,
-    )
-    expect(laneOneAgain).toBeDefined()
+    await waitFor(() => reviewer.activations.length >= firstRound.length + 1, 60_000)
+    const retried = reviewer.activations.slice(firstRound.length)
+    expect(retried.map((entry) => entry.key)).toEqual([laneOneKey])
+    const laneOneAgain = retried[0]
     expect(laneOneAgain?.key).toBe(laneOneKey)
+    expect(laneOneAgain?.round).toBe(2)
     laneOneAgain?.release()
     await waitFor(
       async () => (await readFile(approvalPath(taskIdOf(LANE_ONE)), 'utf8').catch(() => '')) !== '',

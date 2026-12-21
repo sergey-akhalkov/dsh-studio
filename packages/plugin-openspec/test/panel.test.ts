@@ -10767,10 +10767,10 @@ describe('OpenSpec review state', () => {
       `The AI spec review of the OpenSpec change add-auth is outdated because the plan changed after the review. Re-run it with ${start} and report the verdict.`,
     )
     expect(repairDraft('fix-findings', 'add-auth', 2)).toBe(
-      `The AI spec review of the OpenSpec change add-auth reported 2 findings. Fix them, then re-run the review with ${start} and report the verdict.`,
+      `The AI spec review of the OpenSpec change add-auth reported 2 findings. Repair reproduced P0 blockers, defer P1 observations in local review records, and re-review only after the reviewed inputs change; do not start an ordinary unchanged round. An exceptional unchanged round requires the owner's separate direct confirmation.`,
     )
     expect(repairDraft('retry-review', 'add-auth')).toBe(
-      `The AI spec review of the OpenSpec change add-auth failed. Re-run it with ${start} and report the verdict; if it fails again, report why.`,
+      `The AI spec review of the OpenSpec change add-auth failed. A start or transport ERROR keeps its bounded retry; a terminal invalid-output ERROR at unchanged inputs is suppressed until the reviewed inputs change or the owner separately authorizes one exceptional round. Report the verdict or why it could not start.`,
     )
     const integration = `workflows(action: "start", definitionId: "integration-review", change: "add-auth")`
     expect(repairDraft('start-integration-review', 'add-auth')).toBe(
@@ -10780,10 +10780,10 @@ describe('OpenSpec review state', () => {
       `The AI integration review of the OpenSpec change add-auth is outdated because the worktree changed after the review. Re-run it with ${integration} and report the verdict.`,
     )
     expect(repairDraft('fix-integration-findings', 'add-auth', 2)).toBe(
-      `The AI integration review of the OpenSpec change add-auth reported 2 findings. Fix them, then re-run the review with ${integration} and report the verdict.`,
+      `The AI integration review of the OpenSpec change add-auth reported 2 findings. Repair reproduced P0 blockers, defer P1 observations in local review records, and re-review only after the reviewed inputs or conflict coverage change; do not start an ordinary unchanged round. An exceptional unchanged round requires the owner's separate direct confirmation.`,
     )
     expect(repairDraft('retry-integration-review', 'add-auth')).toBe(
-      `The AI integration review of the OpenSpec change add-auth failed. Re-run it with ${integration} and report the verdict; if it fails again, report why.`,
+      `The AI integration review of the OpenSpec change add-auth failed. A start or transport ERROR keeps its bounded retry; a terminal invalid-output ERROR at unchanged inputs is suppressed until the reviewed inputs or conflict coverage change or the owner separately authorizes one exceptional round. Report the verdict or why it could not start.`,
     )
   })
 

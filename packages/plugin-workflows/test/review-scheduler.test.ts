@@ -1106,6 +1106,118 @@ describe('review scheduler', () => {
   })
 })
 
+describe('owner-authorized exceptional unchanged round', () => {
+  it('activates only a host-revalidated grant and suppresses the next ordinary start', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const written = await writeLocalReviewRecord(root, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Lost state',
+          evidence: 'the state is lost',
+          fix: 'repair the state',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const persisted: WorkflowRun[] = []
+    let calls = 0
+    const until = async (condition: () => boolean): Promise<void> => {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        if (condition()) return
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(
+        `condition not reached: persisted=${String(persisted.length)} calls=${String(calls)}`,
+      )
+    }
+    const grantedRunId = `granted-${String(Date.now())}`
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      ownerOverrideApplies: (runId) => runId === grantedRunId,
+    })
+    const runner: SubagentRunner = {
+      run: async () => {
+        calls += 1
+        return {
+          childId: 'child-grant',
+          completed: true,
+          text: `Review.\n\n\`\`\`json\n${JSON.stringify({
+            digest,
+            verdict: 'FINDINGS',
+            findings: [
+              {
+                severity: 'P0',
+                class: 'state-persistence',
+                title: 'Still broken',
+                evidence: 'a probe still loses one write',
+                fix: 'repair the root cause',
+              },
+            ],
+          })}\n\`\`\``,
+        }
+      },
+    }
+    // Ordinary start at unchanged FINDINGS: suppressed with zero activations.
+    const ordinary = requestFor(root, digest, { runner })
+    await scheduler.enqueue({
+      workspace: root,
+      run: ordinary.run,
+      request: ordinary,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => persisted.length === 1)
+    expect(calls).toBe(0)
+    const granted = requestFor(root, digest, {
+      runner,
+      run: {
+        ...requestFor(root, digest).run,
+        id: grantedRunId,
+        context: { name: 'auth', ownerOverrideGrant: 'grant-1' },
+      },
+    })
+    await scheduler.enqueue({
+      workspace: root,
+      run: granted.run,
+      request: granted,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => calls === 1 && persisted.length === 2)
+    // The next ordinary request sees the new unchanged FINDINGS and activates nothing.
+    const next = requestFor(root, digest, { runner })
+    await scheduler.enqueue({
+      workspace: root,
+      run: next.run,
+      request: next,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => persisted.length === 3)
+    expect(calls).toBe(1)
+    scheduler.dispose()
+  })
+})
+
 describe('review scheduler cancellation and phase boundaries', () => {
   it.each(['signal', 'cancelled'] as const)(
     'does not dispatch a reviewer when %s cancellation lands during preparation',
@@ -2490,7 +2602,7 @@ describe('review scheduler retries and publication', () => {
     expect(run.status).toBe('blocked')
     const step = run.steps.find((entry) => entry.id === 'review')
     expect(step?.state).toBe('blocked')
-    expect(step?.reason).toContain(`task: "${TASK_ID}"`)
+    expect(step?.reason).not.toContain('workflows(action: "start"')
     expect(step?.reason).toContain('FINDINGS (2 P0/P1)')
     expect(step?.reason).toContain(taskDigest)
     expect(step?.reason).toContain(
@@ -2503,7 +2615,7 @@ describe('review scheduler retries and publication', () => {
     )
     expect(step?.reason).toContain('state-persistence (2)')
     expect(step?.reason).toContain(
-      'fix reproduced P0 blockers and blocking conformance gaps, and defer only non-blocking P1 observations in local review records',
+      'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
     )
     expect(step?.reason).toContain('then re-review the repaired unit')
     expect(step?.reason).not.toContain('fix the findings')
@@ -2660,10 +2772,10 @@ describe('review scheduler retries and publication', () => {
     })
     expect(written.ok).toBe(true)
     await waitFor(async () => persisted.length === 1 && statuses.length === 1, 5_000)
-    expect(calls).toBe(1)
-    expect(persisted[0]?.steps[0]?.state).toBe('blocked')
-    // Verification refused the PASS, so the panel must not report one.
-    expect(statuses[0]?.state).toBe('failed')
+    // Verification refused the stored PASS, so it does not suppress the
+    // eligible round: the scheduler dispatches the retry.
+    expect(calls).toBe(2)
+    expect(statuses[0]?.state).toBe('discarded')
     expect(statuses[0]?.verdict).toBeUndefined()
     scheduler.dispose()
   })

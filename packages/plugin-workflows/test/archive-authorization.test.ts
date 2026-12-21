@@ -205,6 +205,30 @@ describe('spec-less archive eligibility', () => {
   })
 })
 
+describe('pending exceptional publication archive boundary', () => {
+  it('denies the archive gate while rollback data is pending or unreadable', async () => {
+    const workspace = await tempWorkspace()
+    await writableChange(workspace)
+    await writeJson(workspace, '.dsh/workflows/pending-publications.json', {
+      v: 1,
+      publications: [
+        {
+          change: 'auth',
+          runId: 'run-1',
+          paths: [{ path: 'openspec/changes/auth/reviews/0123456789abcdef.json' }],
+        },
+      ],
+    })
+    const pending = await decideArchiveAuthorization(workspace, 'auth', { definitions: [] })
+    expect(pending.kind).toBe('deny')
+    if (pending.kind === 'deny') expect(pending.reason).toContain('rollback')
+    await writeArtifact(workspace, '.dsh/workflows/pending-publications.json', '{broken')
+    const malformed = await decideArchiveAuthorization(workspace, 'auth', { definitions: [] })
+    expect(malformed.kind).toBe('deny')
+    if (malformed.kind === 'deny') expect(malformed.reason).toContain('unreadable')
+  })
+})
+
 describe('user-clicked archive override', () => {
   it('authorizes the click while the integration PASS is missing', async () => {
     const workspace = await tempWorkspace()

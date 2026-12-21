@@ -121,6 +121,8 @@ describe('review contract surface', () => {
     expect(body).toContain(EN['review.digest.whole'])
     expect(body).toContain(EN['review.verdictSchema.text'])
     expect(body).toContain(EN['review.reuse.text'])
+    expect(body).toContain('preserves the prior blocking FINDINGS or terminal ERROR record')
+    expect(body).toContain('one-use owner-authorized exception')
     expect(body).toContain(RECORD_PATH)
     // Display only: no input, textarea, select, checkbox, or button edits the card.
     const controls = elements(card).filter((element) =>

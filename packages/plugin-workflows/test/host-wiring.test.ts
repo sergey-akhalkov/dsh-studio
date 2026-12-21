@@ -1018,6 +1018,18 @@ function fakeHost(
     readonly toolExecute?: boolean
     readonly userQuestions?: boolean
     readonly answer?: string
+    /** Raw DSH question answerer override for owner-confirmation tests. */
+    readonly userQuestionsAsk?: (request: {
+      readonly questions: ReadonlyArray<{ readonly id: string; readonly question: string }>
+      readonly agent?: unknown
+      readonly signal?: AbortSignal
+    }) => Promise<{
+      readonly answers: ReadonlyArray<{
+        readonly id: string
+        readonly selected?: readonly string[]
+        readonly custom?: string
+      }>
+    }>
     readonly workspaces?: Readonly<Record<string, string>>
     readonly automation?: boolean
     /** Default true: the retained whole-spec signal; false restores the owned step. */
@@ -1387,13 +1399,23 @@ function fakeHost(
             : { amendmentJournalStateFor: () => options.amendmentJournalState }),
         }
       }
-      if (name === 'userQuestions' && options.userQuestions === true) {
+      if (
+        name === 'userQuestions' &&
+        (options.userQuestions === true || options.userQuestionsAsk !== undefined)
+      ) {
         return {
-          ask: async (request: { questions: Array<{ id: string }>; agent?: unknown }) => {
+          ask: async (request: {
+            questions: Array<{ id: string; question: string }>
+            agent?: unknown
+            signal?: AbortSignal
+          }) => {
             // The live service scopes the answerer by the live agent; without it
             // no answerer accepts the question.
             if (request.agent === undefined) {
               throw new Error('no user-questions answerer accepted the request')
+            }
+            if (options.userQuestionsAsk !== undefined) {
+              return await options.userQuestionsAsk(request)
             }
             return {
               answers: request.questions.map((question) => ({
@@ -6451,7 +6473,7 @@ describe('turn-close lane dispatch', () => {
     runStoreFaults.syncWriteFile = 'simulated run-store write failure'
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     const refusal = steered(host)
-    expect(refusal).toContain('settled on FINDINGS')
+    expect(refusal).toContain('review start failed')
     expect(refusal).toContain('simulated run-store write failure')
     expect(await taskRuns(workspace)).toHaveLength(0)
     // The next close retries the unit once the write fault is gone.
@@ -6530,30 +6552,18 @@ describe('turn-close lane dispatch', () => {
       auth,
     )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    expect(steered(host)).toContain('settled on FINDINGS')
-    // The delivered close refusal names the concentrated class and both next actions.
-    expect(steered(host)).toContain('concentrated classes: path-boundary (2)')
-    expect(steered(host)).toContain('design change')
-    expect(steered(host)).toContain('owner decision')
-    expect(steered(host)).toContain('filed issue')
-    const maximum = definitionsRegistry.installed('spec-review')?.definition.settings.maxBlocks ?? 3
-    const settledSteers = (): number => steered(host).split('settled on FINDINGS').length - 1
-    // A code write makes the verification obligation due; the settled review
-    // keeps the ownership, so verification is evaluated only after the bound.
+    // Whole-scope FINDINGS is a repair handoff: the close is allowed silently,
+    // starts no reviewer, and records no violation.
+    expect(host.steers).toHaveLength(0)
+    expect(steered(host)).not.toContain('settled on FINDINGS')
+    // A code write makes the verification obligation due; the repair handoff
+    // releases only the review obligation, so verification still refuses.
     await gateWrite(host, 'src/app.ts')
-    for (let close = 1; close < maximum; close += 1) {
-      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    }
-    expect(settledSteers()).toBe(maximum)
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    // The settled-verdict refusal obeys the per-turn review delivery bound: the
-    // remaining attempts submit nothing for the verdict, while the verification
-    // obligation still applies its own rule after the bound.
-    expect(settledSteers()).toBe(maximum)
     expect(steered(host)).toContain('Run the configured verification command')
     // The next close starts no round: the record and the step stay unchanged.
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-    expect(settledSteers()).toBe(maximum + 1)
+    expect(steered(host)).not.toContain('settled on FINDINGS')
     const unchanged = JSON.parse(await readFile(join(workspace, recordPath), 'utf8')) as {
       verdict: string
     }
@@ -6709,7 +6719,8 @@ describe('turn-close lane dispatch', () => {
       'utf8',
     )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    expect(steered(host)).toContain('settled on FINDINGS')
+    // Current FINDINGS is a repair handoff: the close is allowed silently.
+    expect(steered(host)).toBe('')
     // The trigger is suppressed instead of starting a reviewer-less run.
     const journalFile = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
     const rows = (await readFile(journalFile, 'utf8').catch(() => ''))
@@ -6729,7 +6740,7 @@ describe('turn-close lane dispatch', () => {
         (row) =>
           row.reason === 'run-suppressed' &&
           String(row.detail).includes('settled on FINDINGS') &&
-          String(row.detail).includes('start a fresh round'),
+          String(row.detail).includes('re-review after the reviewed inputs change'),
       ),
     ).toBe(true)
     const runs = await import('../src/host/runs.ts')
@@ -6886,14 +6897,8 @@ describe('turn-close lane dispatch', () => {
       auth,
     )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    expect(steered(host)).toContain('due review unit(s)')
-    expect(steered(host)).toContain('settled on FINDINGS')
-    expect(steered(host)).toContain('start a fresh round')
-    expect(steered(host)).toContain('concentrated classes: path-boundary (2)')
-    expect(steered(host)).toContain('design change')
-    expect(steered(host)).toContain('owner decision')
-    expect(steered(host)).toContain('filed issue')
-    expect(steered(host)).not.toContain('missing-test (1)')
+    expect(steered(host)).not.toContain('due review unit(s)')
+    expect(steered(host)).not.toContain('start a fresh round')
     expect(await taskRuns(workspace)).toHaveLength(1)
     // An unrelated later write does not reopen the lane verdict.
     await writeFile(join(workspace, 'README.md'), 'an unrelated write\n', 'utf8')
@@ -7026,7 +7031,9 @@ describe('turn-close lane dispatch', () => {
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     const text = steered(host)
     expect(text).toContain('settled on ERROR (invalid-output)')
-    expect(text).toContain('start a fresh round')
+    expect(text).toContain(
+      'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception',
+    )
     expect(await taskRuns(workspace)).toHaveLength(0)
   })
 
@@ -7069,7 +7076,7 @@ describe('turn-close lane dispatch', () => {
     expect(steered(host)).toContain('"other"')
   })
 
-  it('names a settled task FINDINGS with its concentrated class and both next actions', async () => {
+  it('accepts a settled task FINDINGS as repair handoff without starting a reviewer', async () => {
     const workspace = await gitGateWorkspace(`# Tasks
 
 - [x] 0.1 Lane findings task
@@ -7122,12 +7129,7 @@ describe('turn-close lane dispatch', () => {
       'utf8',
     )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    const text = steered(host)
-    expect(text).toContain(`task (${taskId}) is settled on FINDINGS`)
-    expect(text).toContain('concentrated classes: state-persistence (2)')
-    expect(text).toContain('design change')
-    expect(text).toContain('owner decision')
-    expect(text).toContain('filed issue')
+    expect(steered(host)).toBe('')
     expect(await taskRuns(workspace)).toHaveLength(0)
   })
 
@@ -14761,7 +14763,7 @@ describe('workflows start action selectors', () => {
     if (tool === undefined) throw new Error('the workflows tool is missing')
     const runs = await import('../src/host/runs.ts')
     const { HostAuth } = await import('../src/host/host-auth.ts')
-    const { taskIdOf } = await import('../src/host/tasks.ts')
+    const { sectionRecordId, taskIdOf } = await import('../src/host/tasks.ts')
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
     const start = (args: Record<string, unknown>) => tool.execute(args, { agent: host.agent })
     const started = await start({
@@ -14781,7 +14783,9 @@ describe('workflows start action selectors', () => {
     let stored = await runs.listAuthenticatedRuns(workspace, auth)
     expect(stored.find((run) => run.definition.id === 'task-review')?.context).toMatchObject({
       name: 'auth',
-      taskId: taskIdOf('First task'),
+      taskId: sectionRecordId('1'),
+      section: '1',
+      taskIds: [taskIdOf('First task')],
     })
     // Review activation runs in the background now; give the first activation
     // enough time to register before starting the section-scoped review.
@@ -18080,6 +18084,106 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     return JSON.stringify(receipt)
   }
 
+  async function exceptionalReviewFixture(
+    options: {
+      readonly ask?: NonNullable<Parameters<typeof fakeHost>[1]>['userQuestionsAsk']
+      readonly noQuestionService?: boolean
+      readonly reviewer?: (activation: number, digest: string) => string
+    } = {},
+  ) {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { dir, taskId } = await reviewWorkspace()
+    const recordPath = join(
+      dir,
+      '.dsh',
+      'workflows',
+      'records',
+      'task-review',
+      'auth',
+      'tasks',
+      `${taskId}.json`,
+    )
+    const approvalPath = join(dir, 'openspec', 'changes', 'auth', 'reviews', `${taskId}.json`)
+    const canonicalHook = await readFile(
+      join(import.meta.dirname, '..', '..', '..', '.githooks', 'pre-commit'),
+      'utf8',
+    )
+    await mkdir(join(dir, '.githooks'), { recursive: true })
+    await writeFile(join(dir, '.githooks', 'pre-commit'), canonicalHook, 'utf8')
+    execFileSync('git', ['config', 'core.hooksPath', '.githooks'], { cwd: dir, stdio: 'ignore' })
+    const activations: string[] = []
+    const runtime = {
+      getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
+      startActivation: async (spec: { prompt: Array<{ text: string }> }) => {
+        const instruction = spec.prompt.map((block) => block.text).join('\n')
+        activations.push(instruction)
+        const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
+        const text =
+          options.reviewer !== undefined
+            ? options.reviewer(activations.length, digest)
+            : (() => {
+                const findings =
+                  activations.length === 1
+                    ? [
+                        {
+                          severity: 'P0',
+                          class: 'state-persistence',
+                          title: 'Needs repair',
+                          evidence: 'a probe fails',
+                          fix: 'repair it',
+                        },
+                      ]
+                    : []
+                return `\`\`\`json\n${JSON.stringify({
+                  digest,
+                  verdict: findings.length === 0 ? 'PASS' : 'FINDINGS',
+                  findings,
+                })}\n\`\`\``
+              })()
+        return {
+          childId: `child-${String(activations.length)}`,
+          result: Promise.resolve({
+            output: [{ type: 'text', text }],
+            stopReason: 'completed',
+          }),
+          dispose: async () => {},
+        }
+      },
+    }
+    const host = fakeHost(dir, {
+      subagents: runtime,
+      ...(options.noQuestionService === true ? {} : { userQuestions: true }),
+      ...(options.ask === undefined ? {} : { userQuestionsAsk: options.ask }),
+    })
+    apply(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    const ordinary = { action: 'start', definitionId: 'task-review', change: 'auth', task: TASK }
+    const override = { ...ordinary, requestOwnerOverride: true }
+    const startFindings = async (): Promise<string> => {
+      await runStart(host, ordinary)
+      await waitFor(async () => {
+        const record = JSON.parse(await readFile(recordPath, 'utf8').catch(() => '{}')) as {
+          verdict?: string
+        }
+        return record.verdict === 'FINDINGS'
+      }, 30_000)
+      return await readFile(recordPath, 'utf8')
+    }
+    return {
+      dir,
+      taskId,
+      recordPath,
+      approvalPath,
+      host,
+      activations,
+      ordinary,
+      override,
+      startFindings,
+    }
+  }
+
   async function start(
     host: ReturnType<typeof fakeHost>,
     definitionId: string,
@@ -20566,6 +20670,294 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     )?.parameters
     expect(schema?.properties?.all).toMatchObject({ type: 'boolean' })
     expect(schema?.required ?? []).not.toContain('all')
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
+
+  it('starts only the section whose owned source changed after FINDINGS', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { dir } = await reviewWorkspace()
+    const { sectionRecordId } = await import('../src/host/tasks.ts')
+    await writeFile(
+      join(dir, 'openspec', 'changes', 'auth', 'tasks.md'),
+      [
+        '# Tasks',
+        '',
+        '## 1. Engine (owns `src/**`)',
+        '',
+        '- [x] 1.1 Engine task',
+        '- [x] 1.2 Second engine task',
+        '- [ ] 1.3 Later engine task',
+        '',
+        '## 2. Docs (owns `docs/**`)',
+        '',
+        '- [x] 2.1 Docs task',
+        '- [ ] 2.2 Later docs task',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await mkdir(join(dir, 'docs'), { recursive: true })
+    await writeFile(join(dir, 'src', 'engine.ts'), 'export const engine = 1\n', 'utf8')
+    await writeFile(join(dir, 'docs', 'guide.md'), '# Guide\n', 'utf8')
+    await mkdir(join(dir, '.dsh', 'workflows', 'involvement'), { recursive: true })
+    await writeFile(
+      join(dir, '.dsh', 'workflows', 'involvement', 'session-1.json'),
+      `${JSON.stringify({ changes: ['auth'], at: 1 })}\n`,
+      'utf8',
+    )
+    const activations: string[] = []
+    const counts = new Map<string, number>()
+    const runtime = {
+      getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
+      startActivation: async (spec: { prompt: Array<{ text: string }> }) => {
+        const instruction = spec.prompt.map((block) => block.text).join('\n')
+        activations.push(instruction)
+        const key =
+          /- Review key: (\S+)/u.exec(instruction)?.[1] ?? `unknown-${String(activations.length)}`
+        const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
+        const count = (counts.get(key) ?? 0) + 1
+        counts.set(key, count)
+        const sectionReview = key === 'review:auth:section:1' || key === 'review:auth:section:2'
+        const verdict = sectionReview && count === 1 ? 'FINDINGS' : 'PASS'
+        const findings =
+          verdict === 'FINDINGS'
+            ? [
+                {
+                  severity: 'P0',
+                  class: 'state-persistence',
+                  title: 'Needs repair',
+                  evidence: 'a probe fails',
+                  fix: 'repair it',
+                },
+              ]
+            : []
+        return {
+          childId: `child-${String(activations.length)}`,
+          result: Promise.resolve({
+            output: [
+              {
+                type: 'text',
+                text: `\`\`\`json\n${JSON.stringify({ digest, verdict, findings })}\n\`\`\``,
+              },
+            ],
+            stopReason: 'completed',
+          }),
+          dispose: async () => {},
+        }
+      },
+    }
+    const host = fakeHost(dir, { subagents: runtime })
+    apply(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    const first = await runStart(host, { action: 'start', all: true })
+    expect(first).toContain('auth task-review 1. Engine (owns `src/**`): started')
+    expect(first).toContain('auth task-review 2. Docs (owns `docs/**`): started')
+    const recordOf = (key: string): string =>
+      join(
+        dir,
+        '.dsh',
+        'workflows',
+        'records',
+        'task-review',
+        'auth',
+        'tasks',
+        `${sectionRecordId(key)}.json`,
+      )
+    await waitFor(async () => {
+      const one = JSON.parse(await readFile(recordOf('1'), 'utf8').catch(() => '{}')) as {
+        verdict?: string
+      }
+      const two = JSON.parse(await readFile(recordOf('2'), 'utf8').catch(() => '{}')) as {
+        verdict?: string
+      }
+      return one.verdict === 'FINDINGS' && two.verdict === 'FINDINGS'
+    }, 30_000)
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const { listAuthenticatedRuns } = await import('../src/host/runs.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    await waitFor(async () => {
+      const settledRuns = (await listAuthenticatedRuns(dir, auth)).filter(
+        (run) => run.definition.id === 'task-review',
+      )
+      return (
+        settledRuns.length >= 2 &&
+        settledRuns.every((run) => {
+          const step = run.steps.find((entry) => entry.id === 'review')
+          return step !== undefined && step.state !== 'open'
+        })
+      )
+    }, 30_000)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    // A source edit inside section 1's owned scope makes only that section due.
+    await writeFile(join(dir, 'src', 'engine.ts'), 'export const engine = 2\n', 'utf8')
+    const before = activations.length
+    // The queue may briefly still report the settled FINDINGS runs as live
+    // under load; poll until the batch reports the suppressed unit.
+    let second = ''
+    await waitFor(async () => {
+      second = await runStart(host, { action: 'start', all: true })
+      return second.includes('suppressed (needs_repair:')
+    }, 30_000)
+    expect(second).toContain('auth task-review 2. Docs (owns `docs/**`): suppressed (needs_repair:')
+    expect(second).toContain('auth task-review 1. Engine (owns `src/**`): started')
+    await waitFor(() => activations.length > before, 30_000)
+    const added = activations.slice(before)
+    expect(added.every((instruction) => instruction.includes('review:auth:section:1'))).toBe(true)
+    expect(added.some((instruction) => instruction.includes('review:auth:section:2'))).toBe(false)
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
+
+  it('refuses an exceptional round until the canonical commit guard is selected', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { dir, taskId } = await reviewWorkspace()
+    const changeDir = join(dir, 'openspec', 'changes', 'auth')
+    const recordPath = join(
+      dir,
+      '.dsh',
+      'workflows',
+      'records',
+      'task-review',
+      'auth',
+      'tasks',
+      `${taskId}.json`,
+    )
+    const approvalPath = join(changeDir, 'reviews', `${taskId}.json`)
+    const canonicalHook = await readFile(
+      join(import.meta.dirname, '..', '..', '..', '.githooks', 'pre-commit'),
+      'utf8',
+    )
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: dir, stdio: 'ignore' })
+    }
+    const activations: string[] = []
+    const runtime = {
+      getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
+      startActivation: async (spec: { prompt: Array<{ text: string }> }) => {
+        const instruction = spec.prompt.map((block) => block.text).join('\n')
+        activations.push(instruction)
+        const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
+        const findings =
+          activations.length === 1
+            ? [
+                {
+                  severity: 'P0',
+                  class: 'state-persistence',
+                  title: 'Needs repair',
+                  evidence: 'a probe fails',
+                  fix: 'repair it',
+                },
+              ]
+            : []
+        return {
+          childId: `child-${String(activations.length)}`,
+          result: Promise.resolve({
+            output: [
+              {
+                type: 'text',
+                text: `\`\`\`json\n${JSON.stringify({
+                  digest,
+                  verdict: findings.length === 0 ? 'PASS' : 'FINDINGS',
+                  findings,
+                })}\n\`\`\``,
+              },
+            ],
+            stopReason: 'completed',
+          }),
+          dispose: async () => {},
+        }
+      },
+    }
+    const host = fakeHost(dir, { subagents: runtime, userQuestions: true })
+    apply(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    const started = await runStart(host, {
+      action: 'start',
+      definitionId: 'task-review',
+      change: 'auth',
+      task: 'Task',
+    })
+    expect(JSON.parse(started)).toMatchObject({ ok: true, status: 'accepted', operation: 'start' })
+    await waitFor(async () => {
+      const record = JSON.parse(await readFile(recordPath, 'utf8').catch(() => '{}')) as {
+        verdict?: string
+      }
+      return record.verdict === 'FINDINGS'
+    }, 30_000)
+    const blockedBytes = await readFile(recordPath, 'utf8')
+    const override = {
+      action: 'start',
+      definitionId: 'task-review',
+      change: 'auth',
+      task: 'Task',
+      requestOwnerOverride: true,
+    }
+    await expect(runStart(host, override)).rejects.toThrow(
+      /pre-commit staged-approval guard is not selected and verifiable/u,
+    )
+    expect(activations).toHaveLength(1)
+    expect(await readFile(recordPath, 'utf8')).toBe(blockedBytes)
+    expect(await readFile(approvalPath, 'utf8').catch(() => undefined)).toBeUndefined()
+    // A comment-only hook is not an executable guard either.
+    await mkdir(join(dir, '.githooks'), { recursive: true })
+    await writeFile(
+      join(dir, '.githooks', 'pre-commit'),
+      '#!/bin/sh\n# exec pnpm reviews:check --staged\n',
+      'utf8',
+    )
+    git('config', 'core.hooksPath', '.githooks')
+    await expect(runStart(host, override)).rejects.toThrow(
+      /pre-commit staged-approval guard is not selected and verifiable/u,
+    )
+    expect(activations).toHaveLength(1)
+    expect(await readFile(recordPath, 'utf8')).toBe(blockedBytes)
+    expect(await readFile(approvalPath, 'utf8').catch(() => undefined)).toBeUndefined()
+    // The canonical tracked guard is selected and verifiable: one exceptional
+    // owner-authorized round now starts.
+    await writeFile(join(dir, '.githooks', 'pre-commit'), canonicalHook, 'utf8')
+    const authorized = await runStart(host, override)
+    expect(JSON.parse(authorized)).toMatchObject({
+      ok: true,
+      status: 'accepted',
+      operation: 'start',
+    })
+    await waitFor(() => activations.length >= 2, 30_000)
+    expect(activations).toHaveLength(2)
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
+
+  it('honours owner denial, timeout, and an unavailable question service', async () => {
+    let asks = 0
+    const fixture = await exceptionalReviewFixture({
+      ask: async (request) => {
+        asks += 1
+        const id = request.questions[0]?.id ?? 'workflows-1'
+        if (asks === 1) return { answers: [{ id, selected: ['no'] }] }
+        throw Object.assign(new Error('question timed out'), { code: 'ASK_TIMED_OUT' })
+      },
+    })
+    const blocked = await fixture.startFindings()
+    expect(fixture.activations).toHaveLength(1)
+    await expect(runStart(fixture.host, fixture.override)).rejects.toThrow(/did not authorize/u)
+    expect(asks).toBe(1)
+    expect(fixture.activations).toHaveLength(1)
+    expect(await readFile(fixture.recordPath, 'utf8')).toBe(blocked)
+    await expect(runStart(fixture.host, fixture.override)).rejects.toThrow(/did not authorize/u)
+    expect(asks).toBe(2)
+    expect(fixture.activations).toHaveLength(1)
+    expect(await readFile(fixture.recordPath, 'utf8')).toBe(blocked)
+
+    const unavailable = await exceptionalReviewFixture({ noQuestionService: true })
+    const blockedUnavailable = await unavailable.startFindings()
+    await expect(runStart(unavailable.host, unavailable.override)).rejects.toThrow(
+      /question service is unavailable/u,
+    )
+    expect(unavailable.activations).toHaveLength(1)
+    expect(await readFile(unavailable.recordPath, 'utf8')).toBe(blockedUnavailable)
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
 

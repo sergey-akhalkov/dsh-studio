@@ -613,6 +613,156 @@ describe('execution review scheduler compatibility', () => {
     )
   })
 })
+describe('requestOwnerOverride arguments', () => {
+  it('accepts an explicit review unit start with the flag', () => {
+    expect(
+      parseWorkflowsToolArgs({
+        action: 'start',
+        definitionId: 'task-review',
+        change: 'auth',
+        task: '0123456789abcdef',
+        requestOwnerOverride: true,
+      }),
+    ).toMatchObject({ requestOwnerOverride: true, task: '0123456789abcdef' })
+  })
+
+  it('rejects batch starts, other actions, missing targets, and non-boolean values', () => {
+    expect(() =>
+      parseWorkflowsToolArgs({ action: 'start', all: true, requestOwnerOverride: true }),
+    ).toThrow(/not available to batch starts/u)
+    expect(() =>
+      parseWorkflowsToolArgs({
+        action: 'resume',
+        runId: 'run-1',
+        requestOwnerOverride: true,
+      }),
+    ).toThrow(/only to the start action/u)
+    expect(() =>
+      parseWorkflowsToolArgs({
+        action: 'start',
+        definitionId: 'task-review',
+        requestOwnerOverride: true,
+      }),
+    ).toThrow(/needs the change/u)
+    expect(() =>
+      parseWorkflowsToolArgs({
+        action: 'start',
+        change: 'auth',
+        requestOwnerOverride: true,
+      }),
+    ).toThrow(/needs a review definitionId/u)
+    expect(() =>
+      parseWorkflowsToolArgs({
+        action: 'start',
+        definitionId: 'task-review',
+        change: 'auth',
+        requestOwnerOverride: 'yes',
+      }),
+    ).toThrow(/must be a boolean/u)
+  })
+
+  it('rejects non-review definitions, task reviews without a selector, and whole-scope selectors', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const taskReview = definition('task-review', {
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+        gate: 'review',
+        gateIdentity: 'task-review',
+      },
+      steps: [
+        {
+          id: 'review',
+          title: 'Review the checked task',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-task', scope: 'task' },
+          evidence: {
+            kind: 'record',
+            rule: 'task-review',
+            change: '{name}',
+            scope: 'task',
+            task: '{taskId}',
+            verdicts: ['PASS', 'ERROR'],
+            path: '.dsh/workflows/records/task-review/{name}/tasks/{taskId}.json',
+          },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    const wholeReview = definition('spec-review', {
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+        gate: 'review',
+        gateIdentity: 'spec-review',
+      },
+      steps: [
+        {
+          id: 'review',
+          title: 'Review the spec',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-spec', scope: 'whole' },
+          evidence: {
+            kind: 'record',
+            rule: 'spec-review',
+            change: '{name}',
+            scope: 'whole',
+            phase: 'spec',
+            verdict: 'PASS',
+            digest: 'current',
+            path: '.dsh/workflows/records/spec-review/{name}/spec.json',
+          },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    const plain = definition('plain')
+    const target = host([taskReview, wholeReview, plain], [], calls)
+    await expect(
+      executeWorkflowsTool(
+        {
+          action: 'start',
+          definitionId: 'plain',
+          change: 'auth',
+          requestOwnerOverride: true,
+        },
+        target,
+      ),
+    ).rejects.toThrow(/only to a review start/u)
+    await expect(
+      executeWorkflowsTool(
+        {
+          action: 'start',
+          definitionId: 'task-review',
+          change: 'auth',
+          requestOwnerOverride: true,
+        },
+        target,
+      ),
+    ).rejects.toThrow(/needs one explicit task or section selector/u)
+    await expect(
+      executeWorkflowsTool(
+        {
+          action: 'start',
+          definitionId: 'spec-review',
+          change: 'auth',
+          section: '1',
+          requestOwnerOverride: true,
+        },
+        target,
+      ),
+    ).rejects.toThrow(/omit task and section/u)
+    expect(calls.starts).toBe(0)
+  })
+})
 describe('batch review start', () => {
   function settings(allowModelStart = true): Record<string, unknown> {
     return { allowModelStart, risk: 'low', gateOwnership: 'own', maxBlocks: 3, allowIntent: false }
@@ -710,6 +860,50 @@ describe('batch review start', () => {
     const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
     expect(text.split('\n')[0]).toBe('1 due review unit: 0 started, 0 refused, 1 already live')
     expect(text).toContain('- auth task-review 1.1 Task: live')
+    expect(calls.starts).toBe(0)
+  })
+
+  it('reports five unchanged blocking units with stored dispositions and starts zero reviewers', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const entry = definition('task-review', { settings: settings() })
+    let starts = 0
+    const due: DueReviewStart[] = [
+      ...Array.from({ length: 4 }, (_, index) => ({
+        definition: 'task-review',
+        change: `change-${String(index)}`,
+        unit: `1.${String(index + 1)} Unit ${String(index)}`,
+        selection: { change: `change-${String(index)}`, section: `1` },
+        disposition: 'needs_repair' as const,
+        detail: `FINDINGS at digest ${'a'.repeat(12)}…; findings 2`,
+      })),
+      {
+        definition: 'task-review',
+        change: 'change-error',
+        unit: '1.5 Error',
+        selection: { change: 'change-error', section: '1' },
+        disposition: 'review_error' as const,
+        detail: `ERROR (invalid-output) at digest ${'b'.repeat(12)}…; findings 0`,
+      },
+    ]
+    const target: WorkflowsToolHost = {
+      ...host([entry], [], calls),
+      dueReviewStarts: async () => due,
+      startRun: async () => {
+        starts += 1
+        return { run: runFor('/workspace'), firstStep: 'review' }
+      },
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    expect(text.split('\n')[0]).toBe(
+      '5 due review units: 0 started, 5 suppressed, 0 refused, 0 already live',
+    )
+    expect(text).toContain('change-0 task-review 1.1 Unit 0: suppressed (needs_repair:')
+    expect(text).toContain('change-3 task-review 1.4 Unit 3: suppressed (needs_repair:')
+    expect(text).toContain(
+      'change-error task-review 1.5 Error: suppressed (review_error: ERROR (invalid-output) at digest bbbbbbbbbbbb…; findings 0)',
+    )
+    expect(text).toContain('FINDINGS at digest aaaaaaaaaaaa')
+    expect(starts).toBe(0)
     expect(calls.starts).toBe(0)
   })
 

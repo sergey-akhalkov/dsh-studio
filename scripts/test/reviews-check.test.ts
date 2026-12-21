@@ -439,7 +439,7 @@ describe('reviews:check --staged', () => {
     git(root, ['add', '-A'])
     const result = await auditStaged(root)
     expect(result.ok).toBe(true)
-    expect(result.lines.join('\n')).toContain('no archived change is staged')
+    expect(result.lines.join('\n')).toContain('no archived change or portable approval is staged')
   })
 
   it('audits a staged rename into the archive directory', async () => {
@@ -523,6 +523,103 @@ describe('reviews:check --staged', () => {
     })
     expect(run.status, run.stderr).toBe(1)
     expect(run.stdout).toContain('refusing the commit')
+  })
+})
+
+describe('pending exceptional publication audit guards', () => {
+  const approvalPath = (change: string, taskText: string): string =>
+    `openspec/changes/${change}/reviews/${taskIdOf(taskText)}.json`
+
+  async function writeJournal(root: string, change: string, path: string): Promise<string> {
+    const directory = join(root, '.dsh', 'workflows')
+    await mkdir(directory, { recursive: true })
+    const journal = join(directory, 'pending-publications.json')
+    await writeFile(
+      journal,
+      JSON.stringify({
+        v: 1,
+        publications: [{ change, runId: 'run-1', paths: [{ path, prior: '{"prior":true}' }] }],
+      }),
+      'utf8',
+    )
+    return journal
+  }
+
+  it('withholds an active approval covered by pending rollback and fails closed on a malformed journal', async () => {
+    const root = await initRepo()
+    await writeMarker(root)
+    const changeDir = join(root, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '# Tasks\n\n- [x] 1.1 Fresh one\n', 'utf8')
+    await writePass(changeDir, 'change-a', 'Fresh one')
+    const ready = await auditActive(root, 'change-a')
+    expect(ready.ok, ready.lines.join('\n')).toBe(true)
+    const journal = await writeJournal(root, 'change-a', approvalPath('change-a', 'Fresh one'))
+    const withheld = await auditActive(root, 'change-a')
+    expect(withheld.ok).toBe(false)
+    expect(withheld.lines.join('\n')).toContain('portable approval(s) withheld')
+    await writeFile(journal, '{not json', 'utf8')
+    const malformed = await auditActive(root, 'change-a')
+    expect(malformed.ok).toBe(false)
+    expect(malformed.lines.join('\n')).toContain('pending publication journal')
+    await rm(journal)
+    expect((await auditActive(root, 'change-a')).ok).toBe(true)
+  })
+
+  it('refuses a staged approval covered by pending rollback and accepts matching active approvals', async () => {
+    const root = await initRepo()
+    await writeMarker(root)
+    const changeDir = join(root, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '# Tasks\n\n- [x] 1.1 Fresh one\n', 'utf8')
+    await writePass(changeDir, 'change-a', 'Fresh one')
+    git(root, ['add', '-A'])
+    const matching = await auditStaged(root)
+    expect(matching.ok, matching.lines.join('\n')).toBe(true)
+    await writeJournal(root, 'change-a', approvalPath('change-a', 'Fresh one'))
+    const pending = await auditStaged(root)
+    expect(pending.ok).toBe(false)
+    expect(pending.lines.join('\n')).toContain('exceptional publication rollback is pending')
+  })
+
+  it('refuses a stale staged approval blob after rollback changes the on-disk approval', async () => {
+    const root = await initRepo()
+    await writeMarker(root)
+    const changeDir = join(root, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '# Tasks\n\n- [x] 1.1 Fresh one\n', 'utf8')
+    await writePass(changeDir, 'change-a', 'Fresh one')
+    git(root, ['add', '-A'])
+    const approval = join(changeDir, 'reviews', `${taskIdOf('Fresh one')}.json`)
+    const restored = JSON.stringify({
+      ...(JSON.parse(await readFile(approval, 'utf8')) as Record<string, unknown>),
+      time: '2026-10-29T08:55:43.317Z',
+    })
+    await rm(approval)
+    const stale = await auditStaged(root)
+    expect(stale.ok).toBe(false)
+    expect(stale.lines.join('\n')).toContain(
+      'does not match the currently accepted on-disk approval',
+    )
+    // Restoring different bytes still refuses the stale index without modifying it.
+    await mkdir(join(changeDir, 'reviews'), { recursive: true })
+    await writeFile(approval, `${restored}\n`, 'utf8')
+    expect((await auditStaged(root)).ok).toBe(false)
+  })
+
+  it('maps a staged archived approval to its change and refuses it while rollback is pending', async () => {
+    const root = await initRepo()
+    await writeMarker(root)
+    const changeDir = await writeArchive(root, '2026-10-10-change-a', [{ text: 'Fresh one' }])
+    await writePass(changeDir, 'change-a', 'Fresh one')
+    await writeJournal(root, 'change-a', approvalPath('change-a', 'Fresh one'))
+    git(root, ['add', '-A'])
+    const result = await auditStaged(root)
+    expect(result.ok).toBe(false)
+    expect(result.lines.join('\n')).toContain(
+      'openspec/changes/archive/2026-10-10-change-a/reviews',
+    )
+    expect(result.lines.join('\n')).toContain('exceptional publication rollback is pending')
   })
 })
 

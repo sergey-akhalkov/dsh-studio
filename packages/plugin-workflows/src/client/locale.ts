@@ -263,9 +263,9 @@ export const EN: Record<string, string> = {
   'review.digest.whole': 'the live change-artifact digest',
   'review.digest.task': 'a frozen worktree snapshot taken when the review starts',
   'review.verdictSchema.text':
-    'One JSON verdict (a fenced block or one bare object): verdict PASS | FINDINGS, the prepared digest, and findings[] with severity P0 | P1, title, evidence, fix, and class. A failed or timed-out review writes an engine-generated ERROR record instead.',
+    'One JSON verdict (a fenced block or one bare object): verdict PASS | FINDINGS, the prepared digest, and findings[] with severity P0 | P1, title, evidence, fix, and class. An ordinary failed or timed-out review writes an engine-generated ERROR record instead; an exceptional owner-authorized unchanged round that fails or times out preserves the prior blocking FINDINGS or terminal ERROR record and keeps the failure diagnostic on the run.',
   'review.reuse.text':
-    'A matching current PASS or terminal ERROR record settles the step without a new run; a start or transport ERROR retries on the next close, and FINDINGS keeps it open.',
+    'A matching current PASS settles the step without a new run. A current FINDINGS or terminal ERROR suppresses an ordinary unchanged round; FINDINGS is a repair handoff (repair reproduced P0s, defer P1 observations in local records, and re-review only after the reviewed inputs change). A start or transport ERROR keeps its bounded retry, and only changed reviewed inputs or a direct one-use owner-authorized exception makes an unchanged round eligible.',
   'review.prompt.reviewSpec':
     'Reviews the whole change (proposal, design, delta specs, and tasks) against the change requirements.',
   'review.prompt.reviewTask':

@@ -729,6 +729,70 @@ describe('uncapped review turn close', () => {
     expect(agent.messages).toHaveLength(definition.settings.maxBlocks)
   })
 
+  it('allows a repair handoff close for current FINDINGS with no message or violation', () => {
+    const agent = new FakeAgent()
+    const run = reviewRun()
+    const outcome = evaluateTurnClose({
+      run,
+      definition: reviewDefinition(),
+      agent,
+      evidenceContext,
+      turn: 1,
+      maxBlocks: 3,
+      installedLegacy: new Set(),
+      completion: {
+        ok: false,
+        text: 'the completion coverage is incomplete: task 1.1 has no portable PASS',
+      },
+      review: {
+        uncovered: [],
+        live: [],
+        needsRepair: ['task 1.1 is settled on FINDINGS at digest abc (record r); repair P0s'],
+      },
+    })
+    expect(outcome.kind).toBe('allow')
+    expect(outcome.run.violations).toHaveLength(0)
+    expect(agent.messages).toHaveLength(0)
+    if (outcome.kind === 'allow') expect(outcome.reason).toContain('repair handoff')
+  })
+
+  it('keeps an independent checkpoint obligation refusing while FINDINGS awaits repair', () => {
+    const agent = new FakeAgent()
+    const outcome = evaluateTurnClose({
+      run: reviewRun(),
+      definition: reviewDefinition(),
+      agent,
+      evidenceContext,
+      turn: 1,
+      maxBlocks: 3,
+      installedLegacy: new Set(),
+      checkpointIssue: { text: 'the checkpoint is mandatory before closing' },
+      review: { uncovered: [], live: [], needsRepair: ['task 1.1 FINDINGS'] },
+    })
+    expect(outcome.kind).toBe('refuse')
+    expect(agent.messages[0]).toContain('checkpoint')
+  })
+
+  it('still refuses an uncovered unit beside a repair handoff unit', () => {
+    const agent = new FakeAgent()
+    const outcome = evaluateTurnClose({
+      run: reviewRun(),
+      definition: reviewDefinition(),
+      agent,
+      evidenceContext,
+      turn: 1,
+      maxBlocks: 3,
+      installedLegacy: new Set(),
+      review: {
+        uncovered: ['task 1.2 has no live review'],
+        live: [],
+        needsRepair: ['task 1.1 FINDINGS'],
+      },
+    })
+    expect(outcome.kind).toBe('refuse')
+    expect(agent.messages[0]).toContain('task 1.2')
+  })
+
   it('allows the final tick as a silent waiting close while its approval review is live', () => {
     const agent = new FakeAgent()
     const outcome = evaluateTurnClose({

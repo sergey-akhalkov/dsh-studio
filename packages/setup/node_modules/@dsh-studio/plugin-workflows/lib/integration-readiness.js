@@ -6,6 +6,8 @@ import { commitIdentity, defaultGit, isAncestor, readBlob, resolveCommit, treeBl
 import { readMergeState } from './merge-authorization.js';
 import { bindingAcceptsProvider, reviewerBinding, strictPortableApprovalError } from './parity.js';
 import { localRecordError } from './projection.js';
+import { pendingRollbackBlocks } from './publication-journal.js';
+import { isTerminalReviewError } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { isCyberPolicyRecord } from './review-policy.js';
 import { numberedTasks } from './tasks.js';
@@ -206,6 +208,10 @@ export async function archivedChangeReadiness(input) {
     if (!CHANGE_NAME.test(change)) {
         return unverifiable(`"${bounded(change)}" is not a valid change name`, 'name the change');
     }
+    const pending = pendingRollbackBlocks(workspace, change);
+    if (!pending.ok) {
+        return incomplete(pending.reason, 'complete pending exceptional-publication rollback recovery before integration readiness');
+    }
     const planPath = `openspec/changes/${change}/tasks.md`;
     const blobs = await treeBlobs(workspace, input.reviewedHead, [planPath], input.runGit, input.signal);
     if (blobs === undefined) {
@@ -272,6 +278,10 @@ export async function evaluateIntegrationReadiness(input) {
     if (!CHANGE_NAME.test(change)) {
         return unverifiable(`"${bounded(change)}" is not a valid change name`, 'name the change directory under openspec/changes');
     }
+    const pending = pendingRollbackBlocks(workspace, change);
+    if (!pending.ok) {
+        return incomplete(pending.reason, 'complete pending exceptional-publication rollback recovery before integration readiness');
+    }
     const runGit = input.runGit ?? defaultGit;
     const branchRef = input.branch ?? 'HEAD';
     const branch = await resolveCommit(workspace, branchRef, runGit, input.signal);
@@ -333,8 +343,10 @@ export async function evaluateIntegrationReadiness(input) {
             return incomplete(`the current task review was refused under CYBER_POLICY for change "${change}" (failure class ${firstSettled.failureClass ?? 'permission'})`, 'no approval was produced and repeating the unchanged request is suspended; inspect the requested scope and evidence, then use a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) before integration review');
         }
         return incomplete(`the current task review settled ${firstSettled.verdict} for change "${change}"${firstSettled.failureClass === undefined ? '' : ` (${firstSettled.failureClass})`}`, firstSettled.verdict === 'FINDINGS'
-            ? `${FINDINGS_REPAIR_GUIDANCE}, then run the task review again before integration review`
-            : `retry the task review after resolving the failure before integration review`);
+            ? `${FINDINGS_REPAIR_GUIDANCE}; re-review the task unit after the reviewed inputs change, then recheck integration readiness`
+            : isTerminalReviewError(firstSettled.failureClass)
+                ? `an unchanged ordinary task review round is suppressed for terminal ${String(firstSettled.failureClass)}; change the reviewed inputs or obtain a direct owner-authorized exception, then recheck integration readiness`
+                : `fix the task review failure and retry the task review under the existing bounded retry policy, then recheck integration readiness`);
     }
     const spec = await specPassDigest(workspace, change);
     if (spec.digest === undefined) {

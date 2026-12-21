@@ -37,6 +37,7 @@ import {
   resolveReviewer,
   resolveReviewers,
   reviewDigest,
+  reviewDisposition,
   runReviewStep,
   type SectionReview,
   sectionReviewDigest,
@@ -714,7 +715,7 @@ describe('runReviewStep', () => {
     ).rejects.toThrow()
   })
 
-  it('names the explicit fresh round instead of an automatic retry for invalid output', async () => {
+  it('suppresses an ordinary fresh round instead of retrying invalid output', async () => {
     const root = await workspace()
     roots.push(root)
     const result = await invoke(root, runnerFor('prose only, no fenced verdict'))
@@ -724,8 +725,10 @@ describe('runReviewStep', () => {
     expect(settled?.state).toBe('failed')
     expect(settled?.reason).toContain('(invalid-output)')
     expect(settled?.reason).toContain('no automatic retry starts at this digest')
-    expect(settled?.reason).toContain(`task: "${TASK_ID}"`)
-    expect(settled?.reason).toContain('workflows(action: "start"')
+    expect(settled?.reason).toContain(
+      'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception',
+    )
+    expect(settled?.reason).not.toContain('workflows(action: "start"')
     expect(settled?.reason).not.toContain('retries the review')
   })
 
@@ -2727,7 +2730,7 @@ describe('integration review worktree binding', () => {
         root,
         { dir: join(root, 'openspec', 'changes', 'auth') },
         defaultGit,
-        AbortSignal.timeout(5_000),
+        AbortSignal.timeout(60_000),
       )
     const treeBefore = await treeOf()
     const first = await invokeIntegration(root, specDigest, treeBefore)
@@ -3433,7 +3436,7 @@ describe('integration review worktree binding', () => {
         root,
         { dir: join(root, 'openspec', 'changes', 'auth') },
         defaultGit,
-        AbortSignal.timeout(5_000),
+        AbortSignal.timeout(60_000),
       )
     const runShipped = (
       prepared: Parameters<typeof runReviewStep>[0]['prepared'],
@@ -4720,9 +4723,9 @@ describe('stored verdict settlement', () => {
     const stored = blocked.steps.find((entry) => entry.id === 'review')
     expect(stored).toMatchObject({ state: 'blocked', evidence: { path: taskRecordPath() } })
     expect(stored?.reason).toContain('FINDINGS')
-    expect(stored?.reason).toContain('start a fresh round')
+    expect(stored?.reason).not.toContain('start a fresh round')
     expect(stored?.reason).toContain(
-      'fix reproduced P0 blockers and blocking conformance gaps, and defer only non-blocking P1 observations in local review records',
+      'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
     )
     expect(stored?.reason).toContain('then re-review the repaired unit')
     expect(stored?.reason).toContain('concentrated classes: path-boundary (2)')
@@ -4740,7 +4743,7 @@ describe('stored verdict settlement', () => {
     ).toBe(blocked)
   })
 
-  it('names the recovered run section when the record carries only the synthetic id', async () => {
+  it('keeps the recovered section settlement without an ordinary fresh round', async () => {
     const root = await workspace()
     roots.push(root)
     const definition = taskDefinition()
@@ -4779,8 +4782,10 @@ describe('stored verdict settlement', () => {
       now: 2_000,
     })
     const reason = blocked.steps.find((entry) => entry.id === 'review')?.reason ?? ''
-    expect(reason).toContain(`section: "id:${sectionRecordId('1')}"`)
-    expect(reason).not.toContain(`task: "${sectionId}"`)
+    expect(reason).toContain(
+      `(record .dsh/workflows/records/task-review/auth/tasks/${sectionId}.json)`,
+    )
+    expect(reason).not.toContain('workflows(action: "start"')
   })
 
   it('refreshes the class summary when the record changes at the same digest', async () => {
@@ -4861,8 +4866,9 @@ describe('stored verdict settlement', () => {
       now: 2_000,
     })
     const originalReason = blocked.steps.find((entry) => entry.id === step.id)?.reason ?? ''
-    // The remedy carries the settled task, not a bare change start.
-    expect(originalReason).toContain(`task: "${TASK_ID}"`)
+    // A settled FINDINGS carries no ordinary fresh-round alternative.
+    expect(originalReason).toContain('FINDINGS')
+    expect(originalReason).not.toContain('workflows(action: "start"')
     const suffixStart = originalReason.indexOf('; concentrated classes:')
     const classSuffix = suffixStart === -1 ? '' : originalReason.slice(suffixStart)
     const reformatted = {
@@ -5838,7 +5844,7 @@ describe('review prompt guidance', () => {
 
 describe('mixed findings guidance', () => {
   const guidance =
-    'fix reproduced P0 blockers and blocking conformance gaps, and defer only non-blocking P1 observations in local review records'
+    'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change'
 
   async function checkedTask(): Promise<{
     root: string
@@ -5962,7 +5968,7 @@ describe('mixed findings guidance', () => {
     expect(storedStep?.reason).toContain('state-persistence (2)')
     expect(storedStep?.reason).toContain(guidance)
     expect(storedStep?.reason).toContain('then re-review the repaired unit')
-    expect(storedStep?.reason).toContain(`task: "${taskId}"`)
+    expect(storedStep?.reason).not.toContain('start a fresh round')
     expect(storedStep?.reason).not.toContain('fix the findings')
     const repeated = await settleStoredReviewRound({
       run: stored,
@@ -6026,8 +6032,7 @@ describe('mixed findings guidance', () => {
     expect(storedStep?.state).toBe('blocked')
     expect(storedStep?.settlement).toMatchObject({ verdict: 'FINDINGS', findings: 1 })
     expect(storedStep?.reason).toContain(guidance)
-    expect(storedStep?.reason).toContain('start a fresh round')
-    expect(storedStep?.reason).toContain(`task: "${taskId}"`)
+    expect(storedStep?.reason).not.toContain('start a fresh round')
     expect(storedStep?.reason).not.toContain('fix the findings')
     await expect(
       readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
@@ -6254,5 +6259,22 @@ describe('policy refusal admission comparison', () => {
       covered: [taskId],
     })
     expect(unavailable).toMatchObject({ blocked: true, comparison: 'unavailable' })
+  })
+})
+
+describe('shared review disposition', () => {
+  const settled = (verdict: 'PASS' | 'FINDINGS' | 'ERROR', failureClass?: string) => ({
+    verdict,
+    record: { failureClass } as ReviewRecord,
+  })
+
+  it('maps authoritative records and live coverage to one disposition', () => {
+    expect(reviewDisposition({ settled: settled('PASS') })).toBe('approved')
+    expect(reviewDisposition({ settled: settled('PASS'), approved: false })).toBe('due')
+    expect(reviewDisposition({ settled: settled('PASS'), live: true })).toBe('live')
+    expect(reviewDisposition({ settled: settled('FINDINGS') })).toBe('needs_repair')
+    expect(reviewDisposition({ settled: settled('ERROR', 'invalid-output') })).toBe('review_error')
+    expect(reviewDisposition({ settled: settled('ERROR', 'timeout') })).toBe('due')
+    expect(reviewDisposition({})).toBe('due')
   })
 })

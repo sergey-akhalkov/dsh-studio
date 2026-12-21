@@ -26,6 +26,7 @@ import {
   startTagsOf,
   tagNamesLane,
 } from './lanes.js'
+import { pendingRollbackBlocks } from './publication-journal.js'
 import type { ConcentratedClassSummary } from './review.js'
 import {
   type NumberedTaskLine,
@@ -867,6 +868,8 @@ export interface ReviewUnitSettlement {
   readonly verdict: 'FINDINGS' | 'ERROR'
   readonly digest: string
   readonly recordPath: string
+  /** P0/P1 finding count recorded by the settled verdict. */
+  readonly findings?: number
   /** The terminal ERROR's failure class, when the verdict is `ERROR`. */
   readonly failureClass?: string
   /** A validated canonical CYBER_POLICY refusal: no unchanged redispatch is permitted. */
@@ -3867,6 +3870,8 @@ export function taskReviewCompletion(
     return undefined
   }
   if (/^\s*-\s*\[ \]\s+\d+(?:\.\d+)*\s+\S/mu.test(markdown)) return undefined
+  const pending = pendingRollbackBlocks(workspace, change)
+  if (!pending.ok) return { ok: false, text: pending.reason }
   const rule = reviewerBinding(workspace)?.taskRule ?? 'task-review'
   const coverage = taskReviewCoverage(workspace, change, rule, options)
   return {

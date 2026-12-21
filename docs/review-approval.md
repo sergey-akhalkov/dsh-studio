@@ -164,7 +164,7 @@ or human archive authorization substitutes for it.
 pnpm reviews:check --change <name>   # one active change
 pnpm reviews:check --all             # every archived change, cutoff and exception reported
 pnpm reviews:check --push            # the archived changes a push adds or modifies (stdin refs)
-pnpm reviews:check --staged          # the archived changes this commit stages
+pnpm reviews:check --staged          # staged archive changes and staged portable approvals
 pnpm hooks:install                   # select the checked-in .githooks as core.hooksPath (once per clone)
 ```
 
@@ -184,9 +184,19 @@ the pushed commit tree, not the working directory, including deletions and merge
 closed with `pnpm reviews:check --all` when it cannot determine the range or read the evidence.
 `--staged` reads `git diff --cached --name-status` and audits every archived change the index adds,
 modifies, copies, or renames into `openspec/changes/archive/`; a commit that stages no archive path
-passes without an archive audit, and an unreadable staged range or unreadable evidence fails closed
-with the same `pnpm reviews:check --all` hint. It reads the worktree, so an index-only edit that has
-no worktree file is reported as unreadable and the committed audit remains the authority.
+or portable approval passes without an archive audit, and an unreadable staged range or unreadable
+evidence fails closed with the same `pnpm reviews:check --all` hint. It reads the worktree, so an
+index-only edit that has no worktree file is reported as unreadable and the committed audit remains
+the authority. `--change <name>` also reads the durable pending exceptional-publication rollback
+journal `.dsh/workflows/pending-publications.json` and reports portable approvals covered by an
+unfinished publication as withheld/missing until the new local verdict commits or rollback
+completes; a missing journal means no pending publication, while an unreadable or malformed journal
+fails closed. `--staged` maps an archived or active approval path to its change, refuses a staged
+approval covered by pending rollback before it can be committed or carried to another worktree, and
+requires every added or modified approval in the index to match the currently accepted on-disk
+bytes; a missing or mismatched on-disk approval (including a stale staged blob left after rollback)
+is refused without changing the index. Archived-change audits and portable record formats stay
+unchanged.
 
 ## The marker and the opt-in boundary
 
@@ -254,6 +264,15 @@ configuration it wrote.
   `run_code` move into `changes/archive/` is audited before the commit exists.
 - `.githooks/pre-push` runs `pnpm reviews:check --push`; a missing approval refuses the push and names
   the change, the commit, the missing tasks, and the review calls.
+
+An owner-authorized exceptional unchanged review round refuses before its first portable approval
+write unless this pre-commit staged-approval guard is selected and verifiable (`core.hooksPath`
+points at the tracked hooks and the hook runs the staged audit); a fresh clone without the hook gets
+the `pnpm hooks:install` remedy instead of risking an unchecked commit. A manual archive completes
+pending exceptional-publication rollback for the change before moving its directory. Because an
+older bundle cannot read the new pending-rollback data, a downgrade must first complete recovery
+under the current version and verify that no pending rollback remains before the older version
+reads portable approvals.
 
 If a hook cannot find `pnpm`, determine the range, or read the evidence, it fails closed with
 `pnpm reviews:check --all` as the manual command. A hook can be skipped with `--no-verify`

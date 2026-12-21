@@ -60,6 +60,11 @@ export interface WorkflowsToolRequest {
   readonly task?: string
   /** A task-scoped review start's section selector (the tasks.md level-2 key). */
   readonly section?: string
+  /**
+   * Review start only: ask the owner directly for one exceptional unchanged
+   * round when a current FINDINGS or terminal ERROR settlement would suppress it.
+   */
+  readonly requestOwnerOverride?: boolean
   readonly status?: ProgressStatus
   readonly reason?: string
   /** execution_begin only: the scope proposed for reconciliation with owner intake. */
@@ -124,6 +129,13 @@ export interface DueReviewStart {
   }
   /** A live or waiting review already covers the unit: report it, never start it. */
   readonly live?: boolean
+  /**
+   * A current blocking settlement suppresses ordinary dispatch: the batch
+   * reports it with its stored disposition and never starts a reviewer.
+   */
+  readonly disposition?: 'needs_repair' | 'review_error'
+  /** Bounded stored-verdict detail (verdict, digest, finding count). */
+  readonly detail?: string
 }
 
 export interface WorkflowsToolHost {
@@ -193,6 +205,7 @@ export interface WorkflowsToolHost {
 export interface WorkflowsToolRunOptions {
   readonly signal?: AbortSignal
   readonly requestId?: string
+  readonly requestOwnerOverride?: boolean
 }
 
 function fail(message: string): never {
@@ -220,6 +233,7 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
     'evidence',
     'task',
     'section',
+    'requestOwnerOverride',
     'status',
     'reason',
     'scope',
@@ -317,6 +331,16 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   }
   const all = args.all
   if (all !== undefined && typeof all !== 'boolean') fail('all must be a boolean')
+  const requestOwnerOverride = args.requestOwnerOverride
+  if (requestOwnerOverride !== undefined && typeof requestOwnerOverride !== 'boolean') {
+    fail('requestOwnerOverride must be a boolean')
+  }
+  if (requestOwnerOverride === true) {
+    if (action !== 'start') fail('requestOwnerOverride is available only to the start action')
+    if (all === true) fail('requestOwnerOverride is not available to batch starts')
+    if (definitionId === undefined) fail('requestOwnerOverride needs a review definitionId')
+    if (change === undefined) fail('requestOwnerOverride needs the change it reviews')
+  }
   let scope: ScopeInput | undefined
   if (args.scope !== undefined) {
     const raw = objectArgs(args.scope)
@@ -467,6 +491,7 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
     ...(evidence === undefined ? {} : { evidence }),
     ...(task === undefined ? {} : { task }),
     ...(section === undefined ? {} : { section }),
+    ...(requestOwnerOverride === undefined ? {} : { requestOwnerOverride }),
     ...(status === undefined ? {} : { status }),
     ...(reason === undefined ? {} : { reason }),
     ...(scope === undefined ? {} : { scope }),
@@ -530,11 +555,12 @@ function batchLine(text: string, max = MAX_BATCH_LINE_CHARS): string {
 }
 
 interface BatchOutcome {
-  readonly outcome: 'started' | 'live' | 'refused'
+  readonly outcome: 'started' | 'live' | 'refused' | 'suppressed'
   readonly change: string
   readonly definition: string
   readonly unit: string
   readonly reason?: string
+  readonly disposition?: 'needs_repair' | 'review_error'
 }
 
 /**
@@ -542,8 +568,16 @@ interface BatchOutcome {
  * reason never clips away the definition, the unit, or the outcome.
  */
 function batchUnitLine(entry: BatchOutcome): string {
-  const reason = clipField(entry.reason ?? 'no reason', MAX_BATCH_REASON_CHARS)
-  const tail = entry.outcome === 'refused' ? `: refused (${reason})` : `: ${entry.outcome}`
+  const reason = clipField(
+    entry.reason ?? 'no reason',
+    entry.outcome === 'suppressed' ? 110 : MAX_BATCH_REASON_CHARS,
+  )
+  const tail =
+    entry.outcome === 'refused'
+      ? `: refused (${reason})`
+      : entry.outcome === 'suppressed'
+        ? `: suppressed (${entry.disposition ?? 'blocked'}: ${reason})`
+        : `: ${entry.outcome}`
   const head = `- ${clipField(entry.change, MAX_BATCH_CHANGE_CHARS)} ${clipField(entry.definition, 24)} ${clipField(entry.unit, MAX_BATCH_UNIT_CHARS)}`
   return batchLine(`${head}${tail}`)
 }
@@ -565,6 +599,14 @@ async function startDueReviews(host: WorkflowsToolHost, at: number): Promise<str
   })
   const issued = due.map(async (unit): Promise<BatchOutcome> => {
     if (unit.live === true) return { ...fields(unit), outcome: 'live' }
+    if (unit.disposition !== undefined) {
+      return {
+        ...fields(unit),
+        outcome: 'suppressed',
+        disposition: unit.disposition,
+        ...(unit.detail === undefined ? {} : { reason: unit.detail }),
+      }
+    }
     const definition = host.definitions.find((entry) => entry.id === unit.definition)
     if (definition === undefined) {
       return {
@@ -628,9 +670,13 @@ async function startDueReviews(host: WorkflowsToolHost, at: number): Promise<str
   )
   const started = outcomes.filter((entry) => entry.outcome === 'started').length
   const live = outcomes.filter((entry) => entry.outcome === 'live').length
-  const lines = [
-    `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(outcomes.length - started - live)} refused, ${String(live)} already live`,
-  ]
+  const suppressed = outcomes.filter((entry) => entry.outcome === 'suppressed').length
+  const refused = outcomes.length - started - live - suppressed
+  const summary =
+    suppressed === 0
+      ? `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(refused)} refused, ${String(live)} already live`
+      : `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(suppressed)} suppressed, ${String(refused)} refused, ${String(live)} already live`
+  const lines = [summary]
   for (const entry of outcomes.slice(0, MAX_BATCH_UNIT_LINES)) {
     lines.push(batchUnitLine(entry))
   }
@@ -686,6 +732,7 @@ function mutationFingerprint(
     request.change ?? null,
     request.task ?? null,
     request.section ?? null,
+    request.requestOwnerOverride === true ? true : null,
   ])
 }
 
@@ -745,6 +792,7 @@ async function admitStartRun(
     | undefined,
   signal?: AbortSignal,
   requestId?: string,
+  requestOwnerOverride?: boolean,
 ): Promise<{ readonly run: WorkflowRun; readonly firstStep: string; readonly reused?: boolean }> {
   throwIfStopped(host, signal)
   const maxRuns = host.maxRuns ?? 20
@@ -763,11 +811,15 @@ async function admitStartRun(
   }
   throwIfStopped(host, signal)
   if (signal === undefined && requestId === undefined) {
+    if (requestOwnerOverride === true) {
+      return await host.startRun(definition, at, selection, { requestOwnerOverride: true })
+    }
     return await host.startRun(definition, at, selection)
   }
   return await host.startRun(definition, at, selection, {
     ...(signal === undefined ? {} : { signal }),
     ...(requestId === undefined ? {} : { requestId }),
+    ...(requestOwnerOverride === true ? { requestOwnerOverride: true } : {}),
   })
 }
 
@@ -823,6 +875,21 @@ export async function executeWorkflowsTool(
           `definition "${definition.id}" refuses a model start; the user must run /workflows run ${definition.id}`,
         )
       }
+      if (request.requestOwnerOverride === true) {
+        const reviewStep = definition.steps.find((step) => step.executor === 'review')
+        if (reviewStep === undefined) {
+          fail(`requestOwnerOverride is available only to a review start, not "${definition.id}"`)
+        }
+        const taskScoped = reviewStep.review?.scope === 'task'
+        if (taskScoped && request.task === undefined && request.section === undefined) {
+          fail(
+            'requestOwnerOverride needs one explicit task or section selector for a task-scoped review',
+          )
+        }
+        if (!taskScoped && (request.task !== undefined || request.section !== undefined)) {
+          fail(`definition "${definition.id}" reviews the whole scope; omit task and section`)
+        }
+      }
       const selection =
         request.change === undefined && request.task === undefined && request.section === undefined
           ? undefined
@@ -833,7 +900,15 @@ export async function executeWorkflowsTool(
             }
       if (host.enqueueWorkflowsMutation !== undefined) {
         return queueMutation(host, 'start', request, async (signal, requestId) => {
-          const started = await admitStartRun(host, definition, at, selection, signal, requestId)
+          const started = await admitStartRun(
+            host,
+            definition,
+            at,
+            selection,
+            signal,
+            requestId,
+            request.requestOwnerOverride === true,
+          )
           const failedStep = started.run.steps.find((step) => step.state === 'failed')
           if (failedStep !== undefined || started.run.status === 'failed') {
             return {
@@ -868,7 +943,15 @@ export async function executeWorkflowsTool(
           }
         })
       }
-      const started = await admitStartRun(host, definition, at, selection)
+      const started = await admitStartRun(
+        host,
+        definition,
+        at,
+        selection,
+        undefined,
+        undefined,
+        request.requestOwnerOverride === true,
+      )
       return `run ${started.run.id} started at step "${started.firstStep}"`
     }
     case 'resume': {

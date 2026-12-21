@@ -28,7 +28,6 @@ import {
   isTerminalReviewRecord,
   passContractOf,
   policyRefusalGuidance,
-  reviewFreshRoundCommand,
 } from './review.js'
 import { isCyberPolicyRecord } from './review-policy.js'
 import { readUnitReviewRecord } from './review-restart.js'
@@ -647,8 +646,6 @@ export async function advanceIntake(input: IntakeAdvanceInput): Promise<IntakeAd
           typeof stepContext.values.name === 'string' ? stepContext.values.name : undefined
         const recordId =
           typeof stepContext.values.taskId === 'string' ? stepContext.values.taskId : undefined
-        const section =
-          typeof stepContext.values.section === 'string' ? stepContext.values.section : undefined
         const record =
           change === undefined
             ? undefined
@@ -709,15 +706,7 @@ export async function advanceIntake(input: IntakeAdvanceInput): Promise<IntakeAd
                 ? `: ${record.error.slice(0, 160)}`
                 : ''
             const remedy =
-              change === undefined
-                ? 'start a fresh round'
-                : reviewFreshRoundCommand({
-                    definition: input.definition,
-                    run,
-                    change,
-                    ...(section === undefined ? {} : { section }),
-                    ...(recordId === undefined ? {} : { taskId: recordId }),
-                  })
+              'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception'
             const reason = policy
               ? `the current review record is an ERROR${failureClass} at digest ${record.digest} (record ${existingError.evidence.path})${detail}; repeating the unchanged request is suspended; a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) can start a new round; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic or unchanged redispatch starts`
               : `the current review record is an ERROR${failureClass} at digest ${record.digest} (record ${existingError.evidence.path})${detail}${concentratedClassSuffix(recordFindings)}; ${remedy}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic retry starts at this digest`

@@ -8,6 +8,7 @@ import {
   integrationFreshReviewRemedy,
 } from './integration-conformance.js'
 import { taskReviewCoverage } from './parity.js'
+import { pendingRollbackBlocks } from './publication-journal.js'
 import { issueAdoptionReceipt, listReceipts } from './receipts.js'
 import { hasTamperedRuns, listAuthenticatedRunsReporting } from './runs.js'
 import { numberedTasks } from './tasks.js'
@@ -30,6 +31,13 @@ export async function decideArchiveAuthorization(
   change: string,
   deps: ArchiveEvidenceDeps,
 ): Promise<ArchiveGateDecision> {
+  const pending = pendingRollbackBlocks(workspace, change)
+  if (!pending.ok) {
+    return {
+      kind: 'deny',
+      reason: `the archive of "${change}" is refused: ${pending.reason}; complete rollback recovery before archiving`,
+    }
+  }
   const specRecord = await verifyWholeSpecRecord(workspace, change)
   // A spec-less change is eligible only while its marker (or a delta spec)
   // exists; the marker removal after PASS names it in the refusal.

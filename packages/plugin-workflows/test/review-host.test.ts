@@ -2282,7 +2282,8 @@ describe('section review publication through the host', { timeout: 300_000 }, ()
       )
       const steersBefore = host.steers.length
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-      expect(host.steers.length).toBeGreaterThan(steersBefore)
+      // Current FINDINGS is a repair handoff: the close is allowed silently.
+      expect(host.steers.length).toBe(steersBefore)
     } finally {
       unregister()
     }
@@ -2333,7 +2334,8 @@ describe('section review publication through the host', { timeout: 300_000 }, ()
       // The next close keeps the section obligation open instead of passing it.
       const steersBefore = host.steers.length
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-      expect(host.steers.length).toBeGreaterThan(steersBefore)
+      // Current FINDINGS is a repair handoff: the close is allowed silently.
+      expect(host.steers.length).toBe(steersBefore)
       expect((await readAuthenticatedRun(workspace, runId, auth))?.status).not.toBe('completed')
     } finally {
       unregister()
@@ -2421,13 +2423,11 @@ describe('review round settlement', { timeout: 300_000 }, () => {
             ) => Promise<{ text?: string }>
           }
         | undefined
-      // The explicit round's verdict settles every later automatic close: the
-      // close is refused with the verdict and starts no second reviewer.
+      // The explicit round's verdict settles every later automatic close:
+      // current FINDINGS is a repair handoff and starts no second reviewer.
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
       const steers = host.steers.join('\n')
-      expect(steers).toContain('settled on FINDINGS')
-      expect(steers).toContain('start a fresh round')
-      expect(steers).toContain('concentrated classes: state-persistence (2)')
+      expect(steers).toBe('')
       expect(await stepState()).toBe('blocked')
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
       await new Promise((resolve) => setTimeout(resolve, 200))
@@ -2782,7 +2782,7 @@ describe('review round settlement', { timeout: 300_000 }, () => {
       await writeRun(workspace, run, auth)
       await recordInvolvement(workspace, run.session, 'auth')
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      expect(host.steers.join('\n')).toContain('settled on FINDINGS')
+      expect(host.steers.join('\n')).toBe('')
       expect(host.digests).toHaveLength(0)
       // The reviewed artifacts move: exactly one round becomes eligible.
       await writeFile(
@@ -2866,7 +2866,7 @@ describe('review round settlement', { timeout: 300_000 }, () => {
     }
   })
 
-  it('keeps a published section PASS blocked while a covered approval is missing', async () => {
+  it('dispatches an eligible round when a published section PASS lacks a covered approval', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await sectionWorkspace()
     const host = delayedReviewHost(workspace, 'PASS')
@@ -2951,11 +2951,12 @@ describe('review round settlement', { timeout: 300_000 }, () => {
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     await new Promise((resolve) => setTimeout(resolve, 200))
     expect(await stepState()).toBe('blocked')
-    // A second close must not accept the PASS through the consumed bypass.
+    // A second close still does not accept the incomplete PASS; the rejected
+    // local PASS does not suppress an eligible round.
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
     await new Promise((resolve) => setTimeout(resolve, 200))
     expect(await stepState()).toBe('blocked')
-    expect(host.digests).toHaveLength(0)
+    expect(host.digests.length).toBeGreaterThanOrEqual(1)
   })
 
   it('dispatches an explicit round after the section coverage shrinks', async () => {
@@ -3139,7 +3140,7 @@ describe('review round settlement', { timeout: 300_000 }, () => {
       await writeRun(workspace, run, auth)
       await recordInvolvement(workspace, run.session, 'auth')
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      expect(host.steers.join('\n')).toContain('settled on FINDINGS')
+      expect(host.steers.join('\n')).toBe('')
       expect(enqueue).not.toHaveBeenCalled()
       expect(host.digests).toHaveLength(0)
       const stored = await readAuthenticatedRun(workspace, run.id, auth)
@@ -3466,9 +3467,7 @@ describe('due review feed', { timeout: 300_000 }, () => {
       // A reviewer starts for the fresh unit, and the matching FINDINGS record
       // stays authoritative (never replaced by this close).
       expect(host.digests.length).toBeGreaterThanOrEqual(1)
-      expect(
-        host.steers.some((text) => text.includes(firstId) && text.includes('start a fresh round')),
-      ).toBe(true)
+      expect(host.steers.every((text) => !text.includes('start a fresh round'))).toBe(true)
       host.releases[0]?.()
       const stored = JSON.parse(await readFile(recordPath, 'utf8')) as { verdict: string }
       expect(stored.verdict).toBe('FINDINGS')
