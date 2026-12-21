@@ -626,9 +626,13 @@ export function detectExplicitRoundLimit(events) {
                 if (call !== undefined)
                     call.ok = message.isError !== true;
                 if (call?.name === 'create_goal' && message.toolCallId === currentCreateCallId) {
-                    explicit = call.ok === true ? limitValue(call.args?.max_goal_rounds) : undefined;
-                    if (call.ok !== true)
+                    if (call.ok === true) {
+                        explicit = limitValue(call.args?.max_goal_rounds);
+                    }
+                    else if (call.ok === false && explicit === undefined) {
+                        // A journal-confirmed create before an interrupted result already bound the limit.
                         currentCreateCallId = undefined;
+                    }
                 }
                 if (message.toolCallId === pendingCreateCallId && call?.ok !== true) {
                     pendingCreateCallId = undefined;
@@ -647,10 +651,22 @@ export function detectExplicitRoundLimit(events) {
                             ? false
                             : undefined
                     : false;
-                explicit =
-                    createOk === true && createCall !== undefined
-                        ? limitValue(createCall.args?.max_goal_rounds)
-                        : undefined;
+                if (createOk === true && createCall !== undefined) {
+                    explicit = limitValue(createCall.args?.max_goal_rounds);
+                }
+                else if (createOk === undefined && createCall !== undefined) {
+                    // The journal-confirmed goal, not a lost tool result, owns the create params.
+                    const journalLimit = data.goal?.maxGoalRounds;
+                    const pendingLimit = limitValue(createCall.args?.max_goal_rounds);
+                    explicit =
+                        pendingLimit !== undefined &&
+                            (journalLimit === undefined || journalLimit === pendingLimit)
+                            ? pendingLimit
+                            : undefined;
+                }
+                else {
+                    explicit = undefined;
+                }
                 if (createOk === false)
                     currentCreateCallId = undefined;
                 // Tie the create_goal result to this creation event and consume the call.
@@ -995,15 +1011,18 @@ export class GoalControllerRuntime {
         this.purgeStaleGoalInbox(agent);
         await this.ensureRecord(state);
         this.pump(state);
-        const events = sessionEvents(agent);
-        const ownerStopped = detectOwnerStop(events);
+        const events = trySessionEvents(agent);
+        const ownerStopped = events !== undefined && detectOwnerStop(events);
+        if (ownerStopped)
+            state.pendingOwnerStop = true;
         const record = state.record;
         const schedule = () => {
-            if (ownerStopped &&
-                record !== undefined &&
-                record.state !== 'PAUSED' &&
-                record.state !== 'COMPLETED') {
+            if (ownerStopped && record?.state !== 'COMPLETED') {
                 this.enqueue(state, { event: { kind: 'owner-stop' } });
+            }
+            else if (events === undefined) {
+                // Unavailable history is not an empty journal; runEvaluation retries before deciding.
+                this.enqueue(state, { event: { kind: 'startup' } });
             }
             else {
                 this.enqueue(state, {
@@ -1186,6 +1205,18 @@ export class GoalControllerRuntime {
         const eventHistory = trySessionEvents(agent);
         const historyUnavailable = eventHistory === undefined;
         const events = eventHistory ?? [];
+        if (historyUnavailable &&
+            !(goal !== undefined &&
+                goal.roundsStarted >= goal.maxGoalRounds &&
+                previousRecord?.state !== 'PAUSED' &&
+                previousRecord?.state !== 'WAITING_USER' &&
+                previousRecord?.state !== 'COMPLETED')) {
+            // Unavailable history is not an empty journal: without a ceiling decision to defer,
+            // schedule a retry without deciding or launching a round.
+            this.host.logger?.warn?.('goal-controller: session history unavailable; retry scheduled without launching');
+            this.scheduleTimer(state, now + this.config.reconcileIntervalMs);
+            return;
+        }
         if (goal !== undefined && eventHistory !== undefined) {
             const goalForEvents = goalLike(goal);
             const canRecover = previousRecord === undefined ||
@@ -1227,12 +1258,8 @@ export class GoalControllerRuntime {
                 ? undefined
                 : createRecord(agent.id, goalLike(goal), now, explicitRoundLimit));
         let event = trigger.event;
-        // Cold/durable reconstruction of a confirmed owner Stop or legacy ambiguity.
-        if (event.kind === 'startup' &&
-            storedRecord === undefined &&
-            detectOwnerStop(events) &&
-            goal !== undefined &&
-            goal.phase === 'active') {
+        // A confirmed owner Stop outranks legacy blocks, admission, and other events.
+        if (detectOwnerStop(events) && event.kind !== 'owner-resume' && event.kind !== 'owner-clear') {
             event = { kind: 'owner-stop' };
         }
         let blockerResolved;
@@ -1771,6 +1798,19 @@ export class GoalControllerRuntime {
         if (submitted === undefined)
             return next();
         const state = this.states.get(agent.id);
+        const events = trySessionEvents(agent);
+        if (events === undefined) {
+            if (state !== undefined)
+                this.enqueue(state, { event: { kind: 'reconcile' } });
+            return { kind: 'reject' };
+        }
+        if (detectOwnerStop(events)) {
+            if (state !== undefined) {
+                state.pendingOwnerStop = true;
+                this.enqueue(state, { event: { kind: 'owner-stop' } });
+            }
+            return { kind: 'reject' };
+        }
         const record = state?.record;
         const goal = this.readGoal(agent);
         const source = submitted.source;

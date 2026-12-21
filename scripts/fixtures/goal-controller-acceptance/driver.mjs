@@ -239,7 +239,23 @@ export function apply(ctx) {
       }
     })
 
-    if (process.env.GC_SEND_TASK !== '0') {
+    if (process.env.GC_GOAL_COMMAND) {
+      const commands = ctx.get('commands')
+      if (commands === undefined) {
+        log('GOAL_COMMAND_UNAVAILABLE')
+        throw new Error('commands service is unavailable')
+      }
+      const line = `/goal ${process.env.GC_GOAL_COMMAND}`
+      const execution = await commands.execute(agent, line, [], new AbortController().signal)
+      if (execution === undefined) {
+        log('GOAL_COMMAND_UNRESOLVED')
+        throw new Error('goal command did not resolve through the command dispatcher')
+      }
+      log(
+        `GOAL_COMMAND id=${String(execution.commandId)} kind=${execution.result.kind} text=${JSON.stringify(execution.result.text ?? '')}`,
+      )
+    }
+    if (process.env.GC_SEND_TASK !== '0' && !process.env.GC_GOAL_COMMAND) {
       agent.followup({
         id: randomUUID(),
         role: 'user',

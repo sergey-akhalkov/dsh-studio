@@ -36,25 +36,31 @@ blocker.
   `goalController` host service and used the durable storage domain
   `goal_controller` (table `executions`, one record per owning session).
 - The legacy supervisor row was not inserted in this base+probe profile; the
-  generated setup layer mounts it with `supervise: false` (checkpoint-only).
+  generated setup layer currently ships `dsh-studio-goal-controller`
+  `disabled: true` and preserves the previous stack: stock
+  `goal-round-driver` enabled plus legacy `goal-continuity` with
+  `supervise: true` until production activation is accepted.
 
 ## Results by gate item
 
 | Task | Result | Evidence |
 | --- | --- | --- |
-| 1.1 | Pass | Dump-config proved the stock driver disabled while goal, command-goal, tool-goal, and agent-loop remained enabled. Real headless probe created a goal through `create_goal` and executed attributed goal rounds. `scripts/validate-composition.ts` on DSH 0.2.2-rc.2 verified the shipped setup mounts `dsh-studio-goal-controller` enabled with its defaults, sets `dsh-studio-goal-continuity` `supervise: false` (checkpoint-only), and disables `goal-round-driver`. The `/goal` slash command itself was not typed into the headless profile; its command-goal row remains active and `/goal` output is exercised through the Goal Service projection. |
+| 1.1 | Pass | Dump-config proved the stock driver disabled while goal, command-goal, tool-goal, and agent-loop remained enabled. Real headless probe created a goal through `create_goal` and executed attributed goal rounds, and the added `goal_command_dispatcher` probe invokes `/goal` through the real DSH command dispatcher (`ctx.commands.execute`, `command/run`/`command/done` journaled, `Goal created`) with `goal-round-driver` disabled and the legacy supervisor absent; the controller executed one attributed round and completed with verified evidence. The shipped setup currently keeps `dsh-studio-goal-controller` disabled and preserves the previous stock-driver plus legacy-supervisor composition pending production activation, including independent blocker-verifier deployment. |
 | 1.2 | Pass | Headless probe journaled `goal/change create`, then controller `user/message` with source `{kind:"goal", goalId, revision, round:1}`; DSH counted round 1. Model `update_goal complete` hit `tools/pre-execute` and was denied with "Completion is a proposal for Goal Controller verification"; it was not committed. In the isolated web host, round 2 failed default verification, round 3's structured login/MFA-style blocker was accepted, `goal/change block` advanced to phase `blocked` revision 2 with `blockedReason.code=owner-action-required`, and the persisted record ended `WAITING_USER` with the validated blocker at revision 2. |
 | 1.3 | Pass | After headless exit, an isolated `dsh web --no-open --port 0` Host started on the same temporary `DSH_HOME`; cold discovery found the unfinished persisted session, restored it through `sessionController.resolveAgent`, and ran round 2 and then round 3 with no owner message. Log excerpts: `user/message goal ... round:2`, `turn/end {"kind":"completed"}`, `user/message goal ... round:3`, then `event goal/change block phase=blocked rev=2`. |
 | 1.4 | Pass | Real isolated DSH 0.2.2-rc.2 runs via `scripts/goal-controller-acceptance.ts`: `crash_before_admission` persists a queued claim, kills the process before admission, and restart admits round 1 exactly once; `crash_after_admission_missing_ack` journals the admitted goal message, kills the process, strips the persisted `admitted` acknowledgement to simulate a crash before ack, and restart reconciles admission from session history without resubmitting round 1 (recovery continues at round 2); `durable_owner_stop_restart` persists PAUSED from UI Stop and keeps it across restart and an ordinary message with no new goal round. Deterministic runtime tests additionally cover queue/pre-step rejection, expired claims, and stale duplicate messages. |
 | 1.5 | Pass | `stress_100_and_50` runs in one live isolated profile with `goal.defaultMaxGoalRounds: 5` and `roundCeilingIncrement: 50`: the controller emits live `goal/change edit` edits for ceilings `5 -> 55 -> 105 -> 155`, then continues in the same Host through 151 single-admission rounds (50 transient provider failures, 100 intermediate answers, verified completion). No process restart is needed to cross the former internal limits. |
-| 1.6 | Pass | Real crash/restart, ceiling continuation, fault-injection, verification and end-to-end acceptance evidence is recorded below on DSH 0.2.2-rc.2; production rows are active in the generated setup defaults while the stock driver is disabled and the legacy supervisor runs checkpoint-only. Lane review/integration gate remains with the lead. |
+| 1.6 | Pass | Real crash/restart, ceiling continuation, fault-injection, verification and end-to-end acceptance evidence is recorded below on DSH 0.2.2-rc.2. The generated setup defaults currently keep the Goal Controller row disabled and preserve the previous stock driver plus legacy supervisor until production activation is accepted. Lane review/integration gate remains with the lead. |
 
 ## Integration findings
 
 - The stock driver and legacy supervisor are separate Cordis rows; the setup
   patch can disable `goal-round-driver` and run `dsh-studio-goal-continuity`
   with `supervise: false`, leaving its `work_checkpoint` tool and checkpoint
-  close gates mounted for Workflows.
+  close gates mounted for Workflows. Until production activation, the shipped
+  setup instead leaves `dsh-studio-goal-controller` disabled and keeps the
+  previous stack enabled; the isolated probes explicitly disable the stock
+  driver and exclude the legacy supervisor row.
 - A plugin in the installed setup bundle cannot value-import
   `@deepseek-ai/dsh-session` or `@deepseek-ai/dsh-llm` (those packages are not
   installed under the setup vendor tree, and a second copy would not share the
@@ -95,15 +101,33 @@ $env:DSH_CLI = '<path to an installed dsh 0.2.2-rc.2 command>'
 rtk pnpm build
 rtk pnpm gen
 node scripts/goal-controller-acceptance.ts
+node scripts/goal-controller-acceptance.ts --only=goal_command_dispatcher
 ```
+
+### `/goal` command-dispatcher probe
+
+DSH 0.2.2-rc.2 probe composition: stock `goal-round-driver` disabled, legacy
+supervisor absent, built `packages/plugin-goal-controller/lib/index.js` inserted,
+mock provider and acceptance driver mounted in an isolated `DSH_HOME`. The
+driver invokes `ctx.commands.execute(agent, '/goal <objective>', [], signal)`
+instead of calling `ctx.goals.create` directly. The command-goal plugin
+journals `command/run` and `command/done`, resolves `Goal created`, journals
+`goal/change create`, and the controller starts exactly one native attributed
+goal round and reaches verified `COMPLETED` with no manual continuation.
+Run on 2026-12-21: `ok goal_command_dispatcher` (5/5 checks passed); reproduce
+with `node scripts/goal-controller-acceptance.ts --only=goal_command_dispatcher`
+and set `GC_VERBOSE=1` for the check list. The probe never touches the live
+Desktop or dev-host profile.
 
 The suite prints `ok`/`FAIL` per assertion and exits non-zero on any failure.
 Logs contain only synthetic goal/session ids, counters, and sanitized event
 labels; temp artifacts are deleted on success and kept under the OS temp
 directory on failure. Full suite result on 2026-12-19: **12/12 scenarios
 passed**. Rerun on the integrated tree (current main merged into
-`apply-goal-controller`, DSH `0.2.2-rc.2` CLI, 2026-12-21): **12/12 scenarios
-passed**; `pnpm validate:composition` also passed on the same isolated runtime.
+`apply-goal-controller`, DSH `0.2.2-rc.2` CLI, 2026-12-21): **13/13 scenarios
+passed** after adding `goal_command_dispatcher`; `pnpm validate:composition`
+also passed on the same isolated runtime with the shipped setup preserving the
+previous stock-driver plus legacy-supervisor composition.
 
 | Scenario | Gate tasks | Observed outcome |
 | --- | --- | --- |
@@ -119,9 +143,16 @@ passed**; `pnpm validate:composition` also passed on the same isolated runtime.
 | `restart_during_verification` | 7.4 | Process exited 137 while the external semantic verifier call was pending after turn end; restart verified the pending proposal against the existing workspace artifact using the mechanical verifier, completed, and started no new model round (round 1 admitted once). |
 | `synthetic_local_owner_mfa` | 4.3, 7.6 | Structured login/MFA-category blocker accepted as proposal with the exact owner action, projected to blocked phase, record `WAITING_USER`, and no model rounds while unresolved. The isolated local owner approval marker completes the synthetic login/MFA dependency; its observed `dependency-cleared` notification resumes the controller automatically at round 2, which verifies completion. No external credential or MFA service is used. |
 | `downgrade_rehearsal` | 6.3 | New stack left unfinished active goal at `RETRY_WAIT`; prior composition (stock `goal-round-driver` enabled + legacy `goal-continuity` with `supervise: true`, no controller) started on same session/workspace: session id, history, goal objective and durable controller record bytes were unchanged; after explicit owner `/goal resume` (prior stock driver disarms on restart), prior driver ran round 2 and stock supervisor row mounted without rejecting the session. |
+| `goal_command_dispatcher` | 1.1 | Isolated DSH profile with `goal-round-driver` disabled, legacy supervisor absent, and built controller inserted: driver dispatched `/goal Acceptance objective: ...` through `ctx.commands.execute`; `command/run`/`command/done` journaled, `Goal created`, `goal/change create` journaled, exactly one native attributed controller round, verified artifact and `COMPLETED`, no manual continuation. |
 
 ### Remaining gaps
 
+- **Production activation**: the shipped setup keeps `dsh-studio-goal-controller`
+  disabled on the previous stock-driver plus legacy-supervisor stack.
+  Activation remains an owner decision after the recorded proof is accepted and
+  an independent `goalControllerBlockerVerifier` deployment is chosen for
+  owner-only blockers; the acceptance driver supplies a synthetic local
+  verifier, while the shipped setup has none.
 - **Native `/goal` next-attempt line**: Task 2.5 is complete within the
   supported plugin boundary. Goal Service phases and the validated required
   owner action (through `blockedReason.message`) are projected onto existing

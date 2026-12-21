@@ -448,7 +448,7 @@ function main(): number {
 
       const goalContinuityDefaults = [
         'enabled: true',
-        'supervise: false',
+        'supervise: true',
         'resumeAfterRestart: unattended',
         'resumeAfterUserStop: never',
         'autoGoal: substantial',
@@ -488,10 +488,10 @@ function main(): number {
         assertGoalContinuityDefaults(row, 'enabled goal-continuity row')
       })
 
-      step('compose the goal-controller row enabled with its defaults', () => {
+      step('compose the goal-controller row disabled with its defaults', () => {
         const row = rowBlock(dump.stdout, 'dsh-studio-goal-controller')
         if (row === '') throw new Error('goal-controller row is missing')
-        if (rowHasLine(row, 'disabled: true')) throw new Error('goal-controller row is disabled')
+        if (!rowHasLine(row, 'disabled: true')) throw new Error('goal-controller row is enabled')
         for (const expected of [
           'enabled: true',
           'retryDelaysMs:',
@@ -503,10 +503,10 @@ function main(): number {
         }
       })
 
-      step('disable the stock goal-round driver for the setup', () => {
+      step('keep the stock goal-round driver enabled for the setup', () => {
         const row = rowBlock(dump.stdout, 'goal-round-driver')
         if (row === '') throw new Error('goal-round-driver row is missing')
-        if (!rowHasLine(row, 'disabled: true')) throw new Error('goal-round-driver row is enabled')
+        if (rowHasLine(row, 'disabled: true')) throw new Error('goal-round-driver row is disabled')
       })
 
       step('mount the read-only goal reviewer preset', () => {

@@ -1,9 +1,11 @@
 # @dsh-studio/plugin-goal-controller
 
 Host-only Goal Controller for DeepSeek Harness. It is the single automatic
-goal-round starter when the setup composition disables the stock
-`goal-round-driver` and runs the legacy goal-continuity supervisor in
-checkpoint-only mode (`supervise: false`).
+goal-round starter when explicitly enabled alongside the stock
+`goal-round-driver` disabled and the legacy goal-continuity supervisor in
+checkpoint-only mode (`supervise: false`). The shipped setup row is disabled; a
+mounted controller also suppresses legacy supervision automatically even when an
+older profile config leaves `supervise` at its default.
 
 ## Model
 
@@ -49,10 +51,13 @@ results, and reconciliation. Every unfinished goal outside `WAITING_USER` and
 | `roundCeilingIncrement` | `1000`                             | Added to a default technical DSH round ceiling.                           |
 | `verificationTimeoutMs` | `60000`                            | Bound on one verifier invocation before it is retried as unavailable.     |
 
-The generated setup layer disables `goal-round-driver` and sets
-`dsh-studio-goal-continuity` `supervise: false`. Rollback is a version downgrade
-to the previous setup; goal history and owner data stay in the session log and
-the durable execution record remains ignorable host data.
+The generated setup layer ships the controller row `disabled: true` and keeps
+the previous verified composition (`goal-round-driver` enabled,
+`dsh-studio-goal-continuity` `supervise: true`) until activation is accepted.
+An opt-in profile disables `goal-round-driver`, sets
+`dsh-studio-goal-continuity` `supervise: false`, and enables the controller.
+Rollback restores the previous setup; goal history and owner data stay in the
+session log and the durable execution record remains ignorable host data.
 
 ## Verification
 
@@ -72,6 +77,8 @@ reports observed dependency resolution, and `goalController.notify(...,
 report resolution from another plugin.
 The isolated real-Host acceptance suite is
 `scripts/goal-controller-acceptance.ts`; results are recorded in the change's
-`feasibility.md`. Its owner-only login/MFA scenario is synthetic/local per the
+`feasibility.md`. It includes `goal_command_dispatcher`, which creates a goal
+through `/goal` via the real DSH command dispatcher with the stock driver
+disabled and the legacy supervisor excluded. Its owner-only login/MFA scenario is synthetic/local per the
 2026-12-18 owner decision: a local owner approval marker resolves the validated
 blocker without an external credential or MFA service.

@@ -896,6 +896,58 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
     },
   },
   {
+    name: 'goal_command_dispatcher',
+    run: () => {
+      const env = makeEnv('goal_command_dispatcher')
+      const outcome = runScenario(
+        env,
+        base({
+          GC_GOAL_COMMAND:
+            'Acceptance objective: complete the goal controller flow and write goal-artifact.txt',
+          GC_SEND_TASK: '0',
+          GC_SCENARIO: 'basic',
+          GC_EXIT_ON: 'completed',
+          GC_TIMEOUT_MS: '90000',
+        }),
+      )
+      const record = readRecord(env)
+      const checks: ScenarioResult['checks'] = []
+      check(
+        checks,
+        'driver exited completed',
+        outcome.status === 0 && outcome.log.includes('DRIVER_DONE completed'),
+        `status=${String(outcome.status)}`,
+      )
+      check(
+        checks,
+        '/goal resolved and executed through the DSH command dispatcher',
+        outcome.log.includes('GOAL_COMMAND ') &&
+          outcome.log.includes('kind=success') &&
+          outcome.log.includes('Goal created') &&
+          outcome.log.includes('COMMAND_EVENT command/run') &&
+          outcome.log.includes('COMMAND_EVENT command/done'),
+      )
+      check(
+        checks,
+        'the command-dispatched goal journalled create and started one controller round',
+        outcome.log.includes('MOCK GOAL_CHANGE create phase=active') &&
+          regexCount(outcome.log, /MOCK GOAL_MSG round=1 /g) === 1 &&
+          !/MOCK GOAL_MSG round=2 /.test(outcome.log),
+      )
+      check(
+        checks,
+        'the controller completed the /goal-created objective with verified evidence',
+        record?.state === 'COMPLETED' && existsSync(join(env.workspace, 'goal-artifact.txt')),
+      )
+      check(
+        checks,
+        'the probe sent no manual continuation or resume messages',
+        !/SEND_SECOND_USER|DRIVER_RESOLVE_DEPENDENCY/.test(outcome.log),
+      )
+      return finish('goal_command_dispatcher', checks)
+    },
+  },
+  {
     name: 'downgrade_rehearsal',
     run: () => {
       const env = makeEnv('downgrade_rehearsal', {
