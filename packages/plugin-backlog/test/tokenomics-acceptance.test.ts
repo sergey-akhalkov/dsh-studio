@@ -4,6 +4,8 @@ import { join, relative } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { collectProjectUsageEvidence } from '../../plugin-observability/src/host/evidence.ts'
+import { apply as applyObservability } from '../../plugin-observability/src/host/index.ts'
+import type { Row } from '../../plugin-observability/src/host/rows.ts'
 import {
   closer,
   FixtureQuery,
@@ -31,6 +33,7 @@ import {
 import {
   collectTokenomicsEvidence,
   type ProjectUsageResultShape,
+  type TokenomicsEvidenceDeps,
   type TokenomicsEvidenceSource,
 } from '../src/host/tokenomics-evidence.ts'
 import {
@@ -1539,6 +1542,392 @@ describe('tokenomics isolated acceptance: schedule, windows, publication, and fo
     expect(readdirSync(join(automation, '.dsh', 'backlog', 'publications'))).toEqual(
       expect.arrayContaining(['tokenomics.json']),
     )
+  })
+})
+
+function checkpointDone(at: number) {
+  return event(
+    'tool/call',
+    {
+      turn: 1,
+      step: 1,
+      callId: `checkpoint-${String(seq)}`,
+      name: 'work_checkpoint',
+      arguments: JSON.stringify({ outcome: 'done', verified: ['verified'], next: 'finish' }),
+    },
+    at,
+  )
+}
+
+function collectedSource(
+  fixtures: readonly ReturnType<typeof fixtureSession>[],
+  rows?: readonly Row[],
+): TokenomicsEvidenceSource {
+  return {
+    collectProjectUsageEvidence: async (query) => {
+      const result = await collectProjectUsageEvidence({
+        query: new FixtureQuery(fixtures),
+        root: query.root,
+        from: query.from,
+        to: query.to,
+        ...(query.exclude === undefined ? {} : { exclude: query.exclude }),
+        ...(query.include === undefined ? {} : { include: query.include }),
+        ...(query.kind === undefined ? {} : { kind: query.kind }),
+        ...(rows === undefined ? {} : { rows }),
+      })
+      return result as unknown as ProjectUsageResultShape
+    },
+  }
+}
+
+function registeredObservabilitySource(
+  fixtures: readonly ReturnType<typeof fixtureSession>[],
+  rows: readonly Row[],
+): TokenomicsEvidenceSource {
+  const provided = new Map<string, unknown>()
+  const ctx = {
+    effect(callback: () => () => void) {
+      callback()
+      return () => {}
+    },
+    connection: { requestRejection: () => undefined },
+    tools: { schemas: () => [] },
+    sessionQuery: new FixtureQuery(fixtures),
+    webServer: {
+      register() {
+        return () => {}
+      },
+    },
+    provide(name: string, value: unknown) {
+      provided.set(name, value)
+    },
+  } as unknown as Parameters<typeof applyObservability>[0]
+  applyObservability(ctx, { rows, minEpisodes: 10 })
+  return provided.get('observabilityEvidence') as TokenomicsEvidenceSource
+}
+
+function issueDeps(overrides: Partial<TokenomicsEvidenceDeps> = {}): TokenomicsEvidenceDeps {
+  const job = TOKENOMICS_CONFIG.jobs[0]
+  return {
+    boundRoot: project,
+    automationCheckout: automation,
+    config: {
+      ...TOKENOMICS_CONFIG,
+      checkoutPath: automation,
+      jobs: job === undefined ? [] : [{ ...job, cap: 5 }],
+    },
+    callerPrompt: context().callerPrompt,
+    now: T + 17 * MINUTE,
+    runStart: T + 17 * MINUTE,
+    isDirectory: () => true,
+    loadRecords: async () => [],
+    loadResearchSessions: async () => [],
+    loadTariffs: async () => ({ ok: true, present: false, entries: [], diagnostics: [] }),
+    ...overrides,
+  }
+}
+
+describe('tokenomics whole-spec review repairs', () => {
+  it('prices each assistant message by its own consumption time across a tariff boundary', async () => {
+    const tariffs = [
+      {
+        provider: 'synthetic-provider',
+        model: 'synthetic-model',
+        billingMode: 'metered' as const,
+        currency: 'SYN',
+        effectiveFrom: '2026-12-01T00:00:00Z',
+        effectiveTo: '2026-12-14T03:00:00Z',
+        inputPerMillion: 2,
+      },
+      {
+        provider: 'synthetic-provider',
+        model: 'synthetic-model',
+        billingMode: 'metered' as const,
+        currency: 'SYN',
+        effectiveFrom: '2026-12-14T03:00:00Z',
+        inputPerMillion: 4,
+      },
+    ]
+    const boundaryHistory = (before: number, after: number) => {
+      const work = fixtureSession(
+        'boundary-work',
+        [
+          human(T - 65 * MINUTE),
+          ...step(1, T - 65 * MINUTE, 12 * MINUTE),
+          message(T - 61 * MINUTE, before, { output: 0 }),
+          message(T - 60 * MINUTE, after, { output: 0 }),
+          closer('completed', T - 54 * MINUTE),
+        ],
+        { cwd: project },
+      )
+      return collectedSource([work])
+    }
+    const amountOf = async (before: number, after: number) => {
+      const deps = issueDeps({
+        source: boundaryHistory(before, after),
+        loadTariffs: async () => ({ ok: true, present: true, entries: tariffs, diagnostics: [] }),
+      })
+      const result = await collectTokenomicsEvidence({ window: 'recent' }, deps)
+      expect(result.ok).toBe(true)
+      if (!result.ok) return undefined
+      const cost = result.cost as {
+        totals: Array<{ mode: string; amount: number; currency?: string }>
+      }
+      return cost.totals.find((entry) => entry.mode === 'estimated')
+    }
+    expect(await amountOf(1_000_000, 1_000_000)).toMatchObject({ amount: 6, currency: 'SYN' })
+    expect(await amountOf(1_500_000, 500_000)).toMatchObject({ amount: 5, currency: 'SYN' })
+    expect(await amountOf(500_000, 1_500_000)).toMatchObject({ amount: 7, currency: 'SYN' })
+  })
+
+  it('computes cohort outcomes and cost per verified result before the 200-episode detail cap', async () => {
+    const base = T - 3 * HOUR
+    const fixtures = Array.from({ length: 211 }, (_unused, index) => {
+      const at = base - index * 10_000
+      const completed = index <= 27 || index >= 200
+      const verified = index <= 2 || index >= 200
+      return fixtureSession(
+        `episode-${String(index)}`,
+        [
+          human(at),
+          ...step(1, at, 2 * MINUTE),
+          message(at + 30_000, 1000, { output: 0 }),
+          ...(verified ? [checkpointDone(at + MINUTE)] : []),
+          ...(completed ? [closer('completed', at + 90_000)] : []),
+        ],
+        { cwd: project },
+      )
+    })
+    let collected: ProjectUsageResultShape | undefined
+    const source: TokenomicsEvidenceSource = {
+      collectProjectUsageEvidence: async (query) => {
+        const result = await collectProjectUsageEvidence({
+          query: new FixtureQuery(fixtures),
+          root: query.root,
+          from: query.from,
+          to: query.to,
+          ...(query.exclude === undefined ? {} : { exclude: query.exclude }),
+          ...(query.include === undefined ? {} : { include: query.include }),
+          ...(query.kind === undefined ? {} : { kind: query.kind }),
+        })
+        collected = result as unknown as ProjectUsageResultShape
+        return collected
+      },
+    }
+    const result = await collectTokenomicsEvidence({ window: 'recent' }, issueDeps({ source }))
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(collected?.ok).toBe(true)
+    if (collected?.ok === true) {
+      expect(collected.evidence.episodes).toHaveLength(200)
+      expect(collected.evidence.omittedEpisodes).toBe(11)
+    }
+    expect(result.outcomes).toMatchObject({
+      total: 211,
+      completed: 39,
+      verifiedResult: 14,
+      open: 172,
+    })
+    expect(result.omitted).toMatchObject({ episodes: 11 })
+    expect(result.effectiveness).toMatchObject({
+      known: true,
+      mode: 'resource',
+      unit: 'tokens',
+      verifiedResults: 14,
+    })
+    expect((result.effectiveness as { value: number }).value).toBeCloseTo(211_000 / 14)
+  })
+
+  it('carries matched scorecard comparisons through the registered source and qualifies comparison candidates with opposite speed changes', async () => {
+    const readRow: Row = {
+      id: 'read',
+      label: 'Read signal',
+      kind: 'signal',
+      match: [{ tool: 'read' }],
+    }
+    const history = (treatedActiveMinutes: number) => {
+      const base = T - 3 * HOUR
+      const fixtures: Array<ReturnType<typeof fixtureSession>> = []
+      for (let index = 0; index < 20; index += 1) {
+        const at = base + index * 1000
+        for (const side of ['control', 'treated'] as const) {
+          const treated = side === 'treated'
+          const activeMinutes = treated ? treatedActiveMinutes : 20
+          const events: FixtureEvent[] = [
+            human(at),
+            ...step(1, at, activeMinutes * MINUTE),
+            ...(treated
+              ? [
+                  event(
+                    'tool/call',
+                    {
+                      turn: 1,
+                      step: 1,
+                      callId: `read-${String(index)}`,
+                      name: 'read',
+                      arguments: '{}',
+                    },
+                    at + 30_000,
+                  ),
+                ]
+              : []),
+            message(at + 2 * MINUTE, treated ? 4000 : 5000, { output: 0 }),
+            checkpointDone(at + 3 * MINUTE),
+            closer('completed', at + (activeMinutes + 1) * MINUTE),
+          ]
+          fixtures.push(fixtureSession(`${side}-${String(index)}`, events, { cwd: project }))
+        }
+      }
+      return fixtures
+    }
+    const run = async (treatedActiveMinutes: number) => {
+      const source = registeredObservabilitySource(history(treatedActiveMinutes), [readRow])
+      const result = await collectTokenomicsEvidence({ window: 'recent' }, issueDeps({ source }))
+      expect(result.ok).toBe(true)
+      if (!result.ok) throw new Error('collection failed')
+      return result
+    }
+    const faster = await run(10)
+    const slower = await run(30)
+    const comparisonsOf = (result: Record<string, unknown>) =>
+      result.guardrails as {
+        comparison: string
+        comparisons: Array<{
+          rowId: string
+          matched: boolean
+          treated: { n: number }
+          control: { n: number }
+          deltas: { tokensP50?: number; activeMinutesP50?: number }
+        }>
+      }
+    const fasterGuardrails = comparisonsOf(faster)
+    const slowerGuardrails = comparisonsOf(slower)
+    expect(fasterGuardrails.comparison).toBe('matched-scorecards')
+    const fasterRead = fasterGuardrails.comparisons.find((entry) => entry.rowId === 'read')
+    expect(fasterRead).toMatchObject({
+      matched: true,
+      treated: { n: 20 },
+      control: { n: 20 },
+      deltas: { tokensP50: -1000, activeMinutesP50: -10 },
+    })
+    const slowerRead = slowerGuardrails.comparisons.find((entry) => entry.rowId === 'read')
+    expect(slowerRead?.deltas.activeMinutesP50).toBe(10)
+    const candidatesOf = (result: Record<string, unknown>) =>
+      result.candidates as Array<{
+        id: string
+        guardrails: Array<{ name: string; status: string }>
+      }>
+    const fasterCandidate = candidatesOf(faster).find((entry) => entry.id === 'comparison:read')
+    const slowerCandidate = candidatesOf(slower).find((entry) => entry.id === 'comparison:read')
+    expect(fasterCandidate).toBeDefined()
+    expect(slowerCandidate).toBeDefined()
+    expect(
+      fasterCandidate?.guardrails.find((entry) => entry.name === 'active-time-p50')?.status,
+    ).toBe('preserved')
+    expect(
+      slowerCandidate?.guardrails.find((entry) => entry.name === 'active-time-p50')?.status,
+    ).toBe('regressed')
+    if (fasterCandidate !== undefined) {
+      const qualified = qualifyCandidate(fasterCandidate as never)
+      expect(qualified.level).toBe('measured')
+      expect(qualified.gates).not.toContain('guardrail-regressed:active-time-p50')
+    }
+    if (slowerCandidate !== undefined) {
+      const qualified = qualifyCandidate(slowerCandidate as never)
+      expect(qualified.level).not.toBe('verified')
+      expect(qualified.gates).toContain('guardrail-regressed:active-time-p50')
+    }
+  })
+
+  it('uses comparable confirmed billed charges for cost per verified result while keeping resource metrics separate', async () => {
+    const base = T - 3 * HOUR
+    const fixtures = Array.from({ length: 10 }, (_unused, index) => {
+      const at = base + index * 1000
+      return fixtureSession(
+        `billed-${String(index)}`,
+        [
+          human(at),
+          ...step(1, at, 2 * MINUTE),
+          message(at + 30_000, 100, { output: 0 }),
+          checkpointDone(at + MINUTE),
+          closer('completed', at + 90_000),
+        ],
+        { cwd: project },
+      )
+    })
+    const result = await collectTokenomicsEvidence(
+      { window: 'recent' },
+      issueDeps({
+        source: collectedSource(fixtures),
+        loadTariffs: async () => ({
+          ok: true,
+          present: true,
+          entries: SYNTHETIC_TARIFFS,
+          diagnostics: [],
+        }),
+        billedCharges: [
+          {
+            amount: 12,
+            currency: 'SYN',
+            population: 'cohort',
+            attributable: true,
+            confirmed: true,
+          },
+        ],
+      }),
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.mode).toBe('billed')
+    const cost = result.cost as {
+      totals: Array<{ mode: string; amount: number; currency?: string; unit: string }>
+    }
+    expect(cost.totals).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ mode: 'billed', amount: 12, currency: 'SYN' }),
+        expect.objectContaining({ mode: 'resource', unit: 'tokens', amount: 1000 }),
+      ]),
+    )
+    expect(result.effectiveness).toMatchObject({
+      known: true,
+      mode: 'billed',
+      unit: 'SYN',
+      verifiedResults: 10,
+    })
+    expect((result.effectiveness as { value: number }).value).toBeCloseTo(1.2)
+    const incompatible = await collectTokenomicsEvidence(
+      { window: 'recent' },
+      issueDeps({
+        source: collectedSource(fixtures),
+        loadTariffs: async () => ({
+          ok: true,
+          present: true,
+          entries: SYNTHETIC_TARIFFS,
+          diagnostics: [],
+        }),
+        billedCharges: [
+          {
+            amount: 12,
+            currency: 'SYN',
+            population: 'cohort',
+            attributable: true,
+            confirmed: true,
+          },
+          {
+            amount: 8,
+            currency: 'OTHER',
+            population: 'cohort',
+            attributable: true,
+            confirmed: true,
+          },
+        ],
+      }),
+    )
+    expect(incompatible.ok).toBe(true)
+    if (!incompatible.ok) return
+    expect(incompatible.effectiveness).toMatchObject({ known: false })
+    const incompatibleCost = incompatible.cost as { compatible: boolean }
+    expect(incompatibleCost.compatible).toBe(false)
   })
 })
 

@@ -88,6 +88,12 @@ A successful evidence call SHALL return one size-bounded aggregate containing `w
 - **THEN** the response reports omitted counts and the resulting coverage limitation without
   returning an unbounded event dump
 
+#### Scenario: The episode detail sample is capped
+
+- **WHEN** the eligible cohort contains more episodes than the returned episode detail limit
+- **THEN** the response reports the omitted episode count while outcome counts, verified results,
+  percentiles, and cost per verified result remain computed over the complete eligible cohort
+
 #### Scenario: A required source fails
 
 - **WHEN** the authorized session trajectories cannot be read
@@ -156,6 +162,20 @@ incompatible currencies, billing arrangements, or resource units into one rankin
 
 - **WHEN** attributable confirmed billing evidence and a tariff estimate cover the same consumption
 - **THEN** the confirmed charge takes precedence and the consumption contributes once
+
+#### Scenario: Confirmed charges establish cost per verified result
+
+- **WHEN** a comparable cohort has full coverage, sufficient verified results, and attributable
+  confirmed provider charges in one compatible currency
+- **THEN** its cost per verified result uses the full comparable confirmed charges and the cohort's
+  verified-result denominator, while native resource quantities remain separately reported
+
+#### Scenario: Confirmed charges are incompatible
+
+- **WHEN** supported confirmed charges for a cohort use incompatible currencies or cannot establish
+  a complete comparable basis
+- **THEN** the monetary cost per verified result remains unknown and no fabricated combined total is
+  returned
 
 #### Scenario: Only tariff-based evidence is available
 
@@ -278,8 +298,9 @@ It MUST NOT bundle commercial values, substitute another route's price, or acces
 #### Scenario: Consumption occurs at a tariff boundary
 
 - **WHEN** one interval ends at the instant another interval for the same route begins
-- **THEN** consumption at that instant uses the new interval and consumption immediately before it
-  uses the earlier interval
+- **THEN** each message's consumption is priced at its own timestamp: consumption at that instant
+  uses the new interval and consumption immediately before it uses the earlier interval, so the
+  complete cost changes when volume is redistributed across the boundary
 
 #### Scenario: An open-ended interval applies
 
@@ -429,6 +450,12 @@ and cutoff.
 
 - **WHEN** an episode completes without a `done` checkpoint carrying non-empty verification evidence
 - **THEN** the episode remains a completed unverified result and does not increase the denominator
+
+#### Scenario: The episode sample is smaller than the cohort
+
+- **WHEN** the bounded response carries only a capped sample of the eligible episodes
+- **THEN** the cost numerator, verified-result denominator, outcome distribution, and percentiles
+  still cover the complete eligible cohort
 
 #### Scenario: A checkpoint continues work
 
@@ -633,8 +660,16 @@ MUST NOT increase. A missing material guardrail SHALL block the optimization cla
 #### Scenario: Scorecard cohorts are compared
 
 - **WHEN** eligible episodes with and without a signal are available
-- **THEN** the comparison preserves tool-call size matching, week matching, sample counts, and
-  disclosure of any relaxed week matching
+- **THEN** the shared evidence response carries the bounded matched scorecard comparison preserving
+  tool-call size matching, week matching, sample counts, deltas, and disclosure of any relaxed week
+  matching, and those results feed the guardrail checks and comparative candidate qualification
+
+#### Scenario: A matched speed regression blocks an optimization
+
+- **WHEN** a matched signal cohort shows lower token consumption but slower comparable p50 or p90
+  active time
+- **THEN** the comparison identifies the active-time guardrail regression and candidate
+  qualification cannot produce a verified optimization from that association
 
 #### Scenario: Workload conditions differ
 

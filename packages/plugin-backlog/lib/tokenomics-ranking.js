@@ -178,8 +178,44 @@ export function evaluateGuardrails(input) {
         if (delta.activeMinutesP50 !== undefined) {
             checks.push(check('active-time-p50', delta.activeMinutesP50 > 0 ? 'regressed' : 'preserved', undefined, delta.activeMinutesP50, scorecard.label));
         }
+        const activeP90 = delta.activeMinutesP90 ??
+            (scorecard.treated?.activeMinutes?.p90 !== undefined &&
+                scorecard.control?.activeMinutes?.p90 !== undefined
+                ? scorecard.treated.activeMinutes.p90 - scorecard.control.activeMinutes.p90
+                : undefined);
+        if (activeP90 !== undefined) {
+            checks.push(check('active-time-p90', activeP90 > 0 ? 'regressed' : 'preserved', scorecard.control?.activeMinutes?.p90, scorecard.treated?.activeMinutes?.p90, scorecard.label));
+        }
         if (delta.stepsPerHumanMessageP50 !== undefined) {
             checks.push(check('process-effort', delta.stepsPerHumanMessageP50 > 0 ? 'regressed' : 'preserved', undefined, delta.stepsPerHumanMessageP50, scorecard.label));
+        }
+        const treated = scorecard.cohorts?.treated;
+        const control = scorecard.cohorts?.control;
+        if (treated?.overallCompletion !== undefined && control?.overallCompletion !== undefined) {
+            checks.push(check('overall-completion', treated.overallCompletion < control.overallCompletion ? 'regressed' : 'preserved', control.overallCompletion, treated.overallCompletion, scorecard.label));
+        }
+        if (treated?.failureRate !== undefined &&
+            control?.failureRate !== undefined &&
+            treated?.cutRate !== undefined &&
+            control?.cutRate !== undefined) {
+            checks.push(check('failures-and-cuts', treated.failureRate > control.failureRate || treated.cutRate > control.cutRate
+                ? 'regressed'
+                : 'preserved', control.failureRate + control.cutRate, treated.failureRate + treated.cutRate, scorecard.label));
+        }
+        if (treated?.humanMessagesPerEpisode !== undefined &&
+            control?.humanMessagesPerEpisode !== undefined) {
+            checks.push(check('owner-autonomy', treated.humanMessagesPerEpisode > control.humanMessagesPerEpisode
+                ? 'regressed'
+                : 'preserved', control.humanMessagesPerEpisode, treated.humanMessagesPerEpisode, scorecard.label));
+        }
+        if (treated?.verifiedShare !== undefined && control?.verifiedShare !== undefined) {
+            checks.push(check('verification', treated.verifiedShare < control.verifiedShare ? 'regressed' : 'preserved', control.verifiedShare, treated.verifiedShare, scorecard.label));
+        }
+        if (treated?.tokensPerVerifiedResult !== undefined &&
+            control?.tokensPerVerifiedResult !== undefined) {
+            checks.push(check('cost-per-verified-result', treated.tokensPerVerifiedResult > control.tokensPerVerifiedResult
+                ? 'regressed'
+                : 'preserved', control.tokensPerVerifiedResult, treated.tokensPerVerifiedResult, scorecard.label));
         }
         // Tokens are diagnostic only; an association never establishes cause.
     }

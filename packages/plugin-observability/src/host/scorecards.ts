@@ -81,6 +81,27 @@ export interface Scorecard {
   readonly association: 'association, not proof'
 }
 
+/** Additional matched-cohort counts derived without changing the public scorecard shape. */
+export interface ScorecardCohortDetail {
+  readonly completed: number
+  readonly verifiedResults: number
+  readonly verifiedShare?: number
+  readonly overallCompletion?: number
+  readonly failureRate?: number
+  readonly cutRate?: number
+  readonly humanMessagesPerEpisode?: number
+  readonly tokensTotal: number
+  readonly tokensPerVerifiedResult?: number
+}
+
+/** A scorecard with optional detailed cohort statistics for internal guardrail checks. */
+export interface DetailedScorecard extends Scorecard {
+  readonly cohorts?: {
+    readonly treated: ScorecardCohortDetail
+    readonly control: ScorecardCohortDetail
+  }
+}
+
 /** The window's records of an episode, its children included. */
 function episodeRecords(work: EpisodeWork) {
   return [...work.ownRecords, ...work.childRecords]
@@ -116,6 +137,36 @@ function cohortMetrics(entries: readonly EpisodeWork[]): CohortMetrics {
         return humans === 0 ? [] : [entry.steps / humans]
       }),
     ),
+  }
+}
+
+function cohortDetail(entries: readonly EpisodeWork[]): ScorecardCohortDetail {
+  const completed = entries.filter((entry) => entry.outcome === 'completed')
+  const verifiedResults = completed.filter((entry) => entry.verified).length
+  const tokensTotal = entries.reduce((sum, entry) => sum + entry.usage.total, 0)
+  const ratio = (count: number): number | undefined =>
+    entries.length === 0 ? undefined : count / entries.length
+  return {
+    completed: completed.length,
+    verifiedResults,
+    ...(completed.length === 0 ? {} : { verifiedShare: verifiedResults / completed.length }),
+    ...(ratio(completed.length) === undefined
+      ? {}
+      : { overallCompletion: ratio(completed.length) }),
+    ...(ratio(entries.filter((entry) => entry.failures > 0).length) === undefined
+      ? {}
+      : { failureRate: ratio(entries.filter((entry) => entry.failures > 0).length) }),
+    ...(ratio(entries.filter((entry) => entry.outcome === 'cut').length) === undefined
+      ? {}
+      : { cutRate: ratio(entries.filter((entry) => entry.outcome === 'cut').length) }),
+    ...(entries.length === 0
+      ? {}
+      : {
+          humanMessagesPerEpisode:
+            entries.reduce((sum, entry) => sum + entry.episode.humanMessages, 0) / entries.length,
+        }),
+    tokensTotal,
+    ...(verifiedResults === 0 ? {} : { tokensPerVerifiedResult: tokensTotal / verifiedResults }),
   }
 }
 
@@ -208,6 +259,18 @@ export function scorecards(
   rows: readonly TestableRow[],
   work: readonly EpisodeWork[],
   minEpisodes: number,
+): Scorecard[]
+export function scorecards(
+  rows: readonly TestableRow[],
+  work: readonly EpisodeWork[],
+  minEpisodes: number,
+  options: { readonly cohorts: true },
+): DetailedScorecard[]
+export function scorecards(
+  rows: readonly TestableRow[],
+  work: readonly EpisodeWork[],
+  minEpisodes: number,
+  options?: { readonly cohorts?: boolean },
 ): Scorecard[] {
   return rows
     .filter((entry) => entry.row.kind === 'signal')
@@ -222,7 +285,7 @@ export function scorecards(
       const treatedMetrics = cohortMetrics(matched.treated)
       const controlMetrics = cohortMetrics(matched.control)
       const insufficient = treatedMetrics.n < minEpisodes || controlMetrics.n < minEpisodes
-      return {
+      const scored: Scorecard = {
         rowId: entry.row.id,
         label: entry.row.label,
         ...(entry.row.goal === undefined ? {} : { goal: entry.row.goal }),
@@ -244,5 +307,14 @@ export function scorecards(
         insufficient,
         association: 'association, not proof',
       }
+      return options?.cohorts === true
+        ? {
+            ...scored,
+            cohorts: {
+              treated: cohortDetail(matched.treated),
+              control: cohortDetail(matched.control),
+            },
+          }
+        : scored
     })
 }

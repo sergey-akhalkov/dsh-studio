@@ -91,6 +91,9 @@ private record lives in the automation checkout's git-ignored `.dsh/backlog/toke
   or inconsistent aggregate total does not affect the component calculation. Codex counts are
   already normalized: never subtract cache reads again or add reasoning to output again.
   Reasoning already included in output is not added twice.
+- Resolve the applicable tariff at each assistant message's own consumption time (or aggregate only
+  within explicit tariff interval boundaries). Consumption on each side of a rate change uses its
+  own interval, and redistributing volume between messages changes the complete estimate.
 - Read the execution route from `assistant/message.data.message.source.provider` and `.model`, never
   from a session title route. A configured sentinel such as `codex-default` is unresolved unless
   explicit evidence or an owner tariff covers that exact route; never guess a model or inherit a
@@ -134,6 +137,13 @@ private record lives in the automation checkout's git-ignored `.dsh/backlog/toke
   comparable cohorts; later completions never leak into an earlier cutoff. Resource effectiveness
   identifies its native unit per verified result. Reviews, merges, or archived changes alone never
   establish a verified result or human acceptance.
+- Compute outcome counts, percentiles, verified-result denominators, and cost per verified result
+  over the complete eligible cohort before any bounded episode detail cap; report the omitted detail
+  count without truncating those measurements.
+- When comparable attributable confirmed charges cover the cohort, use those charges as the
+  confirmed primary cost per verified result basis. Keep native resource metrics separate beside
+  supported monetary values, and refuse incompatible currencies or incomplete confirmed-charge
+  bases rather than blending modes or populations.
 
 ## Ranking, baselines, and guardrails
 
@@ -164,6 +174,10 @@ private record lives in the automation checkout's git-ignored `.dsh/backlog/toke
   verification, increased owner intervention, unexplained process effort, or a higher
   cost-per-verified-result despite lower total expenditure block verified optimization.
   Unavailable material guardrails block the claim; scorecard associations never establish cause.
+  Use the matched scorecard comparisons and cohort statistics carried by the shared evidence source;
+  guardrail checks and comparative candidates derive from that collection, and a matched speed
+  regression blocks candidate qualification. Association alone never establishes a verified
+  optimization or its mechanism.
 - Investigate child attribution first. When unlinked child sessions carry recorded usage, establish
   current exposure and check whether existing parent links, delegation records, workflow evidence,
   and episode boundaries already resolve ownership. If they do, request no redundant

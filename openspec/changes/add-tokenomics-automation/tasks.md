@@ -21,7 +21,9 @@ owns shared Host registration, package delivery, and generated output.
       internal evidence source using `packages/plugin-observability/src/host/records.ts`. Add tests in
       `packages/plugin-observability/test/records.test.ts` for absent usage, absent individual fields,
       explicit zeros, invalid counts, missing aggregate totals, mismatched totals, conflicting title
-      routes, and unresolved model sentinels. Verify existing public report normalization is unchanged.
+      routes, and unresolved model sentinels. Preserve each assistant message's consumption time in
+      the shared route evidence so tariffs resolve at the message instant, or aggregate by explicit
+      tariff interval boundaries. Verify existing public report normalization is unchanged.
 - [x] 1.3 Extract supported structured usage observations from `assistant/attempt.data.stream` without
       retaining message content. Add synthetic fixtures under `packages/plugin-observability/test/`
       for independent attempt deltas, repeated cumulative snapshots, attempts already represented by
@@ -37,13 +39,17 @@ owns shared Host registration, package delivery, and generated output.
       Extend `packages/plugin-observability/test/metrics.test.ts` and `episodes.test.ts` with events
       exactly on both boundaries, crossing activity, parent activity preceding the window, incomplete
       history, and completion after a baseline cutoff. Verify adjacent consumption totals reconcile
-      and later outcomes cannot leak into an earlier comparison.
+      and later outcomes cannot leak into an earlier comparison. Compute full-cohort outcome counts,
+      denominators, and distributions before the bounded episode detail cap and report omissions
+      without truncating the cohort measurements.
 - [x] 1.6 Add project and research population tests in `packages/plugin-observability/test/reader.test.ts`.
       Verify that an unrelated or unresolved root cannot broaden collection, additional exclusions only
       narrow the population, investigation descendants remain outside ordinary workload evidence, and
       unaffected project sessions remain available.
 - [x] 1.7 Expose the existing scorecard, hypothesis, active-time, outcome, and coverage calculations
-      through the internal source where needed. Run the affected reader, record, episode, metric,
+      through the internal source where needed. Carry bounded matched scorecard comparisons, their
+      tool-call size and week matching and relaxed-week disclosure, through the registered source
+      with the configured signal rows. Run the affected reader, record, episode, metric,
       scorecard, hypothesis, report, route, and cache suites. Verify that collection writes no files,
       public report shapes and fixed dashboard ranges remain unchanged, and no separate metrics store
       or public configuration field is introduced.
@@ -63,7 +69,9 @@ owns shared Host registration, package delivery, and generated output.
 - [x] 2.3 Implement provider, model, and consumption-time tariff resolution in `tokenomics-tariffs.ts`.
       Test inclusive starts, exclusive ends, exact adjacent boundaries, open-ended intervals, historical
       rate changes, inverted and overlapping intervals, unmatched routes, unknown prices, and unresolved
-      model sentinels. Verify no route inherits a different provider's or model's rate.
+      model sentinels. Resolve and price each assistant message at its own consumption time so
+      redistributing volume across a tariff boundary changes the total. Verify no route inherits a
+      different provider's or model's rate.
 - [x] 2.4 Implement four-component estimated cost in `tokenomics-accounting.ts` with synthetic rates.
       Test uncached input, cache reads, cache writes, and output independently and together. Include
       missing `totalTokens`, an inconsistent aggregate total, already normalized Codex counts, and
@@ -95,10 +103,16 @@ owns shared Host registration, package delivery, and generated output.
       Test completed episodes with and without a verified `done` checkpoint, `continue` checkpoints,
       failed and open work, zero verified completions, incompatible bases, insufficient observations,
       and seven- and thirty-day horizons. Verify the numerator includes attributable unsuccessful work
-      and the denominator uses only verified results from the same cohort and cutoff.
+      and the denominator uses only verified results from the same cohort and cutoff. Tie the primary
+      evidence basis to the D4 accounting result: use full comparable confirmed charges for the
+      cohort when billed evidence covers it, keep resource metrics separate, and refuse unsupported
+      mixed-currency or mixed-mode comparisons. Verify the bounded 200-episode detail cap does not
+      truncate cohort outcomes, verified results, or cost per verified result.
 - [x] 2.10 Complete the bounded evidence response in `tokenomics-evidence.ts`. Test every response
       field, source provenance, component and attempt coverage, per-route aggregation, absent
       percentiles, omitted counts, required-source failure, and optional-source degradation.
+      Carry the bounded matched scorecard comparisons into guardrail checks and comparative
+      candidates, and name unavailable optional workflow and billing sources in `missing`.
       Verify the response contains no transcripts, raw events, tool arguments, private tariff table,
       credentials, or private machine paths.
 - [x] 2.11 Implement separate research consumption accounting through the authorized evidence source.
@@ -135,7 +149,10 @@ owns shared Host registration, package delivery, and generated output.
       routing interventions, lower expenditure with higher cost per verified result, increased
       abandonment despite improved verified share, failure and interruption regressions, slower p50
       or p90 active time, increased owner intervention, skipped verification, and unavailable material
-      guardrails. Verify an association alone cannot establish cause.
+      guardrails. Consume the comparisons and cohorts carried through the shared evidence source so
+      one synthetic history yields comparison checks and comparative candidates, and an opposite
+      speed change is blocked by the active-time guardrail. Verify an association alone cannot
+      establish cause.
 - [x] 3.6 Implement optimization-first selection, measurement-gap fallback, and `quiet` in
       `tokenomics-ranking.ts`. Test missing telemetry without measured exposure, absent tariffs alone,
       count-only coverage, unavailable current exposure, simultaneous qualifying finding types, and
@@ -230,7 +247,8 @@ owns shared Host registration, package delivery, and generated output.
 - [x] 5.2 Register `backlog-tokenomics`, `tokenomics_evidence`, and the shared window operations
       through `packages/plugin-backlog/src/host/index.ts` and `tools.ts`. Include the skill in the
       backlog manifest's publishable files and connect the agreed internal observability source
-      through the supported package boundary. Verify `plugin.test.ts`, `skills.test.ts`, and
+      through the supported package boundary, including the observability service's configured
+      signal rows for matched scorecard comparisons. Verify `plugin.test.ts`, `skills.test.ts`, and
       `tools.test.ts` cover registration, delivery, disabled behavior, and the absence of a second
       scheduler or publisher.
 - [x] 5.3 Extend `packages/plugin-backlog/src/host/preflight.ts` and `preflight.test.ts` with
@@ -252,11 +270,17 @@ owns shared Host registration, package delivery, and generated output.
       and workflow history, and stubbed schedule and GitHub services. Exercise all three measurement
       modes, mixed routes, four-component pricing, missing fields, explicit zeros, tariff boundaries,
       subscription limits, failed attempts, ambiguous consumption, unlinked children, adjacent windows,
-      and insufficient outcome evidence.
+      and insufficient outcome evidence. Verify end-to-end message-time pricing across a tariff
+      boundary, full-cohort effectiveness past the 200-episode detail cap, confirmed billed cost per
+      verified result through the evidence interface, and matched scorecard comparison and candidate
+      qualification through the registered source.
 - [x] 5.7 Extend the isolated acceptance to cover both finding types, quality and speed regressions,
       quiet completion, canonical recurrence, concurrent delivery, interrupted publication, a lost
       GitHub response, failed read-back, commercial disclosure rejection, fresh-session replay, and
-      subsequent verification. Verify one public finding at most per window, separate research
+      subsequent verification. Derive the guardrail comparison and candidate qualification from one
+      synthetic history through the registered collection path, including an opposite speed change,
+      rather than injecting ready checks or a prebuilt candidate separately. Verify one public finding
+      at most per window, separate research
       accounting, private state placement, unchanged tracked files and indexes, preserved approval
       records, and no access to the owner's live profile or production services.
 - [x] 5.8 Calibrate the 3/10/20 independent-sample thresholds, 80% applicable coverage, 25% relative
@@ -285,6 +309,20 @@ owns shared Host registration, package delivery, and generated output.
       dependency automation, and other overlapping changes without losing existing scenarios. Verify
       that synchronization remains ordered after the parent capability and that no release request,
       version bump, or closure of issue #55 is included.
+
+## Whole-spec review repair notes
+
+- Shared evidence preserves per-message consumption time so tariff resolution is per message; the
+  full cohort outcome aggregate is computed before the 200-episode detail cap; bounded matched
+  scorecard comparisons with matched-cohort statistics flow through the registered observability
+  service into guardrail checks and comparative candidates.
+- Confirmed billed charges that cover the measured cohort establish the primary cost per verified
+  result basis; incompatible confirmed charges refuse the monetary value while resource metrics
+  remain separate.
+- Optional workflow and billing sources are named in `missing` when unavailable; per-message
+  component presence distinguishes absent and invalid values during pricing.
+- Deferred P1 items do not change the checked task scope; the draft cleanup rule and review-policy
+  wording are aligned with the current publisher and Workflows one-repair policy.
 
 ## Workflow follow-up
 

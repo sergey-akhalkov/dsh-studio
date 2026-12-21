@@ -408,8 +408,11 @@ Only confirmation of the create or a complete unlabelled marker search that prov
 clear the record under the publication lock; an indeterminate result without that proof keeps it.
 
 An indeterminate create failure SHALL preserve the unfinished-create record until reconciliation.
-A failure proving that the request never reached GitHub or a complete authoritative lookup proving
-the expected resource absent SHALL permit the unfinished-create record to be cleared for a retry.
+Only a failure proven to occur before dispatch, with no timeout or ambiguity about whether the
+request could have been sent, SHALL drop the finding's unfinished-create record immediately under
+the publication lock. A failure that may have reached GitHub keeps the record until a complete
+authoritative lookup proves the expected resource absent; only that proof or confirmation of the
+create clears the record for a retry.
 
 For tokenomics, the Host SHALL enforce the job's frozen window decision independently of the shared
 new-issue cap. It SHALL accept only the selected canonical finding, stable occurrence, logical run
@@ -502,9 +505,10 @@ exception MUST NOT authorize private session evidence in tokenomics findings.
 
 #### Scenario: A create never reached the server
 
-- **WHEN** a failure proves the request was never sent
-- **THEN** the unfinished-create record can be cleared and the same selected intent can be retried
-  without a stale record blocking it
+- **WHEN** a create fails with a proven pre-dispatch failure before any request could have been sent
+  and without a timeout
+- **THEN** the unfinished-create record can be cleared under the publication lock and the same
+  selected intent can be retried without a stale record blocking it
 
 #### Scenario: An authoritative lookup establishes absence
 

@@ -54,6 +54,33 @@ function cohortMetrics(entries) {
         })),
     };
 }
+function cohortDetail(entries) {
+    const completed = entries.filter((entry) => entry.outcome === 'completed');
+    const verifiedResults = completed.filter((entry) => entry.verified).length;
+    const tokensTotal = entries.reduce((sum, entry) => sum + entry.usage.total, 0);
+    const ratio = (count) => entries.length === 0 ? undefined : count / entries.length;
+    return {
+        completed: completed.length,
+        verifiedResults,
+        ...(completed.length === 0 ? {} : { verifiedShare: verifiedResults / completed.length }),
+        ...(ratio(completed.length) === undefined
+            ? {}
+            : { overallCompletion: ratio(completed.length) }),
+        ...(ratio(entries.filter((entry) => entry.failures > 0).length) === undefined
+            ? {}
+            : { failureRate: ratio(entries.filter((entry) => entry.failures > 0).length) }),
+        ...(ratio(entries.filter((entry) => entry.outcome === 'cut').length) === undefined
+            ? {}
+            : { cutRate: ratio(entries.filter((entry) => entry.outcome === 'cut').length) }),
+        ...(entries.length === 0
+            ? {}
+            : {
+                humanMessagesPerEpisode: entries.reduce((sum, entry) => sum + entry.episode.humanMessages, 0) / entries.length,
+            }),
+        tokensTotal,
+        ...(verifiedResults === 0 ? {} : { tokensPerVerifiedResult: tokensTotal / verifiedResults }),
+    };
+}
 /** Treated minus control for each comparable outcome. */
 function deltasOf(treated, control) {
     const both = (left, right) => left.n > 0 && right.n > 0;
@@ -131,8 +158,7 @@ function matchCohorts(treated, control, minEpisodes) {
         weekRelaxed,
     };
 }
-/** One scorecard per configured signal row. */
-export function scorecards(rows, work, minEpisodes) {
+export function scorecards(rows, work, minEpisodes, options) {
     return rows
         .filter((entry) => entry.row.kind === 'signal')
         .map((entry) => {
@@ -144,7 +170,7 @@ export function scorecards(rows, work, minEpisodes) {
         const treatedMetrics = cohortMetrics(matched.treated);
         const controlMetrics = cohortMetrics(matched.control);
         const insufficient = treatedMetrics.n < minEpisodes || controlMetrics.n < minEpisodes;
-        return {
+        const scored = {
             rowId: entry.row.id,
             label: entry.row.label,
             ...(entry.row.goal === undefined ? {} : { goal: entry.row.goal }),
@@ -166,5 +192,14 @@ export function scorecards(rows, work, minEpisodes) {
             insufficient,
             association: 'association, not proof',
         };
+        return options?.cohorts === true
+            ? {
+                ...scored,
+                cohorts: {
+                    treated: cohortDetail(matched.treated),
+                    control: cohortDetail(matched.control),
+                },
+            }
+            : scored;
     });
 }

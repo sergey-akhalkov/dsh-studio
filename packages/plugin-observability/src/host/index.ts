@@ -318,6 +318,8 @@ export function apply(ctx: HostContext, rawConfig?: Config): void {
         ...(query.include === undefined ? {} : { include: query.include }),
         ...(query.kind === undefined ? {} : { kind: query.kind }),
         idleGapMinutes: config.idleGapMinutes,
+        rows: query.rows ?? config.rows,
+        minEpisodes: query.minEpisodes ?? config.minEpisodes,
       }),
   }
   // Optional integration service: the report route stays the public surface.
