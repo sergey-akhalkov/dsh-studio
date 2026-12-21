@@ -92,9 +92,9 @@ describe('bundled review instructions', () => {
     }
     for (const id of ['review-task', 'review-integration']) {
       const text = instruction(id)
-      expect(text, id).not.toContain('data-destructive')
-      expect(text, id).not.toContain('credential-handling')
-      expect(text, id).not.toContain('external-boundary')
+      expect(text, id).not.toContain('is expected to carry a `## Risk posture` section')
+      expect(text, id).not.toContain('its absence is a P1 `plan-shape` finding')
+      expect(text, id).not.toContain('For a missing posture, report a P1 `plan-shape` finding.')
     }
   })
 
