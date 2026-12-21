@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { CommandRunner } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
-import { dependencyMergeGate } from './dependency.js'
+import { confirmDependencyHead, dependencyMergeGate } from './dependency.js'
 import {
   appTokenEnv,
   type GithubAccount,
@@ -3441,6 +3441,20 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         if (action === 'present') {
           if (live.decision.action !== 'present') return refusal('presented')
           const head = live.entry.pullRequest.headRefOid
+          if (pullRequestKind(live.entry.pullRequest.headRefName)?.kind === 'dependency') {
+            const bound = await confirmDependencyHead(root, {
+              git: deps.git,
+              number,
+              branch: live.entry.pullRequest.headRefName,
+              head,
+            })
+            if (!bound.ok) {
+              return {
+                ok: false,
+                reason: `the refreshed dependency head ${head} could not be bound to its saved evidence (${bound.reason}); nothing was presented`,
+              }
+            }
+          }
           await refreshToken()
           const lostBeforePresent = await lostLease()
           if (lostBeforePresent !== undefined) return lostBeforePresent
@@ -4645,6 +4659,21 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             return {
               ok: false,
               reason: `the updated branch could not be pushed: ${firstLine(pushed.stderr)}`,
+            }
+          }
+          if (dependency) {
+            const bound = await confirmDependencyHead(root, {
+              git: deps.git,
+              number,
+              branch,
+              head,
+            })
+            if (!bound.ok) {
+              return {
+                ok: false,
+                head,
+                reason: `the refreshed dependency head ${head} could not be bound to its saved evidence (${bound.reason}); run a fresh dependency check before merge`,
+              }
             }
           }
           const revalidate = dependency

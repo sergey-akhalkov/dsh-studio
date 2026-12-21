@@ -549,27 +549,29 @@ billing arrangements, or published findings. Privacy requires keeping the tariff
 commercial calculations out of prompts, tool responses, and public findings.
 ### Dependency updates
 
-The fifth job kind `dependency-update` ships **disabled** by default with skill
+The `dependency-update` job kind ships **disabled** by default with skill
 `backlog-dependency-update`, rrule `DTSTART:20260101T000000Z\nRRULE:FREQ=DAILY` (`00:00Z`, `03:00`
-Europe/Moscow), and cap `1`. Enabling it requires the `dependencies-updates` label
-(`labels.dependencies`), a readable inventory in the fetched target checkout, and the GitHub App
+Europe/Moscow), and cap `1`. Enabling it requires the `labels.dependencies` label (default
+`dependencies-updates`), a readable inventory in the fetched target checkout, and the GitHub App
 installation; a missing label stops before any write with the remedy
 `gh label create "dependencies-updates"`. The bootstrap creates one `Backlog: dependency-update`
-task and sync edits or removes only that task.
+task and sync edits or removes only that task. The periodic monitor also ticks at `00:00Z`; the
+existing checkout lock serializes a coincident run.
 
 Each run fetches `origin/main`, checks every row of `packages/plugin-dependencies/dependencies.yml`
 in the automation checkout through the shared read-only check, and selects only admissible
 updates: stable releases inside the declared range, commit rows whose release tag is a descendant
 of the pin, and fork rows whose upstream package is newer. Every inventory row has one Host-owned
 procedure: repository pin and owning-document edits (packages, `package.json`, `NOTICE`,
-`dsh.json`, `install.ps1`, `defaults.yml`, docs, and lockfiles), the asset update scripts
-`pnpm openspec:update` / `pnpm ponytail:update` / `pnpm answer-page:update`, the machine-effect
-commands (`openspec-cli` npm global install, `pnpm` npm global install, `uv self update`,
-`nuphus-mcp` npm global install, Playwright pip and Chromium install), and the `huashu-design` and
-`codex-fork` repository procedures. The running DeepSeek Harness application, `hindsight-embed` installer, and
-documentation-only `rtk`, `python`, and `ffmpeg` rows are reported as owner actions and never
-guessed or run by the session. Every script or machine command runs as fixed argv, its result is
-recorded, and a failure stops the batch with the command and first error.
+`dsh.json`, `install.ps1`, `defaults.yml`, docs, and the lockfile only where that row manages it),
+the linked OpenSpec asset/CLI rows and `pnpm ponytail:update` / `pnpm answer-page:update` scripts,
+the machine-effect commands (`openspec-cli` npm global install, `pnpm` npm global install, and
+Playwright pip and Chromium install) only for a confirmed allowed target, and the `huashu-design`
+and `codex-fork` repository procedures. The running DeepSeek Harness application, the
+`hindsight-embed` installer, and documentation-only `uv`, `rtk`, `python`, and `ffmpeg` rows are
+reported as owner actions and never guessed or run by the session; a missing owner tool never
+blocks publication of independent routine rows. Every script or machine command runs as fixed
+argv, its result is recorded, and a failure stops the batch with the command and first error.
 
 Before any routine edit or machine command, the skill's research assessments bind the fetched SHA,
 row, current value, and target; each selected row records its source references and explicit
@@ -585,19 +587,23 @@ Publication runs the ordered gate in the automation checkout: `pnpm gen`, `pnpm 
 the edits uncommitted, records the failed command and first error, and opens nothing. After the
 gate passes the Host commits only dependency-owned paths, pushes the normal branch, and opens at
 most one app-authored pull request on `automation/dependencies/<YYYY-MM-DD>` (UTC report date) with
-the `automation` and `dependencies-updates` labels, base `main`, title
+the configured labels (defaults `automation` and `dependencies-updates`), base `main`, title
 `chore(deps): update plugin dependencies — <date>`, and body sections `## Updated`, `## Checks`,
 `## Machine actions`, `## Skipped`, and `## Risks`. The read-back verifies the app author, labels,
 branch, base, and body; a lost create response is reconciled through the publication journal
-without a duplicate. The shared setup version is never bumped and no release notes or
-`Fixes`/`Closes` lines are added.
+without a duplicate, and the verified commit is journaled before push so a failed push retries
+without a second commit. The shared setup version is never bumped and no release notes or
+issue-closing references such as `Fixes #N`/`Closes #N` are added; ordinary technical prose is
+allowed.
 
 The existing monitor recognizes `automation/dependencies/` as a third pull-request kind. It
 presents the head and merges only after the owner's `APPROVED` review on that presented head and
 green CI, using the app token; no receipt and no whole-spec `PASS` are required, a new head
-invalidates the approval, and app or foreign reviews are ignored. An owner remark updates the
-branch; a conflict is resolved by merging the base with a normal push and re-running checks, never
-with a force-push. A stall or two consecutive failed attempts escalates once. The owner board
+invalidates the approval, a refreshed head is rebound to intact saved evidence under the checkout
+lock before presentation or merge, and app or foreign reviews are ignored. A remark requiring a
+change updates the branch while an answer-only question keeps the head; a conflict is resolved by
+merging the base with a normal push and re-running checks, never with a force-push. A stall or two
+consecutive failed attempts escalates once. The owner board
 lists every open dependency pull request outside the change rows with its state and next owner
 action (`awaiting owner review`, `approved; merge pending`, or `checks failed; monitor waiting`).
 A merged dependency pull request never by itself opens a managed release pull request; the shared

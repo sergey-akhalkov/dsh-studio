@@ -9,7 +9,7 @@ import { type CommandRunner, commandInvocation } from './command.js'
 import type { BacklogConfig } from './config.js'
 import { appTokenEnv, isAppLogin } from './github.js'
 import { appPushUrl, pushEnvironment } from './implementation.js'
-import { CLOSING_KEYWORD } from './proposal.js'
+
 import {
   acquireLease,
   appendJournalEntry,
@@ -110,6 +110,7 @@ export interface InventoryRowDocument {
   readonly shape: string
   readonly range?: string | null
   readonly runtime?: string
+  readonly covers?: Readonly<Record<string, string>>
   readonly owner: { readonly document: string }
 }
 
@@ -261,6 +262,8 @@ interface DependencyReport {
   readonly machineActions?: readonly MachineActionRecord[]
   readonly ownerActions?: readonly OwnerActionRecord[]
   readonly mismatches?: readonly MismatchRecord[]
+  /** The inventory range of every range row when the check read it. */
+  readonly ranges?: Readonly<Record<string, string>>
   readonly pullRequest: number | null
   /** The published branch head the assessments and preparation belong to. */
   readonly head?: string
@@ -299,6 +302,8 @@ interface DocumentPin {
   readonly optional?: boolean
   /** Replace the version inside a range literal rather than an exact whole value. */
   readonly rangeFloor?: boolean
+  /** The repository pin the document carries, when it differs from the running value. */
+  readonly old?: string
 }
 
 /** One row-scoped inventory replacement. */
@@ -311,6 +316,8 @@ interface InventoryPin {
   readonly from?: string
   /** Replace the floor version inside a range literal rather than an exact whole value. */
   readonly rangeFloor?: boolean
+  /** The repository value the row carries, when it differs from the checked current value. */
+  readonly old?: string
 }
 
 /** One script or machine command a procedure runs through the argv runner. */
@@ -350,9 +357,16 @@ interface Procedure {
     root: string,
     pair: { readonly current: string; readonly target: string },
   ) => Promise<readonly DocumentPin[]>
-  /** Presence procedure that refreshes the installed tool even when already present. */
-  readonly selectWhenInstalled?: boolean
+  /** Additional inventory pins discovered in the fetched checkout for this row. */
+  readonly dynamicInventory?: (
+    root: string,
+    pair: { readonly current: string; readonly target: string },
+  ) => Promise<readonly InventoryPin[]>
 }
+
+/** A GitHub issue-closing reference: a keyword followed by an issue number or URL. */
+const ISSUE_CLOSING_REF =
+  /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)(?:#\d+|[\w.-]+\/[\w.-]+#\d+|https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+)\b/iu
 
 /**
  * Rows deferred with a retirement even when they are not selected themselves.
@@ -419,6 +433,16 @@ async function dshEngineDocuments(
   } catch {
     // A checkout without a packages directory still updates its root manifest.
   }
+  // The repository pins follow the declared range floor, not the running app version.
+  let repoPin = pair.current
+  try {
+    const dsh: unknown = JSON.parse(await readFile(join(root, DSH_JSON), 'utf8'))
+    if (isRecord(dsh) && typeof dsh.enginesDsh === 'string') {
+      repoPin = rangeFloorValue(dsh.enginesDsh) ?? repoPin
+    }
+  } catch {
+    // A checkout without dsh.json keeps the checked current value as the pin.
+  }
   const pins: DocumentPin[] = []
   for (const path of paths) {
     let parsed: unknown
@@ -431,19 +455,22 @@ async function dshEngineDocuments(
     if (isRecord(parsed.engines) && typeof parsed.engines.dsh === 'string') {
       pins.push(docPin(path, '"dsh": ">=', ' <', { rangeFloor: true }))
     }
-    for (const section of ['dependencies', 'devDependencies'] as const) {
+    const names = new Set<string>()
+    for (const section of ['dependencies', 'devDependencies', 'peerDependencies'] as const) {
       const dependencies = parsed[section]
       if (!isRecord(dependencies)) continue
       for (const [name, value] of Object.entries(dependencies)) {
         if (!name.startsWith('@deepseek-ai/dsh-')) continue
-        if (value !== pair.current && value !== pair.target) continue
-        pins.push(jsonPinAll(path, name))
+        if (value !== repoPin && value !== pair.target) continue
+        names.add(name)
       }
+    }
+    for (const name of names) {
+      pins.push({ ...jsonPinAll(path, name), old: repoPin })
     }
   }
   return pins
 }
-
 /** A packageManager pin in the root manifest. */
 const PACKAGE_MANAGER_PIN: DocumentPin = {
   path: 'package.json',
@@ -775,7 +802,7 @@ const PROCEDURES: ReadonlyMap<string, Procedure> = new Map(
     {
       row: 'dsh-engine',
       documents: [
-        docPin(DSH_JSON, '"runtime": "', '"', { optional: true }),
+        docPin(DSH_JSON, '"runtime": "', '"', { optional: true, rangeFloor: true }),
         docPin(DSH_JSON, '"enginesDsh": ">=', ' <', { optional: true, rangeFloor: true }),
         docPin(INSTALL_PS1, "$DshEngineRange = '>=", ' <', {
           optional: true,
@@ -785,6 +812,25 @@ const PROCEDURES: ReadonlyMap<string, Procedure> = new Map(
       inventory: [inventoryRangePin('dsh-engine', 'range: ">=', ' <')],
       steps: REPO_STEPS,
       dynamicDocuments: dshEngineDocuments,
+      dynamicInventory: async (root: string) => {
+        let repoPin = '0'
+        try {
+          const dsh: unknown = JSON.parse(await readFile(join(root, DSH_JSON), 'utf8'))
+          if (isRecord(dsh) && typeof dsh.enginesDsh === 'string') {
+            repoPin = rangeFloorValue(dsh.enginesDsh) ?? repoPin
+          }
+        } catch {
+          // The covers pins still follow the checked repository floor when readable.
+        }
+        const inventory = await readInventory(root)
+        const row = inventory.rows.find((entry) => entry.id === 'dsh-engine')
+        return Object.keys(row?.covers ?? {}).map((name) => ({
+          row: 'dsh-engine',
+          before: `      "${name}": `,
+          after: '\n',
+          old: repoPin,
+        }))
+      },
       ownerActions: [
         {
           action: () =>
@@ -831,13 +877,12 @@ const PROCEDURES: ReadonlyMap<string, Procedure> = new Map(
       row: 'uv',
       inventory: [],
       steps: [],
-      selectWhenInstalled: true,
-      commands: [
+      ownerActions: [
         {
-          kind: 'machine',
-          program: 'uv',
-          args: () => ['self', 'update'],
-          label: () => 'uv self update',
+          action: () =>
+            'Install or update uv from the project installation guide, then rerun install.ps1 to provision the Hindsight runtime',
+          reason:
+            'The inventory documents only the uv installation guide; no confirmed version target or exact idempotent command is declared.',
         },
       ],
     },
@@ -1137,6 +1182,7 @@ async function readInventory(root: string): Promise<{
     shape: row.shape,
     ...(row.range === undefined ? {} : { range: row.range }),
     ...(row.runtime === undefined ? {} : { runtime: row.runtime }),
+    ...(row.covers === undefined ? {} : { covers: row.covers }),
     owner: { document: row.owner.document },
   }))
   return { document, rows }
@@ -1229,22 +1275,48 @@ function automationRow(row: CheckedRow, inventory: InventoryRowDocument | undefi
       detail: `Update ${row.current} to ${row.candidate} inside the declared range.`,
     }
   }
+  if (
+    inventory?.shape === 'fork' &&
+    row.state === 'update' &&
+    row.current !== null &&
+    row.target !== null
+  ) {
+    const currentMajor = /^(\d+)\./u.exec(row.current)?.[1]
+    const targetMajor = /^(\d+)\./u.exec(row.target)?.[1]
+    if (currentMajor !== undefined && targetMajor !== undefined && currentMajor !== targetMajor) {
+      return {
+        ...row,
+        state: 'decision',
+        target: null,
+        detail: `Upstream ${row.target} changes the major version from ${row.current}; rebasing the fork is a decision.`,
+      }
+    }
+  }
   if (inventory?.shape === 'presence') {
     const procedure = PROCEDURES.get(row.id)
-    if (row.state === 'installed' && procedure?.selectWhenInstalled === true) {
-      return { ...row, state: 'update', current: 'installed', target: 'latest' }
-    }
-    if (
-      row.state === 'not-installed' &&
+    const automatic =
       procedure !== undefined &&
-      ((procedure.commands ?? []).length > 0 ||
-        (procedure.ownerActions ?? []).length > 0 ||
-        procedure.steps.length > 0)
-    ) {
+      ((procedure.commands ?? []).length > 0 || procedure.steps.length > 0)
+    if (row.state === 'not-installed' && automatic) {
       return { ...row, state: 'update', current: 'not-installed', target: 'latest' }
     }
   }
   return row
+}
+
+/** Whether a procedure only reports an owner action and executes nothing itself. */
+function ownerOnlyProcedure(procedure: Procedure | undefined): boolean {
+  return (
+    procedure !== undefined &&
+    (procedure.commands ?? []).length === 0 &&
+    procedure.steps.length === 0 &&
+    (procedure.documents ?? []).length === 0 &&
+    (procedure.inventory ?? []).length === 0 &&
+    procedure.dynamicDocuments === undefined &&
+    procedure.dynamicInventory === undefined &&
+    procedure.script === undefined &&
+    (procedure.ownerActions ?? []).length > 0
+  )
 }
 
 /** Split the checked rows into the admissible selection and the rest. */
@@ -1349,6 +1421,30 @@ async function procedureIntact(root: string, procedure: ProcedureRecord): Promis
   return true
 }
 
+/** Whether the documents now carry the fresh pin value instead of the prepared target. */
+async function reconciledTo(
+  root: string,
+  procedure: ProcedureRecord,
+  current: string,
+): Promise<boolean> {
+  if ((procedure.files ?? []).length > 0) return false
+  const pins = procedure.pins ?? []
+  if (pins.length === 0) return false
+  for (const pin of pins) {
+    let text: string
+    try {
+      text = await readFile(join(root, pin.path), 'utf8')
+    } catch {
+      return false
+    }
+    const scope = pin.row === undefined ? {} : { row: pin.row }
+    if (carriesPin(text, { find: pin.text, ...scope })) return false
+    const fresh = pin.text.replaceAll(procedure.target, current)
+    if (!carriesPin(text, { find: fresh, ...scope })) return false
+  }
+  return true
+}
+
 /** The first applied procedure its own working tree no longer carries. */
 async function appliedDrift(
   root: string,
@@ -1396,16 +1492,23 @@ async function carriedBatch(
   rows: readonly CheckedRow[],
   sha: string,
   inventory: readonly InventoryRowDocument[],
+  publishedClosed: boolean,
 ): Promise<CarriedBatch> {
   const known = new Set(inventory.map((row) => row.id))
   const deferred = previous.deferred.filter((item) => known.has(item.row))
-  // A completed batch whose merge moved the base starts fresh; only pending
-  // migrations from it remain relevant to the next batch.
-  if (previous.sha !== sha && (await batchConsumed(root, previous))) {
+  // A consumed batch, or a confirmed publication whose pull request is gone,
+  // starts fresh regardless of the fetched SHA; only pending migrations remain.
+  if (publishedClosed || (await batchConsumed(root, previous))) {
+    const deferredIds = deferredRowIds(deferred)
+    const kept = previous.assessments.filter((record) => {
+      if (!deferredIds.has(record.row)) return false
+      const row = rows.find((entry) => entry.id === record.row)
+      return row !== undefined && 'record' in readAssessment(row, record, sha)
+    })
     return {
       rows,
       procedures: [],
-      assessments: [],
+      assessments: kept,
       deferred,
       gates: [],
       machineActions: [],
@@ -1430,8 +1533,14 @@ async function carriedBatch(
       }
       continue
     }
-    // The inventory moved past the prepared target, so the documents were reconciled.
-    if (fresh.current !== null && fresh.current !== record.target) continue
+    // Clear a mismatch only once every document carries the fresh inventory value.
+    if (
+      fresh.current !== null &&
+      fresh.current !== record.target &&
+      (await reconciledTo(root, record.procedure, fresh.current))
+    ) {
+      continue
+    }
     mismatches.push(record)
     if (record.checkedRow !== undefined) restoredRows.set(record.row, record.checkedRow)
   }
@@ -1552,6 +1661,7 @@ async function checkAction(
       finished: true,
     }
   }
+  let publishedClosed = false
   // A confirmed publication keeps its saved report and merge proofs while its
   // pull request is open; a daily check must wait instead of replacing them.
   if (
@@ -1586,6 +1696,9 @@ async function checkAction(
             skipped: [],
             pullRequest: existing.number,
             preserved: true,
+            waitForReview: true,
+            nextAction:
+              'Wait for the owner to merge or close the existing pull request; do not call prepare or open while it stays open',
             report: dependencyReportFile(root),
             note: `Dependency pull request #${String(existing.number)} on \`${existing.branch}\` is still open; the saved report and its proofs are preserved until it closes or merges`,
           }),
@@ -1601,6 +1714,7 @@ async function checkAction(
         finished: true,
       }
     }
+    publishedClosed = true
   }
   const checked = await seams.check({
     root,
@@ -1637,9 +1751,34 @@ async function checkAction(
           ownerActions: [],
           mismatches: [],
         }
-      : await carriedBatch(root, previous, rows, before, inventory.rows)
+      : await carriedBatch(root, previous, rows, before, inventory.rows, publishedClosed)
   const allRows = carried.rows
   const { selected, skipped } = selectRows(allRows)
+  const ranges = Object.fromEntries(
+    inventory.rows.flatMap((row) =>
+      typeof row.range === 'string' ? [[row.id, row.range] as const] : [],
+    ),
+  )
+  const ownerActions: OwnerActionRecord[] = [...carried.ownerActions]
+  const ownerActionKeys = new Set(
+    ownerActions.map((item) => `${item.row}\u0000${item.action}\u0000${item.reason}`),
+  )
+  for (const row of allRows) {
+    if (row.state !== 'not-installed' && row.state !== 'decision') continue
+    const procedure = PROCEDURES.get(row.id)
+    if (!ownerOnlyProcedure(procedure)) continue
+    for (const ownerAction of procedure?.ownerActions ?? []) {
+      const item: OwnerActionRecord = {
+        row: row.id,
+        action: ownerAction.action({ current: row.current ?? '', target: row.target ?? '' }),
+        reason: ownerAction.reason,
+      }
+      const key = `${item.row}\u0000${item.action}\u0000${item.reason}`
+      if (ownerActionKeys.has(key)) continue
+      ownerActionKeys.add(key)
+      ownerActions.push(item)
+    }
+  }
   const report: DependencyReport = {
     runId: ownership.runId,
     owner: { job: ownership.job, runId: ownership.runId },
@@ -1656,7 +1795,8 @@ async function checkAction(
     procedures: carried.procedures,
     gates: carried.gates,
     machineActions: carried.machineActions,
-    ownerActions: carried.ownerActions,
+    ownerActions,
+    ranges,
     ...(carried.mismatches.length === 0 ? {} : { mismatches: carried.mismatches }),
     pullRequest: null,
   }
@@ -2068,6 +2208,12 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
 }
 
+/** The floor version an inventory range declares. */
+function rangeFloorValue(range: string | undefined): string | undefined {
+  if (range === undefined) return undefined
+  return /^>=\s*([0-9][0-9A-Za-z.+-]*)/u.exec(range.trim())?.[1]
+}
+
 /** The floor version currently written between two literal fragments. */
 function findRangeFloor(
   text: string,
@@ -2150,12 +2296,18 @@ async function planEdits(
           pins.push({ path: pin.path, text: replacement })
           continue
         }
-        let find = `${pin.before}${pair.current}${pin.after}`
+        let find = `${pin.before}${pin.old ?? pair.current}${pin.after}`
         if (pin.rangeFloor === true) {
           const old = findRangeFloor(text, pin.before, pin.after)
+          const expected = rangeFloorValue(report.ranges?.[id])
           if (old === undefined) {
             throw new Error(
               `${pin.path} no longer carries ${JSON.stringify(pin.before)}; the pin is not where its row says it is. Re-run check on the fetched tree`,
+            )
+          }
+          if (expected === undefined || old !== expected) {
+            throw new Error(
+              `${pin.path} declares the range floor ${old} instead of the checked ${expected ?? 'none'} of row "${id}"; the range moved since check, so run action "check" again before preparing`,
             )
           }
           find = `${pin.before}${old}${pin.after}`
@@ -2175,7 +2327,13 @@ async function planEdits(
         documents.add(pin.path)
         pins.push({ path: pin.path, text: replacement })
       }
-      for (const pin of procedure.inventory ?? []) {
+      const inventoryPins = [
+        ...(procedure.inventory ?? []),
+        ...(procedure.dynamicInventory === undefined
+          ? []
+          : await procedure.dynamicInventory(root, pair)),
+      ]
+      for (const pin of inventoryPins) {
         const from = pin.from ?? id
         const source = updatePair(report, from)
         if ('remedy' in source) throw new Error(source.remedy)
@@ -2191,12 +2349,18 @@ async function planEdits(
           pins.push({ path: INVENTORY_DOCUMENT, text: replacement, row: pin.row })
           continue
         }
-        let find = `${pin.before}${source.current}${pin.after}`
+        let find = `${pin.before}${pin.old ?? source.current}${pin.after}`
         if (pin.rangeFloor === true) {
           const old = findRangeFloor(text, pin.before, pin.after, pin.row)
+          const expected = rangeFloorValue(report.ranges?.[from])
           if (old === undefined) {
             throw new Error(
               `${INVENTORY_DOCUMENT} has no row block "${pin.row ?? id}" carrying ${JSON.stringify(pin.before)}; the pin is not where its row says it is. Re-run check on the fetched tree`,
+            )
+          }
+          if (expected === undefined || old !== expected) {
+            throw new Error(
+              `${INVENTORY_DOCUMENT} declares the range floor ${old} instead of the checked ${expected ?? 'none'} of row "${from}"; the range moved since check, so run action "check" again before preparing`,
             )
           }
           find = `${pin.before}${old}${pin.after}`
@@ -2423,6 +2587,7 @@ async function prepareAction(
   }
 
   const routine = report.selected.filter((id) => !deferredRows.has(id))
+  const automated = routine.filter((id) => !ownerOnlyProcedure(PROCEDURES.get(id)))
   const unsupported = routine.find((id) => !PROCEDURES.has(id))
   if (unsupported !== undefined) {
     return {
@@ -2435,16 +2600,40 @@ async function prepareAction(
     }
   }
   const appliedRows = new Set(report.procedures.map((procedure) => procedure.row))
-  const pending = routine.filter((id) => !appliedRows.has(id))
+  const pending = automated.filter((id) => !appliedRows.has(id))
   const failedGates = report.gates.some((gate) => gate.exitCode !== 0)
   // A retry after a failed command re-runs the gate even though every edit is
   // already applied; a resumed run with green gates applies nothing.
   const runGate =
-    routine.length > 0 && (pending.length > 0 || failedGates || report.gates.length === 0)
+    automated.length > 0 && (pending.length > 0 || failedGates || report.gates.length === 0)
+
+  const ownerActions: OwnerActionRecord[] = [...(report.ownerActions ?? [])]
+  const knownOwnerActions = new Set(
+    ownerActions.map((item) => `${item.row}\u0000${item.action}\u0000${item.reason}`),
+  )
+  const recordOwnerActions = (id: string): void => {
+    const procedure = PROCEDURES.get(id)
+    const pair = updatePair(report, id)
+    if (procedure === undefined || 'remedy' in pair) return
+    for (const ownerAction of procedure.ownerActions ?? []) {
+      const item: OwnerActionRecord = {
+        row: id,
+        action: ownerAction.action(pair),
+        reason: ownerAction.reason,
+      }
+      const key = `${item.row}\u0000${item.action}\u0000${item.reason}`
+      if (knownOwnerActions.has(key)) continue
+      knownOwnerActions.add(key)
+      ownerActions.push(item)
+    }
+  }
+  for (const id of routine) {
+    if (ownerOnlyProcedure(PROCEDURES.get(id))) recordOwnerActions(id)
+  }
 
   // With no routine row left there is no retry path: a carried failed gate or
   // an applied procedure without its gate result is never completed silently.
-  if (routine.length === 0) {
+  if (automated.length === 0) {
     const failed = report.gates.find((gate) => gate.exitCode !== 0)
     if (failed !== undefined) {
       return {
@@ -2476,6 +2665,7 @@ async function prepareAction(
     attempt: ownership.attempt,
     assessments: resolved.records,
     deferred,
+    ownerActions,
   }
   // A new owner takes an expired batch over here only through a journaled
   // handoff; the previous owner's last report is recorded expired before the
@@ -2488,7 +2678,8 @@ async function prepareAction(
   if (assessedLost !== undefined) return assessedLost
   if (!runGate) {
     const completedAt =
-      report.completedAt ?? (routine.length === 0 ? new Date(seams.now()).toISOString() : undefined)
+      report.completedAt ??
+      (automated.length === 0 ? new Date(seams.now()).toISOString() : undefined)
     if (completedAt !== undefined) {
       const completed: DependencyReport = { ...assessed, completedAt }
       const completedLost = await ownedReportWrite(
@@ -2509,7 +2700,7 @@ async function prepareAction(
           deferred,
           skipped: report.skipped,
           completed: true,
-          ready: routine.length > 0,
+          ready: automated.length > 0,
           report: dependencyReportFile(root),
         }),
         finished: true,
@@ -2522,7 +2713,7 @@ async function prepareAction(
         deferred,
         skipped: report.skipped,
         completed: false,
-        ready: routine.length > 0,
+        ready: automated.length > 0,
         report: dependencyReportFile(root),
       }),
       finished: false,
@@ -2673,26 +2864,7 @@ async function prepareAction(
   // Record the applied rows before the commands run: a failing gate leaves the
   // working tree and the report naming exactly what was applied.
   const procedures: ProcedureRecord[] = [...report.procedures, ...plannedProcedures]
-  const ownerActions: OwnerActionRecord[] = [...(report.ownerActions ?? [])]
-  const knownOwnerActions = new Set(
-    ownerActions.map((item) => `${item.row}\u0000${item.action}\u0000${item.reason}`),
-  )
-  for (const row of plan.rows) {
-    const procedure = PROCEDURES.get(row.row)
-    const pair = updatePair(report, row.row)
-    if (procedure === undefined || 'remedy' in pair) continue
-    for (const ownerAction of procedure.ownerActions ?? []) {
-      const item: OwnerActionRecord = {
-        row: row.row,
-        action: ownerAction.action(pair),
-        reason: ownerAction.reason,
-      }
-      const key = `${item.row}\u0000${item.action}\u0000${item.reason}`
-      if (knownOwnerActions.has(key)) continue
-      knownOwnerActions.add(key)
-      ownerActions.push(item)
-    }
-  }
+  for (const row of plan.rows) recordOwnerActions(row.row)
   const staged: DependencyReport = { ...assessed, procedures, machineActions, ownerActions }
   const stagedLost = await ownedReportWrite(root, seams, ownership, 'prepare', storedReport, staged)
   if (stagedLost !== undefined) return stagedLost
@@ -2740,7 +2912,7 @@ async function prepareAction(
       machineActions,
       ownerActions,
       completed: finalReport.completedAt !== undefined,
-      ready: routine.length > 0,
+      ready: automated.length > 0,
       report: dependencyReportFile(root),
     }),
     finished: false,
@@ -2855,6 +3027,112 @@ export async function dependencyMergeGate(
   return { ok: true }
 }
 
+/**
+ * Bind a refreshed dependency pull-request head to the saved report after the
+ * monitor updated or observed the branch under the checkout lock. The saved
+ * applied documents, assessments, and pull request must still match; otherwise
+ * fresh research and publication are required.
+ */
+export async function confirmDependencyHead(
+  root: string,
+  input: {
+    readonly git: CommandRunner
+    readonly number: number
+    readonly branch: string
+    readonly head: string
+  },
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  let report: DependencyReport | undefined
+  try {
+    report = await readReport(root)
+  } catch (error) {
+    return { ok: false, reason: `the saved dependency report is unreadable: ${messageOf(error)}` }
+  }
+  if (report === undefined) {
+    return { ok: false, reason: 'no saved dependency report exists in this checkout' }
+  }
+  if (report.pullRequest !== input.number) {
+    return {
+      ok: false,
+      reason: `the saved dependency report belongs to pull request ${String(report.pullRequest ?? 'none')} rather than #${String(input.number)}`,
+    }
+  }
+  if (report.head === input.head) return { ok: true }
+  if (!COMMIT.test(report.sha) || !COMMIT.test(input.head)) {
+    return {
+      ok: false,
+      reason: 'the saved or refreshed dependency revision is not a full commit id',
+    }
+  }
+  if ((report.mismatches ?? []).length > 0) {
+    return { ok: false, reason: 'the saved dependency batch carries a document mismatch' }
+  }
+  const branch = await input.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: root })
+  if (branch.exitCode !== 0 || branch.stdout.trim() !== input.branch) {
+    return {
+      ok: false,
+      reason: `the automation checkout is not on the refreshed dependency branch "${input.branch}"`,
+    }
+  }
+  const local = await input.git.run('git', ['rev-parse', 'HEAD'], { cwd: root })
+  const localHead = local.stdout.trim()
+  if (local.exitCode !== 0 || localHead !== input.head) {
+    return {
+      ok: false,
+      reason: `the automation checkout head ${localHead || 'unreadable'} differs from the refreshed head ${input.head}`,
+    }
+  }
+  const containsBase = await input.git.run(
+    'git',
+    ['merge-base', '--is-ancestor', report.sha, input.head],
+    { cwd: root },
+  )
+  if (containsBase.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the refreshed head ${input.head} does not contain the fetched base ${report.sha}`,
+    }
+  }
+  const drift = await appliedDrift(root, report)
+  if (drift !== undefined) {
+    return { ok: false, reason: driftRemedy(drift) }
+  }
+  if (report.procedures.length === 0) {
+    return { ok: false, reason: 'the saved dependency report carries no applied update' }
+  }
+  const assessment = storedAssessments(report)
+  if (assessment !== undefined) return { ok: false, reason: assessment }
+  for (const procedure of report.procedures) {
+    const row = report.rows.find((entry) => entry.id === procedure.row)
+    if (row === undefined || row.current === null || row.target !== procedure.target) {
+      return {
+        ok: false,
+        reason: `the saved dependency report has no checked update pair for applied row "${procedure.row}"`,
+      }
+    }
+    const record = report.assessments.find((entry) => entry.row === procedure.row)
+    if (
+      record === undefined ||
+      record.sha !== report.sha ||
+      record.current !== row.current ||
+      record.target !== procedure.target
+    ) {
+      return {
+        ok: false,
+        reason: `row "${procedure.row}" has no current assessment for ${row.current} -> ${procedure.target}`,
+      }
+    }
+  }
+  const next: DependencyReport = { ...report, head: input.head, gates: [] }
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (await compareAndSwapJsonFile(dependencyReportFile(root), report, next)) {
+      return { ok: true }
+    }
+    report = await readReport(root)
+    if (report === undefined || report.head === input.head) return { ok: true }
+  }
+  return { ok: false, reason: 'the saved dependency report changed while confirming the head' }
+}
 /**
  * The open dependency pull request, if one already exists. Its branch prefix
  * identifies it, never a label: renaming `labels.dependencies` must not hide an
@@ -3054,25 +3332,35 @@ async function versionGuard(
 /** The Markdown body of the aggregated dependency pull request. */
 async function pullRequestBody(root: string, report: DependencyReport): Promise<string> {
   let risks: ReadonlyMap<string, string> = new Map()
+  let ownerDocuments: ReadonlyMap<string, string> = new Map()
   try {
     const parsed: unknown = parseYaml(await readFile(join(root, INVENTORY_DOCUMENT), 'utf8'))
     if (isRecord(parsed) && Array.isArray(parsed.rows)) {
       const found = new Map<string, string>()
+      const documents = new Map<string, string>()
       for (const entry of parsed.rows) {
-        if (isRecord(entry) && typeof entry.id === 'string' && typeof entry.risk === 'string') {
-          found.set(entry.id, entry.risk)
+        if (!isRecord(entry) || typeof entry.id !== 'string') continue
+        if (typeof entry.risk === 'string') found.set(entry.id, entry.risk)
+        if (isRecord(entry.owner) && typeof entry.owner.document === 'string') {
+          documents.set(entry.id, entry.owner.document)
         }
       }
       risks = found
+      ownerDocuments = documents
     }
   } catch {
     risks = new Map()
+    ownerDocuments = new Map()
   }
   const updated: string[] = []
   const assessments = new Map(report.assessments.map((record) => [record.row, record]))
   for (const procedure of report.procedures) {
     const row = report.rows.find((entry) => entry.id === procedure.row)
     const owning = [...procedure.documents].filter((path) => path !== INVENTORY_DOCUMENT)
+    const owningDocument =
+      owning.length === 0
+        ? `\`${ownerDocuments.get(procedure.row) ?? INVENTORY_DOCUMENT}\``
+        : owning.map((path) => `\`${path}\``).join(', ')
     const record = assessments.get(procedure.row)
     const decision =
       record === undefined
@@ -3089,7 +3377,7 @@ async function pullRequestBody(root: string, report: DependencyReport): Promise<
               })
               .join('; ')}`
     updated.push(
-      `- \`${procedure.row}\`: ${row?.current ?? '?'} -> ${procedure.target} (${owning.length === 0 ? INVENTORY_DOCUMENT : owning.map((path) => `\`${path}\``).join(', ')})${decision}`,
+      `- \`${procedure.row}\`: ${row?.current ?? '?'} -> ${procedure.target} (${owningDocument})${decision}`,
     )
   }
   const checks = report.gates.map(
@@ -3282,11 +3570,15 @@ async function approvedPullRequestReadback(
         }
       : undefined
   const identity = await readIdentity(root)
+  if (identity === undefined) {
+    return {
+      remedy:
+        'The GitHub App identity is not recorded in the automation checkout; run backlog_admin with action "bootstrap" from the main checkout before publishing the dependency pull request',
+    }
+  }
   const appOk =
     author !== undefined &&
-    (identity !== undefined
-      ? isAppLogin(author.login, identity.appLogin, author.is_bot === true || author.type === 'Bot')
-      : /\[bot\]$/u.test(author.login) || author.login.startsWith('app/'))
+    isAppLogin(author.login, identity.appLogin, author.is_bot === true || author.type === 'Bot')
   const config = seams.readConfig(root)
   const readbackBody = typeof readback.body === 'string' ? readback.body : ''
   const bodyOk =
@@ -3294,7 +3586,7 @@ async function approvedPullRequestReadback(
     ['## Updated', '## Checks', '## Machine actions', '## Skipped', '## Risks'].every((heading) =>
       readbackBody.includes(heading),
     ) &&
-    !CLOSING_KEYWORD.test(readbackBody)
+    !ISSUE_CLOSING_REF.test(readbackBody)
   if (
     readback.number !== number ||
     readback.headRefName !== branch ||
@@ -3420,6 +3712,7 @@ async function openAction(
     }
   }
   const routine = report.selected.filter((id) => !deferredRows.has(id))
+  const automated = routine.filter((id) => !ownerOnlyProcedure(PROCEDURES.get(id)))
   const unsupported = routine.find((id) => !PROCEDURES.has(id))
   if (unsupported !== undefined) {
     return {
@@ -3437,7 +3730,7 @@ async function openAction(
   }
 
   const appliedRows = new Set(report.procedures.map((procedure) => procedure.row))
-  const unapplied = routine.find((id) => !appliedRows.has(id))
+  const unapplied = automated.find((id) => !appliedRows.has(id))
   if (unapplied !== undefined) {
     return {
       result: failure(
@@ -3448,7 +3741,7 @@ async function openAction(
       finished: false,
     }
   }
-  if (routine.length === 0) {
+  if (automated.length === 0) {
     if (!(await stillOwns(root, seams, ownership))) return leaseLost('open')
     const ownedReport = await handedOff(root, report, ownership)
     const ownedLost = await ownedReportWrite(root, seams, ownership, 'open', report, ownedReport)
@@ -3526,7 +3819,7 @@ async function openAction(
     }
   }
   const machineActions: MachineActionRecord[] = [...(report.machineActions ?? [])]
-  for (const id of routine) {
+  for (const id of automated) {
     const verify = PROCEDURES.get(id)?.verify
     if (verify === undefined) {
       return {
@@ -3629,7 +3922,7 @@ async function openAction(
     return { result: failure('open', 'version', guard), finished: false }
   }
   const pullRequestBodyText = await pullRequestBody(root, persisted)
-  if (CLOSING_KEYWORD.test(pullRequestBodyText)) {
+  if (ISSUE_CLOSING_REF.test(pullRequestBodyText)) {
     return {
       result: failure(
         'open',
@@ -3755,6 +4048,24 @@ async function openAction(
   if (pushUrl instanceof Error) {
     return { result: failure('open', 'git', pushUrl.message), finished: false }
   }
+  const attempt =
+    publication?.phase === 'attempted' &&
+    publication.commit === publishedHead &&
+    publication.attempt !== undefined
+      ? publication.attempt
+      : randomUUID()
+  if (publication?.phase !== 'attempted' || publication.commit !== publishedHead) {
+    await recordDependencyPublication(root, {
+      runId: reportOwner(report).runId,
+      date: report.date,
+      revision: report.sha,
+      branch,
+      phase: 'attempted',
+      attempt,
+      commit: publishedHead,
+    })
+    publication = { phase: 'attempted', attempt, commit: publishedHead }
+  }
   const pushed = await seams.git.run(
     'git',
     ['push', pushUrl, `refs/heads/${branch}:refs/heads/${branch}`],
@@ -3772,23 +4083,6 @@ async function openAction(
         `The dependency branch \`${branch}\` could not be pushed: ${firstLine(pushed.stderr)}; no force-push was attempted`,
       ),
       finished: false,
-    }
-  }
-  const attempt = publication?.attempt ?? randomUUID()
-  if (publication?.phase !== 'attempted' || publication.commit !== publishedHead) {
-    await recordDependencyPublication(root, {
-      runId: reportOwner(report).runId,
-      date: report.date,
-      revision: report.sha,
-      branch,
-      phase: 'attempted',
-      attempt,
-      commit: publishedHead,
-    })
-    publication = {
-      phase: 'attempted',
-      attempt,
-      commit: publishedHead,
     }
   }
   let created: number | undefined

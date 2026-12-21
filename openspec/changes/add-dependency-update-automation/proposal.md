@@ -14,19 +14,21 @@ second automation system.
 - Add the `dependency-update-automation` capability: one daily backlog job of the new kind
   `dependency-update`, shipped disabled by default with the rrule `DTSTART:20260101T000000Z` +
   `RRULE:FREQ=DAILY` and cap 1.
-- Extend the job registry, the monitor, and the owner board with the dependency update job and the
-  `automation/dependencies/<date>` pull-request type.
+- Extend the job registry beside the supported `release` kind, the monitor, and the owner board with the
+  dependency update job and the `automation/dependencies/<date>` pull-request type.
 - Add a shared read-only dependency check that takes a checkout root and an inventory, so the dashboard keeps
   its installed-inventory route and the job reads the inventory from the fetched target tree.
 - Cover every row of the committed inventory with one Host-owned update procedure. Repository-effect rows
-  update the owning document, the inventory, the lockfile, and generated output; machine-effect rows run their
-  documented idempotent command on the scheduler machine; the running DeepSeek Harness application stays
-  owner-installed.
-- Open at most one aggregated app-authored pull request with the `automation` and `dependencies-updates`
-  labels, only after the local generation, build, test, repository, composition, and installer gates pass. The
-  shared setup version is not bumped.
+  update the owning document, the inventory, the lockfile only where that row manages it, and generated
+  output; machine-effect rows run their documented exact command only for a confirmed allowed target, while
+  documentation-only rows and the running DeepSeek Harness application stay owner actions.
+- Open at most one aggregated app-authored pull request with the configured `automation` and
+  `dependencies-updates` label defaults, only after the local generation, build, test, repository,
+  composition, and installer gates pass. The shared setup version is not bumped.
 - Let the existing monitor merge the dependency pull request after the owner's APPROVED review on the presented
-  head and green CI; a dependency merge never becomes the basis of a release pull request.
+  head and green CI, rebinding a refreshed head to intact evidence under the checkout lock; a dependency merge
+  never opens a managed release pull request by itself and is classified by the shared planner as compatible
+  maintenance for a patch.
 - Reuse the existing GitHub App token, dedicated automation checkout, checkout lock, lease, and report state.
 - Amend the `backlog-automation` delta for the fifth job kind, the third pull-request type, and the board row.
   That delta is applied after `add-backlog-automation`, whose capability is not yet in the main specs.
