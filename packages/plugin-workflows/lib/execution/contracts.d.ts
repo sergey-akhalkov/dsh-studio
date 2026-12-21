@@ -311,6 +311,9 @@ export interface IntegrationBatchRecord {
     readonly gateRequests: number;
     readonly verification?: IntegrationBatchVerification;
     readonly failure?: IntegrationBatchFailure;
+    /** Launch identity persisted immediately before the gate process starts. */
+    readonly gateRunId?: string;
+    readonly gateStartedAt?: number;
     readonly createdAt: number;
     readonly updatedAt: number;
 }

@@ -1303,6 +1303,47 @@ function serializeExecutionResponse(response: ExecutionResponse<unknown>): strin
     (response as { readonly ok?: unknown }).ok === true
   ) {
     const record = response as Record<string, unknown>
+    const portfolio = record.changePortfolio
+    if (typeof portfolio === 'object' && portfolio !== null) {
+      const view = portfolio as {
+        readonly offset?: unknown
+        readonly nextOffset?: unknown
+        readonly totalChanges?: unknown
+        readonly changes?: { readonly items?: unknown; readonly total?: unknown }
+      }
+      const items = Array.isArray(view.changes?.items) ? view.changes.items : []
+      if (items.length > 1) {
+        const originalOffset = typeof view.offset === 'number' ? view.offset : 0
+        const total =
+          typeof view.changes?.total === 'number'
+            ? view.changes.total
+            : typeof view.totalChanges === 'number'
+              ? view.totalChanges
+              : items.length
+        for (let keep = items.length - 1; keep >= 1; keep -= 1) {
+          const kept = items.slice(0, keep)
+          const nextOffset = originalOffset + keep < total ? originalOffset + keep : undefined
+          const compressedPortfolio: Record<string, unknown> = {
+            ...(portfolio as Record<string, unknown>),
+            changes: {
+              ...(view.changes as Record<string, unknown>),
+              items: kept,
+              truncated: true,
+            },
+            offset: originalOffset,
+          }
+          if (nextOffset === undefined) delete compressedPortfolio.nextOffset
+          else compressedPortfolio.nextOffset = nextOffset
+          const candidate = JSON.stringify({
+            ...record,
+            changePortfolio: compressedPortfolio,
+            bounded: true,
+            omitted: { changePortfolio: items.length - keep },
+          })
+          if (candidate.length <= MAX_EXECUTION_RESPONSE_CHARS) return candidate
+        }
+      }
+    }
     const boundedFields = [
       'outcomes',
       'units',

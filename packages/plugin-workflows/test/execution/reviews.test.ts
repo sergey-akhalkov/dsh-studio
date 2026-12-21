@@ -458,6 +458,7 @@ function reportFor(input: {
         passed: true,
         result: 'ok',
         revision: input.implHead,
+        observedByHost: true,
       },
     ],
     relinquished: true,
@@ -1072,6 +1073,21 @@ describe('Change Lead handoff ownership and portable approval regressions', () =
     await write(
       wtAlpha,
       `openspec/changes/auth/reviews/${alphaOne}.json`,
+      JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId: alphaOne,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    await write(
+      root,
+      `.dsh/workflows/records/task-review/auth/tasks/${alphaOne}.json`,
       JSON.stringify({
         rule: 'task-review',
         change: 'auth',
@@ -3430,6 +3446,7 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
         reviewedHead,
         verdict: 'PASS',
         findings: [],
+        conformance: [],
         target: { provider: 'spawn' },
         time: '2026-01-01T00:00:00.000Z',
       }),

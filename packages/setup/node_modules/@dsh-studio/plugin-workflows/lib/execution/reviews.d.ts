@@ -9,6 +9,8 @@ export interface ChangeLeadBinding {
     readonly assignment: ChangeLeadAssignment;
     /** Claimed generation; omitted uses the assignment's recorded generation. */
     readonly generation?: number;
+    /** Set by an authenticated Host/manager read of the current registry state. */
+    readonly authoritative?: boolean;
 }
 export interface TaskDocumentBaseline {
     /** Heading/task text with checkbox states normalized away. */
@@ -307,6 +309,8 @@ export interface HandoffCheck {
     readonly result?: string;
     /** The handed-off revision the Host bound this check observation to. */
     readonly revision?: string;
+    /** True only when the Host itself observed this command's result at the revision. */
+    readonly observedByHost?: boolean;
 }
 export interface WorkerHandoffReport {
     readonly laneId: string;

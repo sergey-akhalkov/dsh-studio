@@ -233,6 +233,7 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     private readonly knownWorkspaces;
     private readonly reconcileQueues;
     private readonly activationControllers;
+    private readonly integrationVerifications;
     private disposed;
     private readonly onExecution?;
     private timer;
@@ -298,6 +299,8 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     private confirmSessionReviewMechanicalActions;
     private reconcileSessionReviews;
     recordOwnerEvent(event: OwnerEventInput): Promise<OwnerIntakeResult>;
+    private resumeStoppedChangeLeadForExecution;
+    private activateChangeLeadSession;
     begin(caller: ExecutionCaller, input: ExecutionBeginInput): Promise<ExecutionResponse<ExecutionBeginResult>>;
     status(caller: ExecutionCaller, input: ExecutionStatusInput): Promise<ExecutionResponse<ExecutionStatusResult>>;
     stop(caller: ExecutionCaller, input: ExecutionStopInput): Promise<ExecutionResponse<ExecutionStopResult>>;

@@ -678,6 +678,49 @@ export interface ChangePortfolioOptions {
   readonly dependencyBlockers?: Readonly<Record<string, string>>
 }
 
+function portfolioBoundaryOf(
+  state: ExecutionRegistryState,
+  assignment: ChangeLeadAssignment,
+): 'implement' | 'archive' | 'integrate' {
+  const summary = state.executions[assignment.rootExecutionId]
+  const authorization =
+    summary === undefined ? undefined : state.authorizations[summary.authorizationId]
+  return authorization?.completion ?? summary?.completion ?? 'integrate'
+}
+
+function portfolioBoundarySatisfied(
+  assignment: ChangeLeadAssignment,
+  boundary: 'implement' | 'archive' | 'integrate',
+): boolean {
+  const delivery = assignment.delivery
+  if (assignment.obligations.length > 0 || delivery.outstanding.length > 0) return false
+  if (boundary === 'integrate') {
+    return (
+      assignment.state === 'delivered' &&
+      delivery.milestone === 'merged' &&
+      delivery.mergedRevision !== undefined
+    )
+  }
+  if (boundary === 'archive') {
+    return (
+      assignment.state !== 'stopped' &&
+      assignment.state !== 'suspended' &&
+      assignment.state !== 'replaced' &&
+      delivery.archivedRevision !== undefined &&
+      (delivery.milestone === 'ready_for_merge' ||
+        delivery.milestone === 'merged' ||
+        assignment.state === 'delivered')
+    )
+  }
+  return (
+    assignment.state !== 'stopped' &&
+    assignment.state !== 'suspended' &&
+    assignment.state !== 'replaced' &&
+    delivery.implementationRevision !== undefined &&
+    (delivery.verificationRevision !== undefined || delivery.verificationInputDigest !== undefined)
+  )
+}
+
 const CHANGE_PORTFOLIO_DEFAULT_LIMIT = 10
 const CHANGE_PORTFOLIO_MAX_LIMIT = 50
 
@@ -757,8 +800,10 @@ export function projectChangePortfolio(
       ...new Set([...assignment.obligations, ...assignment.delivery.outstanding]),
     ].sort(compareText)
     const dependency = dependencyBlockers[assignment.change]
+    const boundary = portfolioBoundaryOf(state, assignment)
+    const boundaryDone = portfolioBoundarySatisfied(assignment, boundary)
     const derivedState: ChangePortfolioEntryView['state'] =
-      assignment.state === 'delivered' || assignment.delivery.milestone === 'merged'
+      boundaryDone || assignment.state === 'delivered' || assignment.delivery.milestone === 'merged'
         ? 'delivered'
         : assignment.state === 'parked'
           ? 'waiting'
@@ -822,8 +867,8 @@ export function projectChangePortfolio(
   })
   const nextOffset = offset + entries.length < rows.length ? offset + entries.length : undefined
   const totalChanges = allAssignments.length + missingChanges.length
-  const delivered = allAssignments.filter(
-    (assignment) => assignment.state === 'delivered' && assignment.delivery.milestone === 'merged',
+  const delivered = allAssignments.filter((assignment) =>
+    portfolioBoundarySatisfied(assignment, portfolioBoundaryOf(state, assignment)),
   ).length
   return {
     generatedAt: options.now,
@@ -857,12 +902,8 @@ export function projectChangePortfolio(
     complete:
       totalChanges > 0 &&
       missingChanges.length === 0 &&
-      allAssignments.every(
-        (assignment) =>
-          assignment.state === 'delivered' &&
-          assignment.delivery.milestone === 'merged' &&
-          assignment.obligations.length === 0 &&
-          assignment.delivery.outstanding.length === 0,
+      allAssignments.every((assignment) =>
+        portfolioBoundarySatisfied(assignment, portfolioBoundaryOf(state, assignment)),
       ),
     changes: {
       items: entries,

@@ -1564,6 +1564,7 @@ describe('1.3 authorized lead return and delivery lifecycle', () => {
             passed: true,
             result: 'ok',
             revision: implementationRevision,
+            observedByHost: true,
           },
         ],
         relinquished: true,
@@ -2993,7 +2994,13 @@ describe('1.5 reservations, races, handoff and assignment resolvers', () => {
       completedTaskIds: [taskId],
       changedPaths: ['src/core.ts'],
       checks: [
-        { command: 'targeted check', passed: true, result: 'ok', revision: implementationRevision },
+        {
+          command: 'targeted check',
+          passed: true,
+          result: 'ok',
+          revision: implementationRevision,
+          observedByHost: true,
+        },
       ],
       relinquished: true,
     }

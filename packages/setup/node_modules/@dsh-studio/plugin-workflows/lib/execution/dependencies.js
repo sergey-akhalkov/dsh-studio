@@ -346,7 +346,7 @@ export function findWriteConflicts(claims) {
 }
 /** Translate an explicit change dependency into lane prerequisite facts. */
 export function changePrerequisitesFor(dependency) {
-    const requiredRevision = dependency.appliedRevision ?? dependency.requiredRevision;
+    const requiredRevision = dependency.requiredRevision ?? dependency.appliedRevision;
     switch (dependency.kind) {
         case 'contract':
             return [
@@ -674,7 +674,7 @@ export function verifiedDependencyCommitParents(state, checkouts) {
         if (parent === undefined)
             continue;
         const actual = parentFactRevision(dependency.kind, parent.delivery);
-        const pinned = dependency.appliedRevision ?? dependency.requiredRevision ?? actual;
+        const pinned = dependency.requiredRevision ?? dependency.appliedRevision ?? actual;
         if (actual === undefined || pinned === undefined)
             continue;
         const cwd = parent.canonicalWorkspace;
@@ -789,6 +789,55 @@ export function acceptedMainSpecRevision(state, lead) {
     ]);
     if (archivedDir === undefined || archivedDir === '')
         return undefined;
+    // The archived tree must be the reviewed active change, path for path and
+    // blob for blob; an extra unsynchronized file makes the archive unverified.
+    const reviewedTree = gitOutput(workspace, [
+        'ls-tree',
+        '-r',
+        '-z',
+        '--format=%(objectname) %(path)',
+        reviewed,
+        '--',
+        active,
+    ]);
+    const archivedTree = gitOutput(workspace, [
+        'ls-tree',
+        '-r',
+        '-z',
+        '--format=%(objectname) %(path)',
+        revision,
+        '--',
+        archiveRoot,
+    ]);
+    if (reviewedTree === undefined || archivedTree === undefined)
+        return undefined;
+    const reviewedBlobs = new Map();
+    for (const entry of reviewedTree.split('\0').filter((line) => line !== '')) {
+        const separator = entry.indexOf(' ');
+        if (separator <= 0)
+            return undefined;
+        reviewedBlobs.set(entry.slice(separator + 1), entry.slice(0, separator));
+    }
+    const archivedBlobs = new Map();
+    for (const entry of archivedTree.split('\0').filter((line) => line !== '')) {
+        const separator = entry.indexOf(' ');
+        if (separator <= 0)
+            return undefined;
+        const path = entry.slice(separator + 1);
+        if (!path.startsWith(`${archiveRoot}/`))
+            return undefined;
+        const relative = path.slice(`${archiveRoot}/`.length);
+        if (archivedBlobs.has(relative))
+            return undefined;
+        archivedBlobs.set(relative, entry.slice(0, separator));
+    }
+    if (reviewedBlobs.size !== archivedBlobs.size)
+        return undefined;
+    for (const [path, blob] of reviewedBlobs) {
+        const relative = path.slice(active.length);
+        if (archivedBlobs.get(relative) !== blob)
+            return undefined;
+    }
     const deltaRaw = gitOutput(workspace, [
         'ls-tree',
         '-r',

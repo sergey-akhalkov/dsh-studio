@@ -244,6 +244,7 @@ function handoffReport(input: {
         passed: true,
         result: 'ok',
         revision: input.implHead,
+        observedByHost: true,
       },
     ],
     relinquished: true,

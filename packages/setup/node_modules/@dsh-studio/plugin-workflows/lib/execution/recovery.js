@@ -2024,9 +2024,10 @@ export function recoverChangeLead(input) {
         worktreeVerified = true;
         head = worktreeEntry.head;
     }
-    const observations = input.runtime.filter((entry) => entry.assignmentId === assignment.assignmentId ||
-        (assignment.leadSessionId !== undefined && entry.childId === assignment.leadSessionId));
-    const live = observations.find((entry) => entry.status === 'running');
+    const observations = input.runtime.filter((entry) => assignment.leadSessionId !== undefined
+        ? entry.childId === assignment.leadSessionId
+        : entry.assignmentId === assignment.assignmentId && entry.childId === undefined);
+    const live = observations.find((entry) => entry.status === 'running' || entry.resident === true);
     const uncertain = observations.find((entry) => entry.status === 'unknown');
     const ended = observations.find((entry) => entry.status === 'exited' || entry.status === 'failed');
     for (const review of input.reviews ?? []) {
@@ -2040,6 +2041,7 @@ export function recoverChangeLead(input) {
             completed.add(`review:${review.unitId}`);
         }
         else {
+            completed.delete(`review:${review.unitId}`);
             outstandingReviews.push({
                 unitId: review.unitId,
                 status: review.reviewedRevision !== undefined &&
@@ -2101,21 +2103,29 @@ export function recoverChangeLead(input) {
                 authorization.authorizationId !== undefined &&
                 authorization.authorizationId.trim() !== '' &&
                 authorization.rootSessionId === assignment.rootSessionId) {
-                const executionId = executionIdFor({ authorizationId: authorization.authorizationId });
-                next = {
-                    ...next,
-                    state: 'active',
-                    rootExecutionId: executionId,
-                    updatedAt: input.now,
-                };
-                changed = true;
-                status = 'resumable';
-                actions.push({
-                    kind: 'authorize_resume',
-                    change: assignment.change,
-                    authorizationId: authorization.authorizationId,
-                    executionId,
-                });
+                if (status === 'blocked') {
+                    actions.push({
+                        kind: 'none',
+                        reason: 'uncertain operation outcome requires reconciliation before resuming',
+                    });
+                }
+                else {
+                    const executionId = executionIdFor({ authorizationId: authorization.authorizationId });
+                    next = {
+                        ...next,
+                        state: 'active',
+                        rootExecutionId: executionId,
+                        updatedAt: input.now,
+                    };
+                    changed = true;
+                    status = 'resumable';
+                    actions.push({
+                        kind: 'authorize_resume',
+                        change: assignment.change,
+                        authorizationId: authorization.authorizationId,
+                        executionId,
+                    });
+                }
             }
             else {
                 status = 'blocked';

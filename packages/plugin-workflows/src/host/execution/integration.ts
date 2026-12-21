@@ -1286,6 +1286,34 @@ export async function verifyBaseTransitionForBatch(input: {
   const batchHeads = new Map(
     input.batch.candidates.map((candidate) => [candidate.head, candidate.change]),
   )
+  const coversBatchHead = async (head: string): Promise<boolean> => {
+    if (batchHeads.has(head)) return true
+    for (const candidate of input.batch.candidates) {
+      if (candidate.head === head) continue
+      let branchHead: string | undefined
+      try {
+        branchHead = await resolveCommit(
+          candidate.workspace,
+          candidate.branch,
+          runGit,
+          input.signal,
+        )
+      } catch {
+        branchHead = undefined
+      }
+      if (branchHead !== head) continue
+      const transition = await verifyAdministrativeTransition({
+        workspace: candidate.workspace,
+        change: candidate.change,
+        reviewedHead: candidate.head,
+        head,
+        runGit,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      if (transition?.verified === true) return true
+    }
+    return false
+  }
   const batchChanges = new Set([
     input.inputChange,
     ...input.batch.candidates.map((candidate) => candidate.change),
@@ -1307,7 +1335,14 @@ export async function verifyBaseTransitionForBatch(input: {
       return { ok: false, reason: `target base commit ${commit} has no parent` }
     }
     const mergedHeads = parents.slice(1)
-    if (mergedHeads.length > 0 && mergedHeads.every((head) => batchHeads.has(head))) {
+    let allBatchHeads = mergedHeads.length > 0
+    for (const head of mergedHeads) {
+      if (!(await coversBatchHead(head))) {
+        allBatchHeads = false
+        break
+      }
+    }
+    if (allBatchHeads) {
       let verified = true
       for (const head of mergedHeads) {
         const invalid = await verifyMergeCommit(
