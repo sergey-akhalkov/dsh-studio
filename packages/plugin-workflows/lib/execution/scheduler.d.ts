@@ -82,6 +82,8 @@ export interface SchedulerEnvironment {
     readonly observations?: readonly RuntimeAssignmentObservation[];
     readonly leadRoots?: Readonly<Record<string, string>>;
     readonly dependencyWorld?: DependencyWorld;
+    /** Host-observed checkouts are authoritative; persisted lane bases are not observations. */
+    readonly dependencyCheckoutsAuthoritative?: boolean;
 }
 export interface RepositoryCapacity {
     readonly repositoryId: string;

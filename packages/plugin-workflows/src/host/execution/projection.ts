@@ -686,15 +686,21 @@ export function projectChangePortfolio(
   state: ExecutionRegistryState,
   options: ChangePortfolioOptions,
 ): ChangePortfolioView {
+  const workspaceExecutionIds =
+    options.workspaceId === undefined
+      ? undefined
+      : new Set(
+          Object.values(state.executions)
+            .filter((execution) => execution.workspaceId === options.workspaceId)
+            .map((execution) => execution.executionId),
+        )
   const allAssignments = Object.values(state.changeLeads ?? {}).filter((assignment) => {
     if (options.authorizedExecutionIds !== undefined) {
       return options.authorizedExecutionIds.has(assignment.rootExecutionId)
     }
-    return (
-      options.workspaceId === undefined ||
-      assignment.rootSessionId === options.workspaceId ||
-      assignment.repositoryId === options.workspaceId
-    )
+    if (workspaceExecutionIds === undefined) return true
+    if (workspaceExecutionIds.size > 0) return workspaceExecutionIds.has(assignment.rootExecutionId)
+    return assignment.rootSessionId === options.workspaceId
   })
   const authorizedChanges = [...new Set(options.authorizedChanges ?? [])].sort(compareText)
   const assignedChanges = new Set(allAssignments.map((assignment) => assignment.change))
@@ -3015,7 +3021,8 @@ export function projectExecutionStatus(
       queued: foreignQueued,
       blocked: foreignBlocked,
     },
-    ...(registry.changeLeads === undefined
+    ...(registry.changeLeads === undefined &&
+    !ownSummaries.some((summary) => summary.units.some((unit) => unit.change !== undefined))
       ? {}
       : {
           changePortfolio: projectChangePortfolio(registry, {

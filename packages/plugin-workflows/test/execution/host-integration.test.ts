@@ -1735,4 +1735,107 @@ describe('continuous execution Host integration', () => {
       'workflows-lead-return',
     )
   })
+
+  it('routes worker completion to the active Change Lead and never falls back to the root for a parked assignment', async () => {
+    const workspace = await tempWorkspace()
+    await addChange(workspace, 'add-alpha')
+    const host = fakeHost(workspace)
+    enableHost(host)
+    const service = executionOf(host)
+    const intake = await service.recordOwnerEvent({
+      eventId: 'lead-route-event',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-1',
+      originTurn: 1,
+      workspaceId: workspace,
+      repositoryId: workspace,
+      scope: { kind: 'changes', changes: ['add-alpha'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const executionId = String(intake.executionId)
+    const leadSteered: unknown[] = []
+    host.agents.push({
+      id: 'lead-alpha',
+      status: 'idle',
+      steer: (message: unknown) => {
+        leadSteered.push(message)
+      },
+      cancel: () => {},
+      inbox: { remove: () => true },
+    })
+    await mutateSignedState(workspace, (state) => {
+      const executions = state.executions as Record<
+        string,
+        { state: string; lanes: Array<Record<string, unknown>> }
+      >
+      const summary = executions[executionId]
+      if (summary === undefined) return
+      summary.state = 'running'
+      const lane = summary.lanes[0]
+      if (lane !== undefined) {
+        lane.state = 'running'
+        lane.worktree = workspace
+      }
+      state.assignments = {
+        'assignment-lead-route': {
+          assignmentId: 'assignment-lead-route',
+          executionId,
+          laneId: lane?.id,
+          kind: 'activation',
+          attemptState: 'exited',
+          parentSessionId: 'session-1',
+          childId: 'child-lead-route',
+          runId: 'run-lead-route',
+          root: workspace,
+          fingerprint: lane?.fingerprint,
+          tag: `lane-tag: ${String(lane?.id)}`,
+          generation: (summary as { generation?: number }).generation ?? 1,
+          startedAt: 1,
+          confirmedAt: 2,
+          endedAt: 3,
+        },
+      }
+      state.changeLeads = {
+        'add-alpha': {
+          assignmentId: 'change-lead:add-alpha',
+          change: 'add-alpha',
+          repositoryId: workspace,
+          rootExecutionId: executionId,
+          rootSessionId: 'session-1',
+          canonicalWorkspace: workspace,
+          branch: 'change/add-alpha',
+          generation: 1,
+          state: 'parked',
+          phase: 'implementing',
+          writing: false,
+          createdAt: 1,
+          updatedAt: 1,
+          completedOperations: [],
+          obligations: [],
+          delivery: { milestone: 'implementing', outstanding: [] },
+        },
+      }
+    })
+    const runtime = fakeRuntime()
+    host.runtimeRef.current = runtime.runtime
+    await service.deliverLeadReturns(workspace)
+    expect(host.steered).toHaveLength(0)
+    expect(leadSteered).toHaveLength(0)
+    await mutateSignedState(workspace, (state) => {
+      const leads = state.changeLeads as Record<string, Record<string, unknown>>
+      leads['add-alpha'] = {
+        ...leads['add-alpha'],
+        generation: 2,
+        leadSessionId: 'lead-alpha',
+        state: 'active',
+      }
+    })
+    await service.deliverLeadReturns(workspace)
+    expect(host.steered).toHaveLength(0)
+    expect(leadSteered).toHaveLength(1)
+    expect((leadSteered[0] as { source?: { kind?: string } }).source?.kind).toBe(
+      'workflows-lead-return',
+    )
+  })
 })

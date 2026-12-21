@@ -50,13 +50,20 @@ const CHANGE_PORTFOLIO_DEFAULT_LIMIT = 10;
 const CHANGE_PORTFOLIO_MAX_LIMIT = 50;
 /** Bounded portfolio projection over persisted logical Change Lead assignments. */
 export function projectChangePortfolio(state, options) {
+    const workspaceExecutionIds = options.workspaceId === undefined
+        ? undefined
+        : new Set(Object.values(state.executions)
+            .filter((execution) => execution.workspaceId === options.workspaceId)
+            .map((execution) => execution.executionId));
     const allAssignments = Object.values(state.changeLeads ?? {}).filter((assignment) => {
         if (options.authorizedExecutionIds !== undefined) {
             return options.authorizedExecutionIds.has(assignment.rootExecutionId);
         }
-        return (options.workspaceId === undefined ||
-            assignment.rootSessionId === options.workspaceId ||
-            assignment.repositoryId === options.workspaceId);
+        if (workspaceExecutionIds === undefined)
+            return true;
+        if (workspaceExecutionIds.size > 0)
+            return workspaceExecutionIds.has(assignment.rootExecutionId);
+        return assignment.rootSessionId === options.workspaceId;
     });
     const authorizedChanges = [...new Set(options.authorizedChanges ?? [])].sort(compareText);
     const assignedChanges = new Set(allAssignments.map((assignment) => assignment.change));
@@ -1914,7 +1921,8 @@ export function projectExecutionStatus(source, scope) {
             queued: foreignQueued,
             blocked: foreignBlocked,
         },
-        ...(registry.changeLeads === undefined
+        ...(registry.changeLeads === undefined &&
+            !ownSummaries.some((summary) => summary.units.some((unit) => unit.change !== undefined))
             ? {}
             : {
                 changePortfolio: projectChangePortfolio(registry, {

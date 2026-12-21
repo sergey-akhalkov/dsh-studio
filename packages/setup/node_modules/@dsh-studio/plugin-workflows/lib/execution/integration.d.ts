@@ -249,6 +249,26 @@ export type BatchCoverageResult = {
     readonly reason: string;
 };
 /**
+ * Confirm that a target-base descendant preserves covered batch inputs. A
+ * batch merge whose exact parents are merged changes, a verified administrative
+ * archive/task/approval transition, or non-shipped documentation changes may
+ * preserve coverage; implementation, dependency, lockfile and generated output
+ * changes require a replacement batch.
+ */
+export declare function verifyBaseTransitionForBatch(input: {
+    readonly targetWorkspace: string;
+    readonly batch: IntegrationBatchRecord;
+    readonly currentBase: string;
+    readonly inputChange: string;
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<{
+    readonly ok: true;
+} | {
+    readonly ok: false;
+    readonly reason: string;
+}>;
+/**
  * Check whether one successful frozen-batch verification still covers a
  * candidate. Tested base, heads, revision and verification inputs bind the
  * result; verified administrative transitions may preserve it, while any

@@ -344,15 +344,14 @@ export function findWriteConflicts(claims) {
 }
 /** Translate an explicit change dependency into lane prerequisite facts. */
 export function changePrerequisitesFor(dependency) {
+    const requiredRevision = dependency.appliedRevision ?? dependency.requiredRevision;
     switch (dependency.kind) {
         case 'contract':
             return [
                 {
                     kind: 'contract_committed',
                     targetId: dependency.predecessor,
-                    ...(dependency.requiredRevision === undefined
-                        ? {}
-                        : { requiredRevision: dependency.requiredRevision }),
+                    ...(requiredRevision === undefined ? {} : { requiredRevision }),
                 },
             ];
         case 'implementation':
@@ -360,9 +359,7 @@ export function changePrerequisitesFor(dependency) {
                 {
                     kind: 'implementation_ready',
                     targetId: dependency.predecessor,
-                    ...(dependency.requiredRevision === undefined
-                        ? {}
-                        : { requiredRevision: dependency.requiredRevision }),
+                    ...(requiredRevision === undefined ? {} : { requiredRevision }),
                 },
             ];
         case 'completion':
@@ -370,16 +367,12 @@ export function changePrerequisitesFor(dependency) {
                 {
                     kind: 'change_archived',
                     targetId: dependency.predecessor,
-                    ...(dependency.requiredRevision === undefined
-                        ? {}
-                        : { requiredRevision: dependency.requiredRevision }),
+                    ...(requiredRevision === undefined ? {} : { requiredRevision }),
                 },
                 {
                     kind: 'main_spec_accepted',
                     targetId: dependency.predecessor,
-                    ...(dependency.requiredRevision === undefined
-                        ? {}
-                        : { requiredRevision: dependency.requiredRevision }),
+                    ...(requiredRevision === undefined ? {} : { requiredRevision }),
                 },
             ];
     }
@@ -626,6 +619,57 @@ function gitText(cwd, args) {
         return undefined;
     }
 }
+function gitIsAncestor(cwd, ancestor, descendant) {
+    if (ancestor === descendant)
+        return true;
+    if (cwd === '' || ancestor === '' || descendant === '')
+        return false;
+    try {
+        execFileSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], {
+            cwd,
+            stdio: 'ignore',
+            windowsHide: true,
+            timeout: 5_000,
+        });
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function parentFactRevision(kind, delivery) {
+    if (kind === 'contract')
+        return delivery.contractRevision;
+    if (kind === 'completion')
+        return delivery.archivedRevision;
+    return delivery.implementationRevision ?? delivery.mergedRevision;
+}
+/** Verified Git ancestry edges for dependency facts and observed checkouts. */
+export function verifiedDependencyCommitParents(state, checkouts) {
+    const parents = {};
+    const add = (child, parent) => {
+        if (child === parent)
+            return;
+        parents[child] = [...new Set([...(parents[child] ?? []), parent])];
+    };
+    for (const dependency of Object.values(state.changeDependencies ?? {})) {
+        const parent = state.changeLeads?.[dependency.predecessor];
+        if (parent === undefined)
+            continue;
+        const actual = parentFactRevision(dependency.kind, parent.delivery);
+        const pinned = dependency.appliedRevision ?? dependency.requiredRevision ?? actual;
+        if (actual === undefined || pinned === undefined)
+            continue;
+        const cwd = parent.canonicalWorkspace;
+        if (actual !== pinned && gitIsAncestor(cwd, pinned, actual))
+            add(actual, pinned);
+        const checkout = checkouts[dependency.change];
+        if (checkout !== undefined && checkout !== pinned && gitIsAncestor(cwd, pinned, checkout)) {
+            add(checkout, pinned);
+        }
+    }
+    return parents;
+}
 /**
  * The accepted main-spec revision of one parent change, derived from the
  * actual Git archive transition and synchronized main specs, never from a
@@ -767,28 +811,35 @@ export function changeDependencyBlockers(state) {
         for (const lane of execution.lanes) {
             const unit = execution.units.find((entry) => entry.id === lane.unitId);
             const change = unit?.change;
-            if (change !== undefined &&
-                lane.baseRevision !== undefined &&
-                lane.baseRevision !== '' &&
-                checkouts[change] === undefined) {
-                checkouts[change] = lane.baseRevision;
-            }
+            if (change === undefined || checkouts[change] !== undefined)
+                continue;
+            const worktree = lane.worktree;
+            if (worktree === undefined || worktree === '')
+                continue;
+            const observed = gitText(worktree, ['rev-parse', 'HEAD']);
+            if (observed !== undefined && observed !== '')
+                checkouts[change] = observed;
         }
     }
     for (const lead of Object.values(state.changeLeads ?? {})) {
-        if (checkouts[lead.change] === undefined &&
-            lead.delivery.baseRevision !== undefined &&
-            lead.delivery.baseRevision !== '') {
-            checkouts[lead.change] = lead.delivery.baseRevision;
-        }
+        if (checkouts[lead.change] !== undefined)
+            continue;
+        const observed = gitText(lead.canonicalWorkspace, ['rev-parse', 'HEAD']);
+        if (observed !== undefined && observed !== '')
+            checkouts[lead.change] = observed;
     }
     const names = [...new Set(dependencies.flatMap((entry) => [entry.change, entry.predecessor]))];
+    const commitParents = verifiedDependencyCommitParents(state, checkouts);
     const report = evaluateChangeDependencies({
         changes: names.map((change) => ({
             change,
             dependencies: dependencies.filter((entry) => entry.change === change),
         })),
-        world: { facts, checkouts },
+        world: {
+            facts,
+            checkouts,
+            ...(Object.keys(commitParents).length === 0 ? {} : { commitParents }),
+        },
     });
     const blockers = {};
     for (const entry of report.changes) {

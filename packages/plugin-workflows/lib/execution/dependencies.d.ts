@@ -168,6 +168,8 @@ export declare function reconcileDependentInputs(input: {
     readonly tracked: readonly TrackedChangeInput[];
     readonly updates: readonly ParentRevisionObservation[];
 }): ReconcileConsumersResult;
+/** Verified Git ancestry edges for dependency facts and observed checkouts. */
+export declare function verifiedDependencyCommitParents(state: ExecutionRegistryState, checkouts: Readonly<Record<string, string>>): Readonly<Record<string, readonly string[]>>;
 /**
  * The accepted main-spec revision of one parent change, derived from the
  * actual Git archive transition and synchronized main specs, never from a

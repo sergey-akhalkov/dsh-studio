@@ -17500,16 +17500,11 @@ export function apply(ctx, config = {}, observers) {
                 }),
                 verifyIntegrationBatch: async (input) => {
                     const ownerSessionId = String(agent.session.id);
-                    const leads = await executionService.listChangeLeads(workspace);
-                    const workspaces = new Set([workspace]);
-                    for (const lead of leads) {
-                        if (lead.rootSessionId === ownerSessionId)
-                            workspaces.add(lead.canonicalWorkspace);
-                    }
                     const queue = await executionService.integrationQueueStatus(workspace, {
                         batchId: input.batchId,
                         ownerSessionId,
                     });
+                    const workspaces = new Set([workspace]);
                     if (queue.ok && queue.batch !== undefined) {
                         for (const candidate of queue.batch.candidates)
                             workspaces.add(candidate.workspace);
@@ -18641,7 +18636,9 @@ export function apply(ctx, config = {}, observers) {
                             ].join('\n');
                         },
                         integrationQueueStatus: async () => {
-                            const status = await executionService.integrationQueueStatus(workspace);
+                            const status = await executionService.integrationQueueStatus(workspace, {
+                                ownerSessionId: String(invocation.agent.session.id),
+                            });
                             if (!status.ok)
                                 return `integration queue unavailable: ${status.reason}`;
                             if (status.batches.length === 0)

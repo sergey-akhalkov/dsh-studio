@@ -180,6 +180,8 @@ export interface SchedulerEnvironment {
   readonly observations?: readonly RuntimeAssignmentObservation[]
   readonly leadRoots?: Readonly<Record<string, string>>
   readonly dependencyWorld?: DependencyWorld
+  /** Host-observed checkouts are authoritative; persisted lane bases are not observations. */
+  readonly dependencyCheckoutsAuthoritative?: boolean
 }
 
 export interface RepositoryCapacity {
@@ -527,7 +529,9 @@ function changeDependencyBlocker(
       const observed =
         specific ??
         generic ??
-        (lane.baseRevision !== undefined && lane.baseRevision !== ''
+        (environment.dependencyCheckoutsAuthoritative !== true &&
+        lane.baseRevision !== undefined &&
+        lane.baseRevision !== ''
           ? lane.baseRevision
           : undefined)
       const checkouts = { ...(baseWorld.checkouts ?? {}) }
@@ -2428,22 +2432,31 @@ export function replaceChangeLeadOwner(input: {
   const owner = nextState.executions[nextAssignment.rootExecutionId]
   const treeId = owner?.rootSessionId ?? nextAssignment.rootSessionId
   const tree = capacity.trees[treeId]
-  if (
-    input.requireRuntimeObservation === true &&
-    (input.environment?.runtime === undefined ||
-      !input.environment.runtime.some((snapshot) => snapshot.treeId === treeId))
-  ) {
+  if (input.requireRuntimeObservation === true) {
+    const snapshot = input.environment?.runtime?.find((entry) => entry.treeId === treeId)
+    if (
+      snapshot === undefined ||
+      typeof snapshot.limit !== 'number' ||
+      !Number.isFinite(snapshot.limit) ||
+      snapshot.limit < 0
+    ) {
+      return {
+        ok: false,
+        code: 'CAPACITY_WAIT',
+        reason: `managed resumption for change "${input.change}" requires an observable runtime capacity snapshot; no slot was consumed`,
+        existingAssignment: assignment,
+      }
+    }
+  }
+  if (tree === undefined) {
     return {
       ok: false,
       code: 'CAPACITY_WAIT',
-      reason: `managed resumption for change "${input.change}" requires an observable runtime capacity snapshot; no slot was consumed`,
+      reason: `managed resumption for change "${input.change}" has no observable runtime capacity tree; no slot was consumed`,
       existingAssignment: assignment,
     }
   }
-  if (
-    tree !== undefined &&
-    tree.occupied + tree.assessmentReserved + tree.reviewReserved > tree.limit
-  ) {
+  if (tree.occupied + tree.assessmentReserved + tree.reviewReserved > tree.limit) {
     return {
       ok: false,
       code: 'CAPACITY_WAIT',
@@ -2453,7 +2466,15 @@ export function replaceChangeLeadOwner(input: {
   }
   if (writing) {
     const repository = capacity.repositories[nextAssignment.repositoryId]
-    if (repository !== undefined && repository.occupied > repository.limit) {
+    if (repository === undefined) {
+      return {
+        ok: false,
+        code: 'CAPACITY_WAIT',
+        reason: `managed resumption for change "${input.change}" has no observable repository capacity; no writing permit was granted`,
+        existingAssignment: assignment,
+      }
+    }
+    if (repository.occupied > repository.limit) {
       return {
         ok: false,
         code: 'CAPACITY_WAIT',
