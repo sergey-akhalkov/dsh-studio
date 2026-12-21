@@ -601,7 +601,7 @@ function applyPatchPaths(input) {
     const paths = [];
     const seen = new Set();
     for (const line of input.split(/\r?\n/u)) {
-        const match = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/u.exec(line);
+        const match = /^\s*\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/u.exec(line);
         if (match === null)
             continue;
         const path = match[1]?.trim() ?? '';

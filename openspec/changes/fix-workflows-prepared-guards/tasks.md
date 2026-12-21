@@ -34,7 +34,7 @@ Commit the reviewed planning artifacts before dispatch. Lanes 1 and 2 can procee
 - [x] 5.2 Add a 30 s background turn-close preparation deadline with cooperative expiry, watchdog cleanup of `preparingTurnCloses`, pending cache and waiters, and ownership-safe finalization so an expired attempt cannot publish or clear a replacement.
 - [x] 5.3 Add deterministic admission-lock regression coverage for a timed-out local waiter releasing the queue to the next contender while preserving cancellation, successor-safety and dead-owner tests.
 - [x] 5.4 Update `docs/workflows.md` for the turn-close watchdog, preparation-outside-admission boundary and tool-result continuity; rebuild and regenerate tracked output.
-- [x] 5.5 Precompute the shared workspace worktree digest once outside admission for active-event condition contexts and reuse it across changes; verify acceptance, condition, turn-close budget, handler-cutover and admission-lock suites.
+- [x] 5.5 Precompute the shared workspace worktree digest once outside admission, release admission around active-event condition and whole-scope settlement evaluation, and reacquire a fresh verified hold before trigger starts; verify acceptance, condition, turn-close budget, handler-cutover and admission-lock suites.
 
 ## Workflow follow-up
 

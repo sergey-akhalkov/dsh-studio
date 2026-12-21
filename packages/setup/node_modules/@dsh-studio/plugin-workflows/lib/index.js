@@ -5046,6 +5046,46 @@ export function apply(ctx, config = {}, observers) {
                 generations: new Map(),
                 stable: storedAuth === undefined,
             });
+            let admissionHeld = true;
+            const releaseForPreparation = async () => {
+                if (!admissionHeld)
+                    return;
+                admissionHeld = false;
+                await releaseAdmission();
+            };
+            const reacquireForCommit = async () => {
+                for (let attempt = 0; attempt < 64; attempt += 1) {
+                    releaseAdmission = await acquireAdmission(workspace, {
+                        session: input.session,
+                        ...(input.turn === undefined ? {} : { turn: input.turn }),
+                    });
+                    if (stopped()) {
+                        await releaseAdmission();
+                        return false;
+                    }
+                    if (storedAuth === undefined) {
+                        admissionHeld = true;
+                        stableKnownCache = preparedKnown;
+                        return true;
+                    }
+                    const expected = preparedKnown?.revision;
+                    const fresh = preparedKnown?.stable === true &&
+                        expected !== undefined &&
+                        (await readRunStoreProof(workspace, stopped)
+                            .then((proof) => proof.complete && proof.revision === expected)
+                            .catch(() => false));
+                    if (fresh) {
+                        admissionHeld = true;
+                        stableKnownCache = preparedKnown;
+                        return true;
+                    }
+                    await releaseAdmission();
+                    if (stopped())
+                        return false;
+                    preparedKnown = await prepareKnown();
+                }
+                return false;
+            };
             let startedThisEvent = 0;
             const records = evaluateEvent(installedTriggers(), event, sessionSeen, true, input.at);
             const metrics = input.turn === undefined ? undefined : turnMetrics.get(input.session);
@@ -5176,6 +5216,10 @@ export function apply(ctx, config = {}, observers) {
             const conditionalOnlyDefinitions = workspaceDefinitions.filter((definition) => definition.trigger.condition !== undefined);
             for (const definitionEvent of definitionEventsOf(input, event, workspace)) {
                 for (const [changeIndex, currentChange] of evaluationChanges.entries()) {
+                    // Condition and settlement preparation may run Git and hash review
+                    // trees; release workspace admission for it, then re-establish the
+                    // fresh hold before the trigger decision starts or settles a run.
+                    await releaseForPreparation();
                     const conditionDecision = await conditionsFor(definitionEvent, currentChange);
                     const candidates = changeIndex === 0 ? workspaceDefinitions : conditionalOnlyDefinitions;
                     // A settled whole-scope unit starts no reviewer. Gather the settlement
@@ -5237,6 +5281,8 @@ export function apply(ctx, config = {}, observers) {
                             }
                         }
                     }
+                    if (!(await reacquireForCommit()))
+                        return;
                     const rows = await evaluateDefinitions(suppressed.size === 0
                         ? candidates
                         : candidates.filter((definition) => !suppressed.has(definition.id)), definitionEvent, {

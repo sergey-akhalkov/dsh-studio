@@ -854,7 +854,7 @@ function applyPatchPaths(input: unknown): Pick<FileWriteIntent, 'paths' | 'inval
   const paths: string[] = []
   const seen = new Set<string>()
   for (const line of input.split(/\r?\n/u)) {
-    const match = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/u.exec(line)
+    const match = /^\s*\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/u.exec(line)
     if (match === null) continue
     const path = match[1]?.trim() ?? ''
     if (path === '') return { paths: [], invalid: 'the apply_patch target is empty' }
