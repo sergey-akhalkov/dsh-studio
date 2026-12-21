@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -263,6 +264,8 @@ export async function completePendingPublicationPath(workspace, path, identity) 
             }
             if (!publication.paths.some((entry) => entry.path === path))
                 return [publication];
+            if (stagedApprovalOwnedByPublication(workspace, publication))
+                return [publication];
             changed = true;
             const paths = publication.paths.filter((entry) => entry.path !== path);
             return paths.length === 0 ? [] : [{ ...publication, paths }];
@@ -272,10 +275,67 @@ export async function completePendingPublicationPath(workspace, path, identity) 
     });
 }
 /**
+ * Whether the Git index still stages a PASS approval written by this
+ * unfinished publication, including after the working file was restored from
+ * the index or the change was moved into the archive. Unreadable Git evidence
+ * fails closed so rollback cannot release staged evidence.
+ */
+function stagedApprovalOwnedByPublication(workspace, publication) {
+    const probe = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], {
+        cwd: workspace,
+        encoding: 'utf8',
+    });
+    if (probe.error !== undefined || probe.status !== 0 || probe.stdout.trim() !== 'true') {
+        return false;
+    }
+    const listed = spawnSync('git', ['ls-files', '--stage', '-z', '--', 'openspec/changes'], {
+        cwd: workspace,
+        encoding: 'utf8',
+        maxBuffer: 16 * 1024 * 1024,
+    });
+    if (listed.error !== undefined || listed.status !== 0)
+        return true;
+    const priors = new Set(publication.paths.flatMap((entry) => (entry.prior === undefined ? [] : [entry.prior])));
+    for (const record of listed.stdout.split('\0')) {
+        if (record === '')
+            continue;
+        const tab = record.indexOf('\t');
+        if (tab < 0)
+            continue;
+        const path = record.slice(tab + 1).replaceAll('\\', '/');
+        if (portableApprovalChangeOf(path) !== publication.change)
+            continue;
+        const sha = record.slice(0, tab).split(' ')[1];
+        if (sha === undefined || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u.test(sha))
+            return true;
+        const blob = spawnSync('git', ['cat-file', 'blob', sha], {
+            cwd: workspace,
+            encoding: 'utf8',
+            maxBuffer: 4 * 1024 * 1024,
+        });
+        if (blob.error !== undefined || blob.status !== 0)
+            return true;
+        if (priors.has(blob.stdout))
+            continue;
+        if (publication.approvalTime === undefined)
+            return true;
+        try {
+            const parsed = JSON.parse(blob.stdout);
+            if (parsed.verdict === 'PASS' && parsed.time === publication.approvalTime)
+                return true;
+        }
+        catch {
+            // Not a portable approval from this publication.
+        }
+    }
+    return false;
+}
+/**
  * Roll back one unfinished publication's approvals: restore prior bytes for
  * replaced approvals still owned by the attempt, remove created approvals still
  * owned by it, and leave newer successor approvals untouched. Returns false
- * when a destination is unreadable or ownership cannot be proven (fail closed).
+ * when a destination is unreadable, ownership cannot be proven (fail closed),
+ * or the Git index still stages an approval from this unfinished publication.
  */
 export async function rollbackPendingPublication(workspace, publication) {
     const settleTarget = async (entry, target, current) => {
@@ -418,6 +478,8 @@ export async function rollbackPendingPublication(workspace, publication) {
         if (!(await settleTarget(entry, target, current)))
             complete = false;
     }
+    if (stagedApprovalOwnedByPublication(workspace, publication))
+        complete = false;
     return complete;
 }
 /** Read the prior portable approval bytes for rollback, failing closed on unreadable files. */

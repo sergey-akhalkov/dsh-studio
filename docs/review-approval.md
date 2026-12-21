@@ -190,13 +190,16 @@ index-only edit that has no worktree file is reported as unreadable and the comm
 the authority. `--change <name>` also reads the durable pending exceptional-publication rollback
 journal `.dsh/workflows/pending-publications.json` and reports portable approvals covered by an
 unfinished publication as withheld/missing until the new local verdict commits or rollback
-completes; a missing journal means no pending publication, while an unreadable or malformed journal
-fails closed. `--staged` maps an archived or active approval path to its change, refuses a staged
+completes. Rollback remains unfinished and the journal entry is retained while the Git index still
+contains the interrupted publication's approval, even after the working file is removed, restored,
+or restored from the index; recovery and audit never modify the index. A missing journal means no
+pending publication, while an unreadable or malformed journal fails closed. `--staged` maps an archived or active approval path to its change, refuses a staged
 approval covered by pending rollback before it can be committed or carried to another worktree, and
 requires every added or modified approval in the index to match the currently accepted on-disk
 bytes; a missing or mismatched on-disk approval (including a stale staged blob left after rollback)
-is refused without changing the index. Archived-change audits and portable record formats stay
-unchanged.
+is refused without changing the index. Matching staged and on-disk bytes do not override a
+pending rollback, including after restoring the working file from the index. Archived-change audits
+and portable record formats stay unchanged.
 
 ## The marker and the opt-in boundary
 
@@ -269,7 +272,8 @@ An owner-authorized exceptional unchanged review round refuses before its first 
 write unless this pre-commit staged-approval guard is selected and verifiable (`core.hooksPath`
 points at the tracked hooks and the hook runs the staged audit); a fresh clone without the hook gets
 the `pnpm hooks:install` remedy instead of risking an unchecked commit. A manual archive completes
-pending exceptional-publication rollback for the change before moving its directory. Because an
+pending exceptional-publication rollback for the change before moving its directory, and refuses the
+move while the Git index still contains an approval from the interrupted publication. Because an
 older bundle cannot read the new pending-rollback data, a downgrade must first complete recovery
 under the current version and verify that no pending rollback remains before the older version
 reads portable approvals.

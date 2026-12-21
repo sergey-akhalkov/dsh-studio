@@ -55,7 +55,7 @@ import { definitionsRegistry } from './registry.js';
 import { cancelRun, INTERRUPTED_REASON, pendingStep, recoverRuns, resumableStep, resumeRun, } from './resume.js';
 import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf, retiredRootOfChild, } from './retired-roots.js';
 import { HostReviewPreparation, invalidateHostReviewPreparation, registerHostPreparationInvalidator, } from './review/host-preparation.js';
-import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, currentReviewUnitDigests, DEFAULT_REVIEW_QUEUE, DEFAULT_REVIEW_TIMEOUT_MS, InputMutationError, isTerminalReviewError, isTerminalReviewRecord, localReviewRecordPath, ProviderStartError, passContractOf, policyRefusalFor, policyRefusalGuidance, preparedReviewDigest, provisionalReviewSteps, REVIEW_QUEUE_LIMITS, REVIEW_TIMEOUT_LIMITS, readSettledReviewRound, recordReviewFailure, resolveReviewer, resolveReviewers, resolveReviewQueue, resolveReviewTimeoutSource, reviewDigest, reviewDisposition, reviewPhase, reviewUnitDigests, reviewUnitKey, sectionReviewDigest, settleDuplicateReviewAttempt, settleStoredReviewRound, TASK_ID_PATTERN, } from './review.js';
+import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, currentReviewUnitDigests, DEFAULT_REVIEW_QUEUE, DEFAULT_REVIEW_TIMEOUT_MS, InputMutationError, isTerminalReviewRecord, localReviewRecordPath, ProviderStartError, passContractOf, policyRefusalFor, policyRefusalGuidance, preparedReviewDigest, provisionalReviewSteps, REVIEW_QUEUE_LIMITS, REVIEW_TIMEOUT_LIMITS, readSettledReviewRound, recordReviewFailure, resolveReviewer, resolveReviewers, resolveReviewQueue, resolveReviewTimeoutSource, reviewDigest, reviewDisposition, reviewPhase, reviewUnitDigests, reviewUnitKey, sectionReviewDigest, settleDuplicateReviewAttempt, settleStoredReviewRound, TASK_ID_PATTERN, } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js';
 import { createPolicyRecoveryStore, isCyberPolicyRecord, policyRecoveryBindingKey, policyReviewerFingerprint, } from './review-policy.js';
@@ -9574,7 +9574,7 @@ export function apply(ctx, config = {}, observers) {
             if (recorded !== undefined &&
                 (recorded.verdict === 'PASS' ||
                     recorded.verdict === 'FINDINGS' ||
-                    (recorded.verdict === 'ERROR' && isTerminalReviewError(recorded.failureClass)))) {
+                    (recorded.verdict === 'ERROR' && isTerminalReviewRecord(recorded)))) {
                 ownerOverrideRuns.delete(result.run.id);
             }
             retainTerminalReview(targetWorkspace, result, stepId);

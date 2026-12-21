@@ -78,7 +78,8 @@ export declare function completePendingPublicationPath(workspace: string, path: 
  * Roll back one unfinished publication's approvals: restore prior bytes for
  * replaced approvals still owned by the attempt, remove created approvals still
  * owned by it, and leave newer successor approvals untouched. Returns false
- * when a destination is unreadable or ownership cannot be proven (fail closed).
+ * when a destination is unreadable, ownership cannot be proven (fail closed),
+ * or the Git index still stages an approval from this unfinished publication.
  */
 export declare function rollbackPendingPublication(workspace: string, publication: PendingPublication): Promise<boolean>;
 /** Read the prior portable approval bytes for rollback, failing closed on unreadable files. */

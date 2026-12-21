@@ -2378,7 +2378,7 @@ export interface SettledReviewRound {
  */
 const TERMINAL_ERROR_CLASS = 'invalid-output'
 
-/** Whether an ERROR record carries the terminal failure class. */
+/** Whether an ERROR record carries the invalid-output failure class alone; use isTerminalReviewRecord for a full persisted record. */
 export function isTerminalReviewError(failureClass: unknown): boolean {
   return failureClass === TERMINAL_ERROR_CLASS
 }
@@ -2690,7 +2690,11 @@ export function reviewDisposition(input: {
   readonly settled?:
     | {
         readonly verdict: ReviewVerdict
-        readonly record: { readonly failureClass?: unknown }
+        readonly record: {
+          readonly verdict?: unknown
+          readonly failureClass?: unknown
+          readonly error?: unknown
+        }
       }
     | undefined
   readonly approved?: boolean
@@ -2702,7 +2706,7 @@ export function reviewDisposition(input: {
   if (settled.verdict === 'PASS') return input.approved === false ? 'due' : 'approved'
   if (settled.verdict === 'FINDINGS') return 'needs_repair'
   if (settled.verdict === 'ERROR') {
-    return isTerminalReviewError(settled.record.failureClass) ? 'review_error' : 'due'
+    return isTerminalReviewRecord({ ...settled.record, verdict: 'ERROR' }) ? 'review_error' : 'due'
   }
   return 'due'
 }

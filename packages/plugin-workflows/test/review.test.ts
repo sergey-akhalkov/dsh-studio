@@ -6485,6 +6485,24 @@ describe('shared review disposition', () => {
     expect(reviewDisposition({ settled: settled('FINDINGS') })).toBe('needs_repair')
     expect(reviewDisposition({ settled: settled('ERROR', 'invalid-output') })).toBe('review_error')
     expect(reviewDisposition({ settled: settled('ERROR', 'timeout') })).toBe('due')
+    const policyRefusal = {
+      verdict: 'ERROR' as const,
+      record: {
+        verdict: 'ERROR',
+        failureClass: 'permission',
+        error: cyberPolicyError('Subagent failure (code: CYBER_POLICY; HTTP status: 403)'),
+      } as ReviewRecord,
+    }
+    expect(reviewDisposition({ settled: policyRefusal })).toBe('review_error')
+    expect(reviewDisposition({ settled: policyRefusal, live: true })).toBe('live')
+    expect(
+      reviewDisposition({
+        settled: {
+          verdict: 'ERROR',
+          record: { verdict: 'ERROR', failureClass: 'permission', error: 'ordinary denial' },
+        },
+      }),
+    ).toBe('due')
     expect(reviewDisposition({})).toBe('due')
   })
 })

@@ -33,7 +33,7 @@ import {
 import { bindingAcceptsProvider, reviewerBinding } from './parity.js'
 import { localRecordError } from './projection.js'
 import { pendingRollbackBlocks } from './publication-journal.js'
-import { concentratedClassSuffix, isTerminalReviewError } from './review.js'
+import { concentratedClassSuffix, isTerminalReviewRecord } from './review.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import type { ReviewLiveEntry, ReviewSettledEntry } from './review-status.js'
 import { normalizeBlock, parseDelta, parseSpec } from './spec-conformance.js'
@@ -1617,7 +1617,7 @@ export async function authorizeMerge(input: MergeAuthorizationInput): Promise<Me
       const detail = typeof record.error === 'string' ? `: ${record.error.slice(0, 160)}` : ''
       return denial(
         `the current integration review is settled on ERROR${failureClass} at digest ${digest} (record ${recordPath})${detail}${concentratedClassSuffix(findings)}; ${
-          isTerminalReviewError(record.failureClass)
+          isTerminalReviewRecord(record)
             ? 'an unchanged ordinary round is suppressed until the reviewed inputs or conflict coverage change or the owner authorizes an exception'
             : 'fix the start or transport failure and retry'
         }`,

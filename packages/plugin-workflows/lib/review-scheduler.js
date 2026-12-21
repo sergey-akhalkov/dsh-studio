@@ -1491,12 +1491,12 @@ export class ReviewScheduler {
             : undefined;
         if (matched === undefined)
             return undefined;
-        if (isCyberPolicyRecord(matched.record)) {
-            return policyAuthorized || policyChanged ? undefined : matched;
-        }
         const disposition = reviewDisposition({ settled: matched });
         if (disposition === 'due')
             return undefined;
+        if (isCyberPolicyRecord(matched.record)) {
+            return policyAuthorized || policyChanged ? undefined : matched;
+        }
         // A direct owner confirmation authorizes one exceptional unchanged round;
         // the host revalidates it against the exact settled verdict here, under the
         // scheduler's admission synchronization and immediately before activation.
