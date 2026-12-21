@@ -148,11 +148,13 @@ describe('effective defaultOnPending in the working contract', () => {
     const assembled = assemble(prompt, 'enabled').replace(/\s+/gu, ' ')
     expect(prompt.sections).toHaveLength(1)
     expect(assembled).toContain(
-      'Laser focus: pick what capacity allows, finish same set, release if authorized',
+      'Laser focus: pick the minimal set using available capacity, finish same set, release if authorized',
     )
     expect(assembled).toContain(
-      'use all spare capacity on other ready authorized work until set needs it',
+      'use all spare capacity on other ready authorized work; return it at the first safe handoff, not while it is busy with an active review',
     )
+    expect(assembled).not.toContain('pick what capacity allows')
+    expect(assembled).not.toContain('until set needs it')
   })
 
   it('carries the no-heuristics and code-change worktree rules into the prompt', () => {
