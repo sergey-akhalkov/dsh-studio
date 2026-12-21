@@ -9485,6 +9485,7 @@ export function apply(
    * shared by every host process of the workspace; a stopped turn leaves the
    * wait without acquiring it. The returned release is idempotent.
    */
+  const localAdmissionHolds = new Map<string, number>()
   const acquireAdmission = async (
     workspace: string,
     stop?: { readonly session: string; readonly turn?: number; readonly signal?: AbortSignal },
@@ -9510,11 +9511,19 @@ export function apply(
       await releaseLock()
       return noop
     }
+    const holdKey = workspaceStoreKey(workspace)
+    localAdmissionHolds.set(holdKey, (localAdmissionHolds.get(holdKey) ?? 0) + 1)
     let released = false
     return async (): Promise<void> => {
       if (released) return
       released = true
-      await releaseLock()
+      try {
+        await releaseLock()
+      } finally {
+        const left = (localAdmissionHolds.get(holdKey) ?? 0) - 1
+        if (left <= 0) localAdmissionHolds.delete(holdKey)
+        else localAdmissionHolds.set(holdKey, left)
+      }
     }
   }
   /** Dedupe keys whose triggering call has not finished starting its run yet. */
@@ -20621,7 +20630,11 @@ export function apply(
       firstTimer = setTimeout(() => {
         firstTimer = undefined
         if (settled) return
-        if (existsSync(fileLockPath(workspace, 'admission'))) {
+        const key = workspaceStoreKey(workspace)
+        if (
+          (localAdmissionHolds.get(key) ?? 0) === 0 &&
+          existsSync(fileLockPath(workspace, 'admission'))
+        ) {
           wake()
           return
         }

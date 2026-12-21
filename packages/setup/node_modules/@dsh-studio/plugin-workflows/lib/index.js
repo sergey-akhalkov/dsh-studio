@@ -7667,6 +7667,7 @@ export function apply(ctx, config = {}, observers) {
      * shared by every host process of the workspace; a stopped turn leaves the
      * wait without acquiring it. The returned release is idempotent.
      */
+    const localAdmissionHolds = new Map();
     const acquireAdmission = async (workspace, stop) => {
         const stopped = () => stop !== undefined &&
             (turnCancelled(stop.session, stop.turn) || stop.signal?.aborted === true);
@@ -7691,12 +7692,23 @@ export function apply(ctx, config = {}, observers) {
             await releaseLock();
             return noop;
         }
+        const holdKey = workspaceStoreKey(workspace);
+        localAdmissionHolds.set(holdKey, (localAdmissionHolds.get(holdKey) ?? 0) + 1);
         let released = false;
         return async () => {
             if (released)
                 return;
             released = true;
-            await releaseLock();
+            try {
+                await releaseLock();
+            }
+            finally {
+                const left = (localAdmissionHolds.get(holdKey) ?? 0) - 1;
+                if (left <= 0)
+                    localAdmissionHolds.delete(holdKey);
+                else
+                    localAdmissionHolds.set(holdKey, left);
+            }
         };
     };
     /** Dedupe keys whose triggering call has not finished starting its run yet. */
@@ -16905,7 +16917,9 @@ export function apply(ctx, config = {}, observers) {
             firstTimer = undefined;
             if (settled)
                 return;
-            if (existsSync(fileLockPath(workspace, 'admission'))) {
+            const key = workspaceStoreKey(workspace);
+            if ((localAdmissionHolds.get(key) ?? 0) === 0 &&
+                existsSync(fileLockPath(workspace, 'admission'))) {
                 wake();
                 return;
             }
