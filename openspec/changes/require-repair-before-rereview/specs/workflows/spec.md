@@ -412,16 +412,29 @@ names the run; it MUST NOT settle any other pending step.
 
 ### Requirement: Lane review unit
 
-A checked task without a current `PASS` SHALL belong to exactly one review unit: the checked tasks of
-its `tasks.md` level-2 section when that section resolves, or a per-task unit when it does not. A
+A checked task without a current `PASS` SHALL belong to exactly one default review unit: the checked
+tasks of its `tasks.md` level-2 section when that section resolves, or a per-task unit when it does
+not. While a multi-task section has no current section settlement, an explicit task selection for a
+checked task in that section is an independent task-scoped unit covering only the named task; a
+section selection still resolves to the section unit covering every checked task of the section. A
 section unit SHALL cover every checked task of the section, including tasks that already have a
 `PASS`. `FINDINGS` and `ERROR` records MUST NOT satisfy a unit; only a current `PASS` does. An
 unreadable plan keeps the per-task unit.
 
 #### Scenario: One missing task is one lane unit
 
-- **WHEN** a checked task has no current `PASS` and its level-2 section resolves
+- **WHEN** a section has one checked task without a current `PASS` and its level-2 section resolves
 - **THEN** the section is one review unit covering every checked task of the section, and its start uses the section selector
+
+#### Scenario: Section selection still covers every checked task
+
+- **WHEN** a resolvable multi-task section has no current section settlement and a start selects that section
+- **THEN** the start resolves to the section's one lane unit covering every checked task of the section, including tasks that already have a `PASS`, and the explicit task-selection exception does not narrow it
+
+#### Scenario: Explicit task selection covers only its task until section settlement
+
+- **WHEN** a resolvable multi-task section has no current section settlement and a start explicitly names one checked task
+- **THEN** the start resolves to an independent task-scoped unit covering only the named task, while a later section selection still covers every checked task; after a current section settlement exists, any task selector in that section resolves to and consults the section unit
 
 #### Scenario: Task outside a section is per-task
 

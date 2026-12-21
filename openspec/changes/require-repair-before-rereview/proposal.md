@@ -33,5 +33,5 @@ None.
 - `@dsh-studio/plugin-workflows`: approval publication rollback and managed-merge refusal diagnostics share the same review disposition rules.
 - `@dsh-studio/plugin-openspec` and archive authorization: manual archive completes pending publication rollback before moving a change; release rollback completes recovery before an older version reads approvals.
 - `docs/workflows.md` and any normative review-gate documentation describing fresh-round remedies or turn-close handling.
-- No new dependency, persistent state store, approval record type, or review verdict is introduced.
+- No new dependency, portable approval format, approval record type, or review verdict is introduced. The change adds one local durable exclusive-publication rollback journal (`.dsh/workflows/pending-publications.json`): it is written before an owner-authorized exceptional round's first portable approval write, persists until that round's local verdict record commits or recovery completes rollback, and must have no pending rollback left (journal absent or empty) after recovery under the new version before downgrading because older bundles cannot read it.
 - `add-change-lead-orchestration` and Change Lead ownership remain outside this change.
