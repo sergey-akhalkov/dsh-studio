@@ -3,7 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { localRecordError } from '../src/host/projection.ts'
-import { FINDING_CLASSES, normalizeFindingClass, parseReviewVerdict } from '../src/host/review.ts'
+import {
+  FINDING_CLASSES,
+  normalizeFindingClass,
+  parseReviewVerdict,
+  type FindingClass,
+} from '../src/host/review.ts'
 import {
   conformanceRowsError,
   deriveExpectedConformance,
@@ -508,7 +513,7 @@ describe('integration conformance verdict validation', () => {
   })
 
   it('keeps an open prior conformance P1 blocking while an ordinary open P1 permits PASS', () => {
-    const priorFinding = (findingClass: string) => ({
+    const priorFinding = (findingClass: FindingClass) => ({
       id: 'f1',
       severity: 'P1',
       class: findingClass,
@@ -517,7 +522,7 @@ describe('integration conformance verdict validation', () => {
       fix: 'repair it',
       previousId: 'f1',
     })
-    const passWithOpen = (findingClass: string) =>
+    const passWithOpen = (findingClass: FindingClass) =>
       parseReviewVerdict(
         fenced({
           digest: DIGEST,
