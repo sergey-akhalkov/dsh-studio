@@ -545,7 +545,9 @@ async function evaluatePresence(
       target: null,
       latest: null,
       latestPrerelease: false,
-      detail: `Installed at ${result.path ?? spec.command}.`,
+      // Local diagnostics stay in `presence`; the shared public detail never
+      // carries a private executable path into reports or pull requests.
+      detail: `Found ${spec.command} at a declared location.`,
       releaseAvailable: true,
       releaseUrl: sourceLink(row) ?? null,
       presence: result,

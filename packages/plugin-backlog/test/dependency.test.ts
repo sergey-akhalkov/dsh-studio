@@ -2516,10 +2516,13 @@ describe('dependency re-check state', () => {
   it('carries machine and owner actions across a re-check and clears them on pin drift', async () => {
     const root = await tempRoot()
     await writeCheckout(root, {
-      fixtures: { 'install.ps1': "$ToolVersion = '1.1.0'\n$ApiVersion = '1.1.0'\n" },
+      fixtures: {
+        'install.ps1': "$ToolVersion = '1.1.0'\n$ApiVersion = '1.1.0'\n",
+        [ROOT_MANIFEST]: ROOT_MANIFEST_TEXT,
+      },
       rows: [
         { id: 'hindsight-embed', shape: 'release', pinned: '1.1.0' },
-        { id: 'playwright', shape: 'presence', pinned: null },
+        { id: 'pnpm', shape: 'release', pinned: '11.28.5' },
       ],
     })
     const rows: CheckedRow[] = [
@@ -2533,11 +2536,11 @@ describe('dependency re-check state', () => {
         releaseAvailable: true,
       },
       {
-        id: 'playwright',
+        id: 'pnpm',
         state: 'update',
-        current: '0.1.0',
-        target: '0.2.0',
-        latest: '0.2.0',
+        current: '11.28.5',
+        target: '11.28.6',
+        latest: '11.28.6',
         detail: 'Update.',
         releaseAvailable: true,
       },
@@ -2551,17 +2554,16 @@ describe('dependency re-check state', () => {
         runId: 'run-1',
         assessments: [
           assessment('hindsight-embed', '1.1.0', '1.2.0'),
-          assessment('playwright', '0.1.0', '0.2.0'),
+          assessment('pnpm', '11.28.5', '11.28.6'),
         ],
       }),
     ).toMatchObject({
       ok: true,
-      applied: [{ row: 'hindsight-embed' }, { row: 'playwright' }],
+      applied: [{ row: 'hindsight-embed' }, { row: 'pnpm' }],
     })
     const prepared = await reportOf(root)
     expect(prepared.machineActions).toMatchObject([
-      { row: 'playwright', exitCode: 0 },
-      { row: 'playwright', exitCode: 0 },
+      { row: 'pnpm', command: 'npm install --global pnpm@11.28.6', exitCode: 0 },
     ])
     expect(prepared.ownerActions).toMatchObject([{ row: 'hindsight-embed' }])
     expect(prepared.gates.length).toBeGreaterThan(0)
@@ -2570,7 +2572,7 @@ describe('dependency re-check state', () => {
     const carried = await reportOf(root)
     expect(carried.procedures.map((procedure) => procedure.row).sort()).toEqual([
       'hindsight-embed',
-      'playwright',
+      'pnpm',
     ])
     expect(carried.assessments).toHaveLength(2)
     expect(carried.gates).toEqual(prepared.gates)
@@ -2583,8 +2585,8 @@ describe('dependency re-check state', () => {
     await writeFile(join(root, 'install.ps1'), install.replace('1.2.0', '9.9.9'), 'utf8')
     expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
     const drifted = await reportOf(root)
-    expect(drifted.procedures.map((procedure) => procedure.row)).toEqual(['playwright'])
-    expect(drifted.assessments.map((record) => record.row)).toEqual(['playwright'])
+    expect(drifted.procedures.map((procedure) => procedure.row)).toEqual(['pnpm'])
+    expect(drifted.assessments.map((record) => record.row)).toEqual(['pnpm'])
     expect(drifted.gates).toEqual([])
     expect(drifted.machineActions).toEqual([])
     expect(drifted.ownerActions).toEqual([])
@@ -4203,7 +4205,7 @@ describe('dependency code P1 regressions', () => {
     expect(add).toContain(generated)
   })
 
-  it('completes a machine-only batch after the command and individual verification succeed', async () => {
+  it('keeps Playwright latest out of machine execution and records it as an owner action', async () => {
     const root = await tempRoot()
     await writeCheckout(root, {
       fixtures: {},
@@ -4223,22 +4225,31 @@ describe('dependency code P1 regressions', () => {
       ],
     })
     const tool = buildDependencyTool(harnessed.seams)
-    await call(tool, { action: 'check', runId: 'run-1' })
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({
+      ok: true,
+      selected: [],
+    })
+    const report = await reportOf(root)
+    expect(report.rows.find((row) => row.id === 'playwright')).toMatchObject({
+      state: 'decision',
+      target: null,
+    })
+    expect(report.ownerActions).toMatchObject([{ row: 'playwright' }])
     expect(
       await call(tool, {
         action: 'prepare',
         runId: 'run-1',
-        assessments: [assessment('playwright', 'not-installed', 'latest')],
+        assessments: [],
       }),
-    ).toMatchObject({ ok: true, applied: [{ row: 'playwright' }] })
+    ).toMatchObject({ ok: true, applied: [] })
     expect(await call(tool, { action: 'open', runId: 'run-1' })).toMatchObject({
       ok: true,
-      ready: true,
+      ready: false,
       pullRequest: null,
     })
     expect(
-      harnessed.calls.some((line) => line.includes('playwright') && line.includes('--version')),
-    ).toBe(true)
+      harnessed.calls.some((line) => line.includes('playwright') || line.includes('pip')),
+    ).toBe(false)
   })
 })
 
@@ -4915,7 +4926,7 @@ describe('dependency R2 P0 regressions', () => {
       current: string
       target: string
     }>
-    expect(selected.map((row) => row.id)).toEqual(['dsh-engine', 'node', 'playwright'])
+    expect(selected.map((row) => row.id)).toEqual(['dsh-engine', 'node'])
     expect(selected.find((row) => row.id === 'dsh-engine')).toMatchObject({
       current: '0.2.2-rc.2',
       target: '0.2.3',
@@ -4955,12 +4966,10 @@ describe('dependency R2 P0 regressions', () => {
     expect(inventory).toContain('range: ">=24.19.0 <25"')
     expect(report.machineActions ?? []).toEqual([])
     const after = await reportOf(root)
-    expect(after.machineActions).toMatchObject([
-      { row: 'playwright', exitCode: 0 },
-      { row: 'playwright', exitCode: 0 },
-    ])
+    expect(after.machineActions).toEqual([])
     expect(after.ownerActions).toMatchObject([
       { row: 'rtk' },
+      { row: 'playwright' },
       { row: 'dsh-engine' },
       { row: 'node' },
     ])
@@ -4972,6 +4981,7 @@ describe('dependency R3 repair regressions', () => {
     readonly responses: Record<string, unknown>
     readonly files?: readonly string[]
     readonly runtimes?: { readonly dsh?: string; readonly node: string }
+    readonly env?: Readonly<Record<string, string | undefined>>
   }): DependencySeams['check'] {
     const network = fakeFetch(options.responses)
     return (input) =>
@@ -4987,6 +4997,7 @@ describe('dependency R3 repair regressions', () => {
         runtimes: options.runtimes ?? { dsh: '0.2.2-rc.2', node: '24.18.0' },
         presence: presenceEnvironment({
           ...(options.files === undefined ? {} : { files: options.files }),
+          ...(options.env === undefined ? {} : { env: options.env }),
         }),
         now: () => new Date(NOW),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -5243,7 +5254,7 @@ describe('dependency R3 repair regressions', () => {
     expect(create?.[create.indexOf('--body') + 1]).toContain('rtk')
   })
 
-  it('starts a fresh batch for the next run after a consumed machine-only batch on the same SHA', async () => {
+  it('starts a fresh batch after a completed owner-action-only check on the same SHA', async () => {
     const root = await tempRoot()
     await writeCheckout(root, {
       fixtures: {},
@@ -5282,15 +5293,15 @@ describe('dependency R3 repair regressions', () => {
     const tool = buildDependencyTool(harnessed.seams)
     expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({
       ok: true,
-      selected: [{ id: 'playwright', current: 'not-installed', target: 'latest' }],
+      selected: [],
     })
     expect(
       await call(tool, {
         action: 'prepare',
         runId: 'run-1',
-        assessments: [assessment('playwright', 'not-installed', 'latest')],
+        assessments: [],
       }),
-    ).toMatchObject({ ok: true, applied: [{ row: 'playwright' }] })
+    ).toMatchObject({ ok: true, applied: [], completed: true })
     expect(await call(tool, { action: 'open', runId: 'run-1' })).toMatchObject({
       ok: true,
       pullRequest: null,
@@ -5558,7 +5569,7 @@ describe('dependency R3 repair regressions', () => {
     expect(String(missingOpen.remedy)).toMatch(/bootstrap/u)
   })
 
-  it('names the inventory owner document for a machine procedure without editable documents', async () => {
+  it('keeps an unconfirmed presence row as an owner action and updates an independent row', async () => {
     const root = await tempRoot()
     const fflate = ROW_CASES[1] as RowCase
     await writeCheckout(root, {
@@ -5573,26 +5584,26 @@ describe('dependency R3 repair regressions', () => {
         updateRow(fflate),
         {
           id: 'playwright',
-          state: 'update',
-          current: 'not-installed',
-          target: 'latest',
+          state: 'not-installed',
+          current: null,
+          target: null,
           latest: null,
-          detail: 'Install.',
+          detail: 'Not installed.',
           releaseAvailable: true,
         },
       ],
       dirty: [HINDSIGHT_MANIFEST, INVENTORY],
     })
     const tool = buildDependencyTool(harnessed.seams)
-    await call(tool, { action: 'check', runId: 'run-1' })
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({
+      ok: true,
+      selected: [{ id: fflate.id }],
+    })
     expect(
       await call(tool, {
         action: 'prepare',
         runId: 'run-1',
-        assessments: [
-          assessment(fflate.id, fflate.current, fflate.target),
-          assessment('playwright', 'not-installed', 'latest'),
-        ],
+        assessments: [assessment(fflate.id, fflate.current, fflate.target)],
       }),
     ).toMatchObject({ ok: true })
     expect(await call(tool, { action: 'open', runId: 'run-1' })).toMatchObject({
@@ -5601,7 +5612,9 @@ describe('dependency R3 repair regressions', () => {
     })
     const create = harnessed.ghCalls.find((args) => args[0] === 'pr' && args[1] === 'create')
     const body = create?.[create.indexOf('--body') + 1] ?? ''
-    expect(body).toContain('`playwright`: not-installed -> latest (`docs/install.md`)')
+    expect(body).toContain('`playwright`: not-installed — Not installed.')
+    expect(body).toContain('`playwright`: owner action')
+    expect(body).not.toContain('playwright -> latest')
   })
 
   it('binds a refreshed dependency head to intact evidence and refuses after pin drift', async () => {
@@ -5629,15 +5642,49 @@ describe('dependency R3 repair regressions', () => {
     expect(await dependencyMergeGate(root, { number: 77, headRefOid: SHA })).toMatchObject({
       ok: false,
     })
+    const beforeBind = await readFile(path, 'utf8')
+    const unauthorized = await confirmDependencyHead(root, {
+      git: harnessed.seams.git,
+      number: 77,
+      branch: 'automation/dependencies/2026-11-28',
+      head: SHA,
+      ownership: { job: 'monitor', runId: 'monitor-run', attempt: 'missing-attempt' },
+      now: () => NOW,
+    })
+    expect(unauthorized).toMatchObject({ ok: false })
+    expect(String((unauthorized as { reason: string }).reason)).toMatch(
+      /without the active monitor lease/u,
+    )
+    expect(await readFile(path, 'utf8')).toBe(beforeBind)
+    const acquired = await acquireLease({
+      root,
+      job: 'monitor',
+      runId: 'monitor-run',
+      ttlMs: 60_000,
+      now: () => NOW,
+    })
+    expect(acquired.acquired).toBe(true)
+    const ownership = {
+      job: 'monitor',
+      runId: 'monitor-run',
+      attempt: acquired.lease.attempt,
+    }
     const confirmed = await confirmDependencyHead(root, {
       git: harnessed.seams.git,
       number: 77,
       branch: 'automation/dependencies/2026-11-28',
       head: SHA,
+      ownership,
+      now: () => NOW,
     })
     expect(confirmed).toEqual({ ok: true })
-    expect((await reportOf(root)).head).toBe(SHA)
+    const bound = await reportOf(root)
+    expect(bound.head).toBe(SHA)
+    expect(bound.owner).toEqual({ job: 'monitor', runId: 'monitor-run' })
+    expect(bound.attempt).toBe(acquired.lease.attempt)
+    expect(bound.gates).toEqual([])
     expect(await dependencyMergeGate(root, { number: 77, headRefOid: SHA })).toEqual({ ok: true })
+    const beforeDrift = await readFile(path, 'utf8')
     const manifest = await readFile(join(root, MCP_MANIFEST), 'utf8')
     await writeFile(join(root, MCP_MANIFEST), manifest.replace(testCase.target, '9.9.9'), 'utf8')
     harnessed.setHead(OTHER_SHA)
@@ -5646,33 +5693,26 @@ describe('dependency R3 repair regressions', () => {
       number: 77,
       branch: 'automation/dependencies/2026-11-28',
       head: OTHER_SHA,
+      ownership,
+      now: () => NOW,
     })
     expect(drifted).toMatchObject({ ok: false })
     expect(String((drifted as { reason: string }).reason)).toMatch(
       /working tree no longer carries/u,
     )
-    expect((await reportOf(root)).head).toBe(SHA)
+    expect(await readFile(path, 'utf8')).toBe(beforeDrift)
   })
 
   it('persists every assessment before the first machine command', async () => {
+    const testCase = ROW_CASES.find((row) => row.id === 'pnpm') as RowCase
     const root = await tempRoot()
     await writeCheckout(root, {
-      fixtures: {},
-      rows: [{ id: 'playwright', shape: 'presence', pinned: null }],
+      fixtures: testCase.fixtures,
+      rows: [{ id: 'pnpm', shape: 'release', pinned: testCase.current }],
     })
     let seen: ReportJson | undefined
     const harnessed = harness(root, {
-      rows: [
-        {
-          id: 'playwright',
-          state: 'update',
-          current: 'not-installed',
-          target: 'latest',
-          latest: null,
-          detail: 'Install.',
-          releaseAvailable: true,
-        },
-      ],
+      rows: [updateRow(testCase)],
       onRun: async () => {
         if (seen !== undefined) return
         seen = JSON.parse(await readFile(dependencyReportFile(root), 'utf8')) as ReportJson
@@ -5684,43 +5724,26 @@ describe('dependency R3 repair regressions', () => {
       await call(tool, {
         action: 'prepare',
         runId: 'run-1',
-        assessments: [assessment('playwright', 'not-installed', 'latest')],
+        assessments: [assessment('pnpm', testCase.current, testCase.target)],
       }),
     ).toMatchObject({ ok: true })
     expect(seen?.assessments).toHaveLength(1)
-    expect(seen?.assessments[0]).toMatchObject({ row: 'playwright', comparison: 'no-overlap' })
+    expect(seen?.assessments[0]).toMatchObject({ row: 'pnpm', comparison: 'no-overlap' })
   })
 
   it('runs no machine command when the last selected row has no assessment', async () => {
+    const fflate = ROW_CASES[1] as RowCase
+    const pnpm = ROW_CASES.find((row) => row.id === 'pnpm') as RowCase
     const root = await tempRoot()
     await writeCheckout(root, {
-      fixtures: {},
+      fixtures: { ...fflate.fixtures, ...pnpm.fixtures },
       rows: [
-        { id: 'playwright', shape: 'presence', pinned: null },
-        { id: 'fflate', shape: 'release', pinned: '0.8.3' },
+        { id: fflate.id, shape: 'release', pinned: fflate.current },
+        { id: pnpm.id, shape: 'release', pinned: pnpm.current },
       ],
     })
     const harnessed = harness(root, {
-      rows: [
-        {
-          id: 'playwright',
-          state: 'update',
-          current: 'not-installed',
-          target: 'latest',
-          latest: null,
-          detail: 'Install.',
-          releaseAvailable: true,
-        },
-        {
-          id: 'fflate',
-          state: 'update',
-          current: '0.8.3',
-          target: '0.8.5',
-          latest: '0.8.5',
-          detail: 'Update.',
-          releaseAvailable: true,
-        },
-      ],
+      rows: [updateRow(fflate), updateRow(pnpm)],
     })
     const tool = buildDependencyTool(harnessed.seams)
     await call(tool, { action: 'check', runId: 'run-1' })
@@ -5728,11 +5751,187 @@ describe('dependency R3 repair regressions', () => {
     const failed = await call(tool, {
       action: 'prepare',
       runId: 'run-1',
-      assessments: [assessment('playwright', 'not-installed', 'latest')],
+      assessments: [assessment(fflate.id, fflate.current, fflate.target)],
     })
     expect(failed).toMatchObject({ ok: false, reason: 'assessment' })
-    expect(String(failed.remedy)).toMatch(/Row "fflate".*has no upstream-replacement assessment/u)
+    expect(String(failed.remedy)).toMatch(/Row "pnpm".*has no upstream-replacement assessment/u)
     expect(harnessed.calls).toHaveLength(0)
     expect(changedFiles(before, await snapshot(root))).toEqual([])
+  })
+
+  it('records missing Playwright as an owner action without running an unpinned install', async () => {
+    const fflate = ROW_CASES[1] as RowCase
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: { [HINDSIGHT_MANIFEST]: hindsightManifest() },
+      rows: [
+        { id: fflate.id, shape: 'release', pinned: fflate.current },
+        { id: 'playwright', shape: 'presence', pinned: null },
+      ],
+    })
+    const harnessed = harness(root, {
+      rows: [],
+      dirty: [HINDSIGHT_MANIFEST, INVENTORY],
+      check: realCheck({
+        responses: { 'https://registry.npmjs.org/fflate': { versions: { [fflate.target]: {} } } },
+      }),
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({
+      ok: true,
+      selected: [{ id: fflate.id, current: fflate.current, target: fflate.target }],
+    })
+    const report = await reportOf(root)
+    expect(report.rows.find((row) => row.id === 'playwright')).toMatchObject({
+      state: 'not-installed',
+      target: null,
+    })
+    expect(report.ownerActions).toMatchObject([{ row: 'playwright' }])
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment(fflate.id, fflate.current, fflate.target)],
+      }),
+    ).toMatchObject({ ok: true, applied: [{ row: fflate.id }] })
+    expect((await reportOf(root)).machineActions ?? []).toEqual([])
+    expect(await call(tool, { action: 'open', runId: 'run-1' })).toMatchObject({
+      ok: true,
+      pullRequest: 77,
+    })
+    const create = harnessed.ghCalls.find((args) => args[0] === 'pr' && args[1] === 'create')
+    const body = create?.[create.indexOf('--body') + 1] ?? ''
+    expect(body).toContain('`playwright`: not-installed')
+    expect(body).toContain('`playwright`: owner action')
+    expect(body).not.toContain('latest')
+    expect(
+      harnessed.calls.some((line) => line.includes('pip') || line.includes('playwright')),
+    ).toBe(false)
+  })
+
+  it('keeps an installed uv path out of the published pull-request body while updating fflate', async () => {
+    const fflate = ROW_CASES[1] as RowCase
+    const userDir = ['C:', 'Users', 'alice', 'AppData', 'Local', 'Programs', 'uv'].join('\\')
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: { [HINDSIGHT_MANIFEST]: hindsightManifest() },
+      rows: [
+        { id: fflate.id, shape: 'release', pinned: fflate.current },
+        { id: 'uv', shape: 'presence', pinned: null },
+      ],
+    })
+    const harnessed = harness(root, {
+      rows: [],
+      dirty: [HINDSIGHT_MANIFEST, INVENTORY],
+      check: realCheck({
+        responses: { 'https://registry.npmjs.org/fflate': { versions: { [fflate.target]: {} } } },
+        files: [`${userDir}\\uv.exe`],
+        env: { PATH: userDir },
+      }),
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({
+      ok: true,
+      selected: [{ id: fflate.id }],
+    })
+    const report = await reportOf(root)
+    expect(report.rows.find((row) => row.id === 'uv')).toMatchObject({ state: 'installed' })
+    expect(report.skipped.find((row) => row.id === 'uv')?.reason).toBe(
+      'Found uv at a declared location.',
+    )
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment(fflate.id, fflate.current, fflate.target)],
+      }),
+    ).toMatchObject({ ok: true })
+    expect(await call(tool, { action: 'open', runId: 'run-1' })).toMatchObject({
+      ok: true,
+      pullRequest: 77,
+    })
+    const create = harnessed.ghCalls.find((args) => args[0] === 'pr' && args[1] === 'create')
+    const body = String(create?.[create.indexOf('--body') + 1] ?? '')
+    expect(body).toContain('`uv`: installed — Found uv at a declared location.')
+    expect(body).not.toContain('alice')
+    expect(body).not.toContain(userDir)
+  })
+
+  it('refuses to publish a body carrying a private local path and echoes no private value', async () => {
+    const fflate = ROW_CASES[1] as RowCase
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: { [HINDSIGHT_MANIFEST]: hindsightManifest() },
+      rows: [{ id: fflate.id, shape: 'release', pinned: fflate.current }],
+    })
+    const harnessed = harness(root, {
+      rows: [updateRow(fflate)],
+      dirty: [HINDSIGHT_MANIFEST, INVENTORY],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    const privatePath = ['C:', 'Users', 'alice', '.local', 'bin', 'uv.exe'].join('\\')
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [
+          assessment(fflate.id, fflate.current, fflate.target, [
+            retained(`screenshot path ${privatePath}`, 'manual capture on 11'),
+          ]),
+        ],
+      }),
+    ).toMatchObject({ ok: true })
+    const refused = await call(tool, { action: 'open', runId: 'run-1' })
+    expect(refused).toMatchObject({ ok: false, reason: 'publication' })
+    expect(String(refused.remedy)).toContain('absolute local path')
+    expect(String(refused.remedy)).not.toContain('alice')
+    expect(harnessed.ghCalls.some((args) => args[0] === 'pr' && args[1] === 'create')).toBe(false)
+    expect(harnessed.gitCalls.some((args) => args[0] === 'commit' || args[0] === 'push')).toBe(
+      false,
+    )
+  })
+
+  it('refuses a dependency head rebind after open released the batch lease and preserves the report', async () => {
+    const testCase = ROW_CASES[2] as RowCase
+    const {
+      root,
+      harness: harnessed,
+      tool,
+    } = await checkoutFor(testCase, {
+      branch: 'automation/dependencies/2026-11-28',
+      dirty: [MCP_MANIFEST, INVENTORY],
+    })
+    await call(tool, { action: 'check', runId: 'run-1' })
+    await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    expect(await call(tool, { action: 'open', runId: 'run-1' })).toMatchObject({
+      ok: true,
+      pullRequest: 77,
+    })
+    expect(await readLease(root, JOB, () => NOW)).toBeUndefined()
+    const path = dependencyReportFile(root)
+    const before = await readFile(path, 'utf8')
+    const report = JSON.parse(before) as ReportJson
+    const refused = await confirmDependencyHead(root, {
+      git: harnessed.seams.git,
+      number: 77,
+      branch: 'automation/dependencies/2026-11-28',
+      head: String(report.head),
+      ownership: {
+        job: JOB,
+        runId: report.owner?.runId ?? '',
+        attempt: String(report.attempt ?? ''),
+      },
+      now: () => NOW,
+    })
+    expect(refused).toMatchObject({ ok: false })
+    expect(String((refused as { reason: string }).reason)).toMatch(
+      /without the active dependency-update lease/u,
+    )
+    expect(await readFile(path, 'utf8')).toBe(before)
   })
 })

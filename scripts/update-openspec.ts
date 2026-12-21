@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -11,12 +12,13 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
+  assertFileBytes,
   assertLicenseText,
   buildLock,
   inspectSkillText,
-  licenseAssetPath,
   OPENSPEC_ASSETS_DIRECTORY,
   OPENSPEC_CORE_WORKFLOWS,
   OPENSPEC_GENERATOR_COMMAND,
@@ -27,8 +29,8 @@ import {
   OPENSPEC_SKILL_NAMES,
   type OpenSpecGenerator,
   type OpenSpecUpstream,
+  parseLock,
   serializeLock,
-  skillAssetPath,
 } from './lib/openspec.ts'
 import { rootDir } from './lib/workspace.ts'
 
@@ -46,8 +48,6 @@ import { rootDir } from './lib/workspace.ts'
  */
 
 const PACKAGE_DIR = join(rootDir, 'packages', 'plugin-openspec')
-const ASSETS_DIR = join(PACKAGE_DIR, OPENSPEC_ASSETS_DIRECTORY)
-const LOCK_FILE = join(PACKAGE_DIR, OPENSPEC_LOCK_FILE)
 const REGISTRY_URL = `https://registry.npmjs.org/${OPENSPEC_PACKAGE.replace('/', '%2f')}`
 const RAW_URL = 'https://raw.githubusercontent.com/Fission-AI/OpenSpec'
 const REQUEST_TIMEOUT_MS = 30_000
@@ -228,23 +228,168 @@ function generatedSkills(
   })
 }
 
-function writeAssets(
-  skills: ReadonlyArray<{ name: string; content: string }>,
-  licenseText: string,
-  lockText: string,
+export interface OpenSpecAssetWriteInput {
+  readonly skills: ReadonlyArray<{ readonly name: string; readonly content: string }>
+  readonly licenseText: string
+  readonly lockText: string
+}
+
+export interface OpenSpecAssetWriteOptions {
+  /** Override a rename for fault-injection tests; defaults to `fs.renameSync`. */
+  readonly rename?: (from: string, to: string) => void
+}
+
+function copyUnrelatedFiles(
+  sourceDir: string,
+  targetDir: string,
+  skip: ReadonlySet<string>,
+  prefix = '',
 ): void {
-  rmSync(ASSETS_DIR, { recursive: true, force: true })
-  for (const skill of skills) {
-    const target = join(PACKAGE_DIR, skillAssetPath(skill.name))
+  for (const entry of readdirSync(sourceDir, { withFileTypes: true })) {
+    const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+    const source = join(sourceDir, entry.name)
+    if (entry.isDirectory()) {
+      copyUnrelatedFiles(source, targetDir, skip, relative)
+      continue
+    }
+    if (!entry.isFile() || skip.has(relative)) continue
+    const target = join(targetDir, ...relative.split('/'))
     mkdirSync(dirname(target), { recursive: true })
-    writeFileSync(target, skill.content, 'utf8')
+    copyFileSync(source, target)
   }
-  const licenseTarget = join(PACKAGE_DIR, licenseAssetPath())
-  mkdirSync(dirname(licenseTarget), { recursive: true })
-  writeFileSync(licenseTarget, licenseText, 'utf8')
-  const temporaryLock = `${LOCK_FILE}.tmp`
-  writeFileSync(temporaryLock, lockText, 'utf8')
-  renameSync(temporaryLock, LOCK_FILE)
+}
+
+/**
+ * Stage and validate the complete generated asset set and its lock, then
+ * replace the live pair. User or unrelated files under the assets directory are
+ * copied forward and never deleted; any preparation or swap failure keeps or
+ * restores the previous generated set.
+ */
+export function writeOpenSpecAssets(
+  packageDir: string,
+  input: OpenSpecAssetWriteInput,
+  options: OpenSpecAssetWriteOptions = {},
+): void {
+  const assetsDir = join(packageDir, OPENSPEC_ASSETS_DIRECTORY)
+  const lockFile = join(packageDir, OPENSPEC_LOCK_FILE)
+  const lock = parseLock(JSON.parse(input.lockText))
+  assertLicenseText(input.licenseText)
+  const skillMap = new Map<string, string>()
+  for (const skill of input.skills) {
+    if (skillMap.has(skill.name)) {
+      throw new Error(`openspec: duplicate generated skill "${skill.name}"`)
+    }
+    skillMap.set(skill.name, skill.content)
+  }
+  const expectedNames = [...OPENSPEC_SKILL_NAMES].sort()
+  if (JSON.stringify([...skillMap.keys()].sort()) !== JSON.stringify(expectedNames)) {
+    throw new Error(
+      `openspec: generated skills are ${JSON.stringify([...skillMap.keys()].sort())}, expected ${JSON.stringify(expectedNames)}`,
+    )
+  }
+  for (const record of lock.skills) {
+    const content = skillMap.get(record.name)
+    if (content === undefined) {
+      throw new Error(`openspec: generated output is missing "${record.name}"`)
+    }
+    assertFileBytes(record, content)
+    inspectSkillText(record.name, content, lock.upstream.version)
+  }
+  assertFileBytes(lock.license, input.licenseText)
+
+  const prefix = `${OPENSPEC_ASSETS_DIRECTORY}/`
+  const generated = new Set<string>([
+    ...OPENSPEC_SKILL_NAMES.map((name) => `${name}/SKILL.md`),
+    'LICENSE',
+  ])
+  try {
+    const previous = parseLock(JSON.parse(readFileSync(lockFile, 'utf8')))
+    for (const record of [...previous.skills, previous.license]) {
+      if (record.path.startsWith(prefix)) generated.add(record.path.slice(prefix.length))
+    }
+  } catch {
+    // No readable previous lock: the known generated paths are still replaced.
+  }
+
+  const stage = mkdtempSync(join(packageDir, '.openspec-update-'))
+  let keepStage = false
+  try {
+    const stagedAssets = join(stage, 'assets')
+    const stagedLock = join(stage, OPENSPEC_LOCK_FILE)
+    mkdirSync(stagedAssets, { recursive: true })
+    if (existsSync(assetsDir)) {
+      copyUnrelatedFiles(assetsDir, stagedAssets, generated)
+    }
+    for (const skill of input.skills) {
+      const record = lock.skills.find((entry) => entry.name === skill.name)
+      if (record === undefined) throw new Error(`openspec: lock missing "${skill.name}"`)
+      const target = join(stagedAssets, record.path.slice(prefix.length))
+      mkdirSync(dirname(target), { recursive: true })
+      writeFileSync(target, skill.content, 'utf8')
+    }
+    const stagedLicense = join(stagedAssets, lock.license.path.slice(prefix.length))
+    mkdirSync(dirname(stagedLicense), { recursive: true })
+    writeFileSync(stagedLicense, input.licenseText, 'utf8')
+    writeFileSync(stagedLock, input.lockText, 'utf8')
+
+    // Validate the complete staged set before the live pair is touched.
+    for (const record of [...lock.skills, lock.license]) {
+      const content = readFileSync(join(stagedAssets, record.path.slice(prefix.length)))
+      assertFileBytes(record, content)
+    }
+    for (const record of lock.skills) {
+      inspectSkillText(
+        record.name,
+        readFileSync(join(stagedAssets, record.path.slice(prefix.length)), 'utf8'),
+        lock.upstream.version,
+      )
+    }
+    assertLicenseText(readFileSync(stagedLicense, 'utf8'))
+    const stagedLockParsed = parseLock(JSON.parse(readFileSync(stagedLock, 'utf8')))
+    if (serializeLock(stagedLockParsed) !== input.lockText) {
+      throw new Error('openspec: staged lock does not round-trip its provenance')
+    }
+
+    const rename = options.rename ?? renameSync
+    const oldAssets = join(stage, 'old-assets')
+    const oldLock = join(stage, 'old-lock')
+    let movedAssets = false
+    let movedLock = false
+    let placedAssets = false
+    let placedLock = false
+    let swapped = false
+    try {
+      if (existsSync(assetsDir)) {
+        rename(assetsDir, oldAssets)
+        movedAssets = true
+      }
+      if (existsSync(lockFile)) {
+        rename(lockFile, oldLock)
+        movedLock = true
+      }
+      rename(stagedAssets, assetsDir)
+      placedAssets = true
+      rename(stagedLock, lockFile)
+      placedLock = true
+      swapped = true
+    } catch (error) {
+      try {
+        if (placedLock) rmSync(lockFile, { force: true })
+        if (placedAssets) rmSync(assetsDir, { recursive: true, force: true })
+        if (movedLock) rename(oldLock, lockFile)
+        if (movedAssets) rename(oldAssets, assetsDir)
+      } catch {
+        keepStage = true
+        throw new Error(
+          `openspec: atomic asset replacement failed and the previous set could not be fully restored; recover it from ${stage}`,
+        )
+      }
+      throw error
+    }
+    if (!swapped) keepStage = true
+  } finally {
+    if (!keepStage) rmSync(stage, { recursive: true, force: true })
+  }
 }
 
 async function main(): Promise<number> {
@@ -298,7 +443,11 @@ async function main(): Promise<number> {
     }
     const lock = buildLock(upstream, generator, skills, licenseText)
     const lockText = serializeLock(lock)
-    writeAssets(skills, licenseText, lockText)
+    writeOpenSpecAssets(PACKAGE_DIR, {
+      skills,
+      licenseText,
+      lockText,
+    })
 
     console.log(`openspec: wrote ${skills.length} skills and ${OPENSPEC_LOCK_FILE}`)
     console.log('Next: pnpm gen && pnpm build && pnpm test')
@@ -308,7 +457,9 @@ async function main(): Promise<number> {
   }
 }
 
-process.exitCode = await main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : String(error))
-  return 1
-})
+if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1]) {
+  process.exitCode = await main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : String(error))
+    return 1
+  })
+}

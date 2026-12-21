@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -6245,6 +6245,134 @@ describe('dependency approval', () => {
     )
     expect(mergeCall?.args).toEqual(['pr', 'merge', '5', '--merge', '--match-head-commit', HEAD])
     expect(current.receipts.issued).toHaveLength(0)
+  })
+
+  it('answers a standalone dependency question in place without moving the head or losing approval', async () => {
+    const ownerBody = 'Why is this update inside the declared range?'
+    const dependency = entry({
+      pullRequest: {
+        ...entry().pullRequest,
+        headRefName: 'automation/dependencies/2026-12-14',
+      },
+      comments: [
+        {
+          id: 501,
+          login: 'owner',
+          createdAt: '2026-01-01T02:00:00.000Z',
+          body: ownerBody,
+        },
+      ],
+      reviews: [],
+      receipt: 'missing',
+      integration: false,
+      dependencyAssessment: { ok: true },
+    })
+    const remark = outstandingRemarks(dependency, IDENTITY)[0]
+    if (remark === undefined) throw new Error('missing owner question')
+    const current = await harness({
+      headRefName: 'automation/dependencies/2026-12-14',
+      body: '## Updated\n\n- No issue reference.\n',
+      comments: [
+        {
+          id: 501,
+          user: { login: 'owner' },
+          created_at: '2026-01-01T02:00:00.000Z',
+          body: ownerBody,
+        },
+        {
+          id: 502,
+          user: { login: IDENTITY.appLogin, id: IDENTITY.appAccountId, type: 'Bot' },
+          created_at: '2026-01-01T02:05:00.000Z',
+          body: `It stays inside the declared range.\n\n${replyMarker(remark)}`,
+        },
+      ],
+    })
+    await mkdir(join(current.root, '.dsh', 'backlog', 'dependency'), { recursive: true })
+    const reportPath = join(current.root, '.dsh', 'backlog', 'dependency', 'report.json')
+    await writeFile(
+      reportPath,
+      JSON.stringify({
+        runId: 'run-1',
+        fetchedAt: PRESENTED_AT,
+        date: '2026-12-14',
+        sha: HEAD,
+        checkedAt: PRESENTED_AT,
+        rows: [
+          {
+            id: 'mcp-client',
+            state: 'update',
+            current: '2.2.0',
+            target: '2.3.0',
+            latest: '2.3.0',
+            detail: 'Update.',
+            releaseAvailable: true,
+          },
+        ],
+        selected: ['mcp-client'],
+        skipped: [],
+        assessments: [
+          {
+            row: 'mcp-client',
+            sha: HEAD,
+            current: '2.2.0',
+            target: '2.3.0',
+            sources: ['https://example.test/releases'],
+            comparison: 'no-overlap',
+            findings: [],
+          },
+        ],
+        deferred: [],
+        procedures: [
+          {
+            row: 'mcp-client',
+            target: '2.3.0',
+            documents: ['packages/plugin-mcp-lazy/package.json'],
+            commands: [],
+          },
+        ],
+        gates: [],
+        pullRequest: 5,
+        head: HEAD,
+      }),
+    )
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(current.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    const reportBefore = await readFile(reportPath, 'utf8')
+    const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string; kind?: string; remarks?: Array<{ id: string }> }>
+      remarkDeliveries: Array<Record<string, unknown>>
+    }
+    expect(scanned.decisions[0]).toMatchObject({ kind: 'dependency', action: 'update' })
+    expect(scanned.decisions[0]?.remarks?.map((item) => item.id)).toEqual(['comment:501'])
+    expect(scanned.remarkDeliveries).toEqual([])
+    const confirmed = (await current.tool.execute(
+      { action: 'confirm-reply', pullRequest: 5 },
+      EXEC,
+    )) as { ok: boolean; confirmed: string[]; pending: unknown[] }
+    expect(confirmed).toMatchObject({ ok: true, confirmed: ['comment:501'], pending: [] })
+    expect((await readMonitorRecord(current.root, 5))?.processedRemarks?.['comment:501']).toBe(
+      remark.revision,
+    )
+    expect(await readApproval(current.root, 5)).toMatchObject({ commitSha: HEAD })
+    expect(await readFile(reportPath, 'utf8')).toBe(reportBefore)
+    expect(current.git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+    const after = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string; kind?: string }>
+    }
+    expect(after.decisions[0]).toMatchObject({ kind: 'dependency', action: 'merge' })
+    const merged = (await current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      merged?: number
+    }
+    expect(merged).toMatchObject({ ok: true, merged: 5 })
   })
 
   it('blocks the dependency merge without current saved assessments for this pull request and head', async () => {

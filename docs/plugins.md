@@ -576,13 +576,16 @@ of the pin, and fork rows whose upstream package is newer. Every inventory row h
 procedure: repository pin and owning-document edits (packages, `package.json`, `NOTICE`,
 `dsh.json`, `install.ps1`, `defaults.yml`, docs, and the lockfile only where that row manages it),
 the linked OpenSpec asset/CLI rows and `pnpm ponytail:update` / `pnpm answer-page:update` scripts,
-the machine-effect commands (`openspec-cli` npm global install, `pnpm` npm global install, and
-Playwright pip and Chromium install) only for a confirmed allowed target, and the `huashu-design`
-and `codex-fork` repository procedures. The running DeepSeek Harness application, the
-`hindsight-embed` installer, and documentation-only `uv`, `rtk`, `python`, and `ffmpeg` rows are
-reported as owner actions and never guessed or run by the session; a missing owner tool never
-blocks publication of independent routine rows. Every script or machine command runs as fixed
-argv, its result is recorded, and a failure stops the batch with the command and first error.
+the machine-effect commands (`openspec-cli` npm global install and `pnpm` npm global install) only
+for a confirmed allowed target, and the `huashu-design` and `codex-fork` repository procedures. The
+OpenSpec updater stages and validates the complete generated asset set and lock before atomically
+replacing the live pair, preserves user and unrelated files, and keeps the previous set on any
+preparation failure. The running DeepSeek Harness application, the `hindsight-embed` installer, and
+documentation-only `uv`, `rtk`, `python`, `playwright`, and `ffmpeg` rows are reported as owner
+actions and never guessed or run by the session; `latest` never executes a command and a missing
+owner tool never blocks publication of independent routine rows. Every script or machine command
+runs as fixed argv, its result is recorded, and a failure stops the batch with the command and
+first error.
 
 Before any routine edit or machine command, the skill's research assessments bind the fetched SHA,
 row, current value, and target; each selected row records its source references and explicit
@@ -605,14 +608,19 @@ branch, base, and body; a lost create response is reconciled through the publica
 without a duplicate, and the verified commit is journaled before push so a failed push retries
 without a second commit. The shared setup version is never bumped and no release notes or
 issue-closing references such as `Fixes #N`/`Closes #N` are added; ordinary technical prose is
-allowed.
+allowed. A body carrying private local paths, credentials, or session data is refused before commit
+and publication, and public skipped reasons carry state only rather than local executable paths.
 
 The existing monitor recognizes `automation/dependencies/` as a third pull-request kind. It
 presents the head and merges only after the owner's `APPROVED` review on that presented head and
 green CI, using the app token; no receipt and no whole-spec `PASS` are required, a new head
 invalidates the approval, a refreshed head is rebound to intact saved evidence under the checkout
-lock before presentation or merge, and app or foreign reviews are ignored. A remark requiring a
-change updates the branch while an answer-only question keeps the head; a conflict is resolved by
+lock before presentation or merge through a report write authorized by the monitor's live lease
+attempt and compare-and-set under that lease's state lock, recording its writer identity with
+post-write evidence proof, and app or foreign reviews are ignored. A remark requiring a change
+updates the branch while an answer-only question keeps the head, routed to the original issue
+session only when the pull request carries an issue binding and through the monitor's owner-reply
+confirmation for a standalone dependency pull request; a conflict is resolved by
 merging the base with a normal push and re-running checks, never with a force-push. A stall or two
 consecutive failed attempts escalates once. The owner board
 lists every open dependency pull request outside the change rows with its state and next owner

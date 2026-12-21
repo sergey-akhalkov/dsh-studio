@@ -82,10 +82,10 @@ owner.
 
 #### Scenario: Unconfirmed machine target
 
-- **WHEN** a presence-only row such as `uv` has no confirmed allowed version target or only a documentation
-  link
-- **THEN** it stays a decision or owner action, no machine command runs, and missing owner tools do not block
-  publication of independent routine rows
+- **WHEN** a presence-only row such as `uv` or `playwright` has no confirmed allowed version target or only
+  a documentation link
+- **THEN** it stays a decision or owner action, no machine command runs, `latest` never executes a command,
+  and missing owner tools do not block publication of independent routine rows
 
 #### Scenario: Fork rebase
 
@@ -149,8 +149,9 @@ The job SHALL open at most one app-authored pull request at a time on `automatio
 with the configured `labels.automation` and `labels.dependencies` labels, defaulting to `automation` and
 `dependencies-updates`. The body SHALL list every updated row with its old and new value and owning document,
 the check results, the machine actions, the skipped rows with reasons, and the inventory risks. It MUST NOT
-bump the shared setup version, add release notes, or carry an issue-closing reference such as `Fixes #N` or
-`Closes #N`; ordinary technical prose containing words such as fixed or resolve is allowed.
+bump the shared setup version, add release notes, carry an issue-closing reference such as `Fixes #N` or
+`Closes #N`, or publish private local paths, credentials, or session data; ordinary technical prose
+containing words such as fixed or resolve is allowed.
 
 #### Scenario: One open pull request
 
@@ -168,6 +169,12 @@ bump the shared setup version, add release notes, or carry an issue-closing refe
 - **WHEN** the pull request diff is inspected
 - **THEN** no shared version field is changed and no release notes are added
 
+#### Scenario: Private local data is refused
+
+- **WHEN** the prepared pull-request body would contain a private local path, credential, or session value
+- **THEN** `open` refuses before committing and pushing, names the category without echoing the value, and
+  opens no pull request
+
 ### Requirement: Dependency approval and merge
 
 The monitor SHALL treat `automation/dependencies/` as a third pull-request type. It SHALL record the head it
@@ -175,8 +182,11 @@ presented, accept only the owner's APPROVED review whose commit id equals that h
 follows the presentation, ignore the app's and foreign reviews, invalidate the approval on a new head, wait
 for green checks, and merge with the app token. A refreshed dependency head SHALL be revalidated under the
 checkout lock against the intact saved procedures, assessments, and base revision and bound as the confirmed
-head before it is presented or merged; drifted evidence requires fresh research. It SHALL require no
-whole-spec `PASS` and no receipt.
+head before it is presented or merged through a report write authorized by the writer's active lease owner
+and attempt and a compare-and-set under that lease's state lock, recording the owning pair and attempt and
+verifying the stored head and evidence after the write; a missing or mismatched authority is refused with
+the saved report preserved. Drifted evidence requires fresh research. It SHALL require no whole-spec `PASS`
+and no receipt.
 
 #### Scenario: Owner approval merges
 
@@ -186,8 +196,8 @@ whole-spec `PASS` and no receipt.
 #### Scenario: A new head invalidates the approval
 
 - **WHEN** a commit moves the head after the approved review
-- **THEN** the monitor merges nothing, rebinds the refreshed head only to intact saved evidence, and waits
-  for a review of the new head
+- **THEN** the monitor merges nothing, rebinds the refreshed head only to intact saved evidence under its
+  live lease attempt and report compare-and-set, and waits for a review of the new head
 
 #### Scenario: Foreign review is ignored
 
@@ -203,7 +213,9 @@ whole-spec `PASS` and no receipt.
 
 A dependency pull request's changes-requested review or comment that requires a code change SHALL be a remark
 that updates the branch; a comment that only asks a question SHALL be answered in place without moving the
-head. A conflict SHALL be resolved by merging the base with a normal push, never a force-push. A stalled or
+head, through the original issue session when the pull request carries an issue binding or through the
+monitor's owner-reply confirmation for a standalone dependency pull request, which needs no issue session. A
+conflict SHALL be resolved by merging the base with a normal push, never a force-push. A stalled or
 twice-failed dependency pull request SHALL escalate once.
 
 #### Scenario: A remark updates the branch
@@ -215,6 +227,7 @@ twice-failed dependency pull request SHALL escalate once.
 
 - **WHEN** the owner asks a question that a reply answers without changing the branch
 - **THEN** the monitor keeps the current head and the existing approval stays valid for that head
+- **AND** a standalone dependency pull request needs no issue session and confirms its reply in place
 
 #### Scenario: A conflict is resolved without force
 
@@ -280,9 +293,11 @@ the `backlog_admin` bootstrap before taking a lease, minting a token, or writing
 checkout and index MUST stay untouched. One dependency lease SHALL cover the `check`, `prepare`, and `open`
 actions of a batch. A competing run SHALL be refused while that lease is live, and an expired lease SHALL be
 reconciled and its handoff journaled before a new owner writes. The report SHALL record the owning job and
-run id plus the acquisition attempt that wrote it. Every report write MUST hold the lease ownership check
-and a compare-and-set on the stored report in the same exclusive state operation, so a stale attempt never
-writes after a takeover and a newer owner's report is never lost.
+run id plus the acquisition attempt that wrote it. Every report write, including the monitor's confirmed-head
+binding, MUST hold the writer's active lease ownership check and a compare-and-set on the stored report in
+the same exclusive state operation, record the writing owner and attempt, and verify the stored head and
+intact evidence before reporting success, so a stale attempt never writes after a takeover and a newer
+owner's report is never lost.
 
 #### Scenario: A non-automation root is refused before writing
 
@@ -310,6 +325,17 @@ writes after a takeover and a newer owner's report is never lost.
 - **WHEN** a new run takes over an expired prepared batch and runs `open`
 - **THEN** its report writes carry the new owner and attempt, and the previous owner's batch is journaled
   expired before the new owner's first write
+
+#### Scenario: A head rebind without authority is refused
+
+- **WHEN** a dependency head confirmation has no active matching writer lease attempt
+- **THEN** the binding is refused and the saved report, head, and intact evidence remain unchanged
+
+#### Scenario: A head rebind carries its writer identity
+
+- **WHEN** the monitor confirms a refreshed dependency head under its live lease attempt
+- **THEN** the stored report records the monitor's owner pair and attempt, clears stale gates, and still
+  carries its intact applied procedures and assessments
 
 ### Requirement: Re-check continuity
 
