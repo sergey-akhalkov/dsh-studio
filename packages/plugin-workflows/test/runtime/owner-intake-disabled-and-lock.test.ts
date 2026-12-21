@@ -255,7 +255,12 @@ function createHost(workspace: string): TestHost {
 
 function apply(host: TestHost, config: Record<string, unknown> = {}): void {
   process.env.DSH_WORKFLOWS_HOST_KEY = KEY
-  applyHost(host.ctx as never, config)
+  applyHost(host.ctx as never, config, {
+    executionQualification: {
+      unattendedExecution: true,
+      reasons: ['controlled owner-intake Host fixture'],
+    },
+  })
 }
 
 function denialReason(result: unknown): string {

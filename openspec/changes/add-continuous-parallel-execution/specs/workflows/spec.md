@@ -2,7 +2,7 @@
 
 ### Requirement: Managed execution configuration
 
-Workflows SHALL validate `continuousExecution.enabled` as boolean, `continuousExecution.maxWriteLanes` as a positive integer and `continuousExecution.assessmentIntervalSeconds` as an integer from 1 through 900, defaulting to 900 when omitted. The verified setup SHALL set a repository ceiling of eight writing lanes subject to runtime capacity and a 900-second interval. Disabling the feature or engine MUST prevent new managed admissions.
+Workflows SHALL validate `continuousExecution.enabled` as boolean, `continuousExecution.maxWriteLanes` as a positive integer and `continuousExecution.assessmentIntervalSeconds` as an integer from 1 through 900, defaulting to 900 when omitted. Disabling the feature or engine MUST prevent new managed admissions.
 
 #### Scenario: Invalid interval
 
@@ -23,6 +23,15 @@ Workflows SHALL validate `continuousExecution.enabled` as boolean, `continuousEx
 
 - **WHEN** continuous execution is disabled
 - **THEN** no new managed work starts and retained status remains readable
+
+### Requirement: Qualified continuous execution enablement
+
+Enabling continuous execution MUST be refused while committed isolated running-Host qualification is negative. The shipped setup keeps `enabled: false` with the verified repository ceiling of eight writing lanes and a 900-second interval.
+
+#### Scenario: Unconfirmed enablement
+
+- **WHEN** configuration requests `continuousExecution.enabled: true` while Host qualification is negative
+- **THEN** validation fails naming `continuousExecution.enabled` and the shipped setup stays disabled
 
 ### Requirement: Execution registration action
 

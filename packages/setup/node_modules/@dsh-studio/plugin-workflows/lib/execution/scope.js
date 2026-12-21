@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { EMPTY_EXECUTION_REGISTRY, executionIdFor, resolveContinuousExecutionConfig, } from './contracts.js';
+import { EMPTY_EXECUTION_REGISTRY, executionIdFor, HOST_EXECUTION_QUALIFICATION, resolveContinuousExecutionConfig, } from './contracts.js';
 import { applyDurableStop } from './stop.js';
 /**
  * Scope intake, authorization reconciliation and the narrow execution facade
@@ -22,7 +22,7 @@ const COMPLETION_RANK = {
  * Resolve continuousExecution settings. The base contract treats an explicit
  * null field as omitted through `??`; Host validation must refuse it instead.
  */
-export function resolveContinuousExecutionSettings(value) {
+export function resolveContinuousExecutionSettings(value, qualification = HOST_EXECUTION_QUALIFICATION) {
     if (isRecord(value)) {
         for (const field of ['enabled', 'maxWriteLanes', 'assessmentIntervalSeconds']) {
             if (Object.hasOwn(value, field) && value[field] === null) {
@@ -36,7 +36,7 @@ export function resolveContinuousExecutionSettings(value) {
             }
         }
     }
-    return resolveContinuousExecutionConfig(value);
+    return resolveContinuousExecutionConfig(value, qualification);
 }
 function bounded(text, max) {
     const single = text.replace(/\s+/gu, ' ').trim();

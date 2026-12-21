@@ -184,6 +184,10 @@ const STATE_DOMAIN = 'workflows/execution-state/v1'
 const CONFIG = {
   continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
 } as const
+const TEST_QUALIFICATION = {
+  unattendedExecution: true,
+  reasons: ['controlled Host integration fixture'],
+} as const
 
 function hostAuth(): HostAuth {
   return HostAuth.fromKey(Buffer.from(HOST_KEY, 'hex'))
@@ -291,7 +295,9 @@ function executionOf(host: ReturnType<typeof fakeHost>): HostExecutionService {
 }
 
 function enableHost(host: ReturnType<typeof fakeHost>, config: Record<string, unknown> = {}): void {
-  apply(host.ctx as never, { ...CONFIG, ...config } as never)
+  apply(host.ctx as never, { ...CONFIG, ...config } as never, {
+    executionQualification: TEST_QUALIFICATION,
+  })
 }
 
 async function signedState(workspace: string): Promise<{
@@ -392,6 +398,7 @@ describe('continuous execution Host integration', () => {
       {
         continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
       } as never,
+      { executionQualification: TEST_QUALIFICATION },
     )
     const execution = host.provided.get('workflowsExecution') as {
       recordOwnerEvent(event: Record<string, unknown>): Promise<{ status: string }>
@@ -439,6 +446,7 @@ describe('continuous execution Host integration', () => {
       {
         continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
       } as never,
+      { executionQualification: TEST_QUALIFICATION },
     )
     const execution = host.provided.get('workflowsExecution') as {
       recordOwnerEvent(event: Record<string, unknown>): Promise<{ status: string }>
@@ -683,7 +691,7 @@ describe('continuous execution Host integration', () => {
     expect(new Set(triggers?.map((trigger) => trigger.triggerId)).size).toBe(3)
   })
 
-  it('leaves root writes and shell unblocked while an execution is active', async () => {
+  it('enforces current authorization on root writes and withholds unconfined channels while an execution is active', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     enableHost(host)
@@ -699,17 +707,13 @@ describe('continuous execution Host integration', () => {
       completion: 'implement',
     })
     expect(intake.status).toBe('authorized')
-    for (const [name, args] of [
-      ['write', { file_path: 'src/add-beta/a.md' }],
-      ['edit', { file_path: 'src/add-beta/a.md' }],
-      ['write', { path: 'src/add-alpha/../add-beta/a.md' }],
-    ] as const) {
+    const decide = async (callId: string, name: string, args: Record<string, unknown>) => {
       let nextCalled = false
       const decision = (await host.emit(
         'tools/pre-execute',
         {
           agent: host.agent,
-          callId: `call-${name}-${String(nextCalled)}`,
+          callId,
           name,
           arguments: args,
         },
@@ -718,64 +722,46 @@ describe('continuous execution Host integration', () => {
           return { kind: 'continue' }
         },
       )) as { kind?: string; reason?: string } | undefined
-      expect(decision?.kind, name).toBe('continue')
-      expect(nextCalled, name).toBe(true)
+      return { decision, nextCalled }
     }
-    let allowedNext = false
-    await host.emit(
-      'tools/pre-execute',
-      {
-        agent: host.agent,
-        callId: 'call-allowed',
-        name: 'write',
-        arguments: { file_path: 'src/add-alpha/a.ts' },
-      },
-      async () => {
-        allowedNext = true
-        return { kind: 'continue' }
-      },
-    )
-    expect(allowedNext).toBe(true)
-    let directNext = false
-    const directSubagent = (await host.emit(
-      'tools/pre-execute',
-      {
-        agent: host.agent,
-        callId: 'call-direct-subagent',
-        name: 'subagent',
-        arguments: { description: 'Inspect the repository', prompt: 'List the files.' },
-      },
-      async () => {
-        directNext = true
-        return { kind: 'continue' }
-      },
-    )) as { kind?: string; reason?: string } | undefined
-    expect(directSubagent?.kind).toBe('continue')
-    expect(directNext).toBe(true)
+    for (const [label, name, args] of [
+      ['write-outside', 'write', { file_path: 'src/add-beta/a.md' }],
+      ['edit-outside', 'edit', { file_path: 'src/add-beta/a.md' }],
+      ['normalized-outside', 'write', { path: 'src/add-alpha/../add-beta/a.md' }],
+      ['backslash-outside', 'write', { path: 'src\\add-beta\\a.md' }],
+      ['absolute-outside', 'write', { file_path: join(workspace, 'src', 'add-beta', 'a.md') }],
+    ] as const) {
+      const { decision, nextCalled } = await decide(`call-${label}`, name, args)
+      expect(decision?.kind, label).toBe('deny')
+      expect(decision?.reason, label).toContain('outside the current authorized write scope')
+      expect(nextCalled, label).toBe(false)
+    }
+    for (const [label, name, args] of [
+      ['allowed', 'write', { file_path: 'src/add-alpha/a.ts' }],
+      ['allowed-normalized', 'edit', { path: 'src/add-alpha/../add-alpha/a.ts' }],
+    ] as const) {
+      const { decision, nextCalled } = await decide(`call-${label}`, name, args)
+      expect(decision?.kind, label).toBe('continue')
+      expect(nextCalled, label).toBe(true)
+    }
+    const directSubagent = await decide('call-direct-subagent', 'subagent', {
+      description: 'Inspect the repository',
+      prompt: 'List the files.',
+    })
+    expect(directSubagent.decision?.kind).toBe('continue')
+    expect(directSubagent.nextCalled).toBe(true)
     for (const [name, args] of [
       ['run_code', { code: 'require("fs").readFileSync("x", "utf8")' }],
       ['pwsh', { command: 'Get-ChildItem' }],
     ] as const) {
-      let nextCalled = false
-      const decision = (await host.emit(
-        'tools/pre-execute',
-        {
-          agent: host.agent,
-          callId: `call-root-${name}`,
-          name,
-          arguments: args,
-        },
-        async () => {
-          nextCalled = true
-          return { kind: 'continue' }
-        },
-      )) as { kind?: string; reason?: string } | undefined
-      expect(decision?.kind, name).toBe('continue')
-      expect(nextCalled, name).toBe(true)
+      const { decision, nextCalled } = await decide(`call-root-${name}`, name, args)
+      expect(decision?.kind, name).toBe('deny')
+      expect(decision?.reason, name).toContain('opaque write channel')
+      expect(nextCalled, name).toBe(false)
     }
   })
 
-  it('leaves ordinary tools unblocked without an execution scope or after unstructured owner text', async () => {
+  it('withholds managed writes without accepted scope while read-only discovery stays available', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     enableHost(host)
@@ -801,8 +787,9 @@ describe('continuous execution Host integration', () => {
     const unregistered = await decide('call-unregistered', 'write', {
       file_path: 'src/unregistered.ts',
     })
-    expect(unregistered.decision?.kind).toBe('continue')
-    expect(unregistered.nextCalled).toBe(true)
+    expect(unregistered.decision?.kind).toBe('deny')
+    expect(unregistered.decision?.reason).toContain('registration must resolve first')
+    expect(unregistered.nextCalled).toBe(false)
     const readOnly = await decide('call-read', 'read', { path: 'README.md' })
     expect(readOnly.decision?.kind).toBe('continue')
     expect(readOnly.nextCalled).toBe(true)
@@ -818,11 +805,62 @@ describe('continuous execution Host integration', () => {
     })
     expect(pending.status).toBe('unresolved')
     const allowedWrite = await decide('call-pending', 'write', { file_path: 'src/widget.ts' })
-    expect(allowedWrite.decision?.kind).toBe('continue')
-    expect(allowedWrite.nextCalled).toBe(true)
+    expect(allowedWrite.decision?.kind).toBe('deny')
+    expect(allowedWrite.decision?.reason).toContain('registration must resolve first')
+    expect(allowedWrite.nextCalled).toBe(false)
     const opaque = await decide('call-pending-shell', 'pwsh', { command: 'Get-ChildItem' })
-    expect(opaque.decision?.kind).toBe('continue')
-    expect(opaque.nextCalled).toBe(true)
+    expect(opaque.decision?.kind).toBe('deny')
+    expect(opaque.decision?.reason).toContain('opaque write channel')
+    expect(opaque.nextCalled).toBe(false)
+  })
+
+  it('enforces current authorization at the tool execution write fallthrough without a Change Lead assignment', async () => {
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    enableHost(host)
+    const intake = await executionOf(host).recordOwnerEvent({
+      eventId: 'scope-execute-1',
+      sourceKind: 'structured_owner_action',
+      rootSessionId: 'session-1',
+      originTurn: 1,
+      workspaceId: workspace,
+      repositoryId: workspace,
+      scope: { kind: 'task', description: 'Add alpha', paths: ['src/add-alpha'] },
+      completion: 'implement',
+    })
+    expect(intake.status).toBe('authorized')
+    const executeWrite = async (callId: string, args: Record<string, unknown>) => {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        let nextCalled = false
+        const result = await host.emit(
+          'tools/execute',
+          { agent: host.agent, callId, name: 'write', arguments: args },
+          async () => {
+            nextCalled = true
+            return {
+              isError: false,
+              value: { text: 'written' },
+              content: [{ type: 'text', text: 'written' }],
+            }
+          },
+        )
+        if (!JSON.stringify(result ?? '').includes('being prepared; retry the call')) {
+          return { result, nextCalled }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      throw new Error('write admission did not settle')
+    }
+    const outside = await executeWrite('call-execute-outside', {
+      file_path: 'src/add-alpha/../add-beta/a.md',
+    })
+    expect(outside.result).toMatchObject({ isError: true })
+    expect(JSON.stringify(outside.result)).toContain('outside the current authorized write scope')
+    const allowed = await executeWrite('call-execute-allowed', {
+      file_path: 'src/add-alpha/a.ts',
+    })
+    expect(allowed.result).toMatchObject({ isError: false })
+    expect(allowed.nextCalled).toBe(true)
   })
 
   it('does not reject direct subagents at the tool guard even when child agents are forbidden', async () => {
@@ -860,7 +898,7 @@ describe('continuous execution Host integration', () => {
     expect(nextCalled).toBe(true)
   })
 
-  it('leaves confirmed and unassigned worker tool calls unblocked while preserving assignment state', async () => {
+  it('confines confirmed worker writes to current authorization and withholds unassigned or opaque channels', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     enableHost(host)
@@ -948,8 +986,17 @@ describe('continuous execution Host integration', () => {
     const outside = await decide(host.agents[1], 'call-child-out', 'write', {
       file_path: 'src/add-beta/b.ts',
     })
-    expect(outside.decision?.kind).toBe('continue')
-    expect(outside.nextCalled).toBe(true)
+    expect(outside.decision?.kind).toBe('deny')
+    expect(outside.decision?.reason).toContain('outside the current authorized write scope')
+    expect(outside.nextCalled).toBe(false)
+    const normalizedOutside = await decide(host.agents[1], 'call-child-normalized-out', 'write', {
+      path: 'src/add-alpha/../add-beta/b.ts',
+    })
+    expect(normalizedOutside.decision?.kind).toBe('deny')
+    expect(normalizedOutside.decision?.reason).toContain(
+      'outside the current authorized write scope',
+    )
+    expect(normalizedOutside.nextCalled).toBe(false)
     const edited = await decide(host.agents[1], 'call-child-edit', 'edit', {
       file_path: 'src/add-alpha/a.ts',
     })
@@ -958,13 +1005,15 @@ describe('continuous execution Host integration', () => {
     const shell = await decide(host.agents[1], 'call-child-shell', 'pwsh', {
       command: 'Write-Output ok',
     })
-    expect(shell.decision?.kind).toBe('continue')
-    expect(shell.nextCalled).toBe(true)
+    expect(shell.decision?.kind).toBe('deny')
+    expect(shell.decision?.reason).toContain('opaque write channel')
+    expect(shell.nextCalled).toBe(false)
     const unassigned = await decide(host.agents[2], 'call-foreign-child', 'write', {
       file_path: 'src/add-alpha/a.ts',
     })
-    expect(unassigned.decision?.kind).toBe('continue')
-    expect(unassigned.nextCalled).toBe(true)
+    expect(unassigned.decision?.kind).toBe('deny')
+    expect(unassigned.decision?.reason).toContain('no current write authorization')
+    expect(unassigned.nextCalled).toBe(false)
   })
 
   it('does not persist a blocking intake and still accepts an authenticated OpenSpec command', async () => {

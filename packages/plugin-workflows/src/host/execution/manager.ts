@@ -77,6 +77,8 @@ import {
   type DependencyFact,
   type DependencyWorld,
   evaluateChangeDependencies,
+  isCanonicalRepoPath,
+  normalizeRepoPath,
   type ParentRevisionObservation,
   reconcileDependentInputs,
   verifiedDependencyCommitParents,
@@ -7127,6 +7129,181 @@ export class ContinuousExecutionManager implements ExecutionService {
     if (loaded.status === 'unavailable') return undefined
     return Object.values(loaded.state.changeLeads ?? {}).find(
       (assignment) => assignment.state === 'active' && assignment.leadSessionId === sessionId,
+    )
+  }
+
+  /**
+   * Admit a model-originated write only inside the session's current owner
+   * authorization and confirmed assignment. Opaque shell/code channels stay
+   * withheld until verified confinement exists.
+   */
+  async authorizeSessionWrite(
+    workspace: string,
+    input: {
+      readonly sessionId: string
+      readonly paths: readonly string[]
+      readonly opaqueChannel?: string
+    },
+  ): Promise<
+    { readonly ok: true } | { readonly ok: false; readonly code: string; readonly reason: string }
+  > {
+    if (!this.enabled || this.disposed) return { ok: true }
+    const deny = (
+      code: string,
+      reason: string,
+    ): { readonly ok: false; readonly code: string; readonly reason: string } => ({
+      ok: false,
+      code,
+      reason,
+    })
+    if (input.opaqueChannel !== undefined) {
+      return deny(
+        'CAPABILITY_UNAVAILABLE',
+        `managed execution has no verified confinement for opaque write channel "${input.opaqueChannel}"; the channel is withheld until confinement is proven`,
+      )
+    }
+    if (input.paths.length === 0) {
+      return deny('SCOPE_NOT_AUTHORIZED', 'the write call names no canonical target path')
+    }
+    const targets: string[] = []
+    for (const raw of input.paths) {
+      const normalized = normalizeRepoPath(raw)
+      if (!isCanonicalRepoPath(normalized)) {
+        return deny(
+          'SCOPE_NOT_AUTHORIZED',
+          `the write target "${raw}" is not a canonical repository-relative path`,
+        )
+      }
+      targets.push(normalized)
+    }
+    const loaded = await this.readVerified(workspace)
+    if (loaded.status === 'unavailable') {
+      return deny(
+        'STATE_UNAVAILABLE',
+        `write admission cannot verify the current execution authorization: ${loaded.reason}`,
+      )
+    }
+    const state = loaded.state
+    const terminal = new Set(['stopped', 'completed', 'failed'])
+    const activeExecutions = Object.values(state.executions).filter(
+      (summary) => !terminal.has(summary.state) && state.stopped[summary.executionId] === undefined,
+    )
+    const fold = (value: string): string =>
+      process.platform === 'win32' ? value.toLowerCase() : value
+    const within = (target: string, scopes: readonly string[]): boolean => {
+      const foldedTarget = fold(target)
+      return scopes.some((scope) => {
+        let normalized = normalizeRepoPath(scope)
+        if (normalized === '*' || normalized === '**') return true
+        if (normalized.endsWith('/**')) normalized = normalized.slice(0, -3)
+        else if (normalized.endsWith('/*')) normalized = normalized.slice(0, -2)
+        const base = fold(normalized)
+        if (base === '') return true
+        return foldedTarget === base || foldedTarget.startsWith(`${base}/`)
+      })
+    }
+    const allowedFor = (auth: AuthorizationRecord, scopes: readonly string[]): string | undefined =>
+      targets.find((target) => !scopes.some((scope) => within(target, [scope]))) ??
+      targets.find((target) => !within(target, Object.values(auth.allowedPaths).flat()))
+
+    const rootAllowed: string[] = []
+    let rootAuth: AuthorizationRecord | undefined
+    for (const summary of activeExecutions) {
+      const auth = state.authorizations[summary.authorizationId]
+      if (auth?.rootSessionId !== input.sessionId) continue
+      rootAuth = auth
+      rootAllowed.push(...Object.values(auth.allowedPaths).flat())
+    }
+    if (rootAuth !== undefined) {
+      const deniedTarget = targets.find((target) => !within(target, rootAllowed))
+      if (deniedTarget !== undefined) {
+        return deny(
+          'SCOPE_NOT_AUTHORIZED',
+          `write target "${deniedTarget}" is outside the current authorized write scope for session "${input.sessionId}"`,
+        )
+      }
+      return { ok: true }
+    }
+
+    for (const summary of activeExecutions) {
+      const auth = state.authorizations[summary.authorizationId]
+      for (const candidate of Object.values(state.assignments)) {
+        if (
+          candidate.executionId !== summary.executionId ||
+          candidate.childId !== input.sessionId ||
+          candidate.attemptState !== 'confirmed' ||
+          candidate.endedAt !== undefined ||
+          (candidate.generation !== summary.generation && candidate.generation !== auth?.generation)
+        ) {
+          continue
+        }
+        const lane =
+          summary.lanes.find((entry) => entry.id === candidate.laneId) ??
+          state.lanes[`${summary.executionId}\u0000${candidate.laneId}`]
+        if (lane?.mode === 'read') continue
+        const attemptRecord = candidate as unknown as Record<string, unknown>
+        const metadata = attemptRecord.metadata
+        const extraScope = [
+          attemptRecord.scope,
+          isRecord(metadata) ? metadata.scope : undefined,
+        ].find(
+          (value): value is readonly string[] =>
+            Array.isArray(value) && value.every((entry) => typeof entry === 'string'),
+        )
+        const scopes = extraScope ?? lane?.paths
+        if (auth === undefined || scopes === undefined || scopes.length === 0) {
+          return deny(
+            'SCOPE_NOT_AUTHORIZED',
+            `the confirmed assignment for session "${input.sessionId}" has no current write scope`,
+          )
+        }
+        const deniedTarget = allowedFor(auth, scopes)
+        if (deniedTarget !== undefined) {
+          return deny(
+            'SCOPE_NOT_AUTHORIZED',
+            `write target "${deniedTarget}" is outside the current authorized write scope for confirmed assignment "${candidate.assignmentId}"`,
+          )
+        }
+        return { ok: true }
+      }
+    }
+
+    const changeLead = Object.values(state.changeLeads ?? {}).find(
+      (assignment) => assignment.state === 'active' && assignment.leadSessionId === input.sessionId,
+    )
+    if (changeLead !== undefined) {
+      const summary = Object.values(state.executions).find(
+        (entry) => entry.executionId === changeLead.rootExecutionId,
+      )
+      const auth = summary === undefined ? undefined : state.authorizations[summary.authorizationId]
+      const scopes =
+        auth === undefined
+          ? undefined
+          : (auth.allowedPaths[changeLead.change] ??
+            auth.units
+              .filter((unit) => unit === changeLead.change)
+              .flatMap((unit) => auth.allowedPaths[unit] ?? []))
+      if (auth === undefined || scopes === undefined || scopes.length === 0) {
+        return deny(
+          'SCOPE_NOT_AUTHORIZED',
+          `the Change Lead write for "${changeLead.change}" has no current authorized write scope`,
+        )
+      }
+      const deniedTarget = allowedFor(auth, scopes)
+      if (deniedTarget !== undefined) {
+        return deny(
+          'SCOPE_NOT_AUTHORIZED',
+          `write target "${deniedTarget}" is outside the current authorized write scope for change "${changeLead.change}"`,
+        )
+      }
+      return { ok: true }
+    }
+
+    return deny(
+      'SCOPE_NOT_AUTHORIZED',
+      activeExecutions.length > 0
+        ? `session "${input.sessionId}" has no current write authorization or confirmed assignment in the active execution`
+        : 'no accepted execution scope covers this write; registration must resolve first',
     )
   }
 

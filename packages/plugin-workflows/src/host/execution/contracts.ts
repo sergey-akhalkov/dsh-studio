@@ -18,6 +18,25 @@ export interface ContinuousExecutionConfig {
   readonly assessmentIntervalSeconds: number
 }
 
+/**
+ * Committed Stage 0 qualification decision. Enabling requires isolated
+ * running-Host proof of unattended execution; until then configuration is
+ * refused and the shipped setup stays disabled.
+ */
+export interface ContinuousExecutionQualification {
+  readonly unattendedExecution: boolean
+  readonly reasons: readonly string[]
+}
+
+export const HOST_EXECUTION_QUALIFICATION: ContinuousExecutionQualification = Object.freeze({
+  unattendedExecution: false,
+  reasons: Object.freeze([
+    'no running DSH Host process was launched or observed: the pinned SubagentRuntime cannot be imported in this workspace and the official agent-loop testkit is absent',
+    'real SubagentRuntime activation, cwd, successor lifecycle and authorized lead return remain unverified',
+    'unconfined shell, run_code and delegated write channels cannot claim pre-write enforcement',
+  ]),
+})
+
 export const SESSION_REVIEW_DEFAULTS = {
   enabled: true,
   activeIntervalMinutes: 30,
@@ -1251,6 +1270,7 @@ export interface ContinuousExecutionConfigIssue {
 /** Validate and resolve the continuousExecution config block; fail loud on bad values. */
 export function resolveContinuousExecutionConfig(
   value: unknown,
+  qualification: ContinuousExecutionQualification = HOST_EXECUTION_QUALIFICATION,
 ):
   | { readonly ok: true; readonly config: ContinuousExecutionConfig }
   | { readonly ok: false; readonly issue: ContinuousExecutionConfigIssue } {
@@ -1319,6 +1339,16 @@ export function resolveContinuousExecutionConfig(
         field: 'continuousExecution.assessmentIntervalSeconds',
         message:
           'workflows continuousExecution.assessmentIntervalSeconds must be an integer from 1 through 900',
+      },
+    }
+  }
+  if (enabled && !qualification.unattendedExecution) {
+    return {
+      ok: false,
+      issue: {
+        field: 'continuousExecution.enabled',
+        message:
+          'workflows continuousExecution.enabled is forbidden until isolated Host qualification proves unattended execution capabilities',
       },
     }
   }

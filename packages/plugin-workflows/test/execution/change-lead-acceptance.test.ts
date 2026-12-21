@@ -30,6 +30,10 @@ import {
 } from './fixtures.ts'
 
 const cleanups: Array<() => Promise<void> | void> = []
+const TEST_QUALIFICATION = {
+  unattendedExecution: true,
+  reasons: ['controlled Host integration fixture'],
+} as const
 
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
@@ -647,6 +651,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       {
         continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
       } as never,
+      { executionQualification: TEST_QUALIFICATION },
     )
     const execution = host.provided.get(
       'workflowsExecution',
@@ -727,6 +732,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       {
         continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
       } as never,
+      { executionQualification: TEST_QUALIFICATION },
     )
     const fallbackExecution = fallbackHost.provided.get(
       'workflowsExecution',
@@ -781,6 +787,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       {
         continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
       } as never,
+      { executionQualification: TEST_QUALIFICATION },
     )
     const execution = host.provided.get(
       'workflowsExecution',
@@ -989,6 +996,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       {
         continuousExecution: { enabled: true, maxWriteLanes: 1, assessmentIntervalSeconds: 900 },
       } as never,
+      { executionQualification: TEST_QUALIFICATION },
     )
     const execution = host.provided.get(
       'workflowsExecution',

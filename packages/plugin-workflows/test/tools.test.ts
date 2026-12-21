@@ -578,17 +578,22 @@ describe('workflows tool', () => {
 describe('execution review scheduler compatibility', () => {
   it('accepts legacy continuousExecution alongside sessionReview and arms no second periodic timer', () => {
     const config = Config({
-      continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 1 },
+      continuousExecution: { enabled: false, maxWriteLanes: 8, assessmentIntervalSeconds: 1 },
       sessionReview: { activeIntervalMinutes: 30 },
     }) as unknown as {
       continuousExecution: Record<string, unknown>
       sessionReview: Record<string, unknown>
     }
     expect(config.continuousExecution).toEqual({
-      enabled: true,
+      enabled: false,
       maxWriteLanes: 8,
       assessmentIntervalSeconds: 1,
     })
+    expect(() =>
+      Config({
+        continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 1 },
+      } as never),
+    ).toThrow(/continuousExecution\.enabled.*qualification/u)
     expect(config.sessionReview).toEqual({ enabled: true, activeIntervalMinutes: 30 })
     let schedule = createAssessmentSchedule({
       executionId: 'exec-1',

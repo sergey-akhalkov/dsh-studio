@@ -98,6 +98,8 @@ import {
   type ChangeDependency,
   CONTINUOUS_EXECUTION_DEFAULTS,
   type ContinuousExecutionConfig,
+  type ContinuousExecutionQualification,
+  HOST_EXECUTION_QUALIFICATION,
   resolveSessionReviewConfig,
   SESSION_REVIEW_DEFAULTS,
   SESSION_REVIEW_INTERVAL_LIMITS,
@@ -776,6 +778,13 @@ function describe(value: unknown): string {
 }
 
 const WORKER_TOOL_NAMES = new Set(['subagent', 'subagent_fork', 'spawn_teammate', 'workflow'])
+const MANAGED_OPAQUE_WRITE_CHANNELS = new Set([
+  'shell',
+  'pwsh',
+  'bash',
+  'terminal_send',
+  'run_code',
+])
 
 /** Characters a tool name may keep in a journal summary. */
 const SAFE_NAME = /[^A-Za-z0-9._-]+/gu
@@ -2348,6 +2357,8 @@ export interface WorkflowsObservers {
   readonly handlerSpan?: (span: HandlerSpan) => void
   /** Test-only override for the compiled heavy worker entry; production uses the sibling file. */
   readonly workerEntry?: URL | string
+  /** Test-only Stage 0 qualification fixture; production uses the committed Host decision. */
+  readonly executionQualification?: ContinuousExecutionQualification
 }
 
 /** The host's live mutation receipts: latest by scoped request identity and a receipt feed. */
@@ -2605,7 +2616,10 @@ export function apply(
   ) {
     throw new Error('workflows zeroLatencyPreparedHandlers must be a boolean')
   }
-  const resolvedContinuousExecution = resolveContinuousExecutionSettings(config.continuousExecution)
+  const resolvedContinuousExecution = resolveContinuousExecutionSettings(
+    config.continuousExecution,
+    observers?.executionQualification ?? HOST_EXECUTION_QUALIFICATION,
+  )
   if (!resolvedContinuousExecution.ok) throw new Error(resolvedContinuousExecution.issue.message)
   const continuousExecutionConfig = resolvedContinuousExecution.config
   const resolvedSessionReview = resolveSessionReviewConfig(config.sessionReview)
@@ -3070,6 +3084,43 @@ export function apply(
   ctx.effect(() => () => {
     void executionService.dispose()
   })
+  const executionWriteRefusal = async (
+    exec: Readonly<ToolExecution>,
+    workspace: string,
+    sessionId: string,
+  ): Promise<string | undefined> => {
+    if (!executionService.enabled) return undefined
+    const intent = recognizeFileWrite({ name: exec.name, arguments: exec.arguments })
+    if (intent !== undefined) {
+      if (intent.conflict) {
+        return 'workflows: the write call names conflicting path targets; nothing was written'
+      }
+      const paths: string[] = []
+      for (const raw of intent.paths) {
+        const relativePath = workspaceRelativePath(workspace, raw)
+        if (relativePath === undefined || relativePath === '') {
+          return `workflows: the write target "${raw}" escapes its canonical workspace; nothing was written`
+        }
+        paths.push(relativePath)
+      }
+      const authorized = await executionService.authorizeSessionWrite(workspace, {
+        sessionId,
+        paths,
+      })
+      return authorized.ok ? undefined : `workflows: ${authorized.reason}; nothing was written`
+    }
+    const shell = shellWritePaths(workspace, { name: exec.name, arguments: exec.arguments })
+    if (shell.escaped) {
+      return 'workflows: the shell write target escapes its canonical workspace; nothing was written'
+    }
+    if (!MANAGED_OPAQUE_WRITE_CHANNELS.has(exec.name)) return undefined
+    const authorized = await executionService.authorizeSessionWrite(workspace, {
+      sessionId,
+      paths: [],
+      opaqueChannel: exec.name,
+    })
+    return authorized.ok ? undefined : `workflows: ${authorized.reason}; nothing was written`
+  }
   // Feature plugins contribute their read-only definitions through this host
   // service; no package scan and no profile path list is consulted.
   try {
@@ -17442,6 +17493,17 @@ export function apply(
           applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn)
           return await next()
         }
+        if (protectedOperation === undefined) {
+          try {
+            const refusal = await executionWriteRefusal(exec, workspace, sessionId)
+            if (refusal !== undefined) return { kind: 'deny', reason: refusal }
+          } catch (error) {
+            return {
+              kind: 'deny',
+              reason: `workflows: the execution write guard failed internally (${boundedError(error)}); nothing was written`,
+            }
+          }
+        }
         const definitions = definitionsReady(workspace)
         if (definitions === undefined) {
           backgroundTask(workspace, 'definitions', async () => {
@@ -18592,15 +18654,22 @@ export function apply(
                 'workflows: the session changed before the Change Lead write; nothing was written',
               )
             }
-            const assignment = Object.values(state.changeLeads ?? {}).find(
-              (entry) => entry.state === 'active' && entry.leadSessionId === sessionId,
-            )
-            if (assignment === undefined) return await next()
             if (shell.escaped) {
               return managedMergeFailure(
                 'workflows: the Change Lead shell write target escapes its canonical workspace; nothing was written',
               )
             }
+            const authorized = await executionService.authorizeSessionWrite(workspace, {
+              sessionId,
+              paths,
+            })
+            if (!authorized.ok) {
+              return managedMergeFailure(`workflows: ${authorized.reason}; nothing was written`)
+            }
+            const assignment = Object.values(state.changeLeads ?? {}).find(
+              (entry) => entry.state === 'active' && entry.leadSessionId === sessionId,
+            )
+            if (assignment === undefined) return await next()
             const fold = (value: string): string => {
               const normalized = normalize(resolve(value))
                 .replaceAll('\\', '/')

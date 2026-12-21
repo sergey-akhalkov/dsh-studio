@@ -387,6 +387,22 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     changeCompletionRefusal(workspace: string, change: string): Promise<string | undefined>;
     resolveChangeLeadBySession(workspace: string, sessionId: string): Promise<ChangeLeadAssignment | undefined>;
     /**
+     * Admit a model-originated write only inside the session's current owner
+     * authorization and confirmed assignment. Opaque shell/code channels stay
+     * withheld until verified confinement exists.
+     */
+    authorizeSessionWrite(workspace: string, input: {
+        readonly sessionId: string;
+        readonly paths: readonly string[];
+        readonly opaqueChannel?: string;
+    }): Promise<{
+        readonly ok: true;
+    } | {
+        readonly ok: false;
+        readonly code: string;
+        readonly reason: string;
+    }>;
+    /**
      * Admit one direct Change Lead write through the shared repository writing
      * reservation. The slot is held durably on the logical assignment until the
      * matching call releases it.

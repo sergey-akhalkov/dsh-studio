@@ -563,14 +563,15 @@ Manual delegation carries exactly one `lane-tag: <change>#<n>` or
 carry the exact tag in Host-authenticated assignment description/metadata, never in the DSH child
 name.
 
-While enabled, the pre-execute guard withholds root write, delegation and opaque mutation calls
-until an accepted execution scope exists; an unresolved intake withholds them until an authenticated
+While enabled, the pre-execute guard withholds model writes and opaque mutation calls until an
+accepted execution scope exists; an unresolved intake keeps them withheld until an authenticated
 clarification resolves the owner decision, and unreadable or unauthenticated execution state refuses
-writes instead of granting an exemption. Confirmed managed workers are confined to their assignment's
-write scope and read-only lanes cannot write; managed workers cannot start nested workers, and
-opaque shell or code-runner channels stay refused for managed workers because their destination
-cannot be verified. A root session with an accepted owner authorization may use shell, code-runner,
-and patch tools for verification and repository operations.
+writes instead of granting an exemption. Direct writes are admitted only inside the current owner
+authorization and, for a confirmed worker, the confirmed assignment's write scope; normalized,
+escaped, aliased and outside-scope targets are denied before execution, and unassigned writers are
+withheld. Opaque shell and code-runner channels are withheld for managed sessions because no
+verified runtime confinement exists; protected archive, merge and goal flows remain subject to
+their own authorization gates.
 
 [Session Execution Review](#session-execution-review) observes every root session and subagent
 independently of this managed admission path: an unresolved ordinary prompt remains observed and
@@ -580,19 +581,23 @@ reviewable without creating a blocking intake or gaining write authority.
 
 `continuousExecution` accepts only these fields:
 
-| Field                       | Contract                                                                                                                       |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `enabled`                   | boolean; disabling it or the engine prevents new managed admissions while retained status stays readable                       |
-| `maxWriteLanes`             | positive integer repository writing ceiling; the verified shipped value is `8`                                                 |
-| `assessmentIntervalSeconds` | integer `1` through `900`; omitted defaults to `900`; accepted for compatibility and no longer schedules a periodic assessment |
+| Field                       | Contract                                                                                                                                           |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                   | boolean; refused while committed Host qualification is negative; disabling it prevents new managed admissions while retained status stays readable |
+| `maxWriteLanes`             | positive integer repository writing ceiling; the verified shipped value is `8`                                                                     |
+| `assessmentIntervalSeconds` | integer `1` through `900`; omitted defaults to `900`; accepted for compatibility and no longer schedules a periodic assessment                     |
 
 The Workflows Host rejects invalid values by their full field name (for example
 `continuousExecution.assessmentIntervalSeconds` for null, a string, zero, negative, fractional or
 above 900, and `continuousExecution.maxWriteLanes` for zero, negative or fractional) and rejects
 unknown fields for `sessionReview` too: `sessionReview.enabled` must be a boolean and
 `sessionReview.activeIntervalMinutes` an integer from `1` through `1440`. The shipped setup enables
-Session Execution Review with `enabled: true` and `activeIntervalMinutes: 30` alongside continuous
-execution with the verified `maxWriteLanes: 8` and legacy `assessmentIntervalSeconds: 900`.
+Session Execution Review with `enabled: true` and `activeIntervalMinutes: 30` while continuous
+execution stays `enabled: false` with the verified `maxWriteLanes: 8` and legacy
+`assessmentIntervalSeconds: 900`. The Host refuses `continuousExecution.enabled: true` until isolated
+running-Host qualification proves unattended execution capabilities; the committed qualification is
+negative because no running Host launch, real assignment activation or opaque-write confinement was
+verified.
 Disable `sessionReview.enabled` to roll back periodic review and `continuousExecution.enabled` to
 roll back managed admission; each keeps every unrelated Workflows, reviewer, passive-autostart,
 checkpoint, goal-continuity setting and retained record unchanged. No setup row sets
