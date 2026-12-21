@@ -65,7 +65,7 @@
 - [x] 5.6 Authenticate the caller session and assignment ownership on every root integration queue operation in Host tools and manager, refusing foreign root and subordinate sessions.
 - [x] 5.7 Attach the bounded change portfolio to status and checkpoint with verifiable offset paging and computed unmet dependency and next action per entry, and verify all fifteen changes and blockers through the Host path.
 - [x] 5.8 Isolate portfolio and checkpoint projection to the requesting worktree's authorized executions, and include authorized changes without assignments as unresolved completion obligations; add neighboring-worktree and partial-portfolio regressions.
-- [x] 5.9 Collect live review facts across every participating canonical Change Lead worktree and the target workspace before combined verification starts; add an active-review regression in a separate canonical worktree.
+- [x] 5.9 Collect live review facts across every active review this Host can interrupt, including every participating canonical Change Lead worktree, handed-off worker worktrees of other changes and the target workspace, before combined verification starts; add an active-review regression in a separate handed-off worker worktree of another change.
 - [x] 5.10 Strengthen the isolated acceptance harness to measure actual duplicate writes, wire nested completion to the responsible lead, exercise dependency and conflict obligations from empty state and after restart, and keep the full P0/P1 and parallel-review regressions green.
 
 ## Workflow follow-up

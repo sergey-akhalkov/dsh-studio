@@ -318,6 +318,7 @@ The root SHALL independently verify authoritative change readiness and batch cov
 - **THEN** it requests `workflowsMergeGate.authorize({workspace, change, branch, base})` using the canonical change workspace
 - **AND** it integrates only the exact authorized branch and base heads
 - **AND** it verifies the resulting target update
+- **AND** it verifies both parents of the resulting merge commit against the authorized base and candidate revisions
 
 #### Scenario: Target head advances
 
@@ -360,7 +361,7 @@ The root SHALL independently verify authoritative change readiness and batch cov
 
 - **WHEN** the target worktree's symbolic HEAD does not resolve to the base branch being updated even though the base and current head share a SHA
 - **THEN** the integration refuses the merge without updating the wrong branch
-- **AND** the resulting merge commit is verified for the authorized base and candidate parents
+- **AND** it requests no merge authorization and leaves the branches unchanged
 
 #### Scenario: Foreign merge state in target worktree
 
@@ -392,9 +393,14 @@ The system SHALL expose bounded progress for the authorized changes through exis
 
 #### Scenario: Outstanding delivery prevents completion
 
-- **WHEN** any required change remains blocked, unverified, unarchived or unmerged
+- **WHEN** any required change remains blocked or unverified, or remains unarchived when its authorized boundary requires archive, or remains unmerged when its authorized boundary requires integration
 - **THEN** the root cannot report the authorized portfolio complete
 - **AND** the unresolved delivery obligation remains visible
+
+#### Scenario: Authorized implement or archive boundary completes without wider authority
+
+- **WHEN** every required change with an `implement` boundary is implemented and verified, or every required change with an `archive` boundary is also archived, and the root has no integration obligation for them
+- **THEN** the root may report the authorized portfolio complete without archiving, merging or requesting merge authorization beyond those boundaries
 
 #### Scenario: All authorized changes are delivered
 
