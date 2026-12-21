@@ -696,7 +696,7 @@ export async function collectTokenomicsEvidence(
   if (researchIds.length > 0) {
     try {
       const result = await deps.source.collectProjectUsageEvidence({
-        root: deps.boundRoot,
+        root: deps.automationCheckout,
         from: bounds.from,
         to: Math.max(deps.now, bounds.to),
         include: researchIds,

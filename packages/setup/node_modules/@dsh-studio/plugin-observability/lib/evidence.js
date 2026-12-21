@@ -385,7 +385,7 @@ export async function collectProjectUsageEvidence(options) {
                 return {
                     ok: false,
                     reason: 'invalid population',
-                    remedy: 'The research binding includes a session outside the bound main project.',
+                    remedy: 'The research binding includes a session outside the bound checkout scope.',
                 };
             }
             include.add(id);
@@ -397,7 +397,7 @@ export async function collectProjectUsageEvidence(options) {
             return {
                 ok: false,
                 reason: 'invalid population',
-                remedy: 'The confirmed research binding resolved no sessions in the bound project.',
+                remedy: 'The confirmed research binding resolved no sessions in the bound checkout scope.',
             };
         }
     }
