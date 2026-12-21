@@ -16837,7 +16837,7 @@ export function apply(ctx, config = {}, observers) {
     const preparedTurnCloses = new PreparedDecisionCache();
     const preparingTurnCloses = new Set();
     const closePreparationWaiters = new Map();
-    const TURN_CLOSE_PREPARATION_WAIT_MS = 1_500;
+    const TURN_CLOSE_PREPARATION_WAIT_MS = 5_000;
     const closeRequestGenerations = new Map();
     const closeExternalRevision = (workspace, sessionId, turn) => {
         const workspaceKey = workspaceStoreKey(workspace);

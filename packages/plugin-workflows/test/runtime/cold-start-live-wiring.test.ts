@@ -354,7 +354,7 @@ describe('cold-start and close live wiring', () => {
     })
     expect(returned).toBeInstanceOf(Promise)
     await returned
-    expect(performance.now() - startedAt).toBeLessThan(2_500)
+    expect(performance.now() - startedAt).toBeLessThan(6_500)
     const span = spans.filter((entry) => entry.handler === 'agent/turn-stopping').at(-1)
     expect(span).toMatchObject({ budgetMs: 15, exceeded: false })
     expect(span?.ownWorkMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(15)

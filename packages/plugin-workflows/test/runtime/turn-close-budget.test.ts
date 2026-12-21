@@ -143,7 +143,7 @@ describe('turn close synchronous budget', () => {
       expect(returned).toBeInstanceOf(Promise)
       await returned
       const elapsed = performance.now() - startedAt
-      expect(elapsed).toBeLessThan(2_500)
+      expect(elapsed).toBeLessThan(6_500)
       const span = spans.filter((entry) => entry.handler === 'agent/turn-stopping').at(-1)
       expect(span?.budgetMs).toBe(15)
       expect(span?.exceeded).toBe(false)

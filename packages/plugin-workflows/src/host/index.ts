@@ -20557,7 +20557,7 @@ export function apply(
   const preparedTurnCloses = new PreparedDecisionCache<readonly string[]>()
   const preparingTurnCloses = new Set<string>()
   const closePreparationWaiters = new Map<string, Set<() => void>>()
-  const TURN_CLOSE_PREPARATION_WAIT_MS = 1_500
+  const TURN_CLOSE_PREPARATION_WAIT_MS = 5_000
   const closeRequestGenerations = new Map<string, number>()
   const closeExternalRevision = (workspace: string, sessionId: string, turn: number): string => {
     const workspaceKey = workspaceStoreKey(workspace)
