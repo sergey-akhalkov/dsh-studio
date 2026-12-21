@@ -7096,21 +7096,21 @@ export function apply(ctx, config = {}, observers) {
                                         return;
                                     laneEarlyTurns.set(sessionId, turn);
                                     let currentFingerprint;
-                                    try {
-                                        currentFingerprint =
-                                            baseline.uncertain || baseline.fingerprint === undefined
-                                                ? undefined
-                                                : await implementationFingerprint(activeWorkspace, defaultGit, signal);
-                                    }
-                                    catch (error) {
-                                        if (stopped())
-                                            return;
-                                        throw error;
+                                    if (baseline.uncertain || baseline.fingerprint !== undefined) {
+                                        try {
+                                            currentFingerprint = await implementationFingerprint(activeWorkspace, defaultGit, signal);
+                                        }
+                                        catch (error) {
+                                            if (stopped())
+                                                return;
+                                            throw error;
+                                        }
                                     }
                                     if (stopped())
                                         return;
                                     const implementationChanged = baseline.uncertain ||
-                                        (currentFingerprint !== undefined &&
+                                        (baseline.fingerprint !== undefined &&
+                                            currentFingerprint !== undefined &&
                                             currentFingerprint !== baseline.fingerprint);
                                     const codeChanged = implementationChanged ||
                                         codeChangedThisTurn(calls, activeWorkspace, turn) ||
