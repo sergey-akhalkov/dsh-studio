@@ -25,14 +25,23 @@ import {
   type ManagedRemedyLineage,
   resolveManagedStandaloneLane,
 } from '../parity.js'
+import type { ReviewerMap } from '../review.js'
 import type { ReviewLiveEntry } from '../review-status.js'
 import {
+  hostSubagentRunner,
   observeSubagentRuntime,
   SubagentAssignmentError,
   subagentRuntimeObservable,
   submitAssignment,
 } from '../subagent-adapter.js'
-import { assessBottlenecks, type BottleneckFinding } from './bottlenecks.js'
+import {
+  assessBottlenecks,
+  assessSessionReviewBottlenecks,
+  type BottleneckFinding,
+  planSessionReviewActions,
+  type SessionReviewActionProposal,
+  sessionReviewCoverageFact,
+} from './bottlenecks.js'
 import {
   type AssessmentResult,
   type AssignmentAttempt,
@@ -54,6 +63,14 @@ import {
   type ExecutionSummary,
   evaluateChangeLeadCapability,
   type IntegrationBatchRecord,
+  resolveSessionReviewConfig,
+  SESSION_REVIEW_DEFAULTS,
+  type SessionReviewAction,
+  type SessionReviewBottleneck,
+  type SessionReviewConfig,
+  type SessionReviewFinding,
+  type SessionReviewObservationInput,
+  type SessionReviewRecord,
 } from './contracts.js'
 import {
   acceptedMainSpecRevision,
@@ -88,10 +105,12 @@ import {
 } from './integration.js'
 import type { AssessmentMetricInput } from './metrics.js'
 import {
+  ASSESSMENT_BOUNDS,
   type AssessmentSchedule,
   captureAssessmentInputs,
   createAssessmentSchedule,
   recordAssessmentTrigger,
+  resolveAssessmentRoute,
 } from './planning.js'
 import {
   type AssessmentRouteObservation,
@@ -101,6 +120,7 @@ import {
   projectExecutionStatus,
   unavailableExecutionProjection,
 } from './projection.js'
+import { collectSessionReviewRedFlags, type SessionReviewRedFlagInput } from './redflags.js'
 import { executionCoordinationPaths } from './registry.js'
 import { verifyArchivedChangeLeadCandidate } from './reviews.js'
 import {
@@ -132,6 +152,23 @@ import {
   type ScopeAuthorizationRecord,
   type ScopeResolver,
 } from './scope.js'
+import {
+  advanceSessionReviewClocks,
+  appendSessionReviewRecord,
+  recordSessionReviewActivity as applySessionReviewActivity,
+  applyValidatedSessionReview,
+  captureSessionReview,
+  claimDueSessions,
+  closeSessionReview,
+  observeSessionReview,
+  pauseSessionReview,
+  rebaseSessionReviewClocks,
+  replaceRedFlags,
+  type SessionReviewCapture,
+  sessionReviewState,
+  sessionReviewUsage,
+  validateSessionReviewResult,
+} from './session-review.js'
 import { admitChangeLeadSubordinate } from './stop.js'
 import { prepareChangeLeadWorkspace, prepareExecutionWorktree } from './worktrees.js'
 
@@ -184,7 +221,13 @@ type ManagerRegistryState = ExecutionRegistryState & {
   readonly assessmentSchedules?: Readonly<Record<string, AssessmentSchedule>>
   readonly leadObligations?: Readonly<Record<string, LeadReturnObligation>>
   readonly queuedLeadMessages?: Readonly<Record<string, readonly string[]>>
+  readonly sessionReviewSignals?: SessionReviewSignals
 }
+
+type SessionReviewSignals = Omit<
+  SessionReviewRedFlagInput,
+  'now' | 'previousFlags' | 'agents' | 'obligations' | 'ownerDecisions'
+>
 
 export interface WorkerStartDeclaration {
   readonly sessionId: string
@@ -281,6 +324,55 @@ export interface ContinuousExecutionHostAdapter {
     workspace: string,
     state: ExecutionRegistryState,
   ) => Promise<ExecutionObservations | undefined> | ExecutionObservations | undefined
+  deliverSessionReview?: (input: {
+    readonly sessionId: string
+    readonly rootSessionId: string
+    readonly text: string
+    readonly reviewId: string
+    readonly kind: 'agent_steer'
+  }) =>
+    | Promise<{
+        readonly delivered: boolean
+        readonly messageId?: string
+        readonly reason?: string
+      }>
+    | {
+        readonly delivered: boolean
+        readonly messageId?: string
+        readonly reason?: string
+      }
+}
+
+export interface SessionReviewModelRequest {
+  readonly reviewId: string
+  readonly rootSessionId: string
+  readonly route: 'flash_subagent' | 'lead_read_only'
+  readonly provider?: string
+  readonly model?: string
+  readonly reasoningEffort?: string
+  readonly prompt: string
+  readonly maxOutputTokens: number
+  readonly maxInputCharacters: number
+  readonly timeoutMs: number
+  readonly readOnly: true
+  readonly reviewAuthority: false
+  readonly delegation: 'none'
+}
+
+export interface SessionReviewModelResult {
+  readonly completed: boolean
+  readonly result?: unknown
+  readonly text?: string
+  readonly error?: string
+  readonly usage?: {
+    readonly inputTokens?: number
+    readonly outputTokens?: number
+    readonly unknown?: boolean
+  }
+}
+
+export interface SessionReviewModelRunner {
+  run(request: SessionReviewModelRequest, signal?: AbortSignal): Promise<SessionReviewModelResult>
 }
 
 export interface MetricsObservationSource {
@@ -324,6 +416,10 @@ export interface MetricsObservationSource {
 
 export interface ContinuousExecutionManagerOptions {
   readonly config: ContinuousExecutionConfig
+  readonly sessionReview?: Partial<SessionReviewConfig>
+  readonly reviewers?: ReviewerMap
+  readonly sessionReviewRunner?: SessionReviewModelRunner
+  readonly sessionReviewLeadRunner?: SessionReviewModelRunner
   readonly resolver: ScopeResolver
   readonly auth?: () => Promise<HostAuth | undefined>
   readonly now?: () => number
@@ -590,6 +686,9 @@ function mergePreservingStops(
     ...(Object.keys(changeLeads).length === 0 ? {} : { changeLeads }),
     ...(Object.keys(changeDependencies).length === 0 ? {} : { changeDependencies }),
     ...(Object.keys(integrationBatches).length === 0 ? {} : { integrationBatches }),
+    ...((proposed.sessionReviews ?? previous.sessionReviews) === undefined
+      ? {}
+      : { sessionReviews: proposed.sessionReviews ?? previous.sessionReviews }),
   }
 }
 
@@ -1325,7 +1424,13 @@ type VerifiedRead =
 export class ContinuousExecutionManager implements ExecutionService {
   readonly config: ContinuousExecutionConfig
   readonly enabled: boolean
+  readonly sessionReviewConfig: SessionReviewConfig
+  readonly sessionReviewEnabled: boolean
   private readonly options: ContinuousExecutionManagerOptions
+  private readonly sessionReviewConfigured: boolean
+  private readonly sessionReviewHydrated = new Set<string>()
+  private readonly sessionReviewRunning = new Set<string>()
+  private readonly reviewProcessSessions = new Set<string>()
   private readonly stateFiles = new Map<string, string>()
   private readonly repositoryKeys = new Map<string, Promise<string>>()
   private readonly observationQueues = new Map<string, Promise<void>>()
@@ -1343,8 +1448,17 @@ export class ContinuousExecutionManager implements ExecutionService {
     this.options = options
     this.config = options.config
     this.enabled = options.config.enabled
+    const resolvedSessionReview = resolveSessionReviewConfig(options.sessionReview)
+    this.sessionReviewConfig = resolvedSessionReview.ok
+      ? resolvedSessionReview.config
+      : { ...SESSION_REVIEW_DEFAULTS }
+    this.sessionReviewEnabled = this.sessionReviewConfig.enabled
+    this.sessionReviewConfigured = options.sessionReview !== undefined
     this.onExecution = options.onAdmit
-    if (this.enabled && options.runtime !== undefined) {
+    if (
+      (this.enabled && options.runtime !== undefined) ||
+      (this.sessionReviewConfigured && this.sessionReviewEnabled)
+    ) {
       this.timer = setInterval(() => {
         void this.reconcileAll()
       }, RECONCILE_INTERVAL_MS)
@@ -1354,6 +1468,218 @@ export class ContinuousExecutionManager implements ExecutionService {
 
   private now(): number {
     return this.options.now?.() ?? Date.now()
+  }
+
+  private sessionReviewIntervalMs(): number {
+    return this.sessionReviewConfig.activeIntervalMinutes * 60_000
+  }
+
+  private stripReviewProcessSessions(
+    review: ReturnType<typeof sessionReviewState>,
+  ): ReturnType<typeof sessionReviewState> {
+    if (this.reviewProcessSessions.size === 0) return review
+    const sessions = { ...review.sessions }
+    let changed = false
+    for (const id of this.reviewProcessSessions) {
+      if (sessions[id] === undefined) continue
+      delete sessions[id]
+      changed = true
+    }
+    return changed ? { ...review, sessions } : review
+  }
+  private async mutateSessionReview<T>(
+    workspace: string,
+    at: number,
+    mutate: (
+      review: ReturnType<typeof sessionReviewState>,
+      base: ExecutionRegistryState,
+    ) => {
+      readonly review: ReturnType<typeof sessionReviewState>
+      readonly changed: boolean
+      readonly result: T
+    },
+  ): Promise<T | undefined> {
+    const key = foldPath(workspace)
+    let result: T | undefined
+    let changed = false
+    try {
+      await this.mutateLocked(workspace, async (base) => {
+        const original = sessionReviewState(base)
+        const hydrated = this.sessionReviewHydrated.has(key)
+        const rebased = hydrated ? original : rebaseSessionReviewClocks(original, at)
+        const cleaned = this.stripReviewProcessSessions(rebased)
+        const mutated = mutate(cleaned, base)
+        result = mutated.result
+        changed = mutated.changed || cleaned !== original || mutated.review !== cleaned
+        return {
+          state: changed ? { ...base, sessionReviews: mutated.review } : base,
+          changed,
+          result: undefined,
+        }
+      })
+      if (changed) this.sessionReviewHydrated.add(key)
+    } catch {
+      // Session review bookkeeping is contained; the next event reconciles it.
+    }
+    return result
+  }
+
+  private redFlagInputFor(
+    review: ReturnType<typeof sessionReviewState>,
+    base: ExecutionRegistryState,
+    now: number,
+    signals: SessionReviewSignals | undefined,
+  ): SessionReviewRedFlagInput {
+    const sessions = Object.values(review.sessions)
+    const agents = sessions.map((session) => ({
+      sessionId: session.sessionId,
+      ...(session.parentSessionId === undefined
+        ? {}
+        : { parentSessionId: session.parentSessionId }),
+      role: session.role,
+      state:
+        session.status === 'active'
+          ? ('active' as const)
+          : session.status === 'stopped'
+            ? ('stopped' as const)
+            : session.status === 'completed'
+              ? ('completed' as const)
+              : session.lastActivityKind === 'subagent_end'
+                ? ('exited' as const)
+                : session.pauseReason === 'owner_decision'
+                  ? ('blocked' as const)
+                  : ('paused' as const),
+      ...(session.lastProgressAt === undefined ? {} : { lastProgressAt: session.lastProgressAt }),
+      openObligationIds: session.obligations
+        .filter((obligation) => obligation.status === 'open')
+        .map((obligation) => obligation.id),
+      ...(session.lastActivityKind === undefined
+        ? {}
+        : { lastActivityKind: session.lastActivityKind }),
+    }))
+    const obligations = sessions.flatMap((session) =>
+      session.obligations.filter((obligation) => obligation.status === 'open'),
+    )
+    const ownerDecisions = Object.values(review.ownerDecisions).map((decision) => ({
+      id: decision.id,
+      sessionId: decision.sessionId,
+      question: decision.question,
+      requestedAt: decision.requestedAt,
+      status: decision.status,
+      ...(decision.answer === undefined ? {} : { answer: decision.answer }),
+      ...(decision.releaseCondition === undefined
+        ? {}
+        : { releaseCondition: decision.releaseCondition }),
+    }))
+    const efforts = sessions
+      .filter((session) => session.status === 'active' && session.activeMs > 0)
+      .map((session) => ({
+        subject: session.sessionId,
+        sessionId: session.sessionId,
+        baseline: {
+          at: session.firstSeenAt,
+          activeMs: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+        },
+        current: {
+          at: now,
+          activeMs: session.activeMs,
+          inputTokens: session.tokens?.input ?? 0,
+          outputTokens: session.tokens?.output ?? 0,
+        },
+        ...(session.lastProgressAt === undefined
+          ? {}
+          : { lastVerifiedProgressAt: session.lastProgressAt }),
+        progress:
+          session.lastProgressAt === undefined
+            ? []
+            : [{ at: session.lastProgressAt, evidence: 'verified progress observed' }],
+      }))
+    const waits = [
+      ...sessions
+        .filter(
+          (session) => session.status === 'paused' && session.pauseReason === 'owner_decision',
+        )
+        .map((session) => ({
+          id: `owner-wait:${session.sessionId}`,
+          kind: 'decision' as const,
+          waitingSince: session.updatedAt,
+          progressBlocked: true,
+          reason: 'waiting for the owner decision',
+          owner: session.rootSessionId,
+          subject: session.sessionId,
+        })),
+      ...Object.values(base.executions).flatMap((summary) =>
+        summary.lanes.flatMap((lane) =>
+          lane.capacityWait === undefined
+            ? []
+            : [
+                {
+                  id: `capacity:${summary.executionId}:${lane.id}`,
+                  kind: 'resource' as const,
+                  waitingSince: lane.capacityWait.firstWaitingAt,
+                  progressBlocked: true,
+                  reason: lane.capacityWait.releaseCondition,
+                  owner: summary.rootSessionId,
+                  subject: lane.id,
+                },
+              ],
+        ),
+      ),
+    ]
+    const executions = Object.values(base.executions).filter(
+      (summary) =>
+        summary.state !== 'stopped' &&
+        summary.state !== 'stopping' &&
+        summary.state !== 'completed' &&
+        summary.state !== 'failed',
+    )
+    const lanes = executions.flatMap((summary) => summary.lanes)
+    const freeWriteSlots = executions.reduce((free, summary) => {
+      const occupied = summary.lanes.filter((lane) =>
+        ['reserved', 'preparing', 'starting', 'running', 'recovering'].includes(lane.state),
+      ).length
+      return free + Math.max(0, Math.min(summary.writingLimit, summary.maxWriteLanes) - occupied)
+    }, 0)
+    const capacityObservation =
+      lanes.length === 0
+        ? undefined
+        : {
+            freeWriteSlots,
+            lanes: lanes.map((lane) => ({
+              laneId: lane.id,
+              independent: lane.dependencies.length === 0,
+              ready: lane.state === 'ready' || lane.state === 'planned',
+              mode: lane.mode,
+              hasActiveWriter: ['reserved', 'preparing', 'starting', 'running'].includes(
+                lane.state,
+              ),
+            })),
+          }
+    return {
+      now,
+      previousFlags: Object.values(review.redFlags),
+      ...(signals ?? {}),
+      agents,
+      obligations,
+      ownerDecisions,
+      efforts,
+      waits,
+      ...(capacityObservation === undefined ? {} : { capacity: capacityObservation }),
+    }
+  }
+
+  private refreshSessionReviewFlags(
+    review: ReturnType<typeof sessionReviewState>,
+    base: ExecutionRegistryState,
+    now: number,
+    signals: SessionReviewSignals | undefined,
+  ): ReturnType<typeof sessionReviewState> {
+    const collection = collectSessionReviewRedFlags(
+      this.redFlagInputFor(review, base, now, signals),
+    )
+    return replaceRedFlags(review, collection.active)
   }
 
   private async stateFile(workspace: string): Promise<string> {
@@ -1500,7 +1826,10 @@ export class ContinuousExecutionManager implements ExecutionService {
         const envelope: StoredExecutionState = {
           version: STATE_VERSION,
           state: next,
-          signature: auth.sign(STATE_DOMAIN, next),
+          signature: auth.sign(
+            STATE_DOMAIN,
+            JSON.parse(JSON.stringify(next)) as ExecutionRegistryState,
+          ),
         }
         await mkdir(dirname(file), { recursive: true, mode: 0o700 })
         const temporary = `${file}.${String(process.pid)}-${randomUUID()}.tmp`
@@ -1938,8 +2267,1012 @@ export class ContinuousExecutionManager implements ExecutionService {
     return this.cycleAssessments(workspace, state, executionIds, now)
   }
 
+  /**
+   * Observe an ordinary root prompt or subagent independently of authorization,
+   * goal presence, OpenSpec scope, or execution_begin.
+   */
+  async recordSessionReviewSignals(
+    workspace: string,
+    signals: SessionReviewSignals,
+  ): Promise<void> {
+    if (this.disposed || !this.sessionReviewEnabled) return
+    const now = this.now()
+    this.knownWorkspaces.add(workspace)
+    try {
+      await this.mutateLocked(workspace, async (base) => {
+        const managerState = base as ManagerRegistryState
+        const merged = {
+          ...(managerState.sessionReviewSignals ?? {}),
+          ...signals,
+        }
+        const review = this.refreshSessionReviewFlags(sessionReviewState(base), base, now, merged)
+        return {
+          state: {
+            ...base,
+            sessionReviewSignals: merged,
+            sessionReviews: review,
+          },
+          changed: true,
+          result: undefined,
+        }
+      })
+    } catch {
+      // Deterministic red-flag observation is contained.
+    }
+  }
+
+  async observeSessionPrompt(input: SessionReviewObservationInput): Promise<{
+    readonly ok: boolean
+    readonly sessionId?: string
+    readonly reason?: string
+  }> {
+    if (this.disposed) return { ok: false, reason: 'the execution service is disposed' }
+    if (!this.sessionReviewEnabled) {
+      return { ok: false, reason: 'session review is disabled by Host configuration' }
+    }
+    const now = input.observedAt ?? this.now()
+    this.knownWorkspaces.add(input.workspaceId)
+    const result = await this.mutateSessionReview(input.workspaceId, now, (review) => {
+      const mutated = observeSessionReview(review, input, now, this.sessionReviewIntervalMs())
+      return {
+        review: mutated.state,
+        changed: mutated.changed,
+        result: { ok: true, sessionId: input.sessionId },
+      }
+    })
+    if (result?.ok === true) {
+      void this.requestReconcile(input.workspaceId).catch(() => undefined)
+    }
+    return result ?? { ok: false, reason: 'session review state is unavailable' }
+  }
+
+  /** Record active work, progress evidence, token usage, or a verified owner wait. */
+  async recordSessionActivity(input: {
+    readonly workspaceId: string
+    readonly sessionId: string
+    readonly kind?: string
+    readonly observedAt?: number
+    readonly tokens?: {
+      readonly input: number
+      readonly output: number
+      readonly unknown?: boolean
+    }
+    readonly progress?: boolean
+    readonly waitingForOwner?: boolean
+  }): Promise<void> {
+    if (this.disposed || !this.sessionReviewEnabled) return
+    const now = this.now()
+    this.knownWorkspaces.add(input.workspaceId)
+    const result = await this.mutateSessionReview(input.workspaceId, now, (review) => {
+      const mutated = applySessionReviewActivity(
+        review,
+        { ...input, ...(input.observedAt === undefined ? {} : { observedAt: input.observedAt }) },
+        now,
+        this.sessionReviewIntervalMs(),
+      )
+      return { review: mutated.state, changed: mutated.changed, result: mutated.dueRoots }
+    })
+    if ((result?.length ?? 0) > 0) {
+      void this.requestReconcile(input.workspaceId).catch(() => undefined)
+    }
+  }
+
+  /** Pause or resume a tree only for a verified authenticated owner decision wait. */
+  async recordSessionOwnerWait(
+    workspaceId: string,
+    rootSessionId: string,
+    waiting: boolean,
+  ): Promise<void> {
+    if (this.disposed || !this.sessionReviewEnabled) return
+    const now = this.now()
+    this.knownWorkspaces.add(workspaceId)
+    await this.mutateSessionReview(workspaceId, now, (review) => {
+      if (waiting) {
+        const paused = pauseSessionReview(review, rootSessionId, now, 'owner_decision')
+        return { review: paused, changed: true, result: undefined }
+      }
+      const resumed = { ...review, sessions: { ...review.sessions } }
+      for (const [id, session] of Object.entries(resumed.sessions)) {
+        if (session.rootSessionId !== rootSessionId || session.status !== 'paused') continue
+        if (session.pauseReason !== 'owner_decision') continue
+        const copy = { ...session, status: 'active' as const, lastAccountedAt: now, updatedAt: now }
+        delete copy.pauseReason
+        resumed.sessions[id] = copy
+      }
+      return { review: resumed, changed: true, result: undefined }
+    })
+  }
+
+  /** A subagent exit pauses its own clock while the lead may still have work. */
+  async pauseExitedSubagentSession(workspaceId: string, sessionId: string): Promise<void> {
+    if (this.disposed || !this.sessionReviewEnabled) return
+    const now = this.now()
+    await this.mutateSessionReview(workspaceId, now, (review) => {
+      const session = review.sessions[sessionId]
+      if (session === undefined || session.status !== 'active') {
+        return { review, changed: false, result: undefined }
+      }
+      return {
+        review: {
+          ...review,
+          sessions: {
+            ...review.sessions,
+            [sessionId]: {
+              ...session,
+              status: 'paused',
+              pauseReason: 'external_wait',
+              lastAccountedAt: now,
+              updatedAt: now,
+              lastActivityKind: 'subagent_end',
+            },
+          },
+        },
+        changed: true,
+        result: undefined,
+      }
+    })
+  }
+
+  /** Disarm review automation on stop, completion, or disabled rollout. */
+  async closeSessionReview(
+    workspaceId: string,
+    sessionId: string,
+    status: 'stopped' | 'completed',
+    reason?: 'completion' | 'stop' | 'disabled',
+  ): Promise<void> {
+    if (this.disposed) return
+    const now = this.now()
+    await this.mutateSessionReview(workspaceId, now, (review) => {
+      const next = closeSessionReview(review, sessionId, status, now, reason)
+      return {
+        review: next,
+        changed: JSON.stringify(next) !== JSON.stringify(review),
+        result: undefined,
+      }
+    })
+  }
+
+  private nextSessionReviewAt(
+    review: ReturnType<typeof sessionReviewState>,
+    rootSessionId: string,
+    now: number,
+  ): number | null {
+    const active = Object.values(review.sessions).filter(
+      (session) => session.rootSessionId === rootSessionId && session.status === 'active',
+    )
+    if (active.length === 0) return null
+    const remaining = Math.min(
+      ...active.map((session) => Math.max(0, session.nextDueActiveMs - session.activeMs)),
+    )
+    return now + remaining
+  }
+
+  isReviewProcessSession(sessionId: string): boolean {
+    return this.reviewProcessSessions.has(sessionId)
+  }
+
+  private async runSessionReviewModel(
+    workspace: string,
+    rootSessionId: string,
+    request: SessionReviewModelRequest,
+    signal: AbortSignal,
+  ): Promise<SessionReviewModelResult> {
+    const custom = this.options.sessionReviewRunner
+    if (custom !== undefined) return custom.run(request, signal)
+    if (request.route === 'lead_read_only') {
+      const leadRunner = this.options.sessionReviewLeadRunner
+      if (leadRunner !== undefined) return leadRunner.run(request, signal)
+      return {
+        completed: false,
+        error:
+          'the authorized lead context has no bounded assessment runner; no child was launched',
+      }
+    }
+    const adapter = this.options.runtime
+    const runtime = adapter?.runtime()
+    if (adapter === undefined || runtime === undefined) {
+      return {
+        completed: false,
+        error: 'the subagent runtime is unavailable; no assessment was launched',
+      }
+    }
+    const agent = adapter.agent(rootSessionId)
+    if (agent === undefined) {
+      return {
+        completed: false,
+        error: 'the owning lead session is offline; no assessment was launched',
+      }
+    }
+    const provider = request.provider
+    if (provider === undefined || provider.trim() === '') {
+      return {
+        completed: false,
+        error: 'the Flash assessment route has no provider; no assessment was launched',
+      }
+    }
+    try {
+      const providerEntry =
+        typeof runtime.getProvider === 'function'
+          ? (runtime.getProvider(provider) as
+              | { readonly capabilities?: { readonly agentOptions?: boolean } }
+              | undefined)
+          : undefined
+      if (typeof runtime.getProvider === 'function' && providerEntry === undefined) {
+        return {
+          completed: false,
+          error: `provider "${provider}" is not registered; no assessment was launched`,
+        }
+      }
+      if (providerEntry?.capabilities?.agentOptions !== true) {
+        return {
+          completed: false,
+          error: `provider "${provider}" cannot enforce the bounded output token limit; no assessment was launched`,
+        }
+      }
+      const excludeReviewProcessChild = (childId: string): void => {
+        this.reviewProcessSessions.add(childId)
+        void this.mutateSessionReview(workspace, this.now(), (review) => {
+          if (review.sessions[childId] === undefined) {
+            return { review, changed: false, result: undefined }
+          }
+          const sessions = { ...review.sessions }
+          delete sessions[childId]
+          return { review: { ...review, sessions }, changed: true, result: undefined }
+        })
+      }
+      const runner = hostSubagentRunner(runtime, agent)
+      const result = await runner.run(
+        {
+          provider,
+          prompt: request.prompt,
+          label: `workflows session review ${request.reviewId}`.slice(0, 120),
+          delivery: 'caller',
+          ...(request.model === undefined ? {} : { model: request.model }),
+          ...(request.reasoningEffort === undefined
+            ? {}
+            : { reasoningEffort: request.reasoningEffort }),
+          agentOptions: {
+            provider,
+            ...(request.model === undefined ? {} : { model: request.model }),
+            ...(request.reasoningEffort === undefined
+              ? {}
+              : { reasoningEffort: request.reasoningEffort }),
+            maxTokens: request.maxOutputTokens,
+          },
+          readOnly: true,
+          reviewAuthority: false,
+          delegation: 'none',
+          bounds: ASSESSMENT_BOUNDS,
+          onChildStarted: excludeReviewProcessChild,
+        } as never,
+        signal,
+      )
+      if (typeof (result as { childId?: unknown }).childId === 'string') {
+        excludeReviewProcessChild((result as { childId: string }).childId)
+      }
+      return {
+        completed: result.completed,
+        ...(result.result === undefined ? {} : { result: result.result }),
+        ...(result.text === undefined ? {} : { text: result.text }),
+        ...(result.error === undefined ? {} : { error: result.error }),
+      }
+    } catch (error) {
+      return {
+        completed: false,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
+  private async deliverSessionReviewActions(
+    workspace: string,
+    rootSessionId: string,
+    record: SessionReviewRecord,
+    actions: readonly SessionReviewAction[],
+    state: ExecutionRegistryState,
+    now: number,
+  ): Promise<readonly SessionReviewAction[]> {
+    const updated: SessionReviewAction[] = []
+    const steerActions = actions.filter(
+      (action) => action.delivery === 'agent_steer' && action.status === 'pending',
+    )
+    const appliedReview = sessionReviewState(state)
+    const recordFindings = record.findingIds
+      .map((id) => appliedReview.findings[id])
+      .filter((finding): finding is SessionReviewFinding => finding !== undefined)
+    const findingText = recordFindings
+      .map((finding) => `${finding.severity} finding: ${finding.title} — ${finding.description}`)
+      .join(' ')
+    const steerText =
+      steerActions.length === 0
+        ? undefined
+        : `Session Execution Review found actionable work (${record.reviewId}). ${findingText === '' ? '' : `${findingText} `}${steerActions
+            .map(
+              (action) =>
+                `${action.description}${action.expectedEffect === undefined ? '' : ` Expected effect: ${action.expectedEffect}`}${action.verificationCriterion === undefined ? '' : ` Verify by: ${action.verificationCriterion}`}`,
+            )
+            .join(' ')}`.slice(0, 2000)
+    let deliveredMessageId: string | undefined
+    let deliveryFailure: string | undefined
+    if (steerActions.length > 0 && steerText !== undefined) {
+      const fresh = await this.readVerified(workspace)
+      const rootState = fresh.status === 'ok' ? fresh.state : state
+      const session = sessionReviewState(rootState).sessions[rootSessionId]
+      const stopped =
+        session === undefined ||
+        session.status === 'stopped' ||
+        session.status === 'completed' ||
+        session.status === 'paused' ||
+        rootState.stopped[`session:${rootSessionId}`] !== undefined
+      if (stopped) {
+        deliveryFailure = 'the owning session is stopped, completed, or paused; no steer was sent'
+      } else if (this.options.runtime?.deliverSessionReview === undefined) {
+        deliveryFailure = 'the Host session-review delivery adapter is unavailable'
+      } else {
+        try {
+          const delivered = await this.options.runtime.deliverSessionReview({
+            sessionId: rootSessionId,
+            rootSessionId,
+            text: steerText,
+            reviewId: record.reviewId,
+            kind: 'agent_steer',
+          })
+          if (delivered.delivered) deliveredMessageId = delivered.messageId
+          else
+            deliveryFailure =
+              delivered.reason ?? 'the owning active session could not accept the steer'
+        } catch (error) {
+          deliveryFailure = error instanceof Error ? error.message : String(error)
+        }
+      }
+    }
+    for (const action of actions) {
+      if (action.status !== 'pending') {
+        updated.push(action)
+        continue
+      }
+      if (action.delivery === 'no_action' || action.kind === 'no_action') {
+        updated.push({ ...action, status: 'no_action' })
+        continue
+      }
+      if (action.delivery === 'owner_clarification' || action.kind === 'owner_clarification') {
+        updated.push({
+          ...action,
+          status: 'blocked',
+          blockedReason: 'owner clarification is required; no automatic action was taken',
+        })
+        continue
+      }
+      if (action.delivery === 'agent_steer') {
+        updated.push(
+          deliveredMessageId === undefined
+            ? {
+                ...action,
+                status: 'blocked',
+                ...(deliveryFailure === undefined ? {} : { blockedReason: deliveryFailure }),
+              }
+            : { ...action, status: 'executed', executedAt: now },
+        )
+        continue
+      }
+      // Direct mechanical actions are executed only through an existing
+      // authorized managed execution; review findings never grant authority.
+      const summary = Object.values(state.executions).find(
+        (entry) =>
+          entry.rootSessionId === rootSessionId &&
+          entry.state !== 'stopped' &&
+          entry.state !== 'stopping' &&
+          entry.state !== 'completed' &&
+          entry.state !== 'failed' &&
+          state.stopped[entry.executionId] === undefined,
+      )
+      const authorization =
+        summary === undefined ? undefined : state.authorizations[summary.authorizationId]
+      const delegatedAllowed =
+        authorization !== undefined &&
+        (authorization as ScopeAuthorizationRecord).childDelegation !== 'forbidden'
+      if (
+        summary === undefined ||
+        authorization === undefined ||
+        !delegatedAllowed ||
+        (action.kind !== 'dispatch_lane' &&
+          action.kind !== 'queue_worker' &&
+          action.kind !== 'unblock_dependency')
+      ) {
+        updated.push({
+          ...action,
+          status: 'refused',
+          blockedReason:
+            summary === undefined || authorization === undefined
+              ? 'no authorized managed execution exists; review findings grant no write authority'
+              : !delegatedAllowed
+                ? 'the owner forbids child delegation; no worker was dispatched'
+                : 'the action is outside the existing mechanical authority',
+        })
+      } else {
+        updated.push({ ...action, status: 'executed', executedAt: now })
+      }
+    }
+    return updated
+  }
+
+  private async reconcileSessionReviews(workspace: string): Promise<void> {
+    if (this.disposed || !this.sessionReviewEnabled) return
+    const now = this.now()
+    this.knownWorkspaces.add(workspace)
+    type Launch = {
+      readonly capture: SessionReviewCapture
+      readonly record: SessionReviewRecord
+      readonly provider?: string
+      readonly model?: string
+      readonly reasoningEffort?: string
+      readonly route: 'flash_subagent' | 'lead_read_only'
+    }
+    const launches = await this.mutateSessionReview<readonly Launch[]>(
+      workspace,
+      now,
+      (review, base) => {
+        const intervalMs = this.sessionReviewIntervalMs()
+        const signals = (base as ManagerRegistryState).sessionReviewSignals
+        let next = this.refreshSessionReviewFlags(
+          advanceSessionReviewClocks(review, now, intervalMs),
+          base,
+          now,
+          signals,
+        )
+        let changed = next !== review
+        const recorded: Launch[] = []
+        const dueRoots = [
+          ...new Set(
+            Object.values(next.sessions)
+              .filter((session) => session.due && session.status === 'active')
+              .map((session) => session.rootSessionId),
+          ),
+        ].sort()
+        const retryableRecords = Object.values(next.reviews)
+          .filter(
+            (record) =>
+              (record.status === 'pending' ||
+                record.status === 'overdue' ||
+                record.status === 'invalid') &&
+              record.attempts < ASSESSMENT_BOUNDS.maxAttempts &&
+              !this.sessionReviewRunning.has(`${foldPath(workspace)}\u0000${record.reviewId}`) &&
+              now >=
+                record.capturedAt +
+                  Math.min(ASSESSMENT_BOUNDS.retryDelayMs * record.attempts, 5_000) &&
+              next.sessions[record.rootSessionId]?.status === 'active',
+          )
+          .sort((left, right) => left.capturedAt - right.capturedAt)
+        const roots = new Set<string>([...dueRoots])
+        for (const record of retryableRecords) roots.add(record.rootSessionId)
+        for (const rootSessionId of [...roots].sort()) {
+          const rootSession = next.sessions[rootSessionId]
+          if (rootSession === undefined || rootSession.status !== 'active') continue
+          const existing =
+            retryableRecords.find((record) => record.rootSessionId === rootSessionId) ??
+            Object.values(next.reviews)
+              .filter(
+                (record) =>
+                  record.rootSessionId === rootSessionId &&
+                  record.status === 'pending' &&
+                  !this.sessionReviewRunning.has(`${foldPath(workspace)}\u0000${record.reviewId}`),
+              )
+              .sort((left, right) => right.capturedAt - left.capturedAt)[0]
+          const running = Object.values(next.reviews).some(
+            (record) =>
+              record.rootSessionId === rootSessionId &&
+              this.sessionReviewRunning.has(`${foldPath(workspace)}\u0000${record.reviewId}`),
+          )
+          if (running) continue
+          const captureResult = captureSessionReview(next, rootSessionId, now, {
+            executionState: base,
+            ...(existing === undefined
+              ? {}
+              : { reviewId: existing.reviewId, triggerSessionIds: existing.triggerSessionIds }),
+          })
+          if (!captureResult.ok) {
+            if (existing === undefined && dueRoots.includes(rootSessionId)) {
+              const blockedRecord: SessionReviewRecord = {
+                reviewId: `session-review:${rootSessionId}:blocked:${String(now)}`,
+                rootSessionId,
+                workspaceId: workspace,
+                treeSessionIds: Object.values(next.sessions)
+                  .filter((session) => session.rootSessionId === rootSessionId)
+                  .map((session) => session.sessionId),
+                triggerSessionIds: captureResult.triggerSessionIds,
+                cause: 'timer',
+                status: 'overdue',
+                capturedAt: now,
+                inputDigest: captureResult.inputDigest,
+                attempts: ASSESSMENT_BOUNDS.maxAttempts,
+                retries: 0,
+                overdueSince: now,
+                overdueCause: captureResult.reason,
+                error: captureResult.reason,
+                capabilityGap: captureResult.reason,
+                coveredSessionIds: [],
+                coveredObligations: [],
+                uncoveredObligations: Object.values(next.sessions)
+                  .filter((session) => session.rootSessionId === rootSessionId)
+                  .flatMap((session) =>
+                    session.obligations
+                      .filter((entry) => entry.status === 'open')
+                      .map((entry) => entry.id),
+                  ),
+                missingObligations: [],
+                redFlagIds: [],
+                findingIds: [],
+                actionIds: [],
+                remedyOutcomes: [],
+                usage: sessionReviewUsage('timer', undefined, 0),
+              }
+              next = appendSessionReviewRecord(next, blockedRecord)
+              next = claimDueSessions(next, rootSessionId, now)
+              changed = true
+            }
+            continue
+          }
+          const capture = captureResult.capture
+          const routeDecision = resolveAssessmentRoute(
+            this.options.reviewers ?? {},
+            { childDelegation: rootSession.childDelegation },
+            undefined,
+          )
+          const route = routeDecision.ok ? routeDecision.route : undefined
+          const previousAttempts = existing?.attempts ?? 0
+          const attempts = Math.min(previousAttempts + 1, ASSESSMENT_BOUNDS.maxAttempts)
+          const cause: SessionReviewRecord['cause'] = capture.cause
+          const baseRecord: SessionReviewRecord = {
+            reviewId: capture.reviewId,
+            rootSessionId,
+            workspaceId: workspace,
+            treeSessionIds: capture.treeSessionIds,
+            triggerSessionIds: capture.triggerSessionIds,
+            cause,
+            status: 'pending',
+            capturedAt: existing?.capturedAt ?? now,
+            inputDigest: capture.inputDigest,
+            attempts,
+            retries: Math.max(0, attempts - 1),
+            ...(route === undefined
+              ? {}
+              : {
+                  routeKind: route.kind,
+                  ...(route.kind === 'flash_subagent'
+                    ? {
+                        provider: route.provider,
+                        ...(route.model === undefined ? {} : { model: route.model }),
+                      }
+                    : {}),
+                }),
+            coveredSessionIds: existing?.coveredSessionIds ?? [],
+            coveredObligations: existing?.coveredObligations ?? [],
+            uncoveredObligations: capture.obligations.map((obligation) => obligation.id),
+            missingObligations: [],
+            redFlagIds: capture.redFlags.map((flag) => flag.id),
+            findingIds: existing?.findingIds ?? [],
+            actionIds: existing?.actionIds ?? [],
+            remedyOutcomes: existing?.remedyOutcomes ?? [],
+            usage:
+              existing?.usage ?? sessionReviewUsage(cause, undefined, Math.max(0, attempts - 1)),
+            inputPreview: capture.storedPreview,
+          }
+          if (!routeDecision.ok) {
+            next = appendSessionReviewRecord(next, {
+              ...baseRecord,
+              status: attempts >= ASSESSMENT_BOUNDS.maxAttempts ? 'overdue' : 'overdue',
+              overdueSince: existing?.overdueSince ?? now,
+              overdueCause: routeDecision.error.message,
+              error: routeDecision.error.message,
+              capabilityGap: routeDecision.error.message,
+            })
+            next = claimDueSessions(next, rootSessionId, now)
+            changed = true
+            continue
+          }
+          if (route === undefined) continue
+          next = appendSessionReviewRecord(next, baseRecord)
+          next = claimDueSessions(next, rootSessionId, now)
+          changed = true
+          recorded.push({
+            capture,
+            record: baseRecord,
+            route: route.kind,
+            ...(route.kind === 'flash_subagent'
+              ? {
+                  provider: route.provider,
+                  ...(route.model === undefined ? {} : { model: route.model }),
+                  ...(route.reasoningEffort === undefined
+                    ? {}
+                    : { reasoningEffort: route.reasoningEffort }),
+                }
+              : {}),
+          })
+        }
+        return { review: next, changed, result: recorded }
+      },
+    )
+    if (launches === undefined) return
+    let directMechanicalExecuted = false
+    for (const launch of launches ?? []) {
+      const key = `${foldPath(workspace)}\u0000${launch.record.reviewId}`
+      if (this.sessionReviewRunning.has(key)) continue
+      this.sessionReviewRunning.add(key)
+      try {
+        const request: SessionReviewModelRequest = {
+          reviewId: launch.capture.reviewId,
+          rootSessionId: launch.capture.rootSessionId,
+          route: launch.route,
+          ...(launch.provider === undefined ? {} : { provider: launch.provider }),
+          ...(launch.model === undefined ? {} : { model: launch.model }),
+          ...(launch.reasoningEffort === undefined
+            ? {}
+            : { reasoningEffort: launch.reasoningEffort }),
+          prompt: launch.capture.prompt,
+          maxOutputTokens: ASSESSMENT_BOUNDS.maxOutputTokens,
+          maxInputCharacters: ASSESSMENT_BOUNDS.maxInputCharacters,
+          timeoutMs: ASSESSMENT_BOUNDS.timeoutMs,
+          readOnly: true,
+          reviewAuthority: false,
+          delegation: 'none',
+        }
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), ASSESSMENT_BOUNDS.timeoutMs)
+        ;(timer as { unref?: () => void }).unref?.()
+        let model: SessionReviewModelResult
+        try {
+          model = await this.runSessionReviewModel(
+            workspace,
+            launch.capture.rootSessionId,
+            request,
+            controller.signal,
+          )
+        } catch (error) {
+          model = {
+            completed: false,
+            error: error instanceof Error ? error.message : String(error),
+          }
+        } finally {
+          clearTimeout(timer)
+        }
+        if (!model.completed) {
+          await this.mutateSessionReview(workspace, now, (review) => {
+            const prior = review.reviews[launch.record.reviewId]
+            if (prior === undefined) return { review, changed: false, result: undefined }
+            const nextRecord: SessionReviewRecord = {
+              ...prior,
+              status: 'overdue',
+              overdueSince: prior.overdueSince ?? now,
+              overdueCause: model.error ?? 'the bounded semantic review did not complete',
+              error: model.error ?? 'the bounded semantic review did not complete',
+              capabilityGap: model.error ?? 'the bounded semantic review did not complete',
+              usage: sessionReviewUsage(prior.cause, model.usage, prior.retries),
+            }
+            return {
+              review: appendSessionReviewRecord(review, nextRecord),
+              changed: true,
+              result: undefined,
+            }
+          })
+          continue
+        }
+        const validated = validateSessionReviewResult(
+          launch.capture,
+          model.result ?? model.text,
+          now,
+        )
+        if (!validated.ok) {
+          await this.mutateSessionReview(workspace, now, (review) => {
+            const prior = review.reviews[launch.record.reviewId]
+            if (prior === undefined) return { review, changed: false, result: undefined }
+            const nextRecord: SessionReviewRecord = {
+              ...prior,
+              status: 'invalid',
+              error: validated.reason,
+              overdueSince: prior.overdueSince ?? now,
+              overdueCause: `invalid semantic review output: ${validated.reason}`,
+              usage: sessionReviewUsage(prior.cause, model.usage, prior.retries),
+            }
+            return {
+              review: appendSessionReviewRecord(review, nextRecord),
+              changed: true,
+              result: undefined,
+            }
+          })
+          continue
+        }
+        let deliveredActions: readonly SessionReviewAction[] = []
+        const completion = await this.mutateSessionReview<{
+          readonly stopped: boolean
+          readonly record?: SessionReviewRecord
+          readonly actions: readonly SessionReviewAction[]
+          readonly state: ExecutionRegistryState
+        }>(workspace, now, (review, base) => {
+          const root = review.sessions[launch.capture.rootSessionId]
+          if (
+            !this.sessionReviewEnabled ||
+            this.disposed ||
+            root === undefined ||
+            root.status === 'stopped' ||
+            root.status === 'completed'
+          ) {
+            const prior = review.reviews[launch.record.reviewId]
+            const nextRecord =
+              prior === undefined
+                ? prior
+                : {
+                    ...prior,
+                    status: 'stopped' as const,
+                    error: 'session stopped or completed before validation',
+                  }
+            return {
+              review:
+                nextRecord === undefined ? review : appendSessionReviewRecord(review, nextRecord),
+              changed: nextRecord !== undefined,
+              result: { stopped: true, actions: [], state: { ...base, sessionReviews: review } },
+            }
+          }
+          const prior = review.reviews[launch.record.reviewId] ?? launch.record
+          const usage = sessionReviewUsage(prior.cause, model.usage, prior.retries)
+          const nextReviewAt = this.nextSessionReviewAt(review, launch.capture.rootSessionId, now)
+          const activeExecution = Object.values(base.executions).find(
+            (summary) =>
+              summary.rootSessionId === launch.capture.rootSessionId &&
+              summary.state !== 'stopped' &&
+              summary.state !== 'stopping' &&
+              summary.state !== 'completed' &&
+              summary.state !== 'failed' &&
+              base.stopped[summary.executionId] === undefined,
+          )
+          const authorization =
+            activeExecution === undefined
+              ? undefined
+              : base.authorizations[activeExecution.authorizationId]
+          const occupiedWriters =
+            activeExecution?.lanes.filter((lane) =>
+              ['reserved', 'preparing', 'starting', 'running', 'recovering'].includes(lane.state),
+            ).length ?? 0
+          const proposals: SessionReviewActionProposal[] = validated.value.actions.map(
+            (action) => ({
+              ...(action.id === undefined ? {} : { id: action.id }),
+              kind: action.kind,
+              description: action.description,
+              owner: action.owner,
+              ...(action.obligationId === undefined ? {} : { obligationId: action.obligationId }),
+              ...(action.laneId === undefined ? {} : { laneId: action.laneId }),
+              ...(action.expectedEffect === undefined
+                ? {}
+                : { expectedEffect: action.expectedEffect }),
+              ...(action.verificationCriterion === undefined
+                ? {}
+                : { verificationCriterion: action.verificationCriterion }),
+              ...(action.kind === 'owner_clarification' ? { requiresOwnerDecision: true } : {}),
+            }),
+          )
+          const actionPlan = planSessionReviewActions({
+            reviewId: launch.capture.reviewId,
+            createdAt: now,
+            findings: validated.value.findings,
+            proposals,
+            ...(authorization === undefined || activeExecution === undefined
+              ? {}
+              : {
+                  authority: {
+                    authorization,
+                    readyLaneIds: activeExecution.lanes
+                      .filter((lane) => ['ready', 'planned', 'capacity_wait'].includes(lane.state))
+                      .map((lane) => lane.id),
+                    availableCapacity: Math.max(
+                      0,
+                      Math.min(activeExecution.writingLimit, activeExecution.maxWriteLanes) -
+                        occupiedWriters,
+                    ),
+                  },
+                }),
+          })
+          const treeSessionIds = new Set(launch.capture.treeSessionIds)
+          const previousBottlenecks = Object.values(review.bottlenecks).filter(
+            (bottleneck) =>
+              treeSessionIds.has(bottleneck.subject) ||
+              bottleneck.subject === launch.capture.rootSessionId,
+          )
+          const modelBottlenecks = validated.value.bottlenecks
+          const observedCauses = new Set(modelBottlenecks.map((bottleneck) => bottleneck.cause))
+          const bottleneckAssessment = assessSessionReviewBottlenecks({
+            now,
+            previous: previousBottlenecks,
+            actions: actionPlan.actions,
+            observations: [
+              ...modelBottlenecks.map((bottleneck) => ({
+                id: bottleneck.id,
+                cause: bottleneck.cause,
+                description: bottleneck.description,
+                owner: bottleneck.owner,
+                subject: bottleneck.subject,
+                evidence: 'semantic review reported this bottleneck',
+              })),
+              ...previousBottlenecks
+                .filter(
+                  (bottleneck) =>
+                    bottleneck.status !== 'released' && !observedCauses.has(bottleneck.cause),
+                )
+                .map((bottleneck) => ({
+                  id: bottleneck.id,
+                  cause: bottleneck.cause,
+                  description: bottleneck.description,
+                  owner: bottleneck.owner,
+                  subject: bottleneck.subject,
+                  evidence: 'previous bottleneck remains unresolved at the next review',
+                })),
+            ],
+          })
+          const remedyOutcomes = [
+            ...prior.remedyOutcomes.filter(
+              (outcome) =>
+                !bottleneckAssessment.outcomes.some(
+                  (next) =>
+                    next.bottleneckId === outcome.bottleneckId &&
+                    next.actionId === outcome.actionId,
+                ),
+            ),
+            ...bottleneckAssessment.outcomes,
+          ].slice(-50)
+          const actionIds = actionPlan.actions.map((action) => action.id)
+          const coverageFact = sessionReviewCoverageFact({
+            reviewId: launch.capture.reviewId,
+            coveredSessionIds: validated.value.result.coveredSessionIds,
+            coveredObligations: validated.value.coveredObligations,
+            uncoveredObligations: validated.value.uncoveredObligations,
+            findingIds: validated.value.findings.map((finding) => finding.id),
+            actionIds,
+          })
+          const {
+            overdueSince: _clearedOverdueSince,
+            overdueCause: _clearedOverdueCause,
+            error: _clearedError,
+            capabilityGap: _clearedCapabilityGap,
+            ...priorValidated
+          } = prior
+          void _clearedOverdueSince
+          void _clearedOverdueCause
+          void _clearedError
+          void _clearedCapabilityGap
+          const record: SessionReviewRecord = {
+            ...priorValidated,
+            status: 'validated',
+            validatedAt: now,
+            nextReviewAt,
+            coveredSessionIds: validated.value.result.coveredSessionIds,
+            coveredObligations: validated.value.coveredObligations,
+            uncoveredObligations: validated.value.uncoveredObligations,
+            missingObligations: validated.value.missingObligations,
+            findingIds: validated.value.findings.map((finding) => finding.id),
+            actionIds,
+            remedyOutcomes,
+            usage,
+            summary:
+              validated.value.findings.length === 0 ? coverageFact : validated.value.result.summary,
+          }
+          const applied = applyValidatedSessionReview(
+            review,
+            launch.capture,
+            {
+              ...validated.value,
+              actions: actionPlan.actions,
+              bottlenecks: [],
+            },
+            record,
+            now,
+          )
+          const bottlenecks: Record<string, SessionReviewBottleneck> = {
+            ...applied.bottlenecks,
+          }
+          for (const bottleneck of bottleneckAssessment.bottlenecks) {
+            bottlenecks[bottleneck.id] = bottleneck
+          }
+          const appliedWithBottlenecks = { ...applied, bottlenecks }
+          const openActions = actionIds
+            .map((id) => appliedWithBottlenecks.actions[id])
+            .filter((action): action is SessionReviewAction => action !== undefined)
+          return {
+            review: appliedWithBottlenecks,
+            changed: true,
+            result: {
+              stopped: false,
+              record,
+              actions: openActions,
+              state: { ...base, sessionReviews: appliedWithBottlenecks },
+            },
+          }
+        })
+        if (completion === undefined || completion.stopped || completion.record === undefined)
+          continue
+        if (completion.actions.length > 0) {
+          deliveredActions = await this.deliverSessionReviewActions(
+            workspace,
+            launch.capture.rootSessionId,
+            completion.record,
+            completion.actions,
+            completion.state,
+            now,
+          )
+          const statusById = new Map(deliveredActions.map((action) => [action.id, action]))
+          await this.mutateSessionReview(workspace, now, (review) => {
+            const actions: Record<string, SessionReviewAction> = { ...review.actions }
+            let changed = false
+            for (const action of deliveredActions) {
+              if (
+                actions[action.id] !== undefined &&
+                JSON.stringify(actions[action.id]) !== JSON.stringify(action)
+              ) {
+                actions[action.id] = action
+                changed = true
+              }
+            }
+            const decisions = { ...review.ownerDecisions }
+            for (const action of deliveredActions) {
+              if (
+                action.delivery !== 'owner_clarification' &&
+                action.kind !== 'owner_clarification'
+              )
+                continue
+              if (decisions[action.id] !== undefined) continue
+              decisions[action.id] = {
+                id: action.id,
+                sessionId: launch.capture.rootSessionId,
+                question: action.description,
+                requestedAt: now,
+                status: 'open',
+                releaseCondition:
+                  action.verificationCriterion ??
+                  action.expectedEffect ??
+                  'owner answers the clarification',
+              }
+              changed = true
+            }
+            if (deliveredActions.some((action) => action.status === 'executed') && actions) {
+              directMechanicalExecuted ||= deliveredActions.some(
+                (action) => action.status === 'executed' && action.delivery === 'direct_mechanical',
+              )
+            }
+            return {
+              review: changed ? { ...review, actions, ownerDecisions: decisions } : review,
+              changed,
+              result: undefined,
+            }
+          })
+          void statusById
+        }
+      } finally {
+        this.sessionReviewRunning.delete(key)
+      }
+    }
+    if (directMechanicalExecuted) void this.requestReconcile(workspace).catch(() => undefined)
+  }
+
   async recordOwnerEvent(event: OwnerEventInput): Promise<OwnerIntakeResult> {
     if (this.disposed) return { status: 'ignored', reason: 'the execution service is disposed' }
+    if (this.sessionReviewConfigured && this.sessionReviewEnabled) {
+      const sourceKind = event.sourceKind
+      const authenticated =
+        sourceKind === 'direct_owner_event' ||
+        sourceKind === 'structured_owner_action' ||
+        sourceKind === 'authenticated_clarification'
+      if (authenticated) {
+        await this.observeSessionPrompt({
+          workspaceId: event.workspaceId,
+          repositoryId: event.repositoryId,
+          sessionId: event.rootSessionId,
+          rootSessionId: event.rootSessionId,
+          role: 'root',
+          ...(event.text === undefined ? {} : { ownerRequest: event.text }),
+          requestEventId: event.eventId,
+          ...(event.childDelegation === undefined
+            ? {}
+            : { childDelegation: event.childDelegation, delegationSource: sourceKind }),
+        })
+      }
+    }
     if (!this.enabled) {
       return { status: 'ignored', reason: 'continuous execution is disabled' }
     }
@@ -2137,6 +3470,9 @@ export class ContinuousExecutionManager implements ExecutionService {
     if (loaded.status !== 'ok') return
     const state = loaded.state as ManagerRegistryState
     const rootSessionId = state.executions[executionId]?.rootSessionId
+    if (rootSessionId !== undefined) {
+      await this.closeSessionReview(workspace, rootSessionId, 'stopped', 'stop')
+    }
     const rootAgent =
       rootSessionId === undefined
         ? undefined
@@ -2246,7 +3582,11 @@ export class ContinuousExecutionManager implements ExecutionService {
 
   /** Stop every active managed execution owned by a root session. */
   async stopSession(workspace: string, sessionId: string, reason?: string): Promise<void> {
-    if (!this.enabled || this.disposed) return
+    if (this.disposed) return
+    if (this.sessionReviewEnabled) {
+      await this.closeSessionReview(workspace, sessionId, 'stopped', 'stop')
+    }
+    if (!this.enabled) return
     const loaded = await this.readVerified(workspace)
     if (loaded.status !== 'ok') return
     const active = Object.values(loaded.state.executions).filter(
@@ -2852,7 +4192,11 @@ export class ContinuousExecutionManager implements ExecutionService {
     return loaded.status === 'ok' ? loaded.state : EMPTY_EXECUTION_REGISTRY
   }
 
-  async projection(workspace: string, now?: number): Promise<ExecutionProjection> {
+  async projection(
+    workspace: string,
+    now?: number,
+    sessionId?: string,
+  ): Promise<ExecutionProjection> {
     const at = now ?? this.now()
     const loaded = await this.readVerified(workspace)
     if (loaded.status === 'unavailable') {
@@ -2865,7 +4209,11 @@ export class ContinuousExecutionManager implements ExecutionService {
       ...(observations === undefined ? {} : { observations }),
       availability: 'available' as const,
     } as unknown as Parameters<typeof projectExecutionStatus>[0]
-    return projectExecutionStatus(source, { workspaceId: workspace, now: at })
+    return projectExecutionStatus(source, {
+      workspaceId: workspace,
+      now: at,
+      ...(sessionId === undefined ? {} : { sessionId }),
+    })
   }
 
   private runtimeLimit(runtime: SubagentRuntime | undefined): number | undefined {
@@ -3144,9 +4492,9 @@ export class ContinuousExecutionManager implements ExecutionService {
   }
 
   private async requestReconcile(workspace: string, _event?: SchedulerEvent): Promise<void> {
-    if (!this.enabled || this.disposed) return
+    if ((!this.enabled && !this.sessionReviewEnabled) || this.disposed) return
     await this.reconcileChangeLeadInputs(workspace)
-    if (this.options.runtime === undefined) return
+    if (this.options.runtime === undefined && !this.sessionReviewEnabled) return
     const key = await this.stateFile(workspace)
     const previous = this.reconcileQueues.get(key) ?? Promise.resolve()
     const next = previous.catch(() => undefined).then(() => this.reconcileOnce(workspace))
@@ -3158,8 +4506,10 @@ export class ContinuousExecutionManager implements ExecutionService {
   }
 
   private async reconcileOnce(workspace: string): Promise<void> {
-    if (this.disposed || !this.enabled) return
+    if (this.disposed || (!this.enabled && !this.sessionReviewEnabled)) return
     await this.reconcileChangeLeadInputs(workspace)
+    if (this.sessionReviewEnabled) await this.reconcileSessionReviews(workspace)
+    if (!this.enabled) return
     let loaded = await this.readVerified(workspace)
     if (loaded.status !== 'ok') return
     const active = (state: ExecutionRegistryState): boolean =>

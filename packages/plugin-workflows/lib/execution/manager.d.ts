@@ -2,12 +2,14 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { SubagentRuntime } from '@deepseek-ai/dsh-subagent';
 import { type ManagedLaneGateContext } from '../gates.js';
 import type { HostAuth } from '../host-auth.js';
+import type { ReviewerMap } from '../review.js';
 import type { ReviewLiveEntry } from '../review-status.js';
-import { type ChangeLeadAssignment, type ChangeLeadPhase, type ContinuousExecutionConfig, type DeliveryMilestone, type ExecutionRegistryState, type ExecutionResponse, type ExecutionSummary, type IntegrationBatchRecord } from './contracts.js';
+import { type ChangeLeadAssignment, type ChangeLeadPhase, type ContinuousExecutionConfig, type DeliveryMilestone, type ExecutionRegistryState, type ExecutionResponse, type ExecutionSummary, type IntegrationBatchRecord, type SessionReviewConfig, type SessionReviewObservationInput } from './contracts.js';
 import type { RuntimeAssignmentObservation } from './dispatch.js';
 import { type IntegrationBatchGateRequest, type IntegrationBatchGateResult, type RootIntegrationAuthorizeInput, type RootIntegrationResult, type VerifyIntegrationBatchResult } from './integration.js';
 import type { AssessmentMetricInput } from './metrics.js';
 import { type AssessmentRouteObservation, type ExecutionObservations, type ExecutionProjection } from './projection.js';
+import { type SessionReviewRedFlagInput } from './redflags.js';
 import { type ExecutionBeginInput, type ExecutionBeginResult, type ExecutionCaller, type ExecutionService, type ExecutionStatusInput, type ExecutionStatusResult, type ExecutionStopInput, type ExecutionStopResult, type OwnerEventInput, type OwnerIntakeResult, type ScopeResolver } from './scope.js';
 export interface LeadReturnObligation {
     readonly obligationId: string;
@@ -28,6 +30,7 @@ export interface LeadReturnObligation {
     readonly messageId?: string;
     readonly reason?: string;
 }
+type SessionReviewSignals = Omit<SessionReviewRedFlagInput, 'now' | 'previousFlags' | 'agents' | 'obligations' | 'ownerDecisions'>;
 export interface WorkerStartDeclaration {
     readonly sessionId: string;
     readonly callId: string;
@@ -109,6 +112,50 @@ export interface ContinuousExecutionHostAdapter {
     runtime(): SubagentRuntime | undefined;
     agent(sessionId: string): Agent | undefined;
     observations?: (workspace: string, state: ExecutionRegistryState) => Promise<ExecutionObservations | undefined> | ExecutionObservations | undefined;
+    deliverSessionReview?: (input: {
+        readonly sessionId: string;
+        readonly rootSessionId: string;
+        readonly text: string;
+        readonly reviewId: string;
+        readonly kind: 'agent_steer';
+    }) => Promise<{
+        readonly delivered: boolean;
+        readonly messageId?: string;
+        readonly reason?: string;
+    }> | {
+        readonly delivered: boolean;
+        readonly messageId?: string;
+        readonly reason?: string;
+    };
+}
+export interface SessionReviewModelRequest {
+    readonly reviewId: string;
+    readonly rootSessionId: string;
+    readonly route: 'flash_subagent' | 'lead_read_only';
+    readonly provider?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+    readonly prompt: string;
+    readonly maxOutputTokens: number;
+    readonly maxInputCharacters: number;
+    readonly timeoutMs: number;
+    readonly readOnly: true;
+    readonly reviewAuthority: false;
+    readonly delegation: 'none';
+}
+export interface SessionReviewModelResult {
+    readonly completed: boolean;
+    readonly result?: unknown;
+    readonly text?: string;
+    readonly error?: string;
+    readonly usage?: {
+        readonly inputTokens?: number;
+        readonly outputTokens?: number;
+        readonly unknown?: boolean;
+    };
+}
+export interface SessionReviewModelRunner {
+    run(request: SessionReviewModelRequest, signal?: AbortSignal): Promise<SessionReviewModelResult>;
 }
 export interface MetricsObservationSource {
     recordAssessment?(input: AssessmentMetricInput): boolean;
@@ -148,6 +195,10 @@ export interface MetricsObservationSource {
 }
 export interface ContinuousExecutionManagerOptions {
     readonly config: ContinuousExecutionConfig;
+    readonly sessionReview?: Partial<SessionReviewConfig>;
+    readonly reviewers?: ReviewerMap;
+    readonly sessionReviewRunner?: SessionReviewModelRunner;
+    readonly sessionReviewLeadRunner?: SessionReviewModelRunner;
     readonly resolver: ScopeResolver;
     readonly auth?: () => Promise<HostAuth | undefined>;
     readonly now?: () => number;
@@ -166,7 +217,13 @@ export interface ContinuousExecutionManagerOptions {
 export declare class ContinuousExecutionManager implements ExecutionService {
     readonly config: ContinuousExecutionConfig;
     readonly enabled: boolean;
+    readonly sessionReviewConfig: SessionReviewConfig;
+    readonly sessionReviewEnabled: boolean;
     private readonly options;
+    private readonly sessionReviewConfigured;
+    private readonly sessionReviewHydrated;
+    private readonly sessionReviewRunning;
+    private readonly reviewProcessSessions;
     private readonly stateFiles;
     private readonly repositoryKeys;
     private readonly observationQueues;
@@ -181,6 +238,11 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     private timer;
     constructor(options: ContinuousExecutionManagerOptions);
     private now;
+    private sessionReviewIntervalMs;
+    private stripReviewProcessSessions;
+    private mutateSessionReview;
+    private redFlagInputFor;
+    private refreshSessionReviewFlags;
     private stateFile;
     private repositoryKey;
     private matchesRepository;
@@ -199,6 +261,41 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     private cycleAssessments;
     private runAssessmentCycle;
     private assessMilestones;
+    /**
+     * Observe an ordinary root prompt or subagent independently of authorization,
+     * goal presence, OpenSpec scope, or execution_begin.
+     */
+    recordSessionReviewSignals(workspace: string, signals: SessionReviewSignals): Promise<void>;
+    observeSessionPrompt(input: SessionReviewObservationInput): Promise<{
+        readonly ok: boolean;
+        readonly sessionId?: string;
+        readonly reason?: string;
+    }>;
+    /** Record active work, progress evidence, token usage, or a verified owner wait. */
+    recordSessionActivity(input: {
+        readonly workspaceId: string;
+        readonly sessionId: string;
+        readonly kind?: string;
+        readonly observedAt?: number;
+        readonly tokens?: {
+            readonly input: number;
+            readonly output: number;
+            readonly unknown?: boolean;
+        };
+        readonly progress?: boolean;
+        readonly waitingForOwner?: boolean;
+    }): Promise<void>;
+    /** Pause or resume a tree only for a verified authenticated owner decision wait. */
+    recordSessionOwnerWait(workspaceId: string, rootSessionId: string, waiting: boolean): Promise<void>;
+    /** A subagent exit pauses its own clock while the lead may still have work. */
+    pauseExitedSubagentSession(workspaceId: string, sessionId: string): Promise<void>;
+    /** Disarm review automation on stop, completion, or disabled rollout. */
+    closeSessionReview(workspaceId: string, sessionId: string, status: 'stopped' | 'completed', reason?: 'completion' | 'stop' | 'disabled'): Promise<void>;
+    private nextSessionReviewAt;
+    isReviewProcessSession(sessionId: string): boolean;
+    private runSessionReviewModel;
+    private deliverSessionReviewActions;
+    private reconcileSessionReviews;
     recordOwnerEvent(event: OwnerEventInput): Promise<OwnerIntakeResult>;
     begin(caller: ExecutionCaller, input: ExecutionBeginInput): Promise<ExecutionResponse<ExecutionBeginResult>>;
     status(caller: ExecutionCaller, input: ExecutionStatusInput): Promise<ExecutionResponse<ExecutionStatusResult>>;
@@ -227,7 +324,7 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     dispose(): Promise<void>;
     get isDisposed(): boolean;
     snapshotState(workspace: string): Promise<ExecutionRegistryState>;
-    projection(workspace: string, now?: number): Promise<ExecutionProjection>;
+    projection(workspace: string, now?: number, sessionId?: string): Promise<ExecutionProjection>;
     private runtimeLimit;
     private runtimeEnvironment;
     private observationsFor;
@@ -481,3 +578,4 @@ export type ReleaseChangeLeadResult = {
     readonly reason: string;
 };
 export declare function createContinuousExecutionManager(options: ContinuousExecutionManagerOptions): ContinuousExecutionManager;
+export {};

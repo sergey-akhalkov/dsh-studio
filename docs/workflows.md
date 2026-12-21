@@ -331,6 +331,136 @@ opening another set. Separate packages alone do not justify expanding the active
 - **A fix lane keeps the win.** When a lane fixes a performance path, its brief requires before and
   after measurements, so correctness cannot silently cost the speed the path existed for.
 
+## Session Execution Review
+
+Session Execution Review is the Host's always-on review layer for every active root session and
+subagent, independent of goals, OpenSpec changes, slash commands, and explicit `execution_begin`
+registration. The Host observes ordinary prompts through every supported launch path, attributes
+each subagent to its parent session tree, and keeps partial or unresolved scope reviewable as an
+observed obligation without creating an execution authorization, granting write authority, or
+blocking independent work. Observation is separate from managed-execution authorization: managed
+write actions still require accepted scope, while review coverage is validated against the captured
+owner request, observed obligations, input digest, and evidence.
+
+### Active time and interval
+
+The Host durably accumulates active time per session and working context across turns, prompts,
+checkpoints, worker completions, and Host restarts. Model, tool, and reasoning work, executing jobs
+and workers, and waits for workers or resources all count as active; accumulation pauses only when
+the Host verifies that no independent active work remains and the sole wait is an authenticated
+owner answer or decision, and resumes on release. Intermediate events and restarts never reset
+accumulated time or postpone a due review.
+
+`sessionReview` is configured on the `dsh-studio-workflows` row with `enabled` (boolean, default
+`true`) and `activeIntervalMinutes` (integer `1` through `1440`, default `30`); invalid values and
+unknown fields are rejected by their full field name. A review becomes due at each multiple of the
+interval: at the 30-minute default, sessions with 30, 60, and 90 accumulated active minutes require
+reviews at each boundary, busy workers or tool calls cannot defer them, and a review that cannot
+start is recorded as overdue with a visible cause and bounded reconciliation. The interval and
+enabled flag are the only Session Execution Review settings; the existing `continuousExecution`
+configuration remains for managed write admission and capacity, and its legacy
+`assessmentIntervalSeconds` value is accepted for compatibility but no longer schedules a second
+periodic semantic review. One unified scheduler covers periodic Session Execution Review and
+managed-execution milestone reviews, coalescing due sessions in one tree into one bounded review
+that records coverage for each due session. The existing `/workflows` command and `workflows` tool
+are unchanged and add no review-start action; Session Execution Review is configured on the
+Workflows row and reported through the existing Workflows execution and timeline surfaces.
+
+### Deterministic red flags
+
+The Host computes deterministic process-health red flags on Host events and the reconciliation
+loop without model calls. Checks cover repeated review rounds after `FINDINGS` on an unchanged input
+digest or without an intervening worktree change; repeated identical failed commands, builds, or
+tests with no relevant change; stalled, exited, or idle agents with unfinished obligations;
+compatible free capacity while an independent ready lane waits; long waits for resources, workers,
+or decisions; active time and token usage increasing without verified progress; blocked gates with
+no next action and cyclic workflow transitions without result change; recurrence after a claimed
+fix; and unresolved owner decisions or stale obligations that block completion. Each flag records
+its kind, severity, subject, evidence references, first-seen time, and suggested owner or action.
+Flags are visible immediately and included in the next semantic review, but they never reset or
+replace the active-time schedule and never invoke a model call on their own.
+
+### Bounded semantic review and route
+
+At each due threshold the Host freezes a bounded, minimized review input: the authenticated owner
+request or requests, current scope and unresolved obligations, plan/tasks and worktree/commit
+evidence, session tree and active-time totals, deterministic red flags, capacity and reservations,
+and previous findings, actions, and remedy outcomes. Credentials, secret values, private keys,
+unrelated sessions, and unrelated workspace content are stripped or redacted before the request
+reaches the reviewer and before snapshots, records, or projections are stored.
+
+The review is read-only, has no review, write, merge, archive, or delegation authority, and routes
+through the existing assessment-route selection using the authenticated delegation restriction
+persisted with the observation. By default it uses `reviewers.flash` (shipped `provider: spawn`,
+`model: deepseek-flash`, `reasoningEffort: max`) under the shared child limit, with bounded input
+and output tokens, runtime, and retries enforced at the actual launch boundary, including an
+effective output token limit no greater than `ASSESSMENT_BOUNDS.maxOutputTokens`; when the runtime
+cannot enforce required restrictions or bounds, no assessment starts and a visible capability gap
+remains. When the owner forbids child delegation, the review runs as a bounded read-only assessment
+in the authorized lead context without launching a child and without gaining review authority.
+Ordinary Flash unavailability without such a prohibition leaves the review visibly pending or
+overdue with its cause and bounded retry, never silently substituting another agent and never
+blocking already authorized independent work. A result that omits a required obligation,
+contradicts evidence, or claims success without evidence is rejected as invalid rather than
+recorded as validated coverage.
+
+### Subagent hierarchy, delivery, and corrective actions
+
+Every subagent accumulates its own active time, obligations, and red flags in its parent session
+tree. A review triggered by a subagent threshold still examines the complete owner request and
+every unfinished obligation of the whole root tree using Host-supplied full-tree context; a result
+limited to the subagent's slice is rejected. Subagent findings and actions stay within the
+assignment and inherited restrictions, and a subagent that needs another worker reports to its
+lead or planner rather than spawning an assessor or worker; assessor and reviewer children do not
+recursively create semantic reviews.
+
+Validated findings produce bounded structured actions within existing authority or a concrete
+unresolved blocker. Authorized mechanical actions such as dispatching or queueing an authorized
+independent lane run directly. Findings that need the active agent's judgment are delivered as one
+bounded visible Host steer (`agent.steer` with role `user` and the non-owner
+`workflows-session-review` source, not an owner message) queued at the next safe step without
+interrupting the current tool. A review with no action sends no message and only updates the review
+record and projection. Subagent findings roll up into the lead's consolidated message; owner
+decisions go through clarification. Each bottleneck keeps a stable identity and first-seen time,
+the next review records whether its remedy released, changed, or failed to release it, unresolved
+items retain their original age across unrelated events, and a review that emits only prose without
+obligations, actions, or explicit unresolved reasons is incomplete.
+
+### Persistence, stop, rollback, and cost
+
+Accumulated active time, due markers, review captures, validated results, red flags, actions, remedy
+outcomes, and cancellation generations persist under the private execution coordination state with
+bounded retention, and Host restart restores pending or overdue reviews without duplicating
+in-flight work. User stop, session completion, withdrawn authority, or `sessionReview.enabled` set
+to `false` immediately prevents new reviews and corrective actions; late timer callbacks, reviewer
+completions, or recovery scans cannot rearm automation, and pending records remain readable.
+Rollback sets `sessionReview.enabled: false`, stops new periodic reviews and actions, and preserves
+retained review records, red flags, pending obligations, existing assignments, review evidence,
+worktrees, and every unrelated Workflows setting. No rollback clears Harness homes or resets
+unrelated changes.
+
+Existing Workflows execution and timeline surfaces, including ordinary sessions without an
+execution id in `sessionRuns` history and timeline rows isolated from neighboring sessions, expose
+bounded read-only projections of review state, accumulated active time, next due time, covered and
+uncovered obligations, red flags with severity, findings, actions, remedy outcomes, and
+timer-versus-event model usage including retries and unknown token usage. Projection reads are
+side-effect free and apply the same secret and private-context redaction.
+
+Cost is bounded: deterministic checks make no model calls, due sessions in one tree coalesce into
+one review, inputs, outputs, runtime, and retries are bounded, and usage records timer and event
+triggers and retries separately with unknown usage marked explicitly. A continuously active hour
+costs two periodic reviews per active tree at the 30-minute default, with event-driven milestone
+reviews, retries, and out-of-phase subagent thresholds counted separately; the previous 900-second
+cadence cost four per hour. A review worker's own completion releases capacity and triggers
+ordinary reconciliation but never creates another semantic review solely because that worker
+ended.
+
+`require-repair-before-rereview` remains a separate immediate guardrail: it synchronously prevents
+`workflows start` on an unchanged digest after `FINDINGS` and allows a `needs_repair` turn close
+before tokens are spent. Session Execution Review consumes the same review records, digests, and
+gate outcomes as evidence for red flags and verifies whether that guardrail changed behavior; it
+does not replace the enforcement or wait for a periodic threshold to stop a review loop.
+
 ## Continuous execution
 
 Workflows can manage implementation through `continuousExecution` on the `dsh-studio-workflows`
@@ -355,39 +485,43 @@ opaque shell or code-runner channels stay refused for managed workers because th
 cannot be verified. A root session with an accepted owner authorization may use shell, code-runner,
 and patch tools for verification and repository operations.
 
+[Session Execution Review](#session-execution-review) observes every root session and subagent
+independently of this managed admission path: an unresolved ordinary prompt remains observed and
+reviewable without creating a blocking intake or gaining write authority.
+
 ### Configuration and rollout
 
 `continuousExecution` accepts only these fields:
 
-| Field                       | Contract                                                                                                 |
-| --------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `enabled`                   | boolean; disabling it or the engine prevents new managed admissions while retained status stays readable |
-| `maxWriteLanes`             | positive integer repository writing ceiling; the verified shipped value is `8`                           |
-| `assessmentIntervalSeconds` | integer `1` through `900`; omitted defaults to `900`                                                     |
+| Field                       | Contract                                                                                                                       |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `enabled`                   | boolean; disabling it or the engine prevents new managed admissions while retained status stays readable                       |
+| `maxWriteLanes`             | positive integer repository writing ceiling; the verified shipped value is `8`                                                 |
+| `assessmentIntervalSeconds` | integer `1` through `900`; omitted defaults to `900`; accepted for compatibility and no longer schedules a periodic assessment |
 
 The Workflows Host rejects invalid values by their full field name (for example
 `continuousExecution.assessmentIntervalSeconds` for null, a string, zero, negative, fractional or
 above 900, and `continuousExecution.maxWriteLanes` for zero, negative or fractional) and rejects
-unknown fields. The shipped setup enables continuous execution with the verified
-`maxWriteLanes: 8` and `assessmentIntervalSeconds: 900`. Disable
-`continuousExecution.enabled` to roll back to ordinary manual orchestration; keep every unrelated
-Workflows, reviewer, passive-autostart, checkpoint and goal-continuity setting unchanged. No setup
-row sets `maxActiveSubagents`, so the shared Team child pool stays at the runtime default of eight.
+unknown fields for `sessionReview` too: `sessionReview.enabled` must be a boolean and
+`sessionReview.activeIntervalMinutes` an integer from `1` through `1440`. The shipped setup enables
+Session Execution Review with `enabled: true` and `activeIntervalMinutes: 30` alongside continuous
+execution with the verified `maxWriteLanes: 8` and legacy `assessmentIntervalSeconds: 900`.
+Disable `sessionReview.enabled` to roll back periodic review and `continuousExecution.enabled` to
+roll back managed admission; each keeps every unrelated Workflows, reviewer, passive-autostart,
+checkpoint, goal-continuity setting and retained record unchanged. No setup row sets
+`maxActiveSubagents`, so the shared Team child pool stays at the runtime default of eight.
 
-The 900-second interval is the maximum quiet gap between semantic assessments of an active
-execution. Owner experience places drift toward serial work within roughly 15 minutes; session
-retro flags width at most one over an episode of at least 40 steps or 20 active minutes, which
-misses a serial tail after initial overlap, and the shipped 40-step checkpoint notice has no fixed
-duration. 900 seconds is the longest interval within that planning estimate and precedes the
-20-active-minute threshold by five minutes. At 900 seconds a quiet active hour gets four timer
-checks (at 900, 1,800, 2,700 and 3,600 seconds) instead of 60 at one minute, 93.3% fewer timer
-checks. No historical drift distribution is available: total token savings depend on events,
-retries and actual usage, and the interval, ceiling and route are measured before tuning.
+The 30-minute accumulated active default replaces the previous 900-second quiet gap: a
+continuously active hour gets two periodic semantic reviews per active tree (at 30 and 60 active
+minutes) instead of four, while deterministic red flags make no model calls and due sessions in one
+tree coalesce into one review. The interval is configurable from `1` through `1440` minutes for
+calibration without changing the required 30-minute default. Total cost still depends on
+event-driven milestone reviews, retries, out-of-phase subagent thresholds and actual usage, and the
+interval, ceiling and route are measured before tuning.
 
 ### Assessment triggers and deadlines
 
-The Host records a durable assessment obligation and initiates an assessment immediately at each
-milestone:
+Managed execution still triggers event-driven assessments immediately at each milestone:
 
 - accepted implementation intake, inventorying and decomposing all authorized work;
 - every managed root turn-close attempt, including turns without edits or task ticks;
@@ -399,43 +533,45 @@ milestone:
 - contract or dependency change, re-evaluating consumers and challenging obsolete dependencies;
 - integration transition, reconciling combined work, evidence and newly available capacity;
 - goal creation, material change or scope revision;
-- recovery or restored execution context, reconstructing pending work;
-- progress-review expiry, reconsidering all remaining work even with no other event.
+- recovery or restored execution context, reconstructing pending work.
 
-The timer is armed at intake. Every distinct initiation, including an expiry, sets the next quiet
-deadline one interval later, and deadlines persist across restarts. Polls, retries, unchanged
-output, busy workers and saturation never push a deadline back. An event arriving after an
-assessment's input snapshot freezes needs another pass; a running assessment cannot absorb it into
-stale results. Coincident expiry and event IDs captured before the snapshot share one assessment
-and count once, while earlier uncovered triggers retain their deadlines. The assessment's own
-worker ending releases capacity and triggers ordinary dispatch reconciliation, not a recursive
-semantic assessment solely because that worker ended. Within 60 seconds of the oldest uncovered
-trigger the Host records validated coverage or a visible overdue assessment with its cause,
-outstanding coverage and bounded recovery. Five-second reconciliation detects missed events and
-overdue work, and neither polling nor the 60-second diagnostic starts a periodic model call.
+The periodic schedule is the single [Session Execution Review](#session-execution-review)
+active-time scheduler, not a separate quiet-gap timer: the legacy
+`continuousExecution.assessmentIntervalSeconds` timer schedules no periodic model call, and
+intermediate events, retries, unchanged output, busy workers, saturation, and Host restarts never
+reset accumulated active time or push a due review back. An event arriving after an assessment's
+input snapshot freezes needs another pass; a running assessment cannot absorb it into stale
+results. Coincident triggers captured before the snapshot share one assessment and count once.
+The assessment's own worker ending releases capacity and triggers ordinary dispatch
+reconciliation, not a recursive semantic assessment solely because that worker ended. Within 60
+seconds of a managed milestone trigger the Host records validated coverage or a visible overdue
+assessment with its cause, outstanding coverage and bounded recovery. Five-second reconciliation
+detects missed events and overdue work, and neither polling nor the 60-second diagnostic starts a
+periodic model call.
 
 ### Suspended waits and stop
 
-The quiet timer is suspended only when the Host verifies that nothing but an authenticated owner
-decision or a verified external wait remains. Outstanding evidence is retained, the release is
-observed, and authorized release triggers immediate reassessment that rearms the timer for active
-work. An internal queue, a busy pool or an unexplored split cannot justify suspension. Stop,
-completion or loss of authority disarms the timer; a user stop, withdrawn authority or applicable
-continuation prohibition takes precedence over new execution actions, and late callbacks cannot
-rearm it.
+Session Execution Review active time is suspended only when the Host verifies that no independent
+active work remains and the only wait is an authenticated owner decision or answer. Outstanding
+evidence is retained, the release is observed, and accumulation resumes on release. An internal
+queue, a busy pool or an unexplored split cannot justify suspension. User stop, completion or loss
+of authority disarms the timer and prevents new reviews and actions; a user stop, withdrawn
+authority or applicable continuation prohibition takes precedence over new execution actions,
+pending records stay readable, and late callbacks cannot rearm automation.
 
 ### Assessment route
 
-By default the Host dispatches bounded read-only assessments through the configured
-`reviewers.flash` route (shipped `provider: spawn`, `model: deepseek-flash`,
-`reasoningEffort: max`) and validates each unit independently. This grants no review authority. If
-the effective route is unavailable, the coverage gap stays visible with bounded recovery; the Host
-never silently substitutes the lead or the Codex reviewer, and a slow assessment cannot block
-independently verified ready work. When only implementation delegation is forbidden, the lead
-implements and permitted read-only assessment and required independent review remain available.
-When all children are banned, assessment stays in the authorized lead context and a required
-independent review is blocked as an authority conflict (`OWNER_DECISION_REQUIRED`) with no
-self-approval until authenticated resolution.
+Session Execution Review and managed milestone assessments share the bounded read-only route in
+[Bounded semantic review and route](#bounded-semantic-review-and-route): `reviewers.flash` by
+default, enforced at the actual launch boundary, with no review, write, merge, archive or
+delegation authority. If the effective route is unavailable without an owner prohibition on child
+delegation, the coverage gap stays visible with bounded recovery; the Host never silently
+substitutes the lead or the Codex reviewer, and a slow assessment cannot block independently
+verified ready work. When only implementation delegation is forbidden, the lead implements and
+permitted read-only assessment and required independent review remain available. When all children
+are banned, assessment stays in the authorized lead context and a required independent review is
+blocked as an authority conflict (`OWNER_DECISION_REQUIRED`) with no self-approval until
+authenticated resolution.
 
 ### Limits
 
@@ -451,14 +587,17 @@ revision, lane fingerprint, limit and queue, supplies no reservation, assignment
 expires within 60 seconds or when capacity frees. The existing DSH child pool policy is unchanged.
 On a healthy controlled local Host the targets are p95 dispatch decision latency at most two
 seconds, maximum reconciliation interval five seconds, p95 review admission at most five seconds,
-reserved reviewer activation within five seconds, immediate milestone initiation, active quiet
-gaps within the configured interval, and validated coverage or a visible overdue status within 60
-seconds of the oldest uncovered trigger.
+reserved reviewer activation within five seconds, immediate milestone initiation, periodic reviews
+due at each accumulated active-time interval, and validated coverage or a visible overdue status
+within 60 seconds of the oldest uncovered trigger.
 
 ### Cost accounting
 
-The scheduler measures scheduling and assessment cost separately from parallelism: decision
-latency, preparation time, provider startup, assessment latency from the oldest captured trigger
+Session Execution Review cost bounds, coalescing, timer-versus-event trigger accounting, retries and
+unknown usage are documented under
+[Persistence, stop, rollback, and cost](#persistence-stop-rollback-and-cost). The scheduler
+measures managed execution cost separately from parallelism: decision latency, preparation time,
+provider startup, assessment latency from the oldest captured trigger
 to validated assessment, assessment coverage (examined authoritative obligations divided by all
 outstanding obligations), discovery latency, review admission and startup, lead return,
 integration wait, avoidable idle capacity, delivery overhead and delivery time. Assessment cost
@@ -475,14 +614,15 @@ time to restored overlap and delivery time before tuning the interval or ceiling
 
 ### Rollback
 
-Rollback disables `continuousExecution.enabled` through the existing Workflows configuration while
-preserving every unrelated configuration value. It prevents new managed admissions and retains
-execution records, pending obligations and existing worktrees. Active assignments, pending
-handoffs, assessments and capacity waits are reconciled before affected work returns to ordinary
-manual orchestration; existing review evidence, checkpoint gates, goals and repository contents
-remain available. A published rollback follows the repository's existing version-downgrade
-procedure. No rollback operation clears Harness homes, resets unrelated changes or removes
-unfinished worktrees.
+Rollback sets `sessionReview.enabled: false` to stop new periodic reviews and corrective actions and
+disables `continuousExecution.enabled` to prevent new managed admissions, while preserving every
+unrelated configuration value. It retains review records, red flags, pending obligations,
+execution records and existing worktrees, and retained review state stays readable. Active
+assignments, pending handoffs, assessments and capacity waits are reconciled before affected work
+returns to ordinary manual orchestration; existing review evidence, checkpoint gates, goals and
+repository contents remain available. A published rollback follows the repository's existing
+version-downgrade procedure. No rollback operation clears Harness homes, resets unrelated changes or
+removes unfinished worktrees.
 
 ### Change Leads
 

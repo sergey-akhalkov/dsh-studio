@@ -2,7 +2,11 @@ import { readFile, realpath, stat } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { type Definition, loadShippedDefinitions } from './definitions.js'
 import { MAX_REVIEW_RECORD_BYTES } from './evidence.js'
-import { type ExecutionProjection, unavailableExecutionProjection } from './execution/projection.js'
+import {
+  type ExecutionProjection,
+  scopeExecutionProjectionToSession,
+  unavailableExecutionProjection,
+} from './execution/projection.js'
 import { isInside } from './fs-change.js'
 import type { WorkflowHealth } from './health.js'
 import type { Journal, TriggerEvaluationRecord } from './journal.js'
@@ -134,6 +138,7 @@ export interface WorkflowApiServices {
    */
   readonly executionStatusFor?: (
     workspace: string,
+    sessionId?: string,
   ) => Promise<ExecutionProjection | undefined> | ExecutionProjection | undefined
 }
 
@@ -438,7 +443,15 @@ export function createWorkflowRoutes(services: WorkflowApiServices): FetchRoute[
       const executionLookup =
         services.executionStatusFor === undefined
           ? undefined
-          : () => services.executionStatusFor?.(resolved.workspace)
+          : async () => {
+              const execution = await services.executionStatusFor?.(
+                resolved.workspace,
+                resolved.session,
+              )
+              return execution === undefined
+                ? undefined
+                : scopeExecutionProjectionToSession(execution, resolved.session)
+            }
       let runs: RunView[] = await sessionRuns(
         resolved.workspace,
         resolved.session,
@@ -774,7 +787,11 @@ export function createWorkflowRoutes(services: WorkflowApiServices): FetchRoute[
       let execution: ExecutionProjection | undefined
       if (services.executionStatusFor !== undefined) {
         try {
-          execution = await services.executionStatusFor(resolved.workspace)
+          const projected = await services.executionStatusFor(resolved.workspace, resolved.session)
+          execution =
+            projected === undefined
+              ? undefined
+              : scopeExecutionProjectionToSession(projected, resolved.session)
         } catch {
           // An unreadable execution source is an explicit unknown, never a raw error leak.
           execution = unavailableExecutionProjection(Date.now())

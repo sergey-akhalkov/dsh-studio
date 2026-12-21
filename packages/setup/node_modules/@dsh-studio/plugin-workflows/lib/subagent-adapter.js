@@ -148,6 +148,33 @@ export function hostSubagentRunner(runtime, agent) {
             startState = 'idle';
             startError = undefined;
             startedAt = undefined;
+            const assessmentRequest = request;
+            const assessmentLaunch = assessmentRequest.readOnly !== undefined ||
+                assessmentRequest.reviewAuthority !== undefined ||
+                assessmentRequest.delegation !== undefined ||
+                assessmentRequest.bounds !== undefined;
+            if (assessmentLaunch) {
+                const bounds = assessmentRequest.bounds;
+                const maxTokens = bounds?.maxOutputTokens ?? assessmentRequest.maxOutputTokens;
+                const requestedMaxTokens = assessmentRequest.agentOptions?.maxTokens;
+                const validBound = typeof maxTokens === 'number' &&
+                    Number.isSafeInteger(maxTokens) &&
+                    maxTokens > 0 &&
+                    (requestedMaxTokens === undefined ||
+                        (typeof requestedMaxTokens === 'number' &&
+                            Number.isFinite(requestedMaxTokens) &&
+                            requestedMaxTokens > 0));
+                if (assessmentRequest.readOnly !== true ||
+                    assessmentRequest.reviewAuthority !== false ||
+                    assessmentRequest.delegation !== 'none' ||
+                    !validBound ||
+                    request.reviewer !== undefined ||
+                    request.role !== undefined) {
+                    const error = new ConfigError('bounded assessment launch refused: read-only, no review authority, no delegation, and a finite effective output token bound are required at the launch boundary');
+                    settleStart(error);
+                    throw error;
+                }
+            }
             const controller = signal ?? new AbortController().signal;
             const stopped = () => controller.aborted || request.cancelled?.() === true;
             // A missing provider is a run-time review failure with the target id and
@@ -165,6 +192,18 @@ export function hostSubagentRunner(runtime, agent) {
                     settleStart(error);
                     throw error;
                 }
+                if (assessmentLaunch &&
+                    provider
+                        ?.capabilities?.agentOptions !== true) {
+                    const error = new ConfigError(`bounded assessment launch refused: provider "${request.provider}" cannot enforce the effective output token limit, read-only and no-delegation restrictions`);
+                    settleStart(error);
+                    throw error;
+                }
+            }
+            else if (assessmentLaunch) {
+                const error = new ConfigError('bounded assessment launch refused: the runtime cannot verify provider capabilities for the effective output token limit, read-only and no-delegation restrictions');
+                settleStart(error);
+                throw error;
             }
             const role = roleTargetOf(request, provider);
             // A changed reviewer configuration or a moved checkout is a different
@@ -230,6 +269,13 @@ export function hostSubagentRunner(runtime, agent) {
                 ...(request.reasoningEffort === undefined
                     ? {}
                     : { reasoningEffort: request.reasoningEffort }),
+                ...(assessmentLaunch && assessmentRequest.bounds !== undefined
+                    ? {
+                        maxTokens: Math.min(typeof request.agentOptions?.maxTokens === 'number'
+                            ? request.agentOptions.maxTokens
+                            : assessmentRequest.bounds.maxOutputTokens, assessmentRequest.bounds.maxOutputTokens),
+                    }
+                    : {}),
             };
             // A review role child is a cataloged native subagent in every display
             // mode: its row is the execution surface the owner reads and stops, and
@@ -259,7 +305,7 @@ export function hostSubagentRunner(runtime, agent) {
             pendingTeardowns.push(unresolved);
             void activationGate.catch(() => undefined);
             try {
-                activation = await runtime.startActivation({
+                const activationSpec = {
                     provider: request.provider,
                     label: (request.label ?? `workflows ${request.provider}`).slice(0, 120),
                     // A role child is created under the owning root, not the invoking
@@ -272,8 +318,19 @@ export function hostSubagentRunner(runtime, agent) {
                     ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
                     signal: controller,
                     delivery,
-                });
+                    ...(assessmentLaunch
+                        ? {
+                            readOnly: true,
+                            reviewAuthority: false,
+                            delegation: 'none',
+                            toolFilter: { allow: [] },
+                            maxDepth: 0,
+                        }
+                        : {}),
+                };
+                activation = await runtime.startActivation(activationSpec);
                 resolveActivation(activation);
+                request.onChildStarted?.(String(activation.childId));
                 unresolved.dispose = () => activation.dispose();
             }
             catch (error) {

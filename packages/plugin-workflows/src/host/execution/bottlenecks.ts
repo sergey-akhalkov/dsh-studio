@@ -1,5 +1,14 @@
 import { createHash } from 'node:crypto'
-import type { BottleneckRecord } from './contracts.js'
+import type {
+  AuthorizationRecord,
+  BottleneckRecord,
+  SessionReviewAction,
+  SessionReviewActionKind,
+  SessionReviewBottleneck,
+  SessionReviewDelivery,
+  SessionReviewFinding,
+  SessionReviewRemedyOutcome,
+} from './contracts.js'
 
 /**
  * Outcome-based bottleneck assessment (D11). The scheduler calls
@@ -345,4 +354,604 @@ export function assessBottlenecks(input: BottleneckAssessmentInput): BottleneckA
     suppressedInvestigations,
     routeChanges,
   }
+}
+
+/**
+ * Corrective action planning for Session Execution Review (D7). Planning is
+ * pure: it classifies validated findings against existing authority and never
+ * executes, steers or persists by itself.
+ */
+
+export interface SessionReviewActionProposal {
+  readonly id?: string
+  readonly kind: SessionReviewActionKind
+  readonly description: string
+  readonly owner?: string
+  readonly obligationId?: string
+  readonly bottleneckId?: string
+  readonly laneId?: string
+  readonly expectedEffect?: string
+  readonly verificationCriterion?: string
+  /** Optional link to the finding that motivated this proposal. */
+  readonly findingId?: string
+  readonly requiresOwnerDecision?: boolean
+}
+
+export interface SessionReviewActionAuthority {
+  /** Authenticated managed execution authorization; omitted for observation-only sessions. */
+  readonly authorization?: AuthorizationRecord
+  /** Lanes already planned as ready and independent inside the authorization. */
+  readonly readyLaneIds?: readonly string[]
+  /** Compatible free capacity for mechanical admission; omitted means none. */
+  readonly availableCapacity?: number
+  /** True when the finding is raised by a subagent and must roll up to its lead. */
+  readonly subagent?: boolean
+  /** Owner receiving subagent roll-up; defaults to "lead". */
+  readonly leadOwner?: string
+}
+
+export interface SessionReviewActionInput {
+  readonly reviewId: string
+  readonly createdAt: number
+  readonly findings: readonly SessionReviewFinding[]
+  readonly proposals?: readonly SessionReviewActionProposal[]
+  readonly authority?: SessionReviewActionAuthority
+}
+
+export interface SessionReviewFindingDisposition {
+  readonly findingId: string
+  readonly owner: string
+  readonly actionIds: readonly string[]
+  readonly delivery: SessionReviewDelivery
+  readonly status: SessionReviewAction['status']
+  readonly blockedReason?: string
+}
+
+export interface SessionReviewActionPlan {
+  /** Every persisted action record, including explicit no_action classifications. */
+  readonly actions: readonly SessionReviewAction[]
+  /** Authorized direct mechanical actions to execute now. */
+  readonly executable: readonly SessionReviewAction[]
+  /** Actions delivered as one bounded non-owner Host steer. */
+  readonly steers: readonly SessionReviewAction[]
+  /** Owner decisions routed through clarification. */
+  readonly ownerClarifications: readonly SessionReviewAction[]
+  /** Actions refused or blocked with a concrete reason. */
+  readonly refused: readonly SessionReviewAction[]
+  /** One entry per input finding: every finding has an owner, an action, or a blocked reason. */
+  readonly findings: readonly SessionReviewFindingDisposition[]
+}
+
+function trimmed(value: string | undefined): string | undefined {
+  const result = value?.trim()
+  return result === undefined || result === '' ? undefined : result
+}
+
+function firstOwner(...candidates: Array<string | undefined>): string {
+  for (const candidate of candidates) {
+    const owner = trimmed(candidate)
+    if (owner !== undefined) return owner
+  }
+  return 'lead'
+}
+
+function sessionReviewActionId(reviewId: string, key: string): string {
+  return `sra-${createHash('sha256').update(`${reviewId}\u0000${key}`).digest('hex').slice(0, 16)}`
+}
+
+interface PlannedProposal {
+  readonly proposal: SessionReviewActionProposal
+  readonly finding: SessionReviewFinding | undefined
+  readonly findingIndex: number | undefined
+}
+
+/**
+ * Turn validated findings and proposed actions into classified, bounded
+ * SessionReviewAction records. Authorized independent lane dispatch executes
+ * directly; out-of-authority actions are refused; owner decisions become
+ * clarification; no-action findings produce a record with no execution or steer.
+ */
+export function planSessionReviewActions(input: SessionReviewActionInput): SessionReviewActionPlan {
+  const authority = input.authority
+  const authorization = authority?.authorization
+  const remaining = { capacity: Math.max(0, Math.floor(authority?.availableCapacity ?? 0)) }
+  const dispatchedLanes = new Set<string>()
+  const actions: SessionReviewAction[] = []
+  const actionById = new Map<string, SessionReviewAction>()
+  const linkedActionIds = new Map<number, string[]>()
+  const linkedProposalKeys = new Set<number>()
+
+  const findings = input.findings.map((finding, index) => ({ finding, index }))
+  const findingIndexFor = (
+    proposal: SessionReviewActionProposal,
+  ): { readonly finding: SessionReviewFinding; readonly index: number } | undefined => {
+    const findingId = trimmed(proposal.findingId)
+    if (findingId !== undefined) {
+      const byId = findings.find(({ finding }) => trimmed(finding.id) === findingId)
+      if (byId !== undefined) return byId
+    }
+    const obligationId = trimmed(proposal.obligationId)
+    if (obligationId !== undefined) {
+      const byObligation = findings.find(
+        ({ finding }) => trimmed(finding.obligationId) === obligationId,
+      )
+      if (byObligation !== undefined) return byObligation
+    }
+    const bottleneckId = trimmed(proposal.bottleneckId)
+    if (bottleneckId !== undefined) {
+      const byBottleneck = findings.find(
+        ({ finding }) =>
+          trimmed(finding.bottleneckId) === bottleneckId || trimmed(finding.id) === bottleneckId,
+      )
+      if (byBottleneck !== undefined) return byBottleneck
+    }
+    return undefined
+  }
+
+  const planned: PlannedProposal[] = []
+  for (const proposal of input.proposals ?? []) {
+    const linked = findingIndexFor(proposal)
+    if (linked !== undefined) linkedProposalKeys.add(linked.index)
+    planned.push({
+      proposal,
+      finding: linked?.finding,
+      findingIndex: linked?.index,
+    })
+  }
+  for (const { finding, index } of findings) {
+    if (linkedProposalKeys.has(index)) continue
+    const suggested = trimmed(finding.suggestedAction)
+    planned.push({
+      proposal:
+        suggested === undefined
+          ? {
+              kind: 'no_action',
+              description:
+                trimmed(finding.title) ?? trimmed(finding.description) ?? 'Finding needs no action',
+              findingId: finding.id,
+            }
+          : {
+              kind: 'agent_steer',
+              description: suggested,
+              findingId: finding.id,
+              ...(finding.obligationId === undefined ? {} : { obligationId: finding.obligationId }),
+              ...(finding.bottleneckId === undefined ? {} : { bottleneckId: finding.bottleneckId }),
+            },
+      finding,
+      findingIndex: index,
+    })
+  }
+
+  for (const entry of planned) {
+    const { proposal, finding, findingIndex } = entry
+    const kind = proposal.kind
+    const proposalOwner = firstOwner(proposal.owner, finding?.owner, authority?.leadOwner)
+    const description =
+      trimmed(proposal.description) ??
+      trimmed(finding?.title) ??
+      trimmed(finding?.description) ??
+      (kind === 'no_action' ? 'No action required' : '')
+    const laneId = trimmed(proposal.laneId)
+    const obligationId = trimmed(proposal.obligationId) ?? trimmed(finding?.obligationId)
+    const bottleneckId = trimmed(proposal.bottleneckId) ?? trimmed(finding?.bottleneckId)
+    const id =
+      trimmed(proposal.id) ??
+      sessionReviewActionId(
+        input.reviewId,
+        [
+          finding?.id ?? 'standalone',
+          kind,
+          laneId ?? '',
+          description,
+          String(findingIndex ?? ''),
+        ].join('\u0000'),
+      )
+    if (findingIndex !== undefined) {
+      const ids = linkedActionIds.get(findingIndex) ?? []
+      if (!ids.includes(id)) ids.push(id)
+      linkedActionIds.set(findingIndex, ids)
+    }
+    if (actionById.has(id)) continue
+
+    let delivery: SessionReviewDelivery
+    let status: SessionReviewAction['status'] = 'refused'
+    let owner = proposalOwner
+    let reason: string | undefined
+    let blockedReason: string | undefined
+    const refuse = (message: string): void => {
+      status = 'refused'
+      blockedReason = message
+    }
+    const block = (message: string): void => {
+      status = 'blocked'
+      blockedReason = message
+    }
+
+    if (proposal.requiresOwnerDecision === true || kind === 'owner_clarification') {
+      delivery = 'owner_clarification'
+      status = description === '' ? 'refused' : 'pending'
+      if (description === '') blockedReason = 'owner clarification has no question or description'
+    } else if (kind === 'no_action') {
+      delivery = 'no_action'
+      status = 'no_action'
+    } else if (
+      kind === 'dispatch_lane' ||
+      kind === 'queue_worker' ||
+      kind === 'unblock_dependency'
+    ) {
+      if (authority?.subagent === true) {
+        delivery = 'agent_steer'
+        status = 'pending'
+        owner = firstOwner(authority.leadOwner, 'lead')
+        reason = `subagent cannot execute ${kind}; request rolled up to lead`
+        if (description === '') refuse('action has no description')
+      } else {
+        delivery = 'direct_mechanical'
+        status = 'pending'
+        const laneAuthorized =
+          laneId !== undefined &&
+          (authority?.readyLaneIds !== undefined
+            ? authority.readyLaneIds.includes(laneId)
+            : (authorization?.units.includes(laneId) ?? false))
+        if (description === '') {
+          refuse('action has no description')
+        } else if (authorization === undefined) {
+          refuse('no authenticated execution authorization exists for this mechanical action')
+        } else if (laneId === undefined) {
+          refuse(`${kind} requires an authorized laneId`)
+        } else if (!laneAuthorized) {
+          refuse(`lane "${laneId}" is not an authorized ready independent lane`)
+        } else if (kind === 'unblock_dependency') {
+          status = 'pending'
+        } else if (dispatchedLanes.has(laneId)) {
+          block(`lane "${laneId}" already has a direct dispatch in this plan`)
+        } else if (remaining.capacity <= 0) {
+          block(`no compatible capacity is available for lane "${laneId}"`)
+        } else {
+          remaining.capacity -= 1
+          dispatchedLanes.add(laneId)
+          status = 'pending'
+        }
+      }
+    } else if (kind === 'agent_steer' || kind === 'flag_process_failure') {
+      delivery = 'agent_steer'
+      status = description === '' ? 'refused' : 'pending'
+      if (description === '') blockedReason = 'action has no description'
+    } else {
+      delivery = 'no_action'
+      refuse(`unsupported action kind "${String(kind)}"`)
+    }
+
+    const actionable = delivery !== 'no_action'
+    const record: SessionReviewAction = {
+      id,
+      kind,
+      delivery,
+      description: description === '' ? 'Unnamed session review action' : description,
+      ...(reason === undefined ? {} : { reason }),
+      owner,
+      status,
+      ...(obligationId === undefined ? {} : { obligationId }),
+      ...(bottleneckId === undefined ? {} : { bottleneckId }),
+      ...(laneId === undefined ? {} : { laneId }),
+      ...(actionable
+        ? {
+            expectedEffect: trimmed(proposal.expectedEffect) ?? description,
+            verificationCriterion:
+              trimmed(proposal.verificationCriterion) ??
+              (bottleneckId === undefined
+                ? 'next review verifies whether the finding is resolved or persisted'
+                : `next review verifies whether bottleneck ${bottleneckId} is released, persisted, or changed`),
+          }
+        : {}),
+      ...(blockedReason === undefined ? {} : { blockedReason }),
+      createdAt: input.createdAt,
+    }
+    actions.push(record)
+    actionById.set(id, record)
+  }
+
+  const dispositions: SessionReviewFindingDisposition[] = []
+  for (const { finding, index } of findings) {
+    const findingId = trimmed(finding.id) ?? `finding-${String(index + 1)}`
+    const ids = linkedActionIds.get(index) ?? []
+    const linked = ids
+      .map((id) => actionById.get(id))
+      .filter((action): action is SessionReviewAction => action !== undefined)
+    if (linked.length === 0) {
+      dispositions.push({
+        findingId,
+        owner: firstOwner(finding.owner, authority?.leadOwner),
+        actionIds: [],
+        delivery: 'no_action',
+        status: 'blocked',
+        blockedReason: 'finding has no owner action or no-action classification',
+      })
+      continue
+    }
+    const primary = linked.find((action) => action.delivery !== 'no_action') ?? linked[0]
+    if (primary === undefined) continue
+    const pending = linked.filter((action) => action.status === 'pending')
+    const executed = linked.filter((action) => action.status === 'executed')
+    const failed = linked.filter(
+      (action) => action.status === 'refused' || action.status === 'blocked',
+    )
+    const allNoAction = linked.every((action) => action.status === 'no_action')
+    const blockedReasons = failed
+      .map((action) => action.blockedReason)
+      .filter((value): value is string => value !== undefined)
+    const status: SessionReviewAction['status'] =
+      pending.length > 0
+        ? 'pending'
+        : executed.length > 0
+          ? 'executed'
+          : allNoAction
+            ? 'no_action'
+            : (failed[0]?.status ?? primary.status)
+    const blockedReason =
+      pending.length === 0 && executed.length === 0 && failed.length > 0
+        ? blockedReasons.join('; ') || 'action was not authorized'
+        : undefined
+    dispositions.push({
+      findingId,
+      owner: firstOwner(finding.owner, primary.owner, authority?.leadOwner),
+      actionIds: ids,
+      delivery: primary.delivery,
+      status,
+      ...(blockedReason === undefined ? {} : { blockedReason }),
+    })
+  }
+
+  return {
+    actions,
+    executable: actions.filter(
+      (action) => action.delivery === 'direct_mechanical' && action.status === 'pending',
+    ),
+    steers: actions.filter(
+      (action) => action.delivery === 'agent_steer' && action.status === 'pending',
+    ),
+    ownerClarifications: actions.filter(
+      (action) => action.delivery === 'owner_clarification' && action.status === 'pending',
+    ),
+    refused: actions.filter((action) => action.status === 'refused' || action.status === 'blocked'),
+    findings: dispositions,
+  }
+}
+
+/**
+ * Stable Session Review bottleneck signature from cause and optional subject.
+ */
+export function sessionReviewBottleneckSignature(cause: string, subject?: string): string {
+  const normalizedCause = cause.trim()
+  const normalizedSubject = subject?.trim() ?? ''
+  return normalizedSubject === '' ? normalizedCause : `${normalizedCause}::${normalizedSubject}`
+}
+
+export interface SessionReviewBottleneckObservation {
+  readonly id?: string
+  readonly cause: string
+  readonly description?: string
+  readonly owner?: string
+  readonly subject?: string
+  /** Authenticated/verified evidence that the expected release condition now holds. */
+  readonly releaseObserved?: boolean
+  /** Verified evidence that the bottleneck changed shape instead of releasing. */
+  readonly changedObserved?: boolean
+  readonly evidence?: string
+  readonly remedyActionId?: string
+  readonly expectedEffect?: string
+  readonly verificationCriterion?: string
+}
+
+export interface SessionReviewBottleneckInput {
+  readonly now: number
+  readonly observations: readonly SessionReviewBottleneckObservation[]
+  readonly previous?: readonly SessionReviewBottleneck[]
+  /** Actions planned in this review; a pending action linked by bottleneckId becomes the remedy. */
+  readonly actions?: readonly SessionReviewAction[]
+}
+
+export interface SessionReviewBottleneckAssessment {
+  /** Persisted next state for every observed or previously unresolved bottleneck. */
+  readonly bottlenecks: readonly SessionReviewBottleneck[]
+  /** Bottlenecks not yet verified as released. */
+  readonly active: readonly SessionReviewBottleneck[]
+  /** Previous remedies verified in this review as released, persisted or changed. */
+  readonly outcomes: readonly SessionReviewRemedyOutcome[]
+}
+
+function sessionReviewBottleneckId(signature: string): string {
+  return `srb-${createHash('sha256').update(signature).digest('hex').slice(0, 16)}`
+}
+
+/**
+ * Reconcile Session Review bottlenecks across reviews. Identity is derived from
+ * the stable signature (or retained from a matching prior id); firstSeenAt is
+ * never reset while the bottleneck remains unresolved. Observed outcomes of
+ * previous remedies are emitted as released, persisted or changed.
+ */
+export function assessSessionReviewBottlenecks(
+  input: SessionReviewBottleneckInput,
+): SessionReviewBottleneckAssessment {
+  const previous = input.previous ?? []
+  const previousBySignature = new Map<string, SessionReviewBottleneck>()
+  const previousById = new Map<string, SessionReviewBottleneck>()
+  for (const record of previous) {
+    previousBySignature.set(record.signature, record)
+    previousById.set(record.id, record)
+  }
+  const linkedRemedy = new Map<string, SessionReviewAction>()
+  for (const action of input.actions ?? []) {
+    if (action.status !== 'pending' && action.status !== 'executed') continue
+    const bottleneckId = trimmed(action.bottleneckId)
+    if (bottleneckId !== undefined) linkedRemedy.set(bottleneckId, action)
+  }
+
+  const matched = new Set<string>()
+  const seenSignatures = new Set<string>()
+  const bottlenecks: SessionReviewBottleneck[] = []
+  const outcomes: SessionReviewRemedyOutcome[] = []
+
+  for (const observation of input.observations) {
+    const cause = observation.cause.trim()
+    if (cause === '') continue
+    const subject = trimmed(observation.subject)
+    const signature = sessionReviewBottleneckSignature(cause, subject)
+    if (seenSignatures.has(signature)) continue
+    seenSignatures.add(signature)
+    const observationId = trimmed(observation.id)
+    const bySignature = previousBySignature.get(signature)
+    const prior =
+      bySignature !== undefined && !matched.has(bySignature.id)
+        ? bySignature
+        : observationId !== undefined
+          ? previousById.get(observationId)
+          : undefined
+    const priorUsable = prior !== undefined && !matched.has(prior.id) ? prior : undefined
+    if (priorUsable !== undefined) matched.add(priorUsable.id)
+    const signatureChanged = priorUsable !== undefined && priorUsable.signature !== signature
+    const id = priorUsable?.id ?? sessionReviewBottleneckId(signature)
+    const firstSeenAt = priorUsable?.firstSeenAt ?? input.now
+    const linked = linkedRemedy.get(id)
+    const explicitRemedy = trimmed(observation.remedyActionId)
+    const priorRemedy = priorUsable?.remedyActionId
+    const remedyActionId =
+      explicitRemedy ??
+      (priorUsable === undefined || priorUsable.status === 'released' ? undefined : priorRemedy)
+    const nextRemedyActionId = explicitRemedy ?? trimmed(linked?.id) ?? remedyActionId
+    const expectedEffect =
+      trimmed(observation.expectedEffect) ??
+      trimmed(linked?.expectedEffect) ??
+      priorUsable?.expectedEffect
+    const verificationCriterion =
+      trimmed(observation.verificationCriterion) ??
+      trimmed(linked?.verificationCriterion) ??
+      priorUsable?.verificationCriterion
+    const description = trimmed(observation.description) ?? priorUsable?.description ?? cause
+    const owner = firstOwner(observation.owner, priorUsable?.owner)
+    const evidence = trimmed(observation.evidence)
+
+    let status: SessionReviewBottleneck['status']
+    let newOutcome: SessionReviewRemedyOutcome | undefined
+    const outcomeActionId = priorRemedy ?? priorUsable?.lastOutcome?.actionId
+    if (observation.releaseObserved === true) {
+      status = 'released'
+      newOutcome = {
+        bottleneckId: id,
+        ...(outcomeActionId === undefined ? {} : { actionId: outcomeActionId }),
+        outcome: 'released',
+        observedAt: input.now,
+        evidence: evidence ?? 'release condition observed',
+      }
+    } else if (observation.changedObserved === true || signatureChanged) {
+      status = 'changed'
+      if (
+        priorUsable !== undefined &&
+        (priorRemedy !== undefined || observation.changedObserved === true)
+      ) {
+        newOutcome = {
+          bottleneckId: id,
+          ...(outcomeActionId === undefined ? {} : { actionId: outcomeActionId }),
+          outcome: 'changed',
+          observedAt: input.now,
+          evidence:
+            evidence ??
+            (signatureChanged
+              ? `bottleneck changed from "${priorUsable?.signature ?? ''}" to "${signature}"`
+              : 'bottleneck changed'),
+        }
+      }
+    } else if (priorUsable?.status === 'released') {
+      // A previously released signature observed again is unresolved again;
+      // retain its original identity and first-seen time.
+      status = 'open'
+    } else if (priorRemedy !== undefined) {
+      status = 'open'
+      newOutcome = {
+        bottleneckId: id,
+        actionId: priorRemedy,
+        outcome: 'persisted',
+        observedAt: input.now,
+        evidence: evidence ?? `bottleneck persisted after action ${priorRemedy}`,
+      }
+    } else {
+      status = 'open'
+    }
+    if (newOutcome !== undefined) outcomes.push(newOutcome)
+    bottlenecks.push({
+      id,
+      signature,
+      cause,
+      description,
+      subject: subject ?? cause,
+      owner,
+      firstSeenAt,
+      lastSeenAt: input.now,
+      status,
+      ...(nextRemedyActionId === undefined ? {} : { remedyActionId: nextRemedyActionId }),
+      ...(expectedEffect === undefined ? {} : { expectedEffect }),
+      ...(verificationCriterion === undefined ? {} : { verificationCriterion }),
+      ...(newOutcome === undefined
+        ? priorUsable?.lastOutcome === undefined
+          ? {}
+          : { lastOutcome: priorUsable.lastOutcome }
+        : { lastOutcome: newOutcome }),
+    })
+  }
+
+  for (const prior of previous) {
+    if (matched.has(prior.id)) continue
+    bottlenecks.push(prior)
+  }
+
+  return {
+    bottlenecks,
+    active: bottlenecks.filter((bottleneck) => bottleneck.status !== 'released'),
+    outcomes,
+  }
+}
+
+export interface SessionReviewCoverageInput {
+  readonly reviewId: string
+  readonly coveredSessionIds: readonly string[]
+  readonly coveredObligations: readonly string[]
+  readonly uncoveredObligations?: readonly string[]
+  readonly findingIds?: readonly string[]
+  readonly actionIds?: readonly string[]
+}
+
+function uniqueNonEmpty(values: readonly string[]): string[] {
+  const result: string[] = []
+  for (const value of values) {
+    const normalized = value.trim()
+    if (normalized !== '' && !result.includes(normalized)) result.push(normalized)
+  }
+  return result
+}
+
+/**
+ * Concise coverage fact persisted even when a review finds nothing: a review
+ * with zero findings still records what it examined instead of only prose.
+ */
+export function sessionReviewCoverageFact(input: SessionReviewCoverageInput): string {
+  const sessions = uniqueNonEmpty(input.coveredSessionIds).length
+  const obligations = uniqueNonEmpty(input.coveredObligations).length
+  const uncovered = uniqueNonEmpty(input.uncoveredObligations ?? [])
+  const findings = input.findingIds?.length ?? 0
+  const actions = input.actionIds?.length ?? 0
+  const reviewId = trimmed(input.reviewId) ?? 'session review'
+  const plural = (count: number, noun: string): string =>
+    `${String(count)} ${noun}${count === 1 ? '' : 's'}`
+  const uncoveredFact =
+    uncovered.length === 0
+      ? '0 uncovered'
+      : `${String(uncovered.length)} uncovered (${uncovered.slice(0, 3).join(', ')}${
+          uncovered.length > 3 ? ', ...' : ''
+        })`
+  return [
+    `${reviewId} covered ${plural(sessions, 'session')} and ${plural(obligations, 'obligation')}`,
+    plural(findings, 'finding'),
+    uncoveredFact,
+    findings === 0 ? 'no corrective action required' : `${plural(actions, 'action')} planned`,
+  ].join('; ')
 }

@@ -199,7 +199,7 @@ describe('effective defaultOnPending in the working contract', () => {
     const assembled = assemble(prompt, 'enabled (reversible)').replace(/\s+/gu, ' ')
     expect(prompt.sections).toHaveLength(1)
     expect(assembled).toContain(
-      'Managed: Host auto-intake, whole-scope reassessment (milestones, quiet deadline)',
+      'Managed: Host auto-intake, whole-scope reassessment (milestones, always-on Session Execution Review every 30 accumulated active minutes)',
     )
     expect(assembled).toContain('early/late standalone lanes, worker reuse, review requests')
     expect(assembled).toContain('Host-confirmed assignments/verified waits')
@@ -238,6 +238,24 @@ describe('effective defaultOnPending in the working contract', () => {
       )
       expect(assembled).toContain(
         'manual name/description; managed authenticated assignment description/metadata, not DSH child name',
+      )
+    }
+  })
+
+  it('keeps Team, sequential, and restricted work inside the always-on prompt budget', () => {
+    const modes = [
+      { name: 'Team', defaultOnPending: true, assumptionPolicy: 'reversible' as const },
+      { name: 'sequential', defaultOnPending: true, assumptionPolicy: 'operational' as const },
+      { name: 'restricted', defaultOnPending: false, assumptionPolicy: undefined },
+    ]
+    for (const mode of modes) {
+      const { ctx, prompt } = fakeContext(mode.defaultOnPending, mode.assumptionPolicy)
+      apply(ctx)
+      const assembled = assemble(prompt, mode.name)
+      expect(Buffer.byteLength(assembled, 'utf8'), mode.name).toBeLessThanOrEqual(6300)
+      expect(Buffer.byteLength(assembled, 'utf8') / 4, mode.name).toBeLessThanOrEqual(1575)
+      expect(assembled).toContain(
+        'always-on Session Execution Review every 30 accumulated active minutes',
       )
     }
   })

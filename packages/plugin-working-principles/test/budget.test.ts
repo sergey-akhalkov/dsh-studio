@@ -302,7 +302,7 @@ describe('always-on contract budget', () => {
       contract.split('## Delegate only to parallelize')[1]?.split('## ')[0] ?? ''
     ).replace(/\s+/g, ' ')
     expect(delegation).toContain(
-      'Managed: Host auto-intake, whole-scope reassessment (milestones, quiet deadline)',
+      'Managed: Host auto-intake, whole-scope reassessment (milestones, always-on Session Execution Review every 30 accumulated active minutes)',
     )
     expect(delegation).toContain('early/late standalone lanes, worker reuse, review requests')
     expect(delegation).toContain('Host-confirmed assignments/verified waits')
@@ -317,6 +317,7 @@ describe('always-on contract budget', () => {
     expect(delegation).toContain(
       'Disabled/unsupported: note, keep tagged delegation, explicit review',
     )
+    expect(delegation).not.toContain('quiet deadline')
     expect(contract).not.toContain('## Managed execution')
     expect(contract).not.toContain('## Review dispatch')
   })

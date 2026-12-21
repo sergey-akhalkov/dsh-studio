@@ -284,12 +284,18 @@
     timeouts:
       review: 1800000
     # Continuous execution is enabled setup-wide with the verified repository
-    # ceiling and assessment interval. Rollback disables this flag and keeps
-    # every other Workflows setting.
+    # ceiling and legacy assessment interval. Rollback disables this flag and
+    # keeps every other Workflows setting.
     continuousExecution:
       enabled: true
       maxWriteLanes: 8
       assessmentIntervalSeconds: 900
+    # Session Execution Review is always on setup-wide for ordinary sessions
+    # and subagents at each 30 accumulated active minutes. Rollback disables
+    # this flag and keeps every other Workflows setting and retained records.
+    sessionReview:
+      enabled: true
+      activeIntervalMinutes: 30
 
 # Worktree cleanup: a safe daily sweep over merged and clean lane worktrees.
 # A configuration patch replaces the whole object, so every key is restated.

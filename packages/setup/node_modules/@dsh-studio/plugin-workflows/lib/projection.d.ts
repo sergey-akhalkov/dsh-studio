@@ -121,6 +121,12 @@ export declare function engineRuns(workspace: string, authenticatedRun?: Authent
 export declare function workspaceRuns(workspace: string, authenticatedRun?: AuthenticatedRunLookup): Promise<RunView[]>;
 /** A bounded history row for one continuous execution attributed to its root session. */
 export declare function executionRuns(projection: ExecutionProjection | undefined, sessionId: string): RunView[];
+/**
+ * Bounded timeline rows for durable Session Execution Reviews. Ordinary
+ * sessions without an execution id receive their own rows, isolated by root
+ * session and rendered only from the read-only projection.
+ */
+export declare function sessionReviewRuns(projection: ExecutionProjection | undefined, sessionId: string): RunView[];
 export type ExecutionProjectionLookup = ExecutionProjection | (() => Promise<ExecutionProjection | undefined> | ExecutionProjection | undefined);
 /** The requesting session's timeline: only attributed runs, in time order. */
 export declare function sessionRuns(workspace: string, sessionId: string, authenticatedRun?: AuthenticatedRunLookup, execution?: ExecutionProjectionLookup): Promise<RunView[]>;

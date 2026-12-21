@@ -2,7 +2,11 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
-import { resolveContinuousExecutionConfig } from '../../src/host/execution/contracts.ts'
+import {
+  resolveContinuousExecutionConfig,
+  resolveSessionReviewConfig,
+  SESSION_REVIEW_INTERVAL_LIMITS,
+} from '../../src/host/execution/contracts.ts'
 import { DEFAULT_RUNTIME_CHILD_LIMIT } from '../../src/host/execution/scheduler.ts'
 
 interface DefaultsRow {
@@ -55,6 +59,7 @@ const EXPECTED_WORKFLOWS_CONFIG = {
   reviewQueue: { enabled: true, maxAttempts: 3, baseDelayMs: 5000, maxDelayMs: 60000 },
   timeouts: { review: 1800000 },
   continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+  sessionReview: { enabled: true, activeIntervalMinutes: 30 },
 }
 
 const EXPECTED_GOAL_CONTINUITY_CONFIG = {
@@ -149,5 +154,19 @@ describe('continuous execution setup defaults', () => {
       ok: true,
       config: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 600 },
     })
+  })
+
+  it('ships Session Execution Review enabled at the bounded 30-minute default', () => {
+    const workflows = row('dsh-studio-workflows')
+    expect(workflows.sessionReview).toEqual({ enabled: true, activeIntervalMinutes: 30 })
+    expect(resolveSessionReviewConfig(workflows.sessionReview)).toEqual({
+      ok: true,
+      config: { enabled: true, activeIntervalMinutes: 30 },
+    })
+    expect(resolveSessionReviewConfig(undefined)).toEqual({
+      ok: true,
+      config: { enabled: true, activeIntervalMinutes: 30 },
+    })
+    expect(SESSION_REVIEW_INTERVAL_LIMITS).toEqual({ min: 1, max: 1440 })
   })
 })
