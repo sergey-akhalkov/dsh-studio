@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { redactText, redactValue } from '../redact.js';
+import { redactPrivatePaths, redactText, redactValue } from '../redact.js';
 import { EMPTY_SESSION_REVIEW_REGISTRY, } from './contracts.js';
 import { ASSESSMENT_BOUNDS } from './planning.js';
 const LIMITS = {
@@ -17,7 +17,6 @@ const LIMITS = {
     bottlenecks: 100,
     decisions: 50,
 };
-const PRIVATE_PATH = /(?:\b[A-Za-z]:[\\/][^\s,;'")\]]*|\\\\[^\s,;'")\]]*|(?:\/(?:Users|home|root|var|tmp|opt|etc|private)\/)[^\s,;'")\]]*)/gu;
 function bounded(text, max) {
     const single = text.replace(/\s+/gu, ' ').trim();
     return single.length <= max ? single : `${single.slice(0, Math.max(0, max - 1))}…`;
@@ -27,7 +26,7 @@ function stableHash(value) {
 }
 /** Redact secrets and private absolute paths before review text is stored or sent. */
 export function sanitizeSessionReviewText(value, max) {
-    const redacted = redactText(value).replace(PRIVATE_PATH, '[private-path]');
+    const redacted = redactPrivatePaths(redactText(value), 'marker');
     return bounded(redacted, max);
 }
 function sanitizeList(values, max) {
@@ -270,7 +269,14 @@ export function observeSessionReview(state, input, now, intervalMs) {
             : { lastActivityKind: existing.lastActivityKind }),
     };
     const resumed = next.status === 'active' && existing?.status === 'paused'
-        ? { ...next, status: 'active', lastAccountedAt: now }
+        ? {
+            ...next,
+            status: 'active',
+            lastAccountedAt: now,
+            ...(next.nextReviewAt === null || next.due
+                ? {}
+                : { nextReviewAt: now + Math.max(0, next.nextDueActiveMs - next.activeMs) }),
+        }
         : next;
     const cleared = resumed.status === 'active' && resumed.pauseReason !== undefined
         ? (() => {
@@ -351,6 +357,9 @@ export function recordSessionReviewActivity(state, input, now, intervalMs) {
                 status: 'active',
                 lastAccountedAt: now,
                 updatedAt: at,
+                ...(entry.nextReviewAt === null || entry.due
+                    ? {}
+                    : { nextReviewAt: now + Math.max(0, entry.nextDueActiveMs - entry.activeMs) }),
             };
             delete copy.pauseReason;
             sessions[entry.sessionId] = copy;
@@ -533,9 +542,11 @@ export function captureSessionReview(state, rootSessionId, now, options = {}) {
         .slice(-30);
     const bottlenecks = Object.values(state.bottlenecks)
         .filter((entry) => entry.status === 'open' &&
-        (entry.subject === rootSessionId ||
-            tree.some((session) => session.sessionId === entry.subject) ||
-            tree.some((session) => session.bottleneckIds.includes(entry.id))))
+        (entry.rootSessionId === rootSessionId ||
+            (entry.rootSessionId === undefined &&
+                (entry.subject === rootSessionId ||
+                    tree.some((session) => session.sessionId === entry.subject) ||
+                    tree.some((session) => session.bottleneckIds.includes(entry.id))))))
         .slice(-LIMITS.bottlenecks);
     const remedyOutcomes = priorRecords.flatMap((record) => record.remedyOutcomes).slice(-30);
     const allSessions = options.executionState === undefined ? [] : Object.values(options.executionState.executions);
@@ -693,6 +704,13 @@ function normalizeSeverity(value) {
         ? value
         : 'medium';
 }
+function scopedReviewId(prefix, reviewId, localId) {
+    const digest = createHash('sha256')
+        .update(`${reviewId}\u0000${prefix}\u0000${localId}`)
+        .digest('hex')
+        .slice(0, 16);
+    return `${prefix}:${digest}`;
+}
 const VALID_OBLIGATION_STATUS = new Set([
     'covered',
     'completed',
@@ -812,8 +830,7 @@ export function validateSessionReviewResult(capture, raw, now) {
                 : known?.nextAction === undefined
                     ? {}
                     : { nextAction: known.nextAction }),
-            ...(item.requiresOwnerDecision === true ||
-                (item.requiresOwnerDecision !== false && known?.requiresOwnerDecision === true)
+            ...(item.requiresOwnerDecision === true || known?.requiresOwnerDecision === true
                 ? { requiresOwnerDecision: true }
                 : {}),
         };
@@ -845,10 +862,90 @@ export function validateSessionReviewResult(capture, raw, now) {
             return { ok: false, reason: `coverage omits captured obligation ${obligation.id}` };
         }
     }
+    const bottlenecksRaw = Array.isArray(record.bottlenecks) ? record.bottlenecks : [];
+    if (bottlenecksRaw.length > LIMITS.bottlenecks)
+        return { ok: false, reason: 'bottlenecks exceed bound' };
+    const bottlenecks = [];
+    const bottleneckReferences = new Map();
+    const bottleneckByCause = new Map();
+    const seenBottleneckIds = new Set();
+    for (const prior of capture.bottlenecks) {
+        bottleneckReferences.set(prior.id, prior.id);
+        bottleneckByCause.set(prior.cause, prior.id);
+    }
+    for (const entry of bottlenecksRaw) {
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
+            continue;
+        const item = entry;
+        const cause = typeof item.cause === 'string'
+            ? sanitizeSessionReviewText(item.cause, LIMITS.description)
+            : '';
+        if (cause === '')
+            continue;
+        const rawId = typeof item.id === 'string' && item.id.trim() !== ''
+            ? bounded(item.id, LIMITS.text)
+            : undefined;
+        if (rawId !== undefined) {
+            if (seenBottleneckIds.has(rawId)) {
+                return { ok: false, reason: `duplicate bottleneck id ${rawId}` };
+            }
+            seenBottleneckIds.add(rawId);
+        }
+        const subject = typeof item.subject === 'string' && item.subject.trim() !== ''
+            ? bounded(item.subject, LIMITS.text)
+            : capture.rootSessionId;
+        const prior = capture.bottlenecks.find((entry) => (rawId !== undefined && entry.id === rawId) ||
+            (entry.cause === cause && entry.subject === subject)) ?? capture.bottlenecks.find((entry) => entry.cause === cause);
+        const localId = rawId ?? `sb:${stableHash({ root: capture.rootSessionId, cause, subject }).slice(0, 14)}`;
+        const id = prior?.id ?? scopedReviewId('sb', capture.reviewId, localId);
+        const evidence = typeof item.evidence === 'string'
+            ? sanitizeSessionReviewText(item.evidence, LIMITS.evidence)
+            : '';
+        bottlenecks.push({
+            id,
+            signature: stableHash({
+                root: capture.rootSessionId,
+                cause,
+                subject,
+            }).slice(0, 16),
+            cause,
+            description: typeof item.description === 'string'
+                ? sanitizeSessionReviewText(item.description, LIMITS.summary)
+                : cause,
+            subject,
+            owner: typeof item.owner === 'string' && item.owner.trim() !== ''
+                ? bounded(redactText(item.owner), LIMITS.text)
+                : capture.rootSessionId,
+            firstSeenAt: prior?.firstSeenAt ?? now,
+            lastSeenAt: now,
+            status: 'open',
+            rootSessionId: capture.rootSessionId,
+            ...(item.releaseObserved === true ? { releaseObserved: true } : {}),
+            ...(item.changedObserved === true ? { changedObserved: true } : {}),
+            ...(evidence === '' ? {} : { evidence }),
+        });
+        bottleneckReferences.set(localId, id);
+        bottleneckReferences.set(id, id);
+        if (rawId !== undefined)
+            bottleneckReferences.set(rawId, id);
+        else
+            bottleneckReferences.set(cause, id);
+        bottleneckByCause.set(cause, id);
+    }
+    const resolveBottleneckReference = (value) => {
+        if (typeof value !== 'string' || value.trim() === '')
+            return undefined;
+        const raw = bounded(value, LIMITS.text);
+        return (bottleneckReferences.get(raw) ??
+            bottleneckByCause.get(raw) ??
+            scopedReviewId('sb', capture.reviewId, raw));
+    };
     const findingsRaw = Array.isArray(record.findings) ? record.findings : [];
     if (findingsRaw.length > LIMITS.findings)
         return { ok: false, reason: 'findings exceed bound' };
     const findings = [];
+    const findingReferences = new Map();
+    const seenFindingIds = new Set();
     for (const [index, entry] of findingsRaw.entries()) {
         if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
             continue;
@@ -861,18 +958,35 @@ export function validateSessionReviewResult(capture, raw, now) {
             : '';
         if (title === '' && description === '')
             continue;
+        const rawId = typeof item.id === 'string' && item.id.trim() !== ''
+            ? bounded(item.id, LIMITS.text)
+            : undefined;
+        if (rawId !== undefined && seenFindingIds.has(rawId)) {
+            return { ok: false, reason: `duplicate finding id ${rawId}` };
+        }
+        const localId = rawId ?? `finding:${stableHash({ title, description, index }).slice(0, 12)}`;
+        if (seenFindingIds.has(localId)) {
+            return { ok: false, reason: `duplicate finding id ${localId}` };
+        }
+        seenFindingIds.add(localId);
+        const id = scopedReviewId('finding', capture.reviewId, localId);
+        findingReferences.set(localId, id);
+        findingReferences.set(id, id);
+        if (rawId !== undefined)
+            findingReferences.set(rawId, id);
         const evidence = sanitizeList(item.evidence, 8);
+        const obligationId = typeof item.obligationId === 'string' && item.obligationId.trim() !== ''
+            ? bounded(item.obligationId, LIMITS.text)
+            : undefined;
+        const bottleneckId = resolveBottleneckReference(item.bottleneckId);
         findings.push({
-            id: typeof item.id === 'string' && item.id.trim() !== ''
-                ? bounded(item.id, LIMITS.text)
-                : `finding:${stableHash({ title, description, index }).slice(0, 12)}`,
+            id,
             severity: normalizeSeverity(item.severity),
             title: title === '' ? description.slice(0, 120) : title,
             description: description === '' ? title : description,
             evidence,
-            ...(typeof item.obligationId === 'string'
-                ? { obligationId: bounded(item.obligationId, LIMITS.text) }
-                : {}),
+            ...(obligationId === undefined ? {} : { obligationId }),
+            ...(bottleneckId === undefined ? {} : { bottleneckId }),
             ...(typeof item.owner === 'string' && item.owner.trim() !== ''
                 ? { owner: bounded(redactText(item.owner), LIMITS.text) }
                 : {}),
@@ -885,6 +999,7 @@ export function validateSessionReviewResult(capture, raw, now) {
     if (actionsRaw.length > LIMITS.actions)
         return { ok: false, reason: 'actions exceed bound' };
     const actions = [];
+    const seenActionIds = new Set();
     for (const [index, entry] of actionsRaw.entries()) {
         if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
             continue;
@@ -897,6 +1012,18 @@ export function validateSessionReviewResult(capture, raw, now) {
             : '';
         if (description === '')
             continue;
+        const rawId = typeof item.id === 'string' && item.id.trim() !== ''
+            ? bounded(item.id, LIMITS.text)
+            : undefined;
+        if (rawId !== undefined && seenActionIds.has(rawId)) {
+            return { ok: false, reason: `duplicate action id ${rawId}` };
+        }
+        const localId = rawId ?? `action:${stableHash({ kind, description, index }).slice(0, 12)}`;
+        if (seenActionIds.has(localId)) {
+            return { ok: false, reason: `duplicate action id ${localId}` };
+        }
+        seenActionIds.add(localId);
+        const id = scopedReviewId('action', capture.reviewId, localId);
         const delivery = kind === 'owner_clarification'
             ? 'owner_clarification'
             : kind === 'agent_steer' || kind === 'flag_process_failure'
@@ -904,10 +1031,19 @@ export function validateSessionReviewResult(capture, raw, now) {
                 : kind === 'no_action'
                     ? 'no_action'
                     : 'direct_mechanical';
+        const obligationId = typeof item.obligationId === 'string' && item.obligationId.trim() !== ''
+            ? bounded(item.obligationId, LIMITS.text)
+            : undefined;
+        const bottleneckId = resolveBottleneckReference(item.bottleneckId);
+        const rawFindingRef = typeof item.findingId === 'string' && item.findingId.trim() !== ''
+            ? bounded(item.findingId, LIMITS.text)
+            : undefined;
+        const findingId = rawFindingRef === undefined
+            ? undefined
+            : (findingReferences.get(rawFindingRef) ??
+                scopedReviewId('finding', capture.reviewId, rawFindingRef));
         actions.push({
-            id: typeof item.id === 'string' && item.id.trim() !== ''
-                ? bounded(item.id, LIMITS.text)
-                : `action:${stableHash({ kind, description, index }).slice(0, 12)}`,
+            id,
             kind,
             delivery,
             description,
@@ -916,9 +1052,9 @@ export function validateSessionReviewResult(capture, raw, now) {
                 : capture.rootSessionId,
             status: 'pending',
             createdAt: now,
-            ...(typeof item.obligationId === 'string'
-                ? { obligationId: bounded(item.obligationId, LIMITS.text) }
-                : {}),
+            ...(obligationId === undefined ? {} : { obligationId }),
+            ...(bottleneckId === undefined ? {} : { bottleneckId }),
+            ...(findingId === undefined ? {} : { findingId }),
             ...(typeof item.laneId === 'string' ? { laneId: bounded(item.laneId, LIMITS.text) } : {}),
             ...(typeof item.expectedEffect === 'string' && item.expectedEffect.trim() !== ''
                 ? { expectedEffect: sanitizeSessionReviewText(item.expectedEffect, LIMITS.description) }
@@ -928,45 +1064,6 @@ export function validateSessionReviewResult(capture, raw, now) {
                     verificationCriterion: sanitizeSessionReviewText(item.verificationCriterion, LIMITS.description),
                 }
                 : {}),
-        });
-    }
-    const bottlenecksRaw = Array.isArray(record.bottlenecks) ? record.bottlenecks : [];
-    if (bottlenecksRaw.length > LIMITS.bottlenecks)
-        return { ok: false, reason: 'bottlenecks exceed bound' };
-    const bottlenecks = [];
-    for (const [index, entry] of bottlenecksRaw.entries()) {
-        if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
-            continue;
-        const item = entry;
-        const cause = typeof item.cause === 'string'
-            ? sanitizeSessionReviewText(item.cause, LIMITS.description)
-            : '';
-        if (cause === '')
-            continue;
-        const prior = Object.values(stateBottlenecks(record)).find((entry) => entry.cause === cause);
-        bottlenecks.push({
-            id: typeof item.id === 'string' && item.id.trim() !== ''
-                ? bounded(item.id, LIMITS.text)
-                : `sb:${stableHash({ root: capture.rootSessionId, cause }).slice(0, 14)}`,
-            signature: stableHash({
-                root: capture.rootSessionId,
-                cause,
-                subject: item.subject ?? capture.rootSessionId,
-            }).slice(0, 16),
-            cause,
-            description: typeof item.description === 'string'
-                ? sanitizeSessionReviewText(item.description, LIMITS.summary)
-                : cause,
-            subject: typeof item.subject === 'string' && item.subject.trim() !== ''
-                ? bounded(item.subject, LIMITS.text)
-                : capture.rootSessionId,
-            owner: typeof item.owner === 'string' && item.owner.trim() !== ''
-                ? bounded(redactText(item.owner), LIMITS.text)
-                : capture.rootSessionId,
-            firstSeenAt: prior?.firstSeenAt ?? now,
-            lastSeenAt: now,
-            status: 'open',
-            ...(index < 0 ? {} : {}),
         });
     }
     return {
@@ -990,11 +1087,6 @@ export function validateSessionReviewResult(capture, raw, now) {
             bottlenecks,
         },
     };
-}
-// Validation is pure and has no registry parameter; this helper keeps prior
-// bottleneck lookup explicit at the call site instead of guessing from model output.
-function stateBottlenecks(_record) {
-    return [];
 }
 export function sessionReviewUsage(cause, raw, retries) {
     const entry = typeof raw === 'object' && raw !== null ? raw : {};
@@ -1080,6 +1172,7 @@ export function applyValidatedSessionReview(state, capture, value, record, now) 
         const prior = Object.values(next.bottlenecks).find((entry) => entry.signature === bottleneck.signature);
         bottlenecks[bottleneck.id] = {
             ...bottleneck,
+            rootSessionId: bottleneck.rootSessionId ?? capture.rootSessionId,
             ...(prior === undefined ? {} : { firstSeenAt: prior.firstSeenAt, lastSeenAt: now }),
         };
     }

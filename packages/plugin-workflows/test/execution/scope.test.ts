@@ -421,6 +421,56 @@ describe('session execution review records and observation', () => {
     expect(JSON.stringify(roundTripped.state)).not.toContain(secret)
   })
 
+  it('rejects ambiguous duplicate finding and action ids at validation', () => {
+    const interval = 1_800_000
+    let state = observeSessionReview(
+      emptySessionReviewState(),
+      { workspaceId: '/workspace', sessionId: 'root-duplicate-ids' },
+      1_000,
+      interval,
+    ).state
+    state = advanceSessionReviewClocks(state, 1_000 + interval, interval)
+    const captured = captureSessionReview(state, 'root-duplicate-ids', 1_000 + interval)
+    expect(captured.ok).toBe(true)
+    if (!captured.ok) return
+    const base = {
+      reviewId: captured.capture.reviewId,
+      inputDigest: captured.capture.inputDigest,
+      summary: 'Checked duplicate ids.',
+      coveredSessionIds: ['root-duplicate-ids'],
+      obligations: [],
+      findings: [],
+      actions: [],
+      bottlenecks: [],
+    }
+    const duplicateFindings = validateSessionReviewResult(
+      captured.capture,
+      {
+        ...base,
+        findings: [
+          { id: 'f1', severity: 'high', title: 'First', description: 'First', evidence: [] },
+          { id: 'f1', severity: 'high', title: 'Second', description: 'Second', evidence: [] },
+        ],
+      },
+      2_000,
+    )
+    expect(duplicateFindings.ok).toBe(false)
+    if (!duplicateFindings.ok) expect(duplicateFindings.reason).toContain('duplicate finding id')
+    const duplicateActions = validateSessionReviewResult(
+      captured.capture,
+      {
+        ...base,
+        actions: [
+          { id: 'a1', kind: 'agent_steer', description: 'First action' },
+          { id: 'a1', kind: 'agent_steer', description: 'Second action' },
+        ],
+      },
+      2_000,
+    )
+    expect(duplicateActions.ok).toBe(false)
+    if (!duplicateActions.ok) expect(duplicateActions.reason).toContain('duplicate action id')
+  })
+
   it('observes ordinary Russian and English prompts with unresolved scope and no write authority', () => {
     const interval = 30 * 60_000
     let state = emptySessionReviewState()

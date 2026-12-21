@@ -304,7 +304,8 @@ export function planSessionReviewActions(input) {
             findingIndex: index,
         });
     }
-    for (const entry of planned) {
+    const ownerDecisionObligations = new Set((input.ownerDecisionObligationIds ?? []).map((id) => id.trim()).filter((id) => id !== ''));
+    for (const [proposalIndex, entry] of planned.entries()) {
         const { proposal, finding, findingIndex } = entry;
         const kind = proposal.kind;
         const proposalOwner = firstOwner(proposal.owner, finding?.owner, authority?.leadOwner);
@@ -315,22 +316,24 @@ export function planSessionReviewActions(input) {
         const laneId = trimmed(proposal.laneId);
         const obligationId = trimmed(proposal.obligationId) ?? trimmed(finding?.obligationId);
         const bottleneckId = trimmed(proposal.bottleneckId) ?? trimmed(finding?.bottleneckId);
-        const id = trimmed(proposal.id) ??
-            sessionReviewActionId(input.reviewId, [
-                finding?.id ?? 'standalone',
-                kind,
-                laneId ?? '',
-                description,
-                String(findingIndex ?? ''),
-            ].join('\u0000'));
+        const proposalId = trimmed(proposal.id);
+        const id = sessionReviewActionId(input.reviewId, [
+            String(proposalIndex),
+            proposalId === undefined ? '' : `proposal:${proposalId}`,
+            finding?.id ?? 'standalone',
+            kind,
+            laneId ?? '',
+            description,
+            String(findingIndex ?? ''),
+        ].join('\u0000'));
+        if (actionById.has(id))
+            continue;
         if (findingIndex !== undefined) {
             const ids = linkedActionIds.get(findingIndex) ?? [];
             if (!ids.includes(id))
                 ids.push(id);
             linkedActionIds.set(findingIndex, ids);
         }
-        if (actionById.has(id))
-            continue;
         let delivery;
         let status = 'refused';
         let owner = proposalOwner;
@@ -344,7 +347,10 @@ export function planSessionReviewActions(input) {
             status = 'blocked';
             blockedReason = message;
         };
-        if (proposal.requiresOwnerDecision === true || kind === 'owner_clarification') {
+        const obligationRequiresOwnerDecision = obligationId !== undefined && ownerDecisionObligations.has(obligationId);
+        if (proposal.requiresOwnerDecision === true ||
+            obligationRequiresOwnerDecision ||
+            kind === 'owner_clarification') {
             delivery = 'owner_clarification';
             status = description === '' ? 'refused' : 'pending';
             if (description === '')
@@ -382,7 +388,8 @@ export function planSessionReviewActions(input) {
                     refuse(`${kind} requires an authorized laneId`);
                 }
                 else if (!laneAuthorized) {
-                    refuse(`lane "${laneId}" is not an authorized ready independent lane`);
+                    refuse(authority?.unavailableLaneReasons?.[laneId] ??
+                        `lane "${laneId}" is not an authorized ready independent lane`);
                 }
                 else if (kind === 'unblock_dependency') {
                     status = 'pending';
@@ -411,6 +418,7 @@ export function planSessionReviewActions(input) {
             refuse(`unsupported action kind "${String(kind)}"`);
         }
         const actionable = delivery !== 'no_action';
+        const findingId = trimmed(proposal.findingId) ?? trimmed(finding?.id);
         const record = {
             id,
             kind,
@@ -421,6 +429,7 @@ export function planSessionReviewActions(input) {
             status,
             ...(obligationId === undefined ? {} : { obligationId }),
             ...(bottleneckId === undefined ? {} : { bottleneckId }),
+            ...(findingId === undefined ? {} : { findingId }),
             ...(laneId === undefined ? {} : { laneId }),
             ...(actionable
                 ? {
@@ -501,8 +510,9 @@ export function sessionReviewBottleneckSignature(cause, subject) {
     const normalizedSubject = subject?.trim() ?? '';
     return normalizedSubject === '' ? normalizedCause : `${normalizedCause}::${normalizedSubject}`;
 }
-function sessionReviewBottleneckId(signature) {
-    return `srb-${createHash('sha256').update(signature).digest('hex').slice(0, 16)}`;
+function sessionReviewBottleneckId(signature, rootSessionId) {
+    const scope = rootSessionId === undefined || rootSessionId.trim() === '' ? '' : `${rootSessionId}\u0000`;
+    return `srb-${createHash('sha256').update(`${scope}${signature}`).digest('hex').slice(0, 16)}`;
 }
 /**
  * Reconcile Session Review bottlenecks across reviews. Identity is derived from
@@ -512,19 +522,24 @@ function sessionReviewBottleneckId(signature) {
  */
 export function assessSessionReviewBottlenecks(input) {
     const previous = input.previous ?? [];
+    const inputRoot = trimmed(input.rootSessionId);
     const previousBySignature = new Map();
     const previousById = new Map();
     for (const record of previous) {
         previousBySignature.set(record.signature, record);
         previousById.set(record.id, record);
     }
-    const linkedRemedy = new Map();
+    const linkedRemedies = new Map();
     for (const action of input.actions ?? []) {
         if (action.status !== 'pending' && action.status !== 'executed')
             continue;
         const bottleneckId = trimmed(action.bottleneckId);
-        if (bottleneckId !== undefined)
-            linkedRemedy.set(bottleneckId, action);
+        if (bottleneckId === undefined)
+            continue;
+        const list = linkedRemedies.get(bottleneckId) ?? [];
+        if (!list.some((entry) => entry.id === action.id))
+            list.push(action);
+        linkedRemedies.set(bottleneckId, list);
     }
     const matched = new Set();
     const seenSignatures = new Set();
@@ -550,50 +565,76 @@ export function assessSessionReviewBottlenecks(input) {
         if (priorUsable !== undefined)
             matched.add(priorUsable.id);
         const signatureChanged = priorUsable !== undefined && priorUsable.signature !== signature;
-        const id = priorUsable?.id ?? sessionReviewBottleneckId(signature);
+        const rootSessionId = inputRoot ?? priorUsable?.rootSessionId;
+        const id = priorUsable?.id ??
+            trimmed(observation.id) ??
+            sessionReviewBottleneckId(signature, rootSessionId);
         const firstSeenAt = priorUsable?.firstSeenAt ?? input.now;
-        const linked = linkedRemedy.get(id);
+        const linked = linkedRemedies.get(id) ?? [];
+        const linkedIds = [...new Set(linked.map((action) => action.id))];
+        const latestLinked = linked.at(-1);
         const explicitRemedy = trimmed(observation.remedyActionId);
         const priorRemedy = priorUsable?.remedyActionId;
-        const remedyActionId = explicitRemedy ??
-            (priorUsable === undefined || priorUsable.status === 'released' ? undefined : priorRemedy);
-        const nextRemedyActionId = explicitRemedy ?? trimmed(linked?.id) ?? remedyActionId;
+        const priorRemedyIds = [
+            ...new Set([
+                ...(priorUsable?.remedyActionIds ?? []),
+                ...(priorRemedy === undefined ? [] : [priorRemedy]),
+            ]),
+        ];
+        const baseRemedyIds = priorUsable === undefined || priorUsable.status === 'released' ? [] : priorRemedyIds;
+        const nextRemedyActionId = explicitRemedy ?? latestLinked?.id ?? baseRemedyIds.at(-1);
+        const nextRemedyActionIds = [
+            ...new Set([
+                ...baseRemedyIds,
+                ...(explicitRemedy === undefined ? [] : [explicitRemedy]),
+                ...linkedIds,
+            ]),
+        ];
         const expectedEffect = trimmed(observation.expectedEffect) ??
-            trimmed(linked?.expectedEffect) ??
+            trimmed(latestLinked?.expectedEffect) ??
             priorUsable?.expectedEffect;
         const verificationCriterion = trimmed(observation.verificationCriterion) ??
-            trimmed(linked?.verificationCriterion) ??
+            trimmed(latestLinked?.verificationCriterion) ??
             priorUsable?.verificationCriterion;
         const description = trimmed(observation.description) ?? priorUsable?.description ?? cause;
         const owner = firstOwner(observation.owner, priorUsable?.owner);
         const evidence = trimmed(observation.evidence);
         let status;
         let newOutcome;
-        const outcomeActionId = priorRemedy ?? priorUsable?.lastOutcome?.actionId;
+        const outcomeActionIds = [
+            ...new Set([
+                ...priorRemedyIds,
+                ...(priorRemedyIds.length === 0 && priorUsable?.lastOutcome?.actionId !== undefined
+                    ? [priorUsable.lastOutcome.actionId]
+                    : []),
+            ]),
+        ];
+        const emitOutcome = (outcome, evidenceFor) => {
+            const ids = outcomeActionIds.length === 0 ? [undefined] : outcomeActionIds;
+            for (const actionId of ids) {
+                const emitted = {
+                    bottleneckId: id,
+                    ...(actionId === undefined ? {} : { actionId }),
+                    outcome,
+                    observedAt: input.now,
+                    evidence: evidenceFor(actionId),
+                };
+                outcomes.push(emitted);
+                newOutcome = emitted;
+            }
+        };
         if (observation.releaseObserved === true) {
             status = 'released';
-            newOutcome = {
-                bottleneckId: id,
-                ...(outcomeActionId === undefined ? {} : { actionId: outcomeActionId }),
-                outcome: 'released',
-                observedAt: input.now,
-                evidence: evidence ?? 'release condition observed',
-            };
+            emitOutcome('released', () => evidence ?? 'release condition observed');
         }
         else if (observation.changedObserved === true || signatureChanged) {
             status = 'changed';
             if (priorUsable !== undefined &&
-                (priorRemedy !== undefined || observation.changedObserved === true)) {
-                newOutcome = {
-                    bottleneckId: id,
-                    ...(outcomeActionId === undefined ? {} : { actionId: outcomeActionId }),
-                    outcome: 'changed',
-                    observedAt: input.now,
-                    evidence: evidence ??
-                        (signatureChanged
-                            ? `bottleneck changed from "${priorUsable?.signature ?? ''}" to "${signature}"`
-                            : 'bottleneck changed'),
-                };
+                (priorRemedyIds.length > 0 || observation.changedObserved === true)) {
+                emitOutcome('changed', () => evidence ??
+                    (signatureChanged
+                        ? `bottleneck changed from "${priorUsable?.signature ?? ''}" to "${signature}"`
+                        : 'bottleneck changed'));
             }
         }
         else if (priorUsable?.status === 'released') {
@@ -601,21 +642,13 @@ export function assessSessionReviewBottlenecks(input) {
             // retain its original identity and first-seen time.
             status = 'open';
         }
-        else if (priorRemedy !== undefined) {
+        else if (priorRemedyIds.length > 0) {
             status = 'open';
-            newOutcome = {
-                bottleneckId: id,
-                actionId: priorRemedy,
-                outcome: 'persisted',
-                observedAt: input.now,
-                evidence: evidence ?? `bottleneck persisted after action ${priorRemedy}`,
-            };
+            emitOutcome('persisted', (actionId) => evidence ?? `bottleneck persisted after action ${actionId ?? ''}`);
         }
         else {
             status = 'open';
         }
-        if (newOutcome !== undefined)
-            outcomes.push(newOutcome);
         bottlenecks.push({
             id,
             signature,
@@ -627,6 +660,7 @@ export function assessSessionReviewBottlenecks(input) {
             lastSeenAt: input.now,
             status,
             ...(nextRemedyActionId === undefined ? {} : { remedyActionId: nextRemedyActionId }),
+            ...(nextRemedyActionIds.length === 0 ? {} : { remedyActionIds: nextRemedyActionIds }),
             ...(expectedEffect === undefined ? {} : { expectedEffect }),
             ...(verificationCriterion === undefined ? {} : { verificationCriterion }),
             ...(newOutcome === undefined
@@ -634,6 +668,7 @@ export function assessSessionReviewBottlenecks(input) {
                     ? {}
                     : { lastOutcome: priorUsable.lastOutcome }
                 : { lastOutcome: newOutcome }),
+            ...(rootSessionId === undefined ? {} : { rootSessionId }),
         });
     }
     for (const prior of previous) {

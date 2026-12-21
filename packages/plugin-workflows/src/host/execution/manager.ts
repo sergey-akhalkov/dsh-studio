@@ -128,6 +128,7 @@ import {
   computeSchedulingCapacity,
   createSystemSchedulerClock,
   ExecutionScheduler,
+  evaluateReviewLaneAction,
   type RuntimeOccupantRole,
   replaceChangeLeadOwner,
   type SchedulerEnvironment,
@@ -180,6 +181,11 @@ const LOCK_TIMEOUT_MS = 5_000
 const LOCK_RETRY_MS = 10
 const LOCK_STALE_MS = 10_000
 const RECONCILE_INTERVAL_MS = 5_000
+
+interface SessionReviewMechanicalDelivery {
+  readonly actionId: string
+  readonly rootSessionId: string
+}
 
 interface StoredExecutionState {
   readonly version: 1
@@ -2317,7 +2323,15 @@ export class ContinuousExecutionManager implements ExecutionService {
       for (const [id, session] of Object.entries(resumed.sessions)) {
         if (session.rootSessionId !== rootSessionId || session.status !== 'paused') continue
         if (session.pauseReason !== 'owner_decision') continue
-        const copy = { ...session, status: 'active' as const, lastAccountedAt: now, updatedAt: now }
+        const copy = {
+          ...session,
+          status: 'active' as const,
+          lastAccountedAt: now,
+          updatedAt: now,
+          ...(session.nextReviewAt === null || session.due
+            ? {}
+            : { nextReviewAt: now + Math.max(0, session.nextDueActiveMs - session.activeMs) }),
+        }
         delete copy.pauseReason
         resumed.sessions[id] = copy
       }
@@ -2632,14 +2646,77 @@ export class ContinuousExecutionManager implements ExecutionService {
                 : 'the action is outside the existing mechanical authority',
         })
       } else {
-        updated.push({ ...action, status: 'executed', executedAt: now })
+        // Pending until the scheduler confirms a launch or queue placement.
+        updated.push(action)
       }
     }
     return updated
   }
 
-  private async reconcileSessionReviews(workspace: string): Promise<void> {
-    if (this.disposed || !this.sessionReviewEnabled) return
+  private async confirmSessionReviewMechanicalActions(
+    workspace: string,
+    deliveries: readonly SessionReviewMechanicalDelivery[],
+  ): Promise<void> {
+    if (deliveries.length === 0) return
+    const now = this.now()
+    await this.mutateSessionReview(workspace, now, (review, base) => {
+      const actions: Record<string, SessionReviewAction> = { ...review.actions }
+      let changed = false
+      for (const delivery of deliveries) {
+        const action = actions[delivery.actionId]
+        if (
+          action === undefined ||
+          action.status !== 'pending' ||
+          action.delivery !== 'direct_mechanical'
+        ) {
+          continue
+        }
+        const laneId = action.laneId
+        let confirmed = false
+        if (laneId !== undefined) {
+          for (const execution of Object.values(base.executions)) {
+            if (execution.rootSessionId !== delivery.rootSessionId) continue
+            const assignment = Object.values(base.assignments).some(
+              (attempt) =>
+                attempt.executionId === execution.executionId &&
+                attempt.laneId === laneId &&
+                (attempt.attemptState === 'intent' ||
+                  attempt.attemptState === 'submitted' ||
+                  attempt.attemptState === 'accepted' ||
+                  attempt.attemptState === 'confirmed'),
+            )
+            const lane = execution.lanes.find((entry) => entry.id === laneId)
+            const waitKey = `${execution.executionId}\u0000${laneId}`
+            const queued =
+              lane?.state === 'capacity_wait' &&
+              (base.waits[waitKey] !== undefined || lane.capacityWait !== undefined)
+            if (assignment || queued) {
+              confirmed = true
+              break
+            }
+          }
+        }
+        actions[delivery.actionId] = confirmed
+          ? { ...action, status: 'executed', executedAt: now }
+          : {
+              ...action,
+              status: 'blocked',
+              blockedReason: `scheduler did not confirm launch or queue placement for lane "${laneId ?? ''}"`,
+            }
+        changed = true
+      }
+      return {
+        review: changed ? { ...review, actions } : review,
+        changed,
+        result: undefined,
+      }
+    })
+  }
+
+  private async reconcileSessionReviews(
+    workspace: string,
+  ): Promise<readonly SessionReviewMechanicalDelivery[]> {
+    if (this.disposed || !this.sessionReviewEnabled) return []
     const now = this.now()
     this.knownWorkspaces.add(workspace)
     type Launch = {
@@ -2834,8 +2911,8 @@ export class ContinuousExecutionManager implements ExecutionService {
         return { review: next, changed, result: recorded }
       },
     )
-    if (launches === undefined) return
-    let directMechanicalExecuted = false
+    if (launches === undefined) return []
+    const mechanicalDeliveries: SessionReviewMechanicalDelivery[] = []
     for (const launch of launches ?? []) {
       const key = `${foldPath(workspace)}\u0000${launch.record.reviewId}`
       if (this.sessionReviewRunning.has(key)) continue
@@ -2974,6 +3051,26 @@ export class ContinuousExecutionManager implements ExecutionService {
             activeExecution?.lanes.filter((lane) =>
               ['reserved', 'preparing', 'starting', 'running', 'recovering'].includes(lane.state),
             ).length ?? 0
+          const schedulerEnvironment =
+            activeExecution === undefined ? undefined : this.runtimeEnvironment(workspace, base)
+          const readyLaneIds: string[] = []
+          const unavailableLaneReasons: Record<string, string> = {}
+          if (activeExecution !== undefined && schedulerEnvironment !== undefined) {
+            for (const lane of activeExecution.lanes) {
+              if (!['ready', 'planned', 'capacity_wait'].includes(lane.state)) continue
+              const eligibility = evaluateReviewLaneAction(
+                base,
+                activeExecution.executionId,
+                lane.id,
+                schedulerEnvironment,
+              )
+              if (eligibility.eligible) readyLaneIds.push(lane.id)
+              else unavailableLaneReasons[lane.id] = eligibility.reason ?? 'lane is unavailable'
+            }
+          }
+          const ownerDecisionObligationIds = validated.value.result.obligations
+            .filter((obligation) => obligation.requiresOwnerDecision === true)
+            .map((obligation) => obligation.id)
           const proposals: SessionReviewActionProposal[] = validated.value.actions.map(
             (action) => ({
               ...(action.id === undefined ? {} : { id: action.id }),
@@ -2981,6 +3078,8 @@ export class ContinuousExecutionManager implements ExecutionService {
               description: action.description,
               owner: action.owner,
               ...(action.obligationId === undefined ? {} : { obligationId: action.obligationId }),
+              ...(action.bottleneckId === undefined ? {} : { bottleneckId: action.bottleneckId }),
+              ...(action.findingId === undefined ? {} : { findingId: action.findingId }),
               ...(action.laneId === undefined ? {} : { laneId: action.laneId }),
               ...(action.expectedEffect === undefined
                 ? {}
@@ -2996,14 +3095,14 @@ export class ContinuousExecutionManager implements ExecutionService {
             createdAt: now,
             findings: validated.value.findings,
             proposals,
+            ownerDecisionObligationIds,
             ...(authorization === undefined || activeExecution === undefined
               ? {}
               : {
                   authority: {
                     authorization,
-                    readyLaneIds: activeExecution.lanes
-                      .filter((lane) => ['ready', 'planned', 'capacity_wait'].includes(lane.state))
-                      .map((lane) => lane.id),
+                    readyLaneIds,
+                    unavailableLaneReasons,
                     availableCapacity: Math.max(
                       0,
                       Math.min(activeExecution.writingLimit, activeExecution.maxWriteLanes) -
@@ -3015,13 +3114,16 @@ export class ContinuousExecutionManager implements ExecutionService {
           const treeSessionIds = new Set(launch.capture.treeSessionIds)
           const previousBottlenecks = Object.values(review.bottlenecks).filter(
             (bottleneck) =>
-              treeSessionIds.has(bottleneck.subject) ||
-              bottleneck.subject === launch.capture.rootSessionId,
+              bottleneck.rootSessionId === launch.capture.rootSessionId ||
+              (bottleneck.rootSessionId === undefined &&
+                (treeSessionIds.has(bottleneck.subject) ||
+                  bottleneck.subject === launch.capture.rootSessionId)),
           )
           const modelBottlenecks = validated.value.bottlenecks
           const observedCauses = new Set(modelBottlenecks.map((bottleneck) => bottleneck.cause))
           const bottleneckAssessment = assessSessionReviewBottlenecks({
             now,
+            rootSessionId: launch.capture.rootSessionId,
             previous: previousBottlenecks,
             actions: actionPlan.actions,
             observations: [
@@ -3031,7 +3133,9 @@ export class ContinuousExecutionManager implements ExecutionService {
                 description: bottleneck.description,
                 owner: bottleneck.owner,
                 subject: bottleneck.subject,
-                evidence: 'semantic review reported this bottleneck',
+                ...(bottleneck.releaseObserved === true ? { releaseObserved: true } : {}),
+                ...(bottleneck.changedObserved === true ? { changedObserved: true } : {}),
+                evidence: bottleneck.evidence ?? 'semantic review reported this bottleneck',
               })),
               ...previousBottlenecks
                 .filter(
@@ -3139,6 +3243,14 @@ export class ContinuousExecutionManager implements ExecutionService {
             now,
           )
           const statusById = new Map(deliveredActions.map((action) => [action.id, action]))
+          for (const action of deliveredActions) {
+            if (action.status === 'pending' && action.delivery === 'direct_mechanical') {
+              mechanicalDeliveries.push({
+                actionId: action.id,
+                rootSessionId: launch.capture.rootSessionId,
+              })
+            }
+          }
           await this.mutateSessionReview(workspace, now, (review) => {
             const actions: Record<string, SessionReviewAction> = { ...review.actions }
             let changed = false
@@ -3172,11 +3284,6 @@ export class ContinuousExecutionManager implements ExecutionService {
               }
               changed = true
             }
-            if (deliveredActions.some((action) => action.status === 'executed') && actions) {
-              directMechanicalExecuted ||= deliveredActions.some(
-                (action) => action.status === 'executed' && action.delivery === 'direct_mechanical',
-              )
-            }
             return {
               review: changed ? { ...review, actions, ownerDecisions: decisions } : review,
               changed,
@@ -3189,7 +3296,7 @@ export class ContinuousExecutionManager implements ExecutionService {
         this.sessionReviewRunning.delete(key)
       }
     }
-    if (directMechanicalExecuted) void this.requestReconcile(workspace).catch(() => undefined)
+    return mechanicalDeliveries
   }
 
   async recordOwnerEvent(event: OwnerEventInput): Promise<OwnerIntakeResult> {
@@ -4482,10 +4589,23 @@ export class ContinuousExecutionManager implements ExecutionService {
   private async reconcileOnce(workspace: string): Promise<void> {
     if (this.disposed || (!this.enabled && !this.sessionReviewEnabled)) return
     await this.reconcileChangeLeadInputs(workspace)
-    if (this.sessionReviewEnabled) await this.reconcileSessionReviews(workspace)
-    if (!this.enabled) return
+    const pendingMechanicalDeliveries = this.sessionReviewEnabled
+      ? await this.reconcileSessionReviews(workspace)
+      : []
+    const finish = async (): Promise<void> => {
+      if (pendingMechanicalDeliveries.length > 0) {
+        await this.confirmSessionReviewMechanicalActions(workspace, pendingMechanicalDeliveries)
+      }
+    }
+    if (!this.enabled) {
+      await finish()
+      return
+    }
     let loaded = await this.readVerified(workspace)
-    if (loaded.status !== 'ok') return
+    if (loaded.status !== 'ok') {
+      await finish()
+      return
+    }
     const active = (state: ExecutionRegistryState): boolean =>
       Object.values(state.executions).some(
         (summary) =>
@@ -4495,21 +4615,39 @@ export class ContinuousExecutionManager implements ExecutionService {
           summary.state !== 'failed' &&
           state.stopped[summary.executionId] === undefined,
       )
-    if (!active(loaded.state)) return
+    if (!active(loaded.state)) {
+      await finish()
+      return
+    }
     await this.runAssessmentCycle(workspace)
     await this.deliverLeadReturns(workspace)
     loaded = await this.readVerified(workspace)
-    if (loaded.status !== 'ok' || !active(loaded.state)) return
+    if (loaded.status !== 'ok' || !active(loaded.state)) {
+      await finish()
+      return
+    }
     const capability = this.runtimeAvailability()
-    if (!capability.ok) return
+    if (!capability.ok) {
+      await finish()
+      return
+    }
     await this.prepareWorktrees(workspace, loaded.state)
     loaded = await this.readVerified(workspace)
-    if (loaded.status !== 'ok' || !active(loaded.state)) return
+    if (loaded.status !== 'ok' || !active(loaded.state)) {
+      await finish()
+      return
+    }
     const state = loaded.state
     const adapter = this.options.runtime
-    if (adapter === undefined) return
+    if (adapter === undefined) {
+      await finish()
+      return
+    }
     const adapterEnvironment = this.runtimeEnvironment(workspace, state)
-    if (adapterEnvironment === undefined) return
+    if (adapterEnvironment === undefined) {
+      await finish()
+      return
+    }
     const observedGenerations = new Map(
       Object.values(state.executions).map((summary) => [
         summary.executionId,
@@ -4692,6 +4830,7 @@ export class ContinuousExecutionManager implements ExecutionService {
     } finally {
       scheduler.dispose()
     }
+    await finish()
   }
 
   private async recordSessionAdmissionMilestone(

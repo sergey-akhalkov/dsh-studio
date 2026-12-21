@@ -1001,6 +1001,7 @@ export interface SessionReviewAction {
   readonly status: 'pending' | 'executed' | 'refused' | 'blocked' | 'no_action'
   readonly obligationId?: string
   readonly bottleneckId?: string
+  readonly findingId?: string
   readonly laneId?: string
   readonly expectedEffect?: string
   readonly verificationCriterion?: string
@@ -1041,9 +1042,14 @@ export interface SessionReviewBottleneck {
   readonly lastSeenAt: number
   readonly status: 'open' | 'released' | 'changed'
   readonly remedyActionId?: string
+  readonly remedyActionIds?: readonly string[]
   readonly expectedEffect?: string
   readonly verificationCriterion?: string
   readonly lastOutcome?: SessionReviewRemedyOutcome
+  readonly rootSessionId?: string
+  readonly releaseObserved?: boolean
+  readonly changedObserved?: boolean
+  readonly evidence?: string
 }
 
 export interface SessionReviewObservedSession {
@@ -1204,6 +1210,7 @@ export interface SessionReviewSemanticResult {
     readonly description: string
     readonly evidence?: readonly string[]
     readonly obligationId?: string
+    readonly bottleneckId?: string
     readonly owner?: string
     readonly suggestedAction?: string
   }[]
@@ -1213,6 +1220,8 @@ export interface SessionReviewSemanticResult {
     readonly description: string
     readonly owner?: string
     readonly obligationId?: string
+    readonly bottleneckId?: string
+    readonly findingId?: string
     readonly laneId?: string
     readonly expectedEffect?: string
     readonly verificationCriterion?: string
@@ -1223,6 +1232,9 @@ export interface SessionReviewSemanticResult {
     readonly description?: string
     readonly owner?: string
     readonly subject?: string
+    readonly releaseObserved?: boolean
+    readonly changedObserved?: boolean
+    readonly evidence?: string
   }[]
   readonly usage?: {
     readonly inputTokens?: number

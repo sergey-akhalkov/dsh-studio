@@ -795,6 +795,84 @@ function blockerResource(blocker) {
         return 'resource';
     return undefined;
 }
+/**
+ * Whether the scheduler could admit or queue a specific lane for a review
+ * corrective action under the current authorization and dependencies.
+ */
+export function evaluateReviewLaneAction(state, executionId, laneId, environment, options = {}) {
+    const execution = state.executions[executionId];
+    if (execution === undefined)
+        return { eligible: false, reason: 'execution does not exist' };
+    if (state.stopped[executionId] !== undefined) {
+        return { eligible: false, reason: 'execution is stopped' };
+    }
+    if (execution.state === 'stopping' ||
+        execution.state === 'stopped' ||
+        execution.state === 'completed' ||
+        execution.state === 'failed') {
+        return { eligible: false, reason: 'execution is terminal' };
+    }
+    const authorization = state.authorizations[execution.authorizationId];
+    if (authorization === undefined ||
+        authorization.scopeRevision !== execution.scopeRevision ||
+        authorization.rootSessionId !== execution.rootSessionId ||
+        authorization.generation !== execution.generation) {
+        return { eligible: false, reason: 'no valid execution authorization exists' };
+    }
+    const lane = execution.lanes.find((entry) => entry.id === laneId);
+    if (lane === undefined)
+        return { eligible: false, reason: `lane "${laneId}" does not exist` };
+    if (lane.kind === 'lead')
+        return { eligible: false, reason: 'lead lanes are not dispatched' };
+    if (lane.state !== 'planned' && lane.state !== 'ready' && lane.state !== 'capacity_wait') {
+        return { eligible: false, reason: `lane "${laneId}" is not ready or waiting` };
+    }
+    if (activeAttemptForLane(state, executionId, laneId) !== undefined) {
+        return { eligible: false, reason: `lane "${laneId}" already has an active assignment` };
+    }
+    if (authorization.childDelegation === 'forbidden') {
+        return { eligible: false, reason: 'the owner forbids child delegation' };
+    }
+    if ((authorization.parallel ?? execution.parallel) === false && lane.mode === 'write') {
+        return { eligible: false, reason: 'the owner forbids parallel implementation delegation' };
+    }
+    if (!dependenciesSatisfied(lane, execution)) {
+        return { eligible: false, reason: `lane "${laneId}" has an unsatisfied dependency` };
+    }
+    const changeBlocker = changeDependencyBlocker(lane, execution, state, environment);
+    if (changeBlocker !== undefined) {
+        return {
+            eligible: false,
+            reason: `lane "${laneId}" dependency is unsatisfied: ${changeBlocker}`,
+        };
+    }
+    const capacity = computeSchedulingCapacity(state, environment, options);
+    const decision = evaluateCandidate(lane, execution, state, environment, capacity);
+    if (decision.admissible)
+        return { eligible: true, disposition: 'launch' };
+    const blocker = decision.blocker;
+    if (blocker.reason === 'root_unprepared') {
+        // Worktree preparation runs before scheduler admission in the Host pass.
+        return { eligible: true, disposition: 'launch', reason: 'worktree preparation is pending' };
+    }
+    const resource = blockerResource(blocker);
+    if (resource !== undefined) {
+        return {
+            eligible: true,
+            disposition: 'queue',
+            ...(blocker.reason === 'writing' ||
+                blocker.reason === 'runtime_child' ||
+                blocker.reason === 'resource'
+                ? { reason: blocker.releaseCondition }
+                : {}),
+        };
+    }
+    const detail = 'detail' in blocker && blocker.detail !== undefined ? `: ${blocker.detail}` : '';
+    return {
+        eligible: false,
+        reason: `scheduler admission rejected lane "${laneId}" (${blocker.reason}${detail})`,
+    };
+}
 function blockerMatchesWait(wait, blocker) {
     const resource = blockerResource(blocker);
     if (resource === undefined || resource !== wait.requiredResource)

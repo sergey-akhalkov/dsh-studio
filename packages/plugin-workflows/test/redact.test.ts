@@ -10,7 +10,13 @@ import {
   summarize,
   toolResultText,
 } from '../src/host/journal.ts'
-import { REDACTED, REDACTED_PAYLOAD, redactText, redactValue } from '../src/host/redact.ts'
+import {
+  REDACTED,
+  REDACTED_PAYLOAD,
+  redactPrivatePaths,
+  redactText,
+  redactValue,
+} from '../src/host/redact.ts'
 
 const TEMP_DIRECTORIES: string[] = []
 
@@ -58,6 +64,30 @@ describe('redaction', () => {
     expect(text).not.toContain('abc123')
     expect(text).not.toContain('session-cookie')
     expect(text.match(/\[REDACTED\]/gu)).toHaveLength(3)
+  })
+
+  it('removes standard composite token and access-key environment values', () => {
+    const text = redactText(
+      'GITHUB_TOKEN=FAKE_EXAMPLE_42 AWS_ACCESS_KEY_ID=AKIAFAKEKEY AWS_SECRET_ACCESS_KEY=secretvalue MY_API_KEY: abc123',
+    )
+    expect(text).not.toContain('FAKE_EXAMPLE_42')
+    expect(text).not.toContain('AKIAFAKEKEY')
+    expect(text).not.toContain('secretvalue')
+    expect(text).not.toContain('abc123')
+    expect(text.match(/\[REDACTED\]/gu)).toHaveLength(4)
+    expect(redactValue({ GITHUB_TOKEN: 'FAKE_EXAMPLE_42', NORMAL: 'ok' })).toEqual({
+      GITHUB_TOKEN: REDACTED,
+      NORMAL: 'ok',
+    })
+  })
+
+  it('redacts quoted Windows private paths containing spaces as a marker or basename', () => {
+    const path = `${String.fromCharCode(67)}:\\Users\\Alice Smith\\Private\\client-a\\notes.txt`
+    const quoted = `Open "${path}" now`
+    expect(redactPrivatePaths(quoted, 'marker')).toBe('Open "[private-path]" now')
+    expect(redactPrivatePaths(quoted, 'basename')).toBe('Open "notes.txt" now')
+    expect(redactPrivatePaths(quoted, 'marker')).not.toContain('Alice Smith')
+    expect(redactPrivatePaths(quoted, 'basename')).not.toContain('Private\\client-a')
   })
 
   it('removes a Basic authorization credential with its scheme', () => {

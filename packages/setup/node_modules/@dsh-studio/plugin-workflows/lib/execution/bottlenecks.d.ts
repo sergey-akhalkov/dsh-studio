@@ -117,6 +117,8 @@ export interface SessionReviewActionAuthority {
     readonly authorization?: AuthorizationRecord;
     /** Lanes already planned as ready and independent inside the authorization. */
     readonly readyLaneIds?: readonly string[];
+    /** Concrete scheduler reason a proposed lane is unavailable, when known. */
+    readonly unavailableLaneReasons?: Readonly<Record<string, string>>;
     /** Compatible free capacity for mechanical admission; omitted means none. */
     readonly availableCapacity?: number;
     /** True when the finding is raised by a subagent and must roll up to its lead. */
@@ -129,6 +131,7 @@ export interface SessionReviewActionInput {
     readonly createdAt: number;
     readonly findings: readonly SessionReviewFinding[];
     readonly proposals?: readonly SessionReviewActionProposal[];
+    readonly ownerDecisionObligationIds?: readonly string[];
     readonly authority?: SessionReviewActionAuthority;
 }
 export interface SessionReviewFindingDisposition {
@@ -181,6 +184,7 @@ export interface SessionReviewBottleneckObservation {
 }
 export interface SessionReviewBottleneckInput {
     readonly now: number;
+    readonly rootSessionId?: string;
     readonly observations: readonly SessionReviewBottleneckObservation[];
     readonly previous?: readonly SessionReviewBottleneck[];
     /** Actions planned in this review; a pending action linked by bottleneckId becomes the remedy. */

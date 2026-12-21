@@ -18,13 +18,21 @@ import type {
   CapacityWait,
   ExecutionChild,
   ExecutionLane,
+  ExecutionRegistryState,
+  ExecutionSummary,
+  SessionReviewAction,
   SessionReviewFinding,
 } from '../../src/host/execution/contracts.ts'
+import { EMPTY_EXECUTION_REGISTRY } from '../../src/host/execution/contracts.ts'
 import {
   avoidableSlotSeconds,
   ExecutionMetrics,
   measureDrift,
 } from '../../src/host/execution/metrics.ts'
+import {
+  evaluateReviewLaneAction,
+  type SchedulerEnvironment,
+} from '../../src/host/execution/scheduler.ts'
 import {
   evaluateLaneParity,
   evaluateManagedCompletion,
@@ -618,6 +626,76 @@ function reviewFinding(
   }
 }
 
+function reviewLaneSchedulerFixture(
+  input: { readonly parallel?: boolean; readonly dependencies?: readonly string[] } = {},
+): {
+  readonly state: ExecutionRegistryState
+  readonly authorization: AuthorizationRecord
+  readonly environment: SchedulerEnvironment
+} {
+  const lane: ExecutionLane = {
+    id: 'alpha#1',
+    executionId: 'exec-alpha',
+    unitId: 'unit-alpha',
+    kind: 'plan',
+    state: 'ready',
+    owner: 'worker-alpha',
+    taskCoverage: ['1.1'],
+    paths: ['packages/alpha/'],
+    mode: 'write',
+    dependencies: input.dependencies ?? [],
+    fingerprint: 'fp-alpha#1',
+    worktree: '/worktrees/wt-alpha',
+  }
+  const execution: ExecutionSummary = {
+    executionId: 'exec-alpha',
+    authorizationId: 'auth-alpha',
+    rootSessionId: SESSION_ID,
+    workspaceId: 'ws-1',
+    repositoryId: 'repo-1',
+    scopeRevision: 1,
+    state: 'running',
+    completion: 'implement',
+    parallel: input.parallel ?? true,
+    writingLimit: 8,
+    maxWriteLanes: 8,
+    assessmentIntervalSeconds: 900,
+    outcomes: [{ id: 'out-1', description: 'ship feature' }],
+    units: [
+      {
+        id: 'unit-alpha',
+        change: 'alpha',
+        tasks: ['1.1'],
+        paths: ['packages/alpha/'],
+      },
+    ],
+    lanes: [lane],
+    assessmentsDue: [],
+    bottleneckIds: [],
+    generation: 1,
+    cancellationGeneration: 0,
+  }
+  const authorization: AuthorizationRecord = {
+    ...reviewAuthorization,
+    authorizationId: 'auth-alpha',
+    parallel: input.parallel ?? true,
+    units: ['alpha#1'],
+    allowedPaths: { 'alpha#1': ['packages/alpha/'] },
+  }
+  return {
+    state: {
+      ...EMPTY_EXECUTION_REGISTRY,
+      authorizations: { 'auth-alpha': authorization },
+      executions: { 'exec-alpha': execution },
+    },
+    authorization,
+    environment: {
+      runtime: [{ treeId: SESSION_ID, limit: 32, occupants: [] }],
+      repositoryWritingLimit: 8,
+    },
+  }
+}
+
 describe('session review corrective actions', () => {
   it('executes authorized independent-lane dispatch directly and refuses out-of-authority actions', () => {
     const ready = planSessionReviewActions({
@@ -879,6 +957,175 @@ describe('session review corrective actions', () => {
     })
     expect(rolled.steers[0]?.reason).toContain('rolled up to lead')
   })
+
+  it('refuses parallel-prohibited and dependent lane dispatches through scheduler admission', () => {
+    const ready = reviewLaneSchedulerFixture()
+    expect(
+      evaluateReviewLaneAction(ready.state, 'exec-alpha', 'alpha#1', ready.environment),
+    ).toMatchObject({ eligible: true, disposition: 'launch' })
+
+    const prohibited = reviewLaneSchedulerFixture({ parallel: false })
+    const prohibitedDecision = evaluateReviewLaneAction(
+      prohibited.state,
+      'exec-alpha',
+      'alpha#1',
+      prohibited.environment,
+    )
+    expect(prohibitedDecision.eligible).toBe(false)
+    expect(prohibitedDecision.reason).toContain('parallel')
+    const prohibitedPlan = planSessionReviewActions({
+      reviewId: 'review-parallel',
+      createdAt: 1000,
+      findings: [reviewFinding('parallel', { obligationId: 'ob-parallel' })],
+      proposals: [
+        {
+          kind: 'dispatch_lane',
+          description: 'Dispatch alpha lane',
+          laneId: 'alpha#1',
+          obligationId: 'ob-parallel',
+        },
+      ],
+      authority: {
+        authorization: prohibited.authorization,
+        readyLaneIds: [],
+        unavailableLaneReasons: { 'alpha#1': prohibitedDecision.reason ?? '' },
+        availableCapacity: 2,
+      },
+    })
+    expect(prohibitedPlan.executable).toHaveLength(0)
+    expect(prohibitedPlan.refused[0]).toMatchObject({
+      status: 'refused',
+      laneId: 'alpha#1',
+    })
+    expect(prohibitedPlan.refused[0]?.blockedReason).toContain('parallel')
+
+    const dependent = reviewLaneSchedulerFixture({ dependencies: ['alpha#0'] })
+    const dependentDecision = evaluateReviewLaneAction(
+      dependent.state,
+      'exec-alpha',
+      'alpha#1',
+      dependent.environment,
+    )
+    expect(dependentDecision.eligible).toBe(false)
+    expect(dependentDecision.reason).toContain('dependency')
+    const dependentPlan = planSessionReviewActions({
+      reviewId: 'review-dependent',
+      createdAt: 2000,
+      findings: [reviewFinding('dependent', { obligationId: 'ob-dependent' })],
+      proposals: [
+        {
+          kind: 'dispatch_lane',
+          description: 'Dispatch blocked alpha lane',
+          laneId: 'alpha#1',
+          obligationId: 'ob-dependent',
+        },
+      ],
+      authority: {
+        authorization: dependent.authorization,
+        readyLaneIds: [],
+        unavailableLaneReasons: { 'alpha#1': dependentDecision.reason ?? '' },
+        availableCapacity: 2,
+      },
+    })
+    expect(dependentPlan.executable).toHaveLength(0)
+    expect(dependentPlan.refused[0]).toMatchObject({
+      status: 'refused',
+      laneId: 'alpha#1',
+    })
+    expect(dependentPlan.refused[0]?.blockedReason).toContain('dependency')
+  })
+
+  it('carries verified owner-decision obligations into planning with priority over no-action and steer', () => {
+    const plan = planSessionReviewActions({
+      reviewId: 'review-owner-obligation',
+      createdAt: 3000,
+      ownerDecisionObligationIds: ['ob-choice', 'ob-choice-no-action'],
+      findings: [
+        reviewFinding('choice', { obligationId: 'ob-choice' }),
+        reviewFinding('choice-no-action', { obligationId: 'ob-choice-no-action' }),
+      ],
+      proposals: [
+        {
+          kind: 'agent_steer',
+          description: 'Confirm the boundary with the owner',
+          obligationId: 'ob-choice',
+        },
+        {
+          kind: 'no_action',
+          description: 'No automatic action for the owner choice',
+          obligationId: 'ob-choice-no-action',
+        },
+      ],
+    })
+    expect(plan.steers).toHaveLength(0)
+    expect(plan.ownerClarifications).toHaveLength(2)
+    expect(plan.ownerClarifications[0]).toMatchObject({
+      kind: 'agent_steer',
+      delivery: 'owner_clarification',
+      status: 'pending',
+      description: 'Confirm the boundary with the owner',
+    })
+    expect(plan.ownerClarifications[1]).toMatchObject({
+      kind: 'no_action',
+      delivery: 'owner_clarification',
+      status: 'pending',
+      description: 'No automatic action for the owner choice',
+    })
+  })
+
+  it('scopes action ids to the review and keeps colliding proposal ids as distinct actions', () => {
+    const plan = planSessionReviewActions({
+      reviewId: 'review-collision',
+      createdAt: 4000,
+      findings: [
+        reviewFinding('finding-a', { obligationId: 'ob-a' }),
+        reviewFinding('finding-b', { obligationId: 'ob-b' }),
+      ],
+      proposals: [
+        {
+          id: 'same-id',
+          kind: 'no_action',
+          description: 'No action for A',
+          obligationId: 'ob-a',
+        },
+        {
+          id: 'same-id',
+          kind: 'owner_clarification',
+          description: 'Which option applies to B?',
+          obligationId: 'ob-b',
+        },
+      ],
+    })
+    expect(plan.actions).toHaveLength(2)
+    expect(new Set(plan.actions.map((action) => action.id)).size).toBe(2)
+    expect(plan.ownerClarifications).toHaveLength(1)
+    expect(plan.ownerClarifications[0]).toMatchObject({
+      kind: 'owner_clarification',
+      description: 'Which option applies to B?',
+    })
+    expect(plan.findings.find((finding) => finding.findingId === 'finding-a')).toMatchObject({
+      delivery: 'no_action',
+      status: 'no_action',
+    })
+    expect(plan.findings.find((finding) => finding.findingId === 'finding-b')).toMatchObject({
+      delivery: 'owner_clarification',
+      status: 'pending',
+    })
+    const otherSession = planSessionReviewActions({
+      reviewId: 'review-other-root',
+      createdAt: 4000,
+      findings: [reviewFinding('finding-other')],
+      proposals: [
+        {
+          id: 'same-id',
+          kind: 'owner_clarification',
+          description: 'Which option applies to the other root?',
+        },
+      ],
+    })
+    expect(otherSession.actions[0]?.id).toBeDefined()
+    expect(plan.actions.map((action) => action.id)).not.toContain(otherSession.actions[0]?.id)
+  })
 })
 
 describe('session review bottlenecks', () => {
@@ -1086,6 +1333,92 @@ describe('session review bottlenecks', () => {
       outcome: 'persisted',
       observedAt: 5000,
     })
+  })
+
+  it('verifies every executed measure for one problem and retains root-bound age across reviews', () => {
+    const action = (id: string): SessionReviewAction => ({
+      id,
+      kind: 'agent_steer',
+      delivery: 'agent_steer',
+      description: `Repair measured by ${id}`,
+      owner: 'lead',
+      status: 'executed',
+      bottleneckId: 'bn-shared',
+      createdAt: 1,
+    })
+    const first = assessSessionReviewBottlenecks({
+      now: 1000,
+      rootSessionId: 'root-measure',
+      observations: [{ id: 'bn-shared', cause: 'blocked_gate', subject: 'lane-1' }],
+      actions: [action('measure-a'), action('measure-b')],
+    })
+    const initial = first.bottlenecks[0]
+    expect(initial).toMatchObject({
+      id: 'bn-shared',
+      firstSeenAt: 1000,
+      rootSessionId: 'root-measure',
+    })
+    expect(initial?.remedyActionIds).toEqual(['measure-a', 'measure-b'])
+    const persisted = assessSessionReviewBottlenecks({
+      now: 5000,
+      rootSessionId: 'root-measure',
+      previous: first.bottlenecks,
+      observations: [{ cause: 'blocked_gate', subject: 'lane-1', evidence: 'still blocked' }],
+    })
+    expect(
+      persisted.outcomes.map((outcome) => `${outcome.actionId ?? ''}:${outcome.outcome}`).sort(),
+    ).toEqual(['measure-a:persisted', 'measure-b:persisted'])
+    const stillOpen = persisted.bottlenecks.find((bottleneck) => bottleneck.id === 'bn-shared')
+    expect(stillOpen).toMatchObject({
+      firstSeenAt: 1000,
+      lastSeenAt: 5000,
+      status: 'open',
+      rootSessionId: 'root-measure',
+    })
+    const released = assessSessionReviewBottlenecks({
+      now: 9000,
+      rootSessionId: 'root-measure',
+      previous: persisted.bottlenecks,
+      observations: [
+        {
+          cause: 'blocked_gate',
+          subject: 'lane-1',
+          releaseObserved: true,
+          evidence: 'gate cleared',
+        },
+      ],
+    })
+    expect(
+      released.outcomes.map((outcome) => `${outcome.actionId ?? ''}:${outcome.outcome}`).sort(),
+    ).toEqual(['measure-a:released', 'measure-b:released'])
+    expect(released.bottlenecks.find((bottleneck) => bottleneck.id === 'bn-shared')).toMatchObject({
+      firstSeenAt: 1000,
+      status: 'released',
+    })
+
+    const laneFirst = assessSessionReviewBottlenecks({
+      now: 1000,
+      rootSessionId: 'root-lane',
+      observations: [
+        { cause: 'idle_capacity', subject: 'lane-3' },
+        { cause: 'idle_capacity', subject: 'command' },
+      ],
+    })
+    const laneSecond = assessSessionReviewBottlenecks({
+      now: 2000,
+      rootSessionId: 'root-lane',
+      previous: laneFirst.bottlenecks,
+      observations: [
+        { cause: 'idle_capacity', subject: 'lane-3' },
+        { cause: 'idle_capacity', subject: 'command' },
+      ],
+    })
+    for (const bottleneck of laneSecond.bottlenecks) {
+      const prior = laneFirst.bottlenecks.find((entry) => entry.id === bottleneck.id)
+      expect(bottleneck.firstSeenAt).toBe(prior?.firstSeenAt)
+      expect(bottleneck.firstSeenAt).toBe(1000)
+      expect(bottleneck.rootSessionId).toBe('root-lane')
+    }
   })
 })
 
