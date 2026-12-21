@@ -1039,10 +1039,11 @@ silently; uncovered units and terminal `ERROR` units keep their bounded refusal
 handling. Completion coverage, archive authorization, and managed merge still
 require a current `PASS` for every checked task. Every `FINDINGS` presentation
 names unit, verdict, digest, record, and finding counts, directs the lead to
-repair reproduced P0 blockers and defer P1 observations in local review
-records, and re-reviews only after the reviewed inputs change; it never offers
-an ordinary fresh-round command as an equal alternative, and the owner
-exception remains a separate host-mediated action. A terminal untouched
+repair reproduced P0 blockers and blocking conformance gaps, defer only
+non-blocking P1 observations in local review records, and re-review only after
+the reviewed inputs change; it never offers an ordinary fresh-round command as
+an equal alternative, and the owner exception remains a separate host-mediated
+action. A terminal untouched
 `ERROR` names its failure class, digest, and record without offering an
 ordinary retry. The pre-commit staged audit refuses staged portable approvals
 covered by pending exceptional-publication rollback, requires added or modified
