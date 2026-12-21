@@ -3,14 +3,14 @@
   "change": "add-tokenomics-automation",
   "scope": "task",
   "taskId": "b8447780448b617b",
-  "digest": "548bb9468993d955a90a1c994f951422dae0607ec823a9355fb587c9892d2827",
-  "worktreeDigest": "1fa68b2e9187c972c4e4745d31599e44ecfdfb38eca42ae99da989bfbfa975a0",
+  "digest": "06c9165f8b09a4f6c3fd84f278eb387c20d81f58bcf286ee2388a24e86529b97",
+  "worktreeDigest": "65e8f02e84dba0921f8bd69794a742eb882b7a75d45e67e9d3024282ad2900da",
   "verdict": "PASS",
   "findings": [],
   "target": {
     "provider": "spawn",
-    "model": "gpt-6.3-astra",
-    "reasoningEffort": "xhigh"
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
   },
-  "time": "2026-12-21T00:08:05.848Z"
+  "time": "2026-12-21T03:45:27.634Z"
 }
