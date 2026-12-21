@@ -209,7 +209,8 @@ export function observeSessionReview(state, input, now, intervalMs) {
     const role = input.role ?? (input.parentSessionId === undefined ? 'root' : 'subagent');
     const delegation = input.childDelegation ??
         existing?.childDelegation ??
-        parentSession?.childDelegation ?? rootSession?.childDelegation ??
+        parentSession?.childDelegation ??
+        rootSession?.childDelegation ??
         'allowed';
     const delegationSource = input.delegationSource ??
         existing?.delegationSource ??
