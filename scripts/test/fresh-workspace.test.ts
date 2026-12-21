@@ -88,8 +88,7 @@ describe('fresh-workspace migration', () => {
     expect(patch).toContain('periodic: true')
     expect(patch).not.toContain('- id: dsh-studio-verification-gate')
     // The telegram bridge, the opt-in session-retro row, the backlog
-    // automation row, and the retired stock goal-round-driver row (goal
-    // execution now belongs to the Goal Controller) ship disabled.
+    // automation row, and the not-yet-activated Goal Controller row ship disabled.
     expect(patch.match(/disabled: true/gu)?.length).toBe(4)
     expect(patch).toContain('verify:')
     expect(patch).toContain('maxBlocks: 8')

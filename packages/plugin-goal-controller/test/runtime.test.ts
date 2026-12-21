@@ -855,6 +855,308 @@ describe('GoalControllerRuntime recovery and cold discovery', () => {
     expect(h.agent.messages).toHaveLength(0)
   })
 
+  it('honors a confirmed owner Stop on a migrated legacy-blocked goal without resuming it', async () => {
+    const h = createHarness({
+      goal: {
+        phase: 'blocked',
+        revision: 2,
+        roundsStarted: 1,
+        blockedReason: { code: 'continuity-stopped', message: 'legacy hold' },
+      },
+    })
+    const events = h.agent.session.events
+    events.push(
+      {
+        type: 'goal/change',
+        seq: events.length,
+        time: T0 - 10,
+        data: {
+          operation: 'create',
+          goal: {
+            id: 'goal-1',
+            revision: 1,
+            phase: 'active',
+            objective: 'Reach verified completion',
+            maxGoalRounds: 10,
+          },
+        },
+      },
+      { type: 'turn/start', seq: events.length, time: T0 - 9, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: events.length,
+        time: T0 - 8,
+        data: {
+          id: 'm1',
+          role: 'user',
+          content: [{ type: 'text', text: 'goal' }],
+          source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 },
+        },
+      },
+      {
+        type: 'turn/end',
+        seq: events.length,
+        time: T0 - 7,
+        data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+      },
+      {
+        type: 'goal/change',
+        seq: events.length,
+        time: T0 - 6,
+        data: {
+          operation: 'block',
+          ref: { id: 'goal-1', revision: 2 },
+          goal: {
+            id: 'goal-1',
+            revision: 2,
+            phase: 'blocked',
+            objective: 'Reach verified completion',
+            maxGoalRounds: 10,
+            blockedReason: { code: 'continuity-stopped', message: 'legacy hold' },
+          },
+        },
+      },
+    )
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('PAUSED')
+    expect(h.calls.some((call) => call.op === 'resume')).toBe(false)
+    expect(h.agent.messages).toHaveLength(0)
+    let nextCalled = 0
+    const synthetic = {
+      id: 'goal-round-2',
+      role: 'user',
+      content: [{ type: 'text', text: 'continue' }],
+      source: { kind: 'goal', goalId: 'goal-1', revision: 2, round: 2 },
+    }
+    const decision = await h.runtime.preStep(
+      { agent: h.agent as never, messages: [synthetic as never] },
+      async () => {
+        nextCalled += 1
+        return { kind: 'enter', messages: [synthetic as never] }
+      },
+    )
+    expect(decision).toEqual({ kind: 'reject' })
+    expect(nextCalled).toBe(0)
+  })
+
+  it('retries unavailable session history after a Stop without launching a round', async () => {
+    const h = createHarness({ goal: { roundsStarted: 1 } })
+    const events = h.agent.session.events
+    events.push(
+      {
+        type: 'goal/change',
+        seq: events.length,
+        time: T0 - 10,
+        data: {
+          operation: 'create',
+          goal: {
+            id: 'goal-1',
+            revision: 1,
+            phase: 'active',
+            objective: 'Reach verified completion',
+            maxGoalRounds: 10,
+          },
+        },
+      },
+      { type: 'turn/start', seq: events.length, time: T0 - 9, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: events.length,
+        time: T0 - 8,
+        data: {
+          id: 'm1',
+          role: 'user',
+          content: [{ type: 'text', text: 'goal' }],
+          source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 },
+        },
+      },
+      {
+        type: 'turn/end',
+        seq: events.length,
+        time: T0 - 7,
+        data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+      },
+    )
+    const original = h.agent.session.snapshotEvents
+    let failures = 2
+    h.agent.session.snapshotEvents = () => {
+      if (failures > 0) {
+        failures -= 1
+        throw new Error('session history unavailable')
+      }
+      return original()
+    }
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    expect(h.agent.messages).toHaveLength(0)
+    expect(h.runtime.record(h.agent.id)).toBeUndefined()
+    expect(h.timers.size).toBeGreaterThan(0)
+    h.setNow(T0 + 1001)
+    await h.fireTimers()
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('PAUSED')
+    expect(h.agent.messages).toHaveLength(0)
+    let nextCalled = 0
+    const synthetic = {
+      id: 'goal-round-2',
+      role: 'user',
+      content: [{ type: 'text', text: 'continue' }],
+      source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 2 },
+    }
+    const decision = await h.runtime.preStep(
+      { agent: h.agent as never, messages: [synthetic as never] },
+      async () => {
+        nextCalled += 1
+        return { kind: 'enter', messages: [synthetic as never] }
+      },
+    )
+    expect(decision).toEqual({ kind: 'reject' })
+    expect(nextCalled).toBe(0)
+  })
+
+  it('rejects a goal round when session history remains unavailable at pre-step', async () => {
+    const h = createHarness({ config: { reconcileIntervalMs: 1000 } })
+    const original = h.agent.session.snapshotEvents
+    h.agent.session.snapshotEvents = () => {
+      throw new Error('session history unavailable')
+    }
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    expect(h.agent.messages).toHaveLength(0)
+    expect(h.runtime.record(h.agent.id)).toBeUndefined()
+    let nextCalled = 0
+    const synthetic = {
+      id: 'queued-goal',
+      role: 'user',
+      content: [{ type: 'text', text: 'continue' }],
+      source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 },
+    }
+    const decision = await h.runtime.preStep(
+      { agent: h.agent as never, messages: [synthetic as never] },
+      async () => {
+        nextCalled += 1
+        return { kind: 'enter', messages: [synthetic as never] }
+      },
+    )
+    expect(decision).toEqual({ kind: 'reject' })
+    expect(nextCalled).toBe(0)
+    h.agent.session.snapshotEvents = original
+  })
+
+  it('does not leak an explicit round limit from a completed goal to a new goal', async () => {
+    const h = createHarness({
+      goal: { id: 'goal-2' as GoalView['id'], roundsStarted: 4, maxGoalRounds: 10 },
+    })
+    const events = h.agent.session.events
+    events.push(
+      {
+        type: 'tool/call',
+        seq: events.length,
+        time: T0 - 10,
+        data: {
+          callId: 'call-create-g1',
+          name: 'create_goal',
+          arguments: JSON.stringify({ objective: 'old goal', max_goal_rounds: 4 }),
+        },
+      },
+      {
+        type: 'tool/result',
+        seq: events.length,
+        time: T0 - 9,
+        data: { message: { toolCallId: 'call-create-g1', isError: false } },
+      },
+      {
+        type: 'goal/change',
+        seq: events.length,
+        time: T0 - 8,
+        data: {
+          operation: 'create',
+          goal: { id: 'goal-1', phase: 'active', maxGoalRounds: 4 },
+        },
+      },
+      {
+        type: 'goal/change',
+        seq: events.length,
+        time: T0 - 7,
+        data: {
+          operation: 'complete',
+          goal: { id: 'goal-1', phase: 'complete', maxGoalRounds: 4 },
+        },
+      },
+      {
+        type: 'goal/change',
+        seq: events.length,
+        time: T0 - 6,
+        data: {
+          operation: 'create',
+          goal: { id: 'goal-2', phase: 'active', maxGoalRounds: 10 },
+        },
+      },
+    )
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.explicitRoundLimit).toBeUndefined()
+    expect(record.state).toBe('RUNNING')
+    expect(h.agent.messages).toHaveLength(1)
+    expect(h.agent.messages[0]?.source.round).toBe(5)
+  })
+
+  it('does not extend a possibly owner-set limit when create confirmation was interrupted', async () => {
+    const h = createHarness({ goal: { roundsStarted: 4, maxGoalRounds: 4 } })
+    const events = h.agent.session.events
+    events.push(
+      {
+        type: 'tool/call',
+        seq: events.length,
+        time: T0 - 10,
+        data: {
+          callId: 'call-create',
+          name: 'create_goal',
+          arguments: JSON.stringify({ objective: 'Reach verified completion', max_goal_rounds: 4 }),
+        },
+      },
+      {
+        type: 'goal/change',
+        seq: events.length,
+        time: T0 - 9,
+        data: {
+          operation: 'create',
+          goal: {
+            id: 'goal-1',
+            revision: 1,
+            phase: 'active',
+            objective: 'Reach verified completion',
+            maxGoalRounds: 4,
+          },
+        },
+      },
+      {
+        type: 'tool/result',
+        seq: events.length,
+        time: T0 - 8,
+        data: {
+          message: {
+            toolCallId: 'call-create',
+            isError: true,
+            id: 'interrupted-tool-result-1',
+          },
+        },
+      },
+    )
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('WAITING_USER')
+    expect(record.lastDecision.code).toBe('owner-limit-reached')
+    expect(h.calls.some((call) => call.op === 'edit')).toBe(false)
+    expect(h.agent.messages).toHaveLength(0)
+    expect(h.goal.phase).toBe('blocked')
+  })
+
   it('raises the technical round ceiling through Goal Service edit and re-keys the record to the new revision', async () => {
     const store = new MemoryRecordStore()
     const h = createHarness({ store })
@@ -1365,6 +1667,29 @@ describe('goal-controller helpers', () => {
       },
     ] as never
     expect(detectExplicitRoundLimit(defaultCreate)).toBeUndefined()
+    const cleared = [
+      ...events,
+      { type: 'goal/change', data: { operation: 'clear' } },
+      {
+        type: 'goal/change',
+        data: { operation: 'create', goal: { id: 'goal-2', phase: 'active', maxGoalRounds: 10 } },
+      },
+    ] as never
+    expect(detectExplicitRoundLimit(cleared)).toBeUndefined()
+    const interrupted = [
+      events[0],
+      {
+        type: 'goal/change',
+        data: { operation: 'create', goal: { id: 'goal-1', phase: 'active', maxGoalRounds: 4 } },
+      },
+      {
+        type: 'tool/result',
+        data: {
+          message: { toolCallId: 'call-create', isError: true, id: 'interrupted-tool-result-1' },
+        },
+      },
+    ] as never
+    expect(detectExplicitRoundLimit(interrupted)).toBe(4)
   })
 
   it('detects confirmed owner Stop and cold unfinished goals from event history', () => {

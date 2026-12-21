@@ -12,6 +12,7 @@ import { DEFAULT_RUNTIME_CHILD_LIMIT } from '../../src/host/execution/scheduler.
 interface DefaultsRow {
   id?: string
   config?: Record<string, unknown>
+  disabled?: boolean
 }
 
 const repo = join(import.meta.dirname, '..', '..', '..', '..')
@@ -64,8 +65,8 @@ const EXPECTED_WORKFLOWS_CONFIG = {
 
 const EXPECTED_GOAL_CONTINUITY_CONFIG = {
   enabled: true,
-  // The legacy supervisor is checkpoint-only; the Goal Controller owns execution.
-  supervise: false,
+  // The previous verified stack remains active while the controller row is disabled.
+  supervise: true,
   resumeAfterRestart: 'unattended',
   resumeAfterUserStop: 'never',
   autoGoal: 'substantial',
@@ -121,6 +122,8 @@ describe('continuous execution setup defaults', () => {
   it('preserves every unrelated Workflows, reviewer, checkpoint and continuity setting', () => {
     expect(row('dsh-studio-workflows')).toEqual(EXPECTED_WORKFLOWS_CONFIG)
     expect(row('dsh-studio-goal-continuity')).toEqual(EXPECTED_GOAL_CONTINUITY_CONFIG)
+    expect(defaults.find((entry) => entry.id === 'dsh-studio-goal-controller')?.disabled).toBe(true)
+    expect(defaults.find((entry) => entry.id === 'goal-round-driver')).toBeUndefined()
     // The setup adds no shared child-pool override; the existing runtime and Team policy stay as shipped.
     expect(row('agent-team')).toEqual({ defaultEnabled: true, maxTasks: 256 })
   })

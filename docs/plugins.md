@@ -614,20 +614,25 @@ decisions.
 ## Goal Controller
 
 [`packages/plugin-goal-controller`](../packages/plugin-goal-controller) is the
-Host-only execution owner for accepted goals in the setup. It replaces the
-stock `goal-round-driver` and runs the legacy supervisor in checkpoint-only
-mode (`supervise: false`), keeping `work_checkpoint` and its close gates for
-Workflows. See [docs/goal-controller.md](goal-controller.md) for the six
-states, ordered policy, structured blocker validation, verified completion,
-durable execution record, migration/rollback, and recorded feasibility limits.
+Host-only execution owner for accepted goals when explicitly enabled. Its setup
+row currently ships disabled, preserving the previous verified stack: stock
+`goal-round-driver` plus the legacy `goal-continuity` supervisor
+(`supervise: true`). When enabled it replaces the stock driver and runs the
+legacy supervisor in checkpoint-only mode (`supervise: false`), keeping
+`work_checkpoint` and its close gates for Workflows. See
+[docs/goal-controller.md](goal-controller.md) for the six states, ordered
+policy, structured blocker validation, verified completion, durable execution
+record, migration/rollback, and recorded feasibility limits.
 
 ## Goal continuity (legacy standalone and rollback)
 
-In the shipped setup, `@dsh-studio/plugin-goal-controller` owns automatic goal execution and mounts
-this package with `supervise: false` (checkpoint-only). Every continuation, Stop, assumption and
-block-review rule below applies only to standalone legacy installs or after a version downgrade;
-under the setup, Stop persists until explicit owner resume, ordinary messages never resume it, and
-the Goal Controller validates model blocker and completion proposals without this supervisor.
+The shipped setup keeps this package as the active goal supervisor and ships
+`@dsh-studio/plugin-goal-controller` disabled. When the Goal Controller is
+enabled (standalone install or opt-in profile), this package yields execution
+to it: continuation, Stop, assumption and block-review rules apply only to
+standalone legacy operation; under the controller, Stop persists until explicit
+owner resume, ordinary messages never resume it, and the Goal Controller
+validates model blocker and completion proposals without this supervisor.
 
 [`packages/plugin-goal-continuity`](../packages/plugin-goal-continuity) is the Host-only supervisor
 for a root-agent goal. It adopts a goal for an eligible substantial turn that has none, reconciles an

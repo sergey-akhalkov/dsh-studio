@@ -2270,9 +2270,11 @@ function installReviewerScope(ctx, reviewerPreset) {
     });
 }
 /** Install the block-review pre-execute gate. */
-function installBlockReview(ctx, config) {
+function installBlockReview(ctx, config, enabled) {
     ctx.on('tools/pre-execute', async (exec, next) => {
         try {
+            if (!enabled())
+                return next();
             return await decide(exec, next);
         }
         catch {
@@ -9182,12 +9184,14 @@ function provideStatus(ctx, name, value) {
  */
 export function apply(ctx, config) {
     const resolved = resolveConfig(config);
+    // A mounted Goal Controller owns goal execution; only standalone legacy installs supervise.
+    const supervisorActive = () => resolved.supervise && optionalService(ctx, 'goalController') === undefined;
     const states = new WeakMap();
     let checkpointToolInstalled = false;
     let reviewerPresetAvailable = true;
     /** The assumption policy is effective only when a usable reviewer runtime exists. */
     function effectiveDefaultOnPending() {
-        if (!resolved.enabled || !resolved.supervise || !resolved.defaultOnPending)
+        if (!resolved.enabled || !supervisorActive() || !resolved.defaultOnPending)
             return false;
         if (!checkpointToolInstalled)
             return false;
@@ -9338,8 +9342,8 @@ export function apply(ctx, config) {
     // child tool allowlist and hidden roster entry stay enforced even when the
     // legacy supervisor runs in checkpoint-only mode.
     installReviewerScope(ctx, resolved.blockReview.reviewerPreset);
-    if (resolved.supervise)
-        installBlockReview(ctx, resolved.blockReview);
+    if (supervisorActive())
+        installBlockReview(ctx, resolved.blockReview, supervisorActive);
     ctx.inject(['agentPresets'], (scope) => {
         const service = scope.get('agentPresets');
         if (service === undefined || typeof service.remoteExportList !== 'function')
@@ -9365,7 +9369,7 @@ export function apply(ctx, config) {
     }
     // Checkpoint-only retirement for an external Goal Controller: no legacy
     // continuation, recovery, assumption, or blocker-review policy is installed.
-    if (!resolved.supervise)
+    if (!supervisorActive())
         return;
     function stateFor(agent) {
         let state = states.get(agent);
@@ -9819,6 +9823,8 @@ export function apply(ctx, config) {
         });
     }
     function finishAdoption(agent, state, turn, objective, trigger) {
+        if (!supervisorActive())
+            return;
         if (state.turn !== turn || settledTurnOf(agent) !== turn)
             return;
         if (readGoal(agent) !== undefined)
@@ -10993,6 +10999,8 @@ export function apply(ctx, config) {
     }
     /** The idle watchdog: re-arm one known-clear, idle, active, disarmed goal. */
     function watchdogTick() {
+        if (!supervisorActive())
+            return;
         for (const agent of ctx.agents.list()) {
             try {
                 evaluateWatchdog(agent);
@@ -11521,6 +11529,8 @@ export function apply(ctx, config) {
     }
     /** One deferred decision for one settled agent. */
     function reconcile(agent, state, cause) {
+        if (!supervisorActive())
+            return;
         if (!isRootAgent(agent) || state.recovering)
             return;
         const restart = state.restartPending || state.restartPolicyPending;
@@ -11700,6 +11710,8 @@ export function apply(ctx, config) {
     }
     /** Track a root agent's first observation and defer its restart decision. */
     function observeAgent(agent, source) {
+        if (!supervisorActive())
+            return;
         if (!isRootAgent(agent))
             return;
         const state = stateFor(agent);
@@ -13274,6 +13286,8 @@ export function apply(ctx, config) {
     // The result hook writes the host assumption as soon as the timed ask settles.
     ctx.on('tools/result', (exec, result) => {
         try {
+            if (!supervisorActive())
+                return;
             if (exec.name !== ASK_USER_QUESTION_TOOL || exec.agent === undefined)
                 return;
             if (!isRootAgent(exec.agent) || result.isError === true)
@@ -13300,6 +13314,8 @@ export function apply(ctx, config) {
     });
     ctx.on('session/event', (session, event) => {
         try {
+            if (!supervisorActive())
+                return;
             handleSessionEvent(session, event);
         }
         catch {
@@ -13308,6 +13324,8 @@ export function apply(ctx, config) {
     });
     ctx.on('agent/status', ({ agent, status }) => {
         try {
+            if (!supervisorActive())
+                return;
             if (status !== 'idle')
                 return;
             const state = states.get(agent);
@@ -13320,6 +13338,8 @@ export function apply(ctx, config) {
     });
     ctx.on('goal/activation-changed', (payload) => {
         try {
+            if (!supervisorActive())
+                return;
             if (payload.goal === undefined || payload.goal.activation !== 'disarmed')
                 return;
             const agent = ctx.agents.get(payload.sessionId);
@@ -13336,6 +13356,8 @@ export function apply(ctx, config) {
     });
     ctx.on('goal/changed', ({ agent, change }) => {
         try {
+            if (!supervisorActive())
+                return;
             if (!isRootAgent(agent))
                 return;
             // The epoch and the trust are process state: track them even before the
@@ -13442,6 +13464,8 @@ export function apply(ctx, config) {
     });
     ctx.on('agent/error', ({ agent, turn }) => {
         try {
+            if (!supervisorActive())
+                return;
             if (!isRootAgent(agent))
                 return;
             const state = states.get(agent);
@@ -13454,6 +13478,8 @@ export function apply(ctx, config) {
         }
     });
     ctx.on('agent/created', (event) => {
+        if (!supervisorActive())
+            return undefined;
         observeAgent(event.agent, event.source);
         return undefined;
     });

@@ -6,19 +6,23 @@ ordered continuation policy in DSH Host.
 
 ## Composition
 
-The setup bundle applies three changes in its generated patch:
+The setup bundle ships `dsh-studio-goal-controller` disabled and preserves the
+previous verified goal execution stack: the stock `goal-round-driver` stays
+enabled and `dsh-studio-goal-continuity` runs its legacy supervisor
+(`supervise: true`). The controller remains available to standalone installs
+and isolated probes; production activation in the setup remains gated on the
+recorded feasibility evidence, including the `/goal` command-dispatcher probe
+and independent blocker verification deployment.
 
-- inserts `dsh-studio-goal-controller` with its retry schedule, lease,
-  reconciliation interval, verification timeout, and round-ceiling increment;
-- sets `goal-round-driver` `disabled: true`;
-- sets `dsh-studio-goal-continuity` `supervise: false`, keeping the
-  `work_checkpoint` tool and checkpoint close gates mounted for Workflows while
-  retiring supervisor holds, question assumptions, and mandatory blocker review.
-
-Standalone installs of the controller bundle must apply the same two exclusions
-in their profile patch. Rollback is a version downgrade to the previous setup,
-which restores the prior driver and supervisor; session history and owner data
-are retained.
+An opt-in composition inserts `dsh-studio-goal-controller` enabled with its
+retry schedule, lease, reconciliation interval, verification timeout, and
+round-ceiling increment, sets `goal-round-driver` `disabled: true`, and sets
+`dsh-studio-goal-continuity` `supervise: false`, keeping the `work_checkpoint`
+tool and checkpoint close gates mounted for Workflows while retiring supervisor
+holds, question assumptions, and mandatory blocker review. A mounted controller
+also yields the legacy supervisor automatically even if an older saved profile
+config leaves `supervise` at its default. Rollback restores the prior driver
+and supervisor; session history and owner data are retained.
 
 ## States and phases
 
@@ -89,7 +93,8 @@ command names are refused.
 The isolated DSH 0.2.2-rc.2 evidence is recorded in
 [feasibility.md](../openspec/changes/replace-goal-continuity-with-goal-controller/feasibility.md).
 It covers exclusive driver disabling, native attributed and journaled goal
-rounds, completion/blocker mediation, cold web-host session recovery without an
+rounds, `/goal` execution through the isolated DSH command dispatcher,
+completion/blocker mediation, cold web-host session recovery without an
 owner message, live continuation past raised technical ceilings (151 admitted
 rounds with 50 provider failures and 100 intermediate answers), real process
 crashes before/after admission and after a side effect, durable owner Stop and
@@ -99,6 +104,7 @@ verified end-to-end completion. Reproduction:
 ```powershell
 $env:DSH_CLI = '<path to dsh 0.2.2-rc.2 CLI>'
 node scripts/goal-controller-acceptance.ts
+node scripts/goal-controller-acceptance.ts --only=goal_command_dispatcher
 ```
 
 The suite always creates throwaway `DSH_HOME` profiles and workspaces under the

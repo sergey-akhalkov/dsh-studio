@@ -379,6 +379,8 @@ export function apply(ctx) {
           `rev=${String(event.data.goal?.revision ?? '-')} rounds=${String(event.data.roundsStarted ?? '-')} ` +
           `max=${String(event.data.goal?.maxGoalRounds ?? '-')}`,
       )
+    } else if (event.type === 'command/run' || event.type === 'command/done') {
+      log(`COMMAND_EVENT ${event.type} ${JSON.stringify(event.data ?? {}).slice(0, 300)}`)
     } else if (event.type === 'tool/result') {
       const content = JSON.stringify(event.data.message?.content ?? '')
       log(
