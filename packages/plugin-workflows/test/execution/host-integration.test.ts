@@ -1838,4 +1838,69 @@ describe('continuous execution Host integration', () => {
       'workflows-lead-return',
     )
   })
+
+  it('refuses dependent archive gates until parent completion dependencies are satisfied', async () => {
+    const workspace = await tempWorkspace()
+    await addChange(workspace, 'add-alpha')
+    await addChange(workspace, 'add-beta')
+    const betaDirectory = join(workspace, 'openspec', 'changes', 'add-beta')
+    await mkdir(betaDirectory, { recursive: true })
+    await writeFile(
+      join(betaDirectory, 'dependencies.json'),
+      JSON.stringify([
+        {
+          id: 'add-beta->add-alpha:completion',
+          predecessor: 'add-alpha',
+          kind: 'completion',
+          prerequisite: 'archive and accepted main spec',
+          requiredRevision: 'archive-alpha',
+        },
+      ]),
+      'utf8',
+    )
+    const host = fakeHost(workspace)
+    enableHost(host)
+    const service = executionOf(host)
+    const intake = await service.recordOwnerEvent({
+      eventId: 'archive-dependency',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-1',
+      originTurn: 1,
+      workspaceId: workspace,
+      repositoryId: workspace,
+      scope: { kind: 'changes', changes: ['add-alpha', 'add-beta'] },
+    })
+    expect(intake.status).toBe('authorized')
+    const signed = await signedState(workspace)
+    const dependencies = signed.state.changeDependencies as Record<string, unknown>
+    expect(dependencies['add-beta->add-alpha:completion']).toBeDefined()
+    const gate = host.provided.get('workflowsArchiveGate') as {
+      authorizeAndCheck(
+        workspace: string,
+        change: string,
+      ): Promise<{ readonly ok: boolean; readonly reason?: string }>
+    }
+    const click = await gate.authorizeAndCheck(workspace, 'add-beta')
+    expect(click.ok).toBe(false)
+    expect(click.reason).toContain('unmet completion dependency')
+    let decision: { readonly kind?: string; readonly reason?: string } | undefined
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      decision = (await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: `call-archive-${String(attempt)}`,
+          name: 'pwsh',
+          arguments: { command: 'openspec archive add-beta' },
+        },
+        async () => ({ kind: 'continue' }),
+      )) as { readonly kind?: string; readonly reason?: string } | undefined
+      if (decision?.kind === 'deny' && decision.reason?.includes('unmet completion dependency')) {
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    expect(decision?.kind).toBe('deny')
+    expect(decision?.reason).toContain('unmet completion dependency')
+  })
 })

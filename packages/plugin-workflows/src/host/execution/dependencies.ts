@@ -5,6 +5,8 @@
  */
 
 import { execFileSync } from 'node:child_process'
+import { newCapabilityMatches, syncedSpec } from '../merge-authorization.js'
+import { normalizeBlock } from '../spec-conformance.js'
 import type {
   ChangeDependency,
   ChangeDependencyKind,
@@ -846,6 +848,21 @@ function gitText(cwd: string, args: readonly string[]): string | undefined {
   }
 }
 
+function gitOutput(cwd: string, args: readonly string[]): string | undefined {
+  try {
+    return execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: 5_000,
+      maxBuffer: 16 * 1024 * 1024,
+    })
+  } catch {
+    return undefined
+  }
+}
+
 function gitIsAncestor(cwd: string, ancestor: string, descendant: string): boolean {
   if (ancestor === descendant) return true
   if (cwd === '' || ancestor === '' || descendant === '') return false
@@ -924,24 +941,48 @@ export function acceptedMainSpecRevision(
   if (parts.length !== 2) return undefined
   const reviewed = parts[1]
   if (reviewed === undefined || reviewed === '') return undefined
-  const diff = gitText(workspace, ['diff', '--name-only', reviewed, revision])
-  if (diff === undefined) return undefined
+  const diffRaw = gitOutput(workspace, [
+    'diff',
+    '--name-status',
+    '-z',
+    '--no-renames',
+    reviewed,
+    revision,
+  ])
+  if (diffRaw === undefined) return undefined
+  const tokens = diffRaw.split('\0')
+  const changes: Array<{ readonly status: string; readonly path: string }> = []
+  for (let index = 0; index < tokens.length; index += 1) {
+    const status = tokens[index] ?? ''
+    if (status === '') continue
+    const path = tokens[index + 1] ?? ''
+    if (path === '') return undefined
+    changes.push({ status: status[0] ?? '', path })
+    index += 1
+  }
   const active = `openspec/changes/${lead.change}/`
   const archivedPattern = new RegExp(
-    `^(openspec/changes/archive/\\d{4}-\\d{2}-\\d{2}-${lead.change})/`,
+    `^openspec/changes/archive/(\\d{4}-\\d{2}-\\d{2}-${lead.change})/`,
     'u',
   )
   let archiveRoot: string | undefined
-  let hasSpec = false
-  for (const path of diff.split(/\r?\n/u).filter((line) => line !== '')) {
-    if (path.startsWith(active)) continue
-    const archived = path.match(archivedPattern)
-    if (archived !== null) {
-      archiveRoot = archived[1]
+  const changedSpecs = new Set<string>()
+  for (const change of changes) {
+    if (change.status === 'R' || change.status === 'C') return undefined
+    if (change.path.startsWith(active)) {
+      if (change.status !== 'D') return undefined
       continue
     }
-    if (path.startsWith('openspec/specs/')) {
-      hasSpec = true
+    const archived = change.path.match(archivedPattern)
+    if (archived !== null) {
+      const root = `openspec/changes/archive/${archived[1] ?? ''}`
+      if (archiveRoot !== undefined && archiveRoot !== root) return undefined
+      archiveRoot = root
+      if (change.status !== 'A') return undefined
+      continue
+    }
+    if (change.path.startsWith('openspec/specs/')) {
+      changedSpecs.add(change.path)
       continue
     }
     return undefined
@@ -965,16 +1006,40 @@ export function acceptedMainSpecRevision(
     archiveRoot,
   ])
   if (archivedDir === undefined || archivedDir === '') return undefined
-  if (!hasSpec) {
-    const deltaSpecs = gitText(workspace, [
-      'ls-tree',
-      '-r',
-      '--name-only',
-      revision,
-      '--',
-      `${archiveRoot}/specs`,
-    ])
-    if (deltaSpecs === undefined || deltaSpecs !== '') return undefined
+  const deltaRaw = gitOutput(workspace, [
+    'ls-tree',
+    '-r',
+    '-z',
+    '--name-only',
+    reviewed,
+    '--',
+    `${active}specs`,
+  ])
+  if (deltaRaw === undefined) return undefined
+  const expectedSpecs = new Set<string>()
+  for (const path of deltaRaw.split('\0').filter((entry) => entry !== '')) {
+    const match = /^specs\/([a-z0-9][a-z0-9-]*)\/spec\.md$/u.exec(path.slice(active.length))
+    if (match === null) continue
+    const capability = match[1] ?? ''
+    const delta = gitOutput(workspace, ['show', `${reviewed}:${path}`])
+    if (delta === undefined) return undefined
+    const target = `openspec/specs/${capability}/spec.md`
+    const before = gitOutput(workspace, ['show', `${reviewed}:${target}`])
+    const after = gitOutput(workspace, ['show', `${revision}:${target}`])
+    if (before !== undefined) {
+      const expected = syncedSpec(before, delta)
+      if (expected === undefined || after === undefined) return undefined
+      const expectedNormalized = normalizeBlock(expected)
+      const actualNormalized = normalizeBlock(after)
+      if (actualNormalized !== expectedNormalized) return undefined
+      if (actualNormalized !== normalizeBlock(before)) expectedSpecs.add(target)
+    } else {
+      if (after === undefined || !newCapabilityMatches(delta, after)) return undefined
+      expectedSpecs.add(target)
+    }
+  }
+  for (const path of changedSpecs) {
+    if (!expectedSpecs.has(path)) return undefined
   }
   return revision
 }
@@ -1030,19 +1095,7 @@ export function changeDependencyBlockers(
     }
   }
   const checkouts: Record<string, string> = {}
-  for (const execution of Object.values(state.executions)) {
-    for (const lane of execution.lanes) {
-      const unit = execution.units.find((entry) => entry.id === lane.unitId)
-      const change = unit?.change
-      if (change === undefined || checkouts[change] !== undefined) continue
-      const worktree = lane.worktree
-      if (worktree === undefined || worktree === '') continue
-      const observed = gitText(worktree, ['rev-parse', 'HEAD'])
-      if (observed !== undefined && observed !== '') checkouts[change] = observed
-    }
-  }
   for (const lead of Object.values(state.changeLeads ?? {})) {
-    if (checkouts[lead.change] !== undefined) continue
     const observed = gitText(lead.canonicalWorkspace, ['rev-parse', 'HEAD'])
     if (observed !== undefined && observed !== '') checkouts[lead.change] = observed
   }

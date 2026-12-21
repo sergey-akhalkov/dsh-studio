@@ -508,7 +508,7 @@ async function changedChangeArtifacts(
  * ADDED appends it, and the rest of the file is untouched. Undefined when the
  * main spec did not exist before the archive (a new capability).
  */
-function syncedSpec(main: string | undefined, delta: string): string | undefined {
+export function syncedSpec(main: string | undefined, delta: string): string | undefined {
   const requirements = parseDelta(delta)
   if (requirements === undefined) return undefined
   if (main === undefined) return undefined
@@ -534,7 +534,7 @@ function syncedSpec(main: string | undefined, delta: string): string | undefined
 }
 
 /** Compare a delta's requirements against a main spec created by the archive. */
-function newCapabilityMatches(delta: string, main: string): boolean {
+export function newCapabilityMatches(delta: string, main: string): boolean {
   const requirements = parseDelta(delta)
   if (requirements === undefined) return false
   const parsed = parseSpec(main)

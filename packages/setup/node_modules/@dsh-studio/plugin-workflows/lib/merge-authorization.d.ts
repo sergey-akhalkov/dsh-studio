@@ -103,6 +103,15 @@ export interface ChangeDirectory {
 }
 /** Resolve the change's active or archived directory in the workspace. */
 export declare function resolveChangeDirectory(workspace: string, change: string): Promise<ChangeDirectory>;
+/**
+ * Apply one capability delta to its main spec the way the standard archive
+ * synchronizes it: MODIFIED replaces the named requirement, REMOVED deletes it,
+ * ADDED appends it, and the rest of the file is untouched. Undefined when the
+ * main spec did not exist before the archive (a new capability).
+ */
+export declare function syncedSpec(main: string | undefined, delta: string): string | undefined;
+/** Compare a delta's requirements against a main spec created by the archive. */
+export declare function newCapabilityMatches(delta: string, main: string): boolean;
 export interface ArchiveTransitionInput {
     readonly workspace: string;
     readonly change: string;

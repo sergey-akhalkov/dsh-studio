@@ -7,6 +7,7 @@ import {
   type AuthorizationSourceKind,
   type AuthorizedOutcome,
   type BottleneckRecord,
+  type ChangeDependency,
   type ChangeLeadRuntimeCapability,
   type CompletionBoundary,
   type ContinuousExecutionConfig,
@@ -105,6 +106,7 @@ export function resolveContinuousExecutionSettings(
 export interface ChangePlanFact {
   readonly tasks: readonly { readonly id: string; readonly text: string }[]
   readonly paths: readonly string[]
+  readonly dependencies?: readonly ChangeDependency[]
 }
 
 /** Host-owned read of accepted plan facts; tests pass an in-memory copy. */
@@ -413,6 +415,7 @@ interface ResolvedInventory {
   readonly outcomes: readonly AuthorizedOutcome[]
   readonly units: readonly ExecutableUnit[]
   readonly allowedPaths: Readonly<Record<string, readonly string[]>>
+  readonly dependencies: readonly ChangeDependency[]
   readonly planDigest: string
 }
 
@@ -422,6 +425,7 @@ function resolveChangesFacts(
   const outcomes: AuthorizedOutcome[] = []
   const units: ExecutableUnit[] = []
   const allowedPaths: Record<string, readonly string[]> = {}
+  const dependencies: ChangeDependency[] = []
   const digestChanges: Array<Record<string, unknown>> = []
   for (const { change, fact } of [...facts].sort((left, right) =>
     left.change.localeCompare(right.change),
@@ -437,6 +441,35 @@ function resolveChangesFacts(
       if (!paths.includes(path)) paths.push(path)
     }
     paths.sort()
+    const changeDependencies: ChangeDependency[] = []
+    for (const dependency of fact.dependencies ?? []) {
+      if (
+        (dependency.change !== undefined && dependency.change !== change) ||
+        typeof dependency.predecessor !== 'string' ||
+        !CHANGE_NAME.test(dependency.predecessor) ||
+        (dependency.kind !== 'contract' &&
+          dependency.kind !== 'implementation' &&
+          dependency.kind !== 'completion')
+      ) {
+        continue
+      }
+      const id =
+        typeof dependency.id === 'string' && dependency.id.trim() !== ''
+          ? dependency.id.trim()
+          : `${change}->${dependency.predecessor}:${dependency.kind}`
+      const prerequisite =
+        typeof dependency.prerequisite === 'string' && dependency.prerequisite.trim() !== ''
+          ? dependency.prerequisite.trim()
+          : `${dependency.kind} input`
+      changeDependencies.push({
+        ...dependency,
+        id,
+        change,
+        prerequisite,
+      })
+    }
+    changeDependencies.sort((left, right) => left.id.localeCompare(right.id))
+    dependencies.push(...changeDependencies)
     outcomes.push({ id: change, description: `Implement change ${change}` })
     units.push({
       id: change,
@@ -445,13 +478,14 @@ function resolveChangesFacts(
       paths,
     })
     allowedPaths[change] = paths
-    digestChanges.push({ change, tasks, paths })
+    digestChanges.push({ change, tasks, paths, dependencies: changeDependencies })
   }
   return {
     scopeKind: 'changes',
     outcomes,
     units,
     allowedPaths,
+    dependencies,
     planDigest: hashOf({ changes: digestChanges }),
   }
 }
@@ -480,6 +514,7 @@ async function resolveScopeInput(
         outcomes,
         units,
         allowedPaths,
+        dependencies: [],
         planDigest: hashOf({ task: { description: scope.description, paths: scope.paths } }),
       },
     }
@@ -1087,6 +1122,7 @@ export class InMemoryExecutionService implements ExecutionService {
         ],
         units: [...previousUnits, ...inventory.units.filter((unit) => !previousIds.has(unit.id))],
         allowedPaths: { ...previous.allowedPaths, ...inventory.allowedPaths },
+        dependencies: inventory.dependencies,
         planDigest:
           scopeInput.kind === 'task'
             ? (previous.planDigest ?? inventory.planDigest)
@@ -1157,6 +1193,12 @@ export class InMemoryExecutionService implements ExecutionService {
     for (const lane of summary.lanes) {
       laneEntries[`${executionId}\u0000${lane.id}`] = lane
     }
+    const registeredDependencies: Record<string, ChangeDependency> = {
+      ...(this.registry.changeDependencies ?? {}),
+    }
+    for (const dependency of inventory.dependencies) {
+      registeredDependencies[dependency.id] = dependency
+    }
     const nextRegistry: ScopeRegistryState = {
       ...this.registry,
       generation: this.registry.generation + 1,
@@ -1168,6 +1210,9 @@ export class InMemoryExecutionService implements ExecutionService {
       },
       lanes: { ...this.registry.lanes, ...laneEntries },
       triggers: { ...this.registry.triggers, [executionId]: triggers },
+      ...(Object.keys(registeredDependencies).length === 0
+        ? {}
+        : { changeDependencies: registeredDependencies }),
       processedOwnerEvents: {
         ...processedEvents,
         [eventKey]: {

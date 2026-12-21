@@ -739,7 +739,7 @@ export function computeSchedulingCapacity(
       }
     }
     for (const assignment of Object.values(state.changeLeads ?? {})) {
-      if (assignment.state !== 'active') continue
+      if (assignment.state !== 'active' || assignment.leadSessionId === undefined) continue
       const owner = state.executions[assignment.rootExecutionId]
       const owningTree = owner?.rootSessionId ?? assignment.rootSessionId
       if (owningTree !== treeId) continue
@@ -747,7 +747,7 @@ export function computeSchedulingCapacity(
         (occupant) =>
           occupant.occupantId === `change-lead:${assignment.assignmentId}` ||
           occupant.assignmentId === assignment.assignmentId ||
-          (assignment.leadSessionId !== undefined && occupant.childId === assignment.leadSessionId),
+          occupant.childId === assignment.leadSessionId,
       )
       if (matched) continue
       const occupantId = `change-lead:${assignment.assignmentId}`
@@ -758,7 +758,7 @@ export function computeSchedulingCapacity(
         kind: 'local',
         phase: 'resident',
         assignmentId: assignment.assignmentId,
-        ...(assignment.leadSessionId === undefined ? {} : { childId: assignment.leadSessionId }),
+        childId: assignment.leadSessionId,
         parentSessionId: assignment.rootSessionId,
         cwd: assignment.canonicalWorkspace,
       })

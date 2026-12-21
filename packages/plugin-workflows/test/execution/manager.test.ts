@@ -2,15 +2,21 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import { goalCompletionRefusal } from '../../src/host/engine-gates.ts'
 import {
   authorizeChangeLeadOperation,
   EMPTY_EXECUTION_REGISTRY,
+  type ExecutionLane,
   type ExecutionRegistryState,
+  type ExecutionSummary,
 } from '../../src/host/execution/contracts.ts'
+import {
+  acceptedMainSpecRevision,
+  changeDependencyBlockers,
+} from '../../src/host/execution/dependencies.ts'
 import { computeIntegrationBatchDigest } from '../../src/host/execution/integration.ts'
 import {
   createContinuousExecutionManager,
@@ -22,6 +28,7 @@ import type { ScopeResolver } from '../../src/host/execution/scope.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
 import { verifyCapacityWait } from '../../src/host/parity.ts'
 import { capturedAssignmentIdForChild } from '../../src/host/subagent-adapter.ts'
+import { changeLeadAssignmentFixture } from './fixtures.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -2342,14 +2349,14 @@ describe('Change Lead ownership lifecycle', () => {
       'beta',
       betaLead,
       ['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2'],
-      { alpha: 'impl-v2' },
+      { 'alpha:implementation': 'impl-v2' },
     )
     const batch4 = passedBatch(
       'batch-4',
       'beta',
       betaLead,
       ['reconcile:alpha@impl-v3', 'reverify:alpha@impl-v3'],
-      { alpha: 'impl-v3' },
+      { 'alpha:implementation': 'impl-v3' },
     )
     const withDependency: ExecutionRegistryState = {
       ...envelope.state,
@@ -2558,7 +2565,7 @@ describe('Change Lead ownership lifecycle', () => {
         'reconcile:beta@impl-beta-v2',
         'reverify:beta@impl-beta-v2',
       ],
-      { alpha: 'impl-v4', beta: 'impl-beta-v2' },
+      { 'alpha:implementation': 'impl-v4', 'beta:implementation': 'impl-beta-v2' },
     )
     const withMulti: ExecutionRegistryState = {
       ...(await manager.snapshotState(repo)),
@@ -2633,7 +2640,7 @@ describe('Change Lead ownership lifecycle', () => {
       'gamma',
       gammaLead,
       ['reconcile:alpha@archive-v1', 'reverify:alpha@archive-v1'],
-      { alpha: 'archive-v1' },
+      { 'alpha:completion': 'archive-v1' },
     )
     await persist({
       ...(await manager.snapshotState(repo)),
@@ -2720,6 +2727,54 @@ describe('Change Lead ownership lifecycle', () => {
         now: 50_200,
       }),
     ).toMatchObject({ ok: true, previousGeneration: 1 })
+  })
+
+  it('refuses managed replacement without mutating the assignment when runtime occupancy tables are unavailable', async () => {
+    const { repo, base } = await leadRepository()
+    const fake = fakeRuntime()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: leadResolver,
+      auth: async () => AUTH,
+      now: () => 55_000,
+      runtime: { runtime: () => fake.runtime as never, agent: () => undefined },
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'lost-observability-event',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-observability',
+      originTurn: 1,
+      workspaceId: repo,
+      repositoryId: repo,
+      scope: { kind: 'changes', changes: ['alpha'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    expect(
+      await manager.assignChangeLead(repo, {
+        rootSessionId: 'session-observability',
+        rootExecutionId: intake.executionId,
+        change: 'alpha',
+        baseRevision: base,
+        leadSessionId: 'lead-alpha',
+      }),
+    ).toMatchObject({ ok: true })
+    ;(fake.runtime as unknown as { manager?: unknown }).manager = {}
+    const refused = await manager.replaceChangeLead(repo, {
+      change: 'alpha',
+      expectedGeneration: 1,
+      leadSessionId: 'lead-alpha-replacement',
+      confirmedInactiveSessions: ['lead-alpha'],
+      writing: true,
+      now: 55_100,
+    })
+    expect(refused).toMatchObject({ ok: false, code: 'CAPABILITY_UNAVAILABLE' })
+    expect(await manager.getChangeLead(repo, 'alpha')).toMatchObject({
+      generation: 1,
+      leadSessionId: 'lead-alpha',
+      writing: false,
+    })
   })
 
   it('delivers combined verification failures to the responsible Change Lead session', async () => {
@@ -2945,7 +3000,7 @@ describe('Change Lead ownership lifecycle', () => {
     expect(batch).toBeDefined()
     if (batch === undefined) return
     expect(batch.candidates[0]).toMatchObject({
-      verificationInputs: { alpha: 'impl-v2' },
+      verificationInputs: { 'alpha:implementation': 'impl-v2' },
       obligations: expect.arrayContaining(['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2']),
     })
     const verified = await manager.verifyQueuedIntegrationBatch(repo, {
@@ -3162,6 +3217,597 @@ describe('Change Lead ownership lifecycle', () => {
         now: 80_400,
       }),
     ).toMatchObject({ ok: false, code: 'RECONCILIATION_REQUIRED' })
+  })
+
+  it('refuses an initial writing grant once the shared repository writing limit is occupied', async () => {
+    const { repo, base } = await leadRepository()
+    const changes = Array.from({ length: 9 }, (_, index) => `change-${String(index + 1)}`)
+    const capacityResolver: ScopeResolver = {
+      activeChanges: () => changes,
+      readChange: (_workspace, change) => ({
+        tasks: [{ id: `${change}-1`, text: `${change} task` }],
+        paths: [`src/${change}/**`],
+      }),
+    }
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: capacityResolver,
+      auth: async () => AUTH,
+      now: () => 85_000,
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'write-capacity-event',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-write-capacity',
+      originTurn: 1,
+      workspaceId: repo,
+      repositoryId: repo,
+      scope: { kind: 'changes', changes },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    for (const change of changes.slice(0, 8)) {
+      expect(
+        await manager.assignChangeLead(repo, {
+          rootSessionId: 'session-write-capacity',
+          rootExecutionId: intake.executionId,
+          change,
+          baseRevision: base,
+          leadSessionId: `lead-${change}`,
+          writing: true,
+        }),
+      ).toMatchObject({ ok: true })
+    }
+    const ninth = changes[8] ?? ''
+    expect(
+      await manager.assignChangeLead(repo, {
+        rootSessionId: 'session-write-capacity',
+        rootExecutionId: intake.executionId,
+        change: ninth,
+        baseRevision: base,
+        leadSessionId: `lead-${ninth}`,
+        writing: true,
+      }),
+    ).toMatchObject({ ok: false, code: 'CAPACITY_WAIT' })
+    expect(await manager.getChangeLead(repo, ninth)).toBeUndefined()
+    const ninthAssigned = await manager.assignChangeLead(repo, {
+      rootSessionId: 'session-write-capacity',
+      rootExecutionId: intake.executionId,
+      change: ninth,
+      baseRevision: base,
+      leadSessionId: `lead-${ninth}`,
+      writing: false,
+    })
+    expect(ninthAssigned).toMatchObject({ ok: true })
+    if (!ninthAssigned.ok) return
+    expect(
+      await manager.admitChangeLeadWrite(ninthAssigned.assignment.canonicalWorkspace, {
+        change: ninth,
+        leadSessionId: `lead-${ninth}`,
+        callId: 'call-ninth',
+        paths: ['src'],
+      }),
+    ).toMatchObject({ ok: false, code: 'CAPACITY_WAIT' })
+  })
+
+  it('registers authoritative resolver dependencies and gates only dependent lanes through the normal start path', async () => {
+    const { repo, base } = await leadRepository()
+    const dependencyResolver: ScopeResolver = {
+      activeChanges: () => ['alpha', 'beta', 'independent'],
+      readChange: (_workspace, change) => ({
+        tasks: [{ id: `${change}-1`, text: `${change} task` }],
+        paths: [`src/${change}/**`],
+        ...(change === 'beta'
+          ? {
+              dependencies: [
+                {
+                  id: 'beta->alpha:contract',
+                  change: 'beta',
+                  predecessor: 'alpha',
+                  kind: 'contract' as const,
+                  prerequisite: 'contract input',
+                  requiredRevision: base,
+                },
+              ],
+            }
+          : {}),
+      }),
+    }
+    const fake = fakeRuntime()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: dependencyResolver,
+      auth: async () => AUTH,
+      now: () => 86_000,
+      runtime: {
+        runtime: () => fake.runtime as never,
+        agent: () =>
+          ({
+            id: 'session-dependency',
+            session: { id: 'session-dependency', header: { origin: 'root', cwd: repo } },
+          }) as never,
+      },
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'resolver-dependencies-event',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-dependency',
+      originTurn: 1,
+      workspaceId: repo,
+      repositoryId: repo,
+      scope: { kind: 'changes', changes: ['alpha', 'beta', 'independent'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const initial = await manager.snapshotState(repo)
+    expect(initial.changeDependencies?.['beta->alpha:contract']).toMatchObject({
+      change: 'beta',
+      predecessor: 'alpha',
+      kind: 'contract',
+      requiredRevision: base,
+    })
+    expect(
+      Object.values(initial.assignments)
+        .map((attempt) => attempt.laneId)
+        .sort(),
+    ).toEqual(['alpha#1', 'independent#1'])
+    expect(
+      await manager.assignChangeLead(repo, {
+        rootSessionId: 'session-dependency',
+        rootExecutionId: intake.executionId,
+        change: 'alpha',
+        baseRevision: base,
+        leadSessionId: 'lead-alpha',
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        contractRevision: base,
+      }),
+    ).toMatchObject({ ok: true })
+    await manager.recordWorkspaceMilestone(repo, 'dependency_change')
+    await manager.reconcileNow(repo)
+    const admitted = await manager.snapshotState(repo)
+    expect(
+      Object.values(admitted.assignments)
+        .map((attempt) => attempt.laneId)
+        .sort(),
+    ).toEqual(['alpha#1', 'beta#1', 'independent#1'])
+  })
+
+  it('blocks dependent completion on unmet or inexact parent archive and accepts the verified sync transition', async () => {
+    const { repo, base } = await leadRepository()
+    const writeRepoFile = async (relative: string, content: string): Promise<void> => {
+      const path = join(repo, relative)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, content, 'utf8')
+    }
+    const move = 'm' + 'v'
+    const deltaSpec =
+      '# alpha\n\n## ADDED Requirements\n\n### Requirement: alpha behavior\nalpha behavior.\n'
+    await writeRepoFile('openspec/changes/alpha/tasks.md', '# Tasks\n')
+    await writeRepoFile('openspec/changes/alpha/specs/alpha/spec.md', deltaSpec)
+    await runGit('git', ['add', '-A'], { cwd: repo })
+    await runGit('git', ['commit', '-m', 'alpha active'], { cwd: repo })
+    const activeHead = (await runGit('git', ['rev-parse', 'HEAD'], { cwd: repo })).stdout.trim()
+    await mkdir(join(repo, 'openspec', 'changes', 'archive'), { recursive: true })
+    await runGit(
+      'git',
+      [move, 'openspec/changes/alpha', 'openspec/changes/archive/2026-12-17-alpha'],
+      { cwd: repo },
+    )
+    await writeRepoFile('openspec/specs/alpha/spec.md', deltaSpec)
+    await writeRepoFile('openspec/specs/unrelated/spec.md', '# unrelated\n')
+    await runGit('git', ['add', '-A'], { cwd: repo })
+    await runGit('git', ['commit', '-m', 'inexact archive'], { cwd: repo })
+    const badHead = (await runGit('git', ['rev-parse', 'HEAD'], { cwd: repo })).stdout.trim()
+    await runGit('git', ['reset', '--hard', activeHead], { cwd: repo })
+    await mkdir(join(repo, 'openspec', 'changes', 'archive'), { recursive: true })
+    await runGit(
+      'git',
+      [move, 'openspec/changes/alpha', 'openspec/changes/archive/2026-12-17-alpha'],
+      { cwd: repo },
+    )
+    await writeRepoFile('openspec/specs/alpha/spec.md', deltaSpec)
+    await runGit('git', ['add', '-A'], { cwd: repo })
+    await runGit('git', ['commit', '-m', 'exact archive'], { cwd: repo })
+    const goodHead = (await runGit('git', ['rev-parse', 'HEAD'], { cwd: repo })).stdout.trim()
+    expect(goodHead).not.toBe(badHead)
+    const archiveResolver: ScopeResolver = {
+      activeChanges: () => ['alpha', 'beta'],
+      readChange: (_workspace, change) => ({
+        tasks: [{ id: `${change}-1`, text: `${change} task` }],
+        paths: [`src/${change}/**`],
+        ...(change === 'beta'
+          ? {
+              dependencies: [
+                {
+                  id: 'beta->alpha:completion',
+                  change: 'beta',
+                  predecessor: 'alpha',
+                  kind: 'completion' as const,
+                  prerequisite: 'archive and accepted main spec',
+                  requiredRevision: goodHead,
+                },
+              ],
+            }
+          : {}),
+      }),
+    }
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: archiveResolver,
+      auth: async () => AUTH,
+      now: () => 87_000,
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'archive-dependency-event',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-archive-dependency',
+      originTurn: 1,
+      workspaceId: repo,
+      repositoryId: repo,
+      scope: { kind: 'changes', changes: ['alpha', 'beta'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    expect(
+      (await manager.snapshotState(repo)).changeDependencies?.['beta->alpha:completion'],
+    ).toMatchObject({ predecessor: 'alpha', kind: 'completion', requiredRevision: goodHead })
+    for (const change of ['alpha', 'beta']) {
+      expect(
+        await manager.assignChangeLead(repo, {
+          rootSessionId: 'session-archive-dependency',
+          rootExecutionId: intake.executionId,
+          change,
+          baseRevision: base,
+          leadSessionId: `lead-${change}`,
+        }),
+      ).toMatchObject({ ok: true })
+    }
+    expect(await manager.changeCompletionRefusal(repo, 'beta')).toContain(
+      'unmet completion dependency',
+    )
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'beta',
+        generation: 1,
+        leadSessionId: 'lead-beta',
+        implementationRevision: base,
+        milestone: 'prepared_for_verification',
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'beta',
+        generation: 1,
+        leadSessionId: 'lead-beta',
+        archivedRevision: 'beta-archive-v1',
+      }),
+    ).toMatchObject({ ok: false, code: 'DEPENDENCY_UNSATISFIED' })
+    expect((await manager.getChangeLead(repo, 'beta'))?.delivery.archivedRevision).toBeUndefined()
+    const alphaLead = await manager.getChangeLead(repo, 'alpha')
+    expect(alphaLead).toBeDefined()
+    if (alphaLead === undefined) return
+    const persisted = await manager.snapshotState(repo)
+    expect(
+      acceptedMainSpecRevision(persisted, {
+        ...alphaLead,
+        delivery: { ...alphaLead.delivery, archivedRevision: badHead },
+      }),
+    ).toBeUndefined()
+    expect(
+      acceptedMainSpecRevision(persisted, {
+        ...alphaLead,
+        delivery: { ...alphaLead.delivery, archivedRevision: goodHead },
+      }),
+    ).toBe(goodHead)
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        archivedRevision: goodHead,
+      }),
+    ).toMatchObject({ ok: true })
+    expect(await manager.changeCompletionRefusal(repo, 'beta')).toBeUndefined()
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'beta',
+        generation: 1,
+        leadSessionId: 'lead-beta',
+        archivedRevision: 'beta-archive-v1',
+      }),
+    ).toMatchObject({ ok: true })
+  })
+
+  it('checks completion readiness against the canonical candidate revision in either lane order', async () => {
+    const container = await workspace()
+    const canonical = join(container, 'canonical')
+    const other = join(container, 'other')
+    for (const [directory, name] of [
+      [canonical, 'canonical'],
+      [other, 'other'],
+    ] as const) {
+      await mkdir(directory, { recursive: true })
+      await runGit('git', ['init', '-b', 'main'], { cwd: directory })
+      await runGit('git', ['config', 'user.email', 'test@example.test'], { cwd: directory })
+      await runGit('git', ['config', 'user.name', 'Test'], { cwd: directory })
+      await writeFile(join(directory, 'file.txt'), `${name}\n`, 'utf8')
+      await runGit('git', ['add', 'file.txt'], { cwd: directory })
+      await runGit('git', ['commit', '-m', name], { cwd: directory })
+    }
+    const canonicalHead = (
+      await runGit('git', ['rev-parse', 'HEAD'], { cwd: canonical })
+    ).stdout.trim()
+    const otherHead = (await runGit('git', ['rev-parse', 'HEAD'], { cwd: other })).stdout.trim()
+    const stateFor = (
+      workspacePath: string,
+      worktrees: readonly string[],
+    ): ExecutionRegistryState => {
+      const alpha = changeLeadAssignmentFixture({
+        change: 'alpha',
+        canonicalWorkspace: canonical,
+        repositoryId: canonical,
+        leadSessionId: 'lead-alpha',
+        delivery: {
+          milestone: 'implementing',
+          implementationRevision: canonicalHead,
+          outstanding: [],
+        },
+      })
+      const beta = changeLeadAssignmentFixture({
+        change: 'beta',
+        canonicalWorkspace: workspacePath,
+        repositoryId: canonical,
+        leadSessionId: 'lead-beta',
+      })
+      const lanes: ExecutionLane[] = worktrees.map((worktree, index) => ({
+        id: `beta#${String(index + 1)}`,
+        executionId: 'exec-beta',
+        unitId: 'unit-beta',
+        kind: 'plan',
+        state: 'ready',
+        owner: 'worker-beta',
+        taskCoverage: [],
+        paths: ['src/beta/**'],
+        mode: 'write',
+        dependencies: [],
+        fingerprint: 'fp-beta',
+        worktree,
+        branch: 'lane/beta',
+      }))
+      const execution: ExecutionSummary = {
+        executionId: 'exec-beta',
+        authorizationId: 'auth-beta',
+        rootSessionId: 'root-session',
+        workspaceId: canonical,
+        repositoryId: canonical,
+        scopeRevision: 1,
+        state: 'running',
+        completion: 'implement',
+        parallel: true,
+        writingLimit: 8,
+        maxWriteLanes: 8,
+        assessmentIntervalSeconds: 900,
+        outcomes: [],
+        units: [{ id: 'unit-beta', change: 'beta', tasks: [], paths: ['src/beta/**'] }],
+        lanes,
+        assessmentsDue: [],
+        bottleneckIds: [],
+        generation: 1,
+        cancellationGeneration: 0,
+      }
+      return {
+        ...EMPTY_EXECUTION_REGISTRY,
+        executions: { 'exec-beta': execution },
+        changeLeads: { alpha, beta },
+        changeDependencies: {
+          'beta->alpha:implementation': {
+            id: 'beta->alpha:implementation',
+            change: 'beta',
+            predecessor: 'alpha',
+            kind: 'implementation',
+            prerequisite: 'implementation input',
+            requiredRevision: canonicalHead,
+          },
+        },
+      }
+    }
+    expect(changeDependencyBlockers(stateFor(canonical, [other, canonical]))).toEqual({})
+    expect(changeDependencyBlockers(stateFor(canonical, [canonical, other]))).toEqual({})
+    expect(Object.keys(changeDependencyBlockers(stateFor(other, [canonical, other])))).toContain(
+      'beta',
+    )
+    expect(Object.keys(changeDependencyBlockers(stateFor(other, [other, canonical])))).toContain(
+      'beta',
+    )
+    expect(otherHead).not.toBe(canonicalHead)
+  })
+
+  it('keys verification inputs by dependency kind, refreshes batch identity, and rejects stale replacement confirmations', async () => {
+    const { repo, base } = await leadRepository()
+    const dependencyResolver: ScopeResolver = {
+      activeChanges: () => ['alpha', 'beta'],
+      readChange: (_workspace, change) => ({
+        tasks: [{ id: `${change}-1`, text: `${change} task` }],
+        paths: [`src/${change}/**`],
+        ...(change === 'beta'
+          ? {
+              dependencies: [
+                {
+                  id: 'beta->alpha-contract',
+                  change: 'beta',
+                  predecessor: 'alpha',
+                  kind: 'contract' as const,
+                  prerequisite: 'contract input',
+                  requiredRevision: 'contract-v1',
+                },
+                {
+                  id: 'beta->alpha-implementation',
+                  change: 'beta',
+                  predecessor: 'alpha',
+                  kind: 'implementation' as const,
+                  prerequisite: 'implementation input',
+                  requiredRevision: 'impl-v1',
+                },
+              ],
+            }
+          : {}),
+      }),
+    }
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: dependencyResolver,
+      auth: async () => AUTH,
+      now: () => 90_000,
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'mixed-input-event',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-mixed-input',
+      originTurn: 1,
+      workspaceId: repo,
+      repositoryId: repo,
+      scope: { kind: 'changes', changes: ['alpha', 'beta'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    for (const change of ['alpha', 'beta']) {
+      expect(
+        await manager.assignChangeLead(repo, {
+          rootSessionId: 'session-mixed-input',
+          rootExecutionId: intake.executionId,
+          change,
+          baseRevision: base,
+          leadSessionId: `lead-${change}`,
+        }),
+      ).toMatchObject({ ok: true })
+    }
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        contractRevision: 'contract-v1',
+        implementationRevision: 'impl-v1',
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'beta',
+        generation: 1,
+        leadSessionId: 'lead-beta',
+        baseRevision: base,
+        implementationRevision: base,
+        milestone: 'prepared_for_verification',
+      }),
+    ).toMatchObject({ ok: true })
+    const oldQueued = await manager.enqueueIntegrationBatches(repo, {
+      targetBaseRef: 'main',
+      changes: ['beta'],
+    })
+    expect(oldQueued.ok).toBe(true)
+    if (!oldQueued.ok) return
+    const oldBatch = oldQueued.batches[0]
+    expect(oldBatch).toBeDefined()
+    if (oldBatch === undefined) return
+    expect(oldBatch.candidates[0]).toMatchObject({
+      verificationInputs: {
+        'alpha:contract': 'contract-v1',
+        'alpha:implementation': 'impl-v1',
+      },
+    })
+    expect(
+      await manager.verifyQueuedIntegrationBatch(repo, {
+        batchId: oldBatch.batchId,
+        runGate: async () => ({ exitCode: 0 }),
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        implementationRevision: 'impl-v2',
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'beta',
+        generation: 1,
+        leadSessionId: 'lead-beta',
+        milestone: 'prepared_for_verification',
+      }),
+    ).toMatchObject({ ok: true })
+    const newQueued = await manager.enqueueIntegrationBatches(repo, {
+      targetBaseRef: 'main',
+      changes: ['beta'],
+    })
+    expect(newQueued.ok).toBe(true)
+    if (!newQueued.ok) return
+    const newBatch = newQueued.batches[0]
+    expect(newBatch).toBeDefined()
+    if (newBatch === undefined) return
+    expect(newBatch.batchId).not.toBe(oldBatch.batchId)
+    expect(newBatch.status).toBe('frozen')
+    expect(newBatch.candidates[0]).toMatchObject({
+      verificationInputs: {
+        'alpha:contract': 'contract-v1',
+        'alpha:implementation': 'impl-v2',
+      },
+    })
+    expect(
+      await manager.verifyQueuedIntegrationBatch(repo, {
+        batchId: newBatch.batchId,
+        runGate: async () => ({ exitCode: 0 }),
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'beta',
+        generation: 1,
+        leadSessionId: 'lead-beta',
+        milestone: 'prepared_for_verification',
+        verificationBatchId: newBatch.batchId,
+        completedOperations: ['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2'],
+      }),
+    ).toMatchObject({ ok: true })
+    const confirmed = await manager.getChangeLead(repo, 'beta')
+    expect(confirmed?.obligations).toEqual([])
+    expect(confirmed?.delivery.outstanding).toEqual([])
+    expect(confirmed?.delivery.verificationBatchId).toBe(newBatch.batchId)
+    const afterConfirmation = await manager.snapshotState(repo)
+    expect(afterConfirmation.changeDependencies?.['beta->alpha-implementation']).toMatchObject({
+      requiredRevision: 'impl-v2',
+      appliedRevision: 'impl-v2',
+    })
+    expect(afterConfirmation.changeDependencies?.['beta->alpha-contract']).toMatchObject({
+      requiredRevision: 'contract-v1',
+    })
+    const stale = await manager.updateChangeLeadDelivery(repo, {
+      change: 'beta',
+      generation: 1,
+      leadSessionId: 'lead-beta',
+      milestone: 'prepared_for_verification',
+      verificationBatchId: oldBatch.batchId,
+      completedOperations: ['reconcile:alpha@impl-v1', 'reverify:alpha@impl-v1'],
+    })
+    expect(stale).toMatchObject({ ok: false, code: 'RECONCILIATION_REQUIRED' })
+    const preserved = await manager.getChangeLead(repo, 'beta')
+    expect(preserved?.delivery.verificationBatchId).toBe(newBatch.batchId)
+    expect(preserved?.obligations).toEqual([])
+    expect(
+      (await manager.snapshotState(repo)).changeDependencies?.['beta->alpha-implementation']
+        ?.appliedRevision,
+    ).toBe('impl-v2')
   })
 })
 

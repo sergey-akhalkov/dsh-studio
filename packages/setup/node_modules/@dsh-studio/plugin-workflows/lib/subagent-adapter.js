@@ -901,11 +901,29 @@ export async function submitAssignment(request) {
         ...(submission.runId === undefined ? {} : { runId: submission.runId }),
     };
 }
+function isOccupancyMap(value) {
+    return (value instanceof Map ||
+        (typeof value === 'object' &&
+            value !== null &&
+            typeof value.get === 'function' &&
+            typeof value.entries === 'function'));
+}
+function isOccupancySet(value) {
+    return (value instanceof Set ||
+        (typeof value === 'object' &&
+            value !== null &&
+            typeof value.has === 'function' &&
+            typeof value[Symbol.iterator] === 'function'));
+}
 function runtimeManager(runtime) {
     const manager = runtime.manager;
-    return manager !== null && typeof manager === 'object' ? manager : undefined;
+    if (manager === null || typeof manager !== 'object')
+        return undefined;
+    if (!isOccupancyMap(manager.resident) || !isOccupancySet(manager.materializations))
+        return undefined;
+    return manager;
 }
-/** Whether the runtime's residency table is readable; an unreadable runtime must withhold admission. */
+/** Whether the runtime's residency tables are readable; an unreadable runtime must withhold admission. */
 export function subagentRuntimeObservable(runtime) {
     return runtimeManager(runtime) !== undefined;
 }
