@@ -235,15 +235,23 @@ applicability. Failed attempts, retries, cancellations with reported usage, rewo
 children count exactly once; ambiguous attempts, inherited prefixes, unlinked children, and work
 outside episodes remain separate. Effectiveness is `CostPerVerifiedResult` over comparable
 seven- to thirty-day cohorts; a verified result needs a completed episode and verified `done`
-checkpoint, and zero verified results or incompatible bases remain unknown. Outcome counts and
-cost per verified result cover the full eligible cohort even when the returned episode detail list
-is capped at 200, and the response reports the omitted count. When comparable confirmed billed
-charges cover the cohort, cost per verified result uses those charges; native resource metrics stay
-separate and incompatible confirmed charges leave the monetary value unknown.
+checkpoint, and zero verified results or incompatible bases remain unknown. Outcome counts, cohort
+spend, and cost per verified result cover the full eligible start-time cohort even when the returned
+episode detail list is capped at 200, and the response reports the omitted count. Event-time window
+spend stays separate from start-time cohort efficiency: boundary-start episodes remain in window
+spend totals and are reported outside the eligible cohort without invalidating an otherwise complete
+cohort. When comparable confirmed billed charges cover the measured cohort, cost per verified result
+uses those charges: an unqualified `default` charge covers the whole cohort, while route- and
+attempts-qualified charges must cover every measured population in one compatible currency. Native
+resource metrics stay separate; route-partial or unmatched charge populations leave monetary
+effectiveness unknown, as do incompatible confirmed charges.
 
 Ranking uses current daily exposure, attainable baselines in controlled, comparable, historical,
 then demonstrably attainable budget precedence, and conservative daily saving inside comparable
-populations. Initial policy remains 3 independent direct observations, 10 per side for
+populations. Requested-window observations supply observed exposure and evidence samples, while
+confirmed current-day exposure comes only from the current `[T-24h, T)` window for every selector;
+historical-only candidates and measurement gaps have zero confirmed current exposure, stay private,
+and cannot enter daily ranking or selection. Measurement gaps rank by confirmed current exposure. Initial policy remains 3 independent direct observations, 10 per side for
 comparative claims, 20 per side for statistical claims, 80% coverage, 25% maximum relative
 uncertainty, seven- to thirty-day horizons, 30 minutes, one experiment, three repetitions, and
 five minutes. Material guardrails cover verified and overall completion, failures/cuts, p50/p90

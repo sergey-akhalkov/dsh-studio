@@ -124,6 +124,18 @@ export interface ProjectUsageEvidenceShape {
   readonly comparisons?: readonly ComparisonShape[]
   readonly omittedComparisons?: number
   readonly outcomes?: OutcomeAggregateShape
+  readonly cohort?: {
+    readonly usage: UsageTotalShape
+    readonly routes: readonly RouteUsageShape[]
+    readonly attempts: {
+      readonly attributed: UsageTotalShape
+      readonly unresolved: UsageTotalShape
+      readonly independentDeltas: number
+      readonly cumulativeSnapshots: number
+      readonly alreadyRepresented: number
+      readonly ambiguous: number
+    }
+  }
   readonly attempts: readonly {
     readonly id: string
     readonly sessionId: string
@@ -239,6 +251,7 @@ export interface OutcomeAggregateShape {
     readonly p90?: number
     readonly p95?: number
   }
+  readonly cohortTokens?: number
 }
 
 export interface ProjectUsageQueryShape {
@@ -379,6 +392,16 @@ function outcomeSummary(evidence: ProjectUsageEvidenceShape) {
       other: full.other,
       open: full.open,
       total: full.total,
+      ...(full.outsideWindow === undefined ? {} : { outsideWindow: full.outsideWindow }),
+      ...(evidence.cohort === undefined
+        ? {}
+        : {
+            cohortTokens:
+              evidence.cohort.usage.inputTokens +
+              evidence.cohort.usage.cacheReadTokens +
+              evidence.cohort.usage.cacheWriteTokens +
+              evidence.cohort.usage.outputTokens,
+          }),
       percentiles: {
         activeMinutes: distributionOf(full.activeMinutes),
         durationMinutes: distributionOf(full.durationMinutes),
@@ -494,15 +517,13 @@ function costSummary(input: {
       charge.currency.trim() !== '',
   )
   const billedPopulations = new Set(validBilled.map((charge) => charge.population ?? 'default'))
-  const billedWholeCohort =
-    validBilled.length > 0 &&
-    (billedPopulations.has('default') ||
-      !evidence.routes.some(
-        (route) =>
-          route.provider !== undefined &&
-          route.model !== undefined &&
-          billedPopulations.has(`${route.provider}/${route.model}`),
-      ))
+  const defaultBilled = billedPopulations.has('default')
+  const routeBilled = (route: RouteUsageShape): boolean =>
+    defaultBilled ||
+    (route.provider !== undefined &&
+      route.model !== undefined &&
+      billedPopulations.has(`${route.provider}/${route.model}`))
+  const attemptsBilled = defaultBilled || billedPopulations.has('attempts')
   for (const route of evidence.routes) {
     const usage = route.usage
     const components = usageComponentsFromTotals(usage)
@@ -522,7 +543,7 @@ function costSummary(input: {
       })
       continue
     }
-    if (billedWholeCohort) {
+    if (routeBilled(route)) {
       routeCoverage.push({
         provider,
         model,
@@ -642,7 +663,7 @@ function costSummary(input: {
     attemptUsage.cacheReadTokens +
     attemptUsage.cacheWriteTokens +
     attemptUsage.outputTokens
-  if (attemptTokens > 0 && !billedWholeCohort) {
+  if (attemptTokens > 0 && !attemptsBilled) {
     estimated.push({
       population: 'attempts',
       complete: false,
@@ -672,6 +693,33 @@ function costSummary(input: {
       ? 0
       : routeCoverage.filter((entry) => entry.status === 'estimated').length /
         evidence.routes.length
+  const attributedTokens =
+    evidence.usage.attributed.inputTokens +
+    evidence.usage.attributed.cacheReadTokens +
+    evidence.usage.attributed.cacheWriteTokens +
+    evidence.usage.attributed.outputTokens
+  const measuredTokens = attributedTokens + attemptTokens
+  const routeTokens = (route: RouteUsageShape): number =>
+    route.usage.inputTokens +
+    route.usage.cacheReadTokens +
+    route.usage.cacheWriteTokens +
+    route.usage.outputTokens
+  const coveredTokens = defaultBilled
+    ? measuredTokens
+    : evidence.routes.reduce(
+        (sum, route) => (routeBilled(route) ? sum + routeTokens(route) : sum),
+        0,
+      ) + (attemptsBilled ? attemptTokens : 0)
+  const billingCoverage =
+    validBilled.length === 0
+      ? 0
+      : defaultBilled
+        ? 1
+        : measuredTokens > 0
+          ? Math.min(1, coveredTokens / measuredTokens)
+          : evidence.routes.length === 0
+            ? 0
+            : evidence.routes.filter(routeBilled).length / evidence.routes.length
   return {
     summary: {
       mode: accounted.mode,
@@ -685,23 +733,22 @@ function costSummary(input: {
         attributedTokens: resource[0]?.amount ?? 0,
         components: evidence.usage.attributed,
       },
-      billingCoverage:
-        (input.billed ?? []).length === 0
-          ? 0
-          : (input.billed ?? []).filter(
-              (charge) =>
-                charge.attributable === true &&
-                charge.confirmed === true &&
-                Number.isFinite(charge.amount) &&
-                charge.amount >= 0 &&
-                charge.currency.trim() !== '',
-            ).length / (input.billed ?? []).length,
+      billingCoverage,
       routeCoverage,
     },
   }
 }
 
-function measurementCandidates(evidence: ProjectUsageEvidenceShape): TokenomicsCandidate[] {
+function usageTokens(usage: UsageTotalShape | undefined): number {
+  return usage === undefined
+    ? 0
+    : usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens
+}
+
+function measurementCandidates(
+  evidence: ProjectUsageEvidenceShape,
+  currentEvidence: ProjectUsageEvidenceShape | undefined,
+): TokenomicsCandidate[] {
   const candidates: TokenomicsCandidate[] = []
   const unlinkedTokens =
     evidence.usage.unlinked.inputTokens +
@@ -716,7 +763,7 @@ function measurementCandidates(evidence: ProjectUsageEvidenceShape): TokenomicsC
       blockedDecision:
         'decide whether unlinked child consumption is recoverable without inventing ownership',
       observedExposure: unlinkedTokens,
-      currentExposure: unlinkedTokens,
+      currentExposure: usageTokens(currentEvidence?.usage.unlinked),
       unit: 'tokens',
       coverage: evidence.coverage.routeCoverage,
       checkedSources: ['sessions', 'parent links', 'episode boundaries'],
@@ -739,7 +786,7 @@ function measurementCandidates(evidence: ProjectUsageEvidenceShape): TokenomicsC
       claim: 'direct',
       occurrences: evidence.unlinkedChildren,
       independentSamples: evidence.unlinkedChildren,
-      currentExposure: unlinkedTokens,
+      currentExposure: usageTokens(currentEvidence?.usage.unlinked),
       observedCost: unlinkedTokens,
       coverage: evidence.coverage.routeCoverage,
       guardrails: [],
@@ -763,7 +810,7 @@ function measurementCandidates(evidence: ProjectUsageEvidenceShape): TokenomicsC
         blockedDecision:
           'decide whether ambiguous attempt usage is independent, cumulative, or already represented',
         observedExposure: tokens,
-        currentExposure: tokens,
+        currentExposure: usageTokens(currentEvidence?.usage.attempts.unresolved),
         unit: 'tokens',
         coverage: evidence.coverage.attemptCoverage,
         checkedSources: ['sessions', 'assistant/attempt', 'committed assistant messages'],
@@ -785,7 +832,7 @@ function measurementCandidates(evidence: ProjectUsageEvidenceShape): TokenomicsC
         claim: 'direct',
         occurrences: evidence.usage.attempts.ambiguous,
         independentSamples: evidence.usage.attempts.ambiguous,
-        currentExposure: tokens,
+        currentExposure: usageTokens(currentEvidence?.usage.attempts.unresolved),
         observedCost: tokens,
         coverage: evidence.coverage.attemptCoverage,
         guardrails: [],
@@ -810,6 +857,7 @@ function comparisonChecks(comparison: ComparisonShape): readonly GuardrailCheck[
 function comparisonCandidates(
   evidence: ProjectUsageEvidenceShape,
   comparisons: readonly ComparisonShape[],
+  currentEvidence: ProjectUsageEvidenceShape | undefined,
 ): TokenomicsCandidate[] {
   const candidates: TokenomicsCandidate[] = []
   for (const comparison of comparisons) {
@@ -830,6 +878,8 @@ function comparisonCandidates(
     const saving = controlMedian - treatedMedian
     if (!(saving > 0) || !Number.isFinite(saving)) continue
     const rowId = comparison.rowId.trim() === '' ? 'signal' : comparison.rowId.trim()
+    const currentTreated =
+      currentEvidence?.comparisons?.find((entry) => entry.rowId === rowId)?.treated?.n ?? 0
     candidates.push({
       id: `comparison:${rowId}`,
       type: 'optimization',
@@ -841,7 +891,7 @@ function comparisonCandidates(
       occurrences: treatedN,
       independentSamples: treatedN,
       baselineSamples: controlN,
-      currentExposure: treatedN,
+      currentExposure: currentTreated,
       observedCost: controlMedian,
       baseline: {
         cost: treatedMedian,
@@ -985,6 +1035,26 @@ export async function collectTokenomicsEvidence(
     )
   }
   const evidence = workload.evidence
+  const currentBounds = publicationWindowBounds(derivation.instant, 'current')
+  let currentEvidence: ProjectUsageEvidenceShape | undefined
+  let currentExposureFailure: string | undefined
+  if (label === 'current') {
+    currentEvidence = evidence
+  } else {
+    try {
+      const currentResult = await deps.source.collectProjectUsageEvidence({
+        root: deps.boundRoot,
+        from: currentBounds.from,
+        to: currentBounds.to,
+        exclude,
+        kind: 'workload',
+      })
+      if (currentResult.ok) currentEvidence = currentResult.evidence
+      else currentExposureFailure = 'the current-window observation source refused the query'
+    } catch {
+      currentExposureFailure = 'the current-window observation source failed'
+    }
+  }
   const researchIds = [
     ...new Set([
       ...(deps.loadResearchSessions !== undefined || deps.researchSessions !== undefined
@@ -1131,12 +1201,40 @@ export async function collectTokenomicsEvidence(
     })
   }
   if (researchFailure !== undefined) missing.push({ area: 'research', reason: researchFailure })
+  if (currentExposureFailure !== undefined)
+    missing.push({
+      area: 'current-exposure',
+      reason: `${currentExposureFailure}; historical exposure cannot qualify a daily finding`,
+    })
   const cost = costSummary({
     evidence,
     entries: tariffs.entries,
     at: bounds.to - 1,
     ...(deps.billedCharges === undefined ? {} : { billed: deps.billedCharges }),
   }).summary
+  const cohortEvidence: ProjectUsageEvidenceShape =
+    evidence.cohort === undefined
+      ? evidence
+      : {
+          ...evidence,
+          usage: {
+            ...evidence.usage,
+            attributed: evidence.cohort.usage,
+            ...(evidence.cohort.attempts === undefined
+              ? {}
+              : { attempts: evidence.cohort.attempts }),
+          },
+          routes: evidence.cohort.routes,
+        }
+  const basisCost =
+    evidence.cohort === undefined
+      ? cost
+      : costSummary({
+          evidence: cohortEvidence,
+          entries: tariffs.entries,
+          at: bounds.to - 1,
+          ...(deps.billedCharges === undefined ? {} : { billed: deps.billedCharges }),
+        }).summary
   const outcomes = outcomeSummary(evidence)
   const minimumVerified = TOKENOMICS_POLICY.directSamples
   const horizonDays = windowDays
@@ -1145,15 +1243,15 @@ export async function collectTokenomicsEvidence(
       ? horizonDays >= TOKENOMICS_POLICY.horizonDaysMin &&
         horizonDays <= TOKENOMICS_POLICY.horizonDaysMax
       : false
-  const estimatedEntries = cost.entries.filter((entry) => entry.mode === 'estimated')
-  const estimatedTotals = cost.totals.filter((entry) => entry.mode === 'estimated')
+  const estimatedEntries = basisCost.entries.filter((entry) => entry.mode === 'estimated')
+  const estimatedTotals = basisCost.totals.filter((entry) => entry.mode === 'estimated')
   const estimatedCurrency = estimatedTotals[0]?.currency
   // A partial tariff table prices only some routes; it cannot establish a
   // complete cost per verified result for the whole cohort.
   const estimatedComplete =
-    !cost.entries.some((entry) => entry.mode === 'billed') &&
+    !basisCost.entries.some((entry) => entry.mode === 'billed') &&
     evidence.unlinkedChildren === 0 &&
-    cost.compatible &&
+    basisCost.compatible &&
     estimatedEntries.length > 0 &&
     estimatedTotals.length > 0 &&
     estimatedEntries.every((entry) => entry.status === 'supported') &&
@@ -1166,15 +1264,15 @@ export async function collectTokenomicsEvidence(
   const estimatedAmount = estimatedComplete
     ? estimatedTotals.reduce((sum, entry) => sum + entry.amount, 0)
     : undefined
-  const billedEntries = cost.entries.filter((entry) => entry.mode === 'billed')
-  const billedTotals = cost.totals.filter((entry) => entry.mode === 'billed')
+  const billedEntries = basisCost.entries.filter((entry) => entry.mode === 'billed')
+  const billedTotals = basisCost.totals.filter((entry) => entry.mode === 'billed')
   const billedCurrencies = new Set(
     billedTotals
       .map((entry) => entry.currency)
       .filter((value): value is string => value !== undefined),
   )
   const billedCurrency = billedCurrencies.size === 1 ? [...billedCurrencies][0] : undefined
-  const supportedEstimated = cost.entries.some(
+  const supportedEstimated = basisCost.entries.some(
     (entry) => entry.mode === 'estimated' && entry.status === 'supported',
   )
   const billedComplete =
@@ -1187,21 +1285,21 @@ export async function collectTokenomicsEvidence(
     billedTotals.every(
       (entry) =>
         entry.currency === billedCurrency &&
-        !cost.unknown.includes('unconfirmed-or-invalid-billed-charge'),
+        !basisCost.unknown.includes('unconfirmed-or-invalid-billed-charge'),
     ) &&
-    cost.billingCoverage === 1 &&
+    basisCost.billingCoverage === 1 &&
     !supportedEstimated &&
-    cost.compatible &&
+    basisCost.compatible &&
     evidence.unlinkedChildren === 0
   const billedAmount = billedComplete
     ? billedTotals.reduce((sum, entry) => sum + entry.amount, 0)
     : undefined
-  const resourceTotal = cost.totals.find(
+  const resourceTotal = basisCost.totals.find(
     (entry) => entry.mode === 'resource' && entry.unit === 'tokens',
   )
   const cohortComplete =
     evidence.outcomes !== undefined
-      ? (evidence.outcomes.outsideWindow ?? 0) === 0
+      ? true
       : evidence.omittedEpisodes === 0 &&
         evidence.episodes.every(
           (episode) => episode.start >= bounds.from && episode.start < bounds.to,
@@ -1271,8 +1369,8 @@ export async function collectTokenomicsEvidence(
     outcome: outcomes,
   }
   const candidates = [
-    ...comparisonCandidates(evidence, comparisons),
-    ...measurementCandidates(evidence),
+    ...comparisonCandidates(evidence, comparisons, currentEvidence),
+    ...measurementCandidates(evidence, currentEvidence),
     ...(deps.candidates ?? []),
   ]
   const researchCost =
@@ -1323,6 +1421,7 @@ export async function collectTokenomicsEvidence(
     usage: {
       components: evidence.usage.attributed,
       attributed: evidence.usage.attributed,
+      ...(evidence.cohort === undefined ? {} : { cohort: evidence.cohort.usage }),
       own: evidence.usage.own,
       children: evidence.usage.children,
       outsideEpisodes: evidence.usage.outsideEpisodes,

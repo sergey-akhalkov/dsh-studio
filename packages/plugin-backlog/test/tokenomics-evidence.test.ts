@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { backlogTaskMarker, registryIdOf } from '../src/host/schedule.ts'
 import {
+  buildTokenomicsEvidenceTool,
   collectTokenomicsEvidence,
   type ProjectUsageEvidenceShape,
   type ProjectUsageQueryShape,
@@ -895,6 +896,102 @@ describe('cost per verified result basis completeness', () => {
     })
     // Attributed tokens across both routes (160 each), not a partial monetary subtotal.
     expect(effectiveness.value).toBe((160 * 2) / 3)
+  })
+
+  it('keeps partial confirmed charges out of whole-cohort effectiveness through the registered evidence tool', async () => {
+    const zero = totals({
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      messages: 0,
+      messagesWithUsage: 0,
+      completeMessages: 0,
+    })
+    const routeUsage = (amount: number) =>
+      totals({
+        inputTokens: amount,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        totalTokens: amount,
+        messages: 5,
+        messagesWithUsage: 5,
+        completeMessages: 5,
+      })
+    const evidence = syntheticEvidence({
+      episodes: Array.from({ length: 10 }, (_unused, index) =>
+        episode(`billed-route-${String(index)}`, {
+          start: T - 3 * 60 * MINUTE + index * 1000,
+          end: T - 2 * 60 * MINUTE + index * 1000,
+        }),
+      ),
+      routes: [
+        route('synthetic-provider', 'synthetic-model', routeUsage(800)),
+        route('other-provider', 'other-model', routeUsage(800)),
+      ],
+      usage: {
+        attributed: totals({
+          inputTokens: 1600,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          totalTokens: 1600,
+          messages: 10,
+          messagesWithUsage: 10,
+          completeMessages: 10,
+        }),
+        own: zero,
+        children: zero,
+        outsideEpisodes: zero,
+        unlinked: zero,
+        attempts: syntheticEvidence().usage.attempts,
+      },
+    })
+    const tool = buildTokenomicsEvidenceTool({
+      resolveRoot: () => AUTOMATION_CHECKOUT,
+      readConfig: () => TOKENOMICS_CONFIG,
+      mainRoot: () => BOUND_ROOT,
+      callerPrompt: () => `Scheduled task ${tokenomicsMarker()}`,
+      now: () => T + 30 * MINUTE,
+      runStart: () => T + 17 * MINUTE,
+      evidenceService: () => ({
+        collectProjectUsageEvidence: async () => ({ ok: true, evidence }),
+      }),
+      loadTariffs: async () => ({ ok: true, present: false, entries: [], diagnostics: [] }),
+      billedCharges: [
+        {
+          amount: 12,
+          currency: 'SYN',
+          population: 'synthetic-provider/synthetic-model',
+          attributable: true,
+          confirmed: true,
+        },
+      ],
+      isDirectory: () => true,
+    })
+    const result = (await tool.execute({ window: 'recent' }, {} as never)) as Record<
+      string,
+      unknown
+    >
+    expect(result.ok).toBe(true)
+    const cost = result.cost as {
+      billingCoverage: number
+      totals: Array<{ mode: string; unit: string; amount: number; currency?: string }>
+    }
+    expect(cost.billingCoverage).toBeCloseTo(0.5)
+    expect(cost.totals).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ mode: 'billed', amount: 12, currency: 'SYN' }),
+        expect.objectContaining({ mode: 'resource', unit: 'tokens', amount: 1600 }),
+      ]),
+    )
+    expect(result.effectiveness).toMatchObject({
+      known: false,
+      verifiedResults: 10,
+      unit: 'tokens',
+    })
   })
 
   it('keeps effectiveness unknown when component coverage or attribution is incomplete', async () => {

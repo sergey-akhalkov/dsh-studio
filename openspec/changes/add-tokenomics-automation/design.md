@@ -218,10 +218,16 @@ and its estimated equivalent together. Resource quantities remain available besi
 values.
 
 When a confirmed charge covers the measured cohort, cost per verified result uses the full
-comparable confirmed charges for that cohort and the cohort's verified-result denominator. It does
-not fall back to an estimate or resource basis while supported billed entries exist; incompatible
-currencies, incomplete billing coverage, or mixed populations leave the monetary effectiveness value
-unknown and resource metrics separately visible.
+comparable confirmed charges for that cohort and the cohort's verified-result denominator. Coverage
+is established relative to the measured cohort: an unqualified `default` population covers the whole
+measured cohort, a route-qualified population covers only its measured `${provider}/${model}` route,
+and an `attempts` population covers only attributed independent attempts. Route-qualified charges
+cover the whole cohort only when every measured route and attributed attempt population is covered in
+one compatible currency. An unmatched population or any uncovered measured population is incomplete
+billing coverage and is never treated as whole-cohort coverage. It does not fall back to an estimate
+or resource basis while supported billed entries exist; incompatible currencies, incomplete billing
+coverage, or mixed populations leave the monetary effectiveness value unknown and resource metrics
+separately visible.
 
 Every candidate and comparison records its mode, unit, coverage, applicable population, and
 limitations. Preserve separate rankings where currencies, billing arrangements, or resource units
@@ -400,9 +406,13 @@ The numerator includes supported unsuccessful work attributable to the cohort. T
 denominator share eligibility criteria, observation horizon, cost mode, and cutoff. Use the same
 principle for a resource comparison and identify its native unit per verified result.
 
-Compute the numerator, denominator, outcome distribution, and percentiles over the complete eligible
-cohort before limiting the returned episode detail. The episode detail cap reports its omitted count
-without truncating cohort measurements.
+The eligible cohort is selected by episode start time inside the observation window. Compute the
+numerator (in-window attributed spend of those episodes through the cutoff), denominator, outcome
+distribution, and percentiles over that complete eligible cohort before limiting the returned episode
+detail. The episode detail cap reports its omitted count without truncating cohort measurements.
+Event-time window spend still includes in-window work from episodes that started before the window;
+that crossing work stays outside the eligible-cohort efficiency aggregates and is reported separately
+by count and spend instead of invalidating an otherwise complete eligible cohort.
 
 Keep work in progress, unlinked consumption, and work outside the selected cohort visible separately.
 Report their effect on coverage and comparability. Do not divide the entire workspace's daily
@@ -455,13 +465,20 @@ Reconstruct episodes from complete available records before selecting cohorts. A
 by event time and select episodes by their start time. Observe outcomes at the applicable cutoff.
 A baseline must never see a completion after its own cutoff.
 
-Clip crossing work at window boundaries so adjacent windows reconcile. State whether an episode cost
-covers activity through the cutoff or its complete lifetime. Compare cohorts with equivalent
-observation horizons and disclose incomplete follow-up.
+Keep event-time window spend aggregates separate from start-time eligible-cohort efficiency
+aggregates: episodes starting inside the window contribute their in-window attributed spend to the
+cohort numerator, while in-window spend from episodes that started before the window remains in
+window totals and is reported separately. Clip crossing work at window boundaries so adjacent
+windows reconcile. State whether an episode cost covers activity through the cutoff or its complete
+lifetime. Compare cohorts with equivalent observation horizons and disclose incomplete follow-up.
 
 Use the current window's actual exposure and occurrence frequency for daily ranking. Longer windows
 establish repeatability, attainable baselines, and comparable effectiveness. They cannot transfer
-historical occurrence counts into the current day.
+historical occurrence counts into the current day. Requested-window observations supply observed
+exposure and evidence samples, while `currentExposure` is confirmed only from the current-window
+`[T-24h, T)` observation for every selector. When the current window has no manifestation, a
+historical candidate or measurement gap has zero confirmed current exposure and remains private. An
+unavailable current-window observation fails closed with zero confirmed current exposure.
 
 The recent and historical windows overlap. Do not use their overlapping observations as independent
 comparison samples.
@@ -611,7 +628,8 @@ A measurement finding requires:
 - The smallest sufficient measurement and bounded acceptance criteria.
 - An explicit statement that recoverable savings remain unknown.
 
-Rank qualifying gaps by measured unattributed or unmeasured exposure within comparable units. Sum
+Rank qualifying gaps by confirmed current exposure of measured unattributed or unmeasured consumption
+within comparable units, retaining requested-window observed exposure as supporting history. Sum
 known affected consumption directly when coverage is available only as an event count. Never multiply
 a token total by a missing-message percentage and claim that the result measures missing expenditure.
 
