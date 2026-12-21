@@ -149,12 +149,14 @@ export class SettlementSignals {
   readonly runs = new SignalLog<RunPersistedEvent>()
   readonly journals = new SignalLog<JournalAppendedEvent>()
   readonly reviews = new SignalLog<ReviewSettlementStatus>()
+  readonly recoveries = new SignalLog<{ readonly workspace: string }>()
 
   readonly observers: WorkflowsObservers = {
     runPersisted: (workspace, run) => this.runs.push({ workspace, run }),
     journalAppended: (workspace, record, evaluations) =>
       this.journals.push({ workspace, record, evaluations }),
     reviewSettled: (status) => this.reviews.push(status),
+    recoverySettled: (workspace) => this.recoveries.push({ workspace }),
   }
 
   waitForRun(

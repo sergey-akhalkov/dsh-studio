@@ -1526,13 +1526,11 @@ export class ReviewScheduler {
           // Release the live slot only after its checkout is gone: a successor
           // must not prepare the stable unit path while this cleanup can still
           // delete it.
-          void this.host
+          await this.host
             .discardSnapshot(entry.workspace, entry.snapshotKey, entry.run.id)
             .catch(() => undefined)
-            .finally(() => {
-              this.forgetLive(entry.run.id)
-              this.admitted.delete(entry.run.id)
-            })
+          this.forgetLive(entry.run.id)
+          this.admitted.delete(entry.run.id)
         }
         this.previews.delete(entry.run.id)
         this.digests.delete(entry.run.id)

@@ -220,6 +220,7 @@ export async function implementationFingerprint(
   cwd: string,
   runGit: GitRunner,
   signal?: AbortSignal,
+  notBefore?: number,
 ): Promise<string | undefined> {
   const root = await repositoryRoot(cwd, runGit, signal)
   let status: Buffer
@@ -230,6 +231,17 @@ export async function implementationFingerprint(
     return undefined
   }
   const entries = parseStatus(status).filter((entry) => isImplementationPath(entry.path))
+  if (notBefore !== undefined) {
+    for (const entry of entries) {
+      signal?.throwIfAborted()
+      try {
+        const info = await lstat(resolve(root, entry.path))
+        if (info.mtimeMs >= notBefore || info.ctimeMs >= notBefore) return undefined
+      } catch (error) {
+        rethrowIfAborted(error, signal)
+      }
+    }
+  }
   const parts: Array<string | Buffer> = ['implementation-v1']
   for (const entry of entries.sort((left, right) => left.path.localeCompare(right.path))) {
     signal?.throwIfAborted()
