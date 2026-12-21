@@ -123,6 +123,8 @@ export interface MonitorDecision {
         readonly baseHead: string;
         readonly branchHead: string;
     };
+    /** The non-conflict notification an escalation sends, separate from conflict evidence. */
+    readonly notice?: 'checks' | 'stall';
 }
 export interface MonitorSnapshot {
     readonly entries: readonly MonitorEntry[];

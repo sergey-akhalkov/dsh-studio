@@ -295,7 +295,7 @@ function conflictEscalated(monitor, conflict) {
     if (recorded !== undefined) {
         return recorded.baseHead === conflict.baseHead && recorded.branchHead === conflict.branchHead;
     }
-    // A legacy record carries only the shared escalation timestamp.
+    // A legacy record may carry only the shared timestamp; check and stall notices never write it.
     return monitor?.escalatedAt !== undefined;
 }
 /** Whether the local change branch carries a committed, merged, conflict-free resolution. */
@@ -754,10 +754,13 @@ function decideEntry(entry, input) {
     // A red check never merges; a repeated failure escalates once.
     if (!green) {
         const failures = entry.monitor?.failures ?? 0;
-        if (failures >= 2 && entry.monitor?.escalatedAt === undefined) {
+        if (failures >= 2 &&
+            entry.monitor?.checkNotificationAt === undefined &&
+            entry.monitor?.escalatedAt === undefined) {
             return {
                 ...base,
                 action: 'escalate',
+                notice: 'checks',
                 reasons: ['checks failed twice in a row; the owner is told once'],
                 ignored,
             };
@@ -842,10 +845,13 @@ function decideEntry(entry, input) {
         const presentedAt = parseTime(presentation?.presentedAt ?? '');
         const stale = input.staleMs ?? STALE_MS;
         const idle = input.now - presentedAt;
-        if (idle >= stale && entry.monitor?.escalatedAt === undefined) {
+        if (idle >= stale &&
+            entry.monitor?.stallEscalatedAt === undefined &&
+            entry.monitor?.escalatedAt === undefined) {
             return {
                 ...base,
                 action: 'escalate',
+                notice: 'stall',
                 reasons: [
                     `the presented head has waited ${String(Math.round(idle / 3_600_000))}h without the owner's review`,
                 ],
@@ -1948,6 +1954,7 @@ export function buildMonitorTool(deps) {
                             const implementation = pullRequestKind(entry.pullRequest.headRefName)?.kind === 'implementation';
                             const legacyConflict = state.conflictEscalation === undefined &&
                                 state.escalatedAt !== undefined &&
+                                state.checkNotificationAt === undefined &&
                                 entry.integrationStatus?.state === 'review-required'
                                 ? entry.integrationStatus.conflictAt
                                 : undefined;
@@ -1958,11 +1965,13 @@ export function buildMonitorTool(deps) {
                                 entry.integrationStatus?.state !== 'ready';
                             if ((state.failures ?? 0) !== 0 ||
                                 state.failureKey !== undefined ||
+                                state.checkNotificationAt !== undefined ||
                                 legacyConflict !== undefined) {
                                 await writeMonitorRecord(root, entry.pullRequest.number, {
                                     ...state,
                                     failures: 0,
                                     failureKey: undefined,
+                                    checkNotificationAt: undefined,
                                     ...(keepLegacyEscalation ? {} : { escalatedAt: undefined }),
                                     ...(legacyConflict === undefined ? {} : { conflictEscalation: legacyConflict }),
                                 });
@@ -2729,6 +2738,8 @@ export function buildMonitorTool(deps) {
                         kind: live.decision.kind,
                         failures: 0,
                         failureKey: undefined,
+                        checkNotificationAt: undefined,
+                        stallEscalatedAt: undefined,
                         escalatedAt: undefined,
                     }));
                     return { presented: record };
@@ -2853,7 +2864,9 @@ export function buildMonitorTool(deps) {
                 }
                 if (action === 'escalate') {
                     if (live.decision.action !== 'escalate') {
-                        if (records?.escalatedAt !== undefined) {
+                        if (records?.escalatedAt !== undefined ||
+                            records?.checkNotificationAt !== undefined ||
+                            records?.stallEscalatedAt !== undefined) {
                             return { escalated: false, reason: 'this pull request was already escalated once' };
                         }
                         return refusal('escalated');
@@ -2874,12 +2887,16 @@ export function buildMonitorTool(deps) {
                     if (response.status !== 201) {
                         fail(`the escalation comment on #${String(number)} could not be posted (HTTP ${String(response.status)})`);
                     }
+                    const at = new Date(now()).toISOString();
                     await writeMonitorRecord(root, number, {
                         ...records,
-                        escalatedAt: new Date(now()).toISOString(),
                         ...(live.decision.escalation === undefined
-                            ? {}
-                            : { conflictEscalation: live.decision.escalation }),
+                            ? live.decision.notice === 'checks'
+                                ? { checkNotificationAt: at }
+                                : live.decision.notice === 'stall'
+                                    ? { stallEscalatedAt: at }
+                                    : { escalatedAt: at }
+                            : { escalatedAt: at, conflictEscalation: live.decision.escalation }),
                     });
                     return { escalated: true };
                 }

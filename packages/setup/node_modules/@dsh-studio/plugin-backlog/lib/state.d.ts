@@ -253,13 +253,17 @@ export interface ArchiveRecord {
 export interface MonitorRecord {
     /** Owner reviews already handled; a review is never processed twice. */
     readonly processedReviews?: readonly (number | string)[];
-    /** When the one escalation was sent, so a stall or repeat failure escalates once. */
+    /** Legacy single-escalation timestamp; conflict evidence is keyed by conflictEscalation. */
     readonly escalatedAt?: string;
     /** The conflict pair whose escalation was sent; untouched by CI result changes. */
     readonly conflictEscalation?: {
         readonly baseHead: string;
         readonly branchHead: string;
     };
+    /** When the repeated check-failure notification was sent; cleared on green recovery. */
+    readonly checkNotificationAt?: string;
+    /** When the owner-review stall notification was sent; cleared by a new presentation. */
+    readonly stallEscalatedAt?: string;
     /** Consecutive red or failed observations behind the repeated-failure escalation. */
     readonly failures?: number;
     /** The newest owner remark already handled; an older remark never re-triggers. */

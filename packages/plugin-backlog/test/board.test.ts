@@ -387,6 +387,17 @@ describe('owner board', () => {
         monitors: { 20: { failures: 2, escalatedAt: '2026-12-14T13:00:00Z' } },
       })[0],
     ).toMatchObject({ state: 'checks failed; monitor waiting' })
+    expect(
+      buildDependencyBoard([{ ...dependency, headRefOid: 'new-head' }], {
+        approvals: {
+          20: { reviewId: 3, commitSha: 'dep-head', approvedAt: '2026-12-14T12:00:00Z' },
+        },
+        monitors: { 20: { failures: 2, checkNotificationAt: '2026-12-14T13:00:00Z' } },
+      })[0],
+    ).toMatchObject({
+      state: 'checks failed; monitor waiting',
+      nextAction: expect.stringMatching(/Review the failed checks/u),
+    })
     expect(buildDependencyBoard([{ ...dependency, state: 'MERGED' }])).toEqual([])
   })
 

@@ -2050,6 +2050,127 @@ describe('integration readiness, base updates, and final merge authorization', (
     expect((await readMonitorRecord(current.root, 5))?.conflictEscalation).toEqual(obligation)
   })
 
+  it('escalates a new conflict after a check-failure notice instead of inheriting it', async () => {
+    const obligation = { baseHead: NEXT, branchHead: HEAD }
+    let checkRuns = [
+      {
+        name: 'ci',
+        status: 'completed',
+        conclusion: 'failure',
+        head_sha: HEAD,
+        check_suite: { id: 42 },
+        run_attempt: 1,
+      },
+    ]
+    const mergeableHolder = { value: 'MERGEABLE' }
+    const current = await approvedH1({
+      mergeableHolder,
+      apiHandler: (method, path) =>
+        method === 'GET' && path.includes('/check-runs')
+          ? { status: 200, data: { check_runs: checkRuns } }
+          : undefined,
+      mergeGate: {
+        authorize: () => Promise.resolve({ ok: true as const }),
+        baseUpdate: () =>
+          Promise.resolve({
+            ok: false as const,
+            reason: 'the automatic merge conflicts with the base',
+            conflict: obligation,
+          }),
+      },
+    })
+    const notices = () => current.api.calls.filter((call) => call.method === 'POST')
+    await current.tool.execute({ action: 'scan' }, EXEC)
+    const first = checkRuns[0]
+    if (first === undefined) throw new Error('missing check')
+    checkRuns = [{ ...first, run_attempt: 2 }]
+    const red = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(red.decisions[0]?.action).toBe('escalate')
+    expect(await current.tool.execute({ action: 'escalate', pullRequest: 5 }, EXEC)).toMatchObject({
+      escalated: true,
+    })
+    expect(notices()).toHaveLength(1)
+    expect(JSON.stringify(notices()[0]?.body)).toContain('checks failed twice')
+
+    mergeableHolder.value = 'CONFLICTING'
+    current.git.run = async (command, args) => {
+      const stub = new Stub((cmd, argv) => {
+        if (cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list') {
+          return worktreeListing(current.root)
+        }
+        if (cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse' && argv[1] === '--abbrev-ref') {
+          return ok('automation/impl/auth\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse') return ok(`${HEAD}\n`)
+        return ok()
+      })
+      const result = await stub.run(command, args)
+      current.git.calls.push(...stub.calls)
+      return result
+    }
+    const { acquireCheckoutLock } = await import('../src/host/state.ts')
+    await acquireCheckoutLock({
+      root: current.root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: new Stub((command, args) =>
+        command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
+      ),
+      ttlMs: 600_000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    expect(
+      await current.tool.execute({ action: 'update', pullRequest: 5, runId: 'run-1' }, EXEC),
+    ).toMatchObject({ ok: false, conflict: true, obligation })
+    expect(current.git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+    current.reviews.integrationStatus = () =>
+      Promise.resolve({
+        readiness: {
+          ready: false,
+          state: 'incomplete',
+          detail: 'the recorded merge conflict has no completed resolution',
+          remedy: 'resolve the conflict on the branch',
+        },
+        state: 'review-required' as const,
+        conflictAt: obligation,
+      })
+    checkRuns = [
+      {
+        name: 'ci',
+        status: 'completed',
+        conclusion: 'success',
+        head_sha: HEAD,
+        check_suite: { id: 42 },
+        run_attempt: 3,
+      },
+    ]
+    const green = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(green.decisions[0]?.action).toBe('escalate')
+    expect(await current.tool.execute({ action: 'escalate', pullRequest: 5 }, EXEC)).toMatchObject({
+      escalated: true,
+    })
+    expect(notices()).toHaveLength(2)
+    expect(JSON.stringify(notices()[1]?.body)).toContain('merge conflicts')
+    expect((await readMonitorRecord(current.root, 5))?.conflictEscalation).toEqual(obligation)
+
+    const after = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(after.decisions[0]?.action).toBe('wait')
+    expect(await current.tool.execute({ action: 'escalate', pullRequest: 5 }, EXEC)).toMatchObject({
+      escalated: false,
+    })
+    expect(notices()).toHaveLength(2)
+  })
+
   it('binds a legacy conflict escalation to the current pair before green CI clears it', async () => {
     const obligation = { baseHead: NEXT, branchHead: HEAD }
     let checkRuns = [{ name: 'ci', status: 'completed', conclusion: 'failure' }]
@@ -2071,6 +2192,8 @@ describe('integration readiness, base updates, and final merge authorization', (
         state: 'review-required' as const,
         conflictAt: obligation,
       })
+    // Legacy records predate the separate check and stall notice markers; their
+    // timestamp is the only evidence of the earlier conflict escalation.
     await writeMonitorRecord(current.root, 5, {
       processedReviews: [5],
       escalatedAt: new Date(NOW - 60_000).toISOString(),
@@ -2089,6 +2212,7 @@ describe('integration readiness, base updates, and final merge authorization', (
     const record = await readMonitorRecord(current.root, 5)
     expect(record?.conflictEscalation).toEqual(obligation)
     expect(record?.escalatedAt).toBeUndefined()
+    expect(record?.checkNotificationAt).toBeUndefined()
     expect(record?.failures).toBe(0)
     expect(record?.failureKey).toBeUndefined()
     const second = (await current.tool.execute({ action: 'escalate', pullRequest: 5 }, EXEC)) as {
@@ -4385,11 +4509,24 @@ describe('monitor decisions', () => {
       plan({ checks: red, monitor: { failures: 2, escalatedAt: new Date(NOW).toISOString() } })
         ?.action,
     ).toBe('wait')
+    expect(
+      plan({
+        checks: red,
+        monitor: { failures: 2, checkNotificationAt: new Date(NOW).toISOString() },
+      })?.action,
+    ).toBe('wait')
     const stalled = plan(
       { reviews: [] },
       { created: Date.parse(PRESENTED_AT) + 25 * 60 * 60 * 1000 },
     )
     expect(stalled?.action).toBe('escalate')
+    expect(stalled?.notice).toBe('stall')
+    expect(
+      plan(
+        { reviews: [], monitor: { stallEscalatedAt: new Date(NOW).toISOString() } },
+        { created: Date.parse(PRESENTED_AT) + 25 * 60 * 60 * 1000 },
+      )?.action,
+    ).toBe('wait')
   })
 
   it('maps checks and coverage without a verdict of its own', () => {
@@ -5547,7 +5684,10 @@ describe('monitor write actions', () => {
     expect(first.escalated).toBe(true)
     expect(second.escalated).toBe(false)
     expect(api.calls.filter((call) => call.method === 'POST')).toHaveLength(1)
-    expect((await readMonitorRecord(root, 5))?.escalatedAt).toBeDefined()
+    const record = await readMonitorRecord(root, 5)
+    expect(record?.checkNotificationAt).toBeDefined()
+    expect(record?.escalatedAt).toBeUndefined()
+    expect(record?.conflictEscalation).toBeUndefined()
   })
 
   it('scans every open automation pull request and reports the decision', async () => {

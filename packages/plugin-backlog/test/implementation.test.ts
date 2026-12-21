@@ -1862,6 +1862,110 @@ describe('lane dispatch and review waits', () => {
     ])
   })
 
+  it('waits on two independent changes with separate review results while the checkout lock stays free', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    const changes = [
+      { change: 'first', issue: 7, verdict: 'PASS' as const },
+      { change: 'second', issue: 8, verdict: 'FINDINGS' as const },
+    ]
+    const git = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--verify') return failed()
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      return ok()
+    })
+    for (const change of changes) {
+      await claimChange(root, change.change, SHA)
+      await writePlan(root, change.change, {
+        files: {
+          'proposal.md': `Fixes #${String(change.issue)}\n`,
+          'design.md': '# Design\n',
+          'tasks.md': '## Work\n- [ ] 1.1 Task\n',
+          '.openspec.yaml': 'schema: spec-driven\ncreated: 2026-01-01\n',
+          'specs/core/spec.md': '# Spec\n',
+        },
+      })
+      await selectForDispatch(root, change.change, SHA)
+      await dispatchLanes({
+        root,
+        change: change.change,
+        git,
+        sha: SHA,
+        lanes: ['Work'],
+        runId: 'run-1',
+        receipts: receiptApi(),
+        now: NOW,
+        clock: CLOCK,
+      })
+      await seedAssignmentRuns(root, change.change)
+      const workspace = changeWorkspacePath(root, change.change)
+      const laneWorkspace = join(dirname(root), `${basename(root)}-lane-${change.change}-1`)
+      cleanups.push(async () => {
+        await rm(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+        await rm(laneWorkspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+      })
+    }
+    const seen: Array<{ change: string; worktree: string }> = []
+    const reviews: ReviewStatusApi = {
+      summaries: () => Promise.resolve({}),
+      assignmentStatus: (workspace, request) => {
+        seen.push({ change: request.change, worktree: workspace })
+        const verdict = changes.find((entry) => entry.change === request.change)?.verdict
+        return Promise.resolve({
+          status: verdict === 'PASS' ? ('current-pass' as const) : ('current-findings' as const),
+          current: verdict === 'PASS',
+          kind: request.kind,
+          change: request.change,
+          worktree: workspace,
+          checkedTaskIds: request.assignedTaskIds ?? [],
+          ...(request.runId === undefined ? {} : { runId: request.runId }),
+          reason: 'independent change review result',
+        })
+      },
+    }
+    const lock = await readCheckoutLock(root)
+    await releaseCheckoutLock(root, 'run-1', 'implementation', lock?.attempt ?? '')
+    const otherGit = new Stub((command, args) =>
+      command === 'git' && args[0] === 'rev-parse' ? ok('main\n') : ok(),
+    )
+    const other = await acquireCheckoutLock({
+      root,
+      job: 'implementation',
+      runId: 'run-2',
+      git: otherGit,
+      ttlMs: 600_000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    expect(other.acquired).toBe(true)
+    const tool = implementationTool(root, { git, gh: git, openspec: git }, reviews)
+    const [first, second] = (await Promise.all([
+      tool.execute({ action: 'status', change: 'first' }, EXEC),
+      tool.execute({ action: 'status', change: 'second' }, EXEC),
+    ])) as Array<{
+      reviews: Array<{ change: string; unit: string; verdict: string }>
+      advance: { done: boolean; stop?: { unit: string; verdict: string } }
+    }>
+    expect(first?.reviews).toEqual([{ change: 'first', unit: 'Work', verdict: 'PASS' }])
+    expect(first?.advance).toMatchObject({ done: true })
+    expect(second?.reviews).toEqual([{ change: 'second', unit: 'Work', verdict: 'FINDINGS' }])
+    expect(second?.advance).toMatchObject({
+      done: false,
+      stop: { unit: 'Work', verdict: 'FINDINGS' },
+    })
+    const firstWorktree = seen.find((entry) => entry.change === 'first')?.worktree
+    const secondWorktree = seen.find((entry) => entry.change === 'second')?.worktree
+    expect(firstWorktree).toBeDefined()
+    expect(secondWorktree).toBeDefined()
+    expect(firstWorktree).not.toBe(secondWorktree)
+    expect(firstWorktree).not.toBe(root)
+    expect(secondWorktree).not.toBe(root)
+    expect(await readCheckoutLock(root)).toMatchObject({ runId: 'run-2' })
+    const held = await readCheckoutLock(root)
+    await releaseCheckoutLock(root, 'run-2', 'implementation', held?.attempt ?? '')
+    expect(await readCheckoutLock(root)).toBeUndefined()
+  })
+
   it('waits on pending lanes and stops on FINDINGS or ERROR', () => {
     expect(
       advanceLanes([
