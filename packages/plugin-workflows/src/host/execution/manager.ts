@@ -646,16 +646,10 @@ function mergePreservingStops(
   for (const [id, previousObligation] of Object.entries(previousManager.leadObligations ?? {})) {
     const proposedObligation = proposedManager.leadObligations?.[id]
     if (proposedObligation === undefined) continue
-    const rank = (obligation: LeadReturnObligation): number =>
-      obligation.state === 'delivered'
-        ? 4
-        : obligation.state === 'blocked'
-          ? 3
-          : obligation.state === 'delivering'
-            ? 2
-            : 1
     leadObligations[id] =
-      rank(previousObligation) > rank(proposedObligation) ? previousObligation : proposedObligation
+      previousObligation.state === 'delivered' && proposedObligation.state !== 'delivered'
+        ? previousObligation
+        : proposedObligation
   }
   const queuedLeadMessages: Record<string, readonly string[]> = {
     ...(previousManager.queuedLeadMessages ?? {}),
@@ -1097,7 +1091,8 @@ function parentInputRevisionFor(
 }
 
 function dependencyAppliedRevision(dependency: ChangeDependency): string | undefined {
-  return dependency.requiredRevision ?? dependency.appliedRevision
+  // Prefer the confirmed applied revision; a changed declaration keeps its required pin separate.
+  return dependency.appliedRevision ?? dependency.requiredRevision
 }
 
 function executionCompletionBoundary(
@@ -1989,6 +1984,57 @@ export class ContinuousExecutionManager implements ExecutionService {
       return { ok: false, reason: 'the subagent runtime capacity cannot be observed' }
     }
     return { ok: true, runtime }
+  }
+
+  private observedLeadSessionState(sessionId: string): 'live' | 'released' | 'unavailable' {
+    const adapter = this.options.runtime
+    if (adapter === undefined) return 'released'
+    let runtime: SubagentRuntime | undefined
+    try {
+      runtime = adapter.runtime()
+    } catch {
+      runtime = undefined
+    }
+    if (runtime === undefined || !subagentRuntimeObservable(runtime)) return 'unavailable'
+    const live = observeSubagentRuntime(runtime).some(
+      (occupant) =>
+        occupant.childId === sessionId &&
+        (occupant.phase === 'resident' ||
+          occupant.phase === 'pending' ||
+          occupant.phase === 'materializing' ||
+          occupant.phase === 'cleanup' ||
+          occupant.phase === 'stopping'),
+    )
+    return live ? 'live' : 'released'
+  }
+
+  private executionManagedPortfolio(summary: ExecutionSummary | undefined): boolean {
+    if (summary?.changeLeadMode !== undefined) return summary.changeLeadMode === 'managed'
+    return this.changeLeadCapability()?.managed === true
+  }
+
+  private async freezeChangeLeadMode(
+    workspace: string,
+    executionId: string,
+    mode: 'managed' | 'manual',
+  ): Promise<void> {
+    await this.mutateLocked(workspace, async (base) => {
+      const summary = base.executions[executionId]
+      if (summary === undefined || summary.changeLeadMode !== undefined) {
+        return { state: base, changed: false, result: undefined }
+      }
+      return {
+        state: {
+          ...base,
+          executions: {
+            ...base.executions,
+            [executionId]: { ...summary, changeLeadMode: mode },
+          },
+        },
+        changed: true,
+        result: undefined,
+      }
+    })
   }
 
   private changeLeadCapability(): ChangeLeadRuntimeCapability | undefined {
@@ -3506,6 +3552,103 @@ export class ContinuousExecutionManager implements ExecutionService {
         ) {
           return { state: base, changed: false, result: { kind: 'none' as const } }
         }
+        const predecessor = existing.releasedLeadSessionId ?? existing.leadSessionId
+        const checkoutHead = await resolveCommit(existing.canonicalWorkspace, 'HEAD', defaultGit)
+        const checkoutBranch = await resolveCommit(
+          existing.canonicalWorkspace,
+          existing.branch,
+          defaultGit,
+        )
+        if (
+          checkoutHead === undefined ||
+          checkoutBranch === undefined ||
+          checkoutHead !== checkoutBranch
+        ) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              kind: 'failed' as const,
+              code: 'WORKTREE_UNVERIFIED',
+              reason: `the canonical Change Lead checkout for "${change}" is missing, foreign or not on branch "${existing.branch}"`,
+            },
+          }
+        }
+        if (this.options.runtime !== undefined) {
+          const availability = this.runtimeAvailability()
+          if (!availability.ok) {
+            return {
+              state: base,
+              changed: false,
+              result: {
+                kind: 'failed' as const,
+                code: 'CAPABILITY_UNAVAILABLE',
+                reason: `${availability.reason}; managed resumption was not admitted`,
+              },
+            }
+          }
+          if (predecessor !== undefined && predecessor !== '') {
+            const observed = this.observedLeadSessionState(predecessor)
+            if (observed === 'live') {
+              return {
+                state: base,
+                changed: false,
+                result: {
+                  kind: 'failed' as const,
+                  code: 'SESSION_STILL_ACTIVE',
+                  reason: `prior lead session "${predecessor}" is still observed live; replacement is refused`,
+                },
+              }
+            }
+            if (observed === 'unavailable') {
+              return {
+                state: base,
+                changed: false,
+                result: {
+                  kind: 'failed' as const,
+                  code: 'CAPABILITY_UNAVAILABLE',
+                  reason: 'the prior Change Lead session release cannot be observed',
+                },
+              }
+            }
+          }
+          for (const attempt of Object.values(state.assignments)) {
+            if (attempt.executionId !== existing.rootExecutionId || attempt.childId === undefined) {
+              continue
+            }
+            if (
+              attempt.attemptState !== 'intent' &&
+              attempt.attemptState !== 'submitted' &&
+              attempt.attemptState !== 'accepted' &&
+              attempt.attemptState !== 'confirmed'
+            ) {
+              continue
+            }
+            if (this.observedLeadSessionState(attempt.childId) === 'live') {
+              return {
+                state: base,
+                changed: false,
+                result: {
+                  kind: 'failed' as const,
+                  code: 'SESSION_STILL_ACTIVE',
+                  reason: `child session "${attempt.childId}" from the stopped execution is still observed live; resumption is refused`,
+                },
+              }
+            }
+          }
+          if (this.runtimeEnvironment(workspace, base) === undefined) {
+            return {
+              state: base,
+              changed: false,
+              result: {
+                kind: 'failed' as const,
+                code: 'CAPABILITY_UNAVAILABLE',
+                reason:
+                  'the subagent runtime capacity cannot be observed; managed resumption was not admitted',
+              },
+            }
+          }
+        }
         const resumed = resumeStoppedChangeLead(state, {
           change,
           authorizationId: authorization.authorizationId,
@@ -3518,8 +3661,37 @@ export class ContinuousExecutionManager implements ExecutionService {
             result: { kind: 'failed' as const, code: resumed.code, reason: resumed.reason },
           }
         }
+        let nextState = resumed.state as ManagerRegistryState
+        const obligations = nextState.leadObligations
+        if (obligations !== undefined) {
+          const migrated: Record<string, LeadReturnObligation> = { ...obligations }
+          let changed = false
+          const now = this.now()
+          for (const [id, obligation] of Object.entries(obligations)) {
+            if (
+              obligation.executionId !== existing.rootExecutionId ||
+              obligation.change !== change ||
+              obligation.state === 'delivered'
+            ) {
+              continue
+            }
+            const copy: Record<string, unknown> = {
+              ...obligation,
+              executionId,
+              state: 'pending',
+              generation: summary.cancellationGeneration ?? 0,
+              updatedAt: now,
+            }
+            delete copy.reason
+            delete copy.messageId
+            delete copy.deliveredAt
+            migrated[id] = copy as unknown as LeadReturnObligation
+            changed = true
+          }
+          if (changed) nextState = { ...nextState, leadObligations: migrated }
+        }
         return {
-          state: resumed.state,
+          state: nextState,
           changed: true,
           result: { kind: 'resumed' as const },
         }
@@ -3534,12 +3706,58 @@ export class ContinuousExecutionManager implements ExecutionService {
   }
 
   private async activateChangeLeadSession(
+    workspace: string,
     assignment: ChangeLeadAssignment,
     rootSessionId: string,
   ): Promise<
-    | { readonly ok: true; readonly leadSessionId: string }
+    | {
+        readonly ok: true
+        readonly leadSessionId: string
+        readonly cancel: () => Promise<void>
+      }
     | { readonly ok: false; readonly reason: string }
   > {
+    const executionId = assignment.rootExecutionId
+    const verify = (
+      state: ExecutionRegistryState,
+    ):
+      | { readonly ok: true; readonly cancellationGeneration: number }
+      | { readonly ok: false; readonly reason: string } => {
+      const summary = state.executions[executionId]
+      const current = state.changeLeads?.[assignment.change]
+      if (
+        summary === undefined ||
+        summary.state === 'stopped' ||
+        summary.state === 'stopping' ||
+        summary.state === 'completed' ||
+        summary.state === 'failed' ||
+        state.stopped[executionId] !== undefined
+      ) {
+        return {
+          ok: false,
+          reason: 'the execution is stopped or terminal and admits no Change Lead activation',
+        }
+      }
+      if (
+        current === undefined ||
+        current.state !== 'active' ||
+        current.rootExecutionId !== executionId ||
+        current.generation !== assignment.generation ||
+        current.leadSessionId !== undefined
+      ) {
+        return { ok: false, reason: 'the Change Lead assignment changed before activation' }
+      }
+      return { ok: true, cancellationGeneration: summary.cancellationGeneration }
+    }
+    const fresh = await this.readVerified(workspace)
+    if (fresh.status !== 'ok') {
+      return {
+        ok: false,
+        reason: `the execution state is unavailable: ${fresh.status === 'unavailable' ? fresh.reason : 'not verified'}`,
+      }
+    }
+    const before = verify(fresh.state)
+    if (!before.ok) return before
     const adapter = this.options.runtime
     if (adapter === undefined) {
       return { ok: false, reason: 'the execution runtime adapter is unavailable' }
@@ -3558,7 +3776,47 @@ export class ContinuousExecutionManager implements ExecutionService {
         reason: `the authorized root session "${rootSessionId}" is not active`,
       }
     }
+    const preLaunch = await this.readVerified(workspace)
+    if (preLaunch.status !== 'ok') {
+      return {
+        ok: false,
+        reason: 'the execution state is unavailable immediately before activation',
+      }
+    }
+    const rechecked = verify(preLaunch.state)
+    if (!rechecked.ok) return rechecked
+    if (rechecked.cancellationGeneration !== before.cancellationGeneration) {
+      return {
+        ok: false,
+        reason: 'the execution cancellation generation changed before activation',
+      }
+    }
+    const controller = new AbortController()
+    const controllers = this.activationControllers.get(executionId) ?? new Set<AbortController>()
+    controllers.add(controller)
+    this.activationControllers.set(executionId, controllers)
+    let childId = ''
+    let dispose: (() => Promise<void> | void) | undefined
+    const cancel = async (): Promise<void> => {
+      if (childId !== '') {
+        try {
+          if (typeof availability.runtime.interrupt === 'function') {
+            availability.runtime.interrupt(childId as never, { kind: 'user' })
+          }
+        } catch {
+          // The activation may already have settled.
+        }
+      }
+      try {
+        await dispose?.()
+      } catch {
+        // The activation may already have settled.
+      }
+    }
     try {
+      if (controller.signal.aborted) {
+        return { ok: false, reason: 'the execution stopped before Change Lead activation' }
+      }
       const activation = await availability.runtime.startActivation({
         provider: 'spawn',
         label: `change-lead:${assignment.change}`,
@@ -3571,19 +3829,48 @@ export class ContinuousExecutionManager implements ExecutionService {
         ],
         cwd: assignment.canonicalWorkspace,
         delivery: 'parent',
+        signal: controller.signal,
       } as never)
+      const activationRecord = activation as {
+        readonly childId?: unknown
+        readonly result?: unknown
+        readonly dispose?: () => Promise<void> | void
+      }
+      if (typeof activationRecord.dispose === 'function') {
+        dispose = activationRecord.dispose.bind(activation)
+      }
       try {
-        void Promise.resolve((activation as { result?: unknown }).result).catch(() => undefined)
+        void Promise.resolve(activationRecord.result).catch(() => undefined)
       } catch {
         // A non-promise result is not this adapter's observation channel.
       }
-      const childId = String((activation as { childId?: unknown }).childId ?? '')
+      childId = String(activationRecord.childId ?? '')
       if (childId.trim() === '') {
+        await cancel()
         return { ok: false, reason: 'the runtime returned no physical lead session identity' }
       }
-      return { ok: true, leadSessionId: childId }
+      const after = await this.readVerified(workspace)
+      const verified =
+        after.status === 'ok' &&
+        !controller.signal.aborted &&
+        (() => {
+          const check = verify(after.state)
+          return check.ok && check.cancellationGeneration === rechecked.cancellationGeneration
+        })()
+      if (!verified) {
+        await cancel()
+        return {
+          ok: false,
+          reason: 'the execution stopped or the Change Lead assignment changed during activation',
+        }
+      }
+      return { ok: true, leadSessionId: childId, cancel }
     } catch (error) {
+      await cancel()
       return { ok: false, reason: error instanceof Error ? error.message : String(error) }
+    } finally {
+      controllers.delete(controller)
+      if (controllers.size === 0) this.activationControllers.delete(executionId)
     }
   }
 
@@ -3621,7 +3908,41 @@ export class ContinuousExecutionManager implements ExecutionService {
         return result
       }
       if (result.ok) {
-        const changeLeadCapability = this.changeLeadCapability()
+        let changeLeadCapability = this.changeLeadCapability()
+        const loaded = await this.readVerified(caller.workspace)
+        const authorizationRecord =
+          loaded.status === 'ok' ? loaded.state.authorizations[result.authorizationId] : undefined
+        const existingSummary =
+          loaded.status === 'ok' ? loaded.state.executions[result.executionId] : undefined
+        if (
+          existingSummary?.changeLeadMode === 'manual' &&
+          changeLeadCapability?.managed === true
+        ) {
+          changeLeadCapability = {
+            ...changeLeadCapability,
+            managed: false,
+            fallback: 'manual',
+            missing: [...new Set([...changeLeadCapability.missing, 'manual_mode_frozen'])],
+            reason:
+              'this execution was admitted with the manual orchestration mode; runtime capability changes do not upgrade it',
+          }
+        }
+        if (
+          changeLeadCapability?.managed === true &&
+          (authorizationRecord as ScopeAuthorizationRecord | undefined)?.childDelegation ===
+            'forbidden'
+        ) {
+          changeLeadCapability = {
+            ...changeLeadCapability,
+            managed: false,
+            fallback: 'manual',
+            missing: [...new Set([...changeLeadCapability.missing, 'child_delegation_forbidden'])],
+            reason:
+              'the owner forbids child agents; managed Change Lead delegation is unavailable (child_delegation_forbidden); preserve obligations on the supported manual path',
+          }
+        }
+        const admittedMode = changeLeadCapability?.managed === true ? 'managed' : 'manual'
+        await this.freezeChangeLeadMode(caller.workspace, result.executionId, admittedMode)
         const changeNames = [
           ...new Set(
             result.units
@@ -3684,7 +4005,11 @@ export class ContinuousExecutionManager implements ExecutionService {
             ) {
               continue
             }
-            const activated = await this.activateChangeLeadSession(current, caller.sessionId)
+            const activated = await this.activateChangeLeadSession(
+              caller.workspace,
+              current,
+              caller.sessionId,
+            )
             if (!activated.ok) {
               return executionFailure(
                 'CAPABILITY_UNAVAILABLE',
@@ -3692,13 +4017,20 @@ export class ContinuousExecutionManager implements ExecutionService {
                 { executionId: result.executionId, retryable: true },
               )
             }
-            const bound = await this.assignChangeLead(caller.workspace, {
-              rootSessionId: caller.sessionId,
-              rootExecutionId: result.executionId,
-              change,
-              leadSessionId: activated.leadSessionId,
-            })
+            let bound: Awaited<ReturnType<ContinuousExecutionManager['assignChangeLead']>>
+            try {
+              bound = await this.assignChangeLead(caller.workspace, {
+                rootSessionId: caller.sessionId,
+                rootExecutionId: result.executionId,
+                change,
+                leadSessionId: activated.leadSessionId,
+              })
+            } catch (error) {
+              await activated.cancel()
+              throw error
+            }
             if (!bound.ok) {
+              await activated.cancel()
               return executionFailure('CAPABILITY_UNAVAILABLE', bound.reason, {
                 executionId: result.executionId,
                 retryable: true,
@@ -3750,7 +4082,11 @@ export class ContinuousExecutionManager implements ExecutionService {
       now: at,
       workspaceId: caller.workspace,
       authorizedExecutionIds: new Set([result.executionId]),
-      authorizedChanges: changeLeadCapability?.managed === true ? authorizedChanges : [],
+      authorizedChanges: this.executionManagedPortfolio(
+        stateForPortfolio.executions[result.executionId],
+      )
+        ? authorizedChanges
+        : [],
       dependencyBlockers: changeDependencyBlockers(stateForPortfolio),
       ...(input.offset === undefined ? {} : { offset: input.offset }),
     })
@@ -3802,7 +4138,13 @@ export class ContinuousExecutionManager implements ExecutionService {
         },
       })
       if (result.ok) {
-        if (stoppedNow) await this.applyStopEffects(caller.workspace, result.executionId)
+        if (stoppedNow) {
+          await this.applyStopEffects(
+            caller.workspace,
+            result.executionId,
+            result.releasedLeadSessionIds ?? [],
+          )
+        }
         this.notifyScheduler(caller.workspace, 'stop', result.executionId)
       }
       return result
@@ -3811,7 +4153,11 @@ export class ContinuousExecutionManager implements ExecutionService {
     }
   }
 
-  private async applyStopEffects(workspace: string, executionId: string): Promise<void> {
+  private async applyStopEffects(
+    workspace: string,
+    executionId: string,
+    releasedLeadSessionIds: readonly string[] = [],
+  ): Promise<void> {
     for (const controller of this.activationControllers.get(executionId) ?? []) {
       controller.abort()
     }
@@ -3822,6 +4168,31 @@ export class ContinuousExecutionManager implements ExecutionService {
     } catch {
       runtime = undefined
     }
+    const interruptedSessions = new Set<string>()
+    const interruptLead = (leadSessionId: string): void => {
+      if (leadSessionId === '' || interruptedSessions.has(leadSessionId)) return
+      interruptedSessions.add(leadSessionId)
+      let requested = false
+      if (runtime !== undefined && typeof runtime.interrupt === 'function') {
+        try {
+          runtime.interrupt(leadSessionId as never, { kind: 'user' })
+          requested = true
+        } catch {
+          requested = false
+        }
+      }
+      if (!requested) {
+        const leadAgent = adapter?.agent(leadSessionId) as unknown as
+          | { cancel?: (cause: { readonly kind: 'user' }) => unknown }
+          | undefined
+        try {
+          leadAgent?.cancel?.({ kind: 'user' })
+        } catch {
+          // The lead activation already settled.
+        }
+      }
+    }
+    for (const leadSessionId of releasedLeadSessionIds) interruptLead(leadSessionId)
     const loaded = await this.readVerified(workspace)
     if (loaded.status !== 'ok') return
     const state = loaded.state as ManagerRegistryState
@@ -3852,26 +4223,7 @@ export class ContinuousExecutionManager implements ExecutionService {
       if (assignment.rootExecutionId !== executionId || assignment.leadSessionId === undefined) {
         continue
       }
-      const leadSessionId = assignment.leadSessionId
-      let requested = false
-      if (runtime !== undefined && typeof runtime.interrupt === 'function') {
-        try {
-          runtime.interrupt(leadSessionId as never, { kind: 'user' })
-          requested = true
-        } catch {
-          requested = false
-        }
-      }
-      if (!requested) {
-        const leadAgent = adapter?.agent(leadSessionId) as unknown as
-          | { cancel?: (cause: { readonly kind: 'user' }) => unknown }
-          | undefined
-        try {
-          leadAgent?.cancel?.({ kind: 'user' })
-        } catch {
-          // The lead activation already settled.
-        }
-      }
+      interruptLead(assignment.leadSessionId)
     }
     for (const attempt of Object.values(state.assignments)) {
       if (attempt.executionId !== executionId) continue
@@ -6306,7 +6658,7 @@ export class ContinuousExecutionManager implements ExecutionService {
     const changedUnits = (summary?.units ?? [])
       .map((unit) => unit.change)
       .filter((change): change is string => change !== undefined)
-    const managedPortfolio = this.changeLeadCapability()?.managed === true
+    const managedPortfolio = this.executionManagedPortfolio(summary)
     const missingAssignments = managedPortfolio
       ? [...new Set(changedUnits)].filter((change) => {
           const assignment = state.changeLeads?.[change]
@@ -6552,16 +6904,15 @@ export class ContinuousExecutionManager implements ExecutionService {
               now: at,
               workspaceId: workspace,
               authorizedExecutionIds: new Set([summary.executionId]),
-              authorizedChanges:
-                this.changeLeadCapability()?.managed === true
-                  ? [
-                      ...new Set(
-                        summary.units
-                          .map((unit) => unit.change)
-                          .filter((change): change is string => change !== undefined),
-                      ),
-                    ]
-                  : [],
+              authorizedChanges: this.executionManagedPortfolio(summary)
+                ? [
+                    ...new Set(
+                      summary.units
+                        .map((unit) => unit.change)
+                        .filter((change): change is string => change !== undefined),
+                    ),
+                  ]
+                : [],
               dependencyBlockers: changeDependencyBlockers(state),
             }),
           }),
@@ -6683,6 +7034,21 @@ export class ContinuousExecutionManager implements ExecutionService {
           }
         }
         const existing = state.changeLeads?.[input.change]
+        const conflictingLeadSessionOwner = (
+          leadSessionId: string | undefined,
+          ignoreChange: string,
+        ): ChangeLeadAssignment | undefined => {
+          if (leadSessionId === undefined) return undefined
+          return Object.values(state.changeLeads ?? {}).find(
+            (other) =>
+              other.change !== ignoreChange &&
+              other.leadSessionId === leadSessionId &&
+              (other.state === 'active' ||
+                other.state === 'parked' ||
+                other.state === 'suspended' ||
+                other.state === 'delivered'),
+          )
+        }
         const branch = input.branch ?? `change/${input.change}`
         if (existing !== undefined) {
           const sameOwner =
@@ -6700,16 +7066,82 @@ export class ContinuousExecutionManager implements ExecutionService {
               existing.state === 'active' &&
               existing.leadSessionId === undefined
             ) {
-              const bound: ChangeLeadAssignment = {
+              const conflict = conflictingLeadSessionOwner(input.leadSessionId, input.change)
+              if (conflict !== undefined) {
+                return {
+                  state: base,
+                  changed: false,
+                  result: {
+                    ok: false,
+                    code: 'ASSIGNMENT_CONFLICT',
+                    reason: `lead session "${input.leadSessionId}" already owns change "${conflict.change}"`,
+                    existingAssignment: conflict,
+                  },
+                }
+              }
+              const released = existing.releasedLeadSessionId
+              const replacingPhysical = released !== undefined && input.leadSessionId !== released
+              if (replacingPhysical) {
+                const observed = this.observedLeadSessionState(released)
+                if (observed === 'live') {
+                  return {
+                    state: base,
+                    changed: false,
+                    result: {
+                      ok: false,
+                      code: 'ASSIGNMENT_CONFLICT',
+                      reason: `prior lead session "${released}" is still observed live; replacement is refused`,
+                      existingAssignment: existing,
+                    },
+                  }
+                }
+                if (observed === 'unavailable') {
+                  return {
+                    state: base,
+                    changed: false,
+                    result: {
+                      ok: false,
+                      code: 'CAPABILITY_UNAVAILABLE',
+                      reason: 'the prior Change Lead session release cannot be observed',
+                      existingAssignment: existing,
+                    },
+                  }
+                }
+              }
+              const boundCopy: Record<string, unknown> = {
                 ...existing,
                 leadSessionId: input.leadSessionId,
+                ...(replacingPhysical ? { generation: existing.generation + 1 } : {}),
                 updatedAt: this.now(),
               }
+              delete boundCopy.releasedLeadSessionId
+              const bound = boundCopy as unknown as ChangeLeadAssignment
+              const nextObligations: Record<string, LeadReturnObligation> = {}
+              let obligationsChanged = false
+              for (const [id, obligation] of Object.entries(state.leadObligations ?? {})) {
+                if (
+                  obligation.change === input.change &&
+                  obligation.executionId === existing.rootExecutionId &&
+                  obligation.state !== 'delivered' &&
+                  obligation.rootSessionId !== input.leadSessionId
+                ) {
+                  nextObligations[id] = {
+                    ...obligation,
+                    rootSessionId: input.leadSessionId,
+                    updatedAt: this.now(),
+                  }
+                  obligationsChanged = true
+                } else {
+                  nextObligations[id] = obligation
+                }
+              }
+              const nextState: ManagerRegistryState = {
+                ...base,
+                changeLeads: { ...(state.changeLeads ?? {}), [input.change]: bound },
+                ...(obligationsChanged ? { leadObligations: nextObligations } : {}),
+              }
               return {
-                state: {
-                  ...base,
-                  changeLeads: { ...(state.changeLeads ?? {}), [input.change]: bound },
-                },
+                state: nextState,
                 changed: true,
                 result: { ok: true, assignment: bound, created: false, reused: false },
               }
@@ -6741,6 +7173,19 @@ export class ContinuousExecutionManager implements ExecutionService {
             },
           }
         }
+        const ownerConflict = conflictingLeadSessionOwner(input.leadSessionId, input.change)
+        if (ownerConflict !== undefined) {
+          return {
+            state: base,
+            changed: false,
+            result: {
+              ok: false,
+              code: 'ASSIGNMENT_CONFLICT',
+              reason: `lead session "${input.leadSessionId}" already owns change "${ownerConflict.change}"`,
+              existingAssignment: ownerConflict,
+            },
+          }
+        }
         const activeOthers = Object.values(state.changeLeads ?? {}).filter(
           (entry) =>
             entry.state === 'active' ||
@@ -6761,18 +7206,7 @@ export class ContinuousExecutionManager implements ExecutionService {
               },
             }
           }
-          if (input.leadSessionId !== undefined && other.leadSessionId === input.leadSessionId) {
-            return {
-              state: base,
-              changed: false,
-              result: {
-                ok: false,
-                code: 'ASSIGNMENT_CONFLICT',
-                reason: `lead session "${input.leadSessionId}" already owns change "${other.change}"`,
-                existingAssignment: other,
-              },
-            }
-          }
+
           if (
             input.worktree !== undefined &&
             foldPath(other.canonicalWorkspace) === foldPath(input.worktree)
@@ -7299,8 +7733,8 @@ export class ContinuousExecutionManager implements ExecutionService {
           }
         }
         const now = input.now ?? this.now()
-        const appliedDependencies = Object.values(state.changeDependencies ?? {}).filter(
-          (dependency) => dependency.change === input.change,
+        const appliedDependencies = Object.entries(state.changeDependencies ?? {}).filter(
+          ([, dependency]) => dependency.change === input.change,
         )
         const existingPending = [
           ...new Set([
@@ -7387,7 +7821,7 @@ export class ContinuousExecutionManager implements ExecutionService {
           readonly reconcileId: string
           readonly reverifyId: string
         }> = []
-        for (const dependency of appliedDependencies) {
+        for (const [, dependency] of appliedDependencies) {
           const parent = state.changeLeads?.[dependency.predecessor]
           if (parent === undefined) continue
           const currentParent = parentInputRevisionFor(dependency.kind, parent.delivery)
@@ -7534,7 +7968,7 @@ export class ContinuousExecutionManager implements ExecutionService {
           ...(state.changeDependencies ?? {}),
         }
         let dependenciesChanged = false
-        for (const dependency of appliedDependencies) {
+        for (const [key, dependency] of appliedDependencies) {
           const parent = state.changeLeads?.[dependency.predecessor]
           if (parent === undefined) continue
           const currentParent = parentInputRevisionFor(dependency.kind, parent.delivery)
@@ -7554,8 +7988,10 @@ export class ContinuousExecutionManager implements ExecutionService {
           ) {
             continue
           }
-          nextDependencies[dependency.id] = {
+          const declaredRevision = dependency.declaredRevision ?? dependency.requiredRevision
+          nextDependencies[key] = {
             ...dependency,
+            ...(declaredRevision === undefined ? {} : { declaredRevision }),
             requiredRevision: currentParent,
             appliedRevision: currentParent,
           }

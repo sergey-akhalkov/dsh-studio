@@ -268,6 +268,7 @@ export interface ExecutionStopResult {
   readonly admissionEnabled: false
   readonly cancellationRequested: boolean
   readonly preservedWorktrees: readonly string[]
+  readonly releasedLeadSessionIds?: readonly string[]
 }
 
 /** Persistence and manager seams for the execution facade. */
@@ -781,6 +782,7 @@ function buildExecutionSummary(
     bottleneckIds: previous?.bottleneckIds ?? [],
     generation: authorization.generation,
     cancellationGeneration: previous?.cancellationGeneration ?? 0,
+    ...(previous?.changeLeadMode === undefined ? {} : { changeLeadMode: previous.changeLeadMode }),
   }
 }
 
@@ -1244,14 +1246,40 @@ export class InMemoryExecutionService implements ExecutionService {
           existing.predecessor === dependency.predecessor &&
           existing.kind === dependency.kind,
       )
-      const merged: ChangeDependency =
-        priorEntry !== undefined && priorEntry[1].appliedRevision !== undefined
-          ? {
-              ...dependency,
-              requiredRevision: priorEntry[1].requiredRevision ?? dependency.requiredRevision,
-              appliedRevision: priorEntry[1].appliedRevision,
-            }
-          : dependency
+      const prior = priorEntry?.[1]
+      const priorDeclared = prior?.declaredRevision ?? prior?.requiredRevision
+      const declarationChanged =
+        prior !== undefined && dependency.requiredRevision !== priorDeclared
+      let merged: ChangeDependency
+      if (prior === undefined) {
+        merged = {
+          ...dependency,
+          ...(dependency.requiredRevision === undefined
+            ? {}
+            : { declaredRevision: dependency.requiredRevision }),
+        }
+      } else if (declarationChanged) {
+        merged = {
+          ...dependency,
+          ...(dependency.requiredRevision === undefined
+            ? {}
+            : { declaredRevision: dependency.requiredRevision }),
+          ...(prior.appliedRevision === undefined
+            ? {}
+            : { appliedRevision: prior.appliedRevision }),
+        }
+      } else {
+        merged = {
+          ...dependency,
+          ...(prior.requiredRevision === undefined
+            ? {}
+            : { requiredRevision: prior.requiredRevision }),
+          ...(prior.appliedRevision === undefined
+            ? {}
+            : { appliedRevision: prior.appliedRevision }),
+          ...(priorDeclared === undefined ? {} : { declaredRevision: priorDeclared }),
+        }
+      }
       if (priorEntry !== undefined) {
         const [priorKey, priorDependency] = priorEntry
         if (priorKey !== merged.id && priorDependency.id !== dependency.id) {
@@ -1886,6 +1914,7 @@ export class InMemoryExecutionService implements ExecutionService {
       admissionEnabled: false,
       cancellationRequested: true,
       preservedWorktrees: transition.preservedWorktrees,
+      releasedLeadSessionIds: transition.releasedLeadSessionIds,
     }
     if (!transition.repeated) {
       await this.commit(transition.state)

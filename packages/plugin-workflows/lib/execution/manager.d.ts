@@ -255,6 +255,9 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     private stateFailure;
     private runScope;
     private runtimeAvailability;
+    private observedLeadSessionState;
+    private executionManagedPortfolio;
+    private freezeChangeLeadMode;
     private changeLeadCapability;
     /**
      * Advance the durable assessment schedule from the persisted planning
