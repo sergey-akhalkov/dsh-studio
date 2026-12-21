@@ -108,14 +108,15 @@ export function backlogTaskMarker(jobId: string, checkoutPath: string, registry:
   return `[dsh-studio:backlog-task registry=${registry} job=${jobId} checkout=${encodeURIComponent(checkoutPath)}]`
 }
 
-function markerOf(task: ScheduleTask):
-  | {
-      readonly registry: string
-      readonly job: string
-      readonly checkout: string
-    }
-  | undefined {
-  const match = typeof task.prompt === 'string' ? TASK_MARKER.exec(task.prompt) : null
+export interface BacklogTaskMarker {
+  readonly registry: string
+  readonly job: string
+  readonly checkout: string
+}
+
+/** Parse the private backlog task marker from prompt or message text. */
+export function parseBacklogTaskMarker(text: string): BacklogTaskMarker | undefined {
+  const match = TASK_MARKER.exec(text)
   if (
     match === null ||
     match[1] === undefined ||
@@ -129,6 +130,10 @@ function markerOf(task: ScheduleTask):
   } catch {
     return undefined
   }
+}
+
+function markerOf(task: ScheduleTask): BacklogTaskMarker | undefined {
+  return typeof task.prompt === 'string' ? parseBacklogTaskMarker(task.prompt) : undefined
 }
 
 /**

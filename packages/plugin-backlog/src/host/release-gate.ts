@@ -264,7 +264,7 @@ async function repositoryFromGh(input: {
 }
 
 export function releaseJobEnabled(config: BacklogConfig): boolean {
-  return config.jobs.some((job) => job.id === 'release' && job.kind === 'release' && job.enabled)
+  return config.jobs.some((job) => job.kind === 'release' && job.enabled)
 }
 
 function activePhase(phase: ReleasePhase): boolean {
@@ -370,7 +370,7 @@ async function cleanupPreparedTree(input: {
     .run('git', ['status', '--porcelain', '-z'], options)
     .catch(() => undefined)
   if (status === undefined || status.exitCode !== 0) return
-  const approved = approvedReleaseOutputs(input.version)
+  const approved = approvedReleaseOutputs(input.version, input.root)
   for (const entry of parseStatus(status.stdout)) {
     const own = entry.path === input.notesPath || approved(entry.path)
     if (!own) continue

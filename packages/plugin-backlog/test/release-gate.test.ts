@@ -179,6 +179,17 @@ describe('complete local release gate', () => {
         .args,
     )
   })
+
+  it('accepts the preview issue set that also contains excluded decision issues', async () => {
+    const result = await runReleaseGate({
+      root: '/automation',
+      runner: gateRunner({ closeout: '[{"issue":7},{"issue":8}]' }),
+      expectedIssues: [7],
+      excludedIssues: [8],
+    })
+    expect(result.ok).toBe(true)
+    expect(result.closeout).toEqual({ ok: true, issues: [7, 8] })
+  })
 })
 
 describe('isolated release preparation preflight', () => {

@@ -510,11 +510,13 @@ export function parseBacklogConfig(text: string | undefined, root: string): Back
   for (const base of DEFAULT_JOBS) {
     const override = overrides.get(base.id)
     overrides.delete(base.id)
-    if (override?.kind !== undefined && override.kind !== base.kind) {
-      // An existing custom job that reused a default id keeps its old
-      // new-job defaults, including enabled=true when the kind differs.
+    if (base.id === 'release' && override?.kind !== undefined && override.kind !== base.kind) {
+      // Before the release kind existed, a custom job named "release" was a
+      // new job; keep its new-job defaults (enabled=true) when its kind differs.
       jobs.push(newJob(base.id, override))
     } else {
+      // Standard ids keep the old field-merge behavior, including the base
+      // enabled flag and rrule when a file entry changes only part of the job.
       jobs.push(validateJob({ ...base, ...override }))
     }
   }

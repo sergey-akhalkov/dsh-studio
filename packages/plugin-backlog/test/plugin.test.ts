@@ -154,6 +154,29 @@ describe('backlog plugin', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
+  it('does not create, edit, or list scheduled tasks while registering', async () => {
+    const plugin = await loadPlugin()
+    const calls: string[] = []
+    const schedule = {
+      create: () => {
+        calls.push('create')
+        return Promise.reject(new Error('registration must not create a task'))
+      },
+      list: () => {
+        calls.push('list')
+        return Promise.resolve({ items: [], total: 0 })
+      },
+      edit: () => {
+        calls.push('edit')
+        return Promise.resolve(undefined)
+      },
+    }
+    const { ctx } = createContext({ schedule })
+    plugin.apply(ctx)
+    await Promise.resolve()
+    expect(calls).toEqual([])
+  })
+
   it('lists the backlog skill with the bundled rank and its own asset directory', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()

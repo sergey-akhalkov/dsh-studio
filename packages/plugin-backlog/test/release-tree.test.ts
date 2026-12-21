@@ -76,12 +76,13 @@ async function writeManifest(
   path: string,
   version: string,
   description?: string,
+  name = path,
 ): Promise<void> {
   const file = join(root, path)
   await mkdir(dirname(file), { recursive: true })
   await writeFile(
     file,
-    `${JSON.stringify({ name: path, version, ...(description === undefined ? {} : { description }) }, null, 2)}\n`,
+    `${JSON.stringify({ name, version, ...(description === undefined ? {} : { description }) }, null, 2)}\n`,
     'utf8',
   )
 }
@@ -95,7 +96,19 @@ async function workspace(
 ): Promise<string> {
   const root = await tempRoot()
   await writeManifest(root, 'package.json', '6.1.1', input.description)
-  await writeManifest(root, 'packages/plugin-x/package.json', input.pluginVersion ?? '6.1.1')
+  await writeManifest(
+    root,
+    'packages/plugin-x/package.json',
+    input.pluginVersion ?? '6.1.1',
+    undefined,
+    '@dsh-studio/plugin-x',
+  )
+  await mkdir(join(root, 'packages', 'plugin-x', 'src', 'host'), { recursive: true })
+  await writeFile(
+    join(root, 'packages', 'plugin-x', 'src', 'host', 'index.ts'),
+    'export {}\n',
+    'utf8',
+  )
   await writeManifest(root, 'packages/setup/package.json', '6.1.1')
   if (input.nodeModules !== false) await mkdir(join(root, 'node_modules'), { recursive: true })
   return root
@@ -122,7 +135,8 @@ function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
       const spec = args[1] ?? ''
       const path = spec.slice(spec.indexOf(':') + 1)
       if (/^(?:package\.json|packages\/[^/]+\/package\.json)$/u.test(path)) {
-        const manifest: Record<string, unknown> = { name: path, version: '6.1.0' }
+        const name = path === 'packages/plugin-x/package.json' ? '@dsh-studio/plugin-x' : path
+        const manifest: Record<string, unknown> = { name, version: '6.1.0' }
         if (path === 'package.json' && input.baseDescription !== undefined) {
           manifest['description'] = input.baseDescription
         }
@@ -360,10 +374,14 @@ describe('prepared release tree', () => {
     expect(fixture.runner.calls[installIndex]?.args.join(' ')).toContain('--frozen-lockfile')
   })
 
-  it('refuses a file inside lib that is not a TypeScript build output', async () => {
+  it.each([
+    ['packages/plugin-x/lib/debug.log', 'not a release output'],
+    ['packages/plugin-x/lib/debug.js', 'not a TypeScript build output'],
+    ['packages/plugin-x/lib/index.js.map', 'not a generated source map'],
+  ])('refuses %s (%s) inside lib', async (path) => {
     const root = await workspace()
     const fixture = treeFixture({
-      status: statusOf([...DEFAULT_STATUS, ['??', 'packages/plugin-x/lib/debug.log']]),
+      status: statusOf([...DEFAULT_STATUS, ['??', path]]),
     })
     const tree = await prepareReleaseTree({
       root,
@@ -374,11 +392,11 @@ describe('prepared release tree', () => {
       notes: NOTES,
     })
     expect(tree.ok).toBe(false)
-    expect(tree.unexpected).toContain('packages/plugin-x/lib/debug.log')
+    expect(tree.unexpected).toContain(path)
     expect(tree.reason).toContain('outside the approved release output set')
-    expect(approvedReleaseOutputs('6.1.1')('packages/plugin-codex-subagent/lib/index.js')).toBe(
-      false,
-    )
+    expect(
+      approvedReleaseOutputs('6.1.1', root)('packages/plugin-codex-subagent/lib/index.js'),
+    ).toBe(false)
   })
 
   it('rejects unrelated manifest field changes even when the version is correct', async () => {
@@ -401,14 +419,19 @@ describe('prepared release tree', () => {
 })
 
 describe('approved release outputs', () => {
-  it('accepts the version manifests, generated bundles, and the intended notes only', () => {
-    const approved = approvedReleaseOutputs('6.1.1')
+  it('accepts the version manifests, generated bundles, and the intended notes only', async () => {
+    const root = await workspace()
+    const approved = approvedReleaseOutputs('6.1.1', root)
     expect(approved('package.json')).toBe(true)
     expect(approved('packages/plugin-x/package.json')).toBe(true)
     expect(approved('packages/plugin-x/cordis.patch.yml')).toBe(true)
     expect(approved('packages/plugin-x/lib/index.js')).toBe(true)
+    expect(approved('packages/plugin-x/lib/index.d.ts')).toBe(true)
+    expect(approved('packages/plugin-x/lib/debug.js')).toBe(false)
+    expect(approved('packages/plugin-x/lib/index.js.map')).toBe(false)
     expect(approved('packages/setup/package.json')).toBe(true)
     expect(approved('packages/setup/node_modules/@dsh-studio/plugin-x/package.json')).toBe(true)
+    expect(approved('packages/setup/node_modules/@dsh-studio/plugin-x/lib/debug.js')).toBe(false)
     expect(approved('docs/release-notes/v6.1.1.md')).toBe(true)
     expect(approved('docs/release-notes/v9.9.9.md')).toBe(false)
     expect(approved('packages/plugin-x/src/host/release.ts')).toBe(false)
