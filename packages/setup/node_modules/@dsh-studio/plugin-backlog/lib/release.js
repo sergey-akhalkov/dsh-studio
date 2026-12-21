@@ -721,8 +721,8 @@ export async function planReleaseWindow(input) {
         dependencyShas.add(merge);
         dependencyCommitOwners.set(merge, entry);
         // A dependency PR merged with --merge brings its own branch commits into
-        // the first-parent history; excluding only the merge tip would classify
-        // them as direct main-branch changes and trigger a release.
+        // the unreleased window; record the merge and its branch commits as
+        // compatible maintenance contributions of that pull request.
         const branch = await input.git.run('git', ['rev-list', `${merge}^2`, '--not', `${merge}^1`], options);
         if (branch.exitCode !== 0) {
             return finishPlan(state, {
