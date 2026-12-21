@@ -233,10 +233,14 @@ suspected false positives.
 
 A review SHALL compute the scope digest, run the resolved reviewer with the bundled instruction
 and change, task, and digest context, and accept one fenced JSON verdict echoing that digest.
-The reviewer SHALL return `FINDINGS` for any reproducible in-envelope P0 or blocking conformance
-gap and `PASS` otherwise when the conformance ledger is met, listing non-blocking P1 observations
-in either case. The engine SHALL validate focused confirmations, reject a `PASS` containing a P0
-or blocking conformance gap, and never convert `FINDINGS` or `ERROR` into approval.
+The reviewer SHALL return `FINDINGS` for any reproducible in-envelope P0 or any blocking
+conformance gap and `PASS` otherwise, listing remaining non-blocking P1 observations in either
+case. Every conformance ledger `gap` row and every `spec-conformance` finding is a blocking
+conformance gap even when its general severity is P1. The engine SHALL validate focused
+confirmations and, where the review requires a conformance ledger, its complete all-`met`
+coverage; reject a `PASS` containing a P0 or a blocking conformance gap; treat missing,
+incomplete, or malformed required conformance coverage as invalid output; and never convert
+`FINDINGS` or `ERROR` into approval.
 An explicit `CYBER_POLICY` refusal SHALL settle the affected review as a terminal `ERROR` without
 accepting partial reviewer output as a verdict.
 
@@ -248,41 +252,53 @@ The original refusal SHALL remain authoritative.
 
 #### Scenario: Passing review
 
-- **WHEN** the reviewer returns zero P0/P1 findings with the matching digest in the reviewing session
+- **WHEN** the reviewer returns zero P0/P1 findings, complete all-`met` conformance coverage where required, and the matching digest in the reviewing session
 - **THEN** the engine writes a `PASS` record carrying the reviewing session and settles the step from it
 
 #### Scenario: Findings
 
-- **WHEN** the reviewer reproduces at least one in-envelope P0 or blocking conformance gap
-- **THEN** the engine writes a `FINDINGS` record and reports every blocking finding with evidence and fix
-- **AND** the record retains any additional P1 observations and the unit remains unapproved
+- **WHEN** the reviewer reproduces at least one in-envelope P0 or records at least one blocking conformance gap, including a P1 `spec-conformance` finding or a conformance ledger `gap` row
+- **THEN** the engine writes a `FINDINGS` record and reports every blocking P0 and conformance gap with evidence and fix
+- **AND** the record retains any additional non-blocking P1 observations and the unit remains unapproved
 
 #### Scenario: Malformed verdict
 
-- **WHEN** the reviewer returns no single matching verdict, an invalid severity, or prose only
-- **THEN** an `ERROR` record is written, no `PASS` exists, and the run names the failure and the next action
+- **WHEN** the reviewer returns no single matching verdict, an invalid severity, missing, incomplete, or malformed required conformance coverage, or prose only
+- **THEN** an `ERROR` record with the `invalid-output` failure class is written, no `PASS` exists, and the run names the failure and the next action
+
+#### Scenario: A P1 conformance gap is blocking
+
+- **WHEN** a reviewer records a P1 `spec-conformance` finding or a conformance ledger `gap` row
+- **THEN** the valid verdict is `FINDINGS` with the gap reported with evidence and fix, and the unit remains unapproved
+- **AND** a `PASS` carrying that finding or gap row is rejected as invalid output and writes no `PASS`
+
+#### Scenario: Incomplete required conformance coverage is rejected
+
+- **WHEN** an integration review returns `PASS` with a missing, duplicate, unknown, malformed, or evidence-free conformance row
+- **THEN** the engine treats the verdict as invalid output and writes no `PASS`
+- **AND** a stored `PASS` without a complete all-`met` conformance ledger cannot be reused as approval
 
 #### Scenario: Matching verdict is reused
 
-- **WHEN** the unit's record already holds a `PASS`, `FINDINGS`, or terminal `ERROR` at the current digest
+- **WHEN** the unit's record already holds a valid `PASS` with any required conformance coverage complete and all `met`, `FINDINGS`, or terminal `ERROR` at the current digest
 - **THEN** that verdict is reused and no second reviewer starts for the same snapshot unless an eligible fresh round is admitted under the review restart rules
 
 #### Scenario: Scheduled observations remain visible
 
-- **WHEN** a full spec, task, section, or integration review identifies only P1 observations
+- **WHEN** a full spec, task, section, or integration review identifies only non-blocking P1 observations outside approved-change conformance gaps and, where the review requires a conformance ledger, has complete all-`met` conformance coverage
 - **THEN** the reviewer returns `PASS` and lists those observations with their evidence and fixes
 - **AND** the engine retains them in the local record and settles the review step without another round
 - **AND** any committed portable task approval retains its existing empty findings array
 
 #### Scenario: A claimed PASS contains a P0
 
-- **WHEN** a reviewer returns `PASS` with a P0 finding
+- **WHEN** a reviewer returns `PASS` with a P0 finding or a blocking conformance gap, including a conformance ledger `gap` row or a P1 `spec-conformance` finding
 - **THEN** the engine rejects the verdict as invalid output and writes no `PASS`
 
 #### Scenario: The verdict record preserves its review context
 
 - **WHEN** the engine publishes a valid review verdict
-- **THEN** it atomically writes the definition, scope, task ID when task-scoped, digest, verdict, findings, reviewer identity, time, and reviewing session
+- **THEN** it atomically writes the definition, scope, task ID when task-scoped, digest, verdict, findings, required conformance coverage, reviewer identity, time, and reviewing session
 
 #### Scenario: A stale whole-scope record cannot approve current inputs
 
@@ -434,17 +450,25 @@ the reviewed inputs. Remaining transport attempts MUST NOT establish authorizati
 
 ### Requirement: Review round restart eligibility
 
-A fresh review round SHALL be eligible only when a whole-scope unit's live reviewed digest differs
-from the settled verdict's digest, the unit's covered checked-task set or task text changed, a
-`workflows start` explicitly requests that unit, or a fresh host-confirmed policy recovery
-authorizes that round. Every start SHALL satisfy the policy refusal admission requirement.
+A fresh ordinary review round SHALL be eligible when the unit's applicable reviewed digest differs
+from the settled verdict's digest, including a section source change with unchanged task texts,
+when the unit's covered checked-task set, task text, or required integration conflict revision
+changed, or when a resolved merge conflict is outside the integration verdict's coverage. An
+ordinary explicit `workflows start` is a selection, not authorization, and MUST NOT start a reviewer
+while a matching `FINDINGS` or terminal `ERROR` binds the unit's current inputs; one exceptional
+unchanged round requires direct owner authorization. A fresh host-confirmed policy recovery may
+authorize one round against the confirmed unchanged inputs. Every start SHALL satisfy the policy
+refusal admission requirement. An integration round MUST also satisfy integration readiness.
+
 A historical task or section `PASS` MUST NOT become due because a later write changed the worktree.
 
 An attempt that ended without a verdict — interrupted by a host restart, cancelled, or a failed
-start — MUST NOT count as a settled round. Subject to policy refusal admission, the next start
-for that unit SHALL resume the interrupted verdict-less run when it is resumable. Otherwise the
-next eligible close starts one fresh round and supersedes the predecessor. A published round
-is never resumed as verdict-less, even when the crash left the run file unstamped.
+start — MUST NOT count as a settled round. Subject to policy refusal admission, when no prior
+blocking settlement exists the next start for that unit SHALL resume the interrupted verdict-less
+run when it is resumable; otherwise the next eligible close starts one fresh round and supersedes
+the predecessor. When a prior `FINDINGS` or terminal `ERROR` exists, an owner-authorized exceptional
+round that ends without a new verdict preserves that prior settlement and ordinary suppression.
+A published round is never resumed as verdict-less, even when the crash left the run file unstamped.
 
 A current `CYBER_POLICY` refusal without a valid host-confirmed authorization for the pending
 activation SHALL take precedence over verdict-less recovery, interrupted-run resume, load-time
@@ -478,12 +502,12 @@ when eligible and with its policy recovery conditions when a current refusal pre
 #### Scenario: An explicit start settles after its verdict
 
 - **WHEN** an explicit `workflows start` publishes its verdict and the turn closes again without another explicit request
-- **THEN** the normal settlement applies and no reviewer starts
-- **AND** a non-`PASS` verdict refuses the close with its diagnostic
+- **THEN** the normal settlement applies: no reviewer starts and no approval is granted
+- **AND** a `FINDINGS` verdict permits a repair handoff while an `ERROR` keeps its diagnostic
 
 #### Scenario: Verdict-less attempt is not settled
 
-- **WHEN** a review run was interrupted, cancelled, or failed to start before any verdict and no current policy refusal prevents admission
+- **WHEN** a review run was interrupted, cancelled, or failed to start before any verdict, no prior blocking settlement exists for the unit, and no current policy refusal prevents admission
 - **THEN** its unit stays eligible and the next start resumes it when resumable
 - **AND** when `reviewAutostart` is true and the run is not resumable, the next eligible close starts one fresh round and supersedes the predecessor
 - **AND** when `reviewAutostart` is false the unit stays due and the close names its explicit start
@@ -499,7 +523,7 @@ when eligible and with its policy recovery conditions when a current refusal pre
 - **WHEN** an interrupted run's unit record names it as the publisher and its step still carries that verdict
 - **THEN** the candidate is not resumed and the recovery classes apply
 - **AND** a PASS approves its unit, a settling non-PASS holds it without approval, and a retryable ERROR stays eligible
-- **AND** a changed digest or an eligible explicit fresh round starts a new round subject to policy refusal admission
+- **AND** a changed digest or an eligible fresh round admitted under the review restart rules starts a new round subject to policy refusal admission
 
 #### Scenario: A policy refusal is a published outcome
 
@@ -530,9 +554,11 @@ when eligible and with its policy recovery conditions when a current refusal pre
 
 ### Requirement: Unconsumed explicit review retry
 
-An interrupted run with an eligible unconsumed explicit review request SHALL be resumed for its
-unit even when an older settled record occupies the unit path. The automatic close and trigger
-SHALL consult it before suppressing the unit on the older verdict. A resume SHALL preserve that
+An interrupted run with an unconsumed explicit review request that is eligible under the existing
+review restart rules SHALL be resumed for its unit even when an older settled record occupies the
+unit path; an unchanged request against a matching `FINDINGS` or terminal `ERROR` is not eligible
+without the required owner authorization. The automatic close and trigger SHALL consult the
+eligible request before suppressing the unit on the older verdict. A resume SHALL preserve that
 eligible unconsumed request when it rebinds coverage. A close with only the older verdict starts
 nothing.
 
@@ -544,7 +570,7 @@ authorization from an interrupted run or its explicit request markers.
 
 #### Scenario: Explicit retry is resumed once
 
-- **WHEN** an older settled record occupies the unit path and an interrupted run with an eligible unconsumed explicit review request matches the unit
+- **WHEN** an older settled record occupies the unit path and an interrupted run with an unconsumed explicit review request eligible under the existing review restart rules matches the unit
 - **THEN** the first close resumes that run exactly once and starts no second run
 
 #### Scenario: Automatic resume preserves the explicit request
@@ -563,10 +589,13 @@ authorization from an interrupted run or its explicit request markers.
 ### Requirement: Matching PASS settles explicit retry
 
 An unconsumed explicit retry SHALL settle from a matching PASS at the unit's digest and coverage
-without activating a reviewer. An older `FINDINGS` or terminal `ERROR` SHALL resume an eligible
-explicit retry with one activation, subject to policy refusal admission. A current `CYBER_POLICY`
-refusal against unchanged reviewed inputs MUST NOT activate an explicit retry without a valid
-host-confirmed authorization bound to that activation.
+without activating a reviewer. An older `FINDINGS` or terminal `ERROR` SHALL resume an explicit
+retry with one activation only when the existing review restart rules make it eligible through
+changed reviewed inputs or coverage, or direct owner authorization for one exceptional unchanged
+round; otherwise it suppresses the retry without activating a reviewer. Policy refusal admission
+applies to every activation. A current `CYBER_POLICY` refusal against unchanged reviewed inputs
+MUST NOT activate an explicit retry without a valid host-confirmed authorization bound to that
+activation.
 
 #### Scenario: Matching pass uses no reviewer
 
@@ -575,13 +604,14 @@ host-confirmed authorization bound to that activation.
 
 #### Scenario: Non-pass retry activates once
 
-- **WHEN** an eligible unconsumed explicit retry finds an older `FINDINGS` or terminal `ERROR` other than a current `CYBER_POLICY` refusal
+- **WHEN** the existing review restart rules make an unconsumed explicit retry eligible against an older `FINDINGS` or terminal `ERROR` other than a current `CYBER_POLICY` refusal through changed reviewed inputs or coverage, or direct owner authorization for one exceptional unchanged round
 - **THEN** the resumed run activates the provider once and publishes its verdict
+- **AND** without that eligibility no reviewer starts
 
 #### Scenario: Older verdict alone starts nothing
 
 - **WHEN** only the older settled verdict exists for the unit
-- **THEN** the close starts no reviewer and the unit waits for a changed digest or an eligible explicit fresh round
+- **THEN** the close starts no reviewer and the unit waits for changed reviewed inputs or coverage, an owner-authorized exceptional unchanged round, or an eligible fresh round under the review restart rules, subject to policy refusal admission
 
 #### Scenario: Current policy refusal prevents explicit retry activation
 
@@ -592,23 +622,28 @@ host-confirmed authorization bound to that activation.
 
 ### Requirement: Settled verdict surfacing
 
-A current `FINDINGS` or terminal `ERROR` SHALL keep the unit due and the close unapproved without
-starting another reviewer. Refusals MUST name the verdict, digest, record, and applicable recovery
-action. A current `CYBER_POLICY` refusal SHALL present its specific recovery conditions in place of
-an unconditional fresh-round instruction. Initial and repeated `FINDINGS` messages SHALL direct
-the lead to fix reproduced P0s and defer P1s. The per-turn delivery bound MAY end the turn with the
-unit still due. A pending review step without a live executor MUST NOT justify a waiting close.
+A current `FINDINGS` SHALL place the unit in `needs_repair` without approval and allow a repair
+handoff close; initial and repeated `FINDINGS` messages MUST name the verdict, digest, record,
+and finding counts and direct the lead to repair reproduced P0s and blocking conformance gaps and
+retain only non-blocking P1 observations for local deferral, without offering an ordinary fresh
+round as an alternative to repair. A terminal `ERROR` SHALL remain visible with its failure class
+and bounded diagnostic without starting an ordinary unchanged round; a current `CYBER_POLICY`
+refusal SHALL present its specific recovery conditions in place of an unconditional fresh-round
+instruction. Refusals MUST name the verdict, digest, record, and applicable recovery action. The
+per-turn delivery bound MAY end the turn with the unit still due. A pending review step without a
+live executor MUST NOT justify a waiting close.
 
 #### Scenario: FINDINGS surfaces with the next action
 
 - **WHEN** the close evaluates a unit settled on `FINDINGS` at its current digest
-- **THEN** the close stays unapproved, the text names the verdict, digest, and record, and it offers repairing reproduced P0s or starting a fresh round explicitly
-- **AND** the guidance directs the lead to retain and defer P1 observations
+- **THEN** the unit is `needs_repair` and unapproved, the close may end as a repair handoff, and the text names the verdict, digest, record, and finding counts
+- **AND** the guidance directs the lead to repair reproduced P0s and blocking conformance gaps, retain and defer only non-blocking P1 observations, and re-review after the reviewed inputs change
+- **AND** it does not offer an ordinary fresh start as an alternative to repair
 
 #### Scenario: ERROR surfaces with its failure class
 
 - **WHEN** the close evaluates a unit settled on a terminal `ERROR` other than `CYBER_POLICY` at its current digest
-- **THEN** the close stays unapproved and the text names the failure class and the explicit fresh-round action
+- **THEN** the unit is `review_error` and unapproved, and the text names the failure class, digest, and record without starting an ordinary unchanged round or offering one as a routine remedy
 
 #### Scenario: Policy refusal surfaces with its recovery conditions
 
@@ -624,32 +659,43 @@ unit still due. A pending review step without a live executor MUST NOT justify a
 #### Scenario: A foreign verdict refuses the close without a local run
 
 - **WHEN** another session published the settled non-`PASS` verdict and this session's close owns no review run for the unit
-- **THEN** the close stays unapproved with the verdict, digest, record, and applicable recovery action, and no reviewer starts
+- **THEN** the unit remains unapproved with the verdict, digest, record, and applicable repair or recovery guidance, and no reviewer starts
+- **AND** a current `FINDINGS` permits the repair handoff while a current `CYBER_POLICY` refusal presents its specific recovery conditions
 
 #### Scenario: A settled verdict starts no reviewer
 
 - **WHEN** the close evaluated a unit settled at its current digest
-- **THEN** no reviewer child starts for that unit until the digest or coverage changes or an eligible fresh round is explicitly requested
+- **THEN** no reviewer child starts for that unit until the digest or coverage changes, an owner-authorized exceptional unchanged round is confirmed, or another eligible fresh round starts under the review restart rules
 
 #### Scenario: Initial mixed findings distinguish repair from deferral
 
-- **WHEN** an initial review settles on `FINDINGS` containing a reproduced P0 and a scheduled P1
-- **THEN** the settlement message directs the lead to repair the P0 and retain the P1 for deferral in the local review record
-- **AND** the message does not require the P1 to be fixed before re-review
+- **WHEN** an initial review settles on `FINDINGS` containing a reproduced P0 and a scheduled non-blocking P1
+- **THEN** the settlement message directs the lead to repair the P0 and retain the non-blocking P1 for deferral in the local review record
+- **AND** the message does not require the non-blocking P1 to be fixed before re-review
 - **AND** the run remains blocked and no approval is published
+
+#### Scenario: A conformance gap is a repair obligation
+
+- **WHEN** an initial or repeated `FINDINGS` includes a blocking conformance gap whose general severity is P1
+- **THEN** the message directs the lead to repair that conformance gap and does not defer it as a scheduled observation
 
 #### Scenario: Repeated mixed findings preserve the same guidance
 
 - **WHEN** the same mixed verdict is presented through stored settlement, scheduler reconciliation, recovery, a turn-close refusal, or an integration-readiness refusal
-- **THEN** each applicable repair instruction distinguishes P0 repair from P1 deferral
+- **THEN** each applicable repair instruction distinguishes P0 and conformance-gap repair from non-blocking P1 deferral
 - **AND** existing verdict details, finding counts, class summaries, evidence references, and explicit retry selectors are preserved where applicable
 - **AND** presenting the verdict changes neither its structured settlement nor its blocking effect
 
 #### Scenario: A historical P1-only FINDINGS remains unapproved
 
-- **WHEN** a previously recorded `FINDINGS` contains only P1 observations
-- **THEN** the engine retains the recorded verdict and existing explicit fresh-round remedy
-- **AND** the guidance does not demand P1 repairs or silently convert the record into a `PASS`
+- **WHEN** a previously recorded `FINDINGS` contains only non-blocking P1 observations with no conformance gap
+- **THEN** the engine retains the recorded verdict and places the unit in `needs_repair` without approval
+- **AND** the guidance does not demand non-blocking P1 repairs, does not offer an ordinary fresh start as a remedy, and never silently converts the record into a `PASS`
+
+#### Scenario: A historical conformance gap remains blocking
+
+- **WHEN** a previously recorded `FINDINGS` contains a blocking conformance gap whose general severity is P1
+- **THEN** the gap remains a repair obligation and deferral cannot convert the record into a `PASS`
 
 #### Scenario: The delivery bound grants no approval
 
@@ -663,8 +709,9 @@ data loss and security criteria, and P1 defect budget. Every review instruction 
 within the approved envelope or use the conservative rubric if absent. Reviewers SHALL evaluate
 these criteria through concrete application invariants, supported state transitions, and observable
 outcomes. Only a reproduced blocking failure SHALL be P0. Other demonstrated in-envelope defects
-SHALL be P1. The posture MUST NOT hide findings or downgrade safety violations. Unsupported or
-speculative concerns MUST NOT be findings.
+SHALL be P1. A blocking conformance gap is a separate blocking condition and forces `FINDINGS`
+regardless of whether its general severity is P0 or P1. The posture MUST NOT hide findings or
+downgrade safety violations. Unsupported or speculative concerns MUST NOT be findings.
 
 #### Scenario: A real in-posture failure stays P0
 
@@ -675,12 +722,17 @@ speculative concerns MUST NOT be findings.
 
 - **WHEN** a supported operation produces a reproducible defect outside the declared blocking risk posture without data loss, a safety violation, or another applicable blocking failure
 - **THEN** the review reports the failure as P1 with its same evidence and fix, and the finding is not dropped
-- **AND** that observation alone does not block the unit
+- **AND** that observation alone does not block the unit unless it is a blocking conformance gap
+
+#### Scenario: Conformance gap blocks outside the P0 rubric
+
+- **WHEN** the delivered implementation contradicts an approved requirement, scenario, proposal goal, or design decision and its general severity is P1
+- **THEN** the conformance gap forces `FINDINGS` and is not deferred as a scheduled observation
 
 #### Scenario: No posture keeps today's behavior
 
 - **WHEN** the reviewed change has no `## Risk posture` section
-- **THEN** the review applies the current conservative rubric and its verdict is unchanged by the absence of that section
+- **THEN** the review applies the current conservative rubric and its verdict is unchanged by the absence of that section, except for the separate blocking conformance gap rule
 
 #### Scenario: An implementation blocker requires a reproduction
 
