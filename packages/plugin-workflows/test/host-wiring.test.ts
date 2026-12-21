@@ -1018,6 +1018,18 @@ function fakeHost(
     readonly toolExecute?: boolean
     readonly userQuestions?: boolean
     readonly answer?: string
+    /** Raw DSH question answerer override for owner-confirmation tests. */
+    readonly userQuestionsAsk?: (request: {
+      readonly questions: ReadonlyArray<{ readonly id: string; readonly question: string }>
+      readonly agent?: unknown
+      readonly signal?: AbortSignal
+    }) => Promise<{
+      readonly answers: ReadonlyArray<{
+        readonly id: string
+        readonly selected?: readonly string[]
+        readonly custom?: string
+      }>
+    }>
     readonly workspaces?: Readonly<Record<string, string>>
     readonly automation?: boolean
     /** Default true: the retained whole-spec signal; false restores the owned step. */
@@ -1387,13 +1399,23 @@ function fakeHost(
             : { amendmentJournalStateFor: () => options.amendmentJournalState }),
         }
       }
-      if (name === 'userQuestions' && options.userQuestions === true) {
+      if (
+        name === 'userQuestions' &&
+        (options.userQuestions === true || options.userQuestionsAsk !== undefined)
+      ) {
         return {
-          ask: async (request: { questions: Array<{ id: string }>; agent?: unknown }) => {
+          ask: async (request: {
+            questions: Array<{ id: string; question: string }>
+            agent?: unknown
+            signal?: AbortSignal
+          }) => {
             // The live service scopes the answerer by the live agent; without it
             // no answerer accepts the question.
             if (request.agent === undefined) {
               throw new Error('no user-questions answerer accepted the request')
+            }
+            if (options.userQuestionsAsk !== undefined) {
+              return await options.userQuestionsAsk(request)
             }
             return {
               answers: request.questions.map((question) => ({
@@ -17818,6 +17840,106 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     return JSON.stringify(receipt)
   }
 
+  async function exceptionalReviewFixture(
+    options: {
+      readonly ask?: NonNullable<Parameters<typeof fakeHost>[1]>['userQuestionsAsk']
+      readonly noQuestionService?: boolean
+      readonly reviewer?: (activation: number, digest: string) => string
+    } = {},
+  ) {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { dir, taskId } = await reviewWorkspace()
+    const recordPath = join(
+      dir,
+      '.dsh',
+      'workflows',
+      'records',
+      'task-review',
+      'auth',
+      'tasks',
+      `${taskId}.json`,
+    )
+    const approvalPath = join(dir, 'openspec', 'changes', 'auth', 'reviews', `${taskId}.json`)
+    const canonicalHook = await readFile(
+      join(import.meta.dirname, '..', '..', '..', '.githooks', 'pre-commit'),
+      'utf8',
+    )
+    await mkdir(join(dir, '.githooks'), { recursive: true })
+    await writeFile(join(dir, '.githooks', 'pre-commit'), canonicalHook, 'utf8')
+    execFileSync('git', ['config', 'core.hooksPath', '.githooks'], { cwd: dir, stdio: 'ignore' })
+    const activations: string[] = []
+    const runtime = {
+      getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
+      startActivation: async (spec: { prompt: Array<{ text: string }> }) => {
+        const instruction = spec.prompt.map((block) => block.text).join('\n')
+        activations.push(instruction)
+        const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
+        const text =
+          options.reviewer !== undefined
+            ? options.reviewer(activations.length, digest)
+            : (() => {
+                const findings =
+                  activations.length === 1
+                    ? [
+                        {
+                          severity: 'P0',
+                          class: 'state-persistence',
+                          title: 'Needs repair',
+                          evidence: 'a probe fails',
+                          fix: 'repair it',
+                        },
+                      ]
+                    : []
+                return `\`\`\`json\n${JSON.stringify({
+                  digest,
+                  verdict: findings.length === 0 ? 'PASS' : 'FINDINGS',
+                  findings,
+                })}\n\`\`\``
+              })()
+        return {
+          childId: `child-${String(activations.length)}`,
+          result: Promise.resolve({
+            output: [{ type: 'text', text }],
+            stopReason: 'completed',
+          }),
+          dispose: async () => {},
+        }
+      },
+    }
+    const host = fakeHost(dir, {
+      subagents: runtime,
+      ...(options.noQuestionService === true ? {} : { userQuestions: true }),
+      ...(options.ask === undefined ? {} : { userQuestionsAsk: options.ask }),
+    })
+    apply(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    const ordinary = { action: 'start', definitionId: 'task-review', change: 'auth', task: TASK }
+    const override = { ...ordinary, requestOwnerOverride: true }
+    const startFindings = async (): Promise<string> => {
+      await runStart(host, ordinary)
+      await waitFor(async () => {
+        const record = JSON.parse(await readFile(recordPath, 'utf8').catch(() => '{}')) as {
+          verdict?: string
+        }
+        return record.verdict === 'FINDINGS'
+      }, 30_000)
+      return await readFile(recordPath, 'utf8')
+    }
+    return {
+      dir,
+      taskId,
+      recordPath,
+      approvalPath,
+      host,
+      activations,
+      ordinary,
+      override,
+      startFindings,
+    }
+  }
+
   async function start(
     host: ReturnType<typeof fakeHost>,
     definitionId: string,
@@ -20561,6 +20683,37 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     })
     await waitFor(() => activations.length >= 2, 30_000)
     expect(activations).toHaveLength(2)
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
+
+  it('honours owner denial, timeout, and an unavailable question service', async () => {
+    let asks = 0
+    const fixture = await exceptionalReviewFixture({
+      ask: async (request) => {
+        asks += 1
+        const id = request.questions[0]?.id ?? 'workflows-1'
+        if (asks === 1) return { answers: [{ id, selected: ['no'] }] }
+        throw Object.assign(new Error('question timed out'), { code: 'ASK_TIMED_OUT' })
+      },
+    })
+    const blocked = await fixture.startFindings()
+    expect(fixture.activations).toHaveLength(1)
+    await expect(runStart(fixture.host, fixture.override)).rejects.toThrow(/did not authorize/u)
+    expect(asks).toBe(1)
+    expect(fixture.activations).toHaveLength(1)
+    expect(await readFile(fixture.recordPath, 'utf8')).toBe(blocked)
+    await expect(runStart(fixture.host, fixture.override)).rejects.toThrow(/did not authorize/u)
+    expect(asks).toBe(2)
+    expect(fixture.activations).toHaveLength(1)
+    expect(await readFile(fixture.recordPath, 'utf8')).toBe(blocked)
+
+    const unavailable = await exceptionalReviewFixture({ noQuestionService: true })
+    const blockedUnavailable = await unavailable.startFindings()
+    await expect(runStart(unavailable.host, unavailable.override)).rejects.toThrow(
+      /question service is unavailable/u,
+    )
+    expect(unavailable.activations).toHaveLength(1)
+    expect(await readFile(unavailable.recordPath, 'utf8')).toBe(blockedUnavailable)
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
 

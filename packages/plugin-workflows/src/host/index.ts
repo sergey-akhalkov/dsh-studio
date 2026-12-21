@@ -21971,7 +21971,13 @@ export function apply(
                 `section "${String(context.section)}" of change "${String(context.name)}" is over the ${String(MAX_CONTEXT_BYTES)}-byte context limit; split the section or review tasks individually`,
               )
             }
+            const ownerGrant = context.ownerOverrideGrant
             context = refreshed.context
+            // The refreshed selection keeps the one-use owner authorization the
+            // host bound before admission; the scheduler revalidates it later.
+            if (typeof ownerGrant === 'string') {
+              context = { ...context, ownerOverrideGrant: ownerGrant }
+            }
             // Coverage, not the context's synthetic section id, decides a
             // duplicate: a section run covers each task it lists, and a task
             // run is covered by a section run that names it.
