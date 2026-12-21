@@ -2668,6 +2668,221 @@ describe('tokenomics r4 whole-spec review repairs', () => {
   })
 })
 
+describe('tokenomics r5 whole-spec review repairs', () => {
+  it('counts a general invoice and its route detail once and keeps unprovable independence unknown', async () => {
+    const base = T - 3 * HOUR
+    const fixtures = Array.from({ length: 10 }, (_unused, index) => {
+      const at = base + index * 1000
+      return fixtureSession(
+        `r5-billed-${String(index)}`,
+        [
+          human(at),
+          ...step(1, at, 2 * MINUTE),
+          message(at + 30_000, 100, {
+            output: 0,
+            provider: index < 5 ? 'synthetic-provider' : 'other-provider',
+            model: index < 5 ? 'synthetic-model' : 'other-model',
+          }),
+          checkpointDone(at + MINUTE),
+          closer('completed', at + 90_000),
+        ],
+        { cwd: project },
+      )
+    })
+    const run = async (billedCharges: NonNullable<TokenomicsEvidenceDeps['billedCharges']>) => {
+      const result = await collectTokenomicsEvidence(
+        { window: 'recent' },
+        issueDeps({ source: collectedSource(fixtures), billedCharges }),
+      )
+      expect(result.ok).toBe(true)
+      if (!result.ok) throw new Error('collection failed')
+      return result
+    }
+    const general = {
+      amount: 20,
+      currency: 'SYN',
+      population: 'default',
+      attributable: true,
+      confirmed: true,
+      refs: ['bill-a', 'bill-b'],
+    }
+    const detail = (amount: number, refs: readonly string[]) => ({
+      amount,
+      currency: 'SYN',
+      population:
+        amount === 12 ? 'synthetic-provider/synthetic-model' : 'other-provider/other-model',
+      attributable: true,
+      confirmed: true,
+      refs,
+    })
+    const expectOnce = async (
+      billedCharges: NonNullable<TokenomicsEvidenceDeps['billedCharges']>,
+    ) => {
+      const result = await run(billedCharges)
+      const cost = result.cost as {
+        billingCoverage: number
+        totals: Array<{ mode: string; amount: number; currency?: string }>
+      }
+      expect(cost.billingCoverage).toBe(1)
+      expect(
+        cost.totals
+          .filter((entry) => entry.mode === 'billed')
+          .reduce((sum, entry) => sum + entry.amount, 0),
+      ).toBe(20)
+      expect(result.effectiveness).toMatchObject({
+        known: true,
+        mode: 'billed',
+        unit: 'SYN',
+        verifiedResults: 10,
+        value: 2,
+      })
+    }
+    await expectOnce([general, detail(12, ['bill-a', 'bill-b']), detail(8, ['bill-a', 'bill-b'])])
+    await expectOnce([general, detail(12, ['bill-a']), detail(8, ['bill-b'])])
+    for (const billedCharges of [
+      [general, detail(12, ['bill-a', 'bill-b']), detail(9, ['bill-a', 'bill-b'])],
+      [general, detail(12, []), detail(8, [])],
+    ]) {
+      const result = await run(billedCharges)
+      const cost = result.cost as { unknown: readonly string[] }
+      expect(cost.unknown).toContain('overlapping-billed-charges')
+      expect(result.effectiveness).toMatchObject({ known: false, verifiedResults: 10 })
+      expect((result.effectiveness as { value?: number }).value).toBeUndefined()
+    }
+  })
+
+  it('ranks different comparative signals in one measured workload population by daily saving', async () => {
+    const readRow: Row = {
+      id: 'read',
+      label: 'Read signal',
+      kind: 'signal',
+      match: [{ tool: 'read' }],
+    }
+    const searchRow: Row = {
+      id: 'search',
+      label: 'Search signal',
+      kind: 'signal',
+      match: [{ tool: 'search' }],
+    }
+    const oldBase = T - 3 * DAY
+    const today = T - 3 * HOUR
+    const fixtures: Array<ReturnType<typeof fixtureSession>> = []
+    const toolCall = (name: string, callId: string, at: number) =>
+      event('tool/call', { turn: 1, step: 1, callId, name, arguments: '{}' }, at)
+    for (let index = 0; index < 27; index += 1) {
+      const at = oldBase + index * 1000
+      fixtures.push(
+        fixtureSession(
+          `r5-history-treated-${String(index)}`,
+          [
+            human(at),
+            ...step(1, at, 10 * MINUTE),
+            toolCall('read', `r5-history-read-${String(index)}`, at + 30_000),
+            toolCall('search', `r5-history-search-${String(index)}`, at + 31_000),
+            message(at + 2 * MINUTE, 4000, { output: 0 }),
+            checkpointDone(at + 3 * MINUTE),
+            closer('completed', at + 11 * MINUTE),
+          ],
+          { cwd: project },
+        ),
+      )
+      fixtures.push(
+        fixtureSession(
+          `r5-history-control-${String(index)}`,
+          [
+            human(at),
+            ...step(1, at, 20 * MINUTE),
+            message(at + 2 * MINUTE, 5000, { output: 0 }),
+            checkpointDone(at + 3 * MINUTE),
+            closer('completed', at + 21 * MINUTE),
+          ],
+          { cwd: project },
+        ),
+      )
+    }
+    fixtures.push(
+      fixtureSession(
+        'r5-current-read',
+        [
+          human(today),
+          ...step(1, today, 10 * MINUTE),
+          toolCall('read', 'r5-current-read-call', today + 30_000),
+          message(today + 2 * MINUTE, 4000, { output: 0 }),
+          checkpointDone(today + 3 * MINUTE),
+          closer('completed', today + 11 * MINUTE),
+        ],
+        { cwd: project },
+      ),
+    )
+    for (let index = 0; index < 3; index += 1) {
+      const at = today + (index + 1) * 1000
+      fixtures.push(
+        fixtureSession(
+          `r5-current-search-${String(index)}`,
+          [
+            human(at),
+            ...step(1, at, 10 * MINUTE),
+            toolCall('search', `r5-current-search-call-${String(index)}`, at + 30_000),
+            message(at + 2 * MINUTE, 4000, { output: 0 }),
+            checkpointDone(at + 3 * MINUTE),
+            closer('completed', at + 11 * MINUTE),
+          ],
+          { cwd: project },
+        ),
+      )
+    }
+    const result = await collectTokenomicsEvidence(
+      { window: 'recent' },
+      issueDeps({ source: registeredObservabilitySource(fixtures, [readRow, searchRow]) }),
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const guardrails = result.guardrails as {
+      comparisons: Array<{
+        rowId: string
+        matched: boolean
+        treated: { n: number }
+        control: { n: number }
+        deltas: { tokensP50?: number }
+      }>
+    }
+    for (const rowId of ['read', 'search']) {
+      const comparison = guardrails.comparisons.find((entry) => entry.rowId === rowId)
+      expect(comparison).toMatchObject({
+        matched: true,
+        deltas: { tokensP50: -1000 },
+      })
+      expect(comparison?.treated.n).toBeGreaterThanOrEqual(27)
+      expect(comparison?.control.n).toBeGreaterThanOrEqual(27)
+    }
+    type CandidateShape = {
+      readonly id: string
+      readonly currentExposure: number
+      readonly population?: string
+      readonly supportedRange?: { readonly lower: number; readonly upper: number }
+    }
+    const candidates = result.candidates as CandidateShape[]
+    const read = candidates.find((entry) => entry.id === 'comparison:read')
+    const search = candidates.find((entry) => entry.id === 'comparison:search')
+    expect(read).toMatchObject({
+      currentExposure: 1,
+      supportedRange: { lower: 1000, upper: 1000 },
+    })
+    expect(search).toMatchObject({
+      currentExposure: 3,
+      supportedRange: { lower: 3000, upper: 3000 },
+    })
+    expect(read?.population).toBe('workload')
+    expect(search?.population).toBe('workload')
+    const ranked = rankCandidates(candidates as never)
+    expect(ranked.order.slice(0, 2).map((entry) => [entry.id, entry.rank])).toEqual([
+      ['comparison:search', 1],
+      ['comparison:read', 2],
+    ])
+    expect(ranked.globalWinner?.id).toBe('comparison:search')
+    expect(ranked.withheldGlobalWinner).toBe(false)
+  })
+})
 function tokenomicsMarkerForAutomation(): string {
   return backlogTaskMarker('tokenomics', automation, registryIdOf(project))
 }

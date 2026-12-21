@@ -2151,4 +2151,110 @@ describe('follow-up verdict reconciliation and guarded recurrence publication', 
     expect(improvedWiring.ghCalls()).toBe(0)
     expect(improvedWiring.tokenCalls()).toBe(0)
   })
+  it('reconciles the latest confirmed follow-up verdict ahead of merged implementation flags', () => {
+    const leader = tokenomicsCandidate({
+      id: 'leader',
+      component: 'Workflows',
+      mechanism: 'avoid repeated context transmission',
+      supportedRange: { lower: 450, upper: 500 },
+    })
+    const leaderTitle = canonicalTitleFor({
+      type: 'optimization',
+      component: leader.component,
+      mechanism: leader.mechanism,
+    })
+    const closedIssue = {
+      number: 100,
+      title: leaderTitle,
+      body: `Canonical recurrence body.\n\n<!-- dsh-studio:backlog job=tokenomics fingerprint=${tokenomicsFingerprint(leaderTitle)} -->`,
+      appAuthor: true,
+      author: 'synthetic-app[bot]',
+      state: 'CLOSED' as const,
+      labels: ['tokenomics'],
+    }
+    const mergedPr = { number: 42, title: `Implement ${leaderTitle}`, merged: true }
+    const target = {
+      candidateId: leader.id,
+      baselineCost: 100,
+      targetCost: 80,
+      unit: 'tokens',
+      mode: 'resource' as const,
+      guardrails: preservedGuardrails(),
+    }
+    const observation = {
+      comparable: true,
+      observedCost: 70,
+      samples: 10,
+      unit: 'tokens',
+      mode: 'resource' as const,
+      guardrails: preservedGuardrails(),
+    }
+    const improved = verifyTokenomicsFollowUp(target, observation)
+    const missed = verifyTokenomicsFollowUp(target, { ...observation, observedCost: 90 })
+    const regressed = verifyTokenomicsFollowUp(target, { ...observation, observedCost: 120 })
+    const pending = verifyTokenomicsFollowUp(target, {
+      ...observation,
+      observedCost: 120,
+      samples: 1,
+    })
+    expect(improved).toMatchObject({ status: 'improved', stopRecurrence: true })
+    expect(regressed).toMatchObject({ status: 'regressed', stopRecurrence: false })
+    expect(pending).toMatchObject({ status: 'pending', stopRecurrence: false })
+    const record = (followUp: typeof improved) => ({
+      candidateId: leader.id,
+      type: 'optimization' as const,
+      component: leader.component,
+      mechanism: leader.mechanism,
+      issue: 100,
+      followUp,
+    })
+    expect(
+      reconcileExistingWork(leader, {
+        issues: [closedIssue],
+        pullRequests: [mergedPr],
+        followUps: [record(improved), record(regressed)],
+      }),
+    ).toMatchObject({ status: 'full', action: 'reopen', canonicalIssue: 100 })
+    expect(
+      reconcileExistingWork(leader, {
+        issues: [closedIssue],
+        pullRequests: [mergedPr],
+        followUps: [record(missed)],
+      }),
+    ).toMatchObject({ status: 'full', action: 'reopen', canonicalIssue: 100 })
+    expect(
+      reconcileExistingWork(leader, {
+        issues: [closedIssue],
+        pullRequests: [mergedPr],
+        followUps: [record(regressed), record(improved)],
+      }),
+    ).toMatchObject({ status: 'improved', action: 'none', canonicalIssue: 100 })
+    const pendingLatest = reconcileExistingWork(leader, {
+      issues: [closedIssue],
+      pullRequests: [mergedPr],
+      followUps: [record(regressed), record(pending)],
+    })
+    expect(pendingLatest).toMatchObject({
+      status: 'implemented',
+      action: 'none',
+      canonicalIssue: 100,
+    })
+    expect(pendingLatest.reason).toMatch(/pending/u)
+    const pendingIssue = reconcileExistingWork(leader, {
+      issues: [{ ...closedIssue, followUp: pending }],
+      pullRequests: [mergedPr],
+    })
+    expect(pendingIssue).toMatchObject({
+      status: 'implemented',
+      action: 'none',
+      canonicalIssue: 100,
+    })
+    expect(pendingIssue.reason).toMatch(/pending/u)
+    expect(
+      reconcileExistingWork(leader, {
+        pullRequests: [mergedPr],
+        followUps: [record(regressed)],
+      }),
+    ).toMatchObject({ status: 'eligible', action: 'create' })
+  })
 })

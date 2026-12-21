@@ -490,6 +490,100 @@ function usageComponentsFromRecorded(usage: RouteConsumptionShape['usage']): Usa
   }
 }
 
+function chargeRefs(charge: BilledCharge): readonly string[] {
+  return [
+    ...new Set((charge.refs ?? []).map((ref) => ref.trim()).filter((ref) => ref !== '')),
+  ].sort()
+}
+
+/**
+ * A general invoice and its route detail may describe the same referenced
+ * expenses. Count proven detail once; keep monetary effectiveness unknown when
+ * overlap or independence cannot be established from the references and totals.
+ */
+function resolveBilledOverlap(
+  charges: readonly BilledCharge[],
+  measuredRoutePopulations: ReadonlySet<string>,
+  attemptsMeasured: boolean,
+): {
+  readonly charges: readonly BilledCharge[]
+  readonly removed: ReadonlySet<BilledCharge>
+  readonly overlapUnknown: boolean
+} {
+  const untouched = { charges, removed: new Set<BilledCharge>(), overlapUnknown: false }
+  const defaults = charges.filter((charge) => (charge.population ?? 'default') === 'default')
+  if (defaults.length === 0) return untouched
+  const details = charges.filter((charge) => (charge.population ?? 'default') !== 'default')
+  if (details.length === 0) {
+    const seen = new Set<string>()
+    let overlapUnknown = false
+    for (const charge of defaults) {
+      for (const ref of chargeRefs(charge)) {
+        if (seen.has(ref)) overlapUnknown = true
+        seen.add(ref)
+      }
+    }
+    return overlapUnknown
+      ? { charges, removed: new Set<BilledCharge>(), overlapUnknown: true }
+      : untouched
+  }
+  const isMatchedDetail = (charge: BilledCharge): boolean => {
+    const population = charge.population ?? 'default'
+    return population === 'attempts' ? attemptsMeasured : measuredRoutePopulations.has(population)
+  }
+  const matchedDetails = details.filter(isMatchedDetail)
+  if (matchedDetails.length === 0) return untouched
+  const defaultRefs = defaults.map(chargeRefs)
+  if (
+    defaults.some((_charge, index) => (defaultRefs[index]?.length ?? 0) === 0) ||
+    matchedDetails.some((charge) => chargeRefs(charge).length === 0)
+  ) {
+    return { charges, removed: new Set<BilledCharge>(), overlapUnknown: true }
+  }
+  const generalRefs = new Set<string>()
+  for (const refs of defaultRefs) {
+    for (const ref of refs) {
+      if (generalRefs.has(ref)) {
+        return { charges, removed: new Set<BilledCharge>(), overlapUnknown: true }
+      }
+      generalRefs.add(ref)
+    }
+  }
+  const defaultCurrency = defaults[0]?.currency
+  if (defaults.some((charge) => charge.currency !== defaultCurrency)) {
+    return { charges, removed: new Set<BilledCharge>(), overlapUnknown: true }
+  }
+  const defaultTotal = defaults.reduce((sum, charge) => sum + charge.amount, 0)
+  const covered: BilledCharge[] = []
+  const coveredRefs = new Set<string>()
+  let coveredTotal = 0
+  for (const detail of matchedDetails) {
+    const refs = chargeRefs(detail)
+    const intersects = refs.some((ref) => generalRefs.has(ref))
+    if (!intersects) continue
+    if (!refs.every((ref) => generalRefs.has(ref))) {
+      return { charges, removed: new Set<BilledCharge>(), overlapUnknown: true }
+    }
+    if (detail.currency !== defaultCurrency) {
+      return { charges, removed: new Set<BilledCharge>(), overlapUnknown: true }
+    }
+    covered.push(detail)
+    coveredTotal += detail.amount
+    for (const ref of refs) coveredRefs.add(ref)
+  }
+  if (covered.length === 0) return untouched
+  const coversAll = [...generalRefs].every((ref) => coveredRefs.has(ref))
+  if (coveredTotal > defaultTotal || (coversAll && coveredTotal !== defaultTotal)) {
+    return { charges, removed: new Set<BilledCharge>(), overlapUnknown: true }
+  }
+  const removed = new Set(covered)
+  return {
+    charges: charges.filter((charge) => !removed.has(charge)),
+    removed,
+    overlapUnknown: false,
+  }
+}
+
 function costSummary(input: {
   readonly evidence: ProjectUsageEvidenceShape
   readonly entries: readonly TariffEntry[]
@@ -511,15 +605,13 @@ function costSummary(input: {
     readonly status: string
     readonly coverage: number
   }[] = []
-  const validBilled = (input.billed ?? []).filter(
-    (charge) =>
-      charge.attributable === true &&
-      charge.confirmed === true &&
-      Number.isFinite(charge.amount) &&
-      charge.amount >= 0 &&
-      charge.currency.trim() !== '',
-  )
-  const billedPopulations = new Set(validBilled.map((charge) => charge.population ?? 'default'))
+  const attemptUsage = evidence.usage.attempts.attributed
+  const attemptTokens =
+    attemptUsage.inputTokens +
+    attemptUsage.cacheReadTokens +
+    attemptUsage.cacheWriteTokens +
+    attemptUsage.outputTokens
+  const attemptsMeasured = attemptTokens > 0
   const measuredRoutePopulations = new Set(
     evidence.routes.flatMap((route) =>
       route.provider !== undefined && route.model !== undefined
@@ -527,6 +619,21 @@ function costSummary(input: {
         : [],
     ),
   )
+  const rawValidBilled = (input.billed ?? []).filter(
+    (charge) =>
+      charge.attributable === true &&
+      charge.confirmed === true &&
+      Number.isFinite(charge.amount) &&
+      charge.amount >= 0 &&
+      charge.currency.trim() !== '',
+  )
+  const overlapResolution = resolveBilledOverlap(
+    rawValidBilled,
+    measuredRoutePopulations,
+    attemptsMeasured,
+  )
+  const validBilled = overlapResolution.charges
+  const billedPopulations = new Set(validBilled.map((charge) => charge.population ?? 'default'))
   const defaultBilled = billedPopulations.has('default')
   const routeBilled = (route: RouteUsageShape): boolean =>
     defaultBilled ||
@@ -667,13 +774,6 @@ function costSummary(input: {
     })
   }
   const resourceUnit = 'tokens'
-  const attemptUsage = evidence.usage.attempts.attributed
-  const attemptTokens =
-    attemptUsage.inputTokens +
-    attemptUsage.cacheReadTokens +
-    attemptUsage.cacheWriteTokens +
-    attemptUsage.outputTokens
-  const attemptsMeasured = attemptTokens > 0
   const unmatchedBilled = [...billedPopulations].some((population) =>
     population === 'default'
       ? false
@@ -701,8 +801,12 @@ function costSummary(input: {
       kind: 'tokens' as const,
     })
   }
+  const accountedForBilled =
+    overlapResolution.removed.size === 0
+      ? input.billed
+      : (input.billed ?? []).filter((charge) => !overlapResolution.removed.has(charge))
   const accounted = accountModes({
-    ...(input.billed === undefined ? {} : { billed: input.billed }),
+    ...(accountedForBilled === undefined ? {} : { billed: accountedForBilled }),
     estimated,
     resource,
   })
@@ -749,7 +853,9 @@ function costSummary(input: {
       mode: accounted.mode,
       totals: accounted.totals,
       entries: accounted.entries,
-      unknown: accounted.unknown,
+      unknown: overlapResolution.overlapUnknown
+        ? [...accounted.unknown, 'overlapping-billed-charges']
+        : accounted.unknown,
       compatible: accounted.compatible,
       tariffCoverage,
       resource: {
@@ -949,7 +1055,7 @@ function comparisonCandidates(
       coverage: evidence.coverage.coverage,
       guardrails: comparisonChecks(comparison),
       persistence: 1,
-      population: rowId,
+      population: 'workload',
       refs: [`scorecard:${rowId}`],
     })
   }
@@ -1335,7 +1441,8 @@ export async function collectTokenomicsEvidence(
     billedTotals.every(
       (entry) =>
         entry.currency === billedCurrency &&
-        !basisCost.unknown.includes('unconfirmed-or-invalid-billed-charge'),
+        !basisCost.unknown.includes('unconfirmed-or-invalid-billed-charge') &&
+        !basisCost.unknown.includes('overlapping-billed-charges'),
     ) &&
     basisCost.billingCoverage === 1 &&
     !supportedEstimated &&

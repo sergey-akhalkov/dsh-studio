@@ -489,7 +489,9 @@ incompatible bases stay unknown. Cohort efficiency and component coverage use th
 eligible episodes, so incomplete crossing work stays a separate window diagnostic. Confirmed charge
 populations and measured routes or attributed attempts must match in both directions before monetary
 effectiveness is complete; an extra unmatched charge leaves monetary effectiveness unknown beside
-native resource metrics.
+native resource metrics. Overlapping general and route-detail charges that reference the same
+expenses count once; when references and totals cannot prove duplication or independence, monetary
+effectiveness stays unknown and no combined total is fabricated.
 
 Initial policy is one tested constant: 1 current observation, 3 independent direct observations
 within seven days, 10 per side for comparative claims, 20 per side for statistical claims, 80%
@@ -498,7 +500,9 @@ investigation budget, one isolated experiment, up to three repetitions, and a fi
 combined experiment budget. Ranking uses current exposure and conservative daily saving within
 comparable populations, counts actual current-window eligible firings (not matched sample size) for
 confirmed current exposure, and sums comparative per-episode cost differences over those current
-executions while keeping the median difference as the comparative metric. It prefers controlled,
+executions while keeping the median difference as the comparative metric. Comparability uses the
+actual measured population and basis rather than signal id, so different signals over one measured
+population and resource basis rank together while truly different populations remain incompatible. It prefers controlled,
 comparable, historical, then demonstrably attainable
 budget baselines, and requires preserved verified and overall completion, failures/cuts, active
 time p50/p90, verification, owner autonomy, and process effort. Scorecards establish association
@@ -522,7 +526,11 @@ exact missing relationship or measurement, a specific blocked decision, checked 
 sources, bounded acceptance criteria, and explicitly unknown recoverable savings; missing
 tariffs or telemetry alone create no issue. Existing issues, pull requests, active changes,
 private records, and performance findings with a different fingerprint are reconciled before
-selection. The commercial disclosure check runs before the publisher sanitizer and rejects
+selection. Reconcile with the latest confirmed follow-up verdict for the identity before merged,
+archived, or implemented flags: improved suppresses action, pending keeps the existing issue
+unchanged, and missed-target or regressed findings stay eligible even after a merged implementing
+pull request. Measurement requests apply reconciliation eligibility after original ranking, preserve
+the next eligible request's actual rank, and return quiet when none is eligible. The commercial disclosure check runs before the publisher sanitizer and rejects
 private identifiers, machine paths, session material, secrets, hidden markers, tariffs, billing
 records, and reconstructible combinations; public bodies use disclosure-safe resource or relative
 values and never include a tariff table.

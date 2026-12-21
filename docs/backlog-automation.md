@@ -248,7 +248,10 @@ attempts-qualified charges must cover every measured population in one compatibl
 populations and measured groups must match in both directions, so an extra unmatched charge
 invalidates whole-cohort monetary effectiveness even when other charges cover every measured route.
 Native resource metrics stay separate; route-partial or unmatched charge populations leave monetary
-effectiveness unknown, as do incompatible confirmed charges.
+effectiveness unknown, as do incompatible confirmed charges. When an unqualified confirmed charge and
+route-qualified detail charges reference the same expenses, count the overlap once; when references
+and totals cannot prove whether charges duplicate or are independent, leave monetary effectiveness
+unknown and fabricate no combined total.
 
 Ranking uses current daily exposure, attainable baselines in controlled, comparable, historical,
 then demonstrably attainable budget precedence, and conservative daily saving inside comparable
@@ -260,7 +263,9 @@ stay with the requested window. Historical-only candidates and measurement gaps 
 current exposure, stay private, and cannot enter daily ranking or selection. Comparative daily saving
 sums per-episode differences over confirmed current-window affected executions, keeping the median
 difference as the comparative metric and leaving daily saving unknown without confirmed current
-exposure. Measurement gaps rank by confirmed current exposure. Initial policy remains 3 independent direct observations, 10 per side for
+exposure. Comparability uses the actual measured population and basis rather than the signal id, so
+different signals over one measured episode population and resource basis rank together while truly
+different populations remain incompatible. Measurement gaps rank by confirmed current exposure. Initial policy remains 3 independent direct observations, 10 per side for
 comparative claims, 20 per side for statistical claims, 80% coverage, 25% maximum relative
 uncertainty, seven- to thirty-day horizons, 30 minutes, one experiment, three repetitions, and
 five minutes. Material guardrails cover verified and overall completion, failures/cuts, p50/p90
@@ -282,7 +287,11 @@ measurement evidence, mechanism or gap, direction or smallest measurement, accep
 guardrails, related work). Recurrence comments preserve the order with previous/current/delta
 metrics. Reconcile existing issues, pull requests, active changes, private records, and
 performance findings with different job fingerprints before selecting the next eligible candidate
-and preserve its actual rank. At most one public finding is allowed per fixed UTC window,
+and preserve its actual rank. Apply reconciliation eligibility to measurement requests as well after
+original ranking, returning quiet when none is eligible. Reconcile with the latest confirmed follow-up
+verdict for the identity before merged, archived, or implemented flags: improved suppresses public
+action, pending keeps the existing issue unchanged, and missed-target or regressed findings stay
+eligible for canonical comment, reopen, or creation even after a merged implementing pull request. At most one public finding is allowed per fixed UTC window,
 independently of a configured cap above one; a create, canonical comment, or reopen with its
 occurrence comment consumes that allowance. State lives privately under
 `.dsh/backlog/tokenomics/<YYYYMMDDTHHMMSSZ>.json` and

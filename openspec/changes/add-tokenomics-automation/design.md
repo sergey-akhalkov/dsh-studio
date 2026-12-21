@@ -231,7 +231,10 @@ the measured cohort makes billing coverage incomplete even when other charges co
 route, so its amount cannot enter whole-cohort monetary effectiveness. It does not fall back to an
 estimate or resource basis while supported billed entries exist; incompatible currencies, incomplete
 billing coverage, or mixed populations leave the monetary effectiveness value unknown and resource
-metrics separately visible.
+metrics separately visible. When an unqualified confirmed charge and route-qualified detail charges
+reference the same expenses, count the overlap once; when references and totals cannot prove whether
+charges duplicate or are independent, leave monetary effectiveness unknown and fabricate no combined
+total.
 
 Every candidate and comparison records its mode, unit, coverage, applicable population, and
 limitations. Preserve separate rankings where currencies, billing arrangements, or resource units
@@ -569,8 +572,10 @@ A verified optimization requires a positive supported lower saving bound, applic
 thresholds, satisfied material guardrails, and a reproducible verification method.
 
 Within each comparable population, order eligible candidates by conservative daily saving, evidence
-quality, persistence, and stable identity. An unavailable value never counts as a measured zero.
-The ranking must remain deterministic under input permutation.
+quality, persistence, and stable identity. Comparability uses the actual measured population and basis,
+not the signal identifier, so different signals over one measured episode population and resource basis
+rank together while truly different measured populations remain incompatible. An unavailable value never
+counts as a measured zero. The ranking must remain deterministic under input permutation.
 
 Keep the initial calibration in one tested policy location and evaluate it against representative
 workloads. A single sample threshold would suppress rare directly measurable expenses, while ranking
@@ -739,8 +744,10 @@ private publication records, and related performance findings. Discover current 
 | Verified improvement | Record the comparison privately and stop routine recurrence comments |
 | Proven recurrence after closure | Reopen the canonical issue with fresh evidence |
 
-Preserve covered candidates in the impact ranking. If the leader has no eligible public action,
-select the highest-ranked candidate that does and explain its actual rank.
+Preserve covered candidates in the impact ranking. Apply reconciliation eligibility to optimization
+and measurement-request selection alike after computing original ranks: if the leader has no eligible
+public action, select the highest-ranked eligible candidate, preserve its actual rank, explain the
+selection, and return quiet when no request remains eligible.
 
 The job-specific fingerprint prevents duplicate tokenomics publications. Cross-job duplication
 requires comparison of the mechanism, affected work, and acceptance criteria because performance
@@ -854,9 +861,12 @@ regression may enter the normal ranking and publication process. An inactive win
 pending.
 
 Persist the verdict in the private window record and pass stored verdicts into existing-work
-reconciliation. An improved finding reconciles to no public action (no comment, reopen, or create)
-so the next eligible candidate is selected; missed-target and regressed findings keep their normal
-recurrence or ranking eligibility. Never rewrite the frozen selection or close an issue.
+reconciliation. Reconcile with the latest confirmed follow-up verdict for the finding identity before
+any merged, archived, or implemented flag: an improved finding reconciles to no public action (no
+comment, reopen, or create) so the next eligible candidate is selected, a pending verdict leaves the
+existing issue unchanged, and missed-target and regressed findings keep their normal recurrence or
+ranking eligibility even when an implementing pull request was merged. Never rewrite the frozen
+selection or close an issue.
 
 Never infer success from a merged pull request, an archived change, reduced aggregate token volume,
 or the absence of subsequent observations. Never close an issue or grant approval automatically.

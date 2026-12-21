@@ -379,6 +379,18 @@ owns shared Host registration, package delivery, and generated output.
   current-window affected executions with `DailySaving`; the median difference stays the comparative
   metric, and daily saving is unknown without confirmed current exposure.
 
+- R5 repairs keep all six supported job kinds aligned in the registry delta and load `release`,
+  `dependency-update`, and `tokenomics` together while rejecting truly unknown kinds.
+- Overlapping general and route-detail confirmed charges that reference the same expenses count once,
+  while unprovable independence leaves monetary effectiveness unknown without a fabricated total.
+- Existing-work reconciliation uses the latest confirmed follow-up verdict for the identity before
+  merged, archived, or implemented flags: improved suppresses action, pending keeps the issue
+  unchanged, and missed-target or regressed stays eligible for canonical reopen, comment, or create.
+- Measurement-request selection applies reconciliation eligibility after original ranking, selects the
+  next eligible request with its actual rank, and returns quiet when none is eligible.
+- Comparative candidates from different signals share a population key only when their measured
+  population and basis match, keeping signal identity separate from population compatibility.
+
 ## Workflow follow-up
 
 - Keep every checked task covered by its current committed task-review PASS and obtain the required

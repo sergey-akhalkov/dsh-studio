@@ -170,6 +170,20 @@ incompatible currencies, billing arrangements, or resource units into one rankin
 - **THEN** its cost per verified result uses the full comparable confirmed charges and the cohort's
   verified-result denominator, while native resource quantities remain separately reported
 
+#### Scenario: A general invoice and its route detail cover the same expenses
+
+- **WHEN** an unqualified confirmed charge and its route-qualified detail charges reference the same
+  expenses for a fully covered cohort and reconcile to one compatible total
+- **THEN** the overlapping detail is counted once, billing coverage remains complete, and cost per
+  verified result uses the comparable total once
+
+#### Scenario: Charge independence cannot be established
+
+- **WHEN** confirmed charges overlap or a general charge coexists with detail without references
+  and amounts proving whether the detail duplicates or adds to the general charge
+- **THEN** monetary cost per verified result remains unknown and no combined total is fabricated,
+  while native resource metrics remain separately reported
+
 #### Scenario: Confirmed charges are incompatible
 
 - **WHEN** supported confirmed charges for a cohort use incompatible currencies or cannot establish
@@ -673,6 +687,13 @@ measurement unit.
   executions, the per-episode median difference remains the comparative metric, ranking orders by
   conservative daily saving, and daily saving stays unknown when current exposure is unconfirmed
 
+#### Scenario: Different signals share one measured population
+
+- **WHEN** two comparative candidates come from different signals but the same measured episode
+  population and measurement basis, with different confirmed current-window firing counts
+- **THEN** they rank together by conservative daily saving and the higher-saving candidate leads
+  without withholding a global winner, while truly different measured populations remain incompatible
+
 ### Requirement: Evidence qualification and deterministic ranking
 
 The investigation SHALL distinguish private `signal`, rankable `measured`, and publishable `verified`
@@ -903,6 +924,13 @@ and performance findings before selecting a public action.
 - **THEN** the investigation selects the highest-ranked eligible candidate, preserves its actual rank,
   and explains the selection
 
+#### Scenario: A covered measurement request is not republished
+
+- **WHEN** the highest-ranked measurement request is fully covered by existing work and a lower-ranked
+  request remains eligible
+- **THEN** selection skips the covered request, chooses the highest-ranked eligible request with its
+  actual rank, and returns quiet when no request is eligible
+
 ### Requirement: Durable one-finding window decision
 
 The Host SHALL claim each occurrence before ranking and atomically freeze the selected intent before
@@ -1069,3 +1097,16 @@ archive, lower token volume, or missing observations, and MUST NOT close issues 
 - **WHEN** the affected scenario has not occurred or its workload, route, tariff, or observation
   horizon prevents a supported comparison
 - **THEN** verification remains pending and the existing issue stays unchanged
+
+#### Scenario: A later regression supersedes an earlier improvement
+
+- **WHEN** stored follow-up verdicts for the same identity record an improvement followed by a
+  confirmed regression, and the canonical issue is closed with a merged implementing pull request
+- **THEN** reconciliation uses the latest regressed verdict, reopens the canonical issue with its
+  occurrence comment, and does not treat the merged pull request as suppressing recurrence
+
+#### Scenario: A pending follow-up verdict keeps the issue unchanged
+
+- **WHEN** reconciliation sees implemented work and the latest stored follow-up verdict is pending
+  because comparable observations are insufficient
+- **THEN** verification stays pending and the existing issue receives no comment, reopen, or create

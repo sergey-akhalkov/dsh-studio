@@ -1037,7 +1037,9 @@ export function selectFinding(input: {
       reason: 'highest-ranked verified optimization with satisfied guardrails',
     }
   }
-  const ranked = rankMeasurementGaps(input.gaps ?? [])
+  const rankedAll = rankMeasurementGaps(input.gaps ?? [])
+  const ranked =
+    eligible === undefined ? rankedAll : rankedAll.filter((gap) => eligible.has(gap.id))
   if (ranked.length > 0) {
     const units = [...new Set(ranked.map((gap) => gap.comparableUnit))]
     if (units.length === 1) {

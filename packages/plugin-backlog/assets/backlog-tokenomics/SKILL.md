@@ -85,6 +85,9 @@ private record lives in the automation checkout's git-ignored `.dsh/backlog/toke
   A confirmed charge takes precedence over an estimate for the same consumption and is never
   counted twice. Resource values stay beside supported monetary values. Never combine incompatible
   currencies, billing arrangements, or quota units into one ranking or fabricated monetary total.
+  When an unqualified confirmed charge and route-qualified detail charges reference the same expenses,
+  count the overlap once; when references and totals cannot prove whether charges duplicate or are
+  independent, leave monetary effectiveness unknown and fabricate no combined total.
 - Price all four recorded components independently:
   `EstimatedCost = (I * Pi + R * Pr + W * Pw + O * Po) / 1000000`, where `I` is uncached input,
   `R` cache reads, `W` cache writes, and `O` output. Never use `totalTokens` for pricing; a missing
@@ -163,7 +166,10 @@ private record lives in the automation checkout's git-ignored `.dsh/backlog/toke
   exposure is collected only from the current `[T-24h, T)` window for every selector and counts
   actual eligible current-window firings rather than the matched sample size; a single current firing
   can confirm exposure without a current control pair, while comparative matched counts and
-  sufficiency stay with the requested window. Historical-only candidates and measurement gaps with
+  sufficiency stay with the requested window. Determine comparability by actual measured population
+  and basis, keeping each signal id separate, so different signals over one measured episode
+  population and resource basis rank together while truly different populations stay incompatible.
+  Historical-only candidates and measurement gaps with
   zero current exposure stay private and unranked, and gaps rank by confirmed current exposure.
   Preserve the sign and unit of `DailySaving = Sum(ObservedCost - AttainableBaselineCost)`; an
   increase is negative saving. Sum comparative per-episode differences over confirmed current-window
@@ -217,8 +223,10 @@ private record lives in the automation checkout's git-ignored `.dsh/backlog/toke
   insufficient follow-up evidence (stay pending, leave the issue unchanged). A merged or archived
   change, lower token volume, or absent observations never proves success. Record each private
   verdict in the window completion's `followUps` and pass stored verdicts into existing-work
-  reconciliation; an improved finding has no public action, while missed-target and regressed
-  findings stay eligible. Never close an issue or grant approval automatically.
+  reconciliation. Use the latest confirmed verdict for the finding identity before merged, archived,
+  or implemented flags: an improved finding has no public action, a pending verdict leaves the
+  existing issue unchanged, and missed-target and regressed findings stay eligible even after a
+  merged implementing pull request. Never close an issue or grant approval automatically.
 
 ## Investigation budget and research isolation
 
@@ -277,9 +285,10 @@ covered app-authored open canonical issue receives one occurrence comment; a clo
 may be reopened with its occurrence comment; full coverage without an eligible issue, a foreign
 equivalent issue, or an uncertain association suppresses automatic duplication; a partly covered
 candidate admits only an independently supported uncovered remainder; implemented work keeps
-verification pending. If the rank leader has no eligible public action, select the next eligible
-candidate and preserve both its actual rank and the explanation. Never remove covered candidates
-from the ranking.
+verification pending. Apply reconciliation eligibility to optimization and measurement-request
+selection after original ranking: if the rank leader has no eligible public action, select the next
+eligible candidate or request, preserve both its actual rank and the explanation, and return quiet
+when none remains eligible. Never remove covered candidates from the ranking.
 
 ## Confidentiality and private report
 
