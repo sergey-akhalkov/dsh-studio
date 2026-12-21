@@ -15,7 +15,8 @@ respecting the same concurrency limit at every instant. The named session histor
 - Size the active set of authorized changes to the capacity available to finish it.
 - Keep the membership of that set stable across checkpoints, handoffs, reviews and integration.
 - Direct all useful capacity productively toward the selected set and release independent results
-  promptly when authorized; use spare capacity elsewhere until the set needs it again.
+  promptly when authorized; return spare capacity to the set at the first safe handoff when it can
+  use that capacity again, never while busy with an active review.
 - Preserve every existing review, verification, integration and publication obligation.
 
 **Non-Goals**
@@ -32,17 +33,22 @@ respecting the same concurrency limit at every instant. The named session histor
 Prepend the compressed laser-focus and spare-capacity clause to the first
 `## Delegate only to parallelize` bullet:
 
-> Laser focus: pick what capacity allows, finish same set, release if authorized; use all spare capacity on other ready authorized work until set needs it.
+> Laser focus: pick the minimal set using available capacity, finish same set, release if authorized; use all spare capacity on other ready authorized work; return it at the first safe handoff, not while it is busy with an active review.
 
 Keep `One agent default.` and the rest of the bullet unchanged. The clause lives in the existing
 always-on section, not a new one. After the edit the longest rendered policy section stays within
 the enforced 6,300-byte and 1,575-estimated-token ceilings.
 
 A concurrency limit alone cannot prevent fragmented execution. Select the smallest set of
-authorized changes that can use available capacity productively. Keep its membership stable across
-checkpoints, handoffs, review rounds and integration. Reassess how the selected work is executed:
-change assignments, parallelize newly independent lanes and remove bottlenecks without repeatedly
-replacing the changes being advanced.
+authorized changes that uses available capacity productively: a single change whose ready
+independent tasks already saturate capacity is that set, even when other executors exist. Keep its
+membership stable across checkpoints, handoffs, review rounds and integration. Reassess how the
+selected work is executed: change assignments, parallelize newly independent lanes and remove
+bottlenecks without repeatedly replacing the changes being advanced.
+
+The always-on contract carries both constraints directly so an ordinary session enforces them
+without loading the rationale skill: minimal selection that uses available capacity, and return of
+temporarily assigned capacity at the first safe handoff.
 
 ### 2. Release completed results promptly
 
@@ -69,7 +75,9 @@ that can use the resource. Keep the selected set unchanged.
 
 Reassess resource allocation before waits and at existing execution milestones: checkpoints,
 handoffs, long-running checks, completions and dependency changes. Return temporarily assigned
-capacity when the selected set can use it again, at the earliest safe handoff.
+capacity when the selected set can use it again, at the earliest safe handoff. A resource busy with
+an active review or another running operation is not at a safe handoff: do not interrupt it; return
+the resource after that operation finishes.
 
 Preserve completed work, active review lifecycles, resource reservations and verification evidence.
 Avoid starting additional temporary work that would delay a known upcoming obligation. Prefer

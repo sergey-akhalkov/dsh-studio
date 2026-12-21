@@ -126,11 +126,13 @@ describe('always-on contract budget', () => {
       contract.split('## Delegate only to parallelize')[1]?.split('## ')[0] ?? ''
     ).replace(/\s+/g, ' ')
     expect(delegation).toContain(
-      'Laser focus: pick what capacity allows, finish same set, release if authorized',
+      'Laser focus: pick the minimal set using available capacity, finish same set, release if authorized',
     )
     expect(delegation).toContain(
-      'use all spare capacity on other ready authorized work until set needs it',
+      'use all spare capacity on other ready authorized work; return it at the first safe handoff, not while it is busy with an active review',
     )
+    expect(delegation).not.toContain('pick what capacity allows')
+    expect(delegation).not.toContain('until set needs it')
     expect(delegation).toContain('One agent default.')
   })
 

@@ -360,7 +360,8 @@ Keep diagnostic material private: never include credentials, tokens, raw session
 The always-on contract is byte-capped, so the operating detail lives here. Choose the smallest
 stable set of authorized changes that can use available execution, review and integration
 capacity productively. Keep that set through delivery and parallelize independent work within
-it.
+it. A change whose ready tasks already saturate capacity is the whole set; do not add another
+merely because an executor is free.
 
 Keep all compatible capacity productively engaged. Reassess assignments
 before a wait, when launching a long-running check, when a worker or
@@ -371,7 +372,8 @@ reviewer finishes, when a dependency clears and at every checkpoint.
 3. Assign remaining compatible capacity to ready, authorized work
    outside the set, preferring existing unfinished assignments.
 4. Return capacity to the selected set at the first safe handoff
-   whenever it can advance delivery there.
+   whenever it can advance delivery there; never interrupt an active review
+   or other running operation.
 
 Apply this decision independently to each resource. Temporary work
 does not require the entire selected set to be blocked. It must

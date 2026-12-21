@@ -40,20 +40,23 @@ policy renderings (operational, reversible, disabled) measures 6,300 bytes, or 1
 tokens, so the contract sits inside that ceiling. Raise the budget only as a deliberate decision,
 because it is paid on every step of every session.
 
-The three skills cost only their catalog descriptions. `working-principles` is 15,483 bytes,
+The three skills cost only their catalog descriptions. `working-principles` is 15,754 bytes,
 `verify-change` is 5,079 bytes, and `instruction-budget` is 2,241 bytes, and all load only when
 invoked.
 
 ## Laser focus
 
 Laser focus keeps a stable set of changes in progress until delivery.
-Available capacity determines how many changes can advance productively.
+Select the smallest set of authorized changes that uses available
+capacity productively.
 
-For example, when ten changes are ready and capacity supports four,
-choose four and keep working on those same four across checkpoints,
-implementation, reviews and integration. The other six remain outside
-the selected set and can receive temporary assignments when the selected
-four cannot use all available capacity.
+For example, when ten changes are ready and capacity productively
+supports four changes in parallel, choose four and keep working on those
+same four across checkpoints, implementation, reviews and integration.
+The other six remain outside the selected set and can receive temporary
+assignments when the selected four cannot use all available capacity. A
+single change whose ready independent tasks already saturate capacity is
+the selected set on its own.
 
 Parallelize independent work within the selected set. As individual
 changes reach delivery, redirect available capacity toward completing
@@ -87,7 +90,8 @@ expand temporary work as far as necessary to use available capacity.
 
 A temporary assignment leaves the selected set unchanged. Return the
 resource at the first safe handoff when the selected work can use it
-again. Preserve unfinished work, review evidence and existing obligations.
+again, never while it is busy with an active review. Preserve unfinished
+work, review evidence and existing obligations.
 
 A running check occupies the resources it actually needs. Other compatible
 work should continue. Reserved capacity, conflicting operations and

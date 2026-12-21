@@ -4,17 +4,23 @@
 
 ### Requirement: Laser focus
 
-The existing always-on working contract SHALL direct the agent to select work according to
-available capacity, keep the smallest selected set of authorized changes stable through delivery,
+The existing always-on working contract SHALL direct the agent to select the smallest set of
+authorized changes that uses available capacity, keep that selected set stable through delivery,
 and release verified results when authorized. It MUST NOT impose a fixed single-change limit,
 rotate unfinished changes merely to occupy capacity, or relax owner priorities, review
 obligations, gates, publication authorization, or the prompt budget.
 
 #### Scenario: Capacity supports several changes
 
-- **WHEN** ten authorized changes are ready and available capacity supports four
+- **WHEN** ten authorized changes are ready and available capacity productively supports four changes in parallel
 - **THEN** the guidance favors selecting four changes and keeping those same four in focus through delivery
 - **AND** the remaining changes stay outside the selected set and may receive temporary assignments when spare capacity cannot help the selected set
+
+#### Scenario: One change saturates capacity
+
+- **WHEN** two authorized changes are ready, the first already has enough independent ready tasks to use all available capacity, and no other capacity is free
+- **THEN** the guidance favors selecting only the first change
+- **AND** does not add the second change merely to match the number of available executors
 
 #### Scenario: Checkpoint reassessment
 
@@ -77,7 +83,7 @@ cancellation.
 #### Scenario: Selected work becomes runnable again
 
 - **WHEN** temporary work occupies a resource that can now advance the selected set
-- **THEN** the guidance directs its return at the first safe handoff
+- **THEN** the guidance directs its return at the first safe handoff, not while it is busy with an active review
 - **AND** preserves temporary progress and outstanding obligations
 
 #### Scenario: Additional capacity becomes available repeatedly
@@ -99,7 +105,8 @@ cancellation.
 #### Scenario: An active review holds capacity
 
 - **WHEN** the selected set could use capacity occupied by a valid review
-- **THEN** the guidance preserves the review and reconsiders capacity when it becomes safely available
+- **THEN** the guidance preserves the review and does not interrupt it
+- **AND** directs return of that capacity at the first safe handoff after the review finishes
 
 ### Requirement: Avoidable idle time
 
