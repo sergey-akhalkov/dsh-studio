@@ -4523,6 +4523,15 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
                   branchHead: rawConflict['branchHead'],
                 }
               }
+              if (
+                conflict !== undefined &&
+                live.entry.integrationStatus?.state === 'ready' &&
+                records?.conflictEscalation === undefined &&
+                records?.escalatedAt !== undefined
+              ) {
+                // A conflict registered from a confirmed ready state cannot own an earlier generic notice timestamp.
+                await writeMonitorRecord(root, number, { ...records, escalatedAt: undefined })
+              }
               return {
                 ok: false,
                 ...(conflict === undefined ? {} : { conflict: true, obligation: conflict }),
