@@ -132,6 +132,7 @@ export interface HandlerSpan {
     readonly handler: string;
     readonly ownWorkMs: number;
     readonly excludedNextMs: number;
+    readonly excludedGuardMs: number;
     readonly budgetMs: number;
     readonly exceeded: boolean;
     readonly at: number;

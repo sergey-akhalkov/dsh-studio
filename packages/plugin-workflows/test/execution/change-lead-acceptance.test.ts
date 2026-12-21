@@ -447,25 +447,25 @@ function fakeHost(workspace: string) {
       return () => {}
     },
   }
-  const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
+  const dispatch = async (name: string, args: unknown[]): Promise<unknown> => {
     const list = [...(listeners.get(name) ?? [])].reverse()
-    const dispatch = async (): Promise<unknown> => {
-      if (name === 'tools/pre-execute' || name === 'tools/execute') {
-        const [payload, finalNext] = args
-        let next: () => unknown = () => (finalNext as () => unknown)()
-        for (const listener of list) {
-          const following = next
-          next = () => listener(payload, following)
-        }
-        return await next()
+    if (name === 'tools/pre-execute' || name === 'tools/execute') {
+      const [payload, finalNext] = args
+      let next: () => unknown = () => (finalNext as () => unknown)()
+      for (const listener of list) {
+        const following = next
+        next = () => listener(payload, following)
       }
-      let result: unknown
-      for (const listener of list) result = await listener(...args)
-      return result
+      return await next()
     }
+    let result: unknown
+    for (const listener of list) result = await listener(...args)
+    return result
+  }
+  const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
     let outcome: unknown
     for (let attempt = 0; attempt < 1000; attempt += 1) {
-      outcome = await dispatch()
+      outcome = await dispatch(name, args)
       const reason =
         typeof outcome === 'object' && outcome !== null && 'reason' in outcome
           ? String((outcome as { reason?: unknown }).reason ?? '')
@@ -499,6 +499,7 @@ function fakeHost(workspace: string) {
     commandDefinitions,
     toolCalls,
     emit,
+    emitOnce: (name: string, ...args: unknown[]) => dispatch(name, args),
     shellNext,
     dispose: () => {
       for (const disposer of disposers.splice(0).reverse()) {
@@ -733,7 +734,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       name: 'write',
       arguments: { path: 'src/alpha.ts', content: 'export const alpha = 1\n' },
     }
-    const overflow = await host.emit('tools/execute', writeExec, host.shellNext)
+    const overflow = await host.emitOnce('tools/execute', writeExec, host.shellNext)
     expect(overflow).toMatchObject({ isError: true })
     expect(JSON.stringify(overflow)).toContain('repository writing limit 1 is saturated')
     expect(await execution.getChangeLead(root, 'alpha')).toMatchObject({
@@ -743,7 +744,8 @@ describe('Host integration queue and Change Lead write admission', () => {
       await execution.releaseChangeLeadWrite(root, { change: 'beta', leadSessionId: 'lead-beta' }),
     ).toEqual({ ok: true, released: true })
     let writingDuringCall: unknown
-    const admitted = await host.emit('tools/execute', writeExec, async () => {
+    const retryExec = { ...writeExec, callId: 'call-alpha-2' }
+    const admitted = await host.emitOnce('tools/execute', retryExec, async () => {
       writingDuringCall = await execution.getChangeLead(root, 'alpha')
       return {
         isError: false,
@@ -752,8 +754,64 @@ describe('Host integration queue and Change Lead write admission', () => {
       }
     })
     expect(admitted).toMatchObject({ isError: false, value: { text: 'written' } })
-    expect(writingDuringCall).toMatchObject({ writing: true, writingCallId: 'call-alpha-1' })
+    expect(writingDuringCall).toMatchObject({ writing: true, writingCallId: 'call-alpha-2' })
     expect(await execution.getChangeLead(root, 'alpha')).toMatchObject({ writing: false })
+    let patchWriting: unknown
+    const patchExec = {
+      ...retryExec,
+      callId: 'call-alpha-patch',
+      name: 'apply_patch',
+      arguments: {
+        input: [
+          '*** Begin Patch',
+          '*** Update File: src/alpha.ts',
+          '@@',
+          '-export const alpha = 1',
+          '+export const alpha = 2',
+          '*** End Patch',
+        ].join('\n'),
+      },
+    }
+    const patched = await host.emitOnce('tools/execute', patchExec, async () => {
+      patchWriting = await execution.getChangeLead(root, 'alpha')
+      return {
+        isError: false,
+        value: { text: 'patched' },
+        content: [{ type: 'text', text: 'patched' }],
+      }
+    })
+    expect(patched).toMatchObject({ isError: false, value: { text: 'patched' } })
+    expect(patchWriting).toMatchObject({ writing: true, writingCallId: 'call-alpha-patch' })
+    expect(await execution.getChangeLead(root, 'alpha')).toMatchObject({ writing: false })
+    let unsafeNext = 0
+    const unsafePatch = await host.emitOnce(
+      'tools/execute',
+      {
+        ...patchExec,
+        callId: 'call-alpha-patch-unsafe',
+        arguments: {
+          input: [
+            '*** Begin Patch',
+            '*** Update File: src/alpha.ts',
+            '@@',
+            '-export const alpha = 1',
+            '+export const alpha = 2',
+            '*** Update File: ../outside.ts',
+            '@@',
+            '-old',
+            '+new',
+            '*** End Patch',
+          ].join('\n'),
+        },
+      },
+      async () => {
+        unsafeNext += 1
+        return host.shellNext()
+      },
+    )
+    expect(unsafePatch).toMatchObject({ isError: true })
+    expect(JSON.stringify(unsafePatch)).toContain('escapes its canonical workspace')
+    expect(unsafeNext).toBe(0)
     const escaped = await host.emit(
       'tools/execute',
       {

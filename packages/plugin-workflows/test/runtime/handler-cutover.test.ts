@@ -41,15 +41,6 @@ async function tempWorkspace(): Promise<string> {
   return directory
 }
 
-async function waitFor(check: () => boolean | Promise<boolean>, ms = 10_000): Promise<void> {
-  const deadline = Date.now() + ms
-  while (Date.now() < deadline) {
-    if (await check()) return
-    await new Promise((done) => setTimeout(done, 10))
-  }
-  throw new Error('condition did not settle in time')
-}
-
 function fakeHost(workspace: string) {
   const listeners = new Map<string, Listener[]>()
   const disposers: Array<() => void> = []
@@ -272,7 +263,7 @@ describe('handler zero-latency cutover', () => {
     }
   })
 
-  it('moves the send_message cold-resume guard to a prepared background decision', async () => {
+  it('consumes a promptly prepared send_message lane guard in the original invocation', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     apply(host.ctx as never)
@@ -291,14 +282,45 @@ describe('handler zero-latency cutover', () => {
         arguments: { agent: 'someone', message: 'hello' },
       }
       const first = await preExecute?.(exec, next)
-      expect(first).toMatchObject({ kind: 'deny' })
-      expect((first as { reason?: string }).reason).toContain('workflows state is being prepared')
-      expect(nextCalls).toBe(0)
-      await waitFor(async () => {
-        const retry = await preExecute?.(exec, next)
-        return (retry as { kind?: string } | undefined)?.kind === 'continue'
-      })
+      expect(first).toEqual({ kind: 'continue' })
       expect(nextCalls).toBe(1)
+      const second = await preExecute?.(
+        { ...exec, callId: 'call-message-2', arguments: { agent: 'someone', message: 'again' } },
+        next,
+      )
+      expect(second).toEqual({ kind: 'continue' })
+      expect(nextCalls).toBe(2)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('does not dispatch a stopped send_message while its lane guard is preparing', async () => {
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    try {
+      const preExecute = host.listeners.get('tools/pre-execute')?.at(-1)
+      expect(preExecute).toBeDefined()
+      const controller = new AbortController()
+      let nextCalls = 0
+      const pending = preExecute?.(
+        {
+          agent: host.agent,
+          callId: 'call-message-stop',
+          name: 'send_message',
+          arguments: { agent: 'someone', message: 'hello' },
+          signal: controller.signal,
+        },
+        async () => {
+          nextCalls += 1
+          return { kind: 'continue' }
+        },
+      ) as Promise<unknown>
+      controller.abort()
+      const result = await pending
+      expect(result).toMatchObject({ kind: 'deny' })
+      expect(nextCalls).toBe(0)
     } finally {
       host.dispose()
     }

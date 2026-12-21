@@ -4,6 +4,7 @@ import {
   attributedChangeNames,
   attributedSpecWrite,
   normalizedWorkspacePath,
+  shellWritePaths,
 } from '../src/host/write-attribution.ts'
 
 // Compose drive-path fixtures at runtime so the repository machine-path scan never finds them.
@@ -180,6 +181,66 @@ describe('shell write attribution', () => {
         1,
       ),
     ).toBeUndefined()
+  })
+})
+
+describe('shellWritePaths', () => {
+  it('does not treat a read-only command in a sibling worktree as an escaping write', () => {
+    expect(
+      shellWritePaths(WORKSPACE, {
+        name: 'pwsh',
+        arguments: {
+          command: 'pwsh -NoProfile -File tests/ui/tool-cs-apply.tests.ps1',
+          workdir: `${DRIVE}/wt-sibling`,
+        },
+      }),
+    ).toEqual({ paths: [], escaped: false })
+    expect(
+      shellWritePaths(WORKSPACE, {
+        name: 'pwsh',
+        arguments: {
+          command: 'rtk git diff --check; git status --short',
+          workdir: `${DRIVE}/wt-sibling`,
+        },
+      }),
+    ).toEqual({ paths: [], escaped: false })
+  })
+
+  it('keeps destination validation for recognized writes in external or compound commands', () => {
+    expect(
+      shellWritePaths(WORKSPACE, {
+        name: 'pwsh',
+        arguments: {
+          command: 'Set-Content -Path out.txt -Value x',
+          workdir: `${DRIVE}/wt-sibling`,
+        },
+      }),
+    ).toMatchObject({ escaped: true })
+    expect(
+      shellWritePaths(WORKSPACE, {
+        name: 'pwsh',
+        arguments: {
+          command: 'openspec new change auth',
+          workdir: `${DRIVE}/wt-sibling`,
+        },
+      }),
+    ).toMatchObject({ escaped: true })
+    expect(
+      shellWritePaths(WORKSPACE, {
+        name: 'pwsh',
+        arguments: {
+          command: 'git status --short; Set-Content -Path openspec/changes/auth/design.md -Value x',
+        },
+      }),
+    ).toEqual({ paths: ['openspec/changes/auth/design.md'], escaped: false })
+    expect(
+      shellWritePaths(WORKSPACE, {
+        name: 'pwsh',
+        arguments: {
+          command: 'git status --short; Set-Content -Path ../outside.txt -Value x',
+        },
+      }),
+    ).toMatchObject({ escaped: true })
   })
 })
 

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 export const HANDLER_BUDGET_MS = {
     'agent/pre-step': 10,
     'tools/pre-execute': 10,
@@ -26,6 +27,7 @@ export function measuredCallback(recorder, handler, callback) {
 export class HandlerLatencyRecorder {
     entries = [];
     listeners = new Set();
+    guardWaitScope = new AsyncLocalStorage();
     now;
     capacity;
     constructor(options = {}) {
@@ -63,12 +65,14 @@ export class HandlerLatencyRecorder {
         const started = this.now();
         let excluded = 0;
         let recorded = false;
+        const guardScope = { excludedGuardMs: 0 };
         const finish = () => {
             if (recorded)
                 return;
             recorded = true;
             try {
-                this.record(handler, Math.max(0, this.now() - started - excluded), excluded);
+                const guardMs = Math.max(0, guardScope.excludedGuardMs);
+                this.record(handler, Math.max(0, this.now() - started - excluded - guardMs), excluded, guardMs);
             }
             catch {
                 // Instrumentation never changes a handler's result or error.
@@ -94,7 +98,7 @@ export class HandlerLatencyRecorder {
         };
         let result;
         try {
-            result = run(trackedNext);
+            result = this.guardWaitScope.run(guardScope, () => run(trackedNext));
         }
         catch (error) {
             finish();
@@ -106,14 +110,25 @@ export class HandlerLatencyRecorder {
         finish();
         return result;
     }
+    /** Excludes the explicitly marked guard readiness wait from handler own work. */
+    excludeWait(work) {
+        const scope = this.guardWaitScope.getStore();
+        if (scope === undefined)
+            return work();
+        const started = this.now();
+        return work().finally(() => {
+            scope.excludedGuardMs += Math.max(0, this.now() - started);
+        });
+    }
     /** Measures only the synchronous own-work prefix; next()/tool work is deliberately outside. */
-    record(handler, ownWorkMs, excludedNextMs = 0) {
+    record(handler, ownWorkMs, excludedNextMs = 0, excludedGuardMs = 0) {
         const budgetMs = HANDLER_BUDGET_MS[handler];
         const safe = Number.isFinite(ownWorkMs) ? Math.max(0, ownWorkMs) : 0;
         const span = {
             handler,
             ownWorkMs: safe,
             excludedNextMs: Number.isFinite(excludedNextMs) ? Math.max(0, excludedNextMs) : 0,
+            excludedGuardMs: Number.isFinite(excludedGuardMs) ? Math.max(0, excludedGuardMs) : 0,
             budgetMs,
             exceeded: safe > budgetMs,
             at: this.now(),

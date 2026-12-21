@@ -133,15 +133,6 @@ async function waitForContinuation(
   return last
 }
 
-async function waitUntil(check: () => boolean | Promise<boolean>, ms = 10_000): Promise<void> {
-  const deadline = Date.now() + ms
-  while (Date.now() < deadline) {
-    if (await check()) return
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-  throw new Error('condition did not settle in time')
-}
-
 async function removeDirectoryLink(path: string): Promise<void> {
   try {
     await unlink(path)
@@ -181,6 +172,10 @@ describe('worker-tag lane guard cutover', () => {
     const host = fakeHost(repo)
     applyHost(host.ctx as never, {})
     await warmDefinitions(host)
+    const common = realpathSync(join(repo, '.git'))
+    const lock = join(common, '.dsh', 'lane-roots.lock')
+    await mkdir(lock, { recursive: true })
+    await writeFile(join(lock, 'owner.json'), JSON.stringify({ token: 'held', pid: process.pid }))
     const args = {
       description: 'lane-tag: demo#1. Take the write lane.',
       cwd: '../wt-lane-cutover',
@@ -191,9 +186,14 @@ describe('worker-tag lane guard cutover', () => {
       name: 'subagent',
       arguments: args,
     }
-    const first = await host.emit('tools/pre-execute', firstPayload, async () => ({
-      kind: 'continue',
-    }))
+    let first: unknown
+    try {
+      first = await host.emit('tools/pre-execute', firstPayload, async () => ({
+        kind: 'continue',
+      }))
+    } finally {
+      await rm(lock, { recursive: true, force: true })
+    }
     expect(first).toMatchObject({ kind: 'deny' })
     expect((first as { reason?: string }).reason).toContain('workflows state is being prepared')
     await host.emit('tools/result', firstPayload, {
@@ -225,7 +225,6 @@ describe('worker-tag lane guard cutover', () => {
       await new Promise((resolve) => setTimeout(resolve, 10))
     }
     expect(allowed).toEqual({ kind: 'continue' })
-    const common = realpathSync(join(repo, '.git'))
     const reservations = JSON.parse(
       await readFile(join(common, '.dsh', 'lane-roots.json'), 'utf8'),
     ) as {
@@ -350,30 +349,26 @@ describe('worker-tag lane guard cutover', () => {
         cwd: '../lane-link',
       },
     }
-    const first = await host.emit('tools/pre-execute', payload, async () => ({
-      kind: 'continue',
-    }))
+    const common = realpathSync(join(repo, '.git'))
+    const lock = join(common, '.dsh', 'lane-roots.lock')
+    await mkdir(lock, { recursive: true })
+    await writeFile(join(lock, 'owner.json'), JSON.stringify({ token: 'held', pid: process.pid }))
+    let first: unknown
+    try {
+      first = await host.emit('tools/pre-execute', payload, async () => ({
+        kind: 'continue',
+      }))
+      // Retarget the junction while the held lane-root lock keeps the first
+      // invocation pending before its canonical revalidation.
+      await removeDirectoryLink(linkPath)
+      await symlink(targetB, linkPath, linkType)
+    } finally {
+      await rm(lock, { recursive: true, force: true })
+    }
     expect(first).toMatchObject({ kind: 'deny' })
     expect((first as { readonly reason?: string }).reason).toContain(
       'workflows state is being prepared',
     )
-    // Wait for background preparation to reserve the canonical sibling root
-    // without consuming the prepared decision.
-    const common = realpathSync(join(repo, '.git'))
-    const reservationFile = join(common, '.dsh', 'lane-roots.json')
-    await waitUntil(async () => {
-      try {
-        const parsed = JSON.parse(await readFile(reservationFile, 'utf8')) as {
-          readonly reservations?: ReadonlyArray<{ readonly callId?: string }>
-        }
-        return parsed.reservations?.some((entry) => entry.callId === 'call-junction') === true
-      } catch {
-        return false
-      }
-    })
-    // Retarget the junction to another worktree while the cwd string stays the same.
-    await removeDirectoryLink(linkPath)
-    await symlink(targetB, linkPath, linkType)
     let last: unknown
     const deadline = Date.now() + 10_000
     while (Date.now() < deadline) {
@@ -381,8 +376,8 @@ describe('worker-tag lane guard cutover', () => {
         kind: 'continue',
       }))
       const result = last as { readonly kind?: string; readonly reason?: string }
-      expect(result.kind, JSON.stringify(result)).not.toBe('continue')
       if (result.reason?.includes('already holds a reservation') === true) break
+      expect(result.kind, JSON.stringify(result)).not.toBe('continue')
       await new Promise((resolve) => setTimeout(resolve, 10))
     }
     const final = last as { readonly kind?: string; readonly reason?: string }

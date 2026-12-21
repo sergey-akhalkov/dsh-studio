@@ -22,6 +22,7 @@ export declare function measuredCallback<A extends readonly unknown[], R>(record
 export declare class HandlerLatencyRecorder {
     private readonly entries;
     private readonly listeners;
+    private readonly guardWaitScope;
     private readonly now;
     private readonly capacity;
     constructor(options?: {
@@ -37,8 +38,10 @@ export declare class HandlerLatencyRecorder {
      */
     measureWithNext<T>(handler: MeasuredHandler, next: () => Promise<T>, run: (next: () => Promise<T>) => Promise<T>): Promise<T>;
     measureWithNext<T>(handler: MeasuredHandler, next: () => MaybePromise<T>, run: (next: () => MaybePromise<T>) => MaybePromise<T>): MaybePromise<T>;
+    /** Excludes the explicitly marked guard readiness wait from handler own work. */
+    excludeWait<T>(work: () => Promise<T>): Promise<T>;
     /** Measures only the synchronous own-work prefix; next()/tool work is deliberately outside. */
-    record(handler: MeasuredHandler, ownWorkMs: number, excludedNextMs?: number): HandlerSpan;
+    record(handler: MeasuredHandler, ownWorkMs: number, excludedNextMs?: number, excludedGuardMs?: number): HandlerSpan;
     spans(): readonly HandlerSpan[];
     exceededCount(): number;
     subscribe(listener: (span: HandlerSpan) => void): () => void;

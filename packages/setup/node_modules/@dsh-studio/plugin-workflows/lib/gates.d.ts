@@ -200,6 +200,8 @@ export interface FileWriteIntent {
     readonly paths: readonly string[];
     /** Two different targets are named; the guard must not guess which is written. */
     readonly conflict: boolean;
+    /** A recognized patch whose targets cannot be determined safely. */
+    readonly invalid?: string;
 }
 /** The file-write intent of one tool execution, when it is a recognized write. */
 export declare function recognizeFileWrite(exec: {

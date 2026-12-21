@@ -822,7 +822,9 @@ export async function runDeferredStep(input: DeferredStepInput): Promise<Deferre
 /* ------------------------------------------------------------------ */
 
 /** The write tools the guard recognizes; a shell write is the stated bypass. */
-const WRITE_TOOLS = new Set(['write', 'edit'])
+const WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch'])
+const MAX_PATCH_TARGETS = 128
+const MAX_PATCH_CHARS = 2_000_000
 
 /** The host-owned directories and store a model write may never target. */
 export const PROTECTED_WRITE_PREFIXES = [
@@ -838,6 +840,34 @@ export interface FileWriteIntent {
   readonly paths: readonly string[]
   /** Two different targets are named; the guard must not guess which is written. */
   readonly conflict: boolean
+  /** A recognized patch whose targets cannot be determined safely. */
+  readonly invalid?: string
+}
+
+function applyPatchPaths(input: unknown): Pick<FileWriteIntent, 'paths' | 'invalid'> {
+  if (typeof input !== 'string') {
+    return { paths: [], invalid: 'the apply_patch input is missing' }
+  }
+  if (input.length > MAX_PATCH_CHARS) {
+    return { paths: [], invalid: 'the apply_patch input is too large to inspect' }
+  }
+  const paths: string[] = []
+  const seen = new Set<string>()
+  for (const line of input.split(/\r?\n/u)) {
+    const match = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/u.exec(line)
+    if (match === null) continue
+    const path = match[1]?.trim() ?? ''
+    if (path === '') return { paths: [], invalid: 'the apply_patch target is empty' }
+    if (seen.has(path)) continue
+    seen.add(path)
+    paths.push(path)
+    if (paths.length > MAX_PATCH_TARGETS) {
+      return { paths: [], invalid: 'the apply_patch input names too many targets' }
+    }
+  }
+  return paths.length === 0
+    ? { paths: [], invalid: 'the apply_patch targets could not be determined' }
+    : { paths }
 }
 
 /** The file-write intent of one tool execution, when it is a recognized write. */
@@ -848,6 +878,10 @@ export function recognizeFileWrite(exec: {
   if (!WRITE_TOOLS.has(exec.name)) return undefined
   if (typeof exec.arguments !== 'object' || exec.arguments === null) return undefined
   const args = exec.arguments as Record<string, unknown>
+  if (exec.name === 'apply_patch') {
+    const intent = applyPatchPaths(args.input)
+    return { tool: exec.name, ...intent, conflict: false }
+  }
   const paths = [args.path, args.file_path].filter(
     (value): value is string => typeof value === 'string' && value.trim() !== '',
   )
@@ -890,8 +924,14 @@ export function workspaceRelativePath(workspace: string, path: string): string |
     // form; one outside is not this guard's store.
     const root = resolve(workspace)
     const relativePath = relative(root, resolve(root, normalized)).replaceAll('\\', '/')
-    if (relativePath === '' || relativePath === '..' || relativePath.startsWith('../')) {
-      return relativePath === '' ? '' : normalized
+    if (
+      relativePath === '' ||
+      relativePath === '..' ||
+      relativePath.startsWith('../') ||
+      isAbsolute(relativePath) ||
+      /^[A-Za-z]:\//u.test(relativePath)
+    ) {
+      return relativePath === '' ? '' : undefined
     }
     return relativePath
   }
@@ -942,6 +982,12 @@ export function authorizationWriteDecision(
   if (input.callId !== undefined && input.ownedCallIds.has(input.callId)) {
     return { kind: 'allow' }
   }
+  if (intent.invalid !== undefined) {
+    return {
+      kind: 'deny',
+      reason: `the write call is refused: ${intent.invalid}; nothing was written`,
+    }
+  }
   if (intent.conflict) {
     return {
       kind: 'deny',
@@ -949,18 +995,22 @@ export function authorizationWriteDecision(
         'the write call names conflicting "path" and "file_path" targets; nothing was written',
     }
   }
-  const relative = workspaceRelativePath(input.workspace, intent.paths[0] ?? '')
-  if (relative === undefined) {
-    return {
-      kind: 'deny',
-      reason: `the write target "${intent.paths[0] ?? ''}" escapes the workspace; nothing was written`,
+  for (const path of intent.paths) {
+    const relative = workspaceRelativePath(input.workspace, path)
+    if (relative === undefined) {
+      return {
+        kind: 'deny',
+        reason: `the write target "${path}" escapes the workspace; nothing was written`,
+      }
+    }
+    if (isProtectedWritePath(relative)) {
+      return {
+        kind: 'deny',
+        reason: `the model cannot write "${relative}"; definitions are installed with /workflows install <path>, and approvals and receipts are written only by the host`,
+      }
     }
   }
-  if (!isProtectedWritePath(relative)) return undefined
-  return {
-    kind: 'deny',
-    reason: `the model cannot write "${relative}"; definitions are installed with /workflows install <path>, and approvals and receipts are written only by the host`,
-  }
+  return undefined
 }
 
 /* ------------------------------------------------------------------ */

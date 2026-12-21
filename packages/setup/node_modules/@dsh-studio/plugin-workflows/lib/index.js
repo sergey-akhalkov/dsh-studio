@@ -2425,45 +2425,6 @@ export function apply(ctx, config = {}, observers) {
     const recordedTurnStopPayloads = new WeakSet();
     const pendingCloseStepEpochs = new Map();
     const closeStepEpochKey = (workspace, sessionId, turn) => `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`;
-    const changeLeadProofs = new Map();
-    const changeLeadProofPreparing = new Set();
-    const prepareChangeLeadProof = (workspace, sessionId, generation, proofKey) => {
-        if (!executionService.enabled || pluginDisposed)
-            return;
-        if (changeLeadProofPreparing.has(proofKey))
-            return;
-        changeLeadProofPreparing.add(proofKey);
-        backgroundTask(workspace, 'change-lead-state', async () => {
-            try {
-                let proof;
-                try {
-                    const state = await executionService.snapshotState(workspace);
-                    const assignment = Object.values(state.changeLeads ?? {}).find((entry) => entry.state === 'active' && entry.leadSessionId === sessionId);
-                    proof =
-                        assignment === undefined
-                            ? { status: 'unassigned', registryGeneration: state.generation }
-                            : { status: 'assigned', assignment, registryGeneration: state.generation };
-                }
-                catch (error) {
-                    proof = {
-                        status: 'unavailable',
-                        reason: error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300),
-                    };
-                }
-                if (pluginDisposed || sessionGeneration(sessionId) !== generation)
-                    return;
-                if (changeLeadProofs.size >= 256) {
-                    const oldest = changeLeadProofs.keys().next().value;
-                    if (oldest !== undefined)
-                        changeLeadProofs.delete(oldest);
-                }
-                changeLeadProofs.set(proofKey, proof);
-            }
-            finally {
-                changeLeadProofPreparing.delete(proofKey);
-            }
-        });
-    };
     /** Load the host key; a failed load is reported and retried on the next call. */
     const ensureAuth = () => {
         if (authPromise !== undefined)
@@ -6157,6 +6118,12 @@ export function apply(ctx, config = {}, observers) {
                 recoveredTurns.delete(sessionId);
                 turnSteps.set(sessionId, payload.step);
                 metricsFor(sessionId, payload.turn);
+                if (storedAuth !== undefined &&
+                    definitionsReady(activeWorkspace) !== undefined &&
+                    recoveriesSettled.has(activeWorkspace) &&
+                    !preparedHostStates.has(hostStateKey(activeWorkspace, sessionId))) {
+                    prepareHostState(activeWorkspace, sessionId);
+                }
                 const origin = session.header.origin === 'subagent' ? 'subagent' : 'root';
                 if (origin === 'root' && executionService.enabled) {
                     try {
@@ -13428,7 +13395,8 @@ export function apply(ctx, config = {}, observers) {
             if (!statusRead &&
                 (storedAuth === undefined ||
                     definitionsReady(workspace) === undefined ||
-                    !recoveriesSettled.has(workspace))) {
+                    !recoveriesSettled.has(workspace) ||
+                    !preparedHostStates.has(hostStateKey(workspace, sessionId)))) {
                 prepareHostState(workspace, sessionId);
             }
             return await next();
@@ -14108,6 +14076,9 @@ export function apply(ctx, config = {}, observers) {
             const writePaths = new Set();
             const intent = recognizeFileWrite({ name: exec.name, arguments: exec.arguments });
             if (intent !== undefined) {
+                if (intent.invalid !== undefined) {
+                    return Promise.resolve(managedMergeFailure(`workflows: the Change Lead write is refused: ${intent.invalid}; nothing was written`));
+                }
                 if (intent.conflict) {
                     return Promise.resolve(managedMergeFailure('workflows: the Change Lead write call names conflicting path targets; nothing was written'));
                 }
@@ -14131,25 +14102,13 @@ export function apply(ctx, config = {}, observers) {
                 return next();
             const generation = sessionGeneration(sessionId);
             const callId = String(exec.callId ?? `${sessionId}:change-lead-write`);
+            const entryTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
             const paths = [...writePaths].sort();
-            const proofKey = [
-                workspaceStoreKey(workspace),
-                sessionId,
-                String(generation),
-                callId,
-                exec.name,
-                paths.join(','),
-                shell.escaped ? 'escaped' : '',
-            ].join('\u0000');
-            const proof = changeLeadProofs.get(proofKey);
-            if (proof === undefined) {
-                prepareChangeLeadProof(workspace, sessionId, generation, proofKey);
-                rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows: the Change Lead write guard is being prepared; retry the call');
-                return Promise.resolve(managedMergeFailure('workflows: the Change Lead write guard is being prepared; retry the call'));
-            }
-            changeLeadProofs.delete(proofKey);
-            if (proof.status === 'unavailable') {
-                return Promise.resolve(managedMergeFailure(`workflows: the Change Lead assignment cannot be verified (${proof.reason}); nothing was written`));
+            const stopped = () => exec.signal?.aborted === true ||
+                sessionGeneration(sessionId) !== generation ||
+                turnCancelled(sessionId, entryTurn);
+            if (stopped()) {
+                return Promise.resolve(managedMergeFailure('workflows: the call was stopped before execution'));
             }
             return runInBackground(workspace, 'change-lead-write', async () => {
                 try {
@@ -14160,8 +14119,8 @@ export function apply(ctx, config = {}, observers) {
                     catch (error) {
                         return managedMergeFailure(`workflows: the Change Lead assignment cannot be verified (${boundedError(error)}); nothing was written`);
                     }
-                    if (sessionGeneration(sessionId) !== generation) {
-                        return managedMergeFailure('workflows: the session changed before the Change Lead write; nothing was written');
+                    if (stopped()) {
+                        return managedMergeFailure('workflows: the call was stopped before the Change Lead write; nothing was written');
                     }
                     const assignment = Object.values(state.changeLeads ?? {}).find((entry) => entry.state === 'active' && entry.leadSessionId === sessionId);
                     if (assignment === undefined)
@@ -14187,6 +14146,9 @@ export function apply(ctx, config = {}, observers) {
                     if (!admitted.ok)
                         return managedMergeFailure(admitted.reason);
                     try {
+                        if (stopped()) {
+                            return managedMergeFailure('workflows: the call was stopped before the Change Lead write; nothing was written');
+                        }
                         return await next();
                     }
                     finally {
@@ -14332,6 +14294,44 @@ export function apply(ctx, config = {}, observers) {
             return deny('lane root guard: the resumed writer needs its worktree root reserved, but the reservation could not be committed; nothing was sent.');
         }
     };
+    const LANE_GUARD_PREPARATION_WAIT_MS = 1_000;
+    const laneGuardWaiters = new Map();
+    const waitForLaneGuard = (key, signal, deadline) => new Promise((resolve) => {
+        let settled = false;
+        let timer;
+        const wake = () => {
+            if (settled)
+                return;
+            settled = true;
+            if (timer !== undefined)
+                clearTimeout(timer);
+            signal?.removeEventListener('abort', wake);
+            const waiters = laneGuardWaiters.get(key);
+            waiters?.delete(wake);
+            if (waiters !== undefined && waiters.size === 0)
+                laneGuardWaiters.delete(key);
+            resolve();
+        };
+        const remaining = deadline - Date.now();
+        if (remaining <= 0 || pluginDisposed || signal?.aborted === true) {
+            resolve();
+            return;
+        }
+        timer = setTimeout(wake, remaining);
+        timer.unref?.();
+        signal?.addEventListener('abort', wake, { once: true });
+        const waiters = laneGuardWaiters.get(key) ?? new Set();
+        waiters.add(wake);
+        laneGuardWaiters.set(key, waiters);
+    });
+    const wakeLaneGuardWaiters = (key) => {
+        const waiters = laneGuardWaiters.get(key);
+        if (waiters === undefined)
+            return;
+        laneGuardWaiters.delete(key);
+        for (const wake of [...waiters])
+            wake();
+    };
     const prepareSendMessageLaneGuard = (exec, agent, workspace, sessionId, requestedGeneration, key) => {
         if (sendMessageLaneGuardPreparing.has(key) || pluginDisposed)
             return;
@@ -14362,6 +14362,7 @@ export function apply(ctx, config = {}, observers) {
             }
             finally {
                 sendMessageLaneGuardPreparing.delete(key);
+                wakeLaneGuardWaiters(key);
             }
         });
     };
@@ -14444,6 +14445,7 @@ export function apply(ctx, config = {}, observers) {
             }
             finally {
                 workerLaneStartTargetPreparing.delete(key);
+                wakeLaneGuardWaiters(key);
             }
         });
     };
@@ -14587,6 +14589,7 @@ export function apply(ctx, config = {}, observers) {
             }
             finally {
                 workerLaneGuardPreparing.delete(key);
+                wakeLaneGuardWaiters(key);
             }
         });
     };
@@ -14630,6 +14633,7 @@ export function apply(ctx, config = {}, observers) {
             }
             finally {
                 workerLaneGuardRevalidating.delete(key);
+                wakeLaneGuardWaiters(key);
             }
         });
     };
@@ -14652,7 +14656,20 @@ export function apply(ctx, config = {}, observers) {
                 const sessionId = String(agent.session.id);
                 const generation = sessionGeneration(sessionId);
                 const key = sendMessageLaneGuardKey(activeWorkspace, sessionId, generation, exec);
-                const prepared = sendMessageLaneGuards.get(key);
+                const deadline = Date.now() + LANE_GUARD_PREPARATION_WAIT_MS;
+                const stopped = () => pluginDisposed ||
+                    exec.signal?.aborted === true ||
+                    sessionGeneration(sessionId) !== generation;
+                if (stopped())
+                    return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
+                let prepared = sendMessageLaneGuards.get(key);
+                while (prepared === undefined && !stopped() && Date.now() < deadline) {
+                    prepareSendMessageLaneGuard(exec, agent, activeWorkspace, sessionId, generation, key);
+                    await handlerLatency.excludeWait(() => waitForLaneGuard(key, exec.signal, deadline));
+                    prepared = sendMessageLaneGuards.get(key);
+                }
+                if (stopped())
+                    return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
                 if (prepared !== undefined) {
                     sendMessageLaneGuards.delete(key);
                     if (prepared.resumeKey !== undefined) {
@@ -14672,7 +14689,6 @@ export function apply(ctx, config = {}, observers) {
                     }
                     return await next();
                 }
-                prepareSendMessageLaneGuard(exec, agent, activeWorkspace, sessionId, generation, key);
                 rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows state is being prepared; retry the call');
                 return {
                     kind: 'deny',
@@ -14704,95 +14720,108 @@ export function apply(ctx, config = {}, observers) {
             const generation = sessionGeneration(session);
             const identity = laneArgsIdentity(exec, sessionTurn, checkpointRoot);
             const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${identity}`;
-            const preparedTarget = workerLaneStartTargets.get(key);
-            if (preparedTarget === undefined || preparedTarget.identity !== identity) {
-                if (preparedTarget !== undefined)
-                    workerLaneStartTargets.delete(key);
-                prepareWorkerLaneTarget(workspace, session, sessionTurn, exec.arguments, checkpointRoot, generation, key, identity, callId, effectiveCwd);
+            const deadline = Date.now() + LANE_GUARD_PREPARATION_WAIT_MS;
+            const stopped = () => pluginDisposed ||
+                exec.signal?.aborted === true ||
+                sessionGeneration(session) !== generation;
+            const pendingRefusal = () => {
                 rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
                 return {
                     kind: 'deny',
                     reason: 'workflows state is being prepared; retry the call',
                 };
-            }
-            if (preparedTarget.denyReason !== undefined) {
-                workerLaneStartTargets.delete(key);
-                return { kind: 'deny', reason: preparedTarget.denyReason };
-            }
-            const target = preparedTarget.target;
-            if (target === undefined) {
-                workerLaneStartTargets.delete(key);
-                return await next();
-            }
-            if (target.mode !== 'write') {
-                workerLaneStartTargets.delete(key);
-                rememberPendingLaneStart(session, callId, target, undefined, undefined, key);
-                return await next();
-            }
-            if (target.cwd === undefined) {
-                workerLaneStartTargets.delete(key);
-                return {
-                    kind: 'deny',
-                    reason: `lane root guard: lane "${target.laneKey}" runs in write mode and needs a cwd that resolves to its own sibling checkout; the lead root stays reserved for read lanes. Nothing was started.`,
-                };
-            }
-            const identityKey = workerLaneGuardIdentityKey(effectiveCwd, target.cwd, target);
-            const pendingForCall = pendingLaneStartFor(session, callId, key);
-            const prepared = workerLaneGuards.get(key);
-            if (prepared !== undefined && prepared.identityKey === identityKey) {
-                if (prepared.kind === 'deny') {
+            };
+            for (;;) {
+                if (stopped())
+                    return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
+                const preparedTarget = workerLaneStartTargets.get(key);
+                if (preparedTarget === undefined || preparedTarget.identity !== identity) {
+                    if (preparedTarget !== undefined)
+                        workerLaneStartTargets.delete(key);
+                    if (Date.now() >= deadline)
+                        return pendingRefusal();
+                    prepareWorkerLaneTarget(workspace, session, sessionTurn, exec.arguments, checkpointRoot, generation, key, identity, callId, effectiveCwd);
+                    await handlerLatency.excludeWait(() => waitForLaneGuard(key, exec.signal, deadline));
+                    continue;
+                }
+                if (preparedTarget.denyReason !== undefined) {
                     workerLaneStartTargets.delete(key);
-                    workerLaneGuards.delete(key);
+                    return { kind: 'deny', reason: preparedTarget.denyReason };
+                }
+                const target = preparedTarget.target;
+                if (target === undefined) {
+                    workerLaneStartTargets.delete(key);
+                    return await next();
+                }
+                if (target.mode !== 'write') {
+                    workerLaneStartTargets.delete(key);
+                    rememberPendingLaneStart(session, callId, target, undefined, undefined, key);
+                    return await next();
+                }
+                if (target.cwd === undefined) {
+                    workerLaneStartTargets.delete(key);
                     return {
                         kind: 'deny',
-                        reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
+                        reason: `lane root guard: lane "${target.laneKey}" runs in write mode and needs a cwd that resolves to its own sibling checkout; the lead root stays reserved for read lanes. Nothing was started.`,
                     };
                 }
-                if (prepared.revalidated === true) {
-                    const pending = pendingForCall ?? pendingLaneStartFor(session, callId, key);
-                    if (pending !== undefined &&
-                        pending.root === prepared.verifiedRoot &&
-                        pending.store === prepared.verifiedStore &&
-                        pending.laneKey === target.laneKey &&
-                        pending.fingerprint === target.fingerprint &&
-                        pending.mode === target.mode &&
-                        pending.change === target.change &&
-                        pending.planTag === target.planTag &&
-                        pending.cwd === target.cwd) {
+                const identityKey = workerLaneGuardIdentityKey(effectiveCwd, target.cwd, target);
+                const pendingForCall = pendingLaneStartFor(session, callId, key);
+                const prepared = workerLaneGuards.get(key);
+                if (prepared !== undefined && prepared.identityKey === identityKey) {
+                    if (prepared.kind === 'deny') {
                         workerLaneStartTargets.delete(key);
                         workerLaneGuards.delete(key);
-                        return await next();
+                        return {
+                            kind: 'deny',
+                            reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
+                        };
+                    }
+                    if (prepared.revalidated === true) {
+                        const pending = pendingForCall ?? pendingLaneStartFor(session, callId, key);
+                        if (pending !== undefined &&
+                            pending.root === prepared.verifiedRoot &&
+                            pending.store === prepared.verifiedStore &&
+                            pending.laneKey === target.laneKey &&
+                            pending.fingerprint === target.fingerprint &&
+                            pending.mode === target.mode &&
+                            pending.change === target.change &&
+                            pending.planTag === target.planTag &&
+                            pending.cwd === target.cwd) {
+                            workerLaneStartTargets.delete(key);
+                            workerLaneGuards.delete(key);
+                            return await next();
+                        }
+                    }
+                    else if (prepared.verifiedRoot !== undefined &&
+                        prepared.effectiveCwdReal !== undefined) {
+                        if (Date.now() >= deadline)
+                            return pendingRefusal();
+                        // Re-resolve the canonical paths in the background at retry: a
+                        // junction/symlink retarget leaves the argument string unchanged
+                        // while the actual checkout moves, so only the canonical root
+                        // may authorize launch. Keep the prepared guard while the recheck
+                        // runs so another retry never re-reserves the occupied root.
+                        revalidateWorkerLaneGuard(workspace, session, generation, key, target, callId, effectiveCwd, target.cwd, identityKey, prepared);
+                        await handlerLatency.excludeWait(() => waitForLaneGuard(key, exec.signal, deadline));
+                        continue;
                     }
                 }
-                else if (prepared.verifiedRoot !== undefined &&
-                    prepared.effectiveCwdReal !== undefined) {
-                    // Re-resolve the canonical paths in the background at retry: a
-                    // junction/symlink retarget leaves the argument string unchanged
-                    // while the actual checkout moves, so only the canonical root
-                    // may authorize launch. Keep the prepared guard while the recheck
-                    // runs so another retry never re-reserves the occupied root.
-                    revalidateWorkerLaneGuard(workspace, session, generation, key, target, callId, effectiveCwd, target.cwd, identityKey, prepared);
-                    rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
-                    return {
-                        kind: 'deny',
-                        reason: 'workflows state is being prepared; retry the call',
-                    };
+                if (prepared !== undefined) {
+                    // The prepared allow is bound to a verified root and exact destination:
+                    // a replay with another cwd/lane identity or a retargeted canonical root
+                    // is discarded, never allowed; a missing verified root fails closed too.
+                    workerLaneGuards.delete(key);
+                    forgetPendingLaneStart(session, pendingForCall?.reservationCallId ?? callId);
                 }
+                if (Date.now() >= deadline)
+                    return pendingRefusal();
+                const reservationCallId = pendingForCall?.reservationCallId ?? pendingForCall?.callId ?? callId;
+                prepareWorkerLaneRoot(workspace, session, generation, key, target, reservationCallId, effectiveCwd, target.cwd, identityKey);
+                await handlerLatency.excludeWait(() => waitForLaneGuard(key, exec.signal, deadline));
+                if (Date.now() >= deadline)
+                    return pendingRefusal();
             }
-            if (prepared !== undefined) {
-                // The prepared allow is bound to a verified root and exact destination:
-                // a replay with another cwd/lane identity or a retargeted canonical root
-                // is discarded, never allowed; a missing verified root fails closed too.
-                workerLaneGuards.delete(key);
-                forgetPendingLaneStart(session, pendingForCall?.reservationCallId ?? callId);
-            }
-            const reservationCallId = pendingForCall?.reservationCallId ?? pendingForCall?.callId ?? callId;
-            prepareWorkerLaneRoot(workspace, session, generation, key, target, reservationCallId, effectiveCwd, target.cwd, identityKey);
-            rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
-            return {
-                kind: 'deny',
-                reason: 'workflows state is being prepared; retry the call',
-            };
         }
         catch (error) {
             if (error instanceof LaneRootStoreError) {

@@ -1601,6 +1601,46 @@ describe('authorization write guard', () => {
       }),
     ).toBeUndefined()
   })
+
+  it('validates every apply_patch target and refuses malformed patch intent', () => {
+    const patch = (...lines: string[]): ReturnType<typeof authorizationWriteDecision> =>
+      authorizationWriteDecision({
+        workspace: '/workspace',
+        exec: {
+          name: 'apply_patch',
+          arguments: { input: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') },
+        },
+        ownedCallIds: new Set(),
+      })
+    expect(
+      patch(
+        '*** Update File: src/a.ts',
+        '@@',
+        '-a',
+        '+b',
+        '*** Add File: src/b.ts',
+        '+x',
+        '*** Delete File: src/c.ts',
+      ),
+    ).toBeUndefined()
+    expect(
+      patch('*** Update File: src/a.ts', '*** Move to: src/moved.ts', '*** Update File: src/b.ts'),
+    ).toBeUndefined()
+    expect(
+      patch('*** Update File: src/a.ts', '*** Update File: .dsh/workflows/approved.json'),
+    ).toMatchObject({ kind: 'deny' })
+    expect(patch('*** Update File: src/a.ts', '*** Move to: ../outside.ts')).toMatchObject({
+      kind: 'deny',
+    })
+    expect(
+      patch('*** Update File: src/a.ts', '*** Move to: .dsh/workflows/runs/run-1.json'),
+    ).toMatchObject({ kind: 'deny' })
+    expect(patch('*** Move to: /other/repo.ts')).toMatchObject({ kind: 'deny' })
+    expect(patch('not a patch header')).toMatchObject({ kind: 'deny' })
+    expect(
+      patch('*** Update File: src/a.ts', '+*** Update File: ../not-a-header.ts'),
+    ).toBeUndefined()
+  })
 })
 
 it('refuses a contract too large for the resolved steer', () => {

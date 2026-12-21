@@ -69,6 +69,63 @@ describe('HandlerLatencyRecorder', () => {
     })
   })
 
+  it('records explicitly marked guard suspension separately from own work and next', async () => {
+    let now = 100
+    const recorder = new HandlerLatencyRecorder({ now: () => now })
+    const result = await recorder.measureWithNext(
+      'tools/pre-execute',
+      async () => {
+        now += 5
+        return 'next'
+      },
+      async (next) => {
+        now += 2
+        await recorder.excludeWait(async () => {
+          now += 40
+        })
+        now += 3
+        return await next()
+      },
+    )
+    expect(result).toBe('next')
+    expect(recorder.spans()[0]).toMatchObject({
+      handler: 'tools/pre-execute',
+      ownWorkMs: 5,
+      excludedNextMs: 5,
+      excludedGuardMs: 40,
+      exceeded: false,
+    })
+  })
+
+  it('still charges resumed work after guard suspension to the handler budget', async () => {
+    let now = 100
+    const recorder = new HandlerLatencyRecorder({ now: () => now })
+    await recorder.measureWithNext(
+      'tools/pre-execute',
+      async () => {
+        now += 20
+        return 'next'
+      },
+      async (next) => {
+        now += 1
+        await recorder.excludeWait(async () => {
+          now += 100
+        })
+        now += 11
+        const value = await next()
+        now += 3
+        return value
+      },
+    )
+    expect(recorder.spans()[0]).toMatchObject({
+      handler: 'tools/pre-execute',
+      ownWorkMs: 15,
+      excludedNextMs: 20,
+      excludedGuardMs: 100,
+      exceeded: true,
+    })
+  })
+
   it('records exceeding async work, rejects unchanged, and contains throwing listeners', async () => {
     let now = 500
     const recorder = new HandlerLatencyRecorder({ now: () => now })

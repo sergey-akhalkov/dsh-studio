@@ -408,9 +408,7 @@ export function shellWritePaths(workspace, exec) {
         : typeof args.cwd === 'string'
             ? args.cwd
             : undefined;
-    if (workdir !== undefined && !isWorkspaceDirectory(workspace, workdir)) {
-        return { paths: [], escaped: true };
-    }
+    const resolvedWorkdir = workdir === undefined ? undefined : isAbsolute(workdir) ? workdir : resolve(workspace, workdir);
     const executable = stripComments(normalized, powershell);
     const executed = executedText(executable, powershell).trim();
     if (executed === '')
@@ -423,6 +421,10 @@ export function shellWritePaths(workspace, exec) {
         const rawSegment = stripComments(segment.text, powershell);
         const quotedCreation = /^\s*openspec(?:\.cmd|\.exe)?\s+new\s+change\s+["']?([a-z0-9][a-z0-9-]*)["']?/iu.exec(rawSegment);
         if (quotedCreation !== null) {
+            if (resolvedWorkdir !== undefined && !isWorkspaceDirectory(workspace, resolvedWorkdir)) {
+                escaped = true;
+                continue;
+            }
             paths.add(`openspec/changes/${quotedCreation[1] ?? ''}`);
             continue;
         }
@@ -431,6 +433,10 @@ export function shellWritePaths(workspace, exec) {
             continue;
         const creation = CHANGE_CREATION.exec(executedSegment);
         if (creation !== null) {
+            if (resolvedWorkdir !== undefined && !isWorkspaceDirectory(workspace, resolvedWorkdir)) {
+                escaped = true;
+                continue;
+            }
             paths.add(`openspec/changes/${creation[1] ?? ''}`);
             continue;
         }
@@ -442,9 +448,9 @@ export function shellWritePaths(workspace, exec) {
         for (const raw of shellDestinations(segment.text, powershell)) {
             const candidate = isAbsolute(raw) || /^[A-Za-z]:[\\/]/u.test(raw)
                 ? raw
-                : workdir === undefined
+                : resolvedWorkdir === undefined
                     ? raw
-                    : resolve(workdir, raw);
+                    : resolve(resolvedWorkdir, raw);
             const rel = normalizedWorkspacePath(workspace, candidate);
             if (rel === undefined) {
                 escaped = true;
