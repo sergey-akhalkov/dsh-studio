@@ -1047,7 +1047,9 @@ failed or interrupted publication restores prior bytes only for destinations
 still owned by that attempt, preserves newer successor approvals, defers an
 unreadable destination while blocking completion coverage, integration
 readiness, and managed merge, and fails closed on an unreadable or malformed
-journal. The exceptional round also refuses before its first portable write
+journal. Rollback stays unfinished and keeps its journal entry while the Git index still contains an
+approval from the interrupted publication, including after the working file is restored from the
+index; recovery never modifies the index. The exceptional round also refuses before its first portable write
 unless the repository pre-commit staged-approval guard is selected and
 verifiable; a clone without the hook gets the `pnpm hooks:install` remedy.
 
@@ -1067,9 +1069,11 @@ action. A terminal untouched
 `ERROR` names its failure class, digest, and record without offering an
 ordinary retry. The pre-commit staged audit refuses staged portable approvals
 covered by pending exceptional-publication rollback, requires added or modified
-indexed approvals to match the currently accepted on-disk bytes, maps archived
-paths to their change, and fails closed on unreadable evidence. A manual
-archive completes pending rollback for the change before moving its directory;
+indexed approvals to match the currently accepted on-disk bytes (matching bytes never override a
+pending rollback, including after restore from the index), maps archived paths to their change, and
+fails closed on unreadable evidence. A manual
+archive completes pending rollback for the change before moving its directory and refuses the move
+while the interrupted approval remains staged in the index;
 a downgrade must complete recovery under this version and verify no pending
 rollback remains before an older bundle reads portable approvals.
 ## Event-loop latency invariants and self-repair

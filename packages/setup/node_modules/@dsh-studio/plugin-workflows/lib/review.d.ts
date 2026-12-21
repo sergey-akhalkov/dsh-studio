@@ -626,7 +626,7 @@ export interface SettledReviewRound {
     /** The checked task ids the round covered; empty for a whole-scope unit. */
     readonly covered: readonly string[];
 }
-/** Whether an ERROR record carries the terminal failure class. */
+/** Whether an ERROR record carries the invalid-output failure class alone; use isTerminalReviewRecord for a full persisted record. */
 export declare function isTerminalReviewError(failureClass: unknown): boolean;
 /** Whether a persisted ERROR record is a terminal settled review outcome. */
 export declare function isTerminalReviewRecord(record: {
@@ -685,7 +685,9 @@ export declare function reviewDisposition(input: {
     readonly settled?: {
         readonly verdict: ReviewVerdict;
         readonly record: {
+            readonly verdict?: unknown;
             readonly failureClass?: unknown;
+            readonly error?: unknown;
         };
     } | undefined;
     readonly approved?: boolean;

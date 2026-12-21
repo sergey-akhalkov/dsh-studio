@@ -1,9 +1,11 @@
+import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   beginPendingPublication,
+  completePendingPublicationPath,
   PENDING_PUBLICATION_FILE,
   parsePendingPublications,
   pendingApprovalPathsOf,
@@ -134,6 +136,34 @@ describe('pending publication journal', () => {
       expect(read.publications.map((entry) => entry.change).sort()).toEqual(['auth', 'other'])
     }
   })
+  it('keeps rollback pending while the Git index stages the unfinished approval', async () => {
+    const root = await workspace()
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: root, stdio: 'ignore' })
+    }
+    git('init', '-q')
+    git('config', 'user.email', 'journal-test@example.invalid')
+    git('config', 'user.name', 'Journal Test')
+    await mkdir(join(root, 'openspec', 'changes', 'auth', 'reviews'), { recursive: true })
+    await writeFile(join(root, activePath), JSON.stringify({ verdict: 'PASS', time: 't1' }), 'utf8')
+    git('add', '--', activePath)
+    const publication = {
+      change: 'auth',
+      runId: 'run-1',
+      approvalTime: 't1',
+      paths: [{ path: activePath }],
+    }
+    await beginPendingPublication(root, publication)
+    await completePendingPublicationPath(root, activePath, { change: 'auth', runId: 'run-1' })
+    expect(readPendingPublications(root)).toMatchObject({ kind: 'ok' })
+    expect(await rollbackPendingPublication(root, publication)).toBe(false)
+    await expect(readFile(join(root, activePath), 'utf8')).rejects.toThrow()
+    expect(readPendingPublications(root)).toMatchObject({ kind: 'ok' })
+    git('rm', '--cached', '--quiet', '--', activePath)
+    await completePendingPublicationPath(root, activePath, { change: 'auth', runId: 'run-1' })
+    expect(readPendingPublications(root)).toEqual({ kind: 'none' })
+  })
+
   it('rolls back an approval moved into the archive and fails closed when the active directory vanishes', async () => {
     const root = await workspace()
     const activeDir = join(root, 'openspec/changes/auth')

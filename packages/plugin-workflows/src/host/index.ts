@@ -289,7 +289,6 @@ import {
   DEFAULT_REVIEW_QUEUE,
   DEFAULT_REVIEW_TIMEOUT_MS,
   InputMutationError,
-  isTerminalReviewError,
   isTerminalReviewRecord,
   localReviewRecordPath,
   ProviderStartError,
@@ -11712,7 +11711,7 @@ export function apply(
         recorded !== undefined &&
         (recorded.verdict === 'PASS' ||
           recorded.verdict === 'FINDINGS' ||
-          (recorded.verdict === 'ERROR' && isTerminalReviewError(recorded.failureClass)))
+          (recorded.verdict === 'ERROR' && isTerminalReviewRecord(recorded)))
       ) {
         ownerOverrideRuns.delete(result.run.id)
       }

@@ -32,7 +32,7 @@ from the agent inbox when that signal aborts, so no queued gate message resumes 
 
 #### Scenario: Review refusals are bounded per turn
 
-- **WHEN** the model attempts the close more than `maxBlocks` times in one turn while a due review unit has no live review, a review start keeps failing, a terminal published `ERROR` remains due, or the review status is unavailable and the owned-review fallback refuses
+- **WHEN** the model attempts the close more than `maxBlocks` times in one turn while a due review unit has no live review, a review start keeps failing, a terminal published `ERROR` remains unresolved in `review_error`, or the review status is unavailable and the owned-review fallback refuses
 - **THEN** every attempt leaves the run open, exactly `maxBlocks` review-refusal messages are submitted for that turn across every review-refusal steer site, no later attempt submits a review-refusal message, no `VIOLATION` is recorded for a review obligation, and the turn may end after the bound
 
 #### Scenario: A failed review start stays retryable
@@ -140,8 +140,10 @@ SHALL be the lane unit of `Lane review unit` or a per-task unit. It SHALL accept
 intermediate turn-close evidence and SHALL refuse the close while the unit's latest record is missing
 or a terminal `ERROR`; a current `FINDINGS` record SHALL place the unit in `needs_repair` and allow
 the repair handoff close without approval. A matching `FINDINGS` or terminal `ERROR` MUST suppress an
-ordinary review start and MUST NOT be bypassed by an explicit `workflows start` unless the relevant
-inputs changed or the owner authorizes one exceptional unchanged round. A `FINDINGS` or `ERROR`
+ordinary review start and MUST NOT be bypassed by an explicit `workflows start`. Changed relevant
+inputs restore ordinary eligibility. Direct owner authorization may permit one exceptional unchanged
+round for `FINDINGS` or `invalid-output`. A confirmed `CYBER_POLICY` permission refusal retains its
+existing operator-confirmed recovery path. A `FINDINGS` or `ERROR`
 record that does not match the unit's current reviewed inputs leaves the unit due for review.
 Every start selector SHALL resolve to its review unit under `Explicit task review selection` before
 disposition lookup: an explicit task id for the sole checked task of a resolvable section resolves to
@@ -300,7 +302,8 @@ that task's settlement.
 #### Scenario: Equivalent selectors consult the same unit settlement
 
 - **WHEN** a resolvable section has one checked task and a current section `FINDINGS`, and an ordinary start names that task or omits selectors
-- **THEN** the start resolves to the section lane unit, returns the stored section `FINDINGS`, and activates zero reviewers
+- **THEN** background admission resolves the start to the section lane unit, settles from the stored section `FINDINGS`, and activates zero reviewers
+- **AND** `workflows status` exposes the stored section verdict, diagnostic, and record path
 
 #### Scenario: Two explicit task selections without a section verdict
 
@@ -310,12 +313,14 @@ that task's settlement.
 #### Scenario: Section FINDINGS blocks a task selector
 
 - **WHEN** a section with two checked tasks carries current section `FINDINGS` and an ordinary start names either task
-- **THEN** the selector consults the section unit's authoritative record, returns stored `FINDINGS`, and activates zero reviewers
+- **THEN** background admission consults the section unit's authoritative record, settles from its stored `FINDINGS`, and activates zero reviewers
+- **AND** `workflows status` exposes the stored section verdict, diagnostic, and record path
 
 #### Scenario: Legacy single-task verdict blocks section resolution
 
 - **WHEN** a single-task section has no section record yet, but an existing current task-scoped `FINDINGS` or terminal `ERROR` record for that task matches its original binding, and an explicit task, no-selector, or automatic start resolves to the section
-- **THEN** the start consults that task record, returns the stored blocking disposition, and activates zero reviewers
+- **THEN** admission or advance consults that task record, settles from its stored blocking disposition, and activates zero reviewers
+- **AND** `workflows status` exposes the stored verdict, diagnostic, and original record path
 
 ### Requirement: Restart reconciliation
 
@@ -727,11 +732,13 @@ engine starts no round automatically: the due unit is reported with its explicit
 #### Scenario: Explicit start begins a fresh round
 
 - **WHEN** the model calls `workflows start` for a unit settled on `FINDINGS` or a terminal `ERROR` at unchanged reviewed inputs and coverage
-- **THEN** zero reviewers start, the stored verdict and its diagnostic are returned, and only changed inputs or a direct owner-authorized exception makes the unit eligible
+- **THEN** a queued or asynchronous start returns only its immediate submission or admission receipt, and background admission or advance settles from the stored record with zero reviewer activations
+- **AND** `workflows status` exposes the stored verdict, diagnostic, and record path
+- **AND** another round requires changed applicable inputs or the exceptional authorization applicable to that settlement
 
 #### Scenario: Owner authorization begins an unchanged round
 
-- **WHEN** the owner directly confirms one exceptional round for a unit settled on `FINDINGS` or a terminal `ERROR`
+- **WHEN** the owner directly confirms one exceptional round for a unit settled on `FINDINGS` or a terminal `invalid-output` `ERROR`
 - **THEN** one round starts for that unit; a unit settled on a matching `PASS` still reuses that record instead of re-reviewing it
 
 #### Scenario: An explicit start settles after its verdict
@@ -758,7 +765,7 @@ engine starts no round automatically: the due unit is reported with its explicit
 
 A current `FINDINGS` SHALL place the unit in `needs_repair` without approval and allow a repair
 handoff close; initial and repeated messages MUST name the verdict, digest, record, and finding counts
-and direct the lead to fix reproduced P0s and defer P1s, without offering an ordinary fresh round as
+and direct the lead to fix reproduced P0s and blocking conformance gaps, including P1 conformance gaps, and defer only non-blocking P1 observations, without offering an ordinary fresh round as
 an alternative to repair. A terminal `ERROR` SHALL remain visible with its failure class and bounded
 diagnostic without starting an ordinary unchanged round. A pending review step without a live
 executor MUST NOT justify a waiting close.
@@ -767,7 +774,7 @@ executor MUST NOT justify a waiting close.
 
 - **WHEN** the close evaluates a unit settled on `FINDINGS` at its current digest
 - **THEN** the unit is `needs_repair` and unapproved, the close may end as a repair handoff, and the text names the verdict, digest, record, and finding counts
-- **AND** the guidance directs the lead to repair reproduced P0s, retain and defer P1 observations, and re-review after the reviewed inputs change
+- **AND** the guidance directs the lead to repair reproduced P0s and blocking conformance gaps, including P1 conformance gaps, retain and defer only non-blocking P1 observations, and re-review after the reviewed inputs change
 - **AND** it does not offer an ordinary fresh start as an alternative to repair
 
 #### Scenario: ERROR surfaces with its failure class
@@ -792,23 +799,23 @@ executor MUST NOT justify a waiting close.
 
 #### Scenario: Initial mixed findings distinguish repair from deferral
 
-- **WHEN** an initial review settles on `FINDINGS` containing a reproduced P0 and a scheduled P1
-- **THEN** the settlement message directs the lead to repair the P0 and retain the P1 for deferral in the local review record
-- **AND** the message does not require the P1 to be fixed before re-review
+- **WHEN** an initial review settles on `FINDINGS` containing a reproduced P0, a blocking P1 conformance gap, and a scheduled non-blocking P1 observation
+- **THEN** the settlement message directs the lead to repair the P0 and the blocking conformance gap and retain the non-blocking P1 observation for deferral in the local review record
+- **AND** the message does not require the non-blocking P1 observation to be fixed before re-review
 - **AND** the run remains blocked and no approval is published
 
 #### Scenario: Repeated mixed findings preserve the same guidance
 
 - **WHEN** the same mixed verdict is presented through stored settlement, scheduler reconciliation, recovery, a turn-close refusal, or an integration-readiness refusal
-- **THEN** each applicable repair instruction distinguishes P0 repair from P1 deferral
+- **THEN** each applicable repair instruction distinguishes repair of reproduced P0s and blocking conformance gaps at either severity from deferral of non-blocking P1 observations
 - **AND** existing verdict details, finding counts, class summaries, and evidence references are preserved where applicable
 - **AND** presenting the verdict changes neither its structured settlement nor its blocking effect
 
 #### Scenario: A historical P1-only FINDINGS remains unapproved
 
-- **WHEN** a previously recorded `FINDINGS` contains only P1 observations
+- **WHEN** a previously recorded `FINDINGS` contains only non-blocking P1 observations
 - **THEN** the engine retains the recorded verdict and places the unit in `needs_repair` without approval
-- **AND** the guidance does not demand P1 repairs, does not offer an ordinary fresh start as a remedy, and never silently converts the record into a `PASS`
+- **AND** the guidance does not demand repair of those non-blocking observations, does not offer an ordinary fresh start as a remedy, and never silently converts the record into a `PASS`
 
 #### Scenario: The delivery bound grants no approval
 
@@ -826,7 +833,7 @@ with only the matching settlement starts nothing.
 #### Scenario: Explicit retry is resumed once
 
 - **WHEN** a matching `FINDINGS` or terminal `ERROR` occupies the unit path and an interrupted run with an unconsumed ordinary explicit request matches the unit
-- **THEN** the close resumes nothing, activates no reviewer, and returns the stored verdict; an unchanged round requires owner authorization
+- **THEN** the close resumes nothing and activates no reviewer, `workflows status` exposes the stored verdict, diagnostic, and record path, and an unchanged round requires owner authorization
 
 #### Scenario: Automatic resume preserves the explicit request
 
@@ -847,7 +854,8 @@ unless the inputs or coverage changed or the owner directly authorized one excep
 #### Scenario: Non-pass retry activates once
 
 - **WHEN** an unconsumed ordinary explicit retry finds a matching `FINDINGS` or terminal `ERROR` at unchanged inputs and coverage
-- **THEN** zero providers activate and the stored verdict is returned until the inputs change or the owner authorizes an exception
+- **THEN** admission or advance settles from the stored verdict with zero provider activations, and `workflows status` exposes the verdict, diagnostic, and record path
+- **AND** another round requires changed applicable inputs or the exceptional authorization applicable to that settlement
 
 #### Scenario: Older verdict alone starts nothing
 
@@ -894,14 +902,15 @@ reason and MUST NOT publish a record.
 ### Requirement: Bounded review and repair guidance
 
 Shipped guidance SHALL budget one initial review and at most one repair and re-review per unit.
-The lead SHALL use the first sufficient in-scope repair, preserve safety checks, and defer P1s
-in existing local records without editing reviewed inputs. A P0 after re-review MUST send the
-work back to design or park the change. The budget MUST NOT grant approval or cap engine review
+The lead SHALL use the first sufficient in-scope repair, preserve safety checks, repair reproduced
+P0s and blocking conformance gaps at either severity, and defer only non-blocking P1 observations
+in existing local records without editing reviewed inputs. A P0 or blocking conformance gap after
+re-review MUST send the work back to design or park the change. The budget MUST NOT grant approval or cap engine review
 eligibility. Only a current `PASS` ends the obligation.
 
 #### Scenario: The initial review has only scheduled observations
 
-- **WHEN** the initial review identifies P1 observations and no qualifying P0
+- **WHEN** the initial review identifies only non-blocking P1 observations, no qualifying P0 or blocking conformance gap exists, and all required conformance rows are `met`
 - **THEN** the reviewer returns `PASS`, the local record retains the observations, and no repair round is required
 
 #### Scenario: The lead selects the first sufficient repair
@@ -917,7 +926,7 @@ eligibility. Only a current `PASS` ends the obligation.
 
 #### Scenario: A blocker survives the repair round
 
-- **WHEN** the re-review reproduces an unresolved or new in-envelope P0
+- **WHEN** the re-review reproduces an unresolved or new in-envelope P0 or demonstrates an unresolved or new blocking conformance gap at either severity
 - **THEN** the unit stays unapproved and the lead revisits the design or parks the change instead of continuing local patch rounds
 
 #### Scenario: A repeated failure class prompts design reassessment
@@ -928,7 +937,7 @@ eligibility. Only a current `PASS` ends the obligation.
 
 #### Scenario: A deferred observation returns without new evidence
 
-- **WHEN** a later review encounters an accepted or deferred observation without new evidence of a P0
+- **WHEN** a later review encounters an accepted or deferred non-blocking observation without new evidence of a P0 or blocking conformance gap
 - **THEN** the reviewer does not reopen it as blocking work or require another repair round
 - **AND** focused review still confirms and reports the observation when the prior inventory requires it
 
@@ -947,11 +956,16 @@ eligibility. Only a current `PASS` ends the obligation.
 
 A review SHALL compute the scope digest, run the resolved reviewer with the bundled instruction
 and change, task, and digest context, and accept one fenced JSON verdict echoing that digest.
-The reviewer SHALL return `FINDINGS` for any reproducible in-envelope P0 and `PASS` otherwise,
-listing remaining P1 observations in either case. The engine SHALL validate focused confirmations,
-reject a `PASS` containing a P0, and never convert `FINDINGS` or `ERROR` into approval. An ordinary
-request SHALL reuse a matching verdict; only a direct owner-authorized unchanged round may start one
-more review.
+The reviewer SHALL return `FINDINGS` for any reproducible in-envelope P0 or blocking conformance
+gap, including a conformance ledger `gap` or a `spec-conformance` finding at severity P1.
+A demonstrated failure of an approved requirement, scenario, proposal goal, or design decision is
+a blocking conformance gap and MUST NOT be deferred. The reviewer SHALL return `PASS` only when
+no such blocker exists and every required conformance row is `met`, listing any remaining
+non-blocking P1 observations. The engine SHALL validate focused confirmations and the required
+conformance ledger, reject a claimed `PASS` containing a P0, a conformance ledger `gap`, or a
+`spec-conformance` finding as `invalid-output`, and never convert `FINDINGS` or `ERROR` into
+approval. An ordinary request SHALL reuse a matching verdict. Only the applicable authorized
+exception may start one more unchanged review.
 
 #### Scenario: Passing review
 
@@ -960,9 +974,9 @@ more review.
 
 #### Scenario: Findings
 
-- **WHEN** the reviewer reproduces at least one in-envelope P0
+- **WHEN** the reviewer reproduces at least one in-envelope P0 or demonstrates a blocking conformance gap, including one at severity P1
 - **THEN** the engine writes a `FINDINGS` record and reports every blocking finding with evidence and fix
-- **AND** the record retains any additional P1 observations and the unit remains unapproved
+- **AND** the record retains any additional non-blocking P1 observations and the unit remains unapproved
 
 #### Scenario: Malformed verdict
 
@@ -986,7 +1000,7 @@ more review.
 
 #### Scenario: Scheduled observations remain visible
 
-- **WHEN** a full spec, task, section, or integration review identifies only P1 observations
+- **WHEN** a full spec, task, section, or integration review identifies only non-blocking P1 observations, no blocking conformance gap exists, and all required conformance rows are `met`
 - **THEN** the reviewer returns `PASS` and lists those observations with their evidence and fixes
 - **AND** the engine retains them in the local record and settles the review step without another round
 - **AND** any committed portable task approval retains its existing empty findings array
@@ -994,7 +1008,19 @@ more review.
 #### Scenario: A claimed PASS contains a P0
 
 - **WHEN** a reviewer returns `PASS` with a P0 finding
-- **THEN** the engine rejects the verdict as invalid output and writes no `PASS`
+- **THEN** the engine rejects the verdict as `invalid-output` and writes no `PASS`
+
+#### Scenario: A P1 conformance gap requires FINDINGS
+
+- **WHEN** a full or focused review demonstrates a conformance ledger `gap` linked to a P1 finding or a P1 `spec-conformance` finding against an approved commitment, with no P0 finding
+- **THEN** the reviewer returns `FINDINGS`, the unit remains unapproved in `needs_repair`, and the guidance requires repair of the blocking conformance gap
+- **AND** only additional non-blocking P1 observations may be deferred
+
+#### Scenario: A claimed PASS contains a P1 conformance violation
+
+- **WHEN** a reviewer returns `PASS` with a conformance ledger `gap` linked to a P1 finding or with a P1 `spec-conformance` finding even when every required ledger row is `met`
+- **THEN** the engine rejects the verdict as `invalid-output` and publishes no `PASS` or portable approval
+- **AND** an owner-authorized exceptional round preserves its prior blocking settlement under the existing exceptional-publication rules
 
 #### Scenario: The verdict record preserves its review context
 
@@ -1010,7 +1036,7 @@ more review.
 
 - **WHEN** a start, transport, or discarded-input failure produces no verdict and no prior blocking settlement is preserved by an owner-authorized round
 - **THEN** the engine retains the existing retry behavior
-- **AND** only an `ERROR` whose attempt produced unusable output is terminal
+- **AND** terminal published `ERROR` records are classified from the authoritative record, including unusable output (`invalid-output`) and confirmed `CYBER_POLICY` permission refusals, while ordinary transport, start, and discarded-input failures retain their existing retry eligibility
 
 ### Requirement: Section run identity
 
@@ -1090,11 +1116,13 @@ A whole-spec review record SHALL be read from `.dsh/workflows/records/spec-revie
 The legacy `.dsh/delegation/spec-review/<change>/spec.json` path and the `defer` ownership path are
 removed with the delegation plugin, so no enabled legacy switch can select a legacy record. The
 record MUST match `rule: spec-review`, the change name, `phase: spec`, `scope: whole`, and a digest
-equal to the current change spec digest; only `PASS` completes the step. A terminal `ERROR`
-(`isTerminalReviewError`) settles the attempt, MUST NOT approve, and keeps the unit in `review_error`
-without an ordinary unchanged next round until the digest changes or the owner authorizes one
-exception; a nonterminal transport, start, or discarded-input `ERROR` keeps its existing retry
-eligibility. A task-scoped record MUST NOT satisfy a whole-spec step.
+equal to the current change spec digest; only `PASS` completes the step. A terminal published `ERROR`
+(`isTerminalReviewRecord`), including `invalid-output` or a confirmed `CYBER_POLICY` permission refusal,
+settles the attempt, MUST NOT approve, and keeps the unit in `review_error` without an ordinary
+unchanged next round. Changed applicable inputs restore ordinary eligibility. An unchanged
+`invalid-output` round requires direct owner authorization, while a confirmed `CYBER_POLICY` refusal
+requires the existing operator-confirmed recovery. A nonterminal transport, start, or discarded-input
+`ERROR` keeps its existing retry eligibility. A task-scoped record MUST NOT satisfy a whole-spec step.
 
 #### Scenario: Whole-spec record completes the review step
 
@@ -1108,8 +1136,8 @@ eligibility. A task-scoped record MUST NOT satisfy a whole-spec step.
 
 #### Scenario: Terminal ERROR blocks an unchanged fresh round
 
-- **WHEN** the current whole-spec record is a terminal `ERROR` (`invalid-output`) at the current digest and no owner exception applies
-- **THEN** the next close activates no reviewer, the failure remains visible, and the change stays unapproved
+- **WHEN** the current whole-spec record is a terminal `ERROR` (`invalid-output` or a confirmed `CYBER_POLICY` permission refusal) at the current digest and no applicable exceptional recovery is authorized
+- **THEN** the unit remains in `review_error`, the next close activates no reviewer, the failure remains visible, and the change stays unapproved
 
 #### Scenario: Legacy record is not consulted
 
@@ -1212,19 +1240,25 @@ reviewed-input change SHALL discard a verdict only on the live fallback.
 
 ### Requirement: Asynchronous review runs
 
-A review SHALL validate its definition, reviewer, and change (and an explicit unit when supplied),
-admit the run through the review queue, and return a run id before the reviewer completes. The run MUST
-start when the queue admits it, MUST continue in the background, MUST write the digest-bound
-`PASS`/`FINDINGS`/`ERROR` record when it finishes, and MUST stay visible in the status surface. A
-failed owner-authorized exceptional attempt that preserves a prior blocking settlement keeps its
-failure diagnostic on the run and does not replace that settlement; a newly published verdict still
-writes its normal record.
+A queued or asynchronous review start SHALL return only its immediate submission or admission receipt
+before background admission completes. The receipt MUST NOT promise a stored verdict or record path.
+Background admission SHALL validate the definition, reviewer, and change (and an explicit unit when
+supplied), apply the unchanged-input guard, and admit an eligible run through the review queue. When
+a current blocking settlement matches, admission or advance MUST settle from the stored record with
+zero reviewer activations. `workflows status` SHALL expose the stored verdict, diagnostic, and record
+path. The bounded batch report SHALL identify suppressed units and their stored dispositions where
+applicable. An eligible admitted run MUST start when the queue admits it, MUST continue in the
+background, MUST write the digest-bound `PASS`/`FINDINGS`/`ERROR` record when it finishes, and MUST
+stay visible in the status surface. A failed owner-authorized exceptional attempt that preserves a
+prior blocking settlement keeps its failure diagnostic on the run and does not replace that
+settlement. A newly published verdict still writes its normal record.
 Multiple runs MUST proceed concurrently without an engine concurrency cap.
 
 #### Scenario: Review starts and returns
 
-- **WHEN** a review is requested
-- **THEN** the call returns a run id and record path after admission, and the turn can continue
+- **WHEN** a queued or asynchronous review is requested
+- **THEN** the call returns its immediate submission or admission receipt and the turn can continue before background admission completes
+- **AND** a matching stored settlement is reused during admission or advance with zero reviewer activations, and `workflows status` exposes its verdict, diagnostic, and record path
 
 #### Scenario: Concurrent reviews
 
@@ -1412,10 +1446,19 @@ commit is the commit point; a restart before that commit SHALL restore prior byt
 destinations still owned by that attempt's rollback record, preserve a newer successor approval
 instead of overwriting it, defer restoration of an unreadable destination, remove only files created
 by the attempt that still belong to it, keep the prior blocking record, and block completion,
-readiness, and merge until rollback finishes. A missing rollback journal means no pending rollback;
-an unreadable or malformed journal means the pending state is unknown and MUST fail closed:
-withhold affected approvals and block completion, integration readiness, managed merge, and archive
-until the journal can be read and recovery finishes.
+readiness, and merge until rollback finishes. Rollback MUST remain unfinished while the Git index
+contains a portable approval from that interrupted publication, including under a newly indexed
+archived path. Recovery MUST retain the corresponding durable journal entry until the index no longer
+contains that approval and the remaining rollback work is complete, even after every affected
+working file has been restored or removed. Restoring a working file from the index MUST NOT release
+the pending rollback. Recovery MUST NOT modify the Git index automatically. Affected approvals MUST
+remain unavailable to the active-change audit, and the staged audit MUST refuse the unfinished
+approval even when its indexed bytes match the working file. Completion coverage, integration
+readiness, managed merge, and archive MUST remain blocked until rollback finishes. A missing
+rollback journal means no pending rollback; an unreadable or malformed journal means the pending
+state is unknown and MUST fail closed: withhold affected approvals and block completion,
+integration readiness, managed merge, and archive until the journal can be read and recovery
+finishes.
 
 #### Scenario: Local and committed records are written
 
@@ -1444,8 +1487,21 @@ until the journal can be read and recovery finishes.
 
 #### Scenario: Pending exceptional publication blocks completion
 
-- **WHEN** a portable approval from an unfinished exceptional publication exists while its rollback is pending
-- **THEN** completion coverage, integration readiness, and managed merge treat that approval as unavailable until recovery finishes the rollback
+- **WHEN** a portable approval from an unfinished exceptional publication exists on disk or remains in the Git index while its rollback is pending
+- **THEN** completion coverage, integration readiness, managed merge, and archive treat that approval as unavailable until recovery finishes the rollback
+
+#### Scenario: A staged unfinished approval keeps rollback pending after working-file recovery
+
+- **WHEN** an exceptional publication writes a portable approval, the approval is staged, the host stops before the local verdict commit, and recovery removes the created working file or restores its prior bytes
+- **THEN** recovery retains the corresponding journal entry while the Git index still contains that publication's approval and leaves the index unchanged
+- **AND** the active-change audit withholds the affected approval, the staged audit refuses it, and completion coverage, integration readiness, managed merge, and archive remain blocked
+
+#### Scenario: Restoring the working file from the index cannot release rollback
+
+- **WHEN** recovery has removed or restored the working file but the Git index still contains the interrupted publication's approval, and the working file is restored from that index
+- **THEN** the journal entry remains pending, the active-change audit withholds the approval, and the staged audit refuses the commit even though the indexed and working-file bytes match
+- **AND** recovery leaves the Git index unchanged and keeps completion coverage, integration readiness, managed merge, and archive blocked
+- **AND** only after the index no longer contains that publication's approval and recovery finishes the remaining rollback work may the corresponding journal entry be cleared and the gates re-evaluated under their existing evidence rules
 
 #### Scenario: Unreadable rollback journal fails closed
 
@@ -1500,7 +1556,8 @@ its original `taskId` and binding, so an upgrade cannot bypass a current task `F
 #### Scenario: Section verdict blocks a task selector
 
 - **WHEN** a section has two checked tasks with current section `FINDINGS` and an explicit start names one of them
-- **THEN** the selector returns the section's stored `FINDINGS` and activates zero reviewers unless inputs change or the owner authorizes an exception
+- **THEN** background admission resolves the selector to the section, settles from its stored `FINDINGS`, and activates zero reviewers unless inputs change or the owner authorizes an exception
+- **AND** `workflows status` exposes the stored section verdict, diagnostic, and record path
 
 #### Scenario: Legacy task verdict survives section resolution
 
@@ -1533,12 +1590,13 @@ message or `VIOLATION`; a terminal `ERROR` or uncovered unit keeps its applicabl
 
 ### Requirement: Review disposition and unchanged-input guard
 
-Each review unit SHALL derive one disposition from its authoritative settlement, current input binding, and live coverage: approved, live, needs_repair, review_error, or due. Only due units are eligible for ordinary dispatch. Current FINDINGS and terminal published ERROR records (`isTerminalReviewError`) MUST suppress ordinary fresh rounds everywhere; nonterminal ERROR records keep existing retry eligibility except where an exceptional round preserves a prior blocking settlement.
+Each review unit SHALL derive one disposition from its authoritative settlement, current input binding, and live coverage: `approved`, `live`, `needs_repair`, `review_error`, or `due`. Only `due` units are eligible for ordinary dispatch. Current `FINDINGS` and terminal published `ERROR` records, classified by `isTerminalReviewRecord`, MUST suppress ordinary fresh rounds; nonterminal `ERROR` keeps existing retry eligibility unless an exceptional round preserves a prior blocking settlement.
 
 #### Scenario: Unchanged FINDINGS suppresses an explicit start
 
 - **WHEN** `workflows start` names a unit whose current digest and coverage match a stored `FINDINGS` record
-- **THEN** zero reviewers activate and the stored verdict and record are returned to the caller
+- **THEN** a queued or asynchronous start returns only its immediate submission or admission receipt, and background admission or advance settles from the stored `FINDINGS` record with zero reviewer activations
+- **AND** `workflows status` exposes the stored verdict, diagnostic, and record path
 
 #### Scenario: Batch start skips every unchanged non-passing unit
 
@@ -1548,7 +1606,7 @@ Each review unit SHALL derive one disposition from its authoritative settlement,
 #### Scenario: Batch report retains every suppressed unit
 
 - **WHEN** a batch `start` encounters four unchanged `FINDINGS` units and one unchanged terminal `ERROR` unit
-- **THEN** the bounded report names all five unit identifiers and their stored dispositions or failure classes; it does not collapse them into `no due review units`
+- **THEN** the bounded report names all five unit identifiers and their stored dispositions or failure classes, with the applicable settlement diagnostics, and does not collapse them into `no due review units`
 
 #### Scenario: Changed inputs restore eligibility
 
@@ -1568,7 +1626,14 @@ Each review unit SHALL derive one disposition from its authoritative settlement,
 #### Scenario: Terminal published ERROR resists ordinary starts
 
 - **WHEN** an ordinary explicit start finds a current terminal published `ERROR` (`invalid-output`) at unchanged inputs
-- **THEN** zero reviewers start and the failure class and record are returned; only changed inputs or owner authorization makes a new round eligible
+- **THEN** a queued or asynchronous start returns only its immediate submission or admission receipt, and background admission or advance settles from the stored record with zero reviewer activations
+- **AND** `workflows status` exposes the stored verdict, failure class, diagnostic, and record path, and only changed applicable inputs or direct owner authorization makes a new round eligible
+
+#### Scenario: Confirmed CYBER_POLICY refusal takes precedence over the general owner exception
+
+- **WHEN** the authoritative record is a confirmed `CYBER_POLICY` permission refusal at unchanged reviewed inputs and no operator-confirmed recovery applies
+- **THEN** the unit is `review_error`, ordinary starts and `requestOwnerOverride` activate zero reviewers, and the stored refusal remains visible through `workflows status` with its diagnostic and record path
+- **AND** a verified material change to the reviewed inputs or the existing operator-confirmed recovery may permit a new round, while a permission failure without a confirmed policy refusal is not terminal on that failure class alone
 
 #### Scenario: Nonterminal transport ERROR keeps retry eligibility
 
@@ -1582,11 +1647,11 @@ Each review unit SHALL derive one disposition from its authoritative settlement,
 
 ### Requirement: Owner-authorized unchanged re-review
 
-The `workflows` `start` action SHALL accept optional `requestOwnerOverride` for one explicit review unit. The flag requests, but does not grant, direct owner confirmation. A host-mediated, one-use authorization bound to the workspace, unit, coverage, digest, and settlement fingerprint SHALL permit one exceptional unchanged round; denial, timeout, unavailability, stale binding, stop, replacement, or replay MUST start nothing.
+The `workflows` `start` action SHALL accept optional `requestOwnerOverride` for one explicit review unit. The flag requests, but does not grant, direct owner confirmation. A host-mediated, one-use authorization bound to the workspace, unit, coverage, digest, and settlement fingerprint SHALL permit one exceptional unchanged round for a current `FINDINGS` or terminal `invalid-output` settlement. Denial, timeout, unavailability, stale binding, stop, replacement, or replay MUST start nothing.
 
 #### Scenario: Owner confirmation starts one exceptional round
 
-- **WHEN** the owner directly answers yes to the host confirmation for one selected unchanged `FINDINGS` or terminal `ERROR` unit
+- **WHEN** the owner directly answers yes to the host confirmation for one selected unchanged `FINDINGS` or terminal `invalid-output` unit
 - **THEN** exactly one additional review round starts for that unit, and it still grants no approval
 
 #### Scenario: Denial or unavailable confirmation starts nothing
@@ -1698,12 +1763,18 @@ A current `FINDINGS` settlement SHALL place its unit in `needs_repair` without a
 
 ### Requirement: Archive and downgrade safety
 
-Manual archive authorization SHALL NOT bypass an unfinished exceptional-publication rollback: before an active change directory is moved to archive, pending rollback for that change SHALL be completed under the current version, while the owner's ability to archive without task approvals remains otherwise unchanged. Before downgrading to a version without this transaction, recovery SHALL finish and verify that no pending rollback remains.
+Manual archive authorization SHALL NOT bypass an unfinished exceptional-publication rollback: before moving an active change directory to archive, pending rollback SHALL complete under the current version and MUST refuse the move without modifying the index while the index still contains an approval from that publication. The owner's ability to archive without task approvals otherwise remains unchanged. A downgrade requires completed recovery and verification that no pending rollback remains.
 
 #### Scenario: Manual archive completes pending rollback first
 
-- **WHEN** the owner archives an active change while a portable approval from an unfinished exceptional publication is pending rollback
+- **WHEN** the owner archives an active change while a portable approval from an unfinished exceptional publication is pending rollback and the Git index no longer contains that publication's approval
 - **THEN** the archive path completes rollback for that change before moving its directory, so the archived change contains no approval from the unfinished attempt
+
+#### Scenario: Manual archive refuses while an unfinished approval remains staged
+
+- **WHEN** the owner requests archive after recovery has removed or restored the working file but the Git index still contains the interrupted publication's approval, including after the working file was restored from the index
+- **THEN** the archive path refuses the move, retains the journal entry, and leaves the Git index unchanged
+- **AND** archive may proceed under the existing authorization rules only after the index no longer contains that approval and recovery completes rollback
 
 #### Scenario: Owner archive still overrides task approvals
 
@@ -1717,17 +1788,17 @@ Manual archive authorization SHALL NOT bypass an unfinished exceptional-publicat
 
 ### Requirement: Repair-first review guidance
 
-Initial and repeated `FINDINGS` presentations SHALL name the unit, verdict, digest, record, and finding counts, direct repair of reproduced P0s and local deferral of P1s, and require changed reviewed inputs for an ordinary re-review. Routine guidance MUST NOT offer starting an unchanged fresh round as an alternative to repair; the owner exception SHALL appear only as a separate host-mediated action.
+Initial and repeated `FINDINGS` presentations SHALL name the unit, verdict, digest, record, and finding counts, direct repair of reproduced P0s and blocking conformance gaps at either severity, and direct local deferral of only non-blocking P1 observations. They SHALL require changed reviewed inputs for an ordinary re-review, MUST NOT offer an unchanged fresh round as an alternative to repair, and may present the owner exception only as a separate host-mediated action.
 
 #### Scenario: Repeated presentations keep repair guidance
 
 - **WHEN** a current `FINDINGS` verdict is shown at initial publication, stored settlement, queue settlement, recovery, status, turn close, or integration readiness
-- **THEN** each presentation preserves the verdict details and directs repair of reproduced P0s and deferral of P1s without offering an ordinary fresh-start command
+- **THEN** each presentation preserves the verdict details and directs repair of reproduced P0s and blocking conformance gaps at either severity and deferral of only non-blocking P1 observations without offering an ordinary fresh-start command
 
 #### Scenario: Historical P1-only FINDINGS remains unapproved
 
-- **WHEN** a stored `FINDINGS` record contains only P1 observations
-- **THEN** the unit stays in `needs_repair` and unapproved, the record is not converted into `PASS`, and no ordinary fresh-start remedy is offered
+- **WHEN** a stored `FINDINGS` record contains only non-blocking P1 observations
+- **THEN** the unit stays in `needs_repair` and unapproved, the record is not converted into `PASS`, no repair of those non-blocking observations is demanded, and no ordinary fresh-start remedy is offered
 
 #### Scenario: Owner exception is separate from routine guidance
 
@@ -1737,4 +1808,5 @@ Initial and repeated `FINDINGS` presentations SHALL name the unit, verdict, dige
 #### Scenario: OpenSpec panel drafts follow review disposition
 
 - **WHEN** the OpenSpec panel renders a current `FINDINGS` or terminal `ERROR` unit
-- **THEN** it distinguishes P0 repair from P1 deferral and does not offer an ordinary retry command for a terminal unchanged `ERROR`; transport-error retries remain available
+- **THEN** it distinguishes repair of reproduced P0s and blocking conformance gaps, including P1 conformance gaps, from deferral of non-blocking P1 observations and does not offer an ordinary retry command for a terminal unchanged `ERROR`
+- **AND** transport-error retries remain available and a confirmed `CYBER_POLICY` refusal retains its existing operator-confirmed recovery guidance

@@ -89,7 +89,7 @@ window.__ModuleLoader__.load({
         case "refresh-review":
           return `The AI spec review of the OpenSpec change ${name} is outdated because the plan changed after the review. Re-run it with ${review} and report the verdict.`;
         case "fix-findings":
-          return `The AI spec review of the OpenSpec change ${name} reported ${String(findings)} findings. Repair reproduced P0 blockers, defer P1 observations in local review records, and re-review only after the reviewed inputs change; do not start an ordinary unchanged round. An exceptional unchanged round requires the owner's separate direct confirmation.`;
+          return `The AI spec review of the OpenSpec change ${name} reported ${String(findings)} findings. Repair reproduced P0 blockers and blocking conformance gaps (including P1 spec-conformance findings), defer only non-blocking P1 observations in local review records, and re-review only after the reviewed inputs change; do not start an ordinary unchanged round. An exceptional unchanged round requires the owner's separate direct confirmation.`;
         case "retry-review":
           return `The AI spec review of the OpenSpec change ${name} failed. A start or transport ERROR keeps its bounded retry; a terminal invalid-output ERROR at unchanged inputs is suppressed until the reviewed inputs change or the owner separately authorizes one exceptional round. Report the verdict or why it could not start.`;
         case "start-integration-review":
@@ -97,7 +97,7 @@ window.__ModuleLoader__.load({
         case "refresh-integration-review":
           return `The AI integration review of the OpenSpec change ${name} is outdated because the worktree changed after the review. Re-run it with ${integration} and report the verdict.`;
         case "fix-integration-findings":
-          return `The AI integration review of the OpenSpec change ${name} reported ${String(findings)} findings. Repair reproduced P0 blockers, defer P1 observations in local review records, and re-review only after the reviewed inputs or conflict coverage change; do not start an ordinary unchanged round. An exceptional unchanged round requires the owner's separate direct confirmation.`;
+          return `The AI integration review of the OpenSpec change ${name} reported ${String(findings)} findings. Repair reproduced P0 blockers and blocking conformance gaps (including P1 conformance ledger gaps), defer only non-blocking P1 observations in local review records, and re-review only after the reviewed inputs or conflict coverage change; do not start an ordinary unchanged round. An exceptional unchanged round requires the owner's separate direct confirmation.`;
         case "retry-integration-review":
           return `The AI integration review of the OpenSpec change ${name} failed. A start or transport ERROR keeps its bounded retry; a terminal invalid-output ERROR at unchanged inputs is suppressed until the reviewed inputs or conflict coverage change or the owner separately authorizes one exceptional round. Report the verdict or why it could not start.`;
       }

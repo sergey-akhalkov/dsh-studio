@@ -1705,7 +1705,7 @@ async function settleFromRecord(input, record, recordPath, now) {
  * carry no verdict, so they never settle a round and the next close retries it.
  */
 const TERMINAL_ERROR_CLASS = 'invalid-output';
-/** Whether an ERROR record carries the terminal failure class. */
+/** Whether an ERROR record carries the invalid-output failure class alone; use isTerminalReviewRecord for a full persisted record. */
 export function isTerminalReviewError(failureClass) {
     return failureClass === TERMINAL_ERROR_CLASS;
 }
@@ -1962,7 +1962,7 @@ export function reviewDisposition(input) {
     if (settled.verdict === 'FINDINGS')
         return 'needs_repair';
     if (settled.verdict === 'ERROR') {
-        return isTerminalReviewError(settled.record.failureClass) ? 'review_error' : 'due';
+        return isTerminalReviewRecord({ ...settled.record, verdict: 'ERROR' }) ? 'review_error' : 'due';
     }
     return 'due';
 }
