@@ -6,7 +6,7 @@ import { cleanTransitionWorktreeCurrent, currentSpecDigest, MAX_REVIEW_RECORD_BY
 import { isInside } from './fs-change.js';
 import { defaultGit } from './git.js';
 import { SESSION_ID } from './involvement.js';
-import { conflictObligationStatus, verifyIntegrationCoverage, } from './merge-authorization.js';
+import { conflictObligationStatus, verifyIntegrationCoverage } from './merge-authorization.js';
 import { checkedTaskLines, portableTaskReview, reviewerBinding, } from './parity.js';
 import { localRecordError } from './projection.js';
 import { concentratedFindingClasses, currentReviewUnitDigests, localReviewRecordPath, reviewPhase, sanitizeReviewText, workspacePattern, } from './review.js';
