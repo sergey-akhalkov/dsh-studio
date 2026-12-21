@@ -209,7 +209,10 @@ export interface ChangeDependency {
     readonly predecessor: string;
     readonly kind: ChangeDependencyKind;
     readonly prerequisite: string;
+    /** Pinned input revision, updated to the applied revision after reconciliation. */
     readonly requiredRevision?: string;
+    /** Last confirmed revision of this input adopted by the consumer. */
+    readonly appliedRevision?: string;
 }
 export interface ChangeDeliveryState {
     readonly milestone: DeliveryMilestone;

@@ -14,7 +14,6 @@ import {
 import { defaultGit, isAncestor, resolveCommit } from '../git.js'
 import type { HostAuth } from '../host-auth.js'
 import { startTagsOf } from '../lanes.js'
-import { verifyMergeCommit } from '../merge-authorization.js'
 import {
   buildCheckpointCoverage,
   issueCapacityDeferral,
@@ -63,6 +62,7 @@ import {
   evaluateChangeDependencies,
   type ParentRevisionObservation,
   reconcileDependentInputs,
+  verifiedDependencyCommitParents,
 } from './dependencies.js'
 import type {
   AssignmentSubmission,
@@ -85,6 +85,7 @@ import {
   type VerifyIntegrationBatchResult,
   validateBatchCoverage,
   verifyAdministrativeTransition,
+  verifyBaseTransitionForBatch,
 } from './integration.js'
 import type { AssessmentMetricInput } from './metrics.js'
 import {
@@ -666,6 +667,68 @@ function resolveIntegrationReturn(
   return { kind: 'ready', recipient: assignment.leadSessionId }
 }
 
+function resolveWorkerReturn(
+  state: ExecutionRegistryState,
+  obligation: LeadReturnObligation,
+): { readonly kind: 'ready'; readonly recipient: string } | { readonly kind: 'waiting' } {
+  let change = obligation.change
+  if (change === undefined) {
+    const summary = state.executions[obligation.executionId]
+    const lane = summary?.lanes.find((entry) => entry.id === obligation.laneId)
+    const unit = summary?.units.find((entry) => entry.id === lane?.unitId)
+    change = unit?.change
+  }
+  const assignment = change === undefined ? undefined : state.changeLeads?.[change]
+  if (assignment !== undefined) {
+    if (assignment.state !== 'active' || assignment.leadSessionId === undefined) {
+      return { kind: 'waiting' }
+    }
+    return { kind: 'ready', recipient: assignment.leadSessionId }
+  }
+  const summary = state.executions[obligation.executionId]
+  const recipient =
+    summary?.rootSessionId ??
+    (obligation.rootSessionId === '' ? undefined : obligation.rootSessionId)
+  return recipient === undefined ? { kind: 'waiting' } : { kind: 'ready', recipient }
+}
+
+function rootIntegrationOwnershipDenial(
+  state: ExecutionRegistryState,
+  ownerSessionId: string,
+  changes: readonly string[],
+): string | undefined {
+  if (ownerSessionId.trim() === '') {
+    return 'the root integration caller session is missing'
+  }
+  for (const change of changes) {
+    const assignment = state.changeLeads?.[change]
+    if (assignment === undefined) {
+      return `change "${change}" has no Change Lead assignment owned by this root session`
+    }
+    if (assignment.rootSessionId !== ownerSessionId) {
+      return `change "${change}" belongs to another root session`
+    }
+    const execution = state.executions[assignment.rootExecutionId]
+    if (execution === undefined || execution.rootSessionId !== ownerSessionId) {
+      return `change "${change}" has no owning root execution for this session`
+    }
+    const authorization = state.authorizations[execution.authorizationId]
+    if (authorization === undefined || authorization.rootSessionId !== ownerSessionId) {
+      return `change "${change}" has no root authorization for this session`
+    }
+    if (
+      state.stopped[execution.executionId] !== undefined ||
+      execution.state === 'stopping' ||
+      execution.state === 'stopped' ||
+      execution.state === 'completed' ||
+      execution.state === 'failed'
+    ) {
+      return `the owning root execution for change "${change}" is stopped or terminal`
+    }
+  }
+  return undefined
+}
+
 function leadReturnObligationFor(
   state: ExecutionRegistryState,
   assignment: ChangeLeadAssignment,
@@ -726,151 +789,6 @@ function assignmentSatisfiesCompletionBoundary(
     assignment.state !== 'replaced' &&
     delivery.implementationRevision !== undefined
   )
-}
-
-function isPreservedBaseTransitionPath(path: string): boolean {
-  const normalized = path.replaceAll('\\', '/')
-  // Only non-shipped documentation changes preserve coverage; shipped
-  // instruction assets, generated copies, manifests and code require a batch.
-  if (
-    normalized.startsWith('packages/') ||
-    normalized.startsWith('assets/') ||
-    normalized.includes('/assets/') ||
-    normalized.startsWith('scripts/') ||
-    normalized.startsWith('.github/') ||
-    normalized.includes('/lib/') ||
-    normalized.startsWith('node_modules/')
-  ) {
-    return false
-  }
-  return normalized.startsWith('docs/') || /\.(?:md|mdx)$/iu.test(normalized)
-}
-
-async function changedPathsBetween(
-  workspace: string,
-  from: string,
-  to: string,
-): Promise<readonly string[] | undefined> {
-  try {
-    const raw = await defaultGit(['diff', '--name-only', from, to], workspace)
-    return raw
-      .toString('utf8')
-      .split(/\r?\n/u)
-      .map((line) => line.trim())
-      .filter((line) => line !== '')
-  } catch {
-    return undefined
-  }
-}
-
-async function verifyBaseTransitionForBatch(input: {
-  readonly targetWorkspace: string
-  readonly batch: IntegrationBatchRecord
-  readonly currentBase: string
-  readonly inputChange: string
-}): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
-  let commits: string[]
-  try {
-    const raw = await defaultGit(
-      [
-        'rev-list',
-        '--reverse',
-        '--first-parent',
-        `${input.batch.targetBaseHead}..${input.currentBase}`,
-      ],
-      input.targetWorkspace,
-    )
-    commits = raw
-      .toString('utf8')
-      .split(/\r?\n/u)
-      .map((line) => line.trim())
-      .filter((line) => line !== '')
-  } catch {
-    return { ok: false, reason: 'the target base commits cannot be inspected' }
-  }
-  if (commits.length === 0) {
-    return { ok: false, reason: 'the target base transition has no inspectable commit' }
-  }
-  const batchHeads = new Map(
-    input.batch.candidates.map((candidate) => [candidate.head, candidate.change]),
-  )
-  const batchChanges = new Set([
-    input.inputChange,
-    ...input.batch.candidates.map((candidate) => candidate.change),
-  ])
-  for (const commit of commits) {
-    let parents: string[]
-    try {
-      const raw = await defaultGit(
-        ['rev-list', '--parents', '-n', '1', commit],
-        input.targetWorkspace,
-      )
-      parents = raw.toString('utf8').trim().split(/\s+/u).slice(1)
-    } catch {
-      return { ok: false, reason: `target base commit ${commit} parents cannot be read` }
-    }
-    const previous = parents[0]
-    if (previous === undefined) {
-      return { ok: false, reason: `target base commit ${commit} has no parent` }
-    }
-    const mergedHeads = parents.slice(1)
-    if (mergedHeads.length > 0 && mergedHeads.every((head) => batchHeads.has(head))) {
-      let verified = true
-      for (const head of mergedHeads) {
-        const invalid = await verifyMergeCommit(
-          {
-            workspace: input.targetWorkspace,
-            previousHead: previous,
-            baseHead: head,
-            commit,
-          },
-          defaultGit,
-        )
-        if (invalid !== undefined) {
-          verified = false
-          break
-        }
-      }
-      if (verified) continue
-    }
-    const changed = await changedPathsBetween(input.targetWorkspace, previous, commit)
-    if (changed === undefined) {
-      return { ok: false, reason: `target base commit ${commit} changed paths cannot be read` }
-    }
-    for (const path of changed) {
-      const activeMatch = /^openspec\/changes\/([a-z0-9][a-z0-9-]*)\//u.exec(path)
-      if (activeMatch?.[1] !== undefined && activeMatch[1] !== 'archive') {
-        batchChanges.add(activeMatch[1])
-      }
-      const archiveMatch =
-        /^openspec\/changes\/archive\/\d{4}-\d{2}-\d{2}-([a-z0-9][a-z0-9-]*)\//u.exec(path)
-      if (archiveMatch?.[1] !== undefined) batchChanges.add(archiveMatch[1])
-    }
-    let adminVerified = false
-    for (const change of batchChanges) {
-      const transition = await verifyAdministrativeTransition({
-        workspace: input.targetWorkspace,
-        change,
-        reviewedHead: previous,
-        head: commit,
-        runGit: defaultGit,
-      })
-      if (transition?.verified === true) {
-        adminVerified = true
-        break
-      }
-    }
-    if (adminVerified) continue
-    if (changed.every(isPreservedBaseTransitionPath)) continue
-    return {
-      ok: false,
-      reason: `target base commit ${commit} changed covered inputs: ${changed
-        .filter((path) => !isPreservedBaseTransitionPath(path))
-        .slice(0, 5)
-        .join(', ')}`,
-    }
-  }
-  return { ok: true }
 }
 
 function dependencyFactsForLeads(state: ExecutionRegistryState): DependencyFact[] {
@@ -953,21 +871,19 @@ function gitAncestorAt(
 }
 
 function observedLaneRevision(lane: ExecutionLane): string | undefined {
-  if (lane.worktree !== undefined && lane.worktree !== '') {
-    try {
-      const head = execFileSync('git', ['rev-parse', 'HEAD'], {
-        cwd: lane.worktree,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        windowsHide: true,
-        timeout: 5_000,
-      }).trim()
-      if (head !== '') return head
-    } catch {
-      // Fall back to the persisted observation when the worktree is unreadable.
-    }
+  if (lane.worktree === undefined || lane.worktree === '') return undefined
+  try {
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: lane.worktree,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: 5_000,
+    }).trim()
+    return head === '' ? undefined : head
+  } catch {
+    return undefined
   }
-  return lane.baseRevision !== undefined && lane.baseRevision !== '' ? lane.baseRevision : undefined
 }
 
 /**
@@ -1026,7 +942,7 @@ function verifiedDependencyWorld(
     const parent = state.changeLeads?.[dependency.predecessor]
     if (parent === undefined) continue
     const actual = parentInputRevisionFor(dependency.kind, parent.delivery)
-    const pinned = dependency.requiredRevision ?? actual
+    const pinned = dependencyAppliedRevision(dependency) ?? actual
     if (pinned === undefined) continue
     const cwd = workspace !== '' ? workspace : parent.canonicalWorkspace
     if (actual !== undefined && actual !== pinned && gitAncestorAt(cwd, pinned, actual, cache)) {
@@ -1049,9 +965,30 @@ function parentInputRevisionFor(
   kind: ChangeDependencyKindName,
   delivery: ChangeDeliveryState,
 ): string | undefined {
-  if (kind === 'completion') return delivery.archivedRevision ?? delivery.mergedRevision
+  if (kind === 'completion') return delivery.archivedRevision
   if (kind === 'contract') return delivery.contractRevision
-  return delivery.implementationRevision ?? delivery.archivedRevision ?? delivery.mergedRevision
+  return delivery.implementationRevision ?? delivery.mergedRevision
+}
+
+function dependencyAppliedRevision(dependency: ChangeDependency): string | undefined {
+  return dependency.appliedRevision ?? dependency.requiredRevision
+}
+
+function pendingInputReconciliationIds(
+  state: ExecutionRegistryState,
+  change: string,
+): readonly string[] {
+  const pending: string[] = []
+  for (const dependency of Object.values(state.changeDependencies ?? {})) {
+    if (dependency.change !== change) continue
+    const parent = state.changeLeads?.[dependency.predecessor]
+    if (parent === undefined) continue
+    const currentParent = parentInputRevisionFor(dependency.kind, parent.delivery)
+    const applied = dependencyAppliedRevision(dependency)
+    if (currentParent === undefined || applied === undefined || applied === currentParent) continue
+    pending.push(...inputReconciliationObligationIds(dependency.predecessor, currentParent))
+  }
+  return [...new Set(pending)]
 }
 
 function dependencyVerificationInputs(
@@ -1064,7 +1001,7 @@ function dependencyVerificationInputs(
     const parent = state.changeLeads?.[dependency.predecessor]
     const revision =
       parent === undefined
-        ? dependency.requiredRevision
+        ? dependencyAppliedRevision(dependency)
         : parentInputRevisionFor(dependency.kind, parent.delivery)
     if (revision !== undefined) inputs[dependency.predecessor] = revision
   }
@@ -1133,11 +1070,7 @@ function applyParentInputReconciliation(input: {
   }> = []
   const previousContract = input.previous.contractRevision
   const updatedContract = input.updated.contractRevision
-  if (
-    previousContract !== undefined &&
-    updatedContract !== undefined &&
-    previousContract !== updatedContract
-  ) {
+  if (updatedContract !== undefined && previousContract !== updatedContract) {
     observations.push({
       kinds: ['contract'],
       update: {
@@ -1147,18 +1080,35 @@ function applyParentInputReconciliation(input: {
       },
     })
   }
-  if (
-    input.updated.implementationRevision !== undefined &&
-    input.previous.implementationRevision !== input.updated.implementationRevision
-  ) {
-    observations.push({
-      kinds: ['implementation'],
-      update: {
-        change: input.parentChange,
-        previousRevision: input.previous.implementationRevision ?? '',
-        newRevision: input.updated.implementationRevision,
-      },
-    })
+  if (input.updated.implementationRevision !== input.previous.implementationRevision) {
+    const updatedImplementation =
+      input.updated.implementationRevision ?? input.updated.mergedRevision
+    const previousImplementation =
+      input.previous.implementationRevision ?? input.previous.mergedRevision
+    if (updatedImplementation !== undefined && updatedImplementation !== previousImplementation) {
+      observations.push({
+        kinds: ['implementation'],
+        update: {
+          change: input.parentChange,
+          previousRevision: previousImplementation ?? '',
+          newRevision: updatedImplementation,
+        },
+      })
+    }
+  } else if (input.updated.mergedRevision !== input.previous.mergedRevision) {
+    if (input.updated.implementationRevision === undefined) {
+      const updatedImplementation = input.updated.mergedRevision
+      if (updatedImplementation !== undefined) {
+        observations.push({
+          kinds: ['implementation'],
+          update: {
+            change: input.parentChange,
+            previousRevision: input.previous.mergedRevision ?? '',
+            newRevision: updatedImplementation,
+          },
+        })
+      }
+    }
   }
   if (
     input.updated.archivedRevision !== undefined &&
@@ -1183,23 +1133,15 @@ function applyParentInputReconciliation(input: {
         consumer: dependency.change,
         predecessor: dependency.predecessor,
         kind: dependency.kind,
-        ...(dependency.requiredRevision === undefined
+        ...(dependencyAppliedRevision(dependency) === undefined
           ? {}
-          : { pinnedRevision: dependency.requiredRevision }),
+          : { pinnedRevision: dependencyAppliedRevision(dependency) }),
       }))
     if (tracked.length === 0) continue
     const result = reconcileDependentInputs({ tracked, updates: [observation.update] })
     for (const affected of result.affected) {
       addAffected(affected.consumer, affected.predecessor, affected.newRevision)
     }
-  }
-  for (const dependency of dependencies) {
-    const parentRevision = parentInputRevisionFor(dependency.kind, input.updated)
-    if (parentRevision === undefined || dependency.requiredRevision === undefined) continue
-    if (dependency.requiredRevision === parentRevision) continue
-    const consumer = leads[dependency.change]
-    if (consumer === undefined) continue
-    addAffected(dependency.change, dependency.predecessor, parentRevision)
   }
   let changed = false
   for (const [consumerChange, entries] of affectedConsumers) {
@@ -2299,17 +2241,18 @@ export class ContinuousExecutionManager implements ExecutionService {
             const change = unit?.change
             const assignment = change === undefined ? undefined : base.changeLeads?.[change]
             const responsibleLead =
-              assignment !== undefined &&
-              (assignment.state === 'active' || assignment.state === 'parked')
+              assignment !== undefined && assignment.state === 'active'
                 ? assignment.leadSessionId
                 : undefined
             obligations[obligationId] = {
               obligationId,
               executionId: summary.executionId,
-              rootSessionId: responsibleLead ?? summary.rootSessionId,
+              rootSessionId:
+                assignment === undefined ? summary.rootSessionId : (responsibleLead ?? ''),
               workspace,
               laneId: attempt.laneId,
               assignmentId: attempt.assignmentId,
+              ...(change === undefined ? {} : { change }),
               kind: 'worker_completion',
               state: 'pending',
               attempts: 0,
@@ -2377,16 +2320,21 @@ export class ContinuousExecutionManager implements ExecutionService {
           continue
         }
         recipient = resolved.recipient
-      } else if (
-        this.executionClosed(freshState, obligation.executionId) ||
-        summary?.cancellationGeneration !== obligation.generation
-      ) {
-        await this.updateLeadObligation(workspace, obligation.obligationId, {
-          state: 'blocked',
-          reason: 'the execution is stopped or terminal',
-          updatedAt: now,
-        })
-        continue
+      } else {
+        if (
+          this.executionClosed(freshState, obligation.executionId) ||
+          summary?.cancellationGeneration !== obligation.generation
+        ) {
+          await this.updateLeadObligation(workspace, obligation.obligationId, {
+            state: 'blocked',
+            reason: 'the execution is stopped or terminal',
+            updatedAt: now,
+          })
+          continue
+        }
+        const resolved = resolveWorkerReturn(freshState, obligation)
+        if (resolved.kind === 'waiting') continue
+        recipient = resolved.recipient
       }
       const current = freshState.leadObligations?.[obligation.obligationId]
       if (current === undefined || current.state !== 'pending') continue
@@ -2459,26 +2407,33 @@ export class ContinuousExecutionManager implements ExecutionService {
               }
             }
             liveRecipient = resolved.recipient
-          } else if (
-            this.executionClosed(base, live.executionId) ||
-            liveSummary?.cancellationGeneration !== live.generation
-          ) {
-            return {
-              state: {
-                ...base,
-                leadObligations: {
-                  ...managerState.leadObligations,
-                  [live.obligationId]: {
-                    ...live,
-                    state: 'blocked',
-                    reason: 'the execution is stopped or terminal',
-                    updatedAt: now,
+          } else {
+            if (
+              this.executionClosed(base, live.executionId) ||
+              liveSummary?.cancellationGeneration !== live.generation
+            ) {
+              return {
+                state: {
+                  ...base,
+                  leadObligations: {
+                    ...managerState.leadObligations,
+                    [live.obligationId]: {
+                      ...live,
+                      state: 'blocked',
+                      reason: 'the execution is stopped or terminal',
+                      updatedAt: now,
+                    },
                   },
                 },
-              },
-              changed: true,
-              result: undefined,
+                changed: true,
+                result: undefined,
+              }
             }
+            const resolved = resolveWorkerReturn(base, live)
+            if (resolved.kind === 'waiting') {
+              return { state: base, changed: false, result: undefined }
+            }
+            liveRecipient = resolved.recipient
           }
           if (live.attempts >= live.maxAttempts) {
             return {
@@ -2639,7 +2594,10 @@ export class ContinuousExecutionManager implements ExecutionService {
               this.assessMilestones(workspace, state, [executionId], observedAt ?? this.now()),
           },
         )
-        if (result.ok) this.notifyScheduler(workspace, schedulerEventKind(kind), executionId)
+        if (result.ok) {
+          await this.reconcileChangeLeadInputs(workspace)
+          this.notifyScheduler(workspace, schedulerEventKind(kind), executionId)
+        }
         return result
       } catch (error) {
         return this.stateFailure(error)
@@ -2693,6 +2651,7 @@ export class ContinuousExecutionManager implements ExecutionService {
         },
         150,
       )
+      await this.reconcileChangeLeadInputs(workspace)
       this.notifyScheduler(workspace, schedulerEventKind(kind))
     } catch {
       // A milestone observation never breaks the Host turn.
@@ -2735,6 +2694,7 @@ export class ContinuousExecutionManager implements ExecutionService {
         },
         150,
       )
+      await this.reconcileChangeLeadInputs(workspace)
       this.notifyScheduler(workspace, schedulerEventKind(kind))
     } catch {
       // A milestone observation never breaks the Host turn.
@@ -2772,8 +2732,21 @@ export class ContinuousExecutionManager implements ExecutionService {
             continue
           }
           const parentRevision = parentInputRevisionFor(dependency.kind, parent.delivery)
-          if (parentRevision === undefined || dependency.requiredRevision === undefined) continue
-          if (dependency.requiredRevision === parentRevision) continue
+          const applied = dependencyAppliedRevision(dependency)
+          if (parentRevision === undefined || applied === undefined) continue
+          if (applied === parentRevision) continue
+          const requiredIds = inputReconciliationObligationIds(
+            dependency.predecessor,
+            parentRevision,
+          )
+          if (
+            requiredIds.every(
+              (id) =>
+                consumer.obligations.includes(id) || consumer.delivery.outstanding.includes(id),
+            )
+          ) {
+            continue
+          }
           const next = withInputReconciliationObligations(
             consumer,
             dependency.predecessor,
@@ -2916,6 +2889,7 @@ export class ContinuousExecutionManager implements ExecutionService {
       runtime: runtimeSnapshots,
       leadRoots,
       dependencyWorld: verifiedDependencyWorld(workspace, state),
+      dependencyCheckoutsAuthoritative: true,
     }
   }
 
@@ -4019,31 +3993,37 @@ export class ContinuousExecutionManager implements ExecutionService {
       for (const lane of execution.lanes) {
         const unit = execution.units.find((entry) => entry.id === lane.unitId)
         const change = unit?.change
-        if (
-          change !== undefined &&
-          lane.baseRevision !== undefined &&
-          lane.baseRevision !== '' &&
-          checkouts[change] === undefined
-        ) {
-          checkouts[change] = lane.baseRevision
-        }
+        if (change === undefined || checkouts[change] !== undefined) continue
+        const observed = observedLaneRevision(lane)
+        if (observed !== undefined) checkouts[change] = observed
       }
     }
     for (const lead of Object.values(state.changeLeads ?? {})) {
-      if (
-        checkouts[lead.change] === undefined &&
-        lead.delivery.baseRevision !== undefined &&
-        lead.delivery.baseRevision !== ''
-      ) {
-        checkouts[lead.change] = lead.delivery.baseRevision
+      if (checkouts[lead.change] !== undefined) continue
+      try {
+        const observed = execFileSync('git', ['rev-parse', 'HEAD'], {
+          cwd: lead.canonicalWorkspace,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          windowsHide: true,
+          timeout: 5_000,
+        }).trim()
+        if (observed !== '') checkouts[lead.change] = observed
+      } catch {
+        // An unreadable checkout stays unobserved and fails closed.
       }
     }
+    const commitParents = verifiedDependencyCommitParents(state, checkouts)
     const report = evaluateChangeDependencies({
       changes: names.map((change) => ({
         change,
         dependencies: dependencies.filter((dependency) => dependency.change === change),
       })),
-      world: { facts: dependencyFactsForLeads(state), checkouts },
+      world: {
+        facts: dependencyFactsForLeads(state),
+        checkouts,
+        ...(Object.keys(commitParents).length === 0 ? {} : { commitParents }),
+      },
     })
     for (const change of changes) {
       const readiness = report.changes.find((entry) => entry.change === change)
@@ -4384,6 +4364,7 @@ export class ContinuousExecutionManager implements ExecutionService {
   }
 
   async completionRefusal(request: ManagedCompletionGuardInput): Promise<string | undefined> {
+    if (this.enabled && !this.disposed) await this.reconcileChangeLeadInputs(request.workspace)
     const loaded = await this.readVerified(request.workspace)
     if (loaded.status === 'missing') return undefined
     if (loaded.status === 'unavailable') {
@@ -4456,13 +4437,9 @@ export class ContinuousExecutionManager implements ExecutionService {
     const changedUnits = (summary?.units ?? [])
       .map((unit) => unit.change)
       .filter((change): change is string => change !== undefined)
-    const missingAssignments =
-      Object.keys(state.changeLeads ?? {}).length === 0
-        ? []
-        : [...new Set(changedUnits)].filter((change) => state.changeLeads?.[change] === undefined)
-    if (missingAssignments.length > 0) {
-      return `managed completion refused: authorized change(s) have no Change Lead assignment: ${missingAssignments.slice(0, 5).join(', ')}${missingAssignments.length > 5 ? ' …' : ''}`
-    }
+    const missingAssignments = [...new Set(changedUnits)].filter(
+      (change) => state.changeLeads?.[change] === undefined,
+    )
     const completionBlocker = this.changeCompletionBlocker(state, changedUnits)
     if (completionBlocker !== undefined) {
       return `managed completion refused: ${completionBlocker}`
@@ -4499,7 +4476,12 @@ export class ContinuousExecutionManager implements ExecutionService {
       completion,
       obligations: obligated,
     }
-    return managedCompletionRefusal(input)
+    const refusal = managedCompletionRefusal(input)
+    if (refusal !== undefined) return refusal
+    if (missingAssignments.length > 0) {
+      return `managed completion refused: authorized change(s) have no Change Lead assignment: ${missingAssignments.slice(0, 5).join(', ')}${missingAssignments.length > 5 ? ' …' : ''}`
+    }
+    return undefined
   }
 
   async resolveLaneStart(
@@ -4685,7 +4667,8 @@ export class ContinuousExecutionManager implements ExecutionService {
       blockedLaneIds: summary.lanes
         .filter((lane) => lane.state === 'blocked')
         .map((lane) => lane.id),
-      ...(state.changeLeads === undefined
+      ...(state.changeLeads === undefined &&
+      !summary.units.some((unit) => unit.change !== undefined)
         ? {}
         : {
             changePortfolio: projectChangePortfolio(state, {
@@ -5256,7 +5239,11 @@ export class ContinuousExecutionManager implements ExecutionService {
           (dependency) => dependency.change === input.change,
         )
         const existingPending = [
-          ...new Set([...existing.obligations, ...existing.delivery.outstanding]),
+          ...new Set([
+            ...existing.obligations,
+            ...existing.delivery.outstanding,
+            ...pendingInputReconciliationIds(state, input.change),
+          ]),
         ].filter(isInputReconciliationObligation)
         const nextCompleted = new Set(input.completedOperations ?? existing.completedOperations)
         const remainingPending = existingPending.filter((id) => !nextCompleted.has(id))
@@ -5331,7 +5318,10 @@ export class ContinuousExecutionManager implements ExecutionService {
           const parent = state.changeLeads?.[dependency.predecessor]
           if (parent === undefined) continue
           const currentParent = parentInputRevisionFor(dependency.kind, parent.delivery)
-          if (currentParent === undefined || dependency.requiredRevision === currentParent) continue
+          const applied = dependencyAppliedRevision(dependency)
+          if (currentParent === undefined || applied === undefined || applied === currentParent) {
+            continue
+          }
           const [reconcileId, reverifyId] = inputReconciliationObligationIds(
             dependency.predecessor,
             currentParent,
@@ -5425,7 +5415,10 @@ export class ContinuousExecutionManager implements ExecutionService {
           const parent = state.changeLeads?.[dependency.predecessor]
           if (parent === undefined) continue
           const currentParent = parentInputRevisionFor(dependency.kind, parent.delivery)
-          if (currentParent === undefined || dependency.requiredRevision === currentParent) continue
+          const applied = dependencyAppliedRevision(dependency)
+          if (currentParent === undefined || applied === undefined || applied === currentParent) {
+            continue
+          }
           const [reconcileId, reverifyId] = inputReconciliationObligationIds(
             dependency.predecessor,
             currentParent,
@@ -5438,7 +5431,11 @@ export class ContinuousExecutionManager implements ExecutionService {
           ) {
             continue
           }
-          nextDependencies[dependency.id] = { ...dependency, requiredRevision: currentParent }
+          nextDependencies[dependency.id] = {
+            ...dependency,
+            requiredRevision: currentParent,
+            appliedRevision: currentParent,
+          }
           dependenciesChanged = true
         }
         if (delivery.milestone === 'ready_for_merge') {
@@ -5771,6 +5768,7 @@ export class ContinuousExecutionManager implements ExecutionService {
         reason: 'the execution service is disposed',
       }
     }
+    await this.reconcileChangeLeadInputs(workspace)
     const loaded = await this.readVerified(workspace)
     if (loaded.status === 'unavailable') {
       return { ok: false, code: 'STATE_UNAVAILABLE', reason: loaded.reason }
@@ -5785,16 +5783,20 @@ export class ContinuousExecutionManager implements ExecutionService {
       }
     }
     const requested = input.changes === undefined ? undefined : new Set(input.changes)
-    if (requested !== undefined && input.ownerSessionId !== undefined) {
-      for (const change of requested) {
-        const owned = state.changeLeads?.[change]
-        if (owned !== undefined && owned.rootSessionId !== input.ownerSessionId) {
-          return {
-            ok: false,
-            code: 'OWNERSHIP_DENIED',
-            reason: `change "${change}" is owned by another root session`,
-            failedChange: change,
-          }
+    if (input.ownerSessionId !== undefined) {
+      const ownedChanges =
+        requested === undefined
+          ? Object.values(state.changeLeads ?? {})
+              .filter((assignment) => assignment.rootSessionId === input.ownerSessionId)
+              .map((assignment) => assignment.change)
+          : [...requested].filter((change) => state.changeLeads?.[change] !== undefined)
+      const denial = rootIntegrationOwnershipDenial(state, input.ownerSessionId, ownedChanges)
+      if (denial !== undefined) {
+        return {
+          ok: false,
+          code: 'OWNERSHIP_DENIED',
+          reason: denial,
+          ...(ownedChanges[0] === undefined ? {} : { failedChange: ownedChanges[0] }),
         }
       }
     }
@@ -5946,15 +5948,16 @@ export class ContinuousExecutionManager implements ExecutionService {
     if (loaded.status === 'unavailable') {
       return { ok: false, code: 'STATE_UNAVAILABLE', reason: loaded.reason }
     }
-    const batches = Object.values(loaded.state.integrationBatches ?? {})
-      .filter(
-        (batch) =>
-          input.ownerSessionId === undefined ||
-          batch.candidates.every(
-            (candidate) =>
-              loaded.state.changeLeads?.[candidate.change]?.rootSessionId === input.ownerSessionId,
-          ),
-      )
+    const allBatches = Object.values(loaded.state.integrationBatches ?? {})
+    const owned = (batch: IntegrationBatchRecord): boolean =>
+      input.ownerSessionId === undefined ||
+      rootIntegrationOwnershipDenial(
+        loaded.state,
+        input.ownerSessionId,
+        batch.candidates.map((candidate) => candidate.change),
+      ) === undefined
+    const batches = allBatches
+      .filter(owned)
       .sort(
         (left, right) =>
           left.createdAt - right.createdAt || left.batchId.localeCompare(right.batchId),
@@ -5962,6 +5965,17 @@ export class ContinuousExecutionManager implements ExecutionService {
     if (input.batchId === undefined) return { ok: true, batches }
     const batch = batches.find((entry) => entry.batchId === input.batchId)
     if (batch === undefined) {
+      const existing = allBatches.find((entry) => entry.batchId === input.batchId)
+      if (existing !== undefined && input.ownerSessionId !== undefined) {
+        const denial = rootIntegrationOwnershipDenial(
+          loaded.state,
+          input.ownerSessionId,
+          existing.candidates.map((candidate) => candidate.change),
+        )
+        if (denial !== undefined) {
+          return { ok: false, code: 'OWNERSHIP_DENIED', reason: denial }
+        }
+      }
       return {
         ok: false,
         code: 'BATCH_NOT_FOUND',
@@ -5979,6 +5993,7 @@ export class ContinuousExecutionManager implements ExecutionService {
     if (this.disposed) {
       return { ok: false, code: 'STATE_UNAVAILABLE', reason: 'the execution service is disposed' }
     }
+    await this.reconcileChangeLeadInputs(workspace)
     const now = input.now ?? this.now()
     type ReserveStep =
       | { readonly final: VerifyQueuedIntegrationBatchResult }
@@ -6001,13 +6016,15 @@ export class ContinuousExecutionManager implements ExecutionService {
             },
           }
         }
-        if (
-          input.ownerSessionId !== undefined &&
-          !batch.candidates.every(
-            (candidate) =>
-              state.changeLeads?.[candidate.change]?.rootSessionId === input.ownerSessionId,
-          )
-        ) {
+        const ownershipDenial =
+          input.ownerSessionId === undefined
+            ? undefined
+            : rootIntegrationOwnershipDenial(
+                state,
+                input.ownerSessionId,
+                batch.candidates.map((candidate) => candidate.change),
+              )
+        if (ownershipDenial !== undefined) {
           return {
             state: base,
             changed: false,
@@ -6015,7 +6032,7 @@ export class ContinuousExecutionManager implements ExecutionService {
               final: {
                 ok: false,
                 code: 'OWNERSHIP_DENIED',
-                reason: 'the batch belongs to another root session or an unowned assignment',
+                reason: ownershipDenial,
               },
             },
           }
@@ -6203,7 +6220,7 @@ export class ContinuousExecutionManager implements ExecutionService {
       code: string,
       reason: string,
       extra: { readonly failedChange?: string; readonly batchId?: string } = {},
-    ): RootIntegrationResult => ({
+    ): Extract<RootIntegrationResult, { readonly ok: false }> => ({
       ok: false,
       code,
       reason,
@@ -6213,6 +6230,7 @@ export class ContinuousExecutionManager implements ExecutionService {
     if (this.disposed) {
       return fail('CAPABILITY_UNAVAILABLE', 'the execution service is disposed')
     }
+    await this.reconcileChangeLeadInputs(workspace)
     const loaded = await this.readVerified(workspace)
     if (loaded.status === 'unavailable') {
       return fail('STATE_UNAVAILABLE', loaded.reason)
@@ -6229,25 +6247,9 @@ export class ContinuousExecutionManager implements ExecutionService {
       )
     }
     if (input.ownerSessionId !== undefined) {
-      if (assignment.rootSessionId !== input.ownerSessionId) {
-        return fail('OWNERSHIP_DENIED', 'the change belongs to another root session', {
-          failedChange: input.change,
-        })
-      }
-      const ownerExecution = state.executions[assignment.rootExecutionId]
-      const ownerAuthorization =
-        ownerExecution === undefined
-          ? undefined
-          : state.authorizations[ownerExecution.authorizationId]
-      if (
-        ownerAuthorization === undefined ||
-        ownerAuthorization.rootSessionId !== input.ownerSessionId
-      ) {
-        return fail(
-          'OWNERSHIP_DENIED',
-          'the owning root execution or authorization is not active for this session',
-          { failedChange: input.change },
-        )
+      const denial = rootIntegrationOwnershipDenial(state, input.ownerSessionId, [input.change])
+      if (denial !== undefined) {
+        return fail('OWNERSHIP_DENIED', denial, { failedChange: input.change })
       }
     }
     if (assignment.state === 'suspended' || assignment.state === 'stopped') {
@@ -6280,6 +6282,67 @@ export class ContinuousExecutionManager implements ExecutionService {
         { failedChange: input.change },
       )
     }
+    const targetWorkspace = input.targetWorkspace ?? workspace
+    const persistFailure = async (
+      code: string,
+      reason: string,
+      batchId?: string,
+    ): Promise<void> => {
+      const now = input.now ?? this.now()
+      const currentBranchHead = await resolveCommit(
+        assignment.canonicalWorkspace,
+        assignment.branch,
+        defaultGit,
+      )
+      const currentBaseHead = await resolveCommit(targetWorkspace, input.base, defaultGit)
+      const confirmedConflict = code === 'MERGE_CONFLICT'
+      const kind = confirmedConflict ? 'merge_conflict' : 'authorization_blocked'
+      const prefix = confirmedConflict ? 'resolve-conflict' : 'integration-blocked'
+      const obligationId = `${prefix}:${batchId ?? 'unbatched'}:${code}:${currentBranchHead ?? 'unknown'}:${currentBaseHead ?? 'unknown'}`
+      const returnReason = `${code}: ${reason} (candidate ${currentBranchHead ?? 'unknown'}, base ${currentBaseHead ?? 'unknown'}, batch ${batchId ?? 'unknown'})`
+      try {
+        await this.mutateLocked(workspace, async (base) => {
+          const baseState = base as ManagerRegistryState
+          const current = baseState.changeLeads?.[input.change]
+          if (
+            current === undefined ||
+            current.state === 'delivered' ||
+            current.state === 'replaced'
+          ) {
+            return { state: base, changed: false, result: undefined }
+          }
+          const leadReturns = { ...(baseState.leadObligations ?? {}) }
+          const leadKey = `integration:${obligationId}`
+          if (leadReturns[leadKey] === undefined) {
+            leadReturns[leadKey] = leadReturnObligationFor(
+              baseState,
+              current,
+              workspace,
+              kind,
+              leadKey,
+              input.change,
+              returnReason,
+              now,
+            )
+          }
+          return {
+            state: {
+              ...base,
+              changeLeads: {
+                ...(baseState.changeLeads ?? {}),
+                [input.change]: withLeadObligation(current, obligationId, now),
+              },
+              leadObligations: leadReturns,
+            },
+            changed: true,
+            result: undefined,
+          }
+        })
+      } catch {
+        // The returned failure still reaches the lead; the obligation record
+        // is best-effort only when the state itself is unavailable.
+      }
+    }
     const allDependencies = Object.values(state.changeDependencies ?? {})
     const dependencyChanges = [
       ...new Set([
@@ -6308,7 +6371,7 @@ export class ContinuousExecutionManager implements ExecutionService {
         const parent = state.changeLeads?.[dependency.predecessor]
         if (parent === undefined) continue
         const actual = parentInputRevisionFor(dependency.kind, parent.delivery)
-        const pinned = dependency.requiredRevision ?? actual
+        const pinned = dependencyAppliedRevision(dependency) ?? actual
         if (pinned === undefined) continue
         if (actual !== undefined && actual !== pinned) {
           if ((await isAncestor(workspace, pinned, actual, defaultGit)) === true) {
@@ -6337,27 +6400,41 @@ export class ContinuousExecutionManager implements ExecutionService {
       dependenciesSatisfied = readiness?.completionReady ?? false
       dependencyReason = readiness?.blockers[0]?.message
     }
-    const targetWorkspace = input.targetWorkspace ?? workspace
-    let verifiedBaseTransition:
-      | boolean
-      | { readonly from: string; readonly to: string }
-      | undefined = input.verifiedBaseTransition
-    const verificationInputs = candidate?.verificationInputs
+    const verificationInputs = dependencyVerificationInputs(state, input.change)
     if (!dependenciesSatisfied) {
-      return fail(
+      const failure = fail(
         'DEPENDENCY_UNSATISFIED',
         dependencyReason ??
           `change "${input.change}" has an unmet change dependency under current facts; the candidate is held without updating the target`,
         { failedChange: input.change, batchId: batch.batchId },
       )
+      await persistFailure(failure.code, failure.reason, batch.batchId)
+      return failure
     }
-    if (verifiedBaseTransition === undefined && batch.status === 'passed') {
+    let verifiedBaseTransition: { readonly from: string; readonly to: string } | undefined
+    if (
+      typeof input.verifiedBaseTransition === 'object' &&
+      (input.verifiedBaseTransition.from !== batch.targetBaseHead ||
+        (await resolveCommit(targetWorkspace, input.base, defaultGit)) !==
+          input.verifiedBaseTransition.to)
+    ) {
+      const failure = fail(
+        'BASE_MOVED',
+        'the verified base transition does not bind the current target base revision; renewed coverage is required',
+        { failedChange: input.change, batchId: batch.batchId },
+      )
+      await persistFailure(failure.code, failure.reason, batch.batchId)
+      return failure
+    }
+    if (batch.status === 'passed') {
       const currentBase = await resolveCommit(targetWorkspace, input.base, defaultGit)
       if (currentBase === undefined) {
-        return fail('BASE_MOVED', `the target base "${input.base}" cannot be resolved`, {
+        const failure = fail('BASE_MOVED', `the target base "${input.base}" cannot be resolved`, {
           failedChange: input.change,
           batchId: batch.batchId,
         })
+        await persistFailure(failure.code, failure.reason, batch.batchId)
+        return failure
       }
       if (currentBase !== batch.targetBaseHead) {
         const cleanBase = await isAncestor(
@@ -6367,11 +6444,13 @@ export class ContinuousExecutionManager implements ExecutionService {
           defaultGit,
         )
         if (cleanBase !== true) {
-          return fail(
+          const failure = fail(
             'BASE_MOVED',
             'the target base moved without a clean descendant transition from the tested base; renewed coverage is required',
             { failedChange: input.change, batchId: batch.batchId },
           )
+          await persistFailure(failure.code, failure.reason, batch.batchId)
+          return failure
         }
         const baseTransition = await verifyBaseTransitionForBatch({
           targetWorkspace,
@@ -6380,11 +6459,13 @@ export class ContinuousExecutionManager implements ExecutionService {
           inputChange: input.change,
         })
         if (!baseTransition.ok) {
-          return fail(
+          const failure = fail(
             'INPUTS_CHANGED',
             `the target base moved through an unverified transition: ${baseTransition.reason}; renewed coverage is required`,
             { failedChange: input.change, batchId: batch.batchId },
           )
+          await persistFailure(failure.code, failure.reason, batch.batchId)
+          return failure
         }
         verifiedBaseTransition = { from: batch.targetBaseHead, to: currentBase }
       }
@@ -6427,62 +6508,7 @@ export class ContinuousExecutionManager implements ExecutionService {
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
     if (!result.ok) {
-      if (result.returnedToLead) {
-        const now = input.now ?? this.now()
-        const currentBranchHead = await resolveCommit(
-          assignment.canonicalWorkspace,
-          assignment.branch,
-          defaultGit,
-        )
-        const currentBaseHead = await resolveCommit(targetWorkspace, input.base, defaultGit)
-        const confirmedConflict = result.code === 'MERGE_CONFLICT'
-        const kind = confirmedConflict ? 'merge_conflict' : 'authorization_blocked'
-        const prefix = confirmedConflict ? 'resolve-conflict' : 'integration-blocked'
-        const obligationId = `${prefix}:${batch.batchId}:${result.code}:${currentBranchHead ?? 'unknown'}:${currentBaseHead ?? 'unknown'}`
-        const returnReason = `${result.code}: ${result.reason} (candidate ${currentBranchHead ?? 'unknown'}, base ${currentBaseHead ?? 'unknown'}, batch ${batch.batchId})`
-        try {
-          await this.mutateLocked(workspace, async (base) => {
-            const baseState = base as ManagerRegistryState
-            const current = baseState.changeLeads?.[input.change]
-            if (
-              current === undefined ||
-              current.state === 'delivered' ||
-              current.state === 'replaced'
-            ) {
-              return { state: base, changed: false, result: undefined }
-            }
-            const leadReturns = { ...(baseState.leadObligations ?? {}) }
-            const leadKey = `integration:${obligationId}`
-            if (leadReturns[leadKey] === undefined) {
-              leadReturns[leadKey] = leadReturnObligationFor(
-                baseState,
-                current,
-                workspace,
-                kind,
-                leadKey,
-                input.change,
-                returnReason,
-                now,
-              )
-            }
-            return {
-              state: {
-                ...base,
-                changeLeads: {
-                  ...(baseState.changeLeads ?? {}),
-                  [input.change]: withLeadObligation(current, obligationId, now),
-                },
-                leadObligations: leadReturns,
-              },
-              changed: true,
-              result: undefined,
-            }
-          })
-        } catch {
-          // The returned failure still reaches the lead; the obligation record
-          // is best-effort only when the state itself is unavailable.
-        }
-      }
+      if (result.returnedToLead) await persistFailure(result.code, result.reason, batch.batchId)
       return result
     }
     const now = input.now ?? this.now()

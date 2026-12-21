@@ -2444,6 +2444,7 @@ describe('Change Lead ownership lifecycle', () => {
     })
     expect((await manager.snapshotState(repo)).changeDependencies?.['beta->alpha']).toMatchObject({
       requiredRevision: 'impl-v2',
+      appliedRevision: 'impl-v2',
     })
     expect(
       await manager.updateChangeLeadDelivery(repo, {
@@ -2487,6 +2488,7 @@ describe('Change Lead ownership lifecycle', () => {
     ).toMatchObject({ ok: true })
     expect((await manager.snapshotState(repo)).changeDependencies?.['beta->alpha']).toMatchObject({
       requiredRevision: 'impl-v3',
+      appliedRevision: 'impl-v3',
     })
 
     // Two changed parents are covered by one verified batch with per-input
@@ -2585,7 +2587,9 @@ describe('Change Lead ownership lifecycle', () => {
     ).toMatchObject({ ok: true })
     const finalState = await manager.snapshotState(repo)
     expect(finalState.changeDependencies?.['gamma->alpha']?.requiredRevision).toBe('impl-v4')
+    expect(finalState.changeDependencies?.['gamma->alpha']?.appliedRevision).toBe('impl-v4')
     expect(finalState.changeDependencies?.['gamma->beta']?.requiredRevision).toBe('impl-beta-v2')
+    expect(finalState.changeDependencies?.['gamma->beta']?.appliedRevision).toBe('impl-beta-v2')
 
     // A passed batch for an earlier completion input cannot be revived after
     // the parent archive revision moves, even with completed operation ids.
@@ -2974,5 +2978,186 @@ describe('Change Lead ownership lifecycle', () => {
     expect(
       (await manager.snapshotState(repo)).changeDependencies?.['gamma->alpha']?.requiredRevision,
     ).toBe('impl-v2')
+    expect(
+      (await manager.snapshotState(repo)).changeDependencies?.['gamma->alpha']?.appliedRevision,
+    ).toBe('impl-v2')
+  })
+
+  it('keeps contract and implementation reconciliation separate and reconciles inputs before stored evidence', async () => {
+    const { repo, base } = await leadRepository()
+    const manager = createContinuousExecutionManager({
+      config: CONFIG,
+      resolver: leadResolver,
+      auth: async () => AUTH,
+      now: () => 80_000,
+    })
+    cleanups.push(() => manager.dispose())
+    const intake = await manager.recordOwnerEvent({
+      eventId: 'contract-impl-isolation',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-isolation',
+      originTurn: 1,
+      workspaceId: repo,
+      repositoryId: repo,
+      scope: { kind: 'changes', changes: ['alpha', 'beta', 'gamma'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    for (const change of ['alpha', 'beta', 'gamma']) {
+      expect(
+        await manager.assignChangeLead(repo, {
+          rootSessionId: 'session-isolation',
+          rootExecutionId: intake.executionId,
+          change,
+          baseRevision: base,
+          leadSessionId: `lead-${change}`,
+        }),
+      ).toMatchObject({ ok: true })
+    }
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        contractRevision: 'contract-v1',
+        implementationRevision: 'impl-v1',
+        now: 80_100,
+      }),
+    ).toMatchObject({ ok: true })
+    const file = join((await executionCoordinationPaths(repo)).directory, 'workflows-state.json')
+    const persist = async (state: ExecutionRegistryState): Promise<void> => {
+      await writeFile(
+        file,
+        `${JSON.stringify({ version: 1, state, signature: AUTH.sign(STATE_DOMAIN, state) })}\n`,
+        'utf8',
+      )
+    }
+    const envelope = JSON.parse(await readFile(file, 'utf8')) as {
+      readonly state: ExecutionRegistryState
+    }
+    await persist({
+      ...envelope.state,
+      changeDependencies: {
+        'beta->alpha-contract': {
+          id: 'beta->alpha-contract',
+          change: 'beta',
+          predecessor: 'alpha',
+          kind: 'contract',
+          prerequisite: 'contract input',
+          requiredRevision: 'contract-v1',
+        },
+        'gamma->alpha-implementation': {
+          id: 'gamma->alpha-implementation',
+          change: 'gamma',
+          predecessor: 'alpha',
+          kind: 'implementation',
+          prerequisite: 'implementation input',
+          requiredRevision: 'impl-v1',
+        },
+      },
+    })
+
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        implementationRevision: 'impl-v2',
+        now: 80_200,
+      }),
+    ).toMatchObject({ ok: true })
+    const betaAfterImplementation = await manager.getChangeLead(repo, 'beta')
+    const gammaAfterImplementation = await manager.getChangeLead(repo, 'gamma')
+    expect(betaAfterImplementation?.obligations).toEqual([])
+    expect(gammaAfterImplementation?.obligations).toEqual(
+      expect.arrayContaining(['reconcile:alpha@impl-v2', 'reverify:alpha@impl-v2']),
+    )
+    expect(gammaAfterImplementation?.obligations).not.toContain('reconcile:alpha@contract-v2')
+
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'alpha',
+        generation: 1,
+        leadSessionId: 'lead-alpha',
+        contractRevision: 'contract-v2',
+        now: 80_300,
+      }),
+    ).toMatchObject({ ok: true })
+    const betaAfterContract = await manager.getChangeLead(repo, 'beta')
+    const gammaAfterContract = await manager.getChangeLead(repo, 'gamma')
+    expect(betaAfterContract?.obligations).toEqual(
+      expect.arrayContaining(['reconcile:alpha@contract-v2', 'reverify:alpha@contract-v2']),
+    )
+    expect(betaAfterContract?.obligations).not.toContain('reconcile:alpha@impl-v2')
+    expect(gammaAfterContract?.obligations).not.toContain('reconcile:alpha@contract-v2')
+
+    // Simulate a parent revision committed outside the delivery helper: the
+    // event path must reconcile the consumer before stored evidence is read.
+    const moved = (await manager.snapshotState(repo)) as ExecutionRegistryState
+    const movedAlpha = moved.changeLeads?.alpha
+    const movedGamma = moved.changeLeads?.gamma
+    if (movedAlpha === undefined || movedGamma === undefined) return
+    await persist({
+      ...moved,
+      changeLeads: {
+        ...(moved.changeLeads ?? {}),
+        alpha: {
+          ...movedAlpha,
+          delivery: {
+            ...movedAlpha.delivery,
+            implementationRevision: 'impl-v3',
+          },
+        },
+        gamma: {
+          ...movedGamma,
+          obligations: [],
+          delivery: {
+            ...movedGamma.delivery,
+            outstanding: [],
+          },
+        },
+      },
+    })
+    await manager.recordWorkspaceMilestone(repo, 'dependency_change')
+    const gammaEvent = await manager.getChangeLead(repo, 'gamma')
+    expect(gammaEvent?.obligations).toEqual(
+      expect.arrayContaining(['reconcile:alpha@impl-v3', 'reverify:alpha@impl-v3']),
+    )
+
+    const stale = (await manager.snapshotState(repo)) as ExecutionRegistryState
+    const staleAlpha = stale.changeLeads?.alpha
+    const staleGamma = stale.changeLeads?.gamma
+    if (staleAlpha === undefined || staleGamma === undefined) return
+    await persist({
+      ...stale,
+      changeLeads: {
+        ...(stale.changeLeads ?? {}),
+        alpha: {
+          ...staleAlpha,
+          delivery: {
+            ...staleAlpha.delivery,
+            implementationRevision: 'impl-v4',
+          },
+        },
+        gamma: {
+          ...staleGamma,
+          obligations: [],
+          delivery: { ...staleGamma.delivery, outstanding: [] },
+        },
+      },
+    })
+    expect(
+      await manager.updateChangeLeadDelivery(repo, {
+        change: 'gamma',
+        generation: 1,
+        leadSessionId: 'lead-gamma',
+        milestone: 'prepared_for_verification',
+        verificationBatchId: 'stale-batch',
+        verificationRevision: 'impl-v4',
+        verificationInputDigest: 'stale-digest',
+        completedOperations: [],
+        now: 80_400,
+      }),
+    ).toMatchObject({ ok: false, code: 'RECONCILIATION_REQUIRED' })
   })
 })
