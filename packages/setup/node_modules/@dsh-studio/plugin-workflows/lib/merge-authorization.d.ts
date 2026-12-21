@@ -52,6 +52,8 @@ export type MergeStateUpdate = {
 };
 /** The workspace-relative merge state path for one change. */
 export declare function mergeStatePath(change: string): string;
+/** The durable witness that a merge attempt was established for this change. */
+export declare function mergeAttemptPath(change: string): string;
 /** Read the merge state; a missing record is the valid initial condition. */
 export declare function readMergeState(workspace: string, change: string): Promise<MergeStateRead>;
 /** Write one merge state atomically: a temp file beside it, then a rename. */
@@ -236,12 +238,6 @@ export declare function verifyCleanIntegrationCoverage(input: {
     readonly ok: boolean;
     readonly detail?: string;
 }>;
-/**
- * A clean base update may preserve a PASS, but only while the current reviewed
- * worktree still matches the resulting branch head. A committed or uncommitted
- * self edit to the reviewed scope is not part of that automatic merge.
- */
-export declare function cleanTransitionWorktreeCurrent(workspace: string, change: string, currentDigest: string | undefined, record: Record<string, unknown>, runGit: GitRunner): Promise<boolean>;
 /**
  * Read the standard integration record and decide whether its PASS covers the
  * current branch either at the live worktree or across a verified clean base

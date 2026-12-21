@@ -80,9 +80,9 @@ function serialized(key, run) {
 }
 async function writeHandoff(workspace, change, update) {
     if (!CHANGE_NAME.test(change))
-        return;
+        return { ok: false, reason: `"${change.slice(0, 60)}" is not a valid change name` };
     const key = `${workspace}\u0000${change}`;
-    await serialized(key, async () => {
+    return await serialized(key, async () => {
         const read = await readLaneHandoff(workspace, change);
         const current = read.ok
             ? read.deliveries.map((entry) => ({
@@ -94,7 +94,7 @@ async function writeHandoff(workspace, change, update) {
         // An unreadable handoff is never silently replaced by a clean dispatch.
         if (!read.ok &&
             (await workspaceFilePresence(workspace, laneHandoffPath(change))) !== 'absent') {
-            return;
+            return { ok: false, reason: read.reason };
         }
         const next = update(current);
         const file = join(workspace, ...laneHandoffPath(change).split('/'));
@@ -104,29 +104,35 @@ async function writeHandoff(workspace, change, update) {
             const value = { version: 1, change, lanes: next };
             await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
             await rename(temporary, file);
+            return { ok: true };
         }
-        catch {
+        catch (error) {
             await unlink(temporary).catch(() => undefined);
+            return {
+                ok: false,
+                reason: `the lane handoff could not be written: ${error instanceof Error ? error.message : String(error)}`,
+            };
         }
     });
 }
 /** Record one dispatched worker lane; it has no delivered head yet. */
 export async function recordLaneDispatch(workspace, change, lane, assignment) {
     if (!LANE_NAME.test(lane))
-        return;
+        return { ok: false, reason: `"${lane.slice(0, 60)}" is not a valid lane name` };
     const owner = assignment !== undefined && assignment.length <= 200 && LANE_NAME.test(assignment)
         ? assignment
         : undefined;
     const fresh = { lane, ...(owner === undefined ? {} : { assignment: owner }) };
-    await writeHandoff(workspace, change, (lanes) => lanes.some((entry) => entry.lane === lane)
+    return await writeHandoff(workspace, change, (lanes) => lanes.some((entry) => entry.lane === lane)
         ? lanes.map((entry) => (entry.lane === lane ? fresh : entry))
         : [...lanes, fresh]);
 }
 /** Record the delivered head of one dispatched lane. */
 export async function recordLaneDelivery(workspace, change, lane, head, assignment) {
-    if (!LANE_NAME.test(lane) || !COMMIT_ID.test(head))
-        return;
-    await writeHandoff(workspace, change, (lanes) => {
+    if (!LANE_NAME.test(lane) || !COMMIT_ID.test(head)) {
+        return { ok: false, reason: 'the lane delivery has an invalid lane name or head' };
+    }
+    return await writeHandoff(workspace, change, (lanes) => {
         const found = lanes.some((entry) => entry.lane === lane);
         if (!found) {
             return [...lanes, { lane, head, ...(assignment === undefined ? {} : { assignment }) }];

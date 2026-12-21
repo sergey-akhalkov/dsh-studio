@@ -146,6 +146,8 @@ export interface ReviewApprovalBinding {
 }
 /** Whether the marker accepts a provider; an unset marker accepts every one. */
 export declare function bindingAcceptsProvider(binding: ReviewApprovalBinding | undefined, provider: unknown): boolean;
+/** Parse the marker's JSON value; an error identifies an invalid marker. */
+export declare function parseReviewerBinding(raw: unknown): ReviewApprovalBinding;
 /** The marker-pinned reviewer and archive-gate settings, or an error when the marker is invalid. */
 export declare function reviewerBinding(workspace: string): ReviewApprovalBinding | undefined;
 /** One review unit: a level-2 section covering every checked task in it, or a single task. */

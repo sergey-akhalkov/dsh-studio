@@ -14,6 +14,7 @@ import {
   mergeStateStatusOf,
   readMergeState,
   reconcileConflictObligation,
+  resolveChangeDirectory,
   runManagedBaseUpdate,
   updateMergeState,
   verifyArchiveTransition,
@@ -1364,5 +1365,169 @@ describe('managed merge authorization', () => {
         runGit: moving,
       }),
     ).toMatchObject({ ok: false, reason: expect.stringContaining('moved during authorization') })
+  })
+
+  it('records a conflict obligation when the index cannot be read after a failed merge', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work', head)
+    git(root, 'checkout', 'work')
+    await write(root, 'conflict.txt', 'work\n')
+    const branchHead = await commit(root, 'work edit')
+    git(root, 'branch', 'base', head)
+    git(root, 'checkout', 'base')
+    await write(root, 'conflict.txt', 'base\n')
+    const baseHead = await commit(root, 'base conflict')
+    git(root, 'checkout', 'work')
+    let lsFiles = 0
+    const runGit: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (args[0] === 'merge-tree') return Buffer.from(`${branchHead}\n`)
+      if (args[0] === 'ls-files' && args[1] === '-u') {
+        lsFiles += 1
+        if (lsFiles >= 2) throw new Error('the index cannot be read')
+      }
+      return await defaultGit(args, cwd, signal, env, stdin)
+    }
+    const result = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit,
+    })
+    expect(result).toMatchObject({ ok: false, conflict: { baseHead, branchHead } })
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'review-required', conflictAt: { baseHead, branchHead } },
+    })
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(branchHead)
+    expect(() => git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
+  })
+
+  it('refuses authorization when merge.json is lost after a real conflict', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work', head)
+    git(root, 'checkout', 'work')
+    await write(root, 'conflict.txt', 'work\n')
+    const branchHead = await commit(root, 'work edit')
+    await integrationPass(root, branchHead)
+    git(root, 'branch', 'base', head)
+    git(root, 'checkout', 'base')
+    await write(root, 'conflict.txt', 'base\n')
+    await commit(root, 'base conflict')
+    git(root, 'checkout', 'work')
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false })
+    await rm(join(root, ...mergeStatePath('auth').split('/')))
+    git(root, 'checkout', 'base')
+    await rm(join(root, 'conflict.txt'))
+    await commit(root, 'base compatible')
+    git(root, 'checkout', 'work')
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false })
+  })
+
+  it('keeps a completed conflict resolution valid after a failed later update', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work', head)
+    git(root, 'checkout', '-b', 'base', head)
+    await write(root, 'conflict.txt', 'base\n')
+    const baseHead = await commit(root, 'base conflict')
+    git(root, 'checkout', 'work')
+    await write(root, 'conflict.txt', 'work\n')
+    const branchHead = await commit(root, 'work edit')
+    const conflictAt = { baseHead, branchHead }
+    expect(
+      (
+        await writeMergeState(root, 'auth', {
+          version: 1,
+          baseRef: 'base',
+          baseHead,
+          branchHead,
+          state: 'review-required',
+          conflictAt,
+        })
+      ).ok,
+    ).toBe(true)
+    expect(() => git(root, 'merge', '--no-ff', '--no-edit', baseHead)).toThrow()
+    await write(root, 'conflict.txt', 'resolved\n')
+    const resolution = await commit(root, 'resolve conflict')
+    await integrationPass(root, resolution, {
+      resolutionRevision: { head: resolution, conflictAt },
+    })
+    git(root, 'checkout', '-b', 'base2', baseHead)
+    await write(root, 'later.txt', 'next base\n')
+    await commit(root, 'next base')
+    git(root, 'checkout', 'work')
+    const failingMerge: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (args[0] === 'merge') throw new Error('merge failed without a conflict')
+      return await defaultGit(args, cwd, signal, env, stdin)
+    }
+    const failed = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base2',
+      runGit: failingMerge,
+    })
+    expect(failed).toMatchObject({ ok: false })
+    const state = await readMergeState(root, 'auth')
+    if (!state.ok || state.state === undefined) throw new Error('merge state unreadable')
+    expect(state.state.conflictAt).toEqual(conflictAt)
+    expect(
+      await mergeResolutionError(
+        { workspace: root, state: state.state, head: resolution },
+        defaultGit,
+      ),
+    ).toBeUndefined()
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base2',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
+  })
+
+  it('rejects array conflict identities and matches archives only by exact change suffix', async () => {
+    const root = await repository()
+    const head = 'a'.repeat(40)
+    await write(
+      root,
+      '.dsh/workflows/records/integration-review/auth/merge.json',
+      JSON.stringify({
+        version: 1,
+        baseRef: 'main',
+        baseHead: [head],
+        branchHead: head,
+        state: 'review-required',
+        conflictAt: { baseHead: [head], branchHead: head },
+      }),
+    )
+    expect(await readMergeState(root, 'auth')).toMatchObject({ ok: false })
+    await write(root, 'openspec/changes/archive/2026-01-01-auth/tasks.md', '# archived\n')
+    await write(
+      root,
+      'openspec/changes/archive/2025-01-01-require-auth/tasks.md',
+      '# other archive\n',
+    )
+    expect(await resolveChangeDirectory(root, 'auth')).toEqual({
+      archived: 'openspec/changes/archive/2026-01-01-auth',
+    })
   })
 })

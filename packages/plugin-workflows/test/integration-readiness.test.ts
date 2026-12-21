@@ -191,7 +191,7 @@ describe('integration readiness', () => {
     // A malformed handoff fails closed and is not silently replaced.
     await write(root, '.dsh/workflows/lane-handoff/auth.json', '{ broken')
     expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
-    await recordLaneDispatch(root, 'auth', 'auth#2')
+    expect(await recordLaneDispatch(root, 'auth', 'auth#2')).toMatchObject({ ok: false })
     expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
   })
 
@@ -380,6 +380,50 @@ describe('integration readiness', () => {
       state: 'unverifiable',
       detail: expect.stringContaining('not valid JSON'),
     })
+  })
+
+  it('reads the reviewer binding from the committed marker, not the dirty worktree', async () => {
+    const root = await repository()
+    await write(
+      root,
+      'openspec/review-approval.json',
+      JSON.stringify({ version: 1, archiveGate: false, reviewerModel: 'model-A' }),
+    )
+    await plan(root)
+    await commit(root, 'plan and marker')
+    const taskId = await approval(root, 'Add the engine', {
+      target: { provider: 'spawn', model: 'model-B' },
+    })
+    await commit(root, 'approval')
+    await specPass(root)
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('model') })
+    // A dirty marker matching the approval must not rebind this branch revision.
+    await write(
+      root,
+      'openspec/review-approval.json',
+      JSON.stringify({ version: 1, archiveGate: false, reviewerModel: 'model-B' }),
+    )
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('model') })
+    expect(taskId).toMatch(/^[0-9a-f]{16}$/u)
+  })
+
+  it('ignores a malformed stale approval but refuses a malformed current one', async () => {
+    const { root } = await approvedChange()
+    await write(root, 'openspec/changes/auth/reviews/0590f3bd6b2a129d.json', '{ broken')
+    await commit(root, 'stale malformed approval')
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ready: true })
+    const taskId = taskIdOf('Add the engine')
+    await write(root, `openspec/changes/auth/reviews/${taskId}.json`, '{ broken')
+    await commit(root, 'current approval corrupted')
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ready: false, state: 'unverifiable' })
   })
 
   it('refuses a stale or missing whole-spec PASS', async () => {
@@ -592,11 +636,13 @@ describe('integration readiness', () => {
       workspace: root,
       change: 'auth',
       runGit: defaultGit,
-      settled: [settledEntry()],
+      settled: [settledEntry({ runId: 'run-A', unitKey: 'task:e7ad7f91daa6b9d2' })],
     })
     expect(settled).toMatchObject({
       ready: false,
-      detail: expect.stringContaining('FINDINGS'),
+      detail: expect.stringContaining(
+        'FINDINGS for change "auth" (run "run-A", unit "task:e7ad7f91daa6b9d2")',
+      ),
       remedy: expect.stringContaining(
         'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
       ),
@@ -691,14 +737,20 @@ describe('integration readiness', () => {
   })
 
   it('reports unreadable Git state as unverifiable', async () => {
-    const root = await repository()
-    await plan(root)
-    const broken = async (): Promise<Buffer> => {
-      throw new Error('git is unavailable')
+    const { root } = await approvedChange()
+    const broken: typeof defaultGit = async (args, cwd, signal) => {
+      if (args[0] === 'ls-files' && args[1] === '-u') {
+        throw new Error('the index cannot be read')
+      }
+      return await defaultGit(args, cwd, signal)
     }
     expect(
       await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: broken }),
-    ).toMatchObject({ ready: false, state: 'unverifiable' })
+    ).toMatchObject({
+      ready: false,
+      state: 'unverifiable',
+      detail: expect.stringContaining('Git index state'),
+    })
   })
 
   it('keeps a recorded conflict ineligible until a completed resolution', async () => {

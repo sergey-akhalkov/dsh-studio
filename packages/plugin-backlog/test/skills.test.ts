@@ -247,4 +247,38 @@ describe('backlog job skills', () => {
     expect(text).toContain('at most one escalation')
     expect(text).toContain('Disabling the release job stops new initiation')
   })
+
+  it('monitor: names the real archive actions, runId, h1, and the dedicated change worktree', () => {
+    const text = prose(skill('backlog-monitor'))
+    expect(text).toContain('`action: "archive"`')
+    expect(text).toContain('`action: "commit-archive"`')
+    expect(text).not.toContain('`archive-prepare`')
+    expect(text).not.toContain('`commit-archive` reads')
+    expect(text).toContain('checkout-lock `runId` and the owner-approved `h1`')
+    expect(text).toContain('the same `runId` and `h1`')
+    expect(text).toContain('standard shell `openspec archive <name> --yes` in that change worktree')
+    expect(text).toContain(
+      'lets the Host read the whole-spec `PASS`, strict validation, and H1 adoption receipt there, never in the automation root',
+    )
+    expect(text).toContain(
+      'Owner remarks stay in the decision but are neither delivered nor confirmed',
+    )
+    expect(text).toContain('not cleared by a CI result change')
+  })
+
+  it('implementation: separates reviewer waits from the checkout lock and keeps review evidence per change worktree', () => {
+    const text = prose(skill('backlog-implementation'))
+    expect(text).toContain(
+      'Waiting for an owner or reviewer response never retains the checkout lock: release it before waiting on an independent review',
+    )
+    expect(text).toContain(
+      "keep each change's task-review and integration-review evidence in its own change worktree, never shared between independent changes",
+    )
+    expect(text).toContain(
+      'Run `openspec archive <name> --yes` in the dedicated change worktree, not the automation root',
+    )
+    expect(text).toContain(
+      'H1 adoption receipt is issued and verified, never in the automation root',
+    )
+  })
 })

@@ -370,6 +370,7 @@ import {
   settled as reviewStatusSettled,
   summaries as reviewStatusSummaries,
   settledFromRecords,
+  settledReviewsForChange,
   settledReviewCovers,
   uncoveredDueReviews,
   type WorkflowsReviewStatusService,
@@ -3141,9 +3142,31 @@ export function apply(
       authorize: async (input: MergeAuthorizationInput): Promise<MergeAuthorization> => {
         const workerRefusal = protectedWorkerRefusal('merge')
         if (workerRefusal !== undefined) return { ok: false, reason: workerRefusal }
+        const dispatchFailure = laneDispatchFailures.get(
+          laneDispatchKey(input.workspace, input.change),
+        )
+        if (dispatchFailure !== undefined) {
+          return {
+            ok: false,
+            reason: `the managed merge is refused: the lane dispatch assignment could not be persisted: ${dispatchFailure.slice(0, 300)}`,
+          }
+        }
         const { live, settled } = await reviewFeedFacts(input.workspace)
+        const current = await settledReviewsForChange(
+          input.workspace,
+          input.change,
+          definitionsByWorkspace.get(input.workspace) ?? [],
+          authenticatedRunLookup,
+        )
+        if (!current.ok) {
+          return {
+            ok: false,
+            reason: `the managed merge is refused: ${current.reason}`,
+          }
+        }
         const newest = new Map<string, ReviewSettledEntry>()
-        for (const entry of settled) {
+        for (const entry of [...current.entries, ...settled]) {
+          if (entry.change !== input.change || entry.unit !== 'tasks') continue
           const key = `${entry.change}\u0000${entry.unit}\u0000${settledTaskUnitKey(entry)}`
           const prior = newest.get(key)
           if (prior === undefined || Date.parse(entry.settledAt) > Date.parse(prior.settledAt)) {
@@ -3178,8 +3201,8 @@ export function apply(
         return await runManagedBaseUpdate({ ...input, runGit: input.runGit ?? defaultGit })
       },
     }
-    workflowsMergeGateService = mergeGateService
     ctx.provide('workflowsMergeGate', mergeGateService)
+    workflowsMergeGateService = mergeGateService
   } catch (error) {
     console.error(
       `workflows: the merge gate service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`,
@@ -5907,6 +5930,20 @@ export function apply(
     readonly operationKey?: string
   }
   const pendingLaneStarts = new Map<string, PendingLaneStart[]>()
+  /** Durable lane assignment write failures that block readiness until repaired. */
+  const laneDispatchFailures = new Map<string, string>()
+  const laneDispatchKey = (workspace: string, change: string): string =>
+    `${workspace}\u0000${change}`
+  const rememberLaneDispatchFailure = (
+    workspace: string,
+    change: string,
+    reason: string,
+  ): void => {
+    laneDispatchFailures.set(laneDispatchKey(workspace, change), reason)
+  }
+  const clearLaneDispatchFailure = (workspace: string, change: string): void => {
+    laneDispatchFailures.delete(laneDispatchKey(workspace, change))
+  }
   /** Failed calls whose in-flight root preparation must not publish a reservation. */
   const cancelledLaneStarts = new Set<string>()
   /** Started children whose tagged call has not been joined to them yet. */
@@ -6046,12 +6083,20 @@ export function apply(
         pending.store,
       ).catch(() => undefined)
       if (pending.change !== '') {
-        void recordLaneDispatch(
-          workspace,
-          pending.change,
-          pending.planTag ?? pending.laneKey,
-          handle,
-        ).catch(() => undefined)
+        const change = pending.change
+        void recordLaneDispatch(workspace, change, pending.planTag ?? pending.laneKey, handle).then(
+          (written) => {
+            if (written.ok) clearLaneDispatchFailure(workspace, change)
+            else rememberLaneDispatchFailure(workspace, change, written.reason)
+          },
+          (error: unknown) => {
+            rememberLaneDispatchFailure(
+              workspace,
+              change,
+              `the lane handoff could not be written: ${error instanceof Error ? error.message : String(error)}`,
+            )
+          },
+        )
       }
     }
   }
@@ -9858,9 +9903,16 @@ export function apply(
                       .toString('utf8')
                       .trim()
                     if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
-                      await recordLaneDelivery(workspace, change, lane, head, assignment)
+                      const written = await recordLaneDelivery(workspace, change, lane, head, assignment)
+                      if (written.ok) clearLaneDispatchFailure(workspace, change)
+                      else rememberLaneDispatchFailure(workspace, change, written.reason)
                     }
-                  } catch {
+                  } catch (error) {
+                    rememberLaneDispatchFailure(
+                      workspace,
+                      change,
+                      `the lane delivery could not be recorded: ${error instanceof Error ? error.message : String(error)}`,
+                    )
                     // A lane whose head cannot be read stays unresolved in the handoff.
                   }
                 }
@@ -12170,6 +12222,15 @@ export function apply(
     change: string,
     branch?: string,
   ): Promise<Awaited<ReturnType<typeof evaluateIntegrationReadiness>>> => {
+    const dispatchFailure = laneDispatchFailures.get(laneDispatchKey(workspace, change))
+    if (dispatchFailure !== undefined) {
+      return {
+        ready: false,
+        state: 'unverifiable',
+        detail: `the lane dispatch assignment could not be persisted: ${dispatchFailure.slice(0, 300)}`,
+        remedy: 'repair the persisted lane handoff and retry',
+      }
+    }
     const handoff = await readLaneHandoff(workspace, change)
     if (!handoff.ok) {
       return {
@@ -12180,10 +12241,26 @@ export function apply(
       }
     }
     const { live, settled } = await reviewFeedFacts(workspace)
+    const definitions = definitionsByWorkspace.get(workspace) ?? []
+    const current = await settledReviewsForChange(
+      workspace,
+      change,
+      definitions,
+      authenticatedRunLookup,
+    )
+    if (!current.ok) {
+      return {
+        ready: false,
+        state: 'unverifiable',
+        detail: current.reason,
+        remedy: 'repair the local review record and retry',
+      }
+    }
     // Only the newest settlement of one unit decides its current outcome: an
     // earlier FINDINGS is history once a later PASS covers the same unit.
     const newest = new Map<string, ReviewSettledEntry>()
-    for (const entry of settled) {
+    for (const entry of [...current.entries, ...settled]) {
+      if (entry.change !== change || entry.unit !== 'tasks') continue
       const key = `${entry.change}\u0000${entry.unit}\u0000${settledTaskUnitKey(entry)}`
       const prior = newest.get(key)
       if (prior === undefined || Date.parse(entry.settledAt) > Date.parse(prior.settledAt)) {
@@ -18590,9 +18667,23 @@ export function apply(
         ...(resumedLane === undefined ? {} : { lane: resumedLane }),
       })
       if (resumedChange !== undefined && resumedLane !== undefined) {
-        await recordLaneDispatch(guardWorkspace, resumedChange, resumedLane, callId).catch(
-          () => undefined,
+        const written = await recordLaneDispatch(
+          guardWorkspace,
+          resumedChange,
+          resumedLane,
+          callId,
         )
+        if (!written.ok) {
+          pendingLaneResumes.delete(resumeKey)
+          rememberLaneDispatchFailure(guardWorkspace, resumedChange, written.reason)
+          await releaseLaneRoot(guardWorkspace, callId, sessionId, reserved.store).catch(
+            () => undefined,
+          )
+          return deny(
+            `lane root guard: the lane dispatch assignment could not be persisted (${written.reason}); nothing was sent.`,
+          )
+        }
+        clearLaneDispatchFailure(guardWorkspace, resumedChange)
       }
       return allow(resumeKey)
     } catch {
@@ -18883,12 +18974,40 @@ export function apply(
                       reserved.store,
                       key,
                     )
-                    outcome = {
-                      identityKey,
-                      kind: 'continue',
-                      effectiveCwdReal,
-                      verifiedRoot: checked.root,
-                      verifiedStore: reserved.store,
+                    let dispatchFailure: string | undefined
+                    if (target.change !== '') {
+                      const written = await recordLaneDispatch(
+                        workspace,
+                        target.change,
+                        target.planTag ?? target.laneKey,
+                        callId,
+                      )
+                      if (written.ok) {
+                        clearLaneDispatchFailure(workspace, target.change)
+                      } else {
+                        dispatchFailure = written.reason
+                        rememberLaneDispatchFailure(workspace, target.change, written.reason)
+                      }
+                    }
+                    if (dispatchFailure !== undefined) {
+                      forgetPendingLaneStart(session, callId)
+                      await releaseLaneRoot(workspace, callId, session, reserved.store).catch(
+                        () => undefined,
+                      )
+                      outcome = {
+                        identityKey,
+                        kind: 'deny',
+                        verifiedRoot: checked.root,
+                        reason: `lane root guard: the lane dispatch assignment could not be persisted (${dispatchFailure}); the write start was not launched.`,
+                      }
+                    } else {
+                      outcome = {
+                        identityKey,
+                        kind: 'continue',
+                        effectiveCwdReal,
+                        verifiedRoot: checked.root,
+                        verifiedStore: reserved.store,
+                      }
                     }
                   }
                 }

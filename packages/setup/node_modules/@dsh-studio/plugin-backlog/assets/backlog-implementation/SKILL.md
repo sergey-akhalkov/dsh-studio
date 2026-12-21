@@ -37,7 +37,9 @@ stop and name the `dsh-studio-workflows` row as the remedy.
 
 1. Acquire the checkout lock with `backlog_lock` for job `implementation` and the run id. Everything
    below that moves HEAD, the index, or the implementation branches happens under that lock; lane
-   worktrees never take it.
+   worktrees never take it. Waiting for an owner or reviewer response never retains the checkout lock:
+   release it before waiting on an independent review, and keep each change's task-review and
+   integration-review evidence in its own change worktree, never shared between independent changes.
 2. `backlog_implementation` with `action: "select"` reads the fetched remote target branch SHA and its
    exact tree. It reports every skipped change with its reason: an incomplete plan, no unchecked
    task, a failed `openspec validate <name> --strict`, a receipt that does not match the current
@@ -98,10 +100,12 @@ its checks are green without requesting a second owner approval of H2.
    approval, stale spec PASS, unmerged lane, or conflict keeps it waiting with a remedy. Then `action:
    "archive-prepare"` checks the live `APPROVED` owner review on H1 against the presented head, the
    local branch head, the live GitHub pull-request head, and the receipt digest against the current
-   whole-spec `PASS`, then checks out the implementation branch.
-2. Run `openspec archive <name> --yes` from this session's shell. The workflows pre-execute gate is the
-   authority: a missing current integration `PASS`, an open required step, or a receipt for another
-   plan refuses the command and nothing moves. Never work around a refusal.
+   whole-spec `PASS` in the dedicated change worktree (where the H1 adoption receipt is issued and
+   verified, never in the automation root), then checks out the implementation branch.
+2. Run `openspec archive <name> --yes` in the dedicated change worktree, not the automation root. The
+   workflows pre-execute gate is the authority: a missing current integration `PASS`, an open required
+   step, or a receipt for another plan refuses the command and nothing moves. Never work around a
+   refusal.
 3. `action: "archive-commit"` reads the same H1 binding again immediately before the commit — including
    the live `APPROVED` owner review on H1 — verifies the change moved under
    `openspec/changes/archive/`, commits the archive and the synced specs as one commit, and pushes it

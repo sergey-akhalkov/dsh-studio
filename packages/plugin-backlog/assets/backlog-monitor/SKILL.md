@@ -57,8 +57,9 @@ run each planned action once.
   `approve`, `merge`, `update`, `unarchive`, and `archive` run only while the current decision names
   that same action. A write refused for a different planned action is not retried until the state
   changes.
-- Before `approve`, hold the checkout lock with `backlog_lock` and check out the presented head branch
-  so the Host reads the current whole-spec `PASS` and strict validation from the approved plan.
+- Before `approve`, hold the checkout lock with `backlog_lock`; the monitor resolves the dedicated
+  change worktree and lets the Host read the whole-spec `PASS`, strict validation, and H1 adoption
+  receipt there, never in the automation root.
 
 ## Proposal path
 
@@ -84,15 +85,18 @@ run each planned action once.
    and names the outstanding remedy, starting no premature review. When the readiness service is
    unavailable it waits instead of guessing. Run that start in the change worktree (resolve the
    dedicated implementation worktree from the git worktree mapping) and wait for a current integration
-   `PASS`; the monitor keeps refusing the archive until it exists. Then `archive-prepare` checks H1 against the presented head, the live GitHub
-   pull-request head, and the live `APPROVED` owner review on H1, plus the local branch head and the
-   archive-time receipt digest. The agent session then runs the standard shell
-   `openspec archive <name> --yes`; the workflows gate enforces the current integration `PASS`, all
-   required steps, and the digest comparison. A green integration `PASS` with an open required step
-   still refuses, and the branch and change directory stay unchanged. Report the refusal; never work
-   around it.
-3. `commit-archive` reads the same H1 binding again immediately before the commit — including a live
-   `APPROVED` owner review on H1 — and pushes the archive commit as H2 — one commit on the same branch.
+   `PASS`; the monitor keeps refusing the archive until it exists. Then `backlog_monitor`
+   `action: "archive"` with the checkout-lock `runId` and the owner-approved `h1` checks H1 against the
+   presented head, the live GitHub pull-request head, and the live `APPROVED` owner review on H1, plus
+   the local branch head and the archive-time receipt digest in the dedicated change worktree. The
+   agent session then runs the standard shell `openspec archive <name> --yes` in that change worktree
+   (resolve it from the git worktree mapping, never the automation root); the workflows gate enforces
+   the current integration `PASS`, all required steps, and the digest comparison. A green integration
+   `PASS` with an open required step still refuses, and the branch and change directory stay unchanged.
+   Report the refusal; never work around it.
+3. `backlog_monitor` `action: "commit-archive"` with the same `runId` and `h1` reads the same H1
+   binding again immediately before the commit — including a live `APPROVED` owner review on H1 — and
+   pushes the archive commit as H2 — one commit on the same branch.
    A branch that moved, a dismissed review, or a replaced receipt refuses the commit and pushes
    nothing. The monitor keeps the H1 presentation and accepted review identity, waits for every
    required check on the verified archive-only H2, and never presents H2 or asks for a second owner
@@ -125,19 +129,24 @@ run each planned action once.
   nothing and re-runs nothing.
 - A conflicting branch takes the same service update. The service persists `review-required` with
   the attempted heads before aborting; the branch head is preserved, nothing is pushed, and the
-  obligation survives restart and clean retries. The persisted obligation drives the one owner
-  escalation when the conflict remains unresolved, then waits without re-running the update loop.
-  After a completed local resolution, resume the ordinary update and push flow without force-pushing
-  and require a fresh integration `PASS`
-   covering the recorded resolution even when the content digest is unchanged. A base merge or
-   implementation edit after H1 invalidates the archive authorization; a later unarchive reverses
-   only the archive commit's spec sync, never the base merge's changes or conflict evidence.
+   obligation survives restart and clean retries. The persisted obligation drives the one owner
+   escalation when the conflict remains unresolved, then waits without re-running the update loop.
+   Owner remarks stay in the decision but are neither delivered nor confirmed while that conflict is
+   unresolved; they resume with the ordinary update after resolution. Resolution completeness is
+   verified from Git separately from active-plan readiness; an archived branch with a completed local
+   resolution is restored with the obligation kept, and the ordinary push publishes it without
+   force-pushing, requiring a fresh integration `PASS` covering the recorded resolution even when the
+   content digest is unchanged. A base merge or implementation edit after H1 invalidates the archive
+   authorization; a later unarchive reverses only the archive commit's spec sync, never the base
+   merge's changes or conflict evidence.
 - Immediately before `gh pr merge` for an implementation pull request, re-read the live PR source and
   base heads and call `workflowsMergeGate.authorize` with the exact change workspace, change, branch,
   and base (and retain `--match-head-commit`). A denial, unavailable service, or moved head issues zero
   merge calls. Proposal and release pull-request behavior is unchanged.
 - Escalate a stall (no owner activity inside the configured window) or a repeated check failure once
-  per pull request. A second scan reports the same condition without a second escalation.
+  per pull request. A conflict escalation is keyed to its exact attempted base and branch pair and is
+  not cleared by a CI result change, so it stays until that conflict is resolved. A second scan
+  reports the same condition without a second escalation.
 
 ## Boundaries
 

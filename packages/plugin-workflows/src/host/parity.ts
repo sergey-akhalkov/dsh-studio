@@ -763,18 +763,8 @@ export function bindingAcceptsProvider(
   return binding?.providers === undefined || binding.providers.includes(String(provider))
 }
 
-/** The marker-pinned reviewer and archive-gate settings, or an error when the marker is invalid. */
-export function reviewerBinding(workspace: string): ReviewApprovalBinding | undefined {
-  let raw: unknown
-  try {
-    raw = JSON.parse(readFileSync(join(workspace, 'openspec', 'review-approval.json'), 'utf8'))
-  } catch (error) {
-    // An absent marker means no binding; an unreadable or malformed marker is
-    // a configuration error that must not silently drop the binding.
-    return (error as NodeJS.ErrnoException).code === 'ENOENT'
-      ? undefined
-      : { invalid: 'openspec/review-approval.json is unreadable or not valid JSON' }
-  }
+/** Parse the marker's JSON value; an error identifies an invalid marker. */
+export function parseReviewerBinding(raw: unknown): ReviewApprovalBinding {
   if (!isRecord(raw)) return { invalid: 'openspec/review-approval.json is not a JSON object' }
   const markerKeys = new Set([
     'version',
@@ -849,6 +839,21 @@ export function reviewerBinding(workspace: string): ReviewApprovalBinding | unde
     archiveGate: raw.archiveGate as boolean,
     ...(raw.taskRule === undefined ? {} : { taskRule: raw.taskRule as string }),
   }
+}
+
+/** The marker-pinned reviewer and archive-gate settings, or an error when the marker is invalid. */
+export function reviewerBinding(workspace: string): ReviewApprovalBinding | undefined {
+  let raw: unknown
+  try {
+    raw = JSON.parse(readFileSync(join(workspace, 'openspec', 'review-approval.json'), 'utf8'))
+  } catch (error) {
+    // An absent marker means no binding; an unreadable or malformed marker is
+    // a configuration error that must not silently drop the binding.
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? undefined
+      : { invalid: 'openspec/review-approval.json is unreadable or not valid JSON' }
+  }
+  return parseReviewerBinding(raw)
 }
 
 /** One review unit: a level-2 section covering every checked task in it, or a single task. */

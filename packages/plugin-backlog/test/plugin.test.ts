@@ -337,6 +337,29 @@ describe('backlog plugin', () => {
         'auth',
       )
       expect(seen).toEqual([['/separate/change-workspace', 'auth']])
+
+      const malformed = plugin.reviewStatusService({
+        summaries: async () => ({}),
+        integrationPass: async () => 'false',
+        integrationStatus: async () => ({
+          readiness: { ready: 'false', state: 'incomplete', detail: '', remedy: '' },
+          state: 'incomplete',
+        }),
+      })
+      expect(malformed).toBeDefined()
+      if (malformed === undefined) throw new Error('the incompatible adapter was not bound')
+      await expect(
+        (malformed.integrationPass as (workspace: string, change: string) => Promise<unknown>)(
+          '/w',
+          'auth',
+        ),
+      ).rejects.toThrow(/integrationPass response is incompatible/u)
+      await expect(
+        (malformed.integrationStatus as (workspace: string, change: string) => Promise<unknown>)(
+          '/w',
+          'auth',
+        ),
+      ).rejects.toThrow(/integrationStatus response is incompatible/u)
     } finally {
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }

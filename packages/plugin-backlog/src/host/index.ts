@@ -19,6 +19,8 @@ import {
 import {
   type AutomationReceiptApi,
   buildImplementationTool,
+  integrationPassContractError,
+  integrationStatusContractError,
   type MergeGateApi,
   type ReviewStatusApi,
 } from './implementation.js'
@@ -242,22 +244,47 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function reviewStatusService(service: unknown): ReviewStatusApi | undefined {
   if (!isRecord(service) || typeof service.summaries !== 'function') return undefined
   const summaries = service.summaries.bind(service) as ReviewStatusApi['summaries']
+  const integrationPass =
+    typeof service.integrationPass === 'function'
+      ? (service.integrationPass.bind(service) as NonNullable<ReviewStatusApi['integrationPass']>)
+      : undefined
+  const integrationStatus =
+    typeof service.integrationStatus === 'function'
+      ? (service.integrationStatus.bind(service) as NonNullable<
+          ReviewStatusApi['integrationStatus']
+        >)
+      : undefined
   return {
     summaries,
-    ...(typeof service.integrationPass === 'function'
-      ? {
-          integrationPass: service.integrationPass.bind(service) as NonNullable<
-            ReviewStatusApi['integrationPass']
-          >,
-        }
-      : {}),
-    ...(typeof service.integrationStatus === 'function'
-      ? {
-          integrationStatus: service.integrationStatus.bind(service) as NonNullable<
-            ReviewStatusApi['integrationStatus']
-          >,
-        }
-      : {}),
+    ...(integrationPass === undefined
+      ? {}
+      : {
+          integrationPass: async (workspace: string, change: string): Promise<boolean> => {
+            const result: unknown = await integrationPass(workspace, change)
+            const problem = integrationPassContractError(result)
+            if (problem !== undefined) {
+              throw new Error(`the workflows integrationPass response is incompatible: ${problem}`)
+            }
+            return result as boolean
+          },
+        }),
+    ...(integrationStatus === undefined
+      ? {}
+      : {
+          integrationStatus: async (
+            workspace: string,
+            change: string,
+          ): Promise<Awaited<ReturnType<NonNullable<ReviewStatusApi['integrationStatus']>>>> => {
+            const result: unknown = await integrationStatus(workspace, change)
+            const problem = integrationStatusContractError(result)
+            if (problem !== undefined) {
+              throw new Error(
+                `the workflows integrationStatus response is incompatible: ${problem}`,
+              )
+            }
+            return result as Awaited<ReturnType<NonNullable<ReviewStatusApi['integrationStatus']>>>
+          },
+        }),
     ...(typeof service.sectionVerdicts === 'function'
       ? {
           sectionVerdicts: service.sectionVerdicts.bind(service) as NonNullable<

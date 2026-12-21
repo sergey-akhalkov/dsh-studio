@@ -79,7 +79,7 @@ describe('conflict identity in integration coverage', () => {
       if (step === undefined) throw new Error('missing review step')
       const path = join(root, '.dsh/workflows/records/integration-review/auth/integration.json')
       await mkdir(join(path, '..'), { recursive: true })
-      const record = (resolutionRevision?: unknown) => ({
+      const record = (resolutionRevision?: unknown, reviewedHead?: string) => ({
         definition: 'integration-review',
         rule: 'integration-review',
         change: 'auth',
@@ -88,8 +88,10 @@ describe('conflict identity in integration coverage', () => {
         digest,
         verdict: 'PASS',
         findings: [],
+        conformance: [],
         target: { provider: 'codex-subagent' },
         time: '2026-01-01T00:00:00.000Z',
+        ...(reviewedHead === undefined ? {} : { reviewedHead }),
         ...(resolutionRevision === undefined ? {} : { resolutionRevision }),
       })
       await writeFile(path, JSON.stringify(record()), 'utf8')
@@ -121,6 +123,38 @@ describe('conflict identity in integration coverage', () => {
       await writeFile(
         path,
         JSON.stringify(record({ head: 'f'.repeat(40), conflictAt: conflict })),
+        'utf8',
+      )
+      // A matching conflict identity still needs a reviewed revision equal to
+      // the resolution head.
+      expect(
+        await readSettledReviewRound({
+          workspace: root,
+          definition,
+          step,
+          change: 'auth',
+          digests: [digest],
+          conflictAt: conflict,
+        }),
+      ).toBeUndefined()
+      await writeFile(
+        path,
+        JSON.stringify(record({ head: 'f'.repeat(40), conflictAt: conflict }, '9'.repeat(40))),
+        'utf8',
+      )
+      expect(
+        await readSettledReviewRound({
+          workspace: root,
+          definition,
+          step,
+          change: 'auth',
+          digests: [digest],
+          conflictAt: conflict,
+        }),
+      ).toBeUndefined()
+      await writeFile(
+        path,
+        JSON.stringify(record({ head: 'f'.repeat(40), conflictAt: conflict }, 'f'.repeat(40))),
         'utf8',
       )
       expect(

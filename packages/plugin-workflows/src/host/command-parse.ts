@@ -270,31 +270,44 @@ function archiveMove(
  * `mv`, PowerShell `Move-Item`, or `git mv`. A compound command, another
  * destination, or an unparseable name is not an archive.
  */
-function tokenize(command: string): string[] | undefined {
+function tokenize(command: string, lenient = false): string[] | undefined {
   const tokens: string[] = []
   let current = ''
+  let started = false
   let quote: string | undefined
+  let comment = false
   for (const char of command) {
+    if (comment) {
+      if (char === '\n' || char === '\r') comment = false
+      else continue
+    }
     if (quote !== undefined) {
       if (char === quote) quote = undefined
       else current += char
       continue
     }
+    if (char === '#' && !started) {
+      comment = true
+      continue
+    }
     if (char === '"' || char === "'") {
       quote = char
+      started = true
       continue
     }
     if (/\s/u.test(char)) {
-      if (current !== '') {
+      if (started) {
         tokens.push(current)
         current = ''
+        started = false
       }
       continue
     }
     current += char
+    started = true
   }
-  if (quote !== undefined) return undefined
-  if (current !== '') tokens.push(current)
+  if (quote !== undefined && !lenient) return undefined
+  if (started) tokens.push(current)
   return tokens
 }
 
@@ -629,10 +642,24 @@ function splitShellCommands(
   let current = ''
   let quote: string | undefined
   let compound = false
+  let comment = false
   for (const char of command) {
+    if (comment) {
+      if (char === '\n' || char === '\r') {
+        comment = false
+        compound = true
+        if (current.trim() !== '') segments.push(current)
+        current = ''
+      }
+      continue
+    }
     if (quote !== undefined) {
       current += char
       if (char === quote) quote = undefined
+      continue
+    }
+    if (char === '#' && (current === '' || /\s$/u.test(current))) {
+      comment = true
       continue
     }
     if (char === '"' || char === "'") {
@@ -655,7 +682,7 @@ function splitShellCommands(
 
 /** Whether one shell segment invokes `git merge` (including after global options). */
 function isGitMergeSegment(segment: string): boolean {
-  const tokens = tokenize(segment.trim())
+  const tokens = tokenize(segment.trim(), true)
   if (tokens === undefined) return false
   const name = (tokens[0] ?? '').toLowerCase().replace(/\.exe$/u, '')
   if (name !== 'git') return false
@@ -755,7 +782,17 @@ export function parseMergeCommand(
   const trimmed = command.trim()
   if (trimmed === '') return undefined
   const split = splitShellCommands(trimmed)
-  if (split === undefined) return undefined
+  if (split === undefined) {
+    // The quote structure is unreadable: refuse a recognizable git merge start
+    // rather than letting the shell execute it unwatched.
+    const rough = trimmed.split(/[;&|\n\r]+/u).some((segment) => isGitMergeSegment(segment))
+    return rough
+      ? {
+          kind: 'merge-unsafe',
+          detail: 'the merge command quotes or shell syntax cannot be parsed safely',
+        }
+      : undefined
+  }
   // A compound command can hide a second mutation; any git merge in one is
   // refused before a shell can execute it.
   if (split.compound) {
@@ -764,7 +801,19 @@ export function parseMergeCommand(
       : undefined
   }
   const tokens = tokenize(trimmed)
-  if (tokens === undefined) return undefined
+  if (tokens === undefined) {
+    const lenient = tokenize(trimmed, true) ?? []
+    const roughName = (lenient[0] ?? '').toLowerCase().replace(/\.exe$/u, '')
+    const rough = gitSubcommandOf(lenient)
+    return roughName === 'git' &&
+      rough !== undefined &&
+      (lenient[rough.index] ?? '').toLowerCase() === 'merge'
+      ? {
+          kind: 'merge-unsafe',
+          detail: 'the merge command quotes or shell syntax cannot be parsed safely',
+        }
+      : undefined
+  }
   const name = (tokens[0] ?? '').toLowerCase().replace(/\.exe$/u, '')
   if (name !== 'git') return undefined
   const subcommand = gitSubcommandOf(tokens)

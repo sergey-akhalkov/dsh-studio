@@ -61,8 +61,9 @@ never a linked worktree, so the worktree sweep never removes it. The bootstrap c
 main checkout's `origin`, and copies the machine-local registry into it; the main checkout's working
 tree and index are never written.
 
-The automation checkout's `.dsh` holds the whole-spec review records, the signed receipts, and the
-backlog state. The retro job is the exception: it reads the owner's sessions and keeps the publisher
+The automation checkout's `.dsh` holds the proposal whole-spec review records, the signed proposal
+receipts, and the backlog state; each dedicated change worktree's `.dsh` holds that change's
+whole-spec `PASS` and H1 adoption receipt. The retro job is the exception: it reads the owner's sessions and keeps the publisher
 progress in the **main** checkout's `.dsh/session-retro`, so the saved cutoff, positions, and pending
 window survive the move to the scheduled job.
 
@@ -462,7 +463,10 @@ head invalidates the approval.
   retains the H1 presentation and accepted review identity, waits for green H2 checks, and merges
   the verified archive-only H2 without presenting H2 or requesting a second owner approval. It
   re-reads the live H1 approval, owner discussion, H2 checks, and exact H1-to-H2 relationship, then
-  calls `workflowsMergeGate.authorize` immediately before merging. Revoking or superseding H1
+  calls `workflowsMergeGate.authorize` immediately before merging. The H1 adoption receipt is issued
+  and verified in the dedicated change worktree, never in the automation root, and H2 is the only
+  acceptable archive head: a later head (including a legacy recorded clean successor) restores the
+  active change instead of inheriting H1 approval. Revoking or superseding H1
   before archive publication or merge cancels the archive; a base merge, implementation edit, or
   late remark restores the active change for fresh reviews and approval. Repository protection that
   invalidates or requires another approval is reported, never bypassed. Issue closure stays with
@@ -605,11 +609,15 @@ is the single source.
 ## Change worktrees, readiness, conflicts, and final authorization
 
 Backlog automation consumes only the workflows host services (`workflowsReviewStatus` with
-`integrationStatus`, and `workflowsMergeGate`); it never imports workflows runtime internals. The
-automation root keeps claims, receipts, presentations, owner approvals, and monitor records; the
-dedicated implementation worktree of `automation/impl/<change>` is resolved from the git worktree
-mapping and owns readiness, status, archive git work, conflict state, and merge authorization.
-Missing or mismatched services refuse the action instead of falling back to an unchecked path.
+`integrationStatus`, `workflowsAutomationReceipt`, and `workflowsMergeGate`); it never imports
+workflows runtime internals. The automation root keeps claims, presentations, owner approvals,
+monitor records, and proposal receipts; the dedicated implementation worktree of
+`automation/impl/<change>` is resolved from the git worktree mapping and owns readiness, status,
+archive git work, conflict state, merge authorization, and the whole-spec `PASS` and H1 adoption
+receipt verified and issued there (never in the automation root). Missing or mismatched services, or
+an incompatible readiness response (for example a non-boolean `ready`), refuse the action with a
+diagnostic instead of falling back to an unchecked path; a review start needs a coherent boolean
+`ready: true`.
 
 The implementation job dispatches lane worktrees and records the dispatched lane identities in the
 shared workflows lane handoff; `open` records each lane's delivered head so readiness checks Git
@@ -622,12 +630,20 @@ unavailable readiness service yields `wait` with the remedy and starts nothing.
 Base updates call `workflowsMergeGate.baseUpdate` with the resolved change workspace. A verified
 clean update or no-op preserves the integration PASS and requests no automatic re-review; the new
 head still needs any applicable owner approval and green checks, and an implementation-changing
-remark invalidates the evidence. A real conflict is persisted as `review-required` by the service
+remark invalidates the evidence. Being ahead of the remote branch decides only whether a push is
+needed, never whether a new review starts; verified coverage of the current commit and a recorded
+conflict obligation decide that. A real conflict is persisted as `review-required` by the service
 before aborting, leaves the branch head unchanged, pushes nothing, survives restart and clean
 retries, and resumes through the ordinary push flow after resolution; a fresh integration PASS
-covering the resolution is required even for an identical digest, and force-push is never used.
+covering the resolution is required even for an identical digest, and force-push is never used. A
+completed local resolution is verified from Git separately from active-plan readiness, so an
+archived change is restored with its conflict obligation kept and the ordinary push publishes the
+resolution. While the conflict is unresolved, owner remarks stay in the plan but are not delivered or
+confirmed; they resume with the ordinary update. The conflict escalation is keyed to its exact
+attempted base and branch pair and is not cleared by a CI result change.
 An archived branch with a post-archive conflict or implementation edit is restored through the
-unarchive path: only the archive commit's own spec sync is reversed, intervening base changes and
+unarchive path: only the archive commit's own spec sync is reversed (three-way against the current
+spec, preserving independently edited neighboring context), intervening base changes and
 conflict evidence are preserved, and new approvals, fresh covering integration PASS, new archive,
 and approval of the resulting head are required.
 

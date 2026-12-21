@@ -1,5 +1,5 @@
 import { type Definition, type RecordEvidence } from './definitions.js';
-import type { GitRunner } from './git.js';
+import { type GitRunner } from './git.js';
 import type { IntegrationReadiness } from './integration-readiness.js';
 import type { MergeConflictIdentity, MergeStateStatus } from './merge-authorization.js';
 import { type SnapshotFallbackCategory } from './review-snapshot.js';
@@ -446,4 +446,17 @@ export declare function createSettledReviewCache(options: SettledReviewCacheOpti
  * skipped, and a disk-derived identity that looks like a path is never returned.
  */
 export declare function settledFromRecords(workspace: string, definitions: readonly Definition[], authenticatedRun?: AuthenticatedRunReader): Promise<ReviewSettledEntry[]>;
+export type ChangeSettledReviews = {
+    readonly ok: true;
+    readonly entries: readonly ReviewSettledEntry[];
+} | {
+    readonly ok: false;
+    readonly reason: string;
+};
+/**
+ * The current task and section settlements of one change, read from its own
+ * record directories without the panel's history limit. An existing unreadable
+ * or malformed record is a read failure, never a missing settlement.
+ */
+export declare function settledReviewsForChange(workspace: string, change: string, definitions: readonly Definition[], authenticatedRun?: AuthenticatedRunReader): Promise<ChangeSettledReviews>;
 export {};

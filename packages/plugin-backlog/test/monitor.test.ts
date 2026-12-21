@@ -1,8 +1,10 @@
+import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { evaluateIntegrationReadiness } from '../../plugin-workflows/src/host/integration-readiness.ts'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import type { GithubApi } from '../src/host/github.ts'
@@ -601,7 +603,7 @@ describe('integration readiness, base updates, and final merge authorization', (
     // A base-merge successor is not the verified archive-only H2, so the old
     // H1 approval never authorizes it: the monitor restores and re-reviews it.
     expect(archived()?.action).toBe('unarchive')
-    expect(archived({ receipt: 'mismatch' })?.action).toBe('wait')
+    expect(archived({ receipt: 'mismatch' })?.action).toBe('unarchive')
     expect(
       archived({
         pullRequest: {
@@ -969,14 +971,17 @@ describe('integration readiness, base updates, and final merge authorization', (
     expect(failedPush.reason).toMatch(/could not be pushed/u)
     const afterFailure = await readMonitorRecord(current.root, 5)
     expect(afterFailure?.archive?.branchHead).toBeUndefined()
-    const retried = (await current.tool.execute(
+    // A local head that moved past H2 is restored, never pushed as an update.
+    const refusedRetry = (await current.tool.execute(
       { action: 'update', pullRequest: 5, runId: 'run-1' },
       EXEC,
-    )) as { ok: boolean; head?: string; revalidate?: unknown }
-    expect(retried).toMatchObject({ ok: true, head: H3 })
-    expect(retried.revalidate).toEqual({ change: 'auth', definition: 'integration-review' })
-    const afterRetry = await readMonitorRecord(current.root, 5)
-    expect(afterRetry?.archive?.branchHead).toBeUndefined()
+    )) as { ok: boolean; reason?: string }
+    expect(refusedRetry).toMatchObject({ ok: false })
+    expect(refusedRetry.reason).toContain('unarchive')
+    const nextScan = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(nextScan.decisions[0]?.action).toBe('unarchive')
 
     const localCommit = 'e'.repeat(40)
     const headHolder = { value: NEXT }
@@ -1052,19 +1057,14 @@ describe('integration readiness, base updates, and final merge authorization', (
       waitMs: 0,
       now: () => NOW,
     })
-    const pushed = (await rejected.tool.execute(
-      { action: 'update', pullRequest: 5, runId: 'run-1' },
-      EXEC,
-    )) as { ok: boolean; head?: string; revalidate?: unknown }
-    expect(pushed).toMatchObject({ ok: true, head: H3 })
-    expect(pushed.revalidate).toBeUndefined()
-    const rejectedRecord = await readMonitorRecord(rejected.root, 5)
-    expect(rejectedRecord?.archive?.branchHead).toBeUndefined()
-    headHolder.value = H3
-    const nextScan = (await rejected.tool.execute({ action: 'scan' }, EXEC)) as {
+    const rejectedScan = (await rejected.tool.execute({ action: 'scan' }, EXEC)) as {
       decisions: Array<{ action: string }>
     }
-    expect(nextScan.decisions[0]?.action).toBe('unarchive')
+    expect(rejectedScan.decisions[0]?.action).toBe('unarchive')
+    expect(await rejected.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    expect(rejected.git.calls.some((call) => call.args[0] === 'push')).toBe(false)
   })
 
   it('handles a conflict before waiting for checks or remarks and waits without a confirmed resolution', () => {
@@ -1142,6 +1142,7 @@ describe('integration readiness, base updates, and final merge authorization', (
       ...active,
       monitor: { processedReviews: [5], escalatedAt },
       integrationStatus: conflictStatus(true),
+      localConflictResolution: 'resolved',
     })
     expect(ready?.action).toBe('update')
     expect(ready?.remarks?.map((remark) => remark.id)).toEqual(['comment:77'])
@@ -1423,6 +1424,628 @@ describe('integration readiness, base updates, and final merge authorization', (
     expect(gamma?.action).toBe('wait')
     expect(gamma?.reasons.join(' ')).toMatch(/no dedicated implementation worktree/u)
   })
+
+  it('refuses an incompatible readiness response instead of starting the integration review', async () => {
+    const current = await approvedH1()
+    current.reviews.integrationPass = () => Promise.resolve(false)
+    current.reviews.integrationStatus = () =>
+      Promise.resolve({
+        readiness: { ready: 'false', state: 'incomplete', detail: '', remedy: '' },
+        state: 'incomplete',
+      } as never)
+    const first = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string; reasons: string[] }>
+    }
+    expect(first.decisions[0]?.action).toBe('wait')
+    expect(first.decisions[0]?.reasons.join(' ')).toMatch(/incompatible/u)
+    expect(await current.tool.execute({ action: 'review', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    current.reviews.integrationStatus = () =>
+      Promise.resolve({
+        readiness: { ready: true, state: 'ready', detail: '', remedy: '' },
+        state: 'ready' as const,
+      })
+    current.reviews.integrationPass = () => Promise.resolve('false' as unknown as boolean)
+    const second = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string; reasons: string[] }>
+    }
+    expect(second.decisions[0]?.action).toBe('wait')
+    expect(second.decisions[0]?.reasons.join(' ')).toMatch(/integrationPass.*boolean/u)
+    expect(await current.tool.execute({ action: 'review', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+  })
+
+  it('never accepts the legacy branchHead as an archive merge candidate', async () => {
+    const H1 = BEFORE
+    const H2 = HEAD
+    const H3 = 'c'.repeat(40)
+    let authorized = 0
+    const current = await approvedArchiveH1({
+      headRefOid: H3,
+      mergeGate: {
+        authorize: () => {
+          authorized += 1
+          return Promise.resolve({ ok: true as const })
+        },
+        baseUpdate: () =>
+          Promise.resolve({ ok: true as const, head: H3, transition: 'no-op' as const }),
+      },
+    })
+    await writeMonitorRecord(current.root, 5, {
+      processedReviews: [5],
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: H1,
+        h2: H2,
+        branchHead: H3,
+        verified: true as const,
+        archivedAt: APPROVED_AT,
+      },
+    })
+    const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string; reasons: string[] }>
+    }
+    expect(scanned.decisions[0]?.action).toBe('unarchive')
+    const merged = (await current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+    }
+    expect(merged.ok).toBe(false)
+    expect(authorized).toBe(0)
+    expect(current.gh.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'merge')).toBe(
+      false,
+    )
+  })
+
+  it('restores an archived change when the local branch moved past H2 while the published head is still H2', async () => {
+    const current = await approvedArchiveH1()
+    await writeMonitorRecord(current.root, 5, {
+      processedReviews: [5],
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: BEFORE,
+        h2: HEAD,
+        verified: true as const,
+        archivedAt: APPROVED_AT,
+      },
+    })
+    current.git.run = async (command, args) => {
+      const stub = new Stub((cmd, argv) => {
+        if (cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list') {
+          return worktreeListing(current.root)
+        }
+        if (cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse' && argv[1] === '--abbrev-ref') {
+          return ok('automation/impl/auth\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse') return ok(`${NEXT}\n`)
+        return ok()
+      })
+      const result = await stub.run(command, args)
+      current.git.calls.push(...stub.calls)
+      return result
+    }
+    const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scanned.decisions[0]?.action).toBe('unarchive')
+    expect(await current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    expect(current.gh.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'merge')).toBe(
+      false,
+    )
+  })
+
+  it('separates Git conflict resolution from active-plan readiness for archived and active changes', async () => {
+    const archivedWorkspace = await readinessWorkspace({
+      'openspec/changes/archive/2026-01-01-auth/proposal.md': 'Fixes #7\n',
+    })
+    const archivedReadiness = await evaluateIntegrationReadiness({
+      workspace: archivedWorkspace,
+      change: 'auth',
+    })
+    expect(archivedReadiness.ready).toBe(false)
+    expect(archivedReadiness.detail).toContain('not active')
+    const activeWorkspace = await readinessWorkspace({
+      'openspec/changes/auth/proposal.md': 'Fixes #7\n',
+      'openspec/changes/auth/tasks.md': '- [x] 1.1 Done\n',
+    })
+    const activeReadiness = await evaluateIntegrationReadiness({
+      workspace: activeWorkspace,
+      change: 'auth',
+    })
+    expect(activeReadiness.ready).toBe(false)
+    const conflictAt = { baseHead: NEXT, branchHead: HEAD }
+    const archived = plan({
+      pullRequest: {
+        ...entry().pullRequest,
+        headRefName: 'automation/impl/auth',
+        mergeable: 'CONFLICTING',
+      },
+      presentation: { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 },
+      monitor: {
+        processedReviews: [5],
+        escalatedAt: new Date(NOW - 60_000).toISOString(),
+        archive: {
+          change: 'auth',
+          pullRequest: 5,
+          h1: BEFORE,
+          h2: HEAD,
+          verified: true as const,
+          archivedAt: '2026-01-01T00:30:00.000Z',
+        },
+      },
+      integration: false,
+      integrationStatus: {
+        readiness: archivedReadiness,
+        state: 'review-required',
+        conflictAt,
+      },
+      localConflictResolution: 'resolved',
+    })
+    expect(archived?.action).toBe('unarchive')
+    const active = (resolution: 'resolved' | 'unresolved' | 'unverifiable') =>
+      plan({
+        pullRequest: {
+          ...entry().pullRequest,
+          headRefName: 'automation/impl/auth',
+          mergeable: 'CONFLICTING',
+        },
+        integrationStatus: {
+          readiness: activeReadiness,
+          state: 'review-required',
+          conflictAt,
+        },
+        localConflictResolution: resolution,
+        monitor: {
+          processedReviews: [5],
+          escalatedAt: new Date(NOW - 60_000).toISOString(),
+        },
+      })
+    expect(active('resolved')?.action).toBe('update')
+    expect(active('unresolved')?.action).toBe('wait')
+    expect(active('unverifiable')?.action).toBe('wait')
+  })
+
+  it('publishes a completed local resolution by ordinary push when active-plan readiness is incomplete', async () => {
+    const activeWorkspace = await readinessWorkspace({
+      'openspec/changes/auth/proposal.md': 'Fixes #7\n',
+      'openspec/changes/auth/tasks.md': '- [x] 1.1 Done\n',
+    })
+    const activeReadiness = await evaluateIntegrationReadiness({
+      workspace: activeWorkspace,
+      change: 'auth',
+    })
+    expect(activeReadiness.ready).toBe(false)
+    const resolution = 'c'.repeat(40)
+    const conflictStatus = {
+      readiness: activeReadiness,
+      state: 'review-required' as const,
+      conflictAt: { baseHead: NEXT, branchHead: HEAD },
+    }
+    const current = await approvedH1({
+      mergeable: 'CONFLICTING',
+      mergeGate: {
+        authorize: () => Promise.resolve({ ok: true as const }),
+        baseUpdate: () =>
+          Promise.resolve({ ok: true as const, head: resolution, transition: 'no-op' as const }),
+      },
+    })
+    current.reviews.integrationStatus = () => Promise.resolve(conflictStatus)
+    await writeMonitorRecord(current.root, 5, {
+      processedReviews: [5],
+      escalatedAt: new Date(NOW - 60_000).toISOString(),
+    })
+    current.git.run = async (command, args) => {
+      const stub = new Stub((cmd, argv) => {
+        if (cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list') {
+          return worktreeListing(current.root)
+        }
+        if (cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse' && argv[1] === '--abbrev-ref') {
+          return ok('automation/impl/auth\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse') return ok(`${resolution}\n`)
+        if (cmd === 'git' && argv[0] === 'merge-base') return ok()
+        if (cmd === 'git' && argv[0] === 'ls-files') return ok('')
+        return ok()
+      })
+      const result = await stub.run(command, args)
+      current.git.calls.push(...stub.calls)
+      return result
+    }
+    const { acquireCheckoutLock } = await import('../src/host/state.ts')
+    await acquireCheckoutLock({
+      root: current.root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: new Stub((command, args) =>
+        command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
+      ),
+      ttlMs: 600_000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scanned.decisions[0]?.action).toBe('update')
+    const updated = (await current.tool.execute(
+      { action: 'update', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; head?: string; revalidate?: unknown }
+    expect(updated).toMatchObject({
+      ok: true,
+      head: resolution,
+      revalidate: { change: 'auth', definition: 'integration-review' },
+    })
+    const push = current.git.calls.find((call) => call.args[0] === 'push')
+    expect(push).toBeDefined()
+    expect(push?.args.join(' ')).not.toContain('--force')
+  })
+
+  it('restores an archived change with a completed local resolution while active-plan readiness is incomplete', async () => {
+    const archivedWorkspace = await readinessWorkspace({
+      'openspec/changes/archive/2026-01-01-auth/proposal.md': 'Fixes #7\n',
+    })
+    const archivedReadiness = await evaluateIntegrationReadiness({
+      workspace: archivedWorkspace,
+      change: 'auth',
+    })
+    expect(archivedReadiness.ready).toBe(false)
+    const resolution = 'c'.repeat(40)
+    const current = await harness({ headRefOid: NEXT, mergeable: 'CONFLICTING' })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(current.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(current.root, 5, {
+      processedReviews: [5],
+      escalatedAt: new Date(NOW - 60_000).toISOString(),
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: HEAD,
+        h2: NEXT,
+        verified: true as const,
+        archivedAt: '2026-01-01T00:30:00.000Z',
+      },
+    })
+    current.reviews.integrationStatus = () =>
+      Promise.resolve({
+        readiness: archivedReadiness,
+        state: 'review-required' as const,
+        conflictAt: { baseHead: 'b'.repeat(40), branchHead: NEXT },
+      })
+    current.git.run = async (command, args) => {
+      const stub = new Stub((cmd, argv) => {
+        if (cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list') {
+          return worktreeListing(current.root)
+        }
+        if (cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse' && argv[1] === '--abbrev-ref') {
+          return ok('automation/impl/auth\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse') return ok(`${resolution}\n`)
+        if (cmd === 'git' && argv[0] === 'merge-base') return ok()
+        if (cmd === 'git' && argv[0] === 'ls-files') return ok('')
+        return ok()
+      })
+      const result = await stub.run(command, args)
+      current.git.calls.push(...stub.calls)
+      return result
+    }
+    const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scanned.decisions[0]?.action).toBe('unarchive')
+  })
+
+  it('does not require a new integration review when a failed clean base update is pushed on retry', async () => {
+    let localHead = HEAD
+    let remoteHead = HEAD
+    let baseUpdates = 0
+    let pushes = 0
+    const current = await approvedH1({
+      mergeable: 'CONFLICTING',
+      mergeGate: {
+        authorize: () => Promise.resolve({ ok: true as const }),
+        baseUpdate: () => {
+          baseUpdates += 1
+          if (baseUpdates === 1) {
+            localHead = NEXT
+            return Promise.resolve({
+              ok: true as const,
+              head: NEXT,
+              transition: 'updated' as const,
+            })
+          }
+          return Promise.resolve({
+            ok: true as const,
+            head: localHead,
+            transition: 'no-op' as const,
+          })
+        },
+      },
+    })
+    const originalGhRun = current.gh.run.bind(current.gh)
+    current.gh.run = async (command, args) => {
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+        return ok(
+          JSON.stringify([
+            {
+              number: 5,
+              headRefName: 'automation/impl/auth',
+              headRefOid: remoteHead,
+              baseRefName: 'main',
+              author: { login: IDENTITY.appLogin, id: IDENTITY.appAccountId, type: 'Bot' },
+              headRepositoryOwner: { login: 'owner' },
+              headRepository: { nameWithOwner: 'owner/repo' },
+              baseRepository: { nameWithOwner: 'owner/repo' },
+              mergeable: 'CONFLICTING',
+              body: 'Refs #7\n',
+            },
+          ]),
+        )
+      }
+      return await originalGhRun(command, args)
+    }
+    current.git.run = async (command, args) => {
+      const stub = new Stub((cmd, argv) => {
+        if (cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list') {
+          return worktreeListing(current.root)
+        }
+        if (cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse' && argv[1] === '--abbrev-ref') {
+          return ok('automation/impl/auth\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse') return ok(`${localHead}\n`)
+        if (cmd === 'git' && argv[0] === 'merge-base') return ok()
+        if (cmd === 'git' && argv[0] === 'push') {
+          pushes += 1
+          if (pushes === 1) return { exitCode: 1, stdout: '', stderr: 'network lost' }
+          remoteHead = localHead
+          return ok()
+        }
+        return ok()
+      })
+      const result = await stub.run(command, args)
+      current.git.calls.push(...stub.calls)
+      return result
+    }
+    const { acquireCheckoutLock } = await import('../src/host/state.ts')
+    await acquireCheckoutLock({
+      root: current.root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: new Stub((command, args) =>
+        command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
+      ),
+      ttlMs: 600_000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    const first = (await current.tool.execute(
+      { action: 'update', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; reason?: string }
+    expect(first.ok).toBe(false)
+    expect(first.reason).toMatch(/could not be pushed/u)
+    const retried = (await current.tool.execute(
+      { action: 'update', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; head?: string; revalidate?: unknown }
+    expect(retried).toMatchObject({ ok: true, head: NEXT })
+    expect(retried.revalidate).toBeUndefined()
+    expect(pushes).toBe(2)
+    expect(
+      current.git.calls.some((call) => call.args[0] === 'push' && call.args.includes('--force')),
+    ).toBe(false)
+  })
+
+  it('escalates an unchanged conflict once even when the CI result turns green', async () => {
+    const obligation = { baseHead: NEXT, branchHead: HEAD }
+    let checkRuns = [{ name: 'ci', status: 'completed', conclusion: 'failure' }]
+    const current = await approvedH1({
+      mergeable: 'CONFLICTING',
+      apiHandler: (method, path) =>
+        method === 'GET' && path.includes('/check-runs')
+          ? { status: 200, data: { check_runs: checkRuns } }
+          : undefined,
+    })
+    current.reviews.integrationStatus = () =>
+      Promise.resolve({
+        readiness: { ready: false, state: 'incomplete', detail: '', remedy: '' },
+        state: 'review-required' as const,
+        conflictAt: obligation,
+      })
+    const firstScan = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(firstScan.decisions[0]?.action).toBe('escalate')
+    const first = (await current.tool.execute({ action: 'escalate', pullRequest: 5 }, EXEC)) as {
+      escalated: boolean
+    }
+    expect(first.escalated).toBe(true)
+    expect(current.api.calls.filter((call) => call.method === 'POST')).toHaveLength(1)
+    expect((await readMonitorRecord(current.root, 5))?.conflictEscalation).toEqual(obligation)
+    checkRuns = [{ name: 'ci', status: 'completed', conclusion: 'success' }]
+    const secondScan = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(secondScan.decisions[0]?.action).toBe('wait')
+    const second = (await current.tool.execute({ action: 'escalate', pullRequest: 5 }, EXEC)) as {
+      escalated?: boolean
+      ok?: boolean
+    }
+    expect(second.escalated).not.toBe(true)
+    expect(second).toMatchObject({ ok: false })
+    expect(current.api.calls.filter((call) => call.method === 'POST')).toHaveLength(1)
+    expect((await readMonitorRecord(current.root, 5))?.conflictEscalation).toEqual(obligation)
+  })
+
+  it('defers owner remark delivery and confirmation until the conflict is resolved', async () => {
+    const obligation = { baseHead: NEXT, branchHead: HEAD }
+    const ownerRemark = outstandingRemarks(
+      entry({
+        comments: [
+          {
+            id: 7,
+            login: 'owner',
+            createdAt: '2026-01-01T02:00:00.000Z',
+            body: 'please fix this before merging',
+          },
+        ],
+      }),
+      IDENTITY,
+    ).find((remark) => remark.id === 'comment:7')
+    if (ownerRemark === undefined) throw new Error('missing owner remark')
+    const current = await approvedH1({
+      mergeable: 'CONFLICTING',
+      comments: [
+        {
+          id: 7,
+          user: { login: 'owner' },
+          created_at: '2026-01-01T02:00:00.000Z',
+          body: 'please fix this before merging',
+        },
+        {
+          id: 8,
+          user: { login: IDENTITY.appLogin, id: IDENTITY.appAccountId, type: 'Bot' },
+          created_at: '2026-01-01T02:05:00.000Z',
+          body: `Handled.\n\n${replyMarker(ownerRemark)}`,
+        },
+      ],
+    })
+    current.reviews.integrationStatus = () =>
+      Promise.resolve({
+        readiness: { ready: false, state: 'incomplete', detail: '', remedy: '' },
+        state: 'review-required' as const,
+        conflictAt: obligation,
+      })
+    await writeIssueBinding(current.root, {
+      version: 1,
+      repository: 'owner/repo',
+      issue: 7,
+      checkout: current.root,
+      taskId: 'task-7',
+      sessionId: 'session-7',
+      status: 'active',
+      change: 'auth',
+      participation: 'label-driven',
+      stageHistory: [],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    let localHead = HEAD
+    current.git.run = async (command, args) => {
+      const stub = new Stub((cmd, argv) => {
+        if (cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list') {
+          return worktreeListing(current.root)
+        }
+        if (cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse' && argv[1] === '--abbrev-ref') {
+          return ok('automation/impl/auth\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse') return ok(`${localHead}\n`)
+        if (cmd === 'git' && argv[0] === 'merge-base') return ok()
+        if (cmd === 'git' && argv[0] === 'ls-files') return ok('')
+        return ok()
+      })
+      const result = await stub.run(command, args)
+      current.git.calls.push(...stub.calls)
+      return result
+    }
+    const prompts: unknown[] = []
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: current.git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+      sessions: () => ({
+        prompt: async (request) => {
+          prompts.push(request)
+          return { accepted: true }
+        },
+      }),
+    })
+    const blocked = (await tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{
+        action: string
+        remarks?: Array<{ id: string }>
+        remarksDeferred?: boolean
+      }>
+      remarkDeliveries: unknown[]
+    }
+    expect(blocked.decisions[0]?.action).toBe('escalate')
+    expect(blocked.decisions[0]?.remarks?.map((remark) => remark.id)).toEqual(['comment:7'])
+    expect(blocked.decisions[0]?.remarksDeferred).toBe(true)
+    expect(blocked.remarkDeliveries).toEqual([])
+    expect(prompts).toHaveLength(0)
+    const early = (await tool.execute({ action: 'confirm-reply', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      confirmed: string[]
+      pending: Array<{ id: string }>
+    }
+    expect(early).toMatchObject({
+      ok: false,
+      confirmed: [],
+      pending: [expect.objectContaining({ id: 'comment:7' })],
+    })
+    expect(
+      (await readMonitorRecord(current.root, 5))?.processedRemarks?.['comment:7'],
+    ).toBeUndefined()
+    localHead = 'c'.repeat(40)
+    const resumed = (await tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{
+        action: string
+        remarks?: Array<{ id: string }>
+        remarksDeferred?: boolean
+      }>
+    }
+    expect(resumed.decisions[0]?.action).toBe('update')
+    expect(resumed.decisions[0]?.remarks?.map((remark) => remark.id)).toEqual(['comment:7'])
+    expect(resumed.decisions[0]?.remarksDeferred).toBeUndefined()
+    const late = (await tool.execute({ action: 'confirm-reply', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      confirmed: string[]
+    }
+    expect(late).toMatchObject({ ok: true, confirmed: ['comment:7'] })
+    expect((await readMonitorRecord(current.root, 5))?.processedRemarks?.['comment:7']).toBe(
+      ownerRemark.revision,
+    )
+  })
 })
 
 async function tempRoot(): Promise<string> {
@@ -1449,6 +2072,24 @@ function worktreeListing(root: string, branch = 'automation/impl/auth'): Command
 
 function workspaceOf(root: string, change = 'auth'): string {
   return join(dirname(root), `${basename(root)}-change-${change}`)
+}
+
+/** A real Git workspace holding one committed fixture for readiness checks. */
+async function readinessWorkspace(files: Readonly<Record<string, string>>): Promise<string> {
+  const directory = await tempRoot()
+  const git = (...args: string[]): string =>
+    execFileSync('git', args, { cwd: directory, encoding: 'utf8' }).trim()
+  git('init')
+  git('config', 'user.name', 'readiness-test')
+  git('config', 'user.email', 'readiness-test@example.test')
+  git('config', 'core.autocrlf', 'false')
+  for (const [relative, content] of Object.entries(files)) {
+    await mkdir(dirname(join(directory, relative)), { recursive: true })
+    await writeFile(join(directory, relative), content, 'utf8')
+  }
+  git('add', '-A')
+  git('commit', '-m', 'readiness fixture')
+  return directory
 }
 
 /** Offer the exact archive-successor git answers before a stub's fallback. */
@@ -3597,7 +4238,7 @@ describe('monitor write actions', () => {
     expect(result.ok).toBe(true)
     expect(receipts.issued).toHaveLength(1)
     expect(receipts.issued[0]).toMatchObject({
-      workspace: root,
+      workspace: workspaceOf(root),
       change: 'auth',
       presentation: { headSha: HEAD },
       ownerLogin: 'owner',

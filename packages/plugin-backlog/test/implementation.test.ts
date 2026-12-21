@@ -5,9 +5,14 @@ import { access, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { verifyWholeSpecRecord } from '../../plugin-workflows/src/host/adoption.ts'
+import { createAutomationReceiptService } from '../../plugin-workflows/src/host/automation-receipt.ts'
 import { loadShippedDefinitions } from '../../plugin-workflows/src/host/definitions.ts'
 import { currentSpecDigest } from '../../plugin-workflows/src/host/evidence.ts'
+import { evaluateArchiveGate } from '../../plugin-workflows/src/host/gates.ts'
 import { defaultGit } from '../../plugin-workflows/src/host/git.ts'
+import { HostAuth } from '../../plugin-workflows/src/host/host-auth.ts'
+import { listReceipts, readReceipt } from '../../plugin-workflows/src/host/receipts.ts'
 import { sectionReviewDigest } from '../../plugin-workflows/src/host/review.ts'
 import { reviewInputTree } from '../../plugin-workflows/src/host/review-snapshot.ts'
 import {
@@ -3157,11 +3162,14 @@ describe('archive path', () => {
     const diff = git.calls.find(
       (call) => call.args[0] === 'diff' && !call.args.includes('--name-status'),
     )
-    expect(diff?.args.join(' ')).toBe(`diff ${H1} ${H2} -- openspec/specs`)
+    expect(diff?.args.join(' ')).toBe(`diff ${H1} ${H2} --full-index -- openspec/specs`)
     expect(
       git.calls.some(
         (call) =>
-          call.args[0] === 'apply' && call.args[1] === '--reverse' && call.args[2] === '--index',
+          call.args[0] === 'apply' &&
+          call.args[1] === '--reverse' &&
+          call.args[2] === '--3way' &&
+          call.args[3] === '--index',
       ),
     ).toBe(true)
     expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
@@ -3414,6 +3422,177 @@ describe('archive path', () => {
     expect(facts[0]?.phase).toBe('confirmed')
     expect(facts[0]?.data?.['digest']).toBe('f'.repeat(64))
     expect(facts[0]?.data?.['source']).toBe('issued-at-h1')
+  })
+
+  it('issues the direct-plan H1 receipt in the change worktree so the standard archive gate allows it', async () => {
+    const root = await tempRoot()
+    const workspace = changeWorkspacePath(root)
+    cleanups.push(async () => {
+      await rm(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    })
+    await mkdir(workspace, { recursive: true })
+    const runGit = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: workspace, encoding: 'utf8' }).trim()
+    runGit('init')
+    runGit('config', 'user.name', 'direct-plan-test')
+    runGit('config', 'user.email', 'direct-plan-test@example.test')
+    runGit('config', 'core.autocrlf', 'false')
+    runGit('checkout', '-b', 'automation/impl/auth')
+    const files: Readonly<Record<string, string>> = {
+      'openspec/changes/auth/.openspec.yaml': 'schema: spec-driven\ncreated: 2026-01-01\n',
+      'openspec/changes/auth/proposal.md': 'Fixes #7\n',
+      'openspec/changes/auth/tasks.md': '- [ ] 1.1 Task\n',
+      'openspec/changes/auth/specs/auth/spec.md':
+        '## ADDED Requirements\n\n### Requirement: Auth\n\nThe system SHALL authenticate.\n',
+    }
+    for (const [relative, content] of Object.entries(files)) {
+      await mkdir(dirname(join(workspace, relative)), { recursive: true })
+      await writeFile(join(workspace, relative), content, 'utf8')
+    }
+    runGit('add', '-A')
+    runGit('commit', '-m', 'direct plan h1')
+    const h1 = runGit('rev-parse', 'HEAD')
+    await acquireRunLock(root, 'run-1')
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    await writePresentation(root, 5, {
+      headSha: h1,
+      presentedAt: '2026-01-01T00:00:00.000Z',
+    })
+    await writeApproval(root, 5, {
+      reviewId: 3,
+      commitSha: h1,
+      approvedAt: '2026-01-01T01:00:00.000Z',
+    })
+    await writeCloseoutPlan(root, 'auth', [7])
+    const digest = await currentSpecDigest(workspace, 'auth')
+    expect(typeof digest).toBe('string')
+    const recordPath = join(
+      workspace,
+      '.dsh',
+      'workflows',
+      'records',
+      'spec-review',
+      'auth',
+      'spec.json',
+    )
+    await mkdir(dirname(recordPath), { recursive: true })
+    await writeFile(
+      recordPath,
+      `${JSON.stringify(
+        {
+          rule: 'spec-review',
+          change: 'auth',
+          phase: 'spec',
+          scope: 'whole',
+          digest,
+          verdict: 'PASS',
+          findings: [],
+          time: '2026-01-01T00:00:00.000Z',
+          target: { provider: 'codex-subagent' },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+    const auth = HostAuth.fromKey('direct-plan-archive-gate-test-key')
+    const receipts = createAutomationReceiptService({
+      auth: () => Promise.resolve(auth),
+      runGit: defaultGit,
+      validate: () => Promise.resolve({ ok: true, detail: '' }),
+    })
+    const gh = new Stub((command, args) => {
+      if (command !== 'gh') return ok()
+      if (args[0] === 'pr' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            headRefName: 'automation/impl/auth',
+            headRefOid: h1,
+            baseRefName: 'main',
+            state: 'OPEN',
+            reviews: [
+              {
+                id: 3,
+                author: { login: 'owner' },
+                state: 'APPROVED',
+                commit: { oid: h1 },
+                submittedAt: '2026-01-01T01:00:00.000Z',
+              },
+            ],
+            author: { login: 'app/dsh-agent', is_bot: true },
+            headRepository: { nameWithOwner: 'owner/repo' },
+            headRepositoryOwner: { login: 'owner' },
+            statusCheckRollup: [
+              { __typename: 'CheckRun', name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' },
+            ],
+          }),
+        )
+      }
+      if (args[0] === 'api') return ok('[]')
+      return ok()
+    })
+    const git: CommandRunner = {
+      async run(command, args, options) {
+        if (command !== 'git') return ok()
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return ok(`worktree ${workspace}\nbranch refs/heads/automation/impl/auth\n\n`)
+        }
+        if (args[0] === 'remote' && args[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        try {
+          const stdout = execFileSync('git', [...args], {
+            cwd: options?.cwd ?? workspace,
+            encoding: 'utf8',
+          })
+          return ok(stdout)
+        } catch (error) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: error instanceof Error ? error.message : String(error),
+          }
+        }
+      },
+    }
+    const prepared = await prepareArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      checks: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(prepared).toMatchObject({ ok: true, h1 })
+    // Separate stores: the H1 receipt exists only in the dedicated change
+    // worktree, never in the automation root.
+    expect(await readReceipt(workspace, 'auth', auth)).toBeDefined()
+    expect(await listReceipts(root, auth)).toEqual([])
+    const specRecord = await verifyWholeSpecRecord(workspace, 'auth')
+    expect(specRecord.ok).toBe(true)
+    const allowed = evaluateArchiveGate({
+      change: 'auth',
+      runs: [],
+      receipts: await listReceipts(workspace, auth),
+      specRecord,
+    })
+    expect(allowed.kind).toBe('allow')
+    const refused = evaluateArchiveGate({
+      change: 'auth',
+      runs: [],
+      receipts: await listReceipts(root, auth),
+      specRecord,
+    })
+    expect(refused.kind).toBe('deny')
   })
 
   it('refuses archive publication without current committed task-review evidence for every checked task', async () => {
@@ -4398,6 +4577,139 @@ describe('archive path', () => {
       clock: CLOCK,
     })
     expect(resumed).toMatchObject({ ok: true, head: H3, resumed: true })
+    expect(await readFile(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), 'utf8')).toBe(
+      restoredSpec,
+    )
+    expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
+  })
+
+  it('restores the archive spec transition on real Git with an edited neighboring context line and resumes after the commit', async () => {
+    const root = await tempRoot()
+    const workspace = changeWorkspacePath(root)
+    cleanups.push(async () => {
+      await rm(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    })
+    await mkdir(workspace, { recursive: true })
+    const runGit = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: workspace, encoding: 'utf8' }).trim()
+    runGit('init')
+    runGit('config', 'user.name', 'restore-test')
+    runGit('config', 'user.email', 'restore-test@example.test')
+    runGit('config', 'core.autocrlf', 'false')
+    runGit('checkout', '-b', 'automation/impl/auth')
+    await acquireRunLock(root, 'run-1')
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const beforeSpec =
+      '# Core\n\n## Purpose\n\nLogin.\n\n## Requirements\n\n### Requirement: Login\n\nThe system SHALL log in.\n\n#### Scenario: first\n\n- **WHEN** credentials are valid\n- **THEN** the result is A\n\n#### Scenario: second\n\n- **WHEN** credentials are valid\n- **THEN** the result is B\n'
+    const afterSpec = beforeSpec.replace(
+      '- **THEN** the result is A\n',
+      '- **THEN** the result is A2\n',
+    )
+    const baseEdited = afterSpec.replace('#### Scenario: second', '#### Scenario: second renamed')
+    const restoredSpec = baseEdited.replace(
+      '- **THEN** the result is A2\n',
+      '- **THEN** the result is A\n',
+    )
+    const delta = `## MODIFIED Requirements\n\n### Requirement: Login\n\nThe system SHALL log in.\n\n#### Scenario: first\n\n- **WHEN** credentials are valid\n- **THEN** the result is A2\n\n#### Scenario: second\n\n- **WHEN** credentials are valid\n- **THEN** the result is B\n`
+    const write = async (relative: string, content: string): Promise<void> => {
+      await mkdir(dirname(join(workspace, relative)), { recursive: true })
+      await writeFile(join(workspace, relative), content, 'utf8')
+    }
+    await write('openspec/changes/auth/proposal.md', 'Fixes #7\n')
+    await write('openspec/changes/auth/specs/core/spec.md', delta)
+    await write('openspec/specs/core/spec.md', beforeSpec)
+    runGit('add', '-A')
+    runGit('commit', '-m', 'h1')
+    const h1 = runGit('rev-parse', 'HEAD')
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive'), { recursive: true })
+    renameSync(
+      join(workspace, 'openspec', 'changes', 'auth'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-auth'),
+    )
+    await writeFile(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), afterSpec, 'utf8')
+    runGit('add', '-A')
+    runGit('commit', '-m', 'h2')
+    const h2 = runGit('rev-parse', 'HEAD')
+    await writeFile(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), baseEdited, 'utf8')
+    runGit('add', '-A')
+    runGit('commit', '-m', 'independent base edit beside the archived hunk')
+    const { writeMonitorRecord } = await import('../src/host/state.ts')
+    await writeMonitorRecord(root, 5, {
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1,
+        h2,
+        archivedAt: new Date(NOW).toISOString(),
+      },
+    })
+    let pushAttempts = 0
+    const runner: CommandRunner = {
+      async run(command, args, options) {
+        if (command !== 'git') return ok()
+        if (args[0] === 'worktree' && args[1] === 'list') {
+          return ok(`worktree ${workspace}\nbranch refs/heads/automation/impl/auth\n\n`)
+        }
+        if (args[0] === 'remote' && args[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        if (args[0] === 'push') {
+          pushAttempts += 1
+          return pushAttempts === 1 ? failed('network lost') : ok()
+        }
+        if (args[0] === 'ls-remote') {
+          const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+            cwd: workspace,
+            encoding: 'utf8',
+          }).trim()
+          return ok(`${head}\trefs/heads/automation/impl/auth\n`)
+        }
+        try {
+          const stdout = execFileSync('git', [...args], {
+            cwd: options?.cwd ?? workspace,
+            encoding: 'utf8',
+          })
+          return ok(stdout)
+        } catch (error) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: error instanceof Error ? error.message : String(error),
+          }
+        }
+      },
+    }
+    const io = {
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git: runner,
+      gh: new Stub(() => ok()),
+      receipts: receiptApi(),
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    }
+    const first = await unarchiveChange(io)
+    expect(first.ok).toBe(false)
+    expect(first.reason).toMatch(/could not be pushed/u)
+    const restoredHead = runGit('rev-parse', 'HEAD')
+    expect(restoredHead).not.toBe(h2)
+    expect(await readFile(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), 'utf8')).toBe(
+      restoredSpec,
+    )
+    expect(
+      await readFile(join(workspace, 'openspec', 'changes', 'auth', 'proposal.md'), 'utf8'),
+    ).toBe('Fixes #7\n')
+    expect((await readMonitorRecord(root, 5))?.archive?.h2).toBe(h2)
+    const resumed = await unarchiveChange(io)
+    expect(resumed).toMatchObject({ ok: true, head: restoredHead, resumed: true })
+    expect(pushAttempts).toBe(2)
     expect(await readFile(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), 'utf8')).toBe(
       restoredSpec,
     )

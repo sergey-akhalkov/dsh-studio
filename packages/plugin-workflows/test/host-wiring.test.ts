@@ -66,6 +66,34 @@ describe('managed merge host services', () => {
     expect(typeof gate?.baseUpdate).toBe('function')
   })
 
+  it('does not leave a merge gate reference when its service registration fails', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '- [x] 1.1 Task\n',
+      'utf8',
+    )
+    const host = fakeHost(workspace)
+    const ctx = host.ctx as unknown as {
+      provide: (name: string, value: unknown) => void
+      get: (name: string) => unknown
+    }
+    const provide = ctx.provide.bind(ctx)
+    ctx.provide = (name: string, value: unknown): void => {
+      if (name === 'workflowsMergeGate') throw new Error('registration failed')
+      provide(name, value)
+    }
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      apply(host.ctx as never)
+      expect(ctx.get('workflowsMergeGate')).toBeUndefined()
+    } finally {
+      error.mockRestore()
+    }
+  })
+
   it('denies an unauthorized final change merge before execution', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
@@ -426,7 +454,8 @@ describe('managed merge host services', () => {
     )
     await writeFile(tasksFile, checkedPlan, 'utf8')
     // Ready, but the stored run names conflict A while the workspace moved to B.
-    const conflictB = { baseHead, branchHead: currentHead }
+    // B is resolved on the current head (attempted branch head is an ancestor).
+    const conflictB = { baseHead: currentHead, branchHead: baseHead }
     await writeConflict(conflictB)
     expect(
       await failedMutation(

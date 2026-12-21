@@ -484,6 +484,35 @@ export async function scopedCurrentWorktreeDigest(workspace, change, specDigest,
     return tree === undefined ? undefined : reviewDigest({ scope: 'whole', specDigest, tree });
 }
 /**
+ * A clean base update may preserve a PASS, but only while the current reviewed
+ * worktree still matches the resulting branch head. A committed or uncommitted
+ * self edit to the reviewed scope is not part of that automatic merge.
+ */
+export async function cleanTransitionWorktreeCurrent(workspace, change, currentDigest, record, runGit) {
+    if (currentDigest === undefined)
+        return false;
+    const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`);
+    if (plan === undefined)
+        return false;
+    const scoped = typeof record.scopeDigest === 'string';
+    const owned = scoped ? reviewOwnedPaths(plan.text, {}) : undefined;
+    if (scoped && (owned === undefined || owned.length === 0))
+        return false;
+    const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined);
+    if (head === undefined)
+        return false;
+    const committedDigest = await committedChangeSpecDigest(workspace, change, head, runGit).catch(() => undefined);
+    if (committedDigest === undefined || committedDigest !== currentDigest)
+        return false;
+    const changeDir = join(workspace, 'openspec', 'changes', change);
+    const signal = AbortSignal.timeout(60_000);
+    const worktree = owned === undefined
+        ? await reviewInputTree(workspace, { dir: changeDir }, runGit, signal).catch(() => undefined)
+        : await scopedReviewTree(workspace, changeDir, owned, runGit, signal);
+    const committed = await scopedCommitTree(workspace, changeDir, owned, head, runGit, signal);
+    return worktree !== undefined && committed !== undefined && worktree === committed;
+}
+/**
  * Whether one repository-relative path is inside a reviewed owned surface.
  * Mirrors the digest scoping in review-snapshot.ts so the committed comparison
  * and the worktree digest cover the same files.

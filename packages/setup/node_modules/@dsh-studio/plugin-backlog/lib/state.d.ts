@@ -234,7 +234,7 @@ export interface ArchiveRecord {
     readonly h1: string;
     /** The archive commit the owner reviews before the merge; a base merge never rewrites it. */
     readonly h2: string;
-    /** The branch head awaiting the owner's approval after a base merge; `h2` stays the archive commit. */
+    /** Legacy recorded successor; `h2` is the only archive head a merge may accept. */
     readonly branchHead?: string;
     readonly archivedAt: string;
     /** The owner's standing H1 review identity retained across the archive cycle. */
@@ -255,6 +255,11 @@ export interface MonitorRecord {
     readonly processedReviews?: readonly (number | string)[];
     /** When the one escalation was sent, so a stall or repeat failure escalates once. */
     readonly escalatedAt?: string;
+    /** The conflict pair whose escalation was sent; untouched by CI result changes. */
+    readonly conflictEscalation?: {
+        readonly baseHead: string;
+        readonly branchHead: string;
+    };
     /** Consecutive red or failed observations behind the repeated-failure escalation. */
     readonly failures?: number;
     /** The newest owner remark already handled; an older remark never re-triggers. */

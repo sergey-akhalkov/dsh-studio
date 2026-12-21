@@ -43,6 +43,7 @@ import {
   sectionVerdicts,
   settled,
   settledFromRecords,
+  settledReviewsForChange,
   summaries,
   uncoveredDueReviews,
 } from '../src/host/review-status.ts'
@@ -1439,7 +1440,7 @@ describe('integration review summary', () => {
     expect(dirty?.integration).toMatchObject({ verdict: 'PASS', current: false })
     expect(
       await verifyIntegrationCoverage({ workspace, change: CHANGE, runGit: defaultGit }),
-    ).toMatchObject({ ok: true, cleanTransition: true })
+    ).toMatchObject({ ok: false, cleanTransition: false })
     git('add', '-A')
     git('commit', '-m', 'self implementation edit')
     const edited = await reviewSummary(workspace, CHANGE, undefined, {
@@ -2341,6 +2342,65 @@ describe('durable settled reviews', () => {
       verdict: 'PASS',
     })
     expect(entries.some((entry) => entry.verdict === 'FINDINGS')).toBe(true)
+  }, 60_000)
+
+  it('reads a change’s current task settlement beyond the history cap and fails on corruption', async () => {
+    const workspace = await tempWorkspace()
+    const taskId = 'e7ad7f91daa6b9d2'
+    await writeJson(workspace, `.dsh/workflows/records/task-review/auth/tasks/${taskId}.json`, {
+      definition: 'task-review',
+      rule: 'task-review',
+      change: 'auth',
+      phase: 'task',
+      scope: 'task',
+      taskId,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'stale-input',
+          title: 'A finding',
+          evidence: 'evidence',
+          fix: 'fix',
+        },
+      ],
+      digest: 'a'.repeat(64),
+      session: 'session-1',
+      runId: 'run-auth-00000001',
+      settledAt: '2026-11-18T20:00:00.000Z',
+      time: '2026-11-18T19:50:00.000Z',
+    })
+    for (let index = 0; index < MAX_RETAINED_REVIEWS + 5; index += 1) {
+      await writeJson(
+        workspace,
+        `.dsh/workflows/records/spec-review/other-${String(index)}/spec.json`,
+        {
+          definition: 'spec-review',
+          rule: 'spec-review',
+          change: `other-${String(index)}`,
+          phase: 'spec',
+          scope: 'whole',
+          verdict: 'PASS',
+          findings: [],
+          digest: 'd'.repeat(64),
+          session: 'session-1',
+          runId: runIdFor(index),
+          settledAt: new Date(1_762_600_000_000 + index * 1_000).toISOString(),
+          time: new Date(1_762_500_000_000 + index * 1_000).toISOString(),
+        },
+      )
+    }
+    const current = await settledReviewsForChange(workspace, 'auth', shipped)
+    expect(current.ok).toBe(true)
+    if (!current.ok) return
+    expect(current.entries).toHaveLength(1)
+    expect(current.entries[0]).toMatchObject({ change: 'auth', unit: 'tasks', verdict: 'FINDINGS' })
+    await writeArtifact(
+      workspace,
+      `.dsh/workflows/records/task-review/auth/tasks/${taskId}.json`,
+      '{ broken',
+    )
+    expect(await settledReviewsForChange(workspace, 'auth', shipped)).toMatchObject({ ok: false })
   }, 60_000)
 
   it('skips a record without a change name and never carries a prompt', async () => {

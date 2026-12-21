@@ -1,8 +1,8 @@
 import { join } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
-import { currentSpecDigest, declaresSkipSpecs, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, } from './evidence.js';
+import { cleanTransitionWorktreeCurrent, currentSpecDigest, declaresSkipSpecs, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, } from './evidence.js';
 import { defaultGit } from './git.js';
-import { cleanTransitionWorktreeCurrent, verifyIntegrationCoverage } from './merge-authorization.js';
+import { verifyIntegrationCoverage } from './merge-authorization.js';
 import { localRecordError } from './projection.js';
 import { integrationConformanceLedgerDetail, readExpectedConformance } from './spec-conformance.js';
 export function integrationRecordPath(change) {
