@@ -360,6 +360,37 @@ describe('backlog plugin', () => {
           'auth',
         ),
       ).rejects.toThrow(/integrationStatus response is incompatible/u)
+
+      const contradictory = plugin.reviewStatusService({
+        summaries: async () => ({}),
+        integrationStatus: async () => ({
+          readiness: { ready: true, state: 'incomplete', detail: 'task is live', remedy: 'wait' },
+          state: 'ready',
+        }),
+      })
+      expect(contradictory).toBeDefined()
+      if (contradictory === undefined) throw new Error('the contradictory adapter was not bound')
+      await expect(
+        (
+          contradictory.integrationStatus as (workspace: string, change: string) => Promise<unknown>
+        )('/w', 'auth'),
+      ).rejects.toThrow(/readiness\.ready is true only when readiness\.state is "ready"/u)
+
+      const unknownState = plugin.reviewStatusService({
+        summaries: async () => ({}),
+        integrationStatus: async () => ({
+          readiness: { ready: false, state: 'pending', detail: '', remedy: '' },
+          state: 'ready',
+        }),
+      })
+      expect(unknownState).toBeDefined()
+      if (unknownState === undefined) throw new Error('the unknown-state adapter was not bound')
+      await expect(
+        (unknownState.integrationStatus as (workspace: string, change: string) => Promise<unknown>)(
+          '/w',
+          'auth',
+        ),
+      ).rejects.toThrow(/readiness\.state must be/u)
     } finally {
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }

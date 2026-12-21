@@ -247,9 +247,19 @@ export function integrationStatusContractError(value: unknown): string | undefin
   const readiness = value['readiness']
   if (!isRecord(readiness)) return 'readiness must be an object'
   if (typeof readiness['ready'] !== 'boolean') return 'readiness.ready must be a boolean'
-  if (typeof readiness['state'] !== 'string') return 'readiness.state must be a string'
+  const readinessState = readiness['state']
+  if (
+    readinessState !== 'ready' &&
+    readinessState !== 'incomplete' &&
+    readinessState !== 'unverifiable'
+  ) {
+    return 'readiness.state must be "ready", "incomplete", or "unverifiable"'
+  }
   if (typeof readiness['detail'] !== 'string') return 'readiness.detail must be a string'
   if (typeof readiness['remedy'] !== 'string') return 'readiness.remedy must be a string'
+  if (readiness['ready'] === true && readinessState !== 'ready') {
+    return 'readiness.ready is true only when readiness.state is "ready"'
+  }
   if (value['state'] !== 'ready' && value['state'] !== 'review-required') {
     return 'state must be "ready" or "review-required"'
   }

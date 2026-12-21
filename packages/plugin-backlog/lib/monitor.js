@@ -455,6 +455,31 @@ function foreignPullRequest(entry, input) {
     }
     return undefined;
 }
+/** Whether the shared integration status allows an integration review to start. */
+function integrationReviewEligible(entry) {
+    if (entry.integrationError !== undefined)
+        return false;
+    const status = entry.integrationStatus;
+    if (status === undefined || integrationStatusContractError(status) !== undefined)
+        return false;
+    return status.readiness.ready === true && status.readiness.state === 'ready';
+}
+/** Whether the owner approval and receipt are current for this implementation head. */
+function currentImplementationApproval(entry, identity, head) {
+    if (entry.receipt !== 'match' || entry.presentation?.headSha !== head)
+        return false;
+    const approval = acceptedMonitorApproval({
+        reviews: entry.reviews,
+        presentation: entry.presentation,
+        ownerLogin: identity.ownerLogin,
+        appLogin: identity.appLogin,
+        ...(identity.appAccountId === undefined ? {} : { appAccountId: identity.appAccountId }),
+        ...(entry.approval === undefined ? {} : { stored: entry.approval }),
+    });
+    return (approval !== undefined &&
+        entry.monitor?.processedReviews?.includes(approval.id) === true &&
+        entry.approval?.commitSha === head);
+}
 function decideEntry(entry, input) {
     const kind = pullRequestKind(entry.pullRequest.headRefName);
     const head = entry.pullRequest.headRefOid;
@@ -501,12 +526,15 @@ function decideEntry(entry, input) {
     }
     const remarks = outstandingRemarks(entry, input.identity);
     const archive = kind.kind === 'implementation' ? entry.monitor?.archive : undefined;
+    const conflictObligation = kind.kind === 'implementation' && entry.integrationStatus?.state === 'review-required';
+    const remarksDeferred = conflictObligation && entry.localConflictResolution !== 'resolved';
     const base = {
         number: entry.pullRequest.number,
         kind: kind.kind,
         change: kind.change,
         head,
         ...(remarks.length === 0 ? {} : { remarks }),
+        ...(remarksDeferred ? { remarksDeferred: true } : {}),
     };
     const green = monitorChecksGreen(entry.checks);
     const presentation = entry.presentation;
@@ -959,7 +987,7 @@ function decideEntry(entry, input) {
             ignored,
         };
     }
-    if (status.readiness.ready !== true) {
+    if (status.readiness.ready !== true || status.readiness.state !== 'ready') {
         return {
             ...base,
             action: 'wait',
@@ -1917,12 +1945,26 @@ export function buildMonitorTool(deps) {
                             continue;
                         }
                         if (monitorChecksGreen(entry.checks)) {
-                            if ((state.failures ?? 0) !== 0 || state.failureKey !== undefined) {
+                            const implementation = pullRequestKind(entry.pullRequest.headRefName)?.kind === 'implementation';
+                            const legacyConflict = state.conflictEscalation === undefined &&
+                                state.escalatedAt !== undefined &&
+                                entry.integrationStatus?.state === 'review-required'
+                                ? entry.integrationStatus.conflictAt
+                                : undefined;
+                            const keepLegacyEscalation = state.escalatedAt !== undefined &&
+                                state.conflictEscalation === undefined &&
+                                legacyConflict === undefined &&
+                                implementation &&
+                                entry.integrationStatus?.state !== 'ready';
+                            if ((state.failures ?? 0) !== 0 ||
+                                state.failureKey !== undefined ||
+                                legacyConflict !== undefined) {
                                 await writeMonitorRecord(root, entry.pullRequest.number, {
                                     ...state,
                                     failures: 0,
                                     failureKey: undefined,
-                                    escalatedAt: undefined,
+                                    ...(keepLegacyEscalation ? {} : { escalatedAt: undefined }),
+                                    ...(legacyConflict === undefined ? {} : { conflictEscalation: legacyConflict }),
                                 });
                             }
                             continue;
@@ -3622,7 +3664,13 @@ export function buildMonitorTool(deps) {
                     // conflict obligation require a new integration review; being ahead of
                     // the remote branch only decides whether this update has to push.
                     const covered = implementation ? await integrationPass(deps, workspace, change) : false;
-                    const integrationReview = implementation && (remark !== undefined || hadConflictObligation || !covered)
+                    const requestedHead = COMMIT.test(head) ? head : before;
+                    const missingInitialReview = implementation &&
+                        !covered &&
+                        integrationReviewEligible(live.entry) &&
+                        currentImplementationApproval(live.entry, live.identity, requestedHead);
+                    const integrationReview = implementation &&
+                        (remark !== undefined || hadConflictObligation || missingInitialReview)
                         ? { change, definition: 'integration-review' }
                         : undefined;
                     if (noOp && !localAhead) {

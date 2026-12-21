@@ -202,6 +202,126 @@ describe('integration readiness, base updates, and final merge authorization', (
     ).toBe(false)
   })
 
+  it('requests no integration review after a clean base update while task review is live', async () => {
+    for (const transition of ['updated', 'no-op'] as const) {
+      let head = HEAD
+      const next = 'c'.repeat(40)
+      const current = await approvedH1({
+        mergeable: 'CONFLICTING',
+        mergeGate: {
+          authorize: () => Promise.resolve({ ok: true as const }),
+          baseUpdate: () => {
+            if (transition === 'updated') head = next
+            return Promise.resolve({
+              ok: true as const,
+              head: transition === 'updated' ? next : HEAD,
+              transition,
+            })
+          },
+        },
+      })
+      current.reviews.integrationPass = () => Promise.resolve(false)
+      current.reviews.integrationStatus = () =>
+        Promise.resolve({
+          readiness: {
+            ready: false,
+            state: 'incomplete',
+            detail: 'task review for "auth#1" is live',
+            remedy: 'wait for the task review to settle',
+          },
+          state: 'ready' as const,
+        })
+      current.git.run = async (command, args) => {
+        const stub = new Stub((cmd, argv) =>
+          cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list'
+            ? worktreeListing(current.root)
+            : cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url'
+              ? ok('https://github.com/owner/repo.git\n')
+              : cmd === 'git' && argv[0] === 'rev-parse'
+                ? ok(argv[1] === '--abbrev-ref' ? 'automation/impl/auth\n' : `${head}\n`)
+                : ok(),
+        )
+        const result = await stub.run(command, args)
+        current.git.calls.push(...stub.calls)
+        return result
+      }
+      const { acquireCheckoutLock } = await import('../src/host/state.ts')
+      const lockGit = new Stub((command, args) =>
+        command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
+      )
+      await acquireCheckoutLock({
+        root: current.root,
+        job: 'monitor',
+        runId: 'run-1',
+        git: lockGit,
+        ttlMs: 600_000,
+        waitMs: 0,
+        now: () => NOW,
+      })
+      const result = (await current.tool.execute(
+        { action: 'update', pullRequest: 5, runId: 'run-1' },
+        EXEC,
+      )) as Record<string, unknown>
+      expect(result).toMatchObject({
+        ok: true,
+        head: transition === 'updated' ? next : HEAD,
+      })
+      expect(result.revalidate).toBeUndefined()
+      expect(result.unchanged === true).toBe(transition === 'no-op')
+      expect(current.git.calls.some((call) => call.args[0] === 'push')).toBe(
+        transition === 'updated',
+      )
+    }
+  })
+
+  it('requests a missing integration review after a no-op only with ready evidence and current approval', async () => {
+    const current = await approvedH1({
+      mergeable: 'CONFLICTING',
+      mergeGate: {
+        authorize: () => Promise.resolve({ ok: true as const }),
+        baseUpdate: () =>
+          Promise.resolve({ ok: true as const, head: HEAD, transition: 'no-op' as const }),
+      },
+    })
+    current.reviews.integrationPass = () => Promise.resolve(false)
+    current.git.run = async (command, args) => {
+      const stub = new Stub((cmd, argv) =>
+        cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list'
+          ? worktreeListing(current.root)
+          : cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url'
+            ? ok('https://github.com/owner/repo.git\n')
+            : cmd === 'git' && argv[0] === 'rev-parse'
+              ? ok(argv[1] === '--abbrev-ref' ? 'automation/impl/auth\n' : `${HEAD}\n`)
+              : ok(),
+      )
+      const result = await stub.run(command, args)
+      current.git.calls.push(...stub.calls)
+      return result
+    }
+    const { acquireCheckoutLock } = await import('../src/host/state.ts')
+    const lockGit = new Stub((command, args) =>
+      command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
+    )
+    await acquireCheckoutLock({
+      root: current.root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: lockGit,
+      ttlMs: 600_000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    const result = (await current.tool.execute(
+      { action: 'update', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as Record<string, unknown>
+    expect(result).toMatchObject({
+      ok: true,
+      unchanged: true,
+      revalidate: { change: 'auth', definition: 'integration-review' },
+    })
+  })
+
   it('persists a conflict obligation without pushing and resumes an ordinary push after resolution', async () => {
     let conflict = true
     let head = HEAD
@@ -1457,6 +1577,34 @@ describe('integration readiness, base updates, and final merge authorization', (
     })
   })
 
+  it('rejects a contradictory readiness state before scan or review can start', async () => {
+    const current = await approvedH1()
+    current.reviews.integrationPass = () => Promise.resolve(false)
+    current.reviews.integrationStatus = () =>
+      Promise.resolve({
+        readiness: {
+          ready: true,
+          state: 'incomplete',
+          detail: 'task is live',
+          remedy: 'wait',
+        },
+        state: 'ready' as const,
+      })
+    const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string; reasons: string[] }>
+    }
+    expect(scanned.decisions[0]?.action).toBe('wait')
+    expect(scanned.decisions[0]?.reasons.join(' ')).toMatch(
+      /incompatible.*readiness\.ready is true only when readiness\.state is "ready"/u,
+    )
+    const reviewed = (await current.tool.execute(
+      { action: 'review', pullRequest: 5 },
+      EXEC,
+    )) as Record<string, unknown>
+    expect(reviewed.ok).toBe(false)
+    expect(reviewed.reviewStart).toBeUndefined()
+  })
+
   it('never accepts the legacy branchHead as an archive merge candidate', async () => {
     const H1 = BEFORE
     const H2 = HEAD
@@ -1902,6 +2050,56 @@ describe('integration readiness, base updates, and final merge authorization', (
     expect((await readMonitorRecord(current.root, 5))?.conflictEscalation).toEqual(obligation)
   })
 
+  it('binds a legacy conflict escalation to the current pair before green CI clears it', async () => {
+    const obligation = { baseHead: NEXT, branchHead: HEAD }
+    let checkRuns = [{ name: 'ci', status: 'completed', conclusion: 'failure' }]
+    const current = await approvedH1({
+      mergeable: 'CONFLICTING',
+      apiHandler: (method, path) =>
+        method === 'GET' && path.includes('/check-runs')
+          ? { status: 200, data: { check_runs: checkRuns } }
+          : undefined,
+    })
+    current.reviews.integrationStatus = () =>
+      Promise.resolve({
+        readiness: {
+          ready: false,
+          state: 'incomplete',
+          detail: 'the recorded merge conflict has no completed resolution',
+          remedy: 'resolve the conflict on the branch',
+        },
+        state: 'review-required' as const,
+        conflictAt: obligation,
+      })
+    await writeMonitorRecord(current.root, 5, {
+      processedReviews: [5],
+      escalatedAt: new Date(NOW - 60_000).toISOString(),
+      failures: 1,
+      failureKey: `${HEAD}:ci:old`,
+    })
+    const red = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(red.decisions[0]?.action).toBe('wait')
+    checkRuns = [{ name: 'ci', status: 'completed', conclusion: 'success' }]
+    const green = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(green.decisions[0]?.action).toBe('wait')
+    const record = await readMonitorRecord(current.root, 5)
+    expect(record?.conflictEscalation).toEqual(obligation)
+    expect(record?.escalatedAt).toBeUndefined()
+    expect(record?.failures).toBe(0)
+    expect(record?.failureKey).toBeUndefined()
+    const second = (await current.tool.execute({ action: 'escalate', pullRequest: 5 }, EXEC)) as {
+      escalated?: boolean
+      ok?: boolean
+    }
+    expect(second.escalated).not.toBe(true)
+    expect(second).toMatchObject({ ok: false })
+    expect(current.api.calls.filter((call) => call.method === 'POST')).toHaveLength(0)
+  })
+
   it('defers owner remark delivery and confirmation until the conflict is resolved', async () => {
     const obligation = { baseHead: NEXT, branchHead: HEAD }
     const ownerRemark = outstandingRemarks(
@@ -2041,6 +2239,269 @@ describe('integration readiness, base updates, and final merge authorization', (
       ok: boolean
       confirmed: string[]
     }
+    expect(late).toMatchObject({ ok: true, confirmed: ['comment:7'] })
+    expect((await readMonitorRecord(current.root, 5))?.processedRemarks?.['comment:7']).toBe(
+      ownerRemark.revision,
+    )
+  })
+
+  it('keeps an owner remark deferred across an unknown mergeability until the saved conflict resolves', async () => {
+    const obligation = { baseHead: NEXT, branchHead: HEAD }
+    const ownerRemark = outstandingRemarks(
+      entry({
+        comments: [
+          {
+            id: 7,
+            login: 'owner',
+            createdAt: '2026-01-01T02:00:00.000Z',
+            body: 'please fix this before merging',
+          },
+        ],
+      }),
+      IDENTITY,
+    ).find((remark) => remark.id === 'comment:7')
+    if (ownerRemark === undefined) throw new Error('missing owner remark')
+    let localHead = HEAD
+    const current = await approvedH1({
+      mergeable: 'UNKNOWN',
+      comments: [
+        {
+          id: 7,
+          user: { login: 'owner' },
+          created_at: '2026-01-01T02:00:00.000Z',
+          body: 'please fix this before merging',
+        },
+        {
+          id: 8,
+          user: { login: IDENTITY.appLogin, id: IDENTITY.appAccountId, type: 'Bot' },
+          created_at: '2026-01-01T02:05:00.000Z',
+          body: `Handled.\n\n${replyMarker(ownerRemark)}`,
+        },
+      ],
+    })
+    current.reviews.integrationStatus = () =>
+      Promise.resolve({
+        readiness: {
+          ready: false,
+          state: 'incomplete',
+          detail: 'the recorded merge conflict has no completed resolution',
+          remedy: 'resolve the conflict on the branch',
+        },
+        state: 'review-required' as const,
+        conflictAt: obligation,
+      })
+    current.git.run = async (command, args) => {
+      const stub = new Stub((cmd, argv) => {
+        if (cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list') {
+          return worktreeListing(current.root)
+        }
+        if (cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse' && argv[1] === '--abbrev-ref') {
+          return ok('automation/impl/auth\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse') return ok(`${localHead}\n`)
+        if (cmd === 'git' && argv[0] === 'merge-base') return ok()
+        if (cmd === 'git' && argv[0] === 'ls-files') return ok('')
+        return ok()
+      })
+      const result = await stub.run(command, args)
+      current.git.calls.push(...stub.calls)
+      return result
+    }
+    const blocked = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{
+        action: string
+        remarks?: Array<{ id: string }>
+        remarksDeferred?: boolean
+      }>
+    }
+    expect(blocked.decisions[0]).toMatchObject({ action: 'update', remarksDeferred: true })
+    expect(blocked.decisions[0]?.remarks?.map((remark) => remark.id)).toEqual(['comment:7'])
+    const early = (await current.tool.execute(
+      { action: 'confirm-reply', pullRequest: 5 },
+      EXEC,
+    )) as { ok: boolean; confirmed: string[]; pending: Array<{ id: string }> }
+    expect(early).toMatchObject({
+      ok: false,
+      confirmed: [],
+      pending: [expect.objectContaining({ id: 'comment:7' })],
+    })
+    expect(
+      (await readMonitorRecord(current.root, 5))?.processedRemarks?.['comment:7'],
+    ).toBeUndefined()
+    localHead = 'c'.repeat(40)
+    const resumed = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{
+        action: string
+        remarks?: Array<{ id: string }>
+        remarksDeferred?: boolean
+      }>
+    }
+    expect(resumed.decisions[0]?.remarksDeferred).toBeUndefined()
+    expect(resumed.decisions[0]?.remarks?.map((remark) => remark.id)).toEqual(['comment:7'])
+    const late = (await current.tool.execute(
+      { action: 'confirm-reply', pullRequest: 5 },
+      EXEC,
+    )) as { ok: boolean; confirmed: string[] }
+    expect(late).toMatchObject({ ok: true, confirmed: ['comment:7'] })
+    expect((await readMonitorRecord(current.root, 5))?.processedRemarks?.['comment:7']).toBe(
+      ownerRemark.revision,
+    )
+  })
+
+  it('keeps a post-archive owner remark deferred until the saved conflict resolves', async () => {
+    const obligation = { baseHead: NEXT, branchHead: HEAD }
+    const ownerRemark = outstandingRemarks(
+      entry({
+        comments: [
+          {
+            id: 7,
+            login: 'owner',
+            createdAt: '2026-01-01T02:00:00.000Z',
+            body: 'please fix this before merging',
+          },
+        ],
+      }),
+      IDENTITY,
+    ).find((remark) => remark.id === 'comment:7')
+    if (ownerRemark === undefined) throw new Error('missing owner remark')
+    const archive = {
+      change: 'auth',
+      pullRequest: 5,
+      h1: BEFORE,
+      h2: HEAD,
+      verified: true as const,
+      archivedAt: '2026-01-01T01:30:00.000Z',
+    }
+    for (const mergeable of ['CONFLICTING', 'UNKNOWN']) {
+      const decision = plan({
+        pullRequest: {
+          ...entry().pullRequest,
+          headRefName: 'automation/impl/auth',
+          mergeable,
+        },
+        reviews: [
+          {
+            id: 5,
+            login: 'owner',
+            state: 'APPROVED',
+            commitId: BEFORE,
+            submittedAt: APPROVED_AT,
+          },
+        ],
+        comments: [
+          {
+            id: 7,
+            login: 'owner',
+            createdAt: '2026-01-01T02:00:00.000Z',
+            body: 'please fix this before merging',
+          },
+        ],
+        presentation: { headSha: BEFORE, presentedAt: PRESENTED_AT, commentId: 1 },
+        approval: { reviewId: 5, commitSha: BEFORE, approvedAt: APPROVED_AT },
+        monitor: { processedReviews: [5], archive },
+        integrationStatus: {
+          readiness: {
+            ready: false,
+            state: 'incomplete',
+            detail: 'the recorded merge conflict has no completed resolution',
+            remedy: 'resolve the conflict on the branch',
+          },
+          state: 'review-required',
+          conflictAt: obligation,
+        },
+        localConflictResolution: 'unresolved',
+      })
+      expect(decision).toMatchObject({ action: 'unarchive', remarksDeferred: true })
+      expect(decision?.remarks?.map((remark) => remark.id)).toEqual(['comment:7'])
+    }
+    let localHead = HEAD
+    const current = await approvedArchiveH1({
+      mergeable: 'UNKNOWN',
+      comments: [
+        {
+          id: 7,
+          user: { login: 'owner' },
+          created_at: '2026-01-01T02:00:00.000Z',
+          body: 'please fix this before merging',
+        },
+        {
+          id: 8,
+          user: { login: IDENTITY.appLogin, id: IDENTITY.appAccountId, type: 'Bot' },
+          created_at: '2026-01-01T02:05:00.000Z',
+          body: `Handled.\n\n${replyMarker(ownerRemark)}`,
+        },
+      ],
+    })
+    await writeMonitorRecord(current.root, 5, { processedReviews: [5], archive })
+    current.reviews.integrationStatus = () =>
+      Promise.resolve({
+        readiness: {
+          ready: false,
+          state: 'incomplete',
+          detail: 'the recorded merge conflict has no completed resolution',
+          remedy: 'resolve the conflict on the branch',
+        },
+        state: 'review-required' as const,
+        conflictAt: obligation,
+      })
+    current.git.run = async (command, args) => {
+      const stub = new Stub((cmd, argv) => {
+        if (cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list') {
+          return worktreeListing(current.root)
+        }
+        if (cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse' && argv[1] === '--abbrev-ref') {
+          return ok('automation/impl/auth\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse') return ok(`${localHead}\n`)
+        if (cmd === 'git' && argv[0] === 'merge-base') return ok()
+        if (cmd === 'git' && argv[0] === 'ls-files') return ok('')
+        return ok()
+      })
+      const result = await stub.run(command, args)
+      current.git.calls.push(...stub.calls)
+      return result
+    }
+    const blocked = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{
+        action: string
+        remarks?: Array<{ id: string }>
+        remarksDeferred?: boolean
+      }>
+    }
+    expect(blocked.decisions[0]).toMatchObject({ action: 'unarchive', remarksDeferred: true })
+    expect(blocked.decisions[0]?.remarks?.map((remark) => remark.id)).toEqual(['comment:7'])
+    const early = (await current.tool.execute(
+      { action: 'confirm-reply', pullRequest: 5 },
+      EXEC,
+    )) as { ok: boolean; confirmed: string[]; pending: Array<{ id: string }> }
+    expect(early).toMatchObject({
+      ok: false,
+      confirmed: [],
+      pending: [expect.objectContaining({ id: 'comment:7' })],
+    })
+    expect(
+      (await readMonitorRecord(current.root, 5))?.processedRemarks?.['comment:7'],
+    ).toBeUndefined()
+    localHead = 'c'.repeat(40)
+    const resumed = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{
+        action: string
+        remarks?: Array<{ id: string }>
+        remarksDeferred?: boolean
+      }>
+    }
+    expect(resumed.decisions[0]?.remarksDeferred).toBeUndefined()
+    expect(resumed.decisions[0]?.remarks?.map((remark) => remark.id)).toEqual(['comment:7'])
+    const late = (await current.tool.execute(
+      { action: 'confirm-reply', pullRequest: 5 },
+      EXEC,
+    )) as { ok: boolean; confirmed: string[] }
     expect(late).toMatchObject({ ok: true, confirmed: ['comment:7'] })
     expect((await readMonitorRecord(current.root, 5))?.processedRemarks?.['comment:7']).toBe(
       ownerRemark.revision,
