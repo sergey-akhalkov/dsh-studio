@@ -8,6 +8,8 @@ import {
   SESSION_REVIEW_INTERVAL_LIMITS,
 } from '../../src/host/execution/contracts.ts'
 import { DEFAULT_RUNTIME_CHILD_LIMIT } from '../../src/host/execution/scheduler.ts'
+import { resolveContinuousExecutionSettings } from '../../src/host/execution/scope.ts'
+import { collectHostRuntimeEvidence } from './fixtures.ts'
 
 interface DefaultsRow {
   id?: string
@@ -59,7 +61,7 @@ const EXPECTED_WORKFLOWS_CONFIG = {
   reviewAutostart: false,
   reviewQueue: { enabled: true, maxAttempts: 3, baseDelayMs: 5000, maxDelayMs: 60000 },
   timeouts: { review: 1800000 },
-  continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+  continuousExecution: { enabled: false, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
   sessionReview: { enabled: true, activeIntervalMinutes: 30 },
 }
 
@@ -110,10 +112,32 @@ const EXPECTED_GOAL_CONTINUITY_CONFIG = {
 }
 
 describe('continuous execution setup defaults', () => {
-  it('enables the verified ceiling and interval in the shipped setup', () => {
+  it('keeps continuous execution disabled until isolated Host qualification passes', async () => {
+    const evidence = await collectHostRuntimeEvidence()
+    expect(evidence.qualification.unattendedExecution).toBe(false)
     const workflows = row('dsh-studio-workflows')
     const resolved = resolveContinuousExecutionConfig(workflows.continuousExecution)
     expect(resolved).toEqual({
+      ok: true,
+      config: { enabled: false, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+    })
+    expect(resolveContinuousExecutionSettings(workflows.continuousExecution)).toEqual(resolved)
+    expect(resolveContinuousExecutionSettings({ enabled: true })).toMatchObject({
+      ok: false,
+      issue: { field: 'continuousExecution.enabled' },
+    })
+    expect(
+      resolveContinuousExecutionSettings({ enabled: true }, evidence.qualification),
+    ).toMatchObject({
+      ok: false,
+      issue: { field: 'continuousExecution.enabled' },
+    })
+    expect(
+      resolveContinuousExecutionSettings(
+        { enabled: true },
+        { unattendedExecution: true, reasons: ['positive isolated Host proof'] },
+      ),
+    ).toEqual({
       ok: true,
       config: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
     })
@@ -145,16 +169,22 @@ describe('continuous execution setup defaults', () => {
   })
 
   it('defaults only an omitted interval to 900 and accepts shorter configured intervals', () => {
-    expect(resolveContinuousExecutionConfig({ enabled: true, maxWriteLanes: 2 })).toEqual({
+    const qualified = { unattendedExecution: true, reasons: ['controlled test qualification'] }
+    expect(
+      resolveContinuousExecutionConfig({ enabled: true, maxWriteLanes: 2 }, qualified),
+    ).toEqual({
       ok: true,
       config: { enabled: true, maxWriteLanes: 2, assessmentIntervalSeconds: 900 },
     })
     expect(
-      resolveContinuousExecutionConfig({
-        enabled: true,
-        maxWriteLanes: 8,
-        assessmentIntervalSeconds: 600,
-      }),
+      resolveContinuousExecutionConfig(
+        {
+          enabled: true,
+          maxWriteLanes: 8,
+          assessmentIntervalSeconds: 600,
+        },
+        qualified,
+      ),
     ).toEqual({
       ok: true,
       config: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 600 },

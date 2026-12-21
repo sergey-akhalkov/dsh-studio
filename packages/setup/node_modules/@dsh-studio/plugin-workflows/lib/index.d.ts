@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { type Definition, type Step } from './definitions.js';
 import { type ObservedEvent } from './evaluate.js';
-import { type ContinuousExecutionConfig, type SessionReviewConfig } from './execution/contracts.js';
+import { type ContinuousExecutionConfig, type ContinuousExecutionQualification, type SessionReviewConfig } from './execution/contracts.js';
 import { type JournalInput, type JournalRecord, type TriggerEvaluationRecord } from './journal.js';
 import { type WorkflowsMutationReceipt, type WorkflowsMutationScope } from './mutation-receipts.js';
 import { type SectionReview } from './review.js';
@@ -130,6 +130,8 @@ export interface WorkflowsObservers {
     readonly handlerSpan?: (span: HandlerSpan) => void;
     /** Test-only override for the compiled heavy worker entry; production uses the sibling file. */
     readonly workerEntry?: URL | string;
+    /** Test-only Stage 0 qualification fixture; production uses the committed Host decision. */
+    readonly executionQualification?: ContinuousExecutionQualification;
 }
 /** The host's live mutation receipts: latest by scoped request identity and a receipt feed. */
 export interface WorkflowsMutationReceiptsService {

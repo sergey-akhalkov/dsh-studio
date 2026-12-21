@@ -16,6 +16,7 @@ import {
   type ExecutionRegistryState,
   type ExecutionReservation,
   type ExecutionSummary,
+  HOST_EXECUTION_QUALIFICATION,
   type LeadContinuationDecision,
   type LeadContinuationRequest,
   resolveContinuousExecutionConfig,
@@ -347,13 +348,19 @@ describe('1.1 stage 0 isolation, provenance and pre-write enforcement', () => {
       ok: false,
       issue: { field: 'continuousExecution.assessmentIntervalSeconds' },
     })
-    const actualConfig = Config({
-      continuousExecution: { enabled: true, maxWriteLanes: 6, assessmentIntervalSeconds: 42 },
-    } as never)
-    expect(actualConfig.continuousExecution).toEqual({
-      enabled: true,
-      maxWriteLanes: 6,
-      assessmentIntervalSeconds: 42,
+    expect(() =>
+      Config({
+        continuousExecution: { enabled: true, maxWriteLanes: 6, assessmentIntervalSeconds: 42 },
+      } as never),
+    ).toThrow(/continuousExecution\.enabled.*qualification/u)
+    expect(
+      resolveContinuousExecutionConfig(
+        { enabled: true, maxWriteLanes: 6, assessmentIntervalSeconds: 42 },
+        { unattendedExecution: true, reasons: ['controlled qualification fixture'] },
+      ),
+    ).toEqual({
+      ok: true,
+      config: { enabled: true, maxWriteLanes: 6, assessmentIntervalSeconds: 42 },
     })
     expect(() =>
       Config({ continuousExecution: { assessmentIntervalSeconds: 901 } } as never),
@@ -375,6 +382,9 @@ describe('1.1 stage 0 isolation, provenance and pre-write enforcement', () => {
       withheldChannels: ['pwsh', 'run_code', 'subagent', 'workflow', 'other'],
     })
     expect(evidence.qualification.unattendedExecution).toBe(false)
+    expect(evidence.qualification.unattendedExecution).toBe(
+      HOST_EXECUTION_QUALIFICATION.unattendedExecution,
+    )
     expect(evidence.qualification.reasons.length).toBeGreaterThan(0)
     expect(evidence.qualification.reasons.join(' ')).toContain('@deepseek-ai/dsh-attachment')
     expect(evidence.qualification.reasons.join(' ')).toContain('no running DSH Host process')

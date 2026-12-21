@@ -138,14 +138,27 @@ describe('continuous execution configuration', () => {
       config: { enabled: false, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
     })
     expect(
+      resolveContinuousExecutionConfig(
+        {
+          enabled: true,
+          maxWriteLanes: 6,
+          assessmentIntervalSeconds: 600,
+        },
+        { unattendedExecution: true, reasons: ['controlled qualification fixture'] },
+      ),
+    ).toEqual({
+      ok: true,
+      config: { enabled: true, maxWriteLanes: 6, assessmentIntervalSeconds: 600 },
+    })
+    expect(
       resolveContinuousExecutionConfig({
         enabled: true,
         maxWriteLanes: 6,
         assessmentIntervalSeconds: 600,
       }),
-    ).toEqual({
-      ok: true,
-      config: { enabled: true, maxWriteLanes: 6, assessmentIntervalSeconds: 600 },
+    ).toMatchObject({
+      ok: false,
+      issue: { field: 'continuousExecution.enabled' },
     })
     expect(resolveContinuousExecutionConfig({ assessmentIntervalSeconds: 1 })).toEqual({
       ok: true,
@@ -211,11 +224,16 @@ describe('continuous execution configuration', () => {
     }) as { issues?: readonly { path?: readonly string[]; message?: string }[] }
     expect(standard.issues?.[0]?.message).toContain('continuousExecution.assessmentIntervalSeconds')
     expect(standard.issues?.[0]?.path).toEqual(['continuousExecution', 'assessmentIntervalSeconds'])
+    expect(() =>
+      Config({
+        continuousExecution: { enabled: true, maxWriteLanes: 6, assessmentIntervalSeconds: 600 },
+      } as never),
+    ).toThrow(/continuousExecution\.enabled.*qualification/u)
     const parsed = Config({
-      continuousExecution: { enabled: true, maxWriteLanes: 6, assessmentIntervalSeconds: 600 },
+      continuousExecution: { enabled: false, maxWriteLanes: 6, assessmentIntervalSeconds: 600 },
     }) as unknown as { continuousExecution: Record<string, unknown> }
     expect(parsed.continuousExecution).toEqual({
-      enabled: true,
+      enabled: false,
       maxWriteLanes: 6,
       assessmentIntervalSeconds: 600,
     })
@@ -306,13 +324,13 @@ describe('session execution review configuration', () => {
     expect(standard.issues?.[0]?.path).toEqual(['sessionReview', 'activeIntervalMinutes'])
     expect(() =>
       Config({
-        continuousExecution: { enabled: true, maxWriteLanes: 4, assessmentIntervalSeconds: 1 },
+        continuousExecution: { enabled: false, maxWriteLanes: 4, assessmentIntervalSeconds: 1 },
         sessionReview: { enabled: true, activeIntervalMinutes: 30 },
       } as never),
     ).not.toThrow()
     expect(() =>
       Config({
-        continuousExecution: { enabled: true, maxWriteLanes: 4, assessmentIntervalSeconds: 900 },
+        continuousExecution: { enabled: false, maxWriteLanes: 4, assessmentIntervalSeconds: 900 },
         sessionReview: { enabled: 'yes' },
       } as never),
     ).toThrow(/sessionReview\.enabled/u)

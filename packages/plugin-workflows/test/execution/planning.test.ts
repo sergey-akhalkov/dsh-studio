@@ -668,7 +668,7 @@ describe('whole-scope assessment validation', () => {
     }
   })
 
-  it('requires confirmed assignment evidence matching the current lane fingerprint', () => {
+  it('does not substitute a confirmed assignment for decomposition or a justified constraint', () => {
     const lane: ExecutionLane = {
       id: 'b-lane',
       executionId: 'exec-1',
@@ -694,36 +694,46 @@ describe('whole-scope assessment validation', () => {
       generation: 1,
       confirmedAt: 5,
     }
-    const staleFingerprint = validateAssessmentResult(
-      {
-        ...makeContext(),
-        lanes: [lane],
-        assignments: [{ ...baseAttempt, fingerprint: 'old' }],
-      },
-      makeResult({ proposedPartitions: [childA], retainedConstraints: [reviewConstraint] }),
-    )
-    expect(staleFingerprint.ok).toBe(false)
-    if (!staleFingerprint.ok) {
-      expect(staleFingerprint.error.code).toBe('UNCOVERED_WORK')
-      expect(staleFingerprint.error.details.unaccountedObligations).toContain(
-        taskObligationId('B', '2.1'),
-      )
-    }
-    for (const stale of [
+    for (const assignment of [
+      baseAttempt,
+      { ...baseAttempt, fingerprint: 'old' },
       { ...baseAttempt, endedAt: 6 },
       { ...baseAttempt, confirmedAt: undefined },
-    ]) {
+    ] as AssignmentAttempt[]) {
       const outcome = validateAssessmentResult(
         {
           ...makeContext(),
           lanes: [lane],
-          assignments: [stale as AssignmentAttempt],
+          assignments: [assignment],
         },
         makeResult({ proposedPartitions: [childA], retainedConstraints: [reviewConstraint] }),
       )
       expect(outcome.ok).toBe(false)
-      if (!outcome.ok) expect(outcome.error.code).toBe('UNCOVERED_WORK')
+      if (!outcome.ok) {
+        expect(outcome.error.code).toBe('UNCOVERED_WORK')
+        expect(outcome.error.details.unaccountedObligations).toContain(taskObligationId('B', '2.1'))
+      }
     }
+    const justified = validateAssessmentResult(
+      {
+        ...makeContext(),
+        lanes: [lane],
+        assignments: [baseAttempt],
+      },
+      makeResult({
+        proposedPartitions: [childA],
+        retainedConstraints: [
+          constraint(
+            taskObligationId('B', '2.1'),
+            'owned by confirmed write lane b-lane under fingerprint new for packages/b/',
+            'worker settlement for b-lane observed with verification of task 2.1',
+          ),
+          reviewConstraint,
+        ],
+      }),
+    )
+    expect(justified.ok).toBe(true)
+    if (justified.ok) expect(justified.complete).toBe(true)
   })
 
   it('rejects proposals under an unknown parent key or forged heading fingerprint', () => {
@@ -931,7 +941,7 @@ describe('whole-scope assessment validation', () => {
     expect(badPrerequisite.complete).toBe(false)
   })
 
-  it('does not count a submitted assignment as confirmed execution', () => {
+  it('requires decomposition or a justified limitation for a working large lane', () => {
     const lane: ExecutionLane = {
       id: 'b-lane',
       executionId: 'exec-1',
@@ -978,8 +988,24 @@ describe('whole-scope assessment validation', () => {
       },
       makeResult({ proposedPartitions: [childA], retainedConstraints: [reviewConstraint] }),
     )
-    expect(confirmed.ok).toBe(true)
-    if (confirmed.ok) expect(confirmed.complete).toBe(true)
+    expect(confirmed.ok).toBe(false)
+    if (!confirmed.ok) {
+      expect(confirmed.error.code).toBe('UNCOVERED_WORK')
+      expect(confirmed.error.details.unaccountedObligations).toContain(taskObligationId('B', '2.1'))
+    }
+    const constrained = validateAssessmentResult(
+      {
+        ...baseContext,
+        lanes: [lane],
+        assignments: [{ ...attempt('confirmed'), confirmedAt: 5 }],
+      },
+      makeResult({
+        proposedPartitions: [childA],
+        retainedConstraints: [concreteBConstraint, reviewConstraint],
+      }),
+    )
+    expect(constrained.ok).toBe(true)
+    if (constrained.ok) expect(constrained.complete).toBe(true)
   })
 
   it('records a proven empty remainder synchronously and rejects an unproven one', () => {

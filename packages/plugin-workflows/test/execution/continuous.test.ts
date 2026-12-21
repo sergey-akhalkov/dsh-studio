@@ -778,6 +778,20 @@ class ContinuousHarness {
         )
       }
     }
+    const partitionTasks = new Set(proposedPartitions.flatMap((child) => child.taskIds))
+    for (const lane of lanes) {
+      if (this.activeConfirmedAttempt(lane.id) === undefined) continue
+      for (const task of lane.tasks) {
+        const obligationId = taskObligationId(lane.unitId, task)
+        if (this.settled.has(obligationId) || partitionTasks.has(task)) continue
+        if (retainedConstraints.some((item) => item.obligationId === obligationId)) continue
+        retainedConstraints.push({
+          obligationId,
+          reason: `owned by confirmed write lane ${lane.id} at fingerprint ${laneFingerprint(lane)} writing ${lane.paths.join(', ')}`,
+          releaseCondition: `worker settlement for ${lane.id} verified with task ${task} delivered`,
+        })
+      }
+    }
     const result: AssessmentResult = {
       assessmentId: capture.assessmentId,
       triggerIds: capture.triggerIds,

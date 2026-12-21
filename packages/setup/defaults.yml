@@ -283,11 +283,11 @@
       maxDelayMs: 60000
     timeouts:
       review: 1800000
-    # Continuous execution is enabled setup-wide with the verified repository
-    # ceiling and legacy assessment interval. Rollback disables this flag and
-    # keeps every other Workflows setting.
+    # Continuous execution stays disabled in the shipped setup until isolated
+    # running-Host qualification proves unattended execution capabilities.
+    # The Host refuses enabled: true while that qualification is negative.
     continuousExecution:
-      enabled: true
+      enabled: false
       maxWriteLanes: 8
       assessmentIntervalSeconds: 900
     # Session Execution Review is always on setup-wide for ordinary sessions

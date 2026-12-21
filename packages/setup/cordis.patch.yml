@@ -404,7 +404,7 @@
     timeouts:
       review: 1800000
     continuousExecution:
-      enabled: true
+      enabled: false
       maxWriteLanes: 8
       assessmentIntervalSeconds: 900
     sessionReview:

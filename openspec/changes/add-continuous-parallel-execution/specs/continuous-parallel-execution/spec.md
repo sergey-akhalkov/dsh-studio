@@ -18,6 +18,11 @@ The setup SHALL enable continuous execution only after isolated capability and a
 - **WHEN** a successor runs but the authorized lead cannot resume after a valid close or recoverable restart
 - **THEN** the full lifecycle fails acceptance and the outstanding lead action remains visible
 
+#### Scenario: Unconfirmed qualification
+
+- **WHEN** configuration requests continuous execution before positive isolated running-Host qualification proves the required capabilities
+- **THEN** the Host refuses enablement and the shipped setup keeps the feature disabled
+
 ### Requirement: Automatic scope registration
 
 The Host SHALL intercept eligible goal and ordinary implementation intake, register the complete authorized outcome before substantive managed writes and schedule assessment without requiring a model call, orchestration prompt, goal adoption or checkpoint.
@@ -36,6 +41,16 @@ The Host SHALL intercept eligible goal and ordinary implementation intake, regis
 
 - **WHEN** a reachable shell, code runner, child or other tool cannot enforce the boundary
 - **THEN** the channel is confined or disabled before exposure or that entry point fails qualification
+
+#### Scenario: Outside authorized path
+
+- **WHEN** a root or confirmed writer targets a path outside its current authorization or assignment scope, including normalized, absolute, aliased or escaping paths
+- **THEN** the Host denies the write before execution and nothing is written
+
+#### Scenario: Unauthorized writer
+
+- **WHEN** a session has no current write authorization, confirmed assignment or verified confinement
+- **THEN** the Host withholds its managed write and opaque channels until registration or confinement resolves the gap
 
 ### Requirement: Independent scope authority
 
@@ -163,7 +178,12 @@ The Host SHALL assess immediately at milestones and on each quiet active interva
 
 ### Requirement: Assessment evidence
 
-Each assessment SHALL bind its triggers, revision, input evidence, coverage, alternatives, bottlenecks, decisions, accountable actions and next check. For each unfinished item it MUST identify disjoint work or a specific verified constraint with a release test. Stale, partial or unsupported conclusions MUST NOT clear review debt.
+Each assessment SHALL bind its triggers, revision, input evidence, coverage, alternatives, bottlenecks, decisions, accountable actions and next check. For each unfinished item it MUST identify disjoint work or a specific verified constraint with a release test. An active or confirmed assignment establishes only the executor and MUST NOT substitute for that decomposition or justified constraint. Stale, partial or unsupported conclusions MUST NOT clear review debt.
+
+#### Scenario: Working coarse lane
+
+- **WHEN** a confirmed assignment covers unfinished work without decomposition or a justified limitation and unlock condition, even while the writing pool is full
+- **THEN** the Host rejects the conclusion, retains the gap and seeks a corrected split or evidenced constraint
 
 #### Scenario: Unsupported serial claim
 

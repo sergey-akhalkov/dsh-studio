@@ -14,6 +14,7 @@ import {
   CONTINUOUS_EXECUTION_DEFAULTS,
   type CompletionBoundary,
   type ContinuousExecutionConfig,
+  HOST_EXECUTION_QUALIFICATION,
   resolveContinuousExecutionConfig,
 } from '../../src/host/execution/contracts.ts'
 import { linkedWorktreeRoot } from '../../src/host/lane-roots.ts'
@@ -1770,7 +1771,7 @@ export async function collectHostRuntimeEvidence(): Promise<HostRuntimeEvidence>
       qualification,
     },
     qualification: {
-      unattendedExecution: false,
+      unattendedExecution: HOST_EXECUTION_QUALIFICATION.unattendedExecution,
       reasons,
     },
   }

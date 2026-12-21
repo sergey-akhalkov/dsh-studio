@@ -117,6 +117,8 @@ Independent verified mechanisms may be implemented behind disabled configuration
 
 A missing required capability withholds the affected operation. Missing automatic intake, continuous assessment, safe assignment, protected capacity or lead return on a required deployment path prevents setup-wide enablement.
 
+While the committed qualification result is negative, the Host refuses `continuousExecution.enabled: true`, the shipped setup keeps the feature disabled, and no configuration or manual acceptance claim can enable it. Only a positive isolated running-Host qualification replaces that decision.
+
 **Rationale.** Existing child activation support establishes only part of the execution lifecycle. The complete owner-visible outcome also depends on lead-exclusive work and safe recovery.
 
 **Alternatives considered.** Inferring unattended execution from the review executor leaves parent lifecycle, resource conflicts and handoff behavior unverified. A model-driven retry loop preserves dependence on lead attention.
@@ -237,6 +239,10 @@ Each managed channel requires one of the following verified controls:
 A shell command-pattern matcher cannot establish general write confinement. Post-write Git inspection can detect a discrepancy and initiate recovery, but cannot establish pre-write enforcement.
 
 When an entry point cannot establish these controls, it remains outside qualified managed execution. The Host reports the limitation and withholds managed admission for that route.
+
+For direct editing tools, the Host pre-execute check normalizes every target path and requires it to remain inside both the current owner authorization and, for a worker, the confirmed assignment's write scope. A root or confirmed writer targeting any outside, escaped or aliased path is denied before execution. Without a matching current authorization, the write is withheld until registration resolves it.
+
+Until runtime confinement is verified, opaque shell and code channels are withheld for managed sessions rather than trusted to a command-pattern matcher. Their admission remains closed until confinement is proven or the capability is removed from the managed context.
 
 The scheduler does not silently classify an unregistered implementation as managed or present manual guidance as equivalent enforcement.
 
@@ -470,7 +476,7 @@ The assessment produces structured results containing the following fields.
 | `uncovered` | Outstanding assessment gaps and reasons |
 | `nextReviewAt` | Host-verified next deadline or null with the reason and release condition while suspended |
 
-A valid result gives each unfinished obligation an independently assignable route, an active verified assignment, a concrete constraint with a release condition or an explicit unresolved gap.
+A valid result gives each unfinished obligation an independently assignable route, a concrete justified constraint with a release condition or an explicit unresolved gap. A confirmed or active assignment establishes only the executor; it never substitutes for decomposition or a justified limitation. Completeness separately requires disjoint decomposition or a specific constraint with an unlock condition, including while all writing slots are occupied.
 
 A bare declaration of sequential work, repetition of a heading, reference to an existing plan or statement that every slot is busy cannot establish that further decomposition is impossible.
 

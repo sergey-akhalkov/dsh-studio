@@ -12,6 +12,7 @@ import {
   type CompletionBoundary,
   type ContinuousExecutionConfig,
   type ContinuousExecutionConfigIssue,
+  type ContinuousExecutionQualification,
   EMPTY_EXECUTION_REGISTRY,
   type ExecutableUnit,
   type ExecutionError,
@@ -22,6 +23,7 @@ import {
   type ExecutionState,
   type ExecutionSummary,
   executionIdFor,
+  HOST_EXECUTION_QUALIFICATION,
   resolveContinuousExecutionConfig,
   type ScopeInput,
 } from './contracts.js'
@@ -84,6 +86,7 @@ export type ScopeAuthorizationRecord = AuthorizationRecord & {
  */
 export function resolveContinuousExecutionSettings(
   value: unknown,
+  qualification: ContinuousExecutionQualification = HOST_EXECUTION_QUALIFICATION,
 ):
   | { readonly ok: true; readonly config: ContinuousExecutionConfig }
   | { readonly ok: false; readonly issue: ContinuousExecutionConfigIssue } {
@@ -100,7 +103,7 @@ export function resolveContinuousExecutionSettings(
       }
     }
   }
-  return resolveContinuousExecutionConfig(value)
+  return resolveContinuousExecutionConfig(value, qualification)
 }
 
 export interface ChangePlanFact {

@@ -17,6 +17,16 @@ export interface ContinuousExecutionConfig {
     readonly maxWriteLanes: number;
     readonly assessmentIntervalSeconds: number;
 }
+/**
+ * Committed Stage 0 qualification decision. Enabling requires isolated
+ * running-Host proof of unattended execution; until then configuration is
+ * refused and the shipped setup stays disabled.
+ */
+export interface ContinuousExecutionQualification {
+    readonly unattendedExecution: boolean;
+    readonly reasons: readonly string[];
+}
+export declare const HOST_EXECUTION_QUALIFICATION: ContinuousExecutionQualification;
 export declare const SESSION_REVIEW_DEFAULTS: {
     readonly enabled: true;
     readonly activeIntervalMinutes: 30;
@@ -860,7 +870,7 @@ export interface ContinuousExecutionConfigIssue {
     readonly message: string;
 }
 /** Validate and resolve the continuousExecution config block; fail loud on bad values. */
-export declare function resolveContinuousExecutionConfig(value: unknown): {
+export declare function resolveContinuousExecutionConfig(value: unknown, qualification?: ContinuousExecutionQualification): {
     readonly ok: true;
     readonly config: ContinuousExecutionConfig;
 } | {

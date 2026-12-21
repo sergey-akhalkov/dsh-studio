@@ -917,17 +917,6 @@ const ASSIGNABLE_ROUTE_STATES = new Set<ExecutionLane['state']>([
   'capacity_wait',
 ])
 
-const EXECUTING_STATES = new Set<ExecutionLane['state']>([
-  'reserved',
-  'preparing',
-  'starting',
-  'running',
-  'awaiting_review',
-  'needs_correction',
-  'awaiting_integration',
-  'recovering',
-])
-
 function pathCoveredByAny(path: string, scopes: readonly string[]): boolean {
   return scopes.some((scope) => isPathWithin(path, scope))
 }
@@ -1931,26 +1920,6 @@ function parseUncoveredObligation(
   return null
 }
 
-function confirmedAttemptForLane(
-  context: AssessmentContext,
-  lane: ExecutionLane,
-): AssignmentAttempt | undefined {
-  for (const attempt of context.assignments ?? []) {
-    if (attempt.executionId !== context.executionId) continue
-    if (attempt.laneId !== lane.id) continue
-    if (attempt.generation !== context.authorization.generation) continue
-    if (attempt.attemptState !== 'confirmed') continue
-    if (attempt.endedAt !== undefined) continue
-    if (attempt.fingerprint !== lane.fingerprint) continue
-    if (typeof attempt.confirmedAt !== 'number' || !Number.isFinite(attempt.confirmedAt)) {
-      continue
-    }
-    if (attempt.startedAt !== undefined && attempt.confirmedAt < attempt.startedAt) continue
-    return attempt
-  }
-  return undefined
-}
-
 function obligationCoveredByLane(
   obligation: ObligationRecord,
   lane: ExecutionLane,
@@ -2266,15 +2235,10 @@ export function validateAssessmentResult(
 
   for (const lane of context.lanes ?? []) {
     if (lane.executionId !== executionId) continue
-    const isAssignableRoute = ASSIGNABLE_ROUTE_STATES.has(lane.state)
-    const isExecuting = EXECUTING_STATES.has(lane.state)
-    const hasConfirmed = confirmedAttemptForLane(context, lane) !== undefined
-    if (!isAssignableRoute && !(isExecuting && hasConfirmed)) continue
-    if (isAssignableRoute && isExecuting) continue
+    if (!ASSIGNABLE_ROUTE_STATES.has(lane.state)) continue
     for (const obligation of remaining) {
-      if (confirmedIdsCanCover(obligation, lane, context.units, inventoryIds)) {
+      if (obligationCoveredByLane(obligation, lane, context.units, inventoryIds))
         coveredIds.add(obligation.id)
-      }
     }
   }
 
@@ -2339,6 +2303,7 @@ export function validateAssessmentResult(
 
   // Outcome obligations follow their linked unit's task obligations.
   const accounted = new Set<string>([
+    ...settled,
     ...coveredIds,
     ...validConstraints.keys(),
     ...explicitGapIds,
@@ -2471,15 +2436,6 @@ export function validateAssessmentResult(
 
 function contextScopeRevision(context: AssessmentContext): number {
   return context.scopeRevision ?? context.authorization.scopeRevision
-}
-
-function confirmedIdsCanCover(
-  obligation: ObligationRecord,
-  lane: ExecutionLane,
-  units: readonly ExecutableUnit[],
-  inventoryIds: ReadonlySet<string>,
-): boolean {
-  return obligationCoveredByLane(obligation, lane, units, inventoryIds)
 }
 
 /** Synchronous empty-remainder assessment: no planner is started. */
