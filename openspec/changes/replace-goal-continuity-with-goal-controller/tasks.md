@@ -56,4 +56,4 @@
 - [x] 7.5 Run a reachable goal end to end with zero manual continue, resume, or extension messages. Verify all criteria pass and no further rounds start.
 - [x] 7.6 Exercise a synthetic/local owner-only login/MFA dependency as the final remaining step. Verify the exact request, no model rounds while unresolved, automatic continuation after the owner completes the local action, and verified completion.
   - Owner decision (2026-12-18): replace the real external login/MFA acceptance with a synthetic/local owner-only login/MFA scenario. Product behavior still recognizes genuine owner-only blockers; only this acceptance dependency is synthetic/local.
-- [ ] 7.7 Record reproducible commands, DSH version, sanitized session evidence, and outcomes. Run scoped checks, pnpm check, pnpm gen:check, pnpm validate:repo, and pnpm validate:composition.
+- [x] 7.7 Record reproducible commands, DSH version, sanitized session evidence, and outcomes. Run scoped checks, pnpm check, pnpm gen:check, pnpm validate:repo, and pnpm validate:composition.

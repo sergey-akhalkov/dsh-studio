@@ -19,7 +19,7 @@ This single work lane owns `packages/plugin-coordinator/src/host/**`, `packages/
 This serial tail owns `packages/plugin-coordinator/lib/**`, `packages/setup/**`, and combined verification.
 
 - [x] 2.1 Outside any live review, run `pnpm build` and `pnpm gen` to regenerate the coordinator plugin and vendored setup output. Inspect the generated diff for expected changes only, verify `pnpm gen:check` and `pnpm validate:repo` pass, and commit the generated files with the source changes.
-- [ ] 2.2 Run `pnpm check` once on the pinned integration revision with the configured worker pool and `VITEST_MAX_WORKERS` unset, outside any live review. Run `openspec validate scope-coordinator-escalation-to-active-roots --strict`. Verify both commands pass and the build leaves no unrelated generated drift.
+- [x] 2.2 Run `pnpm check` once on the pinned integration revision with the configured worker pool and `VITEST_MAX_WORKERS` unset, outside any live review. Run `openspec validate scope-coordinator-escalation-to-active-roots --strict`. Verify both commands pass and the build leaves no unrelated generated drift.
 
 ## Workflow follow-up
 

@@ -276,7 +276,7 @@ owns shared Host registration, package delivery, and generated output.
       `pnpm validate:installer`, and `pnpm workflows:parity --check`. Verify each check succeeds,
       generated output has no drift on the committed revision, and the existing setup composition
       and installer contracts remain intact.
-- [ ] 5.12 Run `pnpm check` once for the pinned integration batch with the configured worker pool
+- [x] 5.12 Run `pnpm check` once for the pinned integration batch with the configured worker pool
       and `VITEST_MAX_WORKERS` unset. Verify typecheck, lint, build, and the complete test suite pass.
       Recheck generated output against the pinned revision and return any timing regression to its
       affected suite.

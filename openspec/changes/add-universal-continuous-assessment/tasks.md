@@ -55,7 +55,7 @@ Run `openspec validate add-universal-continuous-assessment --strict` and obtain 
 - [ ] 7.1 Run controlled-clock acceptance proving three mandatory reviews in 90 active minutes, no postponement from checkpoints/turns/worker completions, pause during sole owner waits, restart continuity, and stop precedence.
 - [ ] 7.2 Run isolated Host acceptance covering ordinary prompt without OpenSpec/goal/`execution_begin`, unresolved scope, manual and automatic subagents, coalesced due reviews with offset thresholds preserving full-tree A+B obligations, real Flash reviewer dispatch with actual enforced launch bounds, the child-delegation-forbidden lead-context exception with zero child launches and persistence across restart, unavailable route, and red-flag detection including repeated reviews without fixes.
 - [ ] 7.3 Run isolated candidate acceptance verifying valid corrective actions are executed, unauthorized actions are refused, remedy outcomes are rechecked, steer messages use the non-owner source and are injected only when action is needed, ordinary unregistered session reviews appear in history isolated from neighbors, and repeated previous actions do not duplicate work.
-- [ ] 7.4 Run `pnpm gen:check`, `pnpm validate:repo`, and one full `pnpm check` on the pinned integration revision; verify no build/generation drift and record results in review notes.
+- [x] 7.4 Run `pnpm gen:check`, `pnpm validate:repo`, and one full `pnpm check` on the pinned integration revision; verify no build/generation drift and record results in review notes.
 
 ## Workflow follow-up
 

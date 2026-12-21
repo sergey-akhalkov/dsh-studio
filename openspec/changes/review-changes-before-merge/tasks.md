@@ -50,7 +50,7 @@
 - [x] 5.4 Exercise the archived implementation path and final merge race with controlled Git and remote fixtures. Verify the acceptance suite preserves the reviewed H1-to-H2 transition, rejects an unauthorized archive edit, and refuses a base advance between the clean check and merge execution.
 - [x] 5.5 Update `docs/contributing.md` with change branches, lane assembly, same-worktree review and archive, managed merge authorization, conflict recovery, and the remaining manual-merge boundary. Run Biome on the page and verify the documented integration batch gate and operating guide agree.
 - [x] 5.6 Run `openspec validate review-changes-before-merge --strict`, `pnpm design:mockups:check review-changes-before-merge`, and the focused workflows and backlog regression suites. Verify all pass and the implementation introduces no additional capability or mockup requirement.
-- [ ] 5.7 Run one full `pnpm check` on the pinned integration batch with the configured worker pool and no live reviews, then run `pnpm workflows:parity --check`, `pnpm gen:check`, `pnpm validate:repo`, and `git diff --exit-code`. Verify the batch is green and committed generated output has no drift.
+- [x] 5.7 Run one full `pnpm check` on the pinned integration batch with the configured worker pool and no live reviews, then run `pnpm workflows:parity --check`, `pnpm gen:check`, `pnpm validate:repo`, and `git diff --exit-code`. Verify the batch is green and committed generated output has no drift.
 
 ## Workflow follow-up
 

@@ -85,8 +85,8 @@
 
 ## 7. Integration
 
-- [ ] 7.1 Run `pnpm check` and `pnpm validate:repo` against the implemented change; verify every suite passes.
-- [ ] 7.2 Run `pnpm validate:composition`, `pnpm validate:installer`, and `pnpm workflows:parity --check`;
+- [x] 7.1 Run `pnpm check` and `pnpm validate:repo` against the implemented change; verify every suite passes.
+- [x] 7.2 Run `pnpm validate:composition`, `pnpm validate:installer`, and `pnpm workflows:parity --check`;
       verify each exits zero.
 - [ ] 7.3 Verify the parent `add-backlog-automation` archive and the `backlog-automation` main spec exist,
       then sync this change's `backlog-automation` delta without forcing it earlier.

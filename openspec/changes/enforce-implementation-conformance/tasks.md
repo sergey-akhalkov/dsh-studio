@@ -23,7 +23,7 @@ shared `AGENTS.md` review-threshold note, and final verification.
 
 - [x] 3.1 Update `AGENTS.md`'s review-threshold and archive-gate notes to name the blocking conformance exception: a demonstrated mismatch with an approved requirement/scenario is not deferred as an ordinary P1. Keep the file within its byte budget and verify `pnpm validate:repo`.
 - [x] 3.2 Run `pnpm gen` and `pnpm build` after both lanes merge, commit the generated setup copies and package `lib/**` outputs, and verify `pnpm gen:check` passes with no unrelated generated differences and no committed build drift.
-- [ ] 3.3 Run the combined targeted tests and then the single integration batch `pnpm check` on the pinned revision. Verify typecheck, lint, build, and tests pass; record the revision and results. Re-run the relevant validator/check only if the revision changes.
+- [x] 3.3 Run the combined targeted tests and then the single integration batch `pnpm check` on the pinned revision. Verify typecheck, lint, build, and tests pass; record the revision and results. Re-run the relevant validator/check only if the revision changes.
 - [x] 3.4 **Final implementation conformance:** after all implementation and integration tasks are complete, re-read `proposal.md`, `design.md`, and every requirement and scenario in the three delta specs; verify the final implementation and tests satisfy each, attach concrete code path and test/command evidence, and fix any discrepancy before closing this task. Run `openspec validate enforce-implementation-conformance --strict` and verify the final gate evidence again.
 
 ### Workflow follow-up

@@ -201,7 +201,7 @@ committed contracts. The serial integration tail owns shared Host registration a
       running. Commit the generated plugin and setup artifacts with their sources. Run `pnpm gen:check`,
       `pnpm validate:repo`, `pnpm validate:composition`, `pnpm validate:installer`, and
       `pnpm workflows:parity --check`. Verify the rebuilt committed output has no drift.
-- [ ] 5.8 Run the full `pnpm check` once for the pinned integration batch with the configured worker pool.
+- [x] 5.8 Run the full `pnpm check` once for the pinned integration batch with the configured worker pool.
       Verify the affected suites and full gate pass, the parent backlog behavior remains intact, and no
       new install-time script or release request is introduced.
 - [ ] 5.9 Confirm that `add-backlog-automation` has supplied the main `backlog-automation` capability
