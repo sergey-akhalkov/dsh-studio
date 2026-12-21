@@ -1433,6 +1433,176 @@ describe('durable review roles', () => {
     expect((await pending).error).toBe('Subagent failure (code: UNKNOWN)')
     expect(identity.listenerCount()).toBe(0)
   })
+
+  it('keeps a new local child refusal after 256 unrelated-session claims', async () => {
+    const fixture = await roleFixture()
+    const identity = roleAgent('session-1')
+    let emitted = false
+    const fake = roleRuntime({
+      startMessageId: 'message-activation',
+      onActivate: ({ childId, messageId }) => {
+        setTimeout(() => {
+          identity.emit('subagent/start', { id: childId, runId: 'run-1' })
+          identity.emit('agent/inbox/claimed', {
+            agent: { id: childId },
+            message: { id: messageId },
+            turn: 3,
+          })
+          for (let index = 0; index < 256; index += 1) {
+            identity.emit('agent/inbox/claimed', {
+              agent: { id: `other-${String(index)}` },
+              message: { id: `foreign-${String(index)}` },
+              turn: index,
+            })
+          }
+          identity.emit(
+            'session/event',
+            { id: childId },
+            {
+              type: 'turn/end',
+              data: {
+                turn: 3,
+                reason: { kind: 'error', error: { code: 'CYBER_POLICY', status: 403 } },
+              },
+            },
+          )
+          emitted = true
+        }, 0)
+      },
+    })
+    const runner = hostSubagentRunner(fake.runtime, identity.agent)
+    const pending = runner.run(roleRequest(fixture))
+    await until(() => fake.rounds.length === 1 && emitted)
+    fake.rounds[0]?.result.resolve({
+      stopReason: 'error',
+      output: [{ type: 'text', text: 'partial answer that resembles a verdict' }],
+    })
+    expect(await pending).toMatchObject({
+      childId: 'child-1',
+      completed: false,
+      error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+    })
+    expect(identity.listenerCount()).toBe(0)
+  })
+
+  it('keeps a continued child refusal after 256 unrelated-session claims', async () => {
+    const fixture = await roleFixture()
+    const identity = roleAgent('session-1')
+    let emitted = false
+    const fake = roleRuntime({
+      sendMessageId: 'message-continued',
+      onSend: ({ childId, messageId }) => {
+        setTimeout(() => {
+          identity.emit('subagent/start', { id: childId, runId: 'run-2' })
+          identity.emit('agent/inbox/claimed', {
+            agent: { id: childId },
+            message: { id: messageId },
+            turn: 7,
+          })
+          for (let index = 0; index < 256; index += 1) {
+            identity.emit('agent/inbox/claimed', {
+              agent: { id: `other-${String(index)}` },
+              message: { id: `foreign-${String(index)}` },
+              turn: index,
+            })
+          }
+          identity.emit(
+            'session/event',
+            { id: childId },
+            {
+              type: 'turn/end',
+              data: {
+                turn: 7,
+                reason: { kind: 'error', error: { code: 'CYBER_POLICY', status: 403 } },
+              },
+            },
+          )
+          identity.end({
+            id: childId,
+            runId: 'run-2',
+            stopReason: 'error',
+            lastAssistantMessage: [{ type: 'text', text: 'partial' }],
+          })
+          emitted = true
+        }, 0)
+      },
+    })
+    const runner = hostSubagentRunner(fake.runtime, identity.agent)
+    const first = runner.run(roleRequest(fixture))
+    await until(() => fake.rounds.length === 1)
+    fake.rounds[0]?.result.resolve({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: 'v1' }],
+    })
+    await first
+    await runner.waitForTeardown?.()
+    const second = runner.run(roleRequest(fixture, { prompt: 'round two' }))
+    await until(() => fake.sent.length === 1 && emitted)
+    expect(await second).toMatchObject({
+      childId: 'child-1',
+      completed: false,
+      error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+    })
+    await expect(runner.waitForTeardown?.()).resolves.toBeUndefined()
+    expect(identity.listenerCount()).toBe(0)
+  })
+
+  it('settles a continued round whose matching subagent/end precedes admission', async () => {
+    const fixture = await roleFixture()
+    const identity = roleAgent('session-1')
+    const fake = roleRuntime({
+      sendMessageId: 'message-early-end',
+      onSend: ({ childId, messageId }) => {
+        identity.end({
+          id: childId,
+          runId: 'run-old',
+          stopReason: 'completed',
+          lastAssistantMessage: [{ type: 'text', text: 'stale older request' }],
+        })
+        identity.emit('subagent/start', { id: childId, runId: 'run-2' })
+        identity.emit('agent/inbox/claimed', {
+          agent: { id: childId },
+          message: { id: messageId },
+          turn: 5,
+        })
+        identity.emit(
+          'session/event',
+          { id: childId },
+          {
+            type: 'turn/end',
+            data: {
+              turn: 5,
+              reason: { kind: 'error', error: { code: 'CYBER_POLICY', status: 403 } },
+            },
+          },
+        )
+        identity.end({
+          id: childId,
+          runId: 'run-2',
+          stopReason: 'error',
+          lastAssistantMessage: [{ type: 'text', text: 'partial' }],
+        })
+      },
+    })
+    const runner = hostSubagentRunner(fake.runtime, identity.agent)
+    const first = runner.run(roleRequest(fixture))
+    await until(() => fake.rounds.length === 1)
+    fake.rounds[0]?.result.resolve({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: 'v1' }],
+    })
+    await first
+    await runner.waitForTeardown?.()
+    const second = runner.run(roleRequest(fixture, { prompt: 'round two' }))
+    expect(await second).toEqual({
+      childId: 'child-1',
+      completed: false,
+      text: 'partial',
+      error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+    })
+    await expect(runner.waitForTeardown?.()).resolves.toBeUndefined()
+    expect(identity.listenerCount()).toBe(0)
+  })
 })
 
 describe('bounded assessment launch enforcement', () => {
