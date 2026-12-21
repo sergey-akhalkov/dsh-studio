@@ -1069,7 +1069,8 @@ async function createDraft(context) {
     // other unfinished create is kept: one finding's retry must never erase
     // another finding's recovery note.
     const pending = { runId, occurrence, startedAt: now, label: labels[0], title, labels };
-    await writePublication(input.root, jobId, publicationRecord(record.findings, record.runs, { ...(record.pending ?? {}), [fingerprint]: pending }, record.pendingEvents));
+    const pendingRecord = publicationRecord(record.findings, record.runs, { ...(record.pending ?? {}), [fingerprint]: pending }, record.pendingEvents);
+    await writePublication(input.root, jobId, pendingRecord);
     const created = await ghResult(input.gh, [
         'issue',
         'create',
@@ -1080,11 +1081,11 @@ async function createDraft(context) {
         ...labels.flatMap((label) => ['--label', label]),
     ], input.token, input.root, input.signal);
     if (created.exitCode !== 0) {
-        // shortcut: a non-zero exit can follow a real create (a lost response, a
-        // network error); the pending note stays and the next run proves absence
-        // under its label before creating again. Upgrade when the runner reports a
-        // transport failure distinctly. The create failure still throws below, so
-        // this attempt publishes nothing.
+        // Only a proven pre-spawn failure may drop this finding's note under the
+        // publication lock; an uncertain result keeps it until read-back resolves it.
+        if (created.notDispatched === true && created.timedOut !== true) {
+            await writePublication(input.root, jobId, withoutPending(pendingRecord, fingerprint));
+        }
         ensureSuccess(created, 'creating the issue');
     }
     const number = issueNumberOf(created.stdout);

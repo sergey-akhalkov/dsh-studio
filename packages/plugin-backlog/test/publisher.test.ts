@@ -2085,6 +2085,86 @@ describe('issue publisher', () => {
     expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toBeDefined()
   })
 
+  it('clears the unfinished-create note only for a proven pre-dispatch create failure', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    for (let index = 0; index < 999; index += 1) {
+      github.seed({ title: `noise ${String(index)}`, body: 'unrelated', labels: [] })
+    }
+    const preDispatch: CommandRunner = {
+      run: (command, args, options) => {
+        github.calls.push({ args })
+        if (args[0] === 'issue' && args[1] === 'create') {
+          return Promise.resolve({
+            exitCode: 1,
+            stdout: '',
+            stderr: 'spawn gh ENOENT',
+            notDispatched: true,
+          })
+        }
+        return github.runner.run(command, args, options)
+      },
+    }
+    await expect(
+      publishDraft(
+        input(root, github, config, {
+          gh: preDispatch,
+          title,
+          labels: ['priority:P2'],
+        }),
+      ),
+    ).rejects.toThrow(/creating the issue failed/u)
+    expect(github.issues).toHaveLength(999)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toBeUndefined()
+    const retry = await publishDraft(
+      input(root, github, config, { title, labels: ['priority:P2'] }),
+    )
+    expect(retry).toMatchObject({ action: 'created', issue: 1000 })
+    expect((await readPublication(root, 'exploratory'))?.pending).toBeUndefined()
+  })
+
+  it('keeps the unfinished-create note for an uncertain create failure across a bounded list', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const uncertain: CommandRunner = {
+      run: (command, args, options) => {
+        github.calls.push({ args })
+        if (args[0] === 'issue' && args[1] === 'create') {
+          return Promise.resolve({
+            exitCode: 1,
+            stdout: '',
+            stderr: 'connection reset after send',
+          })
+        }
+        return github.runner.run(command, args, options)
+      },
+    }
+    await expect(
+      publishDraft(
+        input(root, github, config, {
+          gh: uncertain,
+          title,
+          labels: ['priority:P2'],
+        }),
+      ),
+    ).rejects.toThrow(/creating the issue failed/u)
+    expect(github.issues).toHaveLength(0)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toMatchObject({
+      runId: 'run-1',
+      occurrence: 'window-1',
+    })
+    for (let index = 0; index < 1000; index += 1) {
+      github.seed({ title: `issue ${String(index)}`, body: 'unrelated', labels: [] })
+    }
+    await expect(
+      publishDraft(input(root, github, config, { title, labels: ['priority:P2'] })),
+    ).rejects.toThrow(/1000-issue bound/u)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toBeDefined()
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+  })
+
   it('treats a confirmed event replay as finished and never reopens', async () => {
     const { root, github, config } = await setup()
     const publish = (occurrence: string): ReturnType<typeof publishDraft> =>

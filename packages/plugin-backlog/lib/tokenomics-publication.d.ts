@@ -1,5 +1,5 @@
 import type { BacklogConfig } from './config.js';
-import { type FindingIdentity, type FindingType, type MeasurementMode, type TokenomicsCandidate, type TokenomicsFollowUp, type TokenomicsFollowUpObservation, type TokenomicsFollowUpTarget, type TokenomicsFrozenIntent, type TokenomicsWindowLabel } from './tokenomics-contract.js';
+import { type FindingIdentity, type FindingType, type MeasurementMode, type TokenomicsCandidate, type TokenomicsFollowUp, type TokenomicsFollowUpObservation, type TokenomicsFollowUpRecord, type TokenomicsFollowUpTarget, type TokenomicsFrozenIntent, type TokenomicsWindowLabel } from './tokenomics-contract.js';
 import { type RankingResult } from './tokenomics-ranking.js';
 export declare const TOKENOMICS_OPTIMIZE_TITLE_PREFIX = "[Tokenomics][Optimize] ";
 export declare const TOKENOMICS_MEASURE_TITLE_PREFIX = "[Tokenomics][Measure] ";
@@ -32,6 +32,7 @@ export interface TokenomicsExistingIssue {
     readonly covered?: boolean;
     readonly implemented?: boolean;
     readonly merged?: boolean;
+    readonly followUp?: TokenomicsFollowUp;
     readonly coverage?: 'full' | 'partial';
     readonly remainder?: {
         readonly mechanism: string;
@@ -80,6 +81,7 @@ export interface TokenomicsExistingPrivateRecord {
     readonly issue?: number;
     readonly association?: 'certain' | 'uncertain';
     readonly implemented?: boolean;
+    readonly followUp?: TokenomicsFollowUp;
     readonly remainder?: {
         readonly mechanism: string;
         readonly acceptance: readonly string[];
@@ -110,9 +112,10 @@ export interface TokenomicsExistingWork {
     readonly pullRequests?: readonly TokenomicsExistingPullRequest[];
     readonly privateRecords?: readonly TokenomicsExistingPrivateRecord[];
     readonly performanceFindings?: readonly TokenomicsPerformanceFinding[];
+    readonly followUps?: readonly TokenomicsFollowUpRecord[];
     readonly appLogin?: string;
 }
-export type ReconciliationState = 'eligible' | 'full' | 'partial' | 'foreign' | 'implemented' | 'uncertain';
+export type ReconciliationState = 'eligible' | 'full' | 'partial' | 'foreign' | 'implemented' | 'improved' | 'uncertain';
 export type ReconciliationAction = 'create' | 'comment' | 'reopen' | 'none';
 export interface TokenomicsReconciliationResult {
     readonly candidateId: string;

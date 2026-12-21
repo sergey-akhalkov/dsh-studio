@@ -10,6 +10,12 @@ export interface CommandResult {
     readonly stderr: string;
     /** The runner killed the process at its time bound, so its outcome is unknown. */
     readonly timedOut?: boolean;
+    /**
+     * The runner proved that no process was started, so the request never left
+     * this host. Uncertain failures (timeouts, lost responses, non-zero exits)
+     * must not set this.
+     */
+    readonly notDispatched?: boolean;
 }
 /** Run one program with fixed arguments and no shell. */
 export interface CommandRunner {
