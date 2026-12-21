@@ -2021,7 +2021,9 @@ function projectSessionReviewSession(
     : []
   const flagIds = [
     ...(Array.isArray(session.redFlagIds) ? session.redFlagIds : []),
-    ...(Array.isArray(latestRaw?.redFlagIds) ? (latestRaw?.redFlagIds ?? []) : []),
+    ...(session.sessionId === session.rootSessionId && Array.isArray(latestRaw?.redFlagIds)
+      ? (latestRaw?.redFlagIds ?? [])
+      : []),
   ]
   const redFlags = sortSessionReviewRedFlags(resolveSessionReviewRedFlags(flagIds, state))
   const firstSeenAt = finiteNumber(session.firstSeenAt) ?? 0

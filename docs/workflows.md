@@ -466,9 +466,11 @@ fix; and unresolved owner decisions or stale obligations that block completion. 
 its kind, severity, subject, evidence references, first-seen time, suggested owner or action, and the
 root session tree that owns its evidence; command attempts retain their observing session, never
 combine across sessions, and flags from another root in the same repository are excluded from the
-review input, stored capture, and projections. Flags are visible immediately and included in the
-next semantic review, but they never reset or replace the active-time schedule and never invoke a
-model call on their own.
+review input, stored capture, and projections. The complete tree flag set belongs to the tree review,
+including one triggered by a subagent threshold; a subagent session record carries only flags
+observed for that subagent, and feedback to an executor stays within its assignment. Flags are
+visible immediately and included in the next semantic review, but they never reset or replace the
+active-time schedule and never invoke a model call on their own.
 
 ### Bounded semantic review and route
 
@@ -476,9 +478,12 @@ At each due threshold the Host freezes a bounded, minimized review input: every 
 request and clarification retained as its own requirement record, current scope and unresolved
 obligations, plan/tasks and worktree/commit evidence, session tree and active-time totals,
 deterministic red flags owned by the verified tree, capacity and reservations, and previous
-findings, actions, and remedy outcomes. A later clarification never overwrites an earlier open
-requirement; when a storage bound prevents complete retention, the review stays visibly overdue with
-the coverage gap instead of validating truncated content. Credentials, secret values, private keys,
+findings, actions, and remedy outcomes. Resource waits are included only from executions owned by
+the reviewed root tree; shared capacity contributes only aggregate occupancy counts without foreign
+execution, lane, reservation, or release-condition identifiers. A later clarification never
+overwrites an earlier open requirement; when a storage bound prevents complete retention, the
+review stays visibly overdue with the coverage gap instead of validating truncated content.
+Credentials, secret values, private keys,
 unrelated sessions, and unrelated workspace content are stripped or redacted before the request
 reaches the reviewer and before snapshots, records, or projections are stored.
 
@@ -502,10 +507,11 @@ recorded as validated coverage.
 Every subagent accumulates its own active time, obligations, and red flags in its parent session
 tree. A review triggered by a subagent threshold still examines the complete owner request and
 every unfinished obligation of the whole root tree using Host-supplied full-tree context; a result
-limited to the subagent's slice is rejected. Subagent findings and actions stay within the
-assignment and inherited restrictions, and a subagent that needs another worker reports to its
-lead or planner rather than spawning an assessor or worker; assessor and reviewer children do not
-recursively create semantic reviews.
+limited to the subagent's slice is rejected. The full tree red-flag set stays in the tree review
+rather than assignment-local feedback. Subagent findings and actions stay within the assignment and
+inherited restrictions, and a subagent that needs another worker reports to its lead or planner
+rather than spawning an assessor or worker; assessor and reviewer children do not recursively
+create semantic reviews.
 
 Validated findings produce bounded structured actions within existing authority or a concrete
 unresolved blocker. Authorized mechanical actions such as dispatching or queueing an authorized

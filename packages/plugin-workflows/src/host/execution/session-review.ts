@@ -836,13 +836,19 @@ export function captureSessionReview(
     )
     .slice(-LIMITS.bottlenecks)
   const remedyOutcomes = priorRecords.flatMap((record) => record.remedyOutcomes).slice(-30)
-  const allSessions =
+  const executions =
     options.executionState === undefined ? [] : Object.values(options.executionState.executions)
-  const lanes = allSessions.flatMap((summary) => summary.lanes)
-  const waits = allSessions.flatMap((summary) =>
-    summary.lanes
-      .filter((lane) => lane.capacityWait !== undefined)
-      .map((lane) => `${lane.id}: ${lane.capacityWait?.releaseCondition ?? 'capacity'}`),
+  const treeExecutions = executions.filter((summary) => summary.rootSessionId === rootSessionId)
+  // Shared capacity contributes aggregate occupancy only; waits must belong to this tree.
+  const activeManagedLanes = executions
+    .flatMap((summary) => summary.lanes)
+    .filter((lane) => lane.state === 'running').length
+  const waits = treeExecutions.flatMap((summary) =>
+    summary.lanes.flatMap((lane) =>
+      lane.capacityWait === undefined || !treeSessionIds.has(lane.capacityWait.ownerSessionId)
+        ? []
+        : [`${lane.id}: ${lane.capacityWait.releaseCondition}`],
+    ),
   )
   const rawPayload = {
     rootSessionId,
@@ -872,7 +878,7 @@ export function captureSessionReview(
     capacity: {
       activeSessions: tree.filter((session) => session.status === 'active').length,
       pausedSessions: tree.filter((session) => session.status === 'paused').length,
-      activeManagedLanes: lanes.filter((lane) => lane.state === 'running').length,
+      activeManagedLanes,
       capacityWaits: waits.slice(0, 20),
     },
   }
@@ -1565,12 +1571,17 @@ export function replaceRedFlags(
       : Object.fromEntries(
           keys.slice(-LIMITS.redFlags).map((key) => [key, redFlags[key] as SessionReviewRedFlag]),
         )
+  const activeFlags = Object.values(boundedFlags).filter((flag) => flag.active)
   const sessions: Record<string, SessionReviewObservedSession> = {}
   for (const [id, session] of Object.entries(state.sessions)) {
     sessions[id] = {
       ...session,
-      redFlagIds: Object.values(boundedFlags)
-        .filter((flag) => flag.active && flag.rootSessionId === session.rootSessionId)
+      redFlagIds: activeFlags
+        .filter(
+          (flag) =>
+            flag.rootSessionId === session.rootSessionId &&
+            (session.sessionId === session.rootSessionId || flag.sessionId === session.sessionId),
+        )
         .map((flag) => flag.id)
         .slice(-LIMITS.redFlags),
     }

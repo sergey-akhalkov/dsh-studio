@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { goalCompletionRefusal } from '../../src/host/engine-gates.ts'
 import {
   authorizeChangeLeadOperation,
+  type CapacityWait,
   EMPTY_EXECUTION_REGISTRY,
   type ExecutionLane,
   type ExecutionRegistryState,
@@ -3849,8 +3850,15 @@ describe('session execution review', () => {
   function parsePrompt(prompt: string): {
     readonly input: {
       readonly rootSessionId: string
+      readonly triggerSessionIds: readonly string[]
       readonly obligations: readonly { readonly id: string }[]
       readonly sessions: readonly { readonly sessionId: string }[]
+      readonly capacity: {
+        readonly activeSessions: number
+        readonly pausedSessions: number
+        readonly activeManagedLanes: number
+        readonly capacityWaits: readonly string[]
+      }
       readonly bottlenecks?: readonly {
         readonly id?: string
         readonly cause: string
@@ -4608,6 +4616,302 @@ describe('session execution review', () => {
     ).toBe(true)
   })
 
+  it('keeps full tree red flags in tree reviews while subagent records stay assignment-local', async () => {
+    const dir = await workspace()
+    const clock = {
+      value: 11_000_000,
+      now() {
+        return this.value
+      },
+    }
+    const requests: SessionReviewModelRequest[] = []
+    const manager = sessionManager(clock, {
+      runner: {
+        async run(request) {
+          requests.push(request)
+          return { completed: true, result: validReviewResult(request.prompt) }
+        },
+      },
+    })
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'root-team',
+      ownerRequest: 'Implement the team release work',
+      obligations: [{ id: 'root-team-obligation', description: 'Team release delivery' }],
+    })
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-team' })
+    await manager.recordSessionReviewSignals(dir, 'root-team', {
+      commandAttempts: [
+        {
+          callId: 'team-root-1',
+          sessionId: 'root-team',
+          command: 'pnpm test team-b-only',
+          at: clock.value + 1_000,
+          exitCode: 1,
+          kind: 'test',
+          failureSignature: 'exit:1',
+          changeDigest: 'tree-team',
+        },
+        {
+          callId: 'team-root-2',
+          sessionId: 'root-team',
+          command: 'pnpm test team-b-only',
+          at: clock.value + 2_000,
+          exitCode: 1,
+          kind: 'test',
+          failureSignature: 'exit:1',
+          changeDigest: 'tree-team',
+        },
+      ],
+    })
+    clock.value += 10 * 60_000
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'child-docs',
+      parentSessionId: 'root-team',
+      role: 'subagent',
+      obligations: [
+        { id: 'child-docs-obligation', description: 'Update only the release documentation' },
+      ],
+    })
+    clock.value += 5 * 60_000
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'child-tests',
+      parentSessionId: 'root-team',
+      role: 'subagent',
+      obligations: [
+        { id: 'child-tests-obligation', description: 'Repair the isolated test suite' },
+      ],
+    })
+    await manager.recordSessionReviewSignals(dir, 'child-tests', {
+      commandAttempts: [
+        {
+          callId: 'tests-child-1',
+          sessionId: 'child-tests',
+          command: 'pnpm test child-tests-only',
+          at: clock.value + 1_000,
+          exitCode: 1,
+          kind: 'test',
+          failureSignature: 'exit:1',
+          changeDigest: 'tree-child-tests',
+        },
+        {
+          callId: 'tests-child-2',
+          sessionId: 'child-tests',
+          command: 'pnpm test child-tests-only',
+          at: clock.value + 2_000,
+          exitCode: 1,
+          kind: 'test',
+          failureSignature: 'exit:1',
+          changeDigest: 'tree-child-tests',
+        },
+      ],
+    })
+    let state = await manager.snapshotState(dir)
+    const activeFlags = Object.values(state.sessionReviews?.redFlags ?? {}).filter(
+      (flag) => flag.active,
+    )
+    const rootFlag = activeFlags.find((flag) => flag.subject === 'pnpm test team-b-only')
+    const testsFlag = activeFlags.find((flag) => flag.subject === 'pnpm test child-tests-only')
+    expect(rootFlag?.sessionId).toBe('root-team')
+    expect(testsFlag?.sessionId).toBe('child-tests')
+    const sessionFlagIds = (sessionId: string) =>
+      state.sessionReviews?.sessions[sessionId]?.redFlagIds ?? []
+    expect(new Set(sessionFlagIds('root-team'))).toEqual(new Set([rootFlag?.id, testsFlag?.id]))
+    expect(sessionFlagIds('child-tests')).toEqual([testsFlag?.id])
+    expect(sessionFlagIds('child-docs')).toEqual([])
+
+    clock.value += 15 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-team' })
+    await manager.reconcileNow(dir)
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.prompt).toContain('team-b-only')
+    expect(requests[0]?.prompt).toContain('child-tests-only')
+
+    clock.value += 10 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'child-docs' })
+    await manager.reconcileNow(dir)
+    expect(requests).toHaveLength(2)
+    const childTriggered = requests[1]
+    expect(childTriggered?.rootSessionId).toBe('root-team')
+    expect(childTriggered?.prompt).toContain('team-b-only')
+    expect(childTriggered?.prompt).toContain('child-tests-only')
+    expect(parsePrompt(childTriggered?.prompt ?? '').input.triggerSessionIds).toEqual([
+      'child-docs',
+    ])
+    state = await manager.snapshotState(dir)
+    const history = state.sessionReviews?.history['root-team'] ?? []
+    expect(history).toHaveLength(2)
+    const childTriggeredRecord = state.sessionReviews?.reviews[history[1] ?? '']
+    expect(childTriggeredRecord?.triggerSessionIds).toEqual(['child-docs'])
+    expect(childTriggeredRecord?.redFlagIds).toEqual(
+      expect.arrayContaining([rootFlag?.id, testsFlag?.id]),
+    )
+    const docsFlagIds = state.sessionReviews?.sessions['child-docs']?.redFlagIds ?? []
+    const docsFlags = docsFlagIds.map((id) => state.sessionReviews?.redFlags[id])
+    expect(docsFlagIds).not.toContain(rootFlag?.id)
+    expect(docsFlagIds).not.toContain(testsFlag?.id)
+    expect(docsFlags.every((flag) => flag?.sessionId === 'child-docs')).toBe(true)
+    expect(JSON.stringify(docsFlags)).not.toContain('team-b-only')
+    expect(JSON.stringify(docsFlags)).not.toContain('child-tests-only')
+    expect(state.sessionReviews?.sessions['child-tests']?.redFlagIds ?? []).toEqual([testsFlag?.id])
+    const projection = await manager.projection(dir, clock.value)
+    const docsView = projection.sessionReviews?.sessions.items.find(
+      (entry) => entry.sessionId === 'child-docs',
+    )
+    expect(docsView?.redFlags.items.map((flag) => flag.subject)).not.toContain(
+      'pnpm test team-b-only',
+    )
+  })
+  it('excludes foreign tree resource waits from review input and stored snapshots', async () => {
+    const dir = await workspace()
+    const clock = {
+      value: 12_000_000,
+      now() {
+        return this.value
+      },
+    }
+    const seededWait = (
+      rootSessionId: string,
+      executionId: string,
+      laneId: string,
+    ): CapacityWait => ({
+      laneId,
+      executionId,
+      scopeRevision: 1,
+      ownerSessionId: rootSessionId,
+      workspaceId: dir,
+      fingerprint: `fp-${laneId}`,
+      mode: 'write',
+      requiredResource: 'writing',
+      effectiveLimit: 1,
+      occupyingReservationIds: [`reservation-${executionId}`],
+      firstWaitingAt: clock.value - 20 * 60_000,
+      releaseCondition: `a writing assignment under execution ${executionId} is released below 1`,
+    })
+    const laneFor = (
+      executionId: string,
+      laneId: string,
+      state: ExecutionLane['state'],
+      wait?: CapacityWait,
+    ): ExecutionLane => ({
+      id: laneId,
+      executionId,
+      unitId: `unit-${laneId}`,
+      kind: 'plan',
+      state,
+      taskCoverage: [],
+      paths: [],
+      mode: 'write',
+      dependencies: [],
+      fingerprint: `fp-${laneId}`,
+      ...(wait === undefined ? {} : { capacityWait: wait }),
+    })
+    const executionFor = (
+      rootSessionId: string,
+      executionId: string,
+      lanes: readonly ExecutionLane[],
+    ): ExecutionSummary => ({
+      executionId,
+      authorizationId: `auth-${executionId}`,
+      rootSessionId,
+      workspaceId: dir,
+      repositoryId: dir,
+      scopeRevision: 1,
+      state: 'running',
+      completion: 'implement',
+      parallel: true,
+      writingLimit: 1,
+      maxWriteLanes: 1,
+      assessmentIntervalSeconds: 900,
+      outcomes: [],
+      units: [],
+      lanes,
+      assessmentsDue: [],
+      bottleneckIds: [],
+      generation: 1,
+      cancellationGeneration: 0,
+    })
+    const waitA = seededWait('root-a', 'execution-a', 'team-a-release')
+    const waitB = seededWait('root-b', 'execution-b', 'team-b-release')
+    const seeded: ExecutionRegistryState = {
+      ...EMPTY_EXECUTION_REGISTRY,
+      generation: 1,
+      executions: {
+        'execution-a': executionFor('root-a', 'execution-a', [
+          laneFor('execution-a', 'team-a-release', 'capacity_wait', waitA),
+        ]),
+        'execution-b': executionFor('root-b', 'execution-b', [
+          laneFor('execution-b', 'team-b-release', 'capacity_wait', waitB),
+          laneFor('execution-b', 'team-b-running', 'running'),
+        ]),
+      },
+      waits: { 'execution-a\u0000team-a-release': waitA, 'execution-b\u0000team-b-release': waitB },
+    }
+    const file = join(dir, '.dsh', 'workflows', 'execution', 'workflows-state.json')
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(
+      file,
+      `${JSON.stringify({ version: 1, state: seeded, signature: AUTH.sign(STATE_DOMAIN, seeded) })}\n`,
+      'utf8',
+    )
+    const requests: SessionReviewModelRequest[] = []
+    const manager = sessionManager(clock, {
+      runner: {
+        async run(request) {
+          requests.push(request)
+          return { completed: true, result: validReviewResult(request.prompt) }
+        },
+      },
+    })
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'root-a',
+      ownerRequest: 'Implement team A work',
+      obligations: [{ id: 'a-obligation', description: 'Team A delivery' }],
+    })
+    clock.value += 30 * 60_000
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'root-b',
+      ownerRequest: 'Implement team B work',
+      obligations: [{ id: 'b-obligation', description: 'Team B delivery' }],
+    })
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-a' })
+    await manager.reconcileNow(dir)
+    expect(requests).toHaveLength(1)
+    const request = requests[0]
+    expect(request?.rootSessionId).toBe('root-a')
+    expect(request?.prompt).toContain('team-a-release')
+    expect(request?.prompt).toContain('execution-a')
+    const foreignFragments = [
+      'execution-b',
+      'team-b-release',
+      'team-b-running',
+      'root-b',
+      'reservation-execution-b',
+    ]
+    for (const fragment of foreignFragments) {
+      expect(request?.prompt).not.toContain(fragment)
+    }
+    expect(parsePrompt(request?.prompt ?? '').input.capacity).toEqual({
+      activeSessions: 1,
+      pausedSessions: 0,
+      activeManagedLanes: 1,
+      capacityWaits: [`team-a-release: ${waitA.releaseCondition}`],
+    })
+    const state = await manager.snapshotState(dir)
+    const history = state.sessionReviews?.history['root-a'] ?? []
+    expect(history).toHaveLength(1)
+    const record = state.sessionReviews?.reviews[history[0] ?? '']
+    expect(record?.treeSessionIds).toEqual(['root-a'])
+    expect(record?.inputPreview ?? '').toContain('team-a-release')
+    for (const fragment of foreignFragments) {
+      expect(record?.inputPreview ?? '').not.toContain(fragment)
+      expect(JSON.stringify(record)).not.toContain(fragment)
+    }
+  })
   it('preserves the complete original owner request when a clarification arrives', async () => {
     const dir = await workspace()
     const clock = {
