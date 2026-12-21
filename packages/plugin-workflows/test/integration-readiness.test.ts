@@ -13,6 +13,8 @@ import {
   readLaneHandoff,
   recordLaneDelivery,
   recordLaneDispatch,
+  recordProvisionalLaneDispatch,
+  rollbackProvisionalLaneDispatch,
 } from '../src/host/lane-handoff.ts'
 import { writeMergeState } from '../src/host/merge-authorization.ts'
 import type { ReviewLiveEntry, ReviewSettledEntry } from '../src/host/review-status.ts'
@@ -193,6 +195,88 @@ describe('integration readiness', () => {
     expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
     expect(await recordLaneDispatch(root, 'auth', 'auth#2')).toMatchObject({ ok: false })
     expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
+  })
+
+  it('rolls back only its provisional lane dispatch and restores the prior delivered head', async () => {
+    const { root, approvalHead } = await approvedChange()
+    // Initial launch failure removes only its own provisional entry.
+    expect(await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-1')).toEqual({
+      ok: true,
+    })
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-1' }],
+    })
+    const dispatched = await readLaneHandoff(root, 'auth')
+    if (!dispatched.ok) throw new Error('handoff unreadable')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        lanes: dispatched.deliveries,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('delivered no head') })
+    // A stale rollback for another reservation leaves the newer state intact.
+    await rollbackProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-other')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-1' }],
+    })
+    await rollbackProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-1')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({ ok: true, deliveries: [] })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: true })
+
+    // Repeat launch failure restores the previous delivered head and owner.
+    await recordLaneDispatch(root, 'auth', 'auth#1', 'worker-old')
+    await recordLaneDelivery(root, 'auth', 'auth#1', approvalHead, 'worker-old')
+    await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-2')
+    await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-2')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-2' }],
+    })
+    // An old worker's late delivery cannot overwrite a newer provisional state.
+    await recordLaneDelivery(root, 'auth', 'auth#1', approvalHead, 'worker-old')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-2' }],
+    })
+    // A newer provisional replaces the entry; the older rollback is stale.
+    await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-3')
+    await rollbackProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-2')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-3' }],
+    })
+    await rollbackProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-3')
+    // A fresh read after restart sees the restored delivered head.
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: approvalHead, assignment: 'worker-old' }],
+    })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: true })
+
+    // A confirmed child binding cannot be undone by the provisional rollback.
+    await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-4')
+    await recordLaneDispatch(root, 'auth', 'auth#1', 'child-new')
+    await rollbackProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-4')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'child-new' }],
+    })
   })
 
   it('accepts a fully approved assembled change', async () => {

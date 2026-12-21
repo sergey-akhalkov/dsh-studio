@@ -1021,15 +1021,22 @@ export async function runManagedBaseUpdate(input: {
     if (failed) {
       const unmergedAfter = await unmergedPaths(workspace, runGit, input.signal)
       const pendingAfter = await mergeHeadState(workspace, runGit, input.signal)
+      // Only the attempt that just started from a verified clean state owns its
+      // MERGE_HEAD. A foreign or unreadable MERGE_HEAD is never aborted.
+      const ownAttempt =
+        pendingAfter.readable && pendingAfter.head !== undefined && pendingAfter.head === baseHead
+      const confirmedConflict =
+        ownAttempt && (unmergedAfter === undefined || unmergedAfter.length > 0)
       const cleanFailure =
         unmergedAfter !== undefined &&
         unmergedAfter.length === 0 &&
         pendingAfter.readable &&
         pendingAfter.head === undefined
       if (!cleanFailure) {
-        // An unreadable index or uncertain worktree after a failed merge is a
-        // conflict obligation until proven otherwise: record it before aborting.
-        const obligation = attempted.conflictAt ?? conflict
+        // A confirmed new conflict replaces the established identity; a failed
+        // attempt without one retains the prior identity, or records the
+        // blocking recovery obligation when no prior conflict exists.
+        const obligation = confirmedConflict ? conflict : (attempted.conflictAt ?? conflict)
         const recorded = await writeMergeState(workspace, change, {
           ...attempted,
           state: 'review-required',
@@ -1042,35 +1049,40 @@ export async function runManagedBaseUpdate(input: {
             conflict: obligation,
           }
         }
-        const needsAbort =
-          !pendingAfter.readable ||
-          pendingAfter.head !== undefined ||
-          (unmergedAfter !== undefined && unmergedAfter.length > 0)
-        if (needsAbort) {
-          try {
-            await runGit(['merge', '--abort'], workspace, input.signal)
-          } catch {
-            return {
-              ok: false,
-              reason:
-                'the failed merge could not be aborted; the conflict obligation is recorded and the worktree needs recovery',
-              conflict: obligation,
-            }
+        if (!ownAttempt) {
+          return {
+            ok: false,
+            reason:
+              pendingAfter.readable && pendingAfter.head !== undefined
+                ? 'the failed merge belongs to a foreign in-progress merge; the worktree was left untouched and the recovery obligation is recorded'
+                : 'the failed merge state could not be confirmed as this managed attempt; the worktree was left untouched and the recovery obligation is recorded',
+            conflict: obligation,
           }
-          const restored = await resolveCommit(workspace, 'HEAD', runGit, input.signal)
-          if (restored !== branchHead) {
-            return {
-              ok: false,
-              reason:
-                'the aborted merge did not restore the original branch head; the conflict obligation is recorded and the branch needs recovery',
-              conflict: obligation,
-            }
+        }
+        try {
+          await runGit(['merge', '--abort'], workspace, input.signal)
+        } catch {
+          return {
+            ok: false,
+            reason:
+              'the failed merge could not be aborted; the conflict obligation is recorded and the worktree needs recovery',
+            conflict: obligation,
+          }
+        }
+        const restored = await resolveCommit(workspace, 'HEAD', runGit, input.signal)
+        if (restored !== branchHead) {
+          return {
+            ok: false,
+            reason:
+              'the aborted merge did not restore the original branch head; the conflict obligation is recorded and the branch needs recovery',
+            conflict: obligation,
           }
         }
         return {
           ok: false,
-          reason:
-            'the failed merge could not be confirmed as a clean failure; the conflict obligation is recorded',
+          reason: confirmedConflict
+            ? 'the automatic merge conflicts with the base; the conflict is recorded and the branch is unchanged'
+            : 'the automatic merge failed without a confirmed conflict; the failed attempt was aborted and the prior obligation, if any, is retained',
           conflict: obligation,
         }
       }
@@ -1656,6 +1668,17 @@ export async function authorizeMerge(input: MergeAuthorizationInput): Promise<Me
   if (unmerged.length > 0) {
     return denial(
       `the Git index has unresolved entries: ${unmerged.slice(0, 5).join(', ')}; complete or abort the merge`,
+    )
+  }
+  const pendingMerge = await mergeHeadState(workspace, runGit, input.signal)
+  if (!pendingMerge.readable) {
+    return denial(
+      'the worktree merge state cannot be read; repair the repository before another managed merge',
+    )
+  }
+  if (pendingMerge.head !== undefined) {
+    return denial(
+      'a merge is already in progress in the worktree; complete or abort it before a managed merge',
     )
   }
   if (directory.archived !== undefined) {

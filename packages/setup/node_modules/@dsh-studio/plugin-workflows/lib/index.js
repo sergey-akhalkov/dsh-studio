@@ -39,7 +39,7 @@ import { integrationConformanceStatus, integrationFreshReviewRemedy, } from './i
 import { evaluateIntegrationReadiness, integrationLiveFallbackRefusal, settledTaskUnitKey, } from './integration-readiness.js';
 import { involvementSnapshot, mergeInvolvement, readInvolvement, readInvolvementResult, } from './involvement.js';
 import { Journal, MAX_RECORD_BYTES, workflowsDirectory, } from './journal.js';
-import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from './lane-handoff.js';
+import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch, recordProvisionalLaneDispatch, rollbackProvisionalLaneDispatch, } from './lane-handoff.js';
 import { LaneRootStoreError, laneRootOfChild, laneRootReservationOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
 import { authorizeMerge, conflictObligationStatus, mergeStateStatusOf, readMergeState, reconcileConflictObligation, runManagedBaseUpdate, verifyCleanIntegrationCoverage, verifyIntegrationCoverage, } from './merge-authorization.js';
 import { WorkflowMutationQueue, } from './mutation-receipts.js';
@@ -7456,7 +7456,15 @@ export function apply(ctx, config = {}, observers) {
                         continue;
                     }
                     pendingLaneResumes.delete(key);
-                    void releaseLaneRoot(workspace, callId, resumed.session, resumed.store).catch(() => undefined);
+                    void (async () => {
+                        if (resumed.change !== undefined && resumed.lane !== undefined) {
+                            const written = await rollbackProvisionalLaneDispatch(workspace, resumed.change, resumed.lane, resumed.callId);
+                            if (!written.ok) {
+                                rememberLaneDispatchFailure(workspace, resumed.change, written.reason);
+                            }
+                        }
+                        await releaseLaneRoot(workspace, callId, resumed.session, resumed.store);
+                    })().catch(() => undefined);
                 }
                 // A child that already started keeps its root until its scoped exit;
                 // only a launch that never bound a child releases here.
@@ -7464,7 +7472,16 @@ export function apply(ctx, config = {}, observers) {
                 // Only a call the lane module knows can hold a reservation; an
                 // unrelated failed tool call must not touch the lane store.
                 if (affected && !started) {
-                    void releaseLaneRoot(workspace, failedPending?.reservationCallId ?? callId, sessionId, failedPending?.store).catch(() => undefined);
+                    void (async () => {
+                        if (failedPending !== undefined && failedPending.change !== '') {
+                            const change = failedPending.change;
+                            const written = await rollbackProvisionalLaneDispatch(workspace, change, failedPending.planTag ?? failedPending.laneKey, failedPending.reservationCallId ?? failedPending.callId);
+                            if (!written.ok) {
+                                rememberLaneDispatchFailure(workspace, change, written.reason);
+                            }
+                        }
+                        await releaseLaneRoot(workspace, failedPending?.reservationCallId ?? callId, sessionId, failedPending?.store);
+                    })().catch(() => undefined);
                 }
             }
             // A successful worker receipt names an activation, not the child
@@ -15397,7 +15414,7 @@ export function apply(ctx, config = {}, observers) {
                 ...(resumedLane === undefined ? {} : { lane: resumedLane }),
             });
             if (resumedChange !== undefined && resumedLane !== undefined) {
-                const written = await recordLaneDispatch(guardWorkspace, resumedChange, resumedLane, callId);
+                const written = await recordProvisionalLaneDispatch(guardWorkspace, resumedChange, resumedLane, callId);
                 if (!written.ok) {
                     pendingLaneResumes.delete(resumeKey);
                     rememberLaneDispatchFailure(guardWorkspace, resumedChange, written.reason);
@@ -15626,7 +15643,7 @@ export function apply(ctx, config = {}, observers) {
                                         rememberPendingLaneStart(session, callId, target, checked.root, reserved.store, key);
                                         let dispatchFailure;
                                         if (target.change !== '') {
-                                            const written = await recordLaneDispatch(workspace, target.change, target.planTag ?? target.laneKey, callId);
+                                            const written = await recordProvisionalLaneDispatch(workspace, target.change, target.planTag ?? target.laneKey, callId);
                                             if (written.ok) {
                                                 clearLaneDispatchFailure(workspace, target.change);
                                             }

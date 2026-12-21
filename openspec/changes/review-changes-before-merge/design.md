@@ -222,6 +222,25 @@ If an actual merge encounters an unexpected conflict, persist the obligation bef
 that attempt. Verify that the abort restored the original branch head. An abort failure or an
 uncertain attempt state refuses further integration and reports the recovery required.
 
+#### Conflict identity and recovery ownership
+
+A confirmed conflict from the current attempt replaces any established conflict identity in
+`conflictAt`, including when an earlier covering PASS is already published but its marker has not
+yet been cleared. Only a failed attempt with no confirmed conflict retains the previous conflict
+identity. A confirmed conflict is either the pre-merge comparison or a failed actual merge whose
+worktree still has unresolved entries (or an unreadable index) for this attempt.
+
+Recovery may abort only the attempt it just started. Before mutating, the attempt verified that
+the worktree had no pending merge and pinned its base head; after a failed merge, the current
+`MERGE_HEAD` must be readable and equal that pinned base head. The conflict obligation is durable
+before the abort, and the abort must restore the original branch head. A `MERGE_HEAD` that belongs
+to another merge, cannot be read, or cannot otherwise be confirmed as this attempt is never
+aborted: leave the worktree, index, `MERGE_HEAD`, and branch untouched, and record a blocking
+`review-required` recovery obligation tied to the attempted heads (retaining a prior conflict
+identity when one was established). Further managed merges and base updates refuse until the
+foreign or unreadable merge state is externally reconciled. A stale PASS covering an older
+conflict identity cannot clear a newer confirmed conflict.
+
 Use the existing host atomic-write conventions and serialize competing updates for the same
 workspace and change. A write failure prevents a merge from proceeding. Never overwrite an
 outstanding obligation with `ready` simply because another check is clean.
@@ -251,6 +270,8 @@ checks. An incomplete or unverifiable transition remains blocked.
 | Resolution committed | Keep `review-required` and make the new review eligible |
 | Resolution review fails or becomes stale | Keep `review-required` |
 | Current PASS covers the latest resolution | `ready` |
+| Confirmed new conflict replaces a prior identity | `review-required` with the new pair; the prior PASS does not clear it |
+| Foreign or unreadable `MERGE_HEAD` | Worktree untouched, blocking recovery obligation recorded, further merges refused |
 | Later implementation edit | Stale integration evidence, independent of the conflict state |
 
 A missing companion record before the first managed attempt is a valid initial condition.
@@ -438,6 +459,24 @@ the local merge decision.
 Keep the integration definition under `gateOwnership: own`. Regenerate the tracked retirement
 parity report when the definition hash changes and retain all existing baseline cases and
 declared differences. The retired soft integration case stays retired.
+
+### D11. Keep provisional lane handoffs tied to their launch reservation
+
+Dispatched write lanes persist handoff entries in `.dsh/workflows/lane-handoff/<change>.json`.
+Before a reserved worker launch, a provisional entry uses the reservation's call id as its
+assignment. It displaces the previous delivered entry but durably remembers that entry's
+delivered head and assignment; the provisional entry itself has no delivered head while the
+launch is unconfirmed. Confirming the child replaces the provisional entry with the child
+assignment. On a confirmed launch failure without a child binding, roll back only the entry whose
+provisional assignment still matches that reservation call id: restore the previous delivered
+head and assignment when one existed, or remove the entry when the failed launch was the first
+dispatch.
+
+The rollback persists before the reservation is released, so a retry or a host restart reads the
+same restored or removed state. A stale failure, delivery, or rollback for an older assignment
+cannot overwrite or remove a newer provisional or confirmed entry. A failed rollback keeps the
+dispatch failure recorded and blocks merge authorization until repaired. Readiness still treats a
+genuinely pending or confirmed dispatch without a delivered head as unresolved work.
 
 ## Risk posture
 

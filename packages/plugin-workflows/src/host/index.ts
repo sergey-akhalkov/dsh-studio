@@ -186,7 +186,13 @@ import {
   type TriggerEvaluationRecord,
   workflowsDirectory,
 } from './journal.js'
-import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from './lane-handoff.js'
+import {
+  readLaneHandoff,
+  recordLaneDelivery,
+  recordLaneDispatch,
+  recordProvisionalLaneDispatch,
+  rollbackProvisionalLaneDispatch,
+} from './lane-handoff.js'
 import {
   LaneRootStoreError,
   laneRootOfChild,
@@ -9195,9 +9201,20 @@ export function apply(
               continue
             }
             pendingLaneResumes.delete(key)
-            void releaseLaneRoot(workspace, callId, resumed.session, resumed.store).catch(
-              () => undefined,
-            )
+            void (async () => {
+              if (resumed.change !== undefined && resumed.lane !== undefined) {
+                const written = await rollbackProvisionalLaneDispatch(
+                  workspace,
+                  resumed.change,
+                  resumed.lane,
+                  resumed.callId,
+                )
+                if (!written.ok) {
+                  rememberLaneDispatchFailure(workspace, resumed.change, written.reason)
+                }
+              }
+              await releaseLaneRoot(workspace, callId, resumed.session, resumed.store)
+            })().catch(() => undefined)
           }
           // A child that already started keeps its root until its scoped exit;
           // only a launch that never bound a child releases here.
@@ -9207,12 +9224,26 @@ export function apply(
           // Only a call the lane module knows can hold a reservation; an
           // unrelated failed tool call must not touch the lane store.
           if (affected && !started) {
-            void releaseLaneRoot(
-              workspace,
-              failedPending?.reservationCallId ?? callId,
-              sessionId,
-              failedPending?.store,
-            ).catch(() => undefined)
+            void (async () => {
+              if (failedPending !== undefined && failedPending.change !== '') {
+                const change = failedPending.change
+                const written = await rollbackProvisionalLaneDispatch(
+                  workspace,
+                  change,
+                  failedPending.planTag ?? failedPending.laneKey,
+                  failedPending.reservationCallId ?? failedPending.callId,
+                )
+                if (!written.ok) {
+                  rememberLaneDispatchFailure(workspace, change, written.reason)
+                }
+              }
+              await releaseLaneRoot(
+                workspace,
+                failedPending?.reservationCallId ?? callId,
+                sessionId,
+                failedPending?.store,
+              )
+            })().catch(() => undefined)
           }
         }
         // A successful worker receipt names an activation, not the child
@@ -18745,7 +18776,7 @@ export function apply(
         ...(resumedLane === undefined ? {} : { lane: resumedLane }),
       })
       if (resumedChange !== undefined && resumedLane !== undefined) {
-        const written = await recordLaneDispatch(
+        const written = await recordProvisionalLaneDispatch(
           guardWorkspace,
           resumedChange,
           resumedLane,
@@ -19054,7 +19085,7 @@ export function apply(
                     )
                     let dispatchFailure: string | undefined
                     if (target.change !== '') {
-                      const written = await recordLaneDispatch(
+                      const written = await recordProvisionalLaneDispatch(
                         workspace,
                         target.change,
                         target.planTag ?? target.laneKey,

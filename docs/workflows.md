@@ -889,7 +889,11 @@ unavailable historical intervals such as verdict publication remain unknown.
 One OpenSpec change integrates in its own branch and worktree. Dispatched write lanes retain their
 identities and delivered heads in `.dsh/workflows/lane-handoff/<change>.json`; readiness checks
 those persisted heads with Git ancestry and never infers a merge from a missing worktree or an
-arbitrary branch name. `integration-review` becomes eligible only in the change worktree with a
+arbitrary branch name. A provisional dispatch is tied to its root-reservation call id and remembers
+the delivered entry it displaced; a confirmed launch failure without a bound child rolls back only
+that provisional assignment by restoring the previous delivered head or removing the entry before
+the reservation is released, while stale deliveries or rollbacks cannot overwrite newer state.
+`integration-review` becomes eligible only in the change worktree with a
 non-empty fully checked plan, a matching committed portable task-review PASS for every checked
 task, settled task reviews, a current whole-spec PASS, every dispatched lane included, no
 unresolved Git index entries, and a completed resolution for any outstanding conflict. Automatic
@@ -938,7 +942,11 @@ pair, and re-reads both heads before returning `{ ok: true }`. A clean verified 
 update, or standard archive preserves the PASS; any unreviewed commit or unverified transition
 requires a fresh round. Base updates go through `workflowsMergeGate.baseUpdate` (which delegates to
 the durable managed base-update path and records `review-required` before aborting a real
-conflict without moving the branch). The lead's pre-execute gate parses bounded managed merge
+conflict without moving the branch). A confirmed conflict replaces any prior conflict identity.
+Recovery aborts only its own confirmed attempt whose readable `MERGE_HEAD` equals the pinned base
+head; a foreign or unreadable `MERGE_HEAD` is left untouched with a blocking recovery obligation
+and further merges are refused until the external merge state is reconciled. The lead's
+pre-execute gate parses bounded managed merge
 commands: unsafe or ambiguous merges are denied, lane assembly is untouched, base updates use the
 service, and a final change merge is authorized against the exact pair before the tools/execute
 wrapper runs the pinned merge only if both heads still match. Missing/stale evidence, moved heads,

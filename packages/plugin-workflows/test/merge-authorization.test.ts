@@ -582,6 +582,188 @@ describe('managed base update', () => {
     expect(retained).toMatchObject({ ok: true })
     if (retained.ok) expect(retained.state?.state).toBe('review-required')
   })
+
+  it('replaces a covered prior conflict identity with a confirmed new conflict', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'checkout', '-b', 'base-old', head)
+    await write(root, 'conflict.txt', 'old base\n')
+    const oldBase = await commit(root, 'old base conflict')
+    git(root, 'checkout', '-b', 'work', head)
+    await write(root, 'conflict.txt', 'old branch\n')
+    const oldBranch = await commit(root, 'old branch edit')
+    const oldConflict = { baseHead: oldBase, branchHead: oldBranch }
+    expect(
+      (
+        await writeMergeState(root, 'auth', {
+          version: 1,
+          baseRef: 'base-old',
+          baseHead: oldBase,
+          branchHead: oldBranch,
+          state: 'review-required',
+          conflictAt: oldConflict,
+        })
+      ).ok,
+    ).toBe(true)
+    expect(() => git(root, 'merge', '--no-ff', '--no-edit', oldBase)).toThrow()
+    await write(root, 'conflict.txt', 'resolved old\n')
+    const resolved = await commit(root, 'resolve old conflict')
+    // The covering PASS is published while the old marker is still present.
+    await integrationPass(root, resolved, {
+      resolutionRevision: { head: resolved, conflictAt: oldConflict },
+    })
+    git(root, 'checkout', '-b', 'base-new', oldBase)
+    await write(root, 'conflict.txt', 'new base\n')
+    const newBase = await commit(root, 'new base conflict')
+    git(root, 'checkout', 'work')
+    // Report the automatic check as clean so the real merge exercises the
+    // failed-attempt confirmation path rather than the pre-diagnosed one.
+    const forcing: GitRunner = async (args, cwd, signal, env, stdin) =>
+      args[0] === 'merge-tree'
+        ? Buffer.from(`${resolved}\n`)
+        : await defaultGit(args, cwd, signal, env, stdin)
+    const failed = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base-new',
+      runGit: forcing,
+    })
+    expect(failed).toMatchObject({
+      ok: false,
+      conflict: { baseHead: newBase, branchHead: resolved },
+    })
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(resolved)
+    expect(() => git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: {
+        state: 'review-required',
+        conflictAt: { baseHead: newBase, branchHead: resolved },
+      },
+    })
+    // The PASS covering the old conflict cannot clear the new one.
+    expect(await reconcileConflictObligation({ workspace: root, change: 'auth' })).toMatchObject({
+      cleared: false,
+    })
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: {
+        state: 'review-required',
+        conflictAt: { baseHead: newBase, branchHead: resolved },
+      },
+    })
+    expect(await conflictObligationStatus({ workspace: root, change: 'auth' })).toMatchObject({
+      conflict: true,
+      covered: false,
+    })
+  })
+
+  it('leaves a foreign MERGE_HEAD untouched and refuses further updates', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work', head)
+    git(root, 'checkout', 'work')
+    git(root, 'branch', 'base', head)
+    await write(root, 'base.txt', 'base\n')
+    git(root, 'checkout', 'base')
+    const baseHead = await commit(root, 'base advance')
+    git(root, 'checkout', 'work')
+    let injected = false
+    let aborts = 0
+    const runner: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (args[0] === 'merge' && args.includes('--abort')) aborts += 1
+      const output = await defaultGit(args, cwd, signal, env, stdin)
+      if (args[0] === 'merge-tree' && !injected) {
+        injected = true
+        await writeFile(join(root, '.git', 'MERGE_HEAD'), `${head}\n`, 'utf8')
+      }
+      return output
+    }
+    const failed = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: runner,
+    })
+    expect(failed).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('foreign'),
+    })
+    expect(aborts).toBe(0)
+    expect(await readFile(join(root, '.git', 'MERGE_HEAD'), 'utf8')).toBe(`${head}\n`)
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(head)
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: {
+        state: 'review-required',
+        conflictAt: { baseHead, branchHead: head },
+      },
+    })
+    const retry = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: runner,
+    })
+    expect(retry).toMatchObject({ ok: false })
+    expect(aborts).toBe(0)
+    expect(await readFile(join(root, '.git', 'MERGE_HEAD'), 'utf8')).toBe(`${head}\n`)
+  })
+
+  it('records a recovery obligation without aborting when MERGE_HEAD cannot be read', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work', head)
+    git(root, 'checkout', 'work')
+    await write(root, 'conflict.txt', 'work\n')
+    const branchHead = await commit(root, 'work conflict')
+    git(root, 'branch', 'base', head)
+    git(root, 'checkout', 'base')
+    await write(root, 'conflict.txt', 'base\n')
+    const baseHead = await commit(root, 'base conflict')
+    git(root, 'checkout', 'work')
+    let mergeFailed = false
+    let aborts = 0
+    const runner: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (args[0] === 'merge' && args.includes('--abort')) aborts += 1
+      if (args[0] === 'merge-tree') return Buffer.from(`${branchHead}\n`)
+      if (args[0] === 'merge') {
+        try {
+          return await defaultGit(args, cwd, signal, env, stdin)
+        } catch (error) {
+          mergeFailed = true
+          throw error
+        }
+      }
+      if (args[0] === 'rev-parse' && args.includes('MERGE_HEAD') && mergeFailed) {
+        throw new Error('MERGE_HEAD is unreadable')
+      }
+      return await defaultGit(args, cwd, signal, env, stdin)
+    }
+    const failed = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: runner,
+    })
+    expect(failed).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('left untouched'),
+      conflict: { baseHead, branchHead },
+    })
+    expect(aborts).toBe(0)
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(branchHead)
+    expect(git(root, 'rev-parse', '--verify', 'MERGE_HEAD')).toBe(baseHead)
+    expect(git(root, 'ls-files', '-u')).not.toBe('')
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: {
+        state: 'review-required',
+        conflictAt: { baseHead, branchHead },
+      },
+    })
+  })
 })
 
 describe('archive transition', () => {

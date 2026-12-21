@@ -16,6 +16,11 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  readLaneHandoff,
+  recordLaneDelivery,
+  recordLaneDispatch,
+} from '../src/host/lane-handoff.ts'
 import { sectionRecordId } from '../src/host/tasks.ts'
 
 const parityMock = vi.hoisted(() => ({
@@ -17790,6 +17795,124 @@ describe('lane root guard and liveness', { timeout: 120_000 }, () => {
       'call-after-exit',
     )
     expect(afterExit).toMatchObject({ kind: 'continue' })
+  })
+
+  it('rolls back a provisional lane dispatch on failed launches and after restart', async () => {
+    const workspace = await gitGateWorkspace()
+    const options = { taskProgress: false, laneFanout: false }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-provisional', '-b', 'wt-provisional'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing sibling worktree is reused.
+    }
+    const args = { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-provisional' }
+    const failedResult = {
+      isError: true,
+      content: [{ type: 'text', text: 'the child could not start' }],
+    }
+    const first = await gatePreExecute(host, args, 'call-provisional-initial')
+    expect(first).toMatchObject({ kind: 'continue' })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok && read.deliveries.some((entry) => entry.assignment === 'call-provisional-initial')
+      )
+    })
+    await host.emit(
+      'tools/result',
+      { agent: host.agent, callId: 'call-provisional-initial', name: 'subagent', arguments: args },
+      failedResult,
+    )
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return read.ok && read.deliveries.length === 0
+    })
+
+    const previousHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    }).trim()
+    expect(await recordLaneDispatch(workspace, 'auth', 'auth#1', 'worker-old')).toEqual({
+      ok: true,
+    })
+    expect(
+      await recordLaneDelivery(workspace, 'auth', 'auth#1', previousHead, 'worker-old'),
+    ).toEqual({ ok: true })
+    let repeat: unknown
+    await waitFor(async () => {
+      repeat = await gatePreExecute(host, args, 'call-provisional-repeat')
+      return (repeat as { readonly kind?: string } | undefined)?.kind === 'continue'
+    })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok && read.deliveries.some((entry) => entry.assignment === 'call-provisional-repeat')
+      )
+    })
+    await host.emit(
+      'tools/result',
+      { agent: host.agent, callId: 'call-provisional-repeat', name: 'subagent', arguments: args },
+      failedResult,
+    )
+    const restored = {
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: previousHead, assignment: 'worker-old' }],
+    }
+    await waitFor(
+      async () =>
+        (await readLaneHandoff(workspace, 'auth')).ok &&
+        JSON.stringify(await readLaneHandoff(workspace, 'auth')) === JSON.stringify(restored),
+    )
+
+    // A restarted host sees the restored entry; a stale result from the older
+    // launch cannot remove a newer provisional assignment.
+    const restarted = await engineGateHost(workspace, options, config)
+    expect(await readLaneHandoff(workspace, 'auth')).toEqual(restored)
+    let next: unknown
+    await waitFor(async () => {
+      next = await gatePreExecute(restarted, args, 'call-provisional-restart')
+      return (next as { readonly kind?: string } | undefined)?.kind === 'continue'
+    })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok && read.deliveries.some((entry) => entry.assignment === 'call-provisional-restart')
+      )
+    })
+    await restarted.emit(
+      'tools/result',
+      {
+        agent: restarted.agent,
+        callId: 'call-provisional-repeat',
+        name: 'subagent',
+        arguments: args,
+      },
+      failedResult,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(await readLaneHandoff(workspace, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'call-provisional-restart' }],
+    })
+    await restarted.emit(
+      'tools/result',
+      {
+        agent: restarted.agent,
+        callId: 'call-provisional-restart',
+        name: 'subagent',
+        arguments: args,
+      },
+      failedResult,
+    )
+    await waitFor(
+      async () =>
+        JSON.stringify(await readLaneHandoff(workspace, 'auth')) === JSON.stringify(restored),
+    )
   })
 })
 
