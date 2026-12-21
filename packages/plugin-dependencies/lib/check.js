@@ -305,14 +305,6 @@ async function evaluateFork(row, budget, presence) {
         presence,
     };
     if (compareVersions(newest.version, pinned) > 0) {
-        if (newest.version.major !== pinned.major) {
-            return {
-                ...base,
-                state: 'decision',
-                target: null,
-                detail: `Upstream ${newest.release.version} changes the major version from ${row.pinned}; rebasing the fork is a decision.`,
-            };
-        }
         return {
             ...base,
             state: 'update',

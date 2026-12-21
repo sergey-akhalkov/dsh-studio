@@ -518,7 +518,7 @@ describe('release window planning', () => {
     ])
   })
 
-  it('does not classify a dependency-only merge as release content', async () => {
+  it('classifies a dependency-only merge as compatible maintenance for a patch', async () => {
     const dependency = 'a7'.repeat(20)
     const fixture = scenarioFixture({
       commits: [
@@ -544,12 +544,21 @@ describe('release window planning', () => {
       runner: fixture.runner,
       token: 'token',
     })
-    expect(plan.decision).toBe('no_changes')
-    expect(plan.commits).toEqual([])
+    expect(plan.decision).toBe('planned')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.bump).toBe('patch')
+    expect(plan.version).toBe('6.1.1')
+    expect(plan.commits).toEqual([
+      {
+        sha: dependency,
+        subject: 'chore(deps): update plugin dependencies — 2026-12-14',
+        path: 'pull-request',
+      },
+    ])
     expect(plan.pullRequests).toEqual([])
   })
 
-  it('excludes the branch commits of a real dependency merge commit and keeps mixed main/implementation changes', async () => {
+  it('keeps dependency maintenance beside main and implementation changes while excluding its branch commits', async () => {
     const dependencyMerge = 'e6'.repeat(20)
     const dependencyBranch = 'a7'.repeat(20)
     const mainDirect = 'f7'.repeat(20)
@@ -579,8 +588,12 @@ describe('release window planning', () => {
       runner: only.runner,
       token: 'token',
     })
-    expect(onlyPlan.decision).toBe('no_changes')
-    expect(onlyPlan.commits).toEqual([])
+    expect(onlyPlan.decision).toBe('planned')
+    expect(onlyPlan.classification).toBe('maintenance')
+    expect(onlyPlan.bump).toBe('patch')
+    expect(onlyPlan.commits.map((commit) => [commit.sha, commit.path])).toEqual([
+      [dependencyMerge, 'pull-request'],
+    ])
 
     const automation = 'e5'.repeat(20)
     const mixed = scenarioFixture({
@@ -631,6 +644,7 @@ describe('release window planning', () => {
     })
     expect(mixedPlan.decision).toBe('planned')
     expect(mixedPlan.commits.map((commit) => [commit.sha, commit.path])).toEqual([
+      [dependencyMerge, 'pull-request'],
       [mainDirect, 'direct'],
       [automation, 'automation'],
     ])

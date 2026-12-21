@@ -66,8 +66,8 @@ describe('coordinator package metadata', () => {
     expect(manifest.peerDependencies).toEqual({ '@deepseek-ai/cordis': '~4.1.0' })
     const devDependencies = manifest.devDependencies as Record<string, string>
     expect(devDependencies['@deepseek-ai/cordis']).toBe('4.1.0')
-    expect(devDependencies['@deepseek-ai/dsh-client-ui-primitives']).toBe('0.2.2-rc.2')
-    expect(devDependencies['@deepseek-ai/dsh-llm']).toBe('0.2.2-rc.2')
+    expect(devDependencies['@deepseek-ai/dsh-client-ui-primitives']).toBe(dsh.runtime)
+    expect(devDependencies['@deepseek-ai/dsh-llm']).toBe(dsh.runtime)
     const inventory = readFileSync(
       join(repositoryRoot, 'packages/plugin-dependencies/dependencies.yml'),
       'utf8',

@@ -930,14 +930,13 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   const dependencyMerges = inWindow.filter((entry) =>
     entry.headRefName.startsWith('automation/dependencies/'),
   )
-  const dependencyShas = new Set<string>()
+  const dependencyBranchShas = new Set<string>()
   for (const entry of dependencyMerges) {
     if (entry.mergeCommit === undefined) continue
     const merge = entry.mergeCommit
-    dependencyShas.add(merge)
     // A dependency PR merged with --merge brings its own branch commits into
-    // the first-parent history; excluding only the merge tip would classify
-    // them as direct main-branch changes and trigger a release.
+    // the unreleased window; keep the dependency merge itself as one
+    // compatible maintenance contribution and exclude only its branch commits.
     const branch = await input.git.run(
       'git',
       ['rev-list', `${merge}^2`, '--not', `${merge}^1`],
@@ -952,10 +951,10 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     }
     for (const line of branch.stdout.split(/\r?\n/u)) {
       const sha = line.trim()
-      if (sha !== '') dependencyShas.add(sha)
+      if (sha !== '') dependencyBranchShas.add(sha)
     }
   }
-  const commitLog = rawLog.filter((record) => !dependencyShas.has(record.sha))
+  const commitLog = rawLog.filter((record) => !dependencyBranchShas.has(record.sha))
   const mergedByCommit = new Map<string, PullRequestEntry>()
   for (const entry of inWindow) {
     if (entry.mergeCommit !== undefined) mergedByCommit.set(entry.mergeCommit, entry)
@@ -980,20 +979,6 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
       }
     })
     .sort((left, right) => left.number - right.number)
-
-  if (
-    dependencyMerges.length > 0 &&
-    state.commits.length === 0 &&
-    state.changes.length === 0 &&
-    state.issues.length === 0
-  ) {
-    return finishPlan(state, {
-      decision: 'no_changes',
-      classification: 'empty',
-      reason:
-        'only dependency update pull requests merged after the last release; no release content is eligible',
-    })
-  }
 
   // Eligibility: a completed issue the tracker closed as wontfix or invalid is
   // not released content. The caller reads the labels; the Host owns the rule.

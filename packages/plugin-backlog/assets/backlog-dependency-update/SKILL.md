@@ -24,9 +24,11 @@ The generated module is never a fallback. If the checkout HEAD or the fetched `o
 from the fetched target, stop and rerun on the fetched target; the Host never resets local work.
 If no row is selected, still call `backlog_dependency` with `action: "prepare"`, the same `runId`,
 and `assessments: []`; it completes the batch and releases the lease. Report the skipped rows and
-finish without a pull request only when that result reports `completed: true`. If it returns a
-carried gate failure (for example a previous failed `pnpm install`), report that failure and its
-remedy instead of finishing silently, and never call `open` for an empty selection.
+finish without a pull request only when that result reports `completed: true`. If it returns
+`preserved: true`, the existing dependency pull request is still open: stop and wait for the owner
+to merge or close it; do not call `prepare` or `open` for this batch. If it returns a carried gate
+failure (for example a previous failed `pnpm install`), report that failure and its remedy instead
+of finishing silently, and never call `open` for an empty selection.
 
 ## 2. Research every selected update before `prepare`
 
@@ -105,8 +107,9 @@ DeepSeek Harness application; that remains an owner action.
 Call `backlog_dependency` with `action: "open"` and the same `runId`. The Host rechecks the bound
 evidence, refuses an existing open `automation/dependencies/<date>` pull request, runs the ordered
 publication gate (`pnpm gen`, `pnpm check`, `pnpm gen:check`, `pnpm validate:repo`,
-`pnpm validate:composition`, `pnpm validate:installer`, then each selected row's verification),
-and stops with the failed command and no pull request on the first non-zero exit. Only then does it
+`pnpm validate:composition`, `pnpm validate:installer`, then the verification of every applied
+automated row), and stops with the failed command and no pull request on the first non-zero exit.
+Owner-action-only rows never join the applied procedures or their verification. Only then does it
 commit dependency-owned paths, push the normal branch, and create or reconcile one app-authored
 pull request with labels `automation` and `dependencies-updates`, base `main`, title
 `chore(deps): update plugin dependencies — <date>`, and body sections `## Updated`, `## Checks`,

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readBacklogConfig } from './config.js';
-import { dependencyMergeGate } from './dependency.js';
+import { confirmDependencyHead, dependencyMergeGate } from './dependency.js';
 import { appTokenEnv, isAppAccount, isAppLogin, } from './github.js';
 import { appPushUrl, commitArchive, implementationBranch, integrationPassContractError, integrationStatusContractError, prepareArchive, pushEnvironment, readArchivePreparation, resolveChangeWorkspace, unarchiveChange, verifyArchiveCommit, } from './implementation.js';
 import { deliverIssueWork, deliverSharedDecision, ensureIssueTask, recordIssueStage, } from './issue-delivery.js';
@@ -2701,6 +2701,20 @@ export function buildMonitorTool(deps) {
                     if (live.decision.action !== 'present')
                         return refusal('presented');
                     const head = live.entry.pullRequest.headRefOid;
+                    if (pullRequestKind(live.entry.pullRequest.headRefName)?.kind === 'dependency') {
+                        const bound = await confirmDependencyHead(root, {
+                            git: deps.git,
+                            number,
+                            branch: live.entry.pullRequest.headRefName,
+                            head,
+                        });
+                        if (!bound.ok) {
+                            return {
+                                ok: false,
+                                reason: `the refreshed dependency head ${head} could not be bound to its saved evidence (${bound.reason}); nothing was presented`,
+                            };
+                        }
+                    }
                     await refreshToken();
                     const lostBeforePresent = await lostLease();
                     if (lostBeforePresent !== undefined)
@@ -3753,6 +3767,21 @@ export function buildMonitorTool(deps) {
                             ok: false,
                             reason: `the updated branch could not be pushed: ${firstLine(pushed.stderr)}`,
                         };
+                    }
+                    if (dependency) {
+                        const bound = await confirmDependencyHead(root, {
+                            git: deps.git,
+                            number,
+                            branch,
+                            head,
+                        });
+                        if (!bound.ok) {
+                            return {
+                                ok: false,
+                                head,
+                                reason: `the refreshed dependency head ${head} could not be bound to its saved evidence (${bound.reason}); run a fresh dependency check before merge`,
+                            };
+                        }
                     }
                     const revalidate = dependency
                         ? {

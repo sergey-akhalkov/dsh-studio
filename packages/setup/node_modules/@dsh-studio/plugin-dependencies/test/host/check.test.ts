@@ -545,15 +545,15 @@ describe('fork rows', () => {
     expect(resultFor(outcome, 'fork').state).toBe('current')
   })
 
-  it('reports a decision for a new upstream major instead of accepting it', async () => {
+  it('keeps reporting an available update for a newer upstream major to the dashboard', async () => {
     const { outcome } = await check([fork], {
       [npmUrl]: { versions: { '0.2.1-rc.3': {}, '1.0.0': {} } },
     })
     const result = resultFor(outcome, 'fork')
-    expect(result.state).toBe('decision')
-    expect(result.target).toBeNull()
+    expect(result.state).toBe('update')
+    expect(result.target).toBe('1.0.0')
     expect(result.latest).toBe('1.0.0')
-    expect(result.detail).toContain('major version')
+    expect(result.detail).toContain('Rebase onto upstream 1.0.0')
   })
 
   it('reports current and says the fork is ahead when upstream is older', async () => {

@@ -164,6 +164,8 @@ describe('backlog job skills', () => {
     expect(text).toContain('action: "check"')
     expect(text).toContain('action: "prepare"')
     expect(text).toContain('action: "open"')
+    expect(text).toContain('preserved: true')
+    expect(text).toContain('do not call `prepare` or `open`')
     expect(text).toContain('upstream release notes, changelogs, documentation, or source diffs')
     expect(text).toContain('current value through the target')
     expect(text).toContain('supported versions, platforms, and bundle selections')

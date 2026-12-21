@@ -27,6 +27,7 @@ export interface InventoryRowDocument {
     readonly shape: string;
     readonly range?: string | null;
     readonly runtime?: string;
+    readonly covers?: Readonly<Record<string, string>>;
     readonly owner: {
         readonly document: string;
     };
@@ -67,6 +68,23 @@ export declare function dependencyReportFile(root: string): string;
 export declare function dependencyMergeGate(root: string, pullRequest: {
     readonly number: number;
     readonly headRefOid: string;
+}): Promise<{
+    readonly ok: true;
+} | {
+    readonly ok: false;
+    readonly reason: string;
+}>;
+/**
+ * Bind a refreshed dependency pull-request head to the saved report after the
+ * monitor updated or observed the branch under the checkout lock. The saved
+ * applied documents, assessments, and pull request must still match; otherwise
+ * fresh research and publication are required.
+ */
+export declare function confirmDependencyHead(root: string, input: {
+    readonly git: CommandRunner;
+    readonly number: number;
+    readonly branch: string;
+    readonly head: string;
 }): Promise<{
     readonly ok: true;
 } | {
