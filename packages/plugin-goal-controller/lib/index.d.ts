@@ -154,6 +154,12 @@ export interface ColdDiscoveryServices {
         }>;
     };
 }
+export interface RoundDiagnostics {
+    readonly progress: readonly string[];
+    readonly verifiedResources: readonly string[];
+    readonly failedApproach?: string;
+    readonly failureDetail?: string;
+}
 export declare function inspectAttempt(agent: Agent, record: ExecutionRecord): AdmissionEvidence | undefined;
 export declare function inspectProgress(agent: Agent, goalMessageIndex: number): string[];
 /** Detect an explicit owner-requested round limit from goal tool calls in the log. */

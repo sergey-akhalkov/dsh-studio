@@ -236,28 +236,33 @@ export function validateBlockerProposal(proposal, goal, now, check) {
             nextAction: 'Inspect remaining work and continue any authorized independent steps.',
         };
     }
-    if (check !== undefined) {
-        if (check.unavailable === true) {
-            return {
-                ok: false,
-                reason: 'independent validation is unavailable and supplies no blocker evidence',
-                nextAction: 'Retry blocker validation automatically; continue safe authorized work meanwhile.',
-                retryable: true,
-            };
-        }
-        if (!check.ok) {
-            return {
-                ok: false,
-                reason: check.reason ?? 'independent blocker check rejected the proposal',
-                nextAction: 'Continue authorized work or diagnosis instead of waiting for the owner.',
-            };
-        }
-    }
     if (proposal.independentWorkRemaining) {
         return {
             ok: false,
             reason: `independent work remains while owner action (${category}: ${proposal.action}) is outstanding`,
             nextAction: `Continue authorized independent work; keep the owner dependency (${category}: ${proposal.action}) pending without performing protected actions.`,
+        };
+    }
+    if (check === undefined) {
+        return {
+            ok: false,
+            reason: 'owner-only dependency is not independently confirmed; a model assertion alone cannot establish a blocker',
+            nextAction: 'Continue diagnosis and authorized work; submit an owner-only blocker only when independent evidence confirms the required owner action.',
+        };
+    }
+    if (check.unavailable === true) {
+        return {
+            ok: false,
+            reason: 'independent validation is unavailable and supplies no blocker evidence',
+            nextAction: 'Retry blocker validation automatically; continue safe authorized work meanwhile.',
+            retryable: true,
+        };
+    }
+    if (!check.ok) {
+        return {
+            ok: false,
+            reason: check.reason ?? 'independent blocker check rejected the proposal',
+            nextAction: 'Continue authorized work or diagnosis instead of waiting for the owner.',
         };
     }
     return {
@@ -343,6 +348,110 @@ function withDefined(record, patch) {
     }
     return next;
 }
+/** Normalize a workspace resource name for uncertainty identity checks. */
+export function normalizeEffectResource(value) {
+    return value.trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/^\/+/u, '').toLowerCase();
+}
+function normalizeUncertainEffect(value) {
+    if (typeof value === 'string' && value.trim().length > 0)
+        return { tool: value.trim() };
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+        return undefined;
+    const entry = value;
+    if (typeof entry.tool !== 'string' || entry.tool.trim().length === 0)
+        return undefined;
+    return {
+        tool: entry.tool.trim(),
+        ...(typeof entry.resource === 'string' && entry.resource.trim().length > 0
+            ? { resource: normalizeEffectResource(entry.resource) }
+            : {}),
+        ...(typeof entry.fingerprint === 'string' && entry.fingerprint.trim().length > 0
+            ? { fingerprint: entry.fingerprint.trim() }
+            : {}),
+    };
+}
+function effectKey(effect) {
+    return `${effect.tool}\u0000${effect.resource ?? ''}\u0000${effect.fingerprint ?? ''}`;
+}
+function mergeUncertainEffects(existing, incoming) {
+    const result = [];
+    const seen = new Set();
+    for (const raw of [...(existing ?? []), ...(incoming ?? [])]) {
+        const effect = normalizeUncertainEffect(raw);
+        if (effect === undefined)
+            continue;
+        const key = effectKey(effect);
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        result.push(effect);
+    }
+    return result.length === 0 ? undefined : result;
+}
+function clearUncertainResources(record, resources) {
+    if (resources === undefined || resources.length === 0)
+        return record;
+    const normalized = new Set(resources.map(normalizeEffectResource).filter((value) => value !== ''));
+    if (normalized.size === 0)
+        return record;
+    const existing = record.uncertainEffects;
+    if (existing === undefined || existing.length === 0)
+        return record;
+    const remaining = [];
+    for (const raw of existing) {
+        const effect = normalizeUncertainEffect(raw);
+        if (effect === undefined)
+            continue;
+        if (effect.resource !== undefined && normalized.has(effect.resource))
+            continue;
+        remaining.push(effect);
+    }
+    if (remaining.length === existing.length)
+        return record;
+    return withDefined(record, {
+        uncertainEffects: remaining.length === 0 ? undefined : remaining,
+    });
+}
+function effectMatchesVerifiedResource(effect, resource) {
+    if (resource === undefined || resource.trim() === '')
+        return false;
+    return effect.resource !== undefined && effect.resource === normalizeEffectResource(resource);
+}
+function applyPendingTechnicalWait(record, now) {
+    const wait = record.technicalWaitUntil;
+    if (wait === undefined)
+        return record;
+    if (wait <= now)
+        return withDefined(record, { technicalWaitUntil: undefined });
+    if (record.state === 'PAUSED' ||
+        record.state === 'COMPLETED' ||
+        record.state === 'WAITING_USER' ||
+        record.attempt !== undefined) {
+        return record;
+    }
+    const waitAction = `Wait for the external technical condition until ${new Date(wait).toISOString()}, then continue automatically.`;
+    if (record.state === 'RETRY_WAIT') {
+        return withDefined(record, {
+            nextDueAt: Math.max(record.nextDueAt ?? now, wait),
+            nextAction: waitAction,
+            lastDecision: {
+                at: now,
+                code: 'technical-wait',
+                reason: 'technical wait preserved across round completion',
+            },
+        });
+    }
+    return withDefined(record, {
+        state: 'RETRY_WAIT',
+        nextDueAt: wait,
+        nextAction: waitAction,
+        lastDecision: {
+            at: now,
+            code: 'technical-wait',
+            reason: 'technical wait preserved across round completion',
+        },
+    });
+}
 function revisionReset(previous, goal, now, options, operation, eventKind) {
     // An objective edit invalidates obsolete attempts, blockers, and verification.
     // Explicit pauses survive edits; everything else is re-evaluated.
@@ -406,11 +515,9 @@ function applyFailureOutcome(record, goal, outcome, detail, now, options, effect
     const retryCount = record.retryCount + 1;
     const delay = retryDelayMs(retryCount - 1, options.retryDelaysMs, options.random);
     const knownDue = options.retryAfterAt;
-    const dueAt = knownDue !== undefined && knownDue > now ? knownDue : now + delay;
+    const dueAt = knownDue !== undefined ? Math.max(now, knownDue) : now + delay;
     const nextAction = failureNextAction(goal, outcome, detail, repeated && repeatedFailureCount >= 2);
-    const uncertainEffects = effects === undefined || effects.length === 0
-        ? record.uncertainEffects
-        : [...new Set([...(record.uncertainEffects ?? []), ...effects])];
+    const uncertainEffects = mergeUncertainEffects(record.uncertainEffects, effects);
     return withDefined(record, {
         state: 'RETRY_WAIT',
         nextDueAt: dueAt,
@@ -427,10 +534,39 @@ function applyFailureOutcome(record, goal, outcome, detail, now, options, effect
         },
     });
 }
-function applyCompletedOutcome(record, goal, now, evidence) {
+function applyCompletedOutcome(record, goal, now, evidence, failedApproach, failureDetail) {
     let progress = record.progress;
     for (const item of evidence ?? [])
         progress = boundedPush(progress, item);
+    if (failedApproach !== undefined && failedApproach.trim() !== '') {
+        const approach = failedApproach.trim();
+        const detail = failureDetail?.trim() || 'tool reported an error';
+        const signature = `${approach.toLowerCase()} \u2192 ${detail.toLowerCase()}`;
+        const repeated = record.lastFailureSignature === signature;
+        const repeatedFailureCount = repeated ? record.repeatedFailureCount + 1 : 1;
+        const nextAction = repeatedFailureCount >= 2
+            ? `Diagnose the repeated tool failure (${approach}; ${detail}): inspect the actual error, change the approach or decompose the objective, and do not repeat the same unsuccessful action.`
+            : `The round completed but this action failed (${approach}; ${detail}). Inspect the error and adjust the approach before continuing toward revision ${goal.revision}.`;
+        return withDefined(record, {
+            state: 'READY',
+            nextDueAt: now,
+            retryCount: 0,
+            lastFailureSignature: signature,
+            repeatedFailureCount,
+            progress,
+            nextAction: record.verification !== undefined
+                ? 'Verify the completion proposal against the accepted criteria for the current revision.'
+                : nextAction,
+            lastDecision: {
+                at: now,
+                code: repeatedFailureCount >= 2 ? 'ineffective-approach' : 'round-completed-with-tool-failure',
+                reason: repeatedFailureCount >= 2
+                    ? 'repeated identical tool failure without confirmed progress; strategy change required'
+                    : 'round completed with a failed tool action; diagnostic follow-up required',
+                detail,
+            },
+        });
+    }
     return withDefined(record, {
         state: 'READY',
         nextDueAt: now,
@@ -825,7 +961,8 @@ function claimAttempt(record, goal, now, options) {
         return { record, start: false };
     if (goal.phase !== 'active')
         return { record, start: false };
-    if (record.explicitRoundLimit !== undefined && goal.roundsStarted >= record.explicitRoundLimit) {
+    const activeExplicitLimit = options.explicitRoundLimit ?? record.explicitRoundLimit;
+    if (activeExplicitLimit !== undefined && goal.roundsStarted >= activeExplicitLimit) {
         return { record, start: false, reason: 'explicit owner round limit reached' };
     }
     if (goal.roundsStarted >= goal.maxGoalRounds)
@@ -940,6 +1077,11 @@ export function decide(input) {
             reason: 'stale notification ignored',
         };
     }
+    if (options.explicitRoundLimit !== undefined &&
+        record.explicitRoundLimit !== options.explicitRoundLimit) {
+        record = withDefined(record, { explicitRoundLimit: options.explicitRoundLimit });
+        changed = true;
+    }
     if (goalAction !== undefined) {
         return {
             record,
@@ -948,6 +1090,39 @@ export function decide(input) {
             goalAction,
             reason: 'project the reconciled goal transition before admitting work',
         };
+    }
+    if (event.kind === 'effect-verified') {
+        const existing = record.uncertainEffects;
+        if (existing !== undefined && existing.length > 0) {
+            const remaining = [];
+            for (const raw of existing) {
+                const effect = normalizeUncertainEffect(raw);
+                if (effect === undefined)
+                    continue;
+                if (effectMatchesVerifiedResource(effect, event.resource))
+                    continue;
+                remaining.push(effect);
+            }
+            if (remaining.length !== existing.length) {
+                record = withDefined(record, {
+                    uncertainEffects: remaining.length === 0 ? undefined : remaining,
+                    lastDecision: {
+                        at: now,
+                        code: 'effect-verified',
+                        reason: `verified result cleared uncertainty for ${event.resource ?? 'resource'}`,
+                    },
+                });
+                changed = true;
+            }
+        }
+        if (record.attempt !== undefined) {
+            return {
+                record,
+                changed,
+                startAttempt: false,
+                reason: 'effect verification recorded while attempt is live',
+            };
+        }
     }
     if (record.state === 'WAITING_USER' && record.blocker === undefined) {
         record = withDefined(record, {
@@ -1456,6 +1631,12 @@ export function decide(input) {
                     reason: `attempt ${attempt.id} settled with ${event.outcome}`,
                 },
             });
+            if (event.effects !== undefined && event.effects.length > 0) {
+                const merged = mergeUncertainEffects(record.uncertainEffects, event.effects);
+                if (merged !== undefined)
+                    record = withDefined(record, { uncertainEffects: merged });
+            }
+            record = clearUncertainResources(record, event.verifiedResources);
             if (event.outcome === 'aborted-user') {
                 record = withDefined(record, {
                     state: 'PAUSED',
@@ -1496,7 +1677,7 @@ export function decide(input) {
                 };
             }
             if (event.outcome === 'completed') {
-                record = applyCompletedOutcome(record, goal, now, event.evidence);
+                record = applyCompletedOutcome(record, goal, now, event.evidence, event.failedApproach, event.failureDetail);
             }
             else if (event.outcome === 'queue-rejected' || event.outcome === 'prompt-rejected') {
                 // The attempt did not enter a step; release the claim and schedule corrective work.
@@ -1512,6 +1693,7 @@ export function decide(input) {
                     ...(event.retryAfterAt === undefined ? {} : { retryAfterAt: event.retryAfterAt }),
                 }, event.effects);
             }
+            record = applyPendingTechnicalWait(record, now);
             changed = true;
             // Fall through to verification/readiness.
         }
@@ -1592,6 +1774,12 @@ export function decide(input) {
                         reason: `attempt ${attempt.id} settled from session history`,
                     },
                 });
+                if (admission.effects !== undefined && admission.effects.length > 0) {
+                    const merged = mergeUncertainEffects(record.uncertainEffects, admission.effects);
+                    if (merged !== undefined)
+                        record = withDefined(record, { uncertainEffects: merged });
+                }
+                record = clearUncertainResources(record, admission.verifiedResources);
                 if (outcome === 'aborted-user') {
                     record = withDefined(record, {
                         state: 'PAUSED',
@@ -1614,23 +1802,26 @@ export function decide(input) {
                     };
                 }
                 if (outcome === 'completed') {
-                    record = applyCompletedOutcome(record, goal, now, admission.evidence);
+                    record = applyCompletedOutcome(record, goal, now, admission.evidence, admission.failedApproach, admission.failureDetail);
                 }
                 else {
+                    const settledBase = admission.settledAt ?? now;
                     const retryAfterAt = admission.retryAfterMs !== undefined && admission.retryAfterMs > 0
-                        ? now + admission.retryAfterMs
+                        ? settledBase + admission.retryAfterMs
                         : undefined;
                     record = applyFailureOutcome(record, goal, outcome, detail, now, {
                         ...options,
                         ...(retryAfterAt === undefined ? {} : { retryAfterAt }),
                     }, admission.effects);
                 }
+                record = applyPendingTechnicalWait(record, now);
                 changed = true;
             }
             else if (attempt.status === 'admitted' && options.inboxHasMessage === false) {
                 // Admitted work without an observed closer: reconcile as interrupted and never resubmit it.
                 record = settleAttempt(record);
                 record = applyFailureOutcome(record, goal, 'unknown', 'admitted attempt has no recorded completion', now, options, options.admission?.effects);
+                record = applyPendingTechnicalWait(record, now);
                 changed = true;
             }
             else if (attempt.status === 'queued' &&
@@ -1658,6 +1849,21 @@ export function decide(input) {
             event.kind === 'owner-input' ||
             event.kind === 'owner-message' ||
             event.kind === 'checkpoint') {
+            const providedWait = event.technicalWaitUntil ?? options.technicalWaitUntil;
+            if (providedWait !== undefined && providedWait > now) {
+                const waitUntil = Math.max(record.technicalWaitUntil ?? 0, providedWait);
+                if (waitUntil !== record.technicalWaitUntil) {
+                    record = withDefined(record, {
+                        technicalWaitUntil: waitUntil,
+                        lastDecision: {
+                            at: now,
+                            code: 'technical-wait',
+                            reason: 'technical wait condition retained while attempt is live',
+                        },
+                    });
+                    changed = true;
+                }
+            }
             // Notifications do not start a second wake while an attempt is live.
             if (attempt.status === 'admitted' && options.inboxHasMessage !== true) {
                 return {
@@ -1793,11 +1999,14 @@ export function decide(input) {
         const detail = event.detail ??
             (event.kind === 'guard-reset' ? 'loop guard interrupted the round' : 'worker event');
         if (record.attempt === undefined) {
-            const due = event.technicalWaitUntil ?? options.technicalWaitUntil;
-            if (due !== undefined && due > now) {
+            const providedWait = Math.max(event.technicalWaitUntil ?? 0, options.technicalWaitUntil ?? 0);
+            const existingWait = Math.max(record.technicalWaitUntil ?? 0, record.state === 'RETRY_WAIT' ? (record.nextDueAt ?? 0) : 0);
+            const due = Math.max(providedWait, existingWait);
+            if (due > now) {
                 record = withDefined(record, {
                     state: 'RETRY_WAIT',
                     nextDueAt: due,
+                    technicalWaitUntil: due,
                     nextAction: `Wait for the technical condition to clear, then continue with a changed approach: ${detail}`,
                     lastDecision: { at: now, code: 'technical-wait', reason: detail },
                 });
@@ -1809,6 +2018,9 @@ export function decide(input) {
                     scheduleAt: due,
                     reason: 'technical wait scheduled without a model call',
                 };
+            }
+            if (record.technicalWaitUntil !== undefined) {
+                record = withDefined(record, { technicalWaitUntil: undefined });
             }
             if (event.kind === 'guard-reset') {
                 record = applyFailureOutcome(record, goal, 'guard-reset', detail, now, {
@@ -1828,6 +2040,7 @@ export function decide(input) {
             record = withDefined(record, {
                 state: 'READY',
                 nextDueAt: now,
+                technicalWaitUntil: undefined,
                 nextAction: `Evaluate worker evidence and take the next concrete step toward revision ${goal.revision}: ${detail}`,
                 lastDecision: {
                     at: now,
@@ -1846,22 +2059,19 @@ export function decide(input) {
         record = withDefined(record, {
             state: 'READY',
             nextDueAt: now,
+            technicalWaitUntil: undefined,
             lastDecision: { at: now, code: 'retry-due', reason: 'scheduled retry became due' },
         });
         changed = true;
     }
     // 7. Explicit owner technical wait request on a READY goal.
-    const technicalWait = options.technicalWaitUntil ??
-        (event.kind === 'owner-input' ||
-            event.kind === 'owner-message' ||
-            event.kind === 'reconcile' ||
-            event.kind === 'startup'
-            ? undefined
-            : undefined);
-    if (technicalWait !== undefined && technicalWait > now) {
+    const eventTechnicalWait = 'technicalWaitUntil' in event ? event.technicalWaitUntil : undefined;
+    const technicalWait = Math.max(options.technicalWaitUntil ?? 0, eventTechnicalWait ?? 0, record.technicalWaitUntil ?? 0);
+    if (technicalWait > now) {
         record = withDefined(record, {
             state: 'RETRY_WAIT',
             nextDueAt: technicalWait,
+            technicalWaitUntil: technicalWait,
             nextAction: `Wait for the external technical condition until ${new Date(technicalWait).toISOString()}, then continue automatically.`,
             lastDecision: {
                 at: now,
@@ -1878,54 +2088,109 @@ export function decide(input) {
             reason: 'technical wait scheduled',
         };
     }
+    if (record.technicalWaitUntil !== undefined) {
+        record = withDefined(record, { technicalWaitUntil: undefined });
+        changed = true;
+    }
     // 8. Round ceiling and admission.
+    if (options.historyUnavailable === true &&
+        (options.explicitRoundLimit ?? record.explicitRoundLimit) === undefined &&
+        record.attempt === undefined &&
+        record.state !== 'WAITING_USER' &&
+        record.state !== 'PAUSED' &&
+        record.state !== 'COMPLETED') {
+        const due = now + (options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS);
+        record = withDefined(record, {
+            state: 'RETRY_WAIT',
+            nextDueAt: due,
+            nextAction: 'Session history is temporarily unavailable; deferring the technical round ceiling extension and new admissions until owner round limits can be verified from the journal.',
+            lastDecision: {
+                at: now,
+                code: 'history-unavailable',
+                reason: 'owner round authority could not be confirmed from session history',
+            },
+        });
+        return {
+            record,
+            changed: true,
+            startAttempt: false,
+            scheduleAt: due,
+            reason: 'session history unavailable; ceiling extension and admission deferred',
+        };
+    }
+    const explicitLimit = options.explicitRoundLimit ?? record.explicitRoundLimit;
+    if (explicitLimit !== undefined && goal.roundsStarted >= explicitLimit) {
+        const blocker = {
+            category: 'authority',
+            action: `Increase the goal round limit above ${explicitLimit} or narrow the objective`,
+            ownerOnlyReason: 'The explicit owner round limit is binding and is never extended automatically',
+            alternativesChecked: ['authorized work within the current round limit'],
+            dependentWork: ['All remaining goal work beyond the explicit owner round limit'],
+            evidence: [`roundsStarted=${goal.roundsStarted}; explicit owner limit=${explicitLimit}`],
+            validatedAt: now,
+            revision: goal.revision,
+        };
+        record = withDefined(record, {
+            state: 'WAITING_USER',
+            blocker,
+            attempt: undefined,
+            nextDueAt: undefined,
+            technicalWaitUntil: undefined,
+            nextAction: undefined,
+            lastDecision: {
+                at: now,
+                code: 'owner-limit-reached',
+                reason: 'explicit owner round limit reached',
+            },
+        });
+        return {
+            record,
+            changed: true,
+            startAttempt: false,
+            ...(goal.phase === 'active'
+                ? {
+                    goalAction: {
+                        kind: 'block',
+                        code: 'owner-action-required',
+                        message: blockerMessage(blocker),
+                    },
+                }
+                : {}),
+            reason: 'explicit owner round limit is binding',
+        };
+    }
     if (goal.roundsStarted >= goal.maxGoalRounds) {
-        const explicitLimit = options.explicitRoundLimit ?? record.explicitRoundLimit;
-        if (explicitLimit !== undefined && goal.roundsStarted >= explicitLimit) {
-            const blocker = {
-                category: 'authority',
-                action: `Increase the goal round limit above ${explicitLimit} or narrow the objective`,
-                ownerOnlyReason: 'The explicit owner round limit is binding and is never extended automatically',
-                alternativesChecked: ['authorized work within the current round limit'],
-                dependentWork: ['All remaining goal work beyond the explicit owner round limit'],
-                evidence: [`roundsStarted=${goal.roundsStarted}; explicit owner limit=${explicitLimit}`],
-                validatedAt: now,
-                revision: goal.revision,
-            };
+        if (options.historyUnavailable === true && record.explicitRoundLimit === undefined) {
+            const due = now + (options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS);
             record = withDefined(record, {
-                state: 'WAITING_USER',
-                blocker,
-                attempt: undefined,
-                nextDueAt: undefined,
-                nextAction: undefined,
+                state: 'RETRY_WAIT',
+                nextDueAt: due,
+                nextAction: 'Session history is temporarily unavailable; deferring the technical round ceiling extension until owner round limits can be verified from the journal.',
                 lastDecision: {
                     at: now,
-                    code: 'owner-limit-reached',
-                    reason: 'explicit owner round limit reached',
+                    code: 'history-unavailable',
+                    reason: 'owner round authority could not be confirmed from session history',
                 },
             });
             return {
                 record,
                 changed: true,
                 startAttempt: false,
-                ...(goal.phase === 'active'
-                    ? {
-                        goalAction: {
-                            kind: 'block',
-                            code: 'owner-action-required',
-                            message: blockerMessage(blocker),
-                        },
-                    }
-                    : {}),
-                reason: 'explicit owner round limit is binding',
+                scheduleAt: due,
+                reason: 'session history unavailable; ceiling extension deferred',
             };
         }
         if (record.attempt === undefined) {
             const nextCap = goal.maxGoalRounds + (options.roundCeilingIncrement ?? DEFAULT_ROUND_CEILING_INCREMENT);
+            const nextAction = record.nextAction !== undefined &&
+                record.nextAction.trim() !== '' &&
+                !record.nextAction.startsWith('Raise the technical round ceiling')
+                ? record.nextAction
+                : `Raise the technical round ceiling from ${goal.maxGoalRounds} to ${nextCap} and continue the accepted objective without changing it.`;
             record = withDefined(record, {
                 state: 'READY',
                 nextDueAt: now,
-                nextAction: `Raise the technical round ceiling from ${goal.maxGoalRounds} to ${nextCap} and continue the accepted objective without changing it.`,
+                nextAction,
                 lastDecision: {
                     at: now,
                     code: 'round-ceiling',
@@ -1983,7 +2248,7 @@ export function decide(input) {
     };
 }
 /** Build the wake context for one admitted goal round. */
-export function buildRoundContext(record, goal, previous) {
+export function buildRoundContext(record, goal, _previous) {
     const attempt = record.attempt;
     const lines = [
         'Goal Controller round',
@@ -1997,7 +2262,7 @@ export function buildRoundContext(record, goal, previous) {
     if (record.corrections.length > 0)
         lines.push(`Corrections and unmet criteria: ${record.corrections.join(' | ')}`);
     if (record.lastFailureSignature !== undefined) {
-        lines.push(`Last unsuccessful approach: ${record.lastFailureSignature}${previous?.lastFailureSignature === record.lastFailureSignature ? ' (repeated)' : ''}`);
+        lines.push(`Last unsuccessful approach: ${record.lastFailureSignature}${record.repeatedFailureCount > 1 ? ' (repeated)' : ''}`);
     }
     if (record.outstandingDependency !== undefined) {
         lines.push(`Outstanding owner dependency (do not perform protected action): ${record.outstandingDependency.category}: ${record.outstandingDependency.action}`);
@@ -2065,6 +2330,11 @@ export function validatePersistedRecord(value) {
         if (typeof record.explicitRoundLimit !== 'number' ||
             !Number.isSafeInteger(record.explicitRoundLimit) ||
             record.explicitRoundLimit < 1)
+            return false;
+    }
+    if (record.technicalWaitUntil !== undefined) {
+        if (typeof record.technicalWaitUntil !== 'number' ||
+            !Number.isFinite(record.technicalWaitUntil))
             return false;
     }
     if (record.blocker !== undefined) {
