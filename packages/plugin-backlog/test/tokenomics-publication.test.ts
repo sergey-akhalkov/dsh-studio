@@ -588,19 +588,21 @@ describe('public draft, recurrence comment, and commercial disclosure boundary',
       })
       expect(result.ok, label).toBe(false)
     }
-    for (const body of [
-      'Input fee: 2.50 dollars per 1M tokens.',
-      'Input fee: 2.50 per 1M tokens.',
-      'Input fee: 2.50 euros per million tokens.',
-      'Input fee: 2.50 pounds per 1K tokens.',
-      'Input fee: 2.50 USD per 1M tokens.',
-    ]) {
-      const result = checkTokenomicsDisclosure({
-        title: '[Tokenomics][Optimize] Workflows - avoid repeated reads',
-        body,
-        mode: 'estimated',
-      })
-      expect(result.ok, body).toBe(false)
+    for (const mode of ['estimated', 'billed'] as const) {
+      for (const body of [
+        'Input fee: 2.50 dollars per 1M tokens.',
+        'Input fee: 2.50 per 1M tokens.',
+        'Input fee: 2.50 euros per million tokens.',
+        'Input fee: 2.50 pounds per 1K tokens.',
+        'Input fee: 2.50 USD per 1M tokens.',
+      ]) {
+        const result = checkTokenomicsDisclosure({
+          title: '[Tokenomics][Optimize] Workflows - avoid repeated reads',
+          body,
+          mode,
+        })
+        expect(result.ok, `${mode}: ${body}`).toBe(false)
+      }
     }
     expect(
       checkTokenomicsDisclosure({
@@ -1355,6 +1357,274 @@ describe('publisher wiring security regressions', () => {
       state: 'withheld',
       outcome: 'withheld',
     })
+  })
+
+  it('allows safe create, comment, and reopen drafts when a quota tariff unit is an ordinary template word', async () => {
+    const draftInput = {
+      type: 'optimization' as const,
+      mode: 'resource' as const,
+      unit: 'tokens/day',
+      component: 'Workflows',
+      mechanism: 'avoid repeated context transmission',
+      impact: {
+        supportedSaving: '1200 tokens/day',
+        affectedResults: 5,
+        rank: 1,
+        totalRanked: 3,
+        evidenceQuality: 'measured',
+        causeConfidence: 'controlled',
+      },
+      selection: {
+        rationale: 'Highest conservative resource saving inside the comparable population.',
+        candidates: [
+          { label: 'Candidate A', summary: 'repeated context', impact: '1200 tokens/day' },
+        ],
+      },
+      evidence: {
+        window: {
+          from: '2026-12-07T04:00:00Z',
+          to: '2026-12-14T04:00:00Z',
+          label: 'recent' as const,
+        },
+        occurrences: 5,
+        independentSamples: 3,
+        coverage: '100% of applicable component usage',
+        baseline: 'controlled removal',
+        baselineProvenance: 'controlled',
+        calculationMethod: 'observed resource minus controlled baseline per current execution',
+        publicSafeValues: '1200 tokens/day',
+      },
+      cause: 'Repeated unchanged context was transmitted in observed executions.',
+      direction: 'Reuse the verified unchanged context for the next comparable execution.',
+      acceptance: ['resource usage per verified result falls over 7 comparable days'],
+      guardrails: ['verified completion preserved', 'active time p50 and p90 do not worsen'],
+      related: { issues: [9], activeChanges: ['related-change'] },
+    }
+    const quotaTariff = async (root: string): Promise<void> => {
+      await mkdir(join(root, '.dsh'), { recursive: true })
+      await writeFile(
+        join(root, '.dsh', 'tokenomics.json'),
+        JSON.stringify({
+          tariffs: [
+            {
+              provider: 'synthetic-provider',
+              model: 'synthetic-model',
+              billingMode: 'quota',
+              quotaUnit: 'requests',
+              effectiveFrom: '2026-01-01T00:00:00Z',
+            },
+          ],
+        }),
+      )
+    }
+    for (const type of ['optimization', 'measurement-gap'] as const) {
+      const draft = buildPublicDraft(
+        type === 'optimization'
+          ? { ...draftInput, type }
+          : {
+              ...draftInput,
+              type,
+              unit: 'tokens',
+              mechanism: 'attribute unlinked child work',
+              missingMeasurement: 'originating task ownership for unlinked child sessions',
+              impact: {
+                observedExposure: '5000 tokens',
+                affectedResults: 4,
+                evidenceQuality: 'observed',
+                causeConfidence: 'unknown',
+              },
+              evidence: { ...draftInput.evidence, observedExposure: '5000 tokens' },
+            },
+      )
+      const recurrence = buildRecurrenceComment({
+        type,
+        metrics: [
+          {
+            label: 'Spend',
+            previous: '4000 tokens',
+            current: '5000 tokens',
+            delta: '+1000 tokens',
+          },
+        ],
+        affectedResults: { previous: 3, current: 4, delta: 1 },
+        coverageDelta: 'coverage fell from 90% to 85%',
+      })
+      for (const [intent, body] of [
+        ['create', draft.body],
+        ['comment', recurrence],
+        ['reopen', recurrence],
+      ] as const) {
+        const root = await tempRoot()
+        await quotaTariff(root)
+        const frozen = await freezePending(
+          root,
+          frozenTokenomicsIntent({
+            type,
+            title: draft.title,
+            mode: 'resource',
+            body,
+            intent,
+            runId: 'run-1',
+          }),
+        )
+        expect(
+          await tokenomicsPublishGuard({
+            root,
+            config: TOKENOMICS_CONFIG,
+            jobId: 'tokenomics',
+            title: frozen.title,
+            body: frozen.body,
+            labels: ['tokenomics'],
+            occurrence: frozen.occurrence,
+            runId: frozen.runId,
+            callerSessionId: 'session-1',
+            now: T + 60_000,
+          }),
+          `${type} ${intent}`,
+        ).toBeUndefined()
+        expect((await readTokenomicsWindowRecords(root))[0]?.state).toBe('pending')
+      }
+    }
+    // The same tariff unit remains private when it appears in user-authored content.
+    const root = await tempRoot()
+    await quotaTariff(root)
+    const leaking = buildPublicDraft({
+      ...draftInput,
+      selection: {
+        ...draftInput.selection,
+        rationale: 'Synthetic rationale mentioning pull requests in prose.',
+      },
+    })
+    const leaked = await freezePending(
+      root,
+      frozenTokenomicsIntent({ title: leaking.title, body: leaking.body, runId: 'run-1' }),
+    )
+    expect(
+      await tokenomicsPublishGuard({
+        root,
+        config: TOKENOMICS_CONFIG,
+        jobId: 'tokenomics',
+        title: leaked.title,
+        body: leaked.body,
+        labels: ['tokenomics'],
+        occurrence: leaked.occurrence,
+        runId: leaked.runId,
+        callerSessionId: 'session-1',
+        now: T + 60_000,
+      }),
+    ).toMatch(/private-value|disclosure check rejected|withheld/u)
+    expect((await readTokenomicsWindowRecords(root))[0]).toMatchObject({
+      state: 'withheld',
+      outcome: 'withheld',
+    })
+  })
+
+  it('allows safe recurrence comments and percentile metrics in monetary modes while refusing unqualified rates', async () => {
+    for (const mode of ['estimated', 'billed'] as const) {
+      for (const type of ['optimization', 'measurement-gap'] as const) {
+        const title =
+          type === 'optimization'
+            ? '[Tokenomics][Optimize] Workflows - avoid repeated context transmission'
+            : '[Tokenomics][Measure] Observability - attribute unlinked child usage'
+        const recurrence = buildRecurrenceComment({
+          type,
+          metrics: [
+            {
+              label: 'Spend',
+              previous: '4000 tokens',
+              current: '5000 tokens',
+              delta: '+1000 tokens',
+            },
+          ],
+          affectedResults: { previous: 3, current: 4, delta: 1 },
+          coverageDelta: 'coverage fell from 90% to 85%',
+        })
+        const root = await tempRoot()
+        const intent = await freezePending(
+          root,
+          frozenTokenomicsIntent({
+            type,
+            title,
+            mode,
+            body: recurrence,
+            intent: 'comment',
+            runId: 'run-1',
+          }),
+        )
+        expect(
+          await tokenomicsPublishGuard({
+            root,
+            config: TOKENOMICS_CONFIG,
+            jobId: 'tokenomics',
+            title: intent.title,
+            body: intent.body,
+            labels: ['tokenomics'],
+            occurrence: intent.occurrence,
+            runId: intent.runId,
+            callerSessionId: 'session-1',
+            now: T + 60_000,
+          }),
+          `${mode} ${type} recurrence`,
+        ).toBeUndefined()
+        expect((await readTokenomicsWindowRecords(root))[0]?.state).toBe('pending')
+      }
+      const percentileBody = frozenTokenomicsIntent({ mode }).body.replace(
+        '- guardrails preserved',
+        '- active time p50 and p90 do not worsen',
+      )
+      const percentileRoot = await tempRoot()
+      const percentileIntent = await freezePending(
+        percentileRoot,
+        frozenTokenomicsIntent({ mode, body: percentileBody, runId: 'run-1' }),
+      )
+      expect(
+        await tokenomicsPublishGuard({
+          root: percentileRoot,
+          config: TOKENOMICS_CONFIG,
+          jobId: 'tokenomics',
+          title: percentileIntent.title,
+          body: percentileIntent.body,
+          labels: ['tokenomics'],
+          occurrence: percentileIntent.occurrence,
+          runId: percentileIntent.runId,
+          callerSessionId: 'session-1',
+          now: T + 60_000,
+        }),
+        `${mode} percentile`,
+      ).toBeUndefined()
+      expect((await readTokenomicsWindowRecords(percentileRoot))[0]?.state).toBe('pending')
+      const rateRoot = await tempRoot()
+      const rateIntent = await freezePending(
+        rateRoot,
+        frozenTokenomicsIntent({
+          mode,
+          body: frozenTokenomicsIntent({ mode }).body.replace(
+            'Synthetic rationale.',
+            'Input fee: 2.50 dollars per 1M tokens.',
+          ),
+          runId: 'run-1',
+        }),
+      )
+      expect(
+        await tokenomicsPublishGuard({
+          root: rateRoot,
+          config: TOKENOMICS_CONFIG,
+          jobId: 'tokenomics',
+          title: rateIntent.title,
+          body: rateIntent.body,
+          labels: ['tokenomics'],
+          occurrence: rateIntent.occurrence,
+          runId: rateIntent.runId,
+          callerSessionId: 'session-1',
+          now: T + 60_000,
+        }),
+        `${mode} rate`,
+      ).toMatch(/disclosure check rejected|withheld/u)
+      expect((await readTokenomicsWindowRecords(rateRoot))[0]).toMatchObject({
+        state: 'withheld',
+        outcome: 'withheld',
+      })
+    }
   })
 
   it('allows the new owner session to replay the original frozen logical runId after an accepted create with a lost response', async () => {

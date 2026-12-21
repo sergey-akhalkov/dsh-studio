@@ -782,13 +782,17 @@ const RATE_CONTEXT = /\b(?:per\s+million|per\s+1[,\s]?000[,\s]?000|\/\s*(?:M|1e6
 const CURRENCY_NAME = /\b(?:dollars?|euros?|pounds?|sterling|rubles?|roubles?|yuan|renminbi|rupees?|yen|francs?|pesos?|reais|lira|dirhams?|riyals?|shekels?|zlotys?|koruna|forint|baht|ringgit|rupiah|hryvnias?|tenge|bitcoins?|cents?|bucks?|quid)\b/iu;
 const PER_UNIT_RATE = /\b(?:per|each|every)\s+(?:(?:million|thousand|billion|hundred|[KMB])\b|\d[\d,._]*\s*(?:million|thousand|billion|[KMB])?\b)[^.\n]{0,24}\btokens?\b|\b(?:per|each|every)\s+(?:[A-Za-z-]+\s+){0,2}tokens?\b|\/\s*(?:\d[\d,._]*\s*)?(?:[KMB]|million|thousand|1e[369])?\s*(?:[A-Za-z-]+\s+){0,2}tokens?\b/iu;
 const RELATIVE_IMPROVEMENT = /\b\d[\d,._]*\s*(?:%|percent\b)/giu;
+const PERCENTILE_METRIC = /\bp(?:[1-9]\d?)\b/giu;
 const NATIVE_RESOURCE_UNITS = 'tokens?|requests?|calls?|minutes?|hours?|days?|count|results?|bytes?|megabytes?|gigabytes?|lines?|characters?|steps?|images?|quota-units?';
 const RESOURCE_DESCRIPTOR = '(?:uncached|cached|input|output|cache|read|write|total|native|measured|observed|repeated|verified|context|prompt|completion|reasoning|active|daily|estimated|reported|baseline|current|average|median)';
 const NATIVE_RESOURCE_QUANTITY = new RegExp(`\\b\\d[\\d,._]*\\s*(?:(?:thousand|million|billion|[KMB])\\b\\s*)?(?:${RESOURCE_DESCRIPTOR}\\s+){0,3}(?:${NATIVE_RESOURCE_UNITS})\\b`, 'giu');
 const RESOURCE_QUANTITY = new RegExp(NATIVE_RESOURCE_QUANTITY.source, 'iu');
 /** An absolute number not fully qualified as a relative or natural quantity. */
 function hasUnqualifiedAbsoluteNumber(value) {
-    return /\d/u.test(value.replace(RELATIVE_IMPROVEMENT, '').replace(NATIVE_RESOURCE_QUANTITY, ''));
+    return /\d/u.test(value
+        .replace(RELATIVE_IMPROVEMENT, '')
+        .replace(PERCENTILE_METRIC, ' ')
+        .replace(NATIVE_RESOURCE_QUANTITY, ''));
 }
 /**
  * Whether non-resource content contains a numeric amount or rate that is not
@@ -802,10 +806,13 @@ function hasUnqualifiedNonResourceNumber(text) {
         .replace(/^[ \t]*#{1,6}[ \t]+\d+(?:\.\d+)*\.?[ \t]*/gmu, ' ')
         .replace(/^[ \t]*\d+[.)][ \t]+/gmu, ' ')
         .replace(/#\d+\b/gu, ' ')
-        .replace(/^[ \t]*\|[ \t]*(?:Affected results|Rank)[ \t]*\|[ \t]*\d+(?:[ \t]+of[ \t]+\d+)?[ \t]*\|[ \t]*$/gmu, ' ')
+        .replace(/^[ \t]*\|[ \t]*(?:Affected results|Occurrences|Independent samples|Rank)[ \t]*\|[ \t]*(?:\d+(?:[ \t]+of[ \t]+\d+)?|unknown)[ \t]*\|[ \t]*$/gmu, ' ')
+        .replace(/^[ \t]*\|[ \t]*(?:Affected results|Occurrences|Independent samples)[ \t]*\|[ \t]*(?:\d+(?:[ \t]+of[ \t]+\d+)?|unknown)[ \t]*\|[ \t]*(?:\d+(?:[ \t]+of[ \t]+\d+)?|unknown)[ \t]*\|[ \t]*(?:[+-]?\d+(?:[ \t]+of[ \t]+\d+)?|unknown)[ \t]*\|[ \t]*$/gmu, ' ')
         .replace(/^[ \t]*-[ \t]*(?:Occurrences|Independent samples):[ \t]*\d+[ \t]*$/gmu, ' ')
+        .replace(/^[ \t]*-[ \t]*Affected results:[ \t]*Previous:[ \t]*(?:\d+|unknown)[ \t]*,[ \t]*current:[ \t]*(?:\d+|unknown)[ \t]*,[ \t]*delta:[ \t]*(?:[+-]?\d+|unknown)[ \t]*$/gmu, ' ')
         .replace(/\bv\d+(?:\.\d+)+\b/giu, ' ')
         .replace(RELATIVE_IMPROVEMENT, ' ')
+        .replace(PERCENTILE_METRIC, ' ')
         .replace(NATIVE_RESOURCE_QUANTITY, ' ');
     return /\d/u.test(cleaned);
 }
@@ -844,28 +851,43 @@ function tableHasAbsoluteMonetaryAmount(text) {
     }
     return false;
 }
+function inferFindingType(input) {
+    return (input.type ??
+        (input.title?.includes('[Tokenomics][Measure]') === true ? 'measurement-gap' : 'optimization'));
+}
+function canonicalPublicSectionHeadings(type) {
+    return [
+        '## 1. Expected daily impact',
+        '## 2. Selection rationale and anonymized comparison',
+        '## 3. Measurement evidence',
+        type === 'optimization'
+            ? '## 4. Root cause and reproduction'
+            : '## 4. Observed costly scenario and exact measurement gap',
+        type === 'optimization'
+            ? '## 5. Proposed optimization direction'
+            : '## 5. Smallest sufficient additional measurement',
+        '## 6. Checkable acceptance criteria and independent verification',
+        '## 7. Quality, speed, verification, autonomy, and privacy guardrails',
+        '## 8. Related issues, pull requests, and active OpenSpec changes',
+    ];
+}
+/** Only exact canonical heading lines are immutable template text; user content stays scannable. */
+function withoutCanonicalHeadings(input) {
+    const headings = new Set(canonicalPublicSectionHeadings(inferFindingType(input)));
+    const body = (input.body ?? '')
+        .split('\n')
+        .filter((line) => !headings.has(line.trim()))
+        .join('\n');
+    return [input.title ?? '', body, ...(input.labels ?? [])].join('\n');
+}
 export function validateTokenomicsPublicStructure(input) {
-    const inferred = input.type ??
-        (input.title?.includes('[Tokenomics][Measure]') === true ? 'measurement-gap' : 'optimization');
+    const inferred = inferFindingType(input);
     if (input.title !== undefined &&
         ((inferred === 'optimization' && !input.title.startsWith(TOKENOMICS_OPTIMIZE_TITLE_PREFIX)) ||
             (inferred === 'measurement-gap' && !input.title.startsWith(TOKENOMICS_MEASURE_TITLE_PREFIX)))) {
         return 'the title prefix does not match the frozen finding type';
     }
-    const expected = [
-        '1. Expected daily impact',
-        '2. Selection rationale and anonymized comparison',
-        '3. Measurement evidence',
-        inferred === 'optimization'
-            ? '4. Root cause and reproduction'
-            : '4. Observed costly scenario and exact measurement gap',
-        inferred === 'optimization'
-            ? '5. Proposed optimization direction'
-            : '5. Smallest sufficient additional measurement',
-        '6. Checkable acceptance criteria and independent verification',
-        '7. Quality, speed, verification, autonomy, and privacy guardrails',
-        '8. Related issues, pull requests, and active OpenSpec changes',
-    ];
+    const expected = canonicalPublicSectionHeadings(inferred).map((heading) => heading.slice(3));
     const headings = input.body
         .split('\n')
         .map((line) => /^##\s+(.+?)\s*$/u.exec(line)?.[1])
@@ -923,8 +945,9 @@ export function checkTokenomicsDisclosure(input) {
             'monetary values, currency amounts, and substituted rates are withheld from public tokenomics findings',
         ]);
     }
+    const userAuthoredText = withoutCanonicalHeadings(input);
     for (const value of input.privateValues ?? []) {
-        if (value.trim() !== '' && text.includes(value)) {
+        if (value.trim() !== '' && userAuthoredText.includes(value)) {
             return fail('private-value', [
                 'the outgoing draft repeats a private configuration or identifier value',
             ]);
