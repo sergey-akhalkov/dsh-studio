@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import z from '@deepseek-ai/schemastery';
-import { buildRoundContext, classifyTurnEnd, createRecord, decide, invariantViolations, parseBlockerProposal, projectPhase, projectStatus, retryDelayMs, validateBlockerProposal, validatePersistedRecord, } from './core.js';
+import { buildRoundContext, classifyTurnEnd, createRecord, decide, invariantViolations, normalizeEffectResource, parseBlockerProposal, projectPhase, projectStatus, retryDelayMs, validateBlockerProposal, validatePersistedRecord, } from './core.js';
 export * from './core.js';
 export const name = '@dsh-studio/plugin-goal-controller';
 export const inject = ['agents', 'goals', 'tools', 'sessions'];
@@ -180,59 +180,180 @@ function findGoalMessageIndex(events, attempt) {
     }
     return -1;
 }
-export function inspectAttempt(agent, record) {
-    const attempt = record.attempt;
-    if (attempt === undefined)
+function parseToolCallArguments(value) {
+    if (typeof value === 'string') {
+        try {
+            return argsObject(JSON.parse(value));
+        }
+        catch {
+            return undefined;
+        }
+    }
+    return argsObject(value);
+}
+function canonicalValue(value) {
+    if (Array.isArray(value))
+        return value.map(canonicalValue);
+    if (typeof value === 'object' && value !== null) {
+        const sorted = {};
+        for (const key of Object.keys(value).sort()) {
+            sorted[key] = canonicalValue(value[key]);
+        }
+        return sorted;
+    }
+    return value;
+}
+function canonicalToolArguments(rawArgs) {
+    const parsed = parseToolCallArguments(rawArgs);
+    if (parsed !== undefined)
+        return JSON.stringify(canonicalValue(parsed));
+    return typeof rawArgs === 'string' ? rawArgs.trim() : '';
+}
+const RESOURCE_ARGUMENT_KEYS = [
+    'file_path',
+    'filePath',
+    'path',
+    'file',
+    'filename',
+    'target',
+    'target_file',
+    'destination',
+    'dest',
+    'output',
+    'output_file',
+    'url',
+    'uri',
+    'resource',
+];
+function extractToolResource(args) {
+    if (args === undefined)
         return undefined;
-    const events = trySessionEvents(agent);
-    if (events === undefined) {
-        return { state: 'unavailable', detail: 'session history is unavailable' };
+    for (const key of RESOURCE_ARGUMENT_KEYS) {
+        const value = args[key];
+        if (typeof value === 'string' && value.trim() !== '')
+            return normalizeEffectResource(value);
     }
-    const index = findGoalMessageIndex(events, attempt);
-    if (index < 0)
-        return { state: 'not-admitted' };
-    const effects = inspectUncertainEffects(agent, index, events);
-    for (let cursor = index + 1; cursor < events.length; cursor += 1) {
-        const event = events[cursor];
-        if (event?.type !== 'turn/end')
-            continue;
-        const classified = classifyTurnEnd(event.data.reason);
-        return {
-            state: 'settled',
-            outcome: classified.outcome,
-            ...(classified.detail === undefined ? {} : { detail: classified.detail }),
-            evidence: inspectProgress(agent, index),
-            effects,
-            ...(classified.retryAfterMs === undefined ? {} : { retryAfterMs: classified.retryAfterMs }),
-        };
+    const command = typeof args.command === 'string'
+        ? args.command
+        : typeof args.cmd === 'string'
+            ? args.cmd
+            : typeof args.script === 'string'
+                ? args.script
+                : undefined;
+    if (command !== undefined) {
+        const matches = command.match(/[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+/gu) ?? [];
+        const resources = [
+            ...new Set(matches
+                .filter((token) => !token.startsWith('-'))
+                .map(normalizeEffectResource)
+                .filter((token) => token !== '')),
+        ].sort();
+        if (resources.length > 0)
+            return resources.join(',');
     }
-    if (agent.status === 'running') {
-        return { state: 'admitted', effects };
-    }
+    return undefined;
+}
+function toolOperation(name, rawArgs) {
+    const args = parseToolCallArguments(rawArgs);
+    const resource = extractToolResource(args);
+    const canonical = args === undefined ? canonicalToolArguments(rawArgs) : canonicalToolArguments(args);
+    const fingerprint = createHash('sha256').update(`${name}\u0000${canonical}`).digest('hex');
     return {
-        state: 'settled',
-        outcome: 'unknown',
-        detail: 'admitted attempt ended without a recorded turn/end',
-        evidence: inspectProgress(agent, index),
-        effects,
+        tool: name,
+        ...(resource === undefined ? {} : { resource }),
+        fingerprint,
     };
 }
-export function inspectProgress(agent, goalMessageIndex) {
-    const events = sessionEvents(agent);
-    const result = [];
+function normalizeStoredEffect(value) {
+    if (typeof value === 'string' && value.trim() !== '')
+        return { tool: value.trim() };
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+        return undefined;
+    const entry = value;
+    if (typeof entry.tool !== 'string' || entry.tool.trim() === '')
+        return undefined;
+    return {
+        tool: entry.tool.trim(),
+        ...(typeof entry.resource === 'string' && entry.resource.trim() !== ''
+            ? { resource: normalizeEffectResource(entry.resource) }
+            : {}),
+        ...(typeof entry.fingerprint === 'string' && entry.fingerprint.trim() !== ''
+            ? { fingerprint: entry.fingerprint.trim() }
+            : {}),
+    };
+}
+function effectMayRepeat(effect, candidate) {
+    if (effect.tool !== candidate.tool)
+        return false;
+    if (effect.resource === undefined && effect.fingerprint === undefined)
+        return true;
+    if (effect.resource !== undefined &&
+        candidate.resource !== undefined &&
+        effect.resource === candidate.resource)
+        return true;
+    if (effect.fingerprint !== undefined &&
+        candidate.fingerprint !== undefined &&
+        effect.fingerprint === candidate.fingerprint)
+        return true;
+    return false;
+}
+function resultText(message) {
+    const content = message.content;
+    if (Array.isArray(content)) {
+        return content
+            .filter((block) => typeof block === 'object' && block !== null)
+            .filter((block) => block.type === 'text' && typeof block.text === 'string')
+            .map((block) => block.text ?? '')
+            .join(' ')
+            .replace(/\s+/gu, ' ')
+            .trim();
+    }
+    return typeof content === 'string' ? content.replace(/\s+/gu, ' ').trim() : '';
+}
+function analyzeRound(agent, goalMessageIndex, knownEvents) {
+    const events = knownEvents ?? sessionEvents(agent);
     let toolCalls = 0;
     let toolErrors = 0;
     let lastAssistant = '';
+    const calls = new Map();
+    const failed = [];
+    const confirmedEffects = [];
+    const verifiedResources = new Set();
     for (let index = Math.max(0, goalMessageIndex); index < events.length; index += 1) {
         const event = events[index];
         if (event === undefined)
             continue;
-        if (event.type === 'tool/call')
+        if (event.type === 'tool/call') {
             toolCalls += 1;
+            const data = event.data;
+            if (typeof data.callId === 'string' && typeof data.name === 'string') {
+                const canonical = canonicalToolArguments(data.arguments);
+                calls.set(data.callId, {
+                    name: data.name,
+                    approach: `${data.name}: ${canonical.slice(0, 160) || '{}'}`,
+                    effect: toolOperation(data.name, data.arguments),
+                });
+            }
+        }
         else if (event.type === 'tool/result') {
             const message = event.data.message;
-            if (message.isError === true)
+            const callId = typeof message.toolCallId === 'string' ? message.toolCallId : undefined;
+            const call = callId === undefined ? undefined : calls.get(callId);
+            if (message.isError === true) {
                 toolErrors += 1;
+                const detail = resultText(message).slice(0, 200) || 'tool reported an error without diagnostic text';
+                failed.push({
+                    approach: call?.approach ?? 'tool action',
+                    detail,
+                });
+            }
+            else if (call !== undefined) {
+                confirmedEffects.push(`${call.name}(${call.effect.resource ?? 'ok'})`);
+                if (SAFE_REPLAY_TOOLS.has(call.name)) {
+                    if (call.effect.resource !== undefined)
+                        verifiedResources.add(call.effect.resource);
+                }
+            }
         }
         else if (event.type === 'assistant/message') {
             const message = event.data.message;
@@ -250,10 +371,90 @@ export function inspectProgress(agent, goalMessageIndex) {
                 break;
         }
     }
-    result.push(`tool calls: ${toolCalls}; tool errors: ${toolErrors}`);
+    const progress = [`tool calls: ${toolCalls}; tool errors: ${toolErrors}`];
+    if (confirmedEffects.length > 0) {
+        progress.push(`confirmed tool results: ${[...new Set(confirmedEffects)].slice(0, 4).join(', ')}`);
+    }
+    if (failed.length > 0) {
+        progress.push(`failed tool actions: ${failed
+            .slice(-2)
+            .map((entry) => `${entry.approach} -> ${entry.detail}`)
+            .join('; ')}`);
+    }
     if (lastAssistant.length > 0)
-        result.push(`last assistant summary: ${lastAssistant}`);
-    return result;
+        progress.push(`last assistant summary: ${lastAssistant}`);
+    const lastFailed = failed.at(-1);
+    return {
+        progress,
+        verifiedResources: [...verifiedResources],
+        ...(lastFailed === undefined
+            ? {}
+            : { failedApproach: lastFailed.approach, failureDetail: lastFailed.detail }),
+    };
+}
+export function inspectAttempt(agent, record) {
+    const attempt = record.attempt;
+    if (attempt === undefined)
+        return undefined;
+    const events = trySessionEvents(agent);
+    if (events === undefined) {
+        return { state: 'unavailable', detail: 'session history is unavailable' };
+    }
+    const index = findGoalMessageIndex(events, attempt);
+    if (index < 0)
+        return { state: 'not-admitted' };
+    const diagnostics = analyzeRound(agent, index, events);
+    for (let cursor = index + 1; cursor < events.length; cursor += 1) {
+        const event = events[cursor];
+        if (event?.type !== 'turn/end')
+            continue;
+        const classified = classifyTurnEnd(event.data.reason);
+        const effects = inspectUncertainEffects(agent, index, events, {
+            includeSuccessful: classified.outcome !== 'completed',
+        });
+        const settledAt = typeof event.time === 'number'
+            ? event.time
+            : undefined;
+        return {
+            state: 'settled',
+            outcome: classified.outcome,
+            ...(classified.detail === undefined ? {} : { detail: classified.detail }),
+            evidence: diagnostics.progress,
+            effects,
+            verifiedResources: diagnostics.verifiedResources,
+            ...(diagnostics.failedApproach === undefined
+                ? {}
+                : { failedApproach: diagnostics.failedApproach }),
+            ...(diagnostics.failureDetail === undefined
+                ? {}
+                : { failureDetail: diagnostics.failureDetail }),
+            ...(settledAt === undefined ? {} : { settledAt }),
+            ...(classified.retryAfterMs === undefined ? {} : { retryAfterMs: classified.retryAfterMs }),
+        };
+    }
+    if (agent.status === 'running') {
+        return {
+            state: 'admitted',
+            effects: inspectUncertainEffects(agent, index, events, { includeSuccessful: false }),
+        };
+    }
+    return {
+        state: 'settled',
+        outcome: 'unknown',
+        detail: 'admitted attempt ended without a recorded turn/end',
+        evidence: diagnostics.progress,
+        effects: inspectUncertainEffects(agent, index, events, { includeSuccessful: true }),
+        verifiedResources: diagnostics.verifiedResources,
+        ...(diagnostics.failedApproach === undefined
+            ? {}
+            : { failedApproach: diagnostics.failedApproach }),
+        ...(diagnostics.failureDetail === undefined
+            ? {}
+            : { failureDetail: diagnostics.failureDetail }),
+    };
+}
+export function inspectProgress(agent, goalMessageIndex) {
+    return [...analyzeRound(agent, goalMessageIndex).progress];
 }
 const SAFE_REPLAY_TOOLS = new Set([
     'read',
@@ -267,8 +468,8 @@ const SAFE_REPLAY_TOOLS = new Set([
     'goal_controller_propose_completion',
     'work_checkpoint',
 ]);
-/** Successful non-idempotent tool calls from one admitted attempt. */
-function inspectUncertainEffects(agent, goalMessageIndex, knownEvents) {
+/** Non-idempotent tool calls from one admitted attempt that need verification. */
+function inspectUncertainEffects(agent, goalMessageIndex, knownEvents, options) {
     const events = knownEvents ?? trySessionEvents(agent);
     if (events === undefined)
         return [];
@@ -282,7 +483,10 @@ function inspectUncertainEffects(agent, goalMessageIndex, knownEvents) {
             const data = event.data;
             if (typeof data.callId !== 'string' || typeof data.name !== 'string')
                 continue;
-            calls.set(data.callId, data.name);
+            calls.set(data.callId, {
+                name: data.name,
+                effect: toolOperation(data.name, data.arguments),
+            });
         }
         else if (event.type === 'tool/result') {
             const message = event.data.message;
@@ -296,16 +500,94 @@ function inspectUncertainEffects(agent, goalMessageIndex, knownEvents) {
         }
     }
     const effects = [];
-    for (const [callId, name] of calls) {
+    for (const [callId, call] of calls) {
         // A call whose result never reached the journal may already have executed;
         // treat only a recorded failure as safe to ignore.
-        if (outcome.get(callId) === 'failed')
+        const state = outcome.get(callId);
+        if (state === 'failed')
             continue;
-        if (SAFE_REPLAY_TOOLS.has(name))
+        if (SAFE_REPLAY_TOOLS.has(call.name))
             continue;
-        effects.push(name);
+        if (state === 'ok' && options?.includeSuccessful === false)
+            continue;
+        effects.push(call.effect);
     }
     return effects;
+}
+function reconstructUnfinishedAttempt(agent, goal, now, leaseMs) {
+    const events = trySessionEvents(agent);
+    if (events === undefined)
+        return undefined;
+    let messageIndex = -1;
+    let messageId;
+    let messageRound;
+    let messageTime;
+    let messageTurn;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+        const event = events[index];
+        if (event?.type !== 'user/message')
+            continue;
+        const data = event.data;
+        if (data.source?.kind !== 'goal')
+            continue;
+        if (data.source.goalId !== goal.id || data.source.revision !== goal.revision)
+            continue;
+        if (typeof data.id !== 'string' || data.id === '')
+            return undefined;
+        messageIndex = index;
+        messageId = data.id;
+        messageRound = typeof data.source.round === 'number' ? data.source.round : undefined;
+        messageTime =
+            typeof event.time === 'number'
+                ? event.time
+                : undefined;
+        for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+            const earlier = events[cursor];
+            if (earlier?.type === 'turn/end')
+                break;
+            if (earlier?.type === 'turn/start') {
+                const turn = earlier.data.turn;
+                if (typeof turn === 'number')
+                    messageTurn = turn;
+                break;
+            }
+        }
+        break;
+    }
+    if (messageIndex < 0 || messageId === undefined)
+        return undefined;
+    for (let cursor = messageIndex + 1; cursor < events.length; cursor += 1) {
+        if (events[cursor]?.type === 'turn/end')
+            return undefined;
+    }
+    const admittedAt = messageTime ?? now;
+    const attempt = {
+        id: `recovered-${messageId}`,
+        messageId,
+        goalId: goal.id,
+        revision: goal.revision,
+        round: messageRound ?? Math.max(1, goal.roundsStarted),
+        claimedAt: admittedAt,
+        leaseExpiresAt: now + leaseMs,
+        status: 'admitted',
+        admittedAt,
+        ...(messageTurn === undefined ? {} : { turn: messageTurn }),
+    };
+    const effects = inspectUncertainEffects(agent, messageIndex, events, {
+        includeSuccessful: true,
+    });
+    const base = createRecord(agent.id, goal, now);
+    return {
+        ...base,
+        state: 'RUNNING',
+        attempt,
+        ...(effects.length === 0 ? {} : { uncertainEffects: effects }),
+        lastDecision: {
+            at: now,
+            code: 'attempt-recovered',
+            reason: `unfinished admitted round ${attempt.round} reconstructed from the session journal`,
+        },
+    };
 }
 function argsObject(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -315,21 +597,11 @@ function argsObject(value) {
 /** Detect an explicit owner-requested round limit from goal tool calls in the log. */
 export function detectExplicitRoundLimit(events) {
     let explicit;
-    let currentGoalId;
-    let lastCreateCallId;
+    let pendingCreateCallId;
+    let currentCreateCallId;
     const calls = new Map();
-    const applyResult = (callId, ok) => {
-        const call = calls.get(callId);
-        if (call === undefined)
-            return;
-        call.ok = ok;
-        if (!ok)
-            return;
-        const value = call.args?.max_goal_rounds;
-        const limit = typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
-        if (call.name === 'create_goal' && callId === lastCreateCallId && currentGoalId !== undefined) {
-            explicit = limit;
-        }
+    const limitValue = (value) => {
+        return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
     };
     for (const event of events) {
         if (event.type === 'tool/call') {
@@ -345,31 +617,49 @@ export function detectExplicitRoundLimit(events) {
                 continue;
             calls.set(data.callId, { name: data.name, ...(args === undefined ? {} : { args }) });
             if (data.name === 'create_goal')
-                lastCreateCallId = data.callId;
+                pendingCreateCallId = data.callId;
         }
         else if (event.type === 'tool/result') {
             const message = event.data.message;
             if (typeof message.toolCallId === 'string') {
-                applyResult(message.toolCallId, message.isError !== true);
+                const call = calls.get(message.toolCallId);
+                if (call !== undefined)
+                    call.ok = message.isError !== true;
+                if (call?.name === 'create_goal' && message.toolCallId === currentCreateCallId) {
+                    explicit = call.ok === true ? limitValue(call.args?.max_goal_rounds) : undefined;
+                    if (call.ok !== true)
+                        currentCreateCallId = undefined;
+                }
+                if (message.toolCallId === pendingCreateCallId && call?.ok !== true) {
+                    pendingCreateCallId = undefined;
+                }
             }
         }
         else if (event.type === 'goal/change') {
             const data = event.data;
             if (data.operation === 'create') {
-                currentGoalId = data.goal?.id;
-                const createCall = lastCreateCallId === undefined ? undefined : calls.get(lastCreateCallId);
-                const value = createCall?.args?.max_goal_rounds;
+                currentCreateCallId = pendingCreateCallId;
+                const createCall = currentCreateCallId === undefined ? undefined : calls.get(currentCreateCallId);
+                const createOk = createCall?.name === 'create_goal'
+                    ? createCall.ok === true
+                        ? true
+                        : createCall.ok === false
+                            ? false
+                            : undefined
+                    : false;
                 explicit =
-                    createCall?.ok === true &&
-                        typeof value === 'number' &&
-                        Number.isSafeInteger(value) &&
-                        value > 0
-                        ? value
+                    createOk === true && createCall !== undefined
+                        ? limitValue(createCall.args?.max_goal_rounds)
                         : undefined;
+                if (createOk === false)
+                    currentCreateCallId = undefined;
+                // Tie the create_goal result to this creation event and consume the call.
+                pendingCreateCallId = undefined;
             }
             else if (data.operation === 'clear' || data.operation === 'complete') {
-                currentGoalId = undefined;
                 explicit = undefined;
+                pendingCreateCallId = undefined;
+                currentCreateCallId = undefined;
             }
         }
     }
@@ -499,6 +789,30 @@ async function digestMatches(absolute, expected) {
             .replace(/^sha256:/i, '')
             .toLowerCase());
 }
+const MECHANICAL_REMOVE_VERB = /\b(?:remove|delete)\b/iu;
+const MECHANICAL_MODIFICATION_VERB = /\b(?:add|append|insert|remove|delete|replace|rename|update|edit|change|fix|refactor|implement|modify|correct|rewrite)\b/iu;
+function requiredMechanicalTokens(criterion, ref) {
+    const tokens = new Set();
+    for (const match of criterion.matchAll(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/gu)) {
+        tokens.add(match[0]);
+    }
+    for (const match of criterion.matchAll(/["'`]([^"'`]{2,200})["'`]/gu)) {
+        const token = match[1]?.trim();
+        if (token !== undefined && token.length > 0)
+            tokens.add(token);
+    }
+    const normalizedRef = normalizeEffectResource(ref);
+    return [...tokens].filter((token) => !token.includes('/') &&
+        !token.includes('\\') &&
+        normalizeEffectResource(token) !== normalizedRef);
+}
+function hasMechanicalExistenceContext(criterion, ref) {
+    const text = criterion.replaceAll('\\', '/').toLowerCase();
+    const target = ref.replaceAll('\\', '/').toLowerCase();
+    const escaped = target.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    return (new RegExp(`\\b(?:with|write|writes|written|create|creates|created|exists?|present)\\b[^.;\\n]{0,80}${escaped}`, 'u').test(text) ||
+        new RegExp(`${escaped}[^.;\\n]{0,40}\\b(?:exists?|present|written|created)\\b`, 'u').test(text));
+}
 /** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
 export async function verifyMechanicalEvidence(input) {
     const missing = [];
@@ -529,6 +843,24 @@ export async function verifyMechanicalEvidence(input) {
                         continue;
                     if (!(await digestMatches(path.absolute, entry.digest)))
                         continue;
+                    const tokens = requiredMechanicalTokens(criterion, path.relative);
+                    const modification = MECHANICAL_MODIFICATION_VERB.test(criterion);
+                    if (tokens.length === 0 &&
+                        (modification || !hasMechanicalExistenceContext(criterion, path.relative))) {
+                        continue;
+                    }
+                    if (tokens.length > 0) {
+                        const content = (await readFile(path.absolute)).toString('utf8');
+                        const lower = content.toLowerCase();
+                        const present = (token) => content.includes(token) || lower.includes(token.toLowerCase());
+                        if (MECHANICAL_REMOVE_VERB.test(criterion)) {
+                            if (tokens.some(present))
+                                continue;
+                        }
+                        else if (!tokens.every(present)) {
+                            continue;
+                        }
+                    }
                     covered = true;
                     break;
                 }
@@ -849,9 +1181,47 @@ export class GoalControllerRuntime {
             this.scheduleTimer(state, now + this.config.reconcileIntervalMs);
             return;
         }
-        const previousRecord = state.record;
-        const events = sessionEvents(agent);
-        const explicitRoundLimit = detectExplicitRoundLimit(events);
+        const storedRecord = state.record;
+        let previousRecord = storedRecord;
+        const eventHistory = trySessionEvents(agent);
+        const historyUnavailable = eventHistory === undefined;
+        const events = eventHistory ?? [];
+        if (goal !== undefined && eventHistory !== undefined) {
+            const goalForEvents = goalLike(goal);
+            const canRecover = previousRecord === undefined ||
+                (previousRecord.attempt === undefined &&
+                    previousRecord.goalId === goalForEvents.id &&
+                    previousRecord.revision === goalForEvents.revision &&
+                    previousRecord.state !== 'PAUSED' &&
+                    previousRecord.state !== 'WAITING_USER' &&
+                    previousRecord.state !== 'COMPLETED');
+            if (canRecover) {
+                const recovered = reconstructUnfinishedAttempt(agent, goalForEvents, now, this.config.leaseMs);
+                if (recovered?.attempt !== undefined &&
+                    previousRecord?.lastAttemptId !== recovered.attempt.id) {
+                    if (previousRecord === undefined) {
+                        previousRecord = recovered;
+                    }
+                    else {
+                        const merged = [...(previousRecord.uncertainEffects ?? [])];
+                        for (const effect of recovered.uncertainEffects ?? []) {
+                            if (!merged.some((entry) => JSON.stringify(entry) === JSON.stringify(effect))) {
+                                merged.push(effect);
+                            }
+                        }
+                        previousRecord = {
+                            ...previousRecord,
+                            state: 'RUNNING',
+                            attempt: recovered.attempt,
+                            ...(merged.length === 0 ? {} : { uncertainEffects: merged }),
+                            lastDecision: recovered.lastDecision,
+                        };
+                    }
+                    state.record = previousRecord;
+                }
+            }
+        }
+        const explicitRoundLimit = historyUnavailable ? undefined : detectExplicitRoundLimit(events);
         const recordForAdmission = previousRecord ??
             (goal === undefined
                 ? undefined
@@ -859,7 +1229,7 @@ export class GoalControllerRuntime {
         let event = trigger.event;
         // Cold/durable reconstruction of a confirmed owner Stop or legacy ambiguity.
         if (event.kind === 'startup' &&
-            previousRecord === undefined &&
+            storedRecord === undefined &&
             detectOwnerStop(events) &&
             goal !== undefined &&
             goal.phase === 'active') {
@@ -928,6 +1298,7 @@ export class GoalControllerRuntime {
             random: this.random,
             nextId: this.nextId,
             explicitRoundLimit,
+            ...(historyUnavailable ? { historyUnavailable: true } : {}),
             ...(admission === undefined ? {} : { admission }),
             inboxHasMessage: inboxHasMessage(agent, recordForAdmission?.attempt?.messageId),
             agentRunning: agent.status === 'running',
@@ -1243,14 +1614,42 @@ export class GoalControllerRuntime {
                     nextAction: action.kind === 'edit-cap'
                         ? record.nextAction
                         : 'Resume after owner dependency cleared and continue eligible work.',
+                    lastDecision: action.kind === 'edit-cap'
+                        ? {
+                            at: this.now(),
+                            code: 'round-ceiling-raised',
+                            reason: `technical round ceiling raised from ${goal.maxGoalRounds} to ${updated.maxGoalRounds}; existing next action preserved`,
+                        }
+                        : record.lastDecision,
                 };
             }
             return { record: next, goal: updated };
         }
         catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
             this.host.logger?.warn?.(`goal-controller: goal action ${action.kind} failed: ${String(error)}`);
+            if (action.kind === 'edit-cap') {
+                const retryCount = record.retryCount + 1;
+                const delay = retryDelayMs(record.retryCount, this.config.retryDelaysMs, this.random);
+                return {
+                    record: {
+                        ...record,
+                        state: 'RETRY_WAIT',
+                        nextDueAt: this.now() + delay,
+                        retryCount,
+                        nextAction: record.nextAction ??
+                            'Raise the technical round ceiling within existing authority and continue the accepted objective.',
+                        lastDecision: {
+                            at: this.now(),
+                            code: 'technical-retry',
+                            reason: 'technical round ceiling extension failed; automatic retry scheduled',
+                            detail,
+                        },
+                    },
+                };
+            }
             // Stale revision or rejected transition: re-evaluate from authoritative goal state.
-            return { record: action.kind === 'complete' ? failedRecord(String(error)) : record };
+            return { record: action.kind === 'complete' ? failedRecord(detail) : record };
         }
     }
     async runVerification(state, goalId, revision, proposalRevision, proposalId) {
@@ -1396,6 +1795,18 @@ export class GoalControllerRuntime {
                 this.enqueue(state, { event: { kind: 'reconcile' } });
             return { kind: 'reject' };
         }
+        const admissionHistory = trySessionEvents(agent);
+        if (admissionHistory === undefined) {
+            if (state !== undefined)
+                this.enqueue(state, { event: { kind: 'reconcile' } });
+            return { kind: 'reject' };
+        }
+        const activeLimit = detectExplicitRoundLimit(admissionHistory) ?? record?.explicitRoundLimit;
+        if (activeLimit !== undefined && source.round > activeLimit) {
+            if (state !== undefined)
+                this.enqueue(state, { event: { kind: 'reconcile' } });
+            return { kind: 'reject' };
+        }
         let decision;
         try {
             decision = await next();
@@ -1433,8 +1844,14 @@ export class GoalControllerRuntime {
         const currentGoal = this.readGoal(agent);
         const currentRecord = state?.record;
         const currentAttempt = currentRecord?.attempt;
+        const currentHistory = trySessionEvents(agent);
+        const currentLimit = currentHistory === undefined
+            ? undefined
+            : (detectExplicitRoundLimit(currentHistory) ?? currentRecord?.explicitRoundLimit);
+        const limitAllowsAdmission = currentHistory !== undefined && (currentLimit === undefined || source.round <= currentLimit);
         const stillAuthorized = state !== undefined &&
             !state.disposed &&
+            limitAllowsAdmission &&
             currentRecord !== undefined &&
             currentGoal !== undefined &&
             currentAttempt !== undefined &&
@@ -1459,12 +1876,58 @@ export class GoalControllerRuntime {
         const guardState = this.states.get(exec.agent.id);
         if (guardState !== undefined) {
             await this.ensureRecord(guardState);
-            const uncertain = guardState.record?.uncertainEffects;
-            if (uncertain?.includes(exec.name) === true && !SAFE_REPLAY_TOOLS.has(exec.name)) {
-                return {
-                    kind: 'deny',
-                    reason: `Goal Controller: this ${exec.name} call may repeat an uncertain external effect from an interrupted attempt. Inspect actual artifacts and results first, then use a different safe action instead of blindly repeating it.`,
-                };
+            let record = guardState.record;
+            if (record === undefined || record.attempt === undefined) {
+                const goal = this.readGoal(exec.agent);
+                if (goal !== undefined) {
+                    const recovered = reconstructUnfinishedAttempt(exec.agent, goalLike(goal), this.now(), this.config.leaseMs);
+                    if (recovered?.attempt !== undefined && record?.lastAttemptId !== recovered.attempt.id) {
+                        if (record === undefined) {
+                            record = recovered;
+                            guardState.record = record;
+                        }
+                        else {
+                            const merged = [...(record.uncertainEffects ?? [])];
+                            for (const effect of recovered.uncertainEffects ?? []) {
+                                if (!merged.some((entry) => JSON.stringify(entry) === JSON.stringify(effect))) {
+                                    merged.push(effect);
+                                }
+                            }
+                            if (merged.length > 0) {
+                                record = { ...record, uncertainEffects: merged };
+                                guardState.record = record;
+                            }
+                        }
+                    }
+                }
+            }
+            let uncertain = record?.uncertainEffects;
+            if (uncertain !== undefined && uncertain.length > 0 && record?.attempt !== undefined) {
+                const events = trySessionEvents(exec.agent);
+                const messageIndex = events === undefined ? -1 : findGoalMessageIndex(events, record.attempt);
+                if (events !== undefined && messageIndex >= 0) {
+                    const verified = analyzeRound(exec.agent, messageIndex, events).verifiedResources;
+                    if (verified.length > 0) {
+                        const verifiedSet = new Set(verified.map(normalizeEffectResource));
+                        uncertain = uncertain.filter((raw) => {
+                            const effect = normalizeStoredEffect(raw);
+                            return effect?.resource === undefined || !verifiedSet.has(effect.resource);
+                        });
+                    }
+                }
+            }
+            if (uncertain !== undefined && uncertain.length > 0 && !SAFE_REPLAY_TOOLS.has(exec.name)) {
+                const candidate = toolOperation(exec.name, exec.arguments);
+                const repeated = uncertain.some((raw) => {
+                    const effect = normalizeStoredEffect(raw);
+                    return effect !== undefined && effectMayRepeat(effect, candidate);
+                });
+                if (repeated) {
+                    return {
+                        kind: 'deny',
+                        reason: `Goal Controller: this ${exec.name}${candidate.resource === undefined ? '' : ` (${candidate.resource})`} call may repeat an uncertain external effect from an interrupted attempt. Inspect actual artifacts and results for that operation first, then use a different safe action or an independent resource instead of blindly repeating it.`,
+                    };
+                }
             }
         }
         if (exec.name !== 'update_goal')
@@ -1533,10 +1996,34 @@ export class GoalControllerRuntime {
     }
     /** Route successful work checkpoint `done` proposals to verification; never let it decide completion. */
     onToolResult(exec, result) {
-        if (exec.name !== 'work_checkpoint' || exec.agent === undefined || result.isError)
+        if (exec.agent === undefined)
             return;
         const state = this.states.get(exec.agent.id);
         if (state === undefined)
+            return;
+        if (!result.isError && SAFE_REPLAY_TOOLS.has(exec.name)) {
+            const operation = toolOperation(exec.name, exec.arguments);
+            if (operation.resource !== undefined) {
+                const goal = this.readGoal(exec.agent);
+                const uncertain = state.record?.uncertainEffects;
+                if (goal !== undefined &&
+                    uncertain?.some((raw) => {
+                        const effect = normalizeStoredEffect(raw);
+                        return effect?.resource === operation.resource;
+                    }) === true) {
+                    this.enqueue(state, {
+                        event: {
+                            kind: 'effect-verified',
+                            goalId: goal.id,
+                            revision: goal.revision,
+                            resource: operation.resource,
+                            tool: exec.name,
+                        },
+                    });
+                }
+            }
+        }
+        if (exec.name !== 'work_checkpoint' || result.isError)
             return;
         const args = argsObject(exec.arguments);
         if (args?.outcome !== 'done')
@@ -1605,6 +2092,51 @@ export class GoalControllerRuntime {
             }
             return;
         }
+        if (event.type === 'tool/result') {
+            const message = event.data.message;
+            if (message.isError === true || typeof message.toolCallId !== 'string')
+                return;
+            const events = trySessionEvents(state.agent);
+            if (events === undefined)
+                return;
+            let callName;
+            let callArguments;
+            for (let index = events.length - 1; index >= 0; index -= 1) {
+                const candidate = events[index];
+                if (candidate?.type !== 'tool/call')
+                    continue;
+                const data = candidate.data;
+                if (data.callId !== message.toolCallId)
+                    continue;
+                if (typeof data.name === 'string')
+                    callName = data.name;
+                callArguments = data.arguments;
+                break;
+            }
+            if (callName === undefined || !SAFE_REPLAY_TOOLS.has(callName))
+                return;
+            const operation = toolOperation(callName, callArguments);
+            if (operation.resource === undefined)
+                return;
+            const goal = this.readGoal(state.agent);
+            const uncertain = state.record?.uncertainEffects;
+            if (goal !== undefined &&
+                uncertain?.some((raw) => {
+                    const effect = normalizeStoredEffect(raw);
+                    return effect?.resource === operation.resource;
+                }) === true) {
+                this.enqueue(state, {
+                    event: {
+                        kind: 'effect-verified',
+                        goalId: goal.id,
+                        revision: goal.revision,
+                        resource: operation.resource,
+                        tool: callName,
+                    },
+                });
+            }
+            return;
+        }
         if (event.type === 'turn/end') {
             const reason = event.data.reason;
             const classified = classifyTurnEnd(reason);
@@ -1627,10 +2159,15 @@ export class GoalControllerRuntime {
                 (attempt.turn === undefined || attempt.turn === turn)) {
                 const events = trySessionEvents(state.agent);
                 const messageIndex = events === undefined ? -1 : findGoalMessageIndex(events, attempt);
-                const evidence = inspectProgress(state.agent, messageIndex);
+                const diagnostics = events === undefined || messageIndex < 0
+                    ? { progress: ['tool calls: 0; tool errors: 0'], verifiedResources: [] }
+                    : analyzeRound(state.agent, messageIndex, events);
+                const evidence = [...diagnostics.progress];
                 const effects = events === undefined || messageIndex < 0
                     ? []
-                    : inspectUncertainEffects(state.agent, messageIndex, events);
+                    : inspectUncertainEffects(state.agent, messageIndex, events, {
+                        includeSuccessful: classified.outcome !== 'completed',
+                    });
                 const retryAfterAt = classified.retryAfterMs !== undefined && classified.retryAfterMs > 0
                     ? this.now() + classified.retryAfterMs
                     : undefined;
@@ -1642,6 +2179,15 @@ export class GoalControllerRuntime {
                         ...(classified.detail === undefined ? {} : { detail: classified.detail }),
                         evidence,
                         ...(effects.length === 0 ? {} : { effects }),
+                        ...(diagnostics.verifiedResources.length === 0
+                            ? {}
+                            : { verifiedResources: diagnostics.verifiedResources }),
+                        ...(diagnostics.failedApproach === undefined
+                            ? {}
+                            : { failedApproach: diagnostics.failedApproach }),
+                        ...(diagnostics.failureDetail === undefined
+                            ? {}
+                            : { failureDetail: diagnostics.failureDetail }),
                         ...(retryAfterAt === undefined ? {} : { retryAfterAt }),
                     },
                 });

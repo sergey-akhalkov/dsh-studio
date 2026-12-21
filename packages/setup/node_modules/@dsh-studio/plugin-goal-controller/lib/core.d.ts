@@ -61,6 +61,11 @@ export interface CompletionEvidence {
     readonly current?: boolean;
     readonly revision?: number;
 }
+export interface UncertainEffect {
+    readonly tool: string;
+    readonly resource?: string;
+    readonly fingerprint?: string;
+}
 export interface VerificationProposal {
     readonly source: 'model' | 'checkpoint' | 'semantic';
     readonly evidence: readonly CompletionEvidence[];
@@ -108,7 +113,8 @@ export interface ExecutionRecord {
     readonly corrections: readonly string[];
     readonly progress: readonly string[];
     readonly explicitRoundLimit?: number;
-    readonly uncertainEffects?: readonly string[];
+    readonly uncertainEffects?: readonly UncertainEffect[];
+    readonly technicalWaitUntil?: number;
     readonly retryCount: number;
     readonly lastFailureSignature?: string;
     readonly repeatedFailureCount: number;
@@ -156,7 +162,10 @@ export type ControllerEvent = (ControllerEventBase & {
     readonly detail?: string;
     readonly evidence?: readonly string[];
     readonly retryAfterAt?: number;
-    readonly effects?: readonly string[];
+    readonly effects?: readonly UncertainEffect[];
+    readonly failedApproach?: string;
+    readonly failureDetail?: string;
+    readonly verifiedResources?: readonly string[];
 }) | (ControllerEventBase & {
     readonly kind: 'completion-proposal';
     readonly source: 'model' | 'checkpoint' | 'semantic';
@@ -180,16 +189,23 @@ export type ControllerEvent = (ControllerEventBase & {
     readonly kind: 'dependency-cleared';
     readonly evidence?: readonly string[];
     readonly blockerResolved?: boolean;
+}) | (ControllerEventBase & {
+    readonly kind: 'effect-verified';
+    readonly tool?: string;
+    readonly resource?: string;
 });
 export interface AdmissionEvidence {
     readonly state: 'not-admitted' | 'admitted' | 'settled' | 'unavailable';
     readonly outcome?: OutcomeKind;
     readonly detail?: string;
     readonly evidence?: readonly string[];
-    readonly effects?: readonly string[];
+    readonly effects?: readonly UncertainEffect[];
     readonly retryAfterMs?: number;
     readonly turn?: number;
     readonly settledAt?: number;
+    readonly failedApproach?: string;
+    readonly failureDetail?: string;
+    readonly verifiedResources?: readonly string[];
 }
 export interface DecisionOptions {
     readonly now: number;
@@ -209,6 +225,7 @@ export interface DecisionOptions {
     readonly retryAfterAt?: number;
     readonly reconcileIntervalMs?: number;
     readonly ownerResumeConfirmed?: boolean;
+    readonly historyUnavailable?: boolean;
 }
 export type GoalAction = {
     readonly kind: 'pause';
@@ -260,6 +277,8 @@ export declare function validateBlockerProposal(proposal: Record<string, unknown
 /** Default mechanical verification: current structured evidence must cover every criterion. */
 export declare function defaultVerify(goal: GoalLike, criteria: readonly string[], verification: VerificationProposal): VerificationResult;
 export declare function createRecord(sessionId: string, goal: GoalLike, now: number, explicitRoundLimit?: number): ExecutionRecord;
+/** Normalize a workspace resource name for uncertainty identity checks. */
+export declare function normalizeEffectResource(value: string): string;
 export declare function decide(input: {
     readonly goal?: GoalLike;
     readonly previous?: ExecutionRecord;
@@ -267,7 +286,7 @@ export declare function decide(input: {
     readonly options: DecisionOptions;
 }): Decision;
 /** Build the wake context for one admitted goal round. */
-export declare function buildRoundContext(record: ExecutionRecord, goal: GoalLike, previous?: ExecutionRecord): string;
+export declare function buildRoundContext(record: ExecutionRecord, goal: GoalLike, _previous?: ExecutionRecord): string;
 /** Read-only status projection; never mutates state or starts work. */
 export interface GoalStatusProjection {
     readonly state: ExecutionState | 'absent';

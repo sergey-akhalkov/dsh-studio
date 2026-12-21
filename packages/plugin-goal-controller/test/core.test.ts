@@ -962,7 +962,7 @@ describe('owner-only blockers', () => {
       goal: goal(),
       previous: initial,
       event: { kind: 'blocker-proposal', raw: JSON.stringify(validProposal) },
-      options: options(T0 + 1),
+      options: options(T0 + 1, { blockerCheck: { ok: true } }),
     })
     expect(result.record?.state).toBe('WAITING_USER')
     expect(result.record?.blocker?.category).toBe('payment')
@@ -981,8 +981,31 @@ describe('owner-only blockers', () => {
     const parsed = parseBlockerProposal(JSON.stringify(proposal))
     expect(parsed.ok).toBe(true)
     if (!parsed.ok) return
-    const validated = validateBlockerProposal(parsed.proposal, goal(), T0)
+    const validated = validateBlockerProposal(parsed.proposal, goal(), T0, { ok: true })
     expect(validated.ok).toBe(true)
+  })
+
+  it('rejects an unconfirmed model blocker claim and continues diagnosis', () => {
+    const initial = createRecord('session-1', goal(), T0)
+    const result = decide({
+      goal: goal(),
+      previous: initial,
+      event: {
+        kind: 'blocker-proposal',
+        raw: JSON.stringify({
+          ...validProposal,
+          category: 'mfa',
+          action: 'Complete the login MFA challenge',
+          evidence: ['No login was attempted. No MFA challenge was observed.'],
+        }),
+      },
+      options: options(T0 + 1),
+    })
+    expect(result.record?.state).toBe('RUNNING')
+    expect(result.startAttempt).toBe(true)
+    expect(result.record?.blocker).toBeUndefined()
+    expect(result.goalAction).toBeUndefined()
+    expect(result.record?.nextAction).toContain('diagnosis')
   })
 
   it('rejects unsupported categories and incomplete proposals while continuing diagnosis', () => {
@@ -1056,7 +1079,7 @@ describe('owner-only blockers', () => {
       goal: goal(),
       previous: createRecord('session-1', goal(), T0),
       event: { kind: 'blocker-proposal', raw: validProposal },
-      options: options(T0 + 1),
+      options: options(T0 + 1, { blockerCheck: { ok: true } }),
     }).record as ExecutionRecord
     for (const event of [
       { kind: 'timer' } as const,
@@ -1109,7 +1132,7 @@ describe('owner-only blockers', () => {
       goal: goal(),
       previous: createRecord('session-1', goal(), T0),
       event: { kind: 'blocker-proposal', raw: validProposal },
-      options: options(T0 + 1),
+      options: options(T0 + 1, { blockerCheck: { ok: true } }),
     }).record as ExecutionRecord
     const active = goal({ revision: 2 })
     const result = decide({
@@ -1339,7 +1362,7 @@ describe('read-only status projection', () => {
           independentWorkRemaining: false,
         },
       },
-      options: options(T0 + 1),
+      options: options(T0 + 1, { blockerCheck: { ok: true } }),
     }).record as ExecutionRecord
     expect(projectStatus(waiting)).toEqual({
       state: 'WAITING_USER',
