@@ -36,9 +36,7 @@ import {
 } from './issue-delivery.js'
 import { transitionIssueLabels, writeIssueSessionMarker } from './publisher.js'
 import { attributedIssues } from './release.js'
-import { releaseMonitorDecision } from './release-monitor.js'
-import { readReleaseState } from './release-state.js'
-import { observeRelease } from './release-status.js'
+import { statusRelease } from './release-status.js'
 import type { ScheduleApi } from './schedule.js'
 import {
   type ApprovalRecord,
@@ -3104,45 +3102,35 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           }
           const releases: Array<Record<string, unknown>> = []
           try {
-            const releaseState = await readReleaseState(root)
-            if (releaseState !== undefined) {
-              try {
-                const observed = await observeRelease({
-                  root,
-                  git: deps.git,
-                  gh: deps.gh,
-                  token,
-                  repository,
-                  state: releaseState,
-                  now: now(),
-                  ...(signal === undefined ? {} : { signal }),
-                })
-                const decisionState = observed.state ?? releaseState
-                const releaseDecision = releaseMonitorDecision(decisionState, now())
-                releases.push({
-                  phase: decisionState.phase,
-                  decision: releaseDecision.decision,
-                  reason: releaseDecision.reason,
-                  observation: {
-                    found: observed.found,
-                    phase: observed.phase,
-                    reason: observed.reason,
-                    tag: observed.tag,
-                    release: observed.release,
-                    workflowRun: observed.workflowRun,
-                    issues: observed.issues,
-                    recoveryStage: observed.recoveryStage,
-                    incident: observed.incident,
-                    uncertain: observed.uncertain,
-                  },
-                })
-              } catch (error) {
-                releases.push({
-                  phase: releaseState.phase,
-                  decision: 'observe',
-                  error: error instanceof Error ? error.message : String(error),
-                })
-              }
+            const reconciled = await statusRelease({
+              root,
+              git: deps.git,
+              gh: deps.gh,
+              token,
+              repository,
+              now: now(),
+              ...(signal === undefined ? {} : { signal }),
+            })
+            if (reconciled.found) {
+              const observed = reconciled.observation
+              releases.push({
+                phase: reconciled.phase,
+                decision: reconciled.decision?.decision ?? 'none',
+                reason: reconciled.decision?.reason ?? reconciled.reason,
+                observation: {
+                  found: observed.found,
+                  phase: observed.phase,
+                  reason: observed.reason,
+                  tag: observed.tag,
+                  release: observed.release,
+                  workflowRun: observed.workflowRun,
+                  issues: observed.issues,
+                  recoveryStage: observed.recoveryStage,
+                  incident: observed.incident,
+                  uncertain: observed.uncertain,
+                },
+                ...(reconciled.incident === undefined ? {} : { incident: reconciled.incident }),
+              })
             }
           } catch (error) {
             releases.push({

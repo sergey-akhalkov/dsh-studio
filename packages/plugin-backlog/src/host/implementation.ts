@@ -14,7 +14,13 @@ import {
   type IssueDiscussionComment,
   readIssueDiscussion,
 } from './proposal.js'
-import { attributedIssues, planReleaseWindow, type ReleaseBump } from './release.js'
+import {
+  attributedIssues,
+  planReleaseWindow,
+  type ReleaseBaseline,
+  type ReleaseBump,
+  type ReleaseClassification,
+} from './release.js'
 import type { ScheduleApi } from './schedule.js'
 import {
   type ArchiveRecord,
@@ -6052,6 +6058,10 @@ export interface ReleasePlan {
   readonly reason: string
   readonly merged: readonly number[]
   readonly head?: string
+  readonly baseline?: ReleaseBaseline
+  readonly classification?: ReleaseClassification
+  readonly issues?: readonly number[]
+  readonly excludedIssues?: readonly number[]
   readonly bump?: ReleaseBump
   readonly version?: string
   readonly major?: string
@@ -6090,8 +6100,14 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
   const merged = window.pullRequests
     .filter((pullRequest) => pullRequest.automation)
     .map((pullRequest) => pullRequest.number)
+  const shared = {
+    ...(window.baseline === undefined ? {} : { baseline: window.baseline }),
+    classification: window.classification,
+    issues: window.issues,
+    excludedIssues: window.excludedIssues,
+  }
   if (window.decision === 'no_changes') {
-    return { action: 'none', reason: window.reason, merged: [], head: window.head }
+    return { action: 'none', reason: window.reason, merged: [], head: window.head, ...shared }
   }
   if (window.decision === 'blocked') {
     return {
@@ -6099,6 +6115,7 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
       reason: window.reason,
       merged,
       head: window.head,
+      ...shared,
       ...(window.classification === 'breaking' && window.blockers.length > 0
         ? { major: window.blockers.join('; ') }
         : {}),
@@ -6109,6 +6126,7 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
     reason: window.reason,
     merged,
     head: window.head,
+    ...shared,
     ...(window.bump === undefined ? {} : { bump: window.bump }),
     ...(window.version === undefined ? {} : { version: window.version }),
     ...(window.deferred ? { deferred: true } : {}),
@@ -6332,12 +6350,6 @@ export async function openReleasePullRequest(
     action === 'update' && existing !== undefined
       ? (existing.headRefName as string)
       : `${RELEASE_PREFIX}${input.version}`
-  if (action === 'update' && branch !== `${RELEASE_PREFIX}${input.version}`) {
-    return {
-      ok: false,
-      reason: `release pull request #${String(existing?.number)} is on ${branch}, not ${RELEASE_PREFIX}${input.version}`,
-    }
-  }
   const currentBranch = await input.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
     cwd: input.root,
     ...signal,

@@ -1,7 +1,12 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { CommandRunner } from './command.js'
 import { appTokenEnv } from './github.js'
-import { ensureReleaseIncident, type ReleaseIncidentResult } from './release-incident.js'
+import {
+  ensureReleaseIncident,
+  incidentMarker,
+  type ReleaseIncidentResult,
+  releaseIdentityOf,
+} from './release-incident.js'
 import { type ReleaseMonitorDecision, releaseMonitorDecision } from './release-monitor.js'
 import {
   type ReleasePhase,
@@ -230,10 +235,12 @@ async function reconstructState(input: {
   }
   const log = await input.git.run(
     'git',
-    ['log', 'origin/main', '-n', '50', '--format=%H%x1f%B%x1e'],
+    ['log', 'origin/main', '--grep=^release: ', '--format=%H%x1f%B%x1e'],
     options,
   )
-  if (log.exitCode !== 0) return undefined
+  if (log.exitCode !== 0) {
+    fail(`the release history of origin/main could not be read: ${firstLine(log.stderr)}`)
+  }
   for (const record of logRecords(log.stdout)) {
     if (!SHA.test(record.sha)) continue
     const trailers = releaseTrailers(record.body)
@@ -523,6 +530,40 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
   }
 
   const tagAtCommit = tag.exists && tag.conflict === undefined && tag.target === commit
+  let contains = remoteMain === commit
+  if (!contains && commit !== undefined) {
+    const ancestor = await input.git.run(
+      'git',
+      ['merge-base', '--is-ancestor', commit, remoteMain],
+      options,
+    )
+    if (ancestor.exitCode === 0) contains = true
+    else if (ancestor.exitCode !== 1) {
+      fail(
+        `the ancestry of the intended release commit could not be checked: ${firstLine(ancestor.stderr)}`,
+      )
+    }
+  }
+  if (tagAtCommit && !contains) {
+    const reason = `the release tag ${tagName} points to ${commit ?? 'unknown'}, which is not on origin/main (${remoteMain.slice(0, 12)}); the release state is contradictory`
+    const next = withObservedPhase(state, 'blocked', nowIso, {
+      workflowRun: workflowForState,
+      lastErrorStage: 'inconsistent',
+      lastError: reason,
+    })
+    return {
+      found: true,
+      phase: 'blocked',
+      reason,
+      head: remoteMain,
+      tag,
+      release,
+      ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
+      incident: 'inconsistent',
+      uncertain,
+      state: next,
+    }
+  }
   if (release.exists && !tagAtCommit) {
     const reason = `the GitHub Release ${tagName} exists but the tag does not point to the intended release commit ${commit ?? 'unknown'}; reconcile the release evidence`
     const next = withObservedPhase(state, 'blocked', nowIso, {
@@ -541,6 +582,30 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       incident: 'inconsistent',
       uncertain,
       state: next,
+    }
+  }
+
+  if (workflowRun?.conclusion !== undefined && workflowRun.conclusion !== null) {
+    if (FAILED_CONCLUSIONS.has(workflowRun.conclusion)) {
+      const reason = `the release workflow concluded ${workflowRun.conclusion}${workflowRun.url === undefined ? '' : ` (${workflowRun.url})`}`
+      const next = withObservedPhase(state, 'failed', nowIso, {
+        workflowRun: workflowForState,
+        lastErrorStage: 'ci',
+        lastError: reason,
+      })
+      return {
+        found: true,
+        phase: 'failed',
+        reason,
+        head: remoteMain,
+        tag,
+        release,
+        ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
+        ...(release.exists ? { recoveryStage: 'close-issues' as const } : {}),
+        incident: 'ci-failed',
+        uncertain,
+        state: next,
+      }
     }
   }
 
@@ -603,44 +668,13 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       release,
       ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
       issues,
+      ...(complete ? {} : { recoveryStage: 'close-issues' as const }),
       uncertain,
       state: next,
     }
   }
 
-  let contains = remoteMain === commit
-  if (!contains && commit !== undefined) {
-    const ancestor = await input.git.run(
-      'git',
-      ['merge-base', '--is-ancestor', commit, remoteMain],
-      options,
-    )
-    contains = ancestor.exitCode === 0
-  }
   const accepted = tagAtCommit || contains
-
-  if (workflowRun?.conclusion !== undefined && workflowRun.conclusion !== null) {
-    if (FAILED_CONCLUSIONS.has(workflowRun.conclusion)) {
-      const reason = `the release workflow concluded ${workflowRun.conclusion}${workflowRun.url === undefined ? '' : ` (${workflowRun.url})`}`
-      const next = withObservedPhase(state, 'failed', nowIso, {
-        workflowRun: workflowForState,
-        lastErrorStage: 'ci',
-        lastError: reason,
-      })
-      return {
-        found: true,
-        phase: 'failed',
-        reason,
-        head: remoteMain,
-        tag,
-        release,
-        ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
-        incident: 'ci-failed',
-        uncertain,
-        state: next,
-      }
-    }
-  }
 
   if (!accepted) {
     if (state.phase === 'push_pending' || state.phase === 'prepared' || state.phase === 'planned') {
@@ -771,10 +805,26 @@ export async function statusRelease(input: StatusReleaseInput): Promise<StatusRe
   let incident: ReleaseIncidentResult | undefined
   let finalState = current
   if (decision.decision === 'escalate') {
+    const repository = input.repository ?? current.repository ?? ''
+    const marker = incidentMarker(repository, releaseIdentityOf(current))
+    const intended = await updateReleaseState(input.root, (latest) => {
+      if (latest === undefined || latest.runId !== current.runId) return latest
+      const same = latest.escalation?.marker === marker
+      return {
+        ...latest,
+        escalation: {
+          ...(same && latest.escalation !== undefined ? latest.escalation : {}),
+          marker,
+          pending: true,
+          updatedAt: nowIso,
+        },
+      }
+    })
+    if (intended !== undefined) finalState = intended
     incident = await ensureReleaseIncident({
       root: input.root,
-      repository: input.repository ?? current.repository ?? '',
-      state: current,
+      repository,
+      state: intended ?? current,
       now: nowMs,
       token: input.token,
       gh: input.gh,

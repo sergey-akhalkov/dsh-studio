@@ -55,7 +55,9 @@ export function jobPrompt(job, checkoutPath, registry, options = {}) {
         `Run the "${job.skill}" skill in this checkout for the backlog job "${job.id}".`,
         kindNote,
         `Task marker: ${backlogTaskMarker(job.id, checkoutPath, registry)}.`,
-        'Read the registry from .dsh/backlog.json, mint the app token for each write, acquire the checkout lock through backlog_lock before any HEAD or index work, and never write to another checkout.',
+        job.kind === 'release'
+            ? 'Read the registry from .dsh/backlog.json, mint the app token for each write, let backlog_release acquire and release the checkout lock for prepare, publish, and status, and never write to another checkout.'
+            : 'Read the registry from .dsh/backlog.json, mint the app token for each write, acquire the checkout lock through backlog_lock before any HEAD or index work, and never write to another checkout.',
     ];
     if (job.id === 'retro' && options.mainRoot !== undefined) {
         lines.push(`Evidence root and publisher progress: ${options.mainRoot}. Read the owner's sessions there and pass that path as "root" to session_retro_evidence and session_retro_publish.`);

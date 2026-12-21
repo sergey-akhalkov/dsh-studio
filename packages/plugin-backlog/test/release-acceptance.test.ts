@@ -9,8 +9,10 @@ import { releaseStateFile } from '../src/host/release-state.ts'
 import { buildReleaseTool } from '../src/host/release-tool.ts'
 import {
   applyBacklogTasks,
+  backlogTaskMarker,
   backlogTaskTitle,
   type NewSessionTarget,
+  registryIdOf,
   type ScheduleApi,
   type ScheduleTask,
 } from '../src/host/schedule.ts'
@@ -110,6 +112,26 @@ function planStub(): CommandRunner {
       const ok = (stdout = ''): Promise<CommandResult> =>
         Promise.resolve({ exitCode: 0, stdout, stderr: '' })
       if (command === 'gh') {
+        if (args[0] === 'api') {
+          const endpoint = args.at(-1) ?? ''
+          if (endpoint.includes('/releases')) {
+            return ok(
+              JSON.stringify([
+                {
+                  tag_name: 'v1.2.3',
+                  draft: false,
+                  prerelease: false,
+                  published_at: '2026-12-01T00:00:00Z',
+                },
+              ]),
+            )
+          }
+          if (endpoint.includes('/pulls?')) return ok('[]')
+          if (/\/issues\/\d+$/u.test(endpoint)) {
+            return ok(JSON.stringify({ number: Number(endpoint.split('/').pop()), labels: [] }))
+          }
+          return ok('[]')
+        }
         if (args[0] === 'repo' && args[1] === 'view') {
           return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
         }
@@ -235,6 +257,41 @@ describe('isolated daily release acceptance', () => {
       schedule.tasks.filter((task) => task.title === backlogTaskTitle('monitor')),
     ).toHaveLength(1)
     expect(readBacklogConfig(main).jobs.find((job) => job.kind === 'release')?.enabled).toBe(false)
+  })
+
+  it('keeps an existing custom job named release scheduled on sync when its kind is discovery', async () => {
+    const checkout = await tempDir('backlog-release-custom-checkout-')
+    const main = await tempDir('backlog-release-custom-main-')
+    const rrule = 'DTSTART:20270101T130000Z\nRRULE:FREQ=DAILY'
+    const custom = parseBacklogConfig(
+      JSON.stringify({
+        jobs: [{ id: 'release', kind: 'discovery', skill: 'backlog-docs', cap: 1, rrule }],
+      }),
+      main,
+    )
+    expect(custom.jobs.find((job) => job.id === 'release')).toMatchObject({
+      kind: 'discovery',
+      enabled: true,
+    })
+    const schedule = new FakeSchedule()
+    schedule.tasks.push({
+      id: 'custom-release',
+      title: backlogTaskTitle('release'),
+      prompt: `Run the custom job ${backlogTaskMarker('release', checkout, registryIdOf(main))}`,
+      rrule,
+      status: 'active',
+    })
+    const synced = await applyBacklogTasks({
+      config: custom,
+      checkoutPath: checkout,
+      registryRoot: main,
+      schedule,
+    })
+    expect(synced.removed).toEqual([])
+    expect(synced.tasks.some((task) => task.id === 'custom-release')).toBe(true)
+    expect(schedule.edits.some((edit) => (edit as { action?: string }).action === 'delete')).toBe(
+      false,
+    )
   })
 
   it('performs a read-only plan on the designated configuration shape without enabling or initiating a release', async () => {

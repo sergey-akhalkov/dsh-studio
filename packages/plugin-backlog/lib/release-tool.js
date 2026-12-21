@@ -5,6 +5,7 @@ import { appTokenEnv } from './github.js';
 import { planReleaseWindow } from './release.js';
 import { prepareRelease, releaseJobEnabled } from './release-gate.js';
 import { publishPreparedRelease } from './release-publish.js';
+import { initialReleaseState, occurrenceOf, updateReleaseState } from './release-state.js';
 import { statusRelease } from './release-status.js';
 import { readTaskBinding } from './state.js';
 const OUTPUT = {
@@ -19,12 +20,55 @@ function isRecord(value) {
 function fail(message) {
     throw new Error(`backlog release: ${message}`);
 }
+const BACKLOG_TASK_MARKER = /\[dsh-studio:backlog-task registry=[0-9a-f]{16} job=([a-z][a-z0-9-]*) checkout=[^\]\s]+\]/u;
+function callerJobOf(exec) {
+    const agent = exec.agent;
+    try {
+        const events = agent?.session?.snapshotEvents?.() ?? [];
+        for (const event of events) {
+            if (!isRecord(event) || event.type !== 'user/message')
+                continue;
+            const data = event.data;
+            if (!isRecord(data) || !Array.isArray(data.content))
+                continue;
+            const source = isRecord(data.source) ? data.source : undefined;
+            if (source !== undefined &&
+                (source.kind === 'runtime-context' ||
+                    source.kind === 'notification' ||
+                    source.kind === 'subagent-settlement')) {
+                continue;
+            }
+            const text = data.content
+                .flatMap((part) => (isRecord(part) && typeof part.text === 'string' ? [part.text] : []))
+                .join('\n');
+            return BACKLOG_TASK_MARKER.exec(text)?.[1];
+        }
+    }
+    catch {
+        return undefined;
+    }
+    return undefined;
+}
 /** Mutating actions run only in the automation checkout bootstrap recorded. */
 async function requireTaskBinding(root) {
     const binding = await readTaskBinding(root);
     if (binding === undefined || !samePath(binding.checkout, root)) {
         fail('run the release job in the automation checkout recorded by "backlog_admin" with action "bootstrap"; this working root is not that checkout');
     }
+    return binding;
+}
+function enabledReleaseJob(config, binding, exec) {
+    const callerJob = callerJobOf(exec);
+    const job = config.jobs.find((entry) => entry.id === callerJob);
+    if (callerJob !== undefined) {
+        if (callerJob !== 'release' || job?.kind !== 'release' || !job.enabled)
+            return undefined;
+        return binding.jobs[job.id] === undefined ? undefined : job;
+    }
+    return config.jobs.find((entry) => entry.id === 'release' &&
+        entry.kind === 'release' &&
+        entry.enabled &&
+        binding.jobs[entry.id] !== undefined);
 }
 async function resolveRepository(input) {
     if (input.config.repository !== undefined)
@@ -96,11 +140,64 @@ export function buildReleaseTool(deps) {
                     runner,
                     ...(signal === undefined ? {} : { signal }),
                 });
+                const callerJob = callerJobOf(exec);
+                if (plan.decision === 'blocked' && callerJob !== undefined) {
+                    const binding = await readTaskBinding(root).catch(() => undefined);
+                    if (binding !== undefined &&
+                        samePath(binding.checkout, root) &&
+                        enabledReleaseJob(config, binding, exec) !== undefined) {
+                        const nowMs = now();
+                        const repository = await resolveRepository({
+                            root,
+                            gh: deps.gh,
+                            config,
+                            token,
+                            ...(signal === undefined ? {} : { signal }),
+                        });
+                        const blocked = initialReleaseState({
+                            repository: repository ?? config.repository ?? '',
+                            occurrence: occurrenceOf(nowMs),
+                            runId: `plan-${occurrenceOf(nowMs)}`,
+                            ...(plan.baseline === undefined ? {} : { baseline: plan.baseline }),
+                            head: plan.head,
+                            version: plan.version ?? '',
+                            expectedIssues: [...plan.issues, ...plan.excludedIssues],
+                            phase: 'blocked',
+                            now: nowMs,
+                            lastErrorStage: 'plan',
+                            lastError: plan.reason,
+                        });
+                        const persisted = await updateReleaseState(root, (current) => {
+                            if (current !== undefined &&
+                                [
+                                    'planned',
+                                    'prepared',
+                                    'push_pending',
+                                    'ci_pending',
+                                    'published',
+                                    'closing_issues',
+                                ].includes(current.phase)) {
+                                return current;
+                            }
+                            return blocked;
+                        });
+                        await statusRelease({
+                            root,
+                            git: deps.git,
+                            gh: deps.gh,
+                            token,
+                            ...(repository === undefined ? {} : { repository }),
+                            now: nowMs,
+                            ...(signal === undefined ? {} : { signal }),
+                        });
+                        return { plan, enabled, ...(persisted === undefined ? {} : { state: persisted }) };
+                    }
+                }
                 return { plan, enabled };
             }
             if (action === 'prepare') {
-                await requireTaskBinding(root);
-                if (!enabled) {
+                const binding = await requireTaskBinding(root);
+                if (enabledReleaseJob(config, binding, exec) === undefined) {
                     return {
                         ok: false,
                         reason: 'the release job is disabled in .dsh/backlog.json; no release was initiated (planning stays read-only and available)',
@@ -134,8 +231,8 @@ export function buildReleaseTool(deps) {
                 });
             }
             if (action === 'publish') {
-                await requireTaskBinding(root);
-                if (!enabled) {
+                const binding = await requireTaskBinding(root);
+                if (enabledReleaseJob(config, binding, exec) === undefined) {
                     return {
                         ok: false,
                         reason: 'the release job is disabled in .dsh/backlog.json; no release commit was published',

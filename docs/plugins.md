@@ -372,8 +372,10 @@ before activation plus guarded `prepare`, `publish`, and `status`; automated rel
 tracked `docs/release-notes/v<V>.md`, push only the validated release commit through the GitHub App
 after the complete local gate, and leave tags, Pages, GitHub Releases, and issue closeout to the
 existing CI workflow. Enabling it is an explicit owner act on one designated machine after #55 and
-the prerequisite backlog automation are verified; the plugin row stays disabled and installation
-creates no release task, and disabling the job is the kill switch for new initiation while
+the prerequisite backlog automation are verified; set `enabled: true` for the `release` entry in
+`.dsh/backlog.json` and run a `backlog_admin` bootstrap or sync to create or update its scheduled
+task. The plugin row stays disabled and installation creates no release task; disabling the job
+and running sync removes the owned task as the kill switch for new initiation while
 reconciliation of an already accepted release continues. Recovery, the two-hour escalation, and
 rollback are documented in [backlog-automation.md](backlog-automation.md) and
 [releasing.md](releasing.md).

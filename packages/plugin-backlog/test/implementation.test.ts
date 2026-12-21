@@ -5059,6 +5059,82 @@ function releaseSharedStub(input: {
     ) {
       return input.validationResult ?? ok()
     }
+    if (command === 'gh' && args[0] === 'api') {
+      const endpoint = args.at(-1) ?? ''
+      if (endpoint.includes('/releases')) {
+        const releases = (
+          input.releases ?? [
+            {
+              tagName: 'v1.2.3',
+              isDraft: false,
+              isPrerelease: false,
+              publishedAt: '2026-01-10T00:00:00Z',
+            },
+          ]
+        ).map((entry) => {
+          const record = (entry ?? {}) as Record<string, unknown>
+          return {
+            tag_name: record['tagName'],
+            draft: record['isDraft'],
+            prerelease: record['isPrerelease'],
+            published_at: record['publishedAt'],
+          }
+        })
+        return ok(JSON.stringify(releases))
+      }
+      if (endpoint.includes('/pulls?')) {
+        const merged = endpoint.includes('state=closed')
+        const normalize = (entry: unknown): Record<string, unknown> =>
+          typeof entry === 'object' && entry !== null && !Array.isArray(entry)
+            ? {
+                baseRefName: 'main',
+                title: `Pull request ${String((entry as { number?: unknown }).number)}`,
+                body: '',
+                author: { login: 'app/dsh-agent', id: 4242 },
+                headRepositoryOwner: { login: 'owner' },
+                ...(entry as Record<string, unknown>),
+              }
+            : {}
+        return ok(
+          JSON.stringify(
+            (merged ? (input.merged ?? []) : (input.open ?? [])).map(normalize).map((record) => {
+              const author = (record['author'] ?? {}) as Record<string, unknown>
+              const owner = (record['headRepositoryOwner'] ?? {}) as Record<string, unknown>
+              const mergeCommit = record['mergeCommit'] as Record<string, unknown> | undefined
+              return {
+                number: record['number'],
+                title: record['title'],
+                body: record['body'],
+                merged_at: '2026-01-10T00:00:00Z',
+                merge_commit_sha: mergeCommit?.['oid'],
+                head: {
+                  ref: record['headRefName'],
+                  repo: { owner: { login: owner['login'] } },
+                },
+                base: { ref: record['baseRefName'] },
+                user: { login: author['login'], id: author['id'] },
+              }
+            }),
+          ),
+        )
+      }
+      const issueMatch = /\/issues\/(\d+)$/u.exec(endpoint)
+      if (issueMatch?.[1] !== undefined) {
+        const number = Number(issueMatch[1])
+        const defaultLabels = [
+          ...new Set(archived.flatMap((entry) => entry.fixes ?? fixesOf(entry.proposal))),
+        ].map((issue) => ({ number: issue, labels: [] }))
+        const source = input.labels ?? defaultLabels
+        const found = source.find(
+          (entry) =>
+            typeof entry === 'object' &&
+            entry !== null &&
+            (entry as { number?: unknown }).number === number,
+        )
+        return found === undefined ? failed('missing') : ok(JSON.stringify(found))
+      }
+      return ok('[]')
+    }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
       if (args.includes('merged')) return ok(JSON.stringify(input.merged ?? []))
       return ok(JSON.stringify(input.open ?? []))
@@ -5270,6 +5346,10 @@ describe('release planning', () => {
       bump: window.bump,
       version: window.version,
       merged: [],
+      baseline: window.baseline,
+      classification: window.classification,
+      issues: window.issues,
+      excludedIssues: window.excludedIssues,
     })
     expect(window).toMatchObject({ decision: 'planned', bump: 'patch', version: '1.2.4' })
     expect(plan.reason).toBe(window.reason)
@@ -5278,8 +5358,18 @@ describe('release planning', () => {
       action: string
       bump?: string
       version?: string
+      baseline?: unknown
+      classification?: string
+      issues?: number[]
     }
-    expect(viaTool).toMatchObject({ action: 'open', bump: window.bump, version: window.version })
+    expect(viaTool).toMatchObject({
+      action: 'open',
+      bump: window.bump,
+      version: window.version,
+      baseline: window.baseline,
+      classification: window.classification,
+      issues: window.issues,
+    })
   })
 
   it('ignores a merged dependency pull request', async () => {
@@ -6583,6 +6673,45 @@ describe('publication intent', () => {
         viewBranch = args[args.indexOf('--head') + 1] ?? viewBranch
         viewNumber = 88
         return ok('https://github.com/owner/repo/pull/88\n')
+      }
+      if (command === 'gh' && args[0] === 'api') {
+        const endpoint = args.at(-1) ?? ''
+        if (endpoint.includes('/releases')) {
+          return ok(
+            JSON.stringify([
+              {
+                tag_name: 'v1.2.3',
+                draft: false,
+                prerelease: false,
+                published_at: '2026-12-01T00:00:00Z',
+              },
+            ]),
+          )
+        }
+        if (endpoint.includes('/pulls?')) {
+          if (!endpoint.includes('state=closed')) return ok('[]')
+          return ok(
+            JSON.stringify([
+              {
+                number: CONFIRMED_RELEASE_MERGE.number,
+                title: CONFIRMED_RELEASE_MERGE.title,
+                body: CONFIRMED_RELEASE_MERGE.body,
+                merged_at: '2026-12-01T00:00:00Z',
+                merge_commit_sha: CONFIRMED_RELEASE_MERGE.mergeCommit.oid,
+                head: {
+                  ref: CONFIRMED_RELEASE_MERGE.headRefName,
+                  repo: { owner: { login: 'owner' } },
+                },
+                base: { ref: 'main' },
+                user: { login: 'app/dsh-agent', id: 4242 },
+              },
+            ]),
+          )
+        }
+        if (/\/issues\/\d+$/u.test(endpoint)) {
+          return ok(JSON.stringify({ number: 7, labels: [] }))
+        }
+        return ok('[]')
       }
       if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
         return ok(JSON.stringify(args.includes('merged') ? [CONFIRMED_RELEASE_MERGE] : []))

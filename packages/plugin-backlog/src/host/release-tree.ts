@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import type { CommandRunner } from './command.js'
+import { type CommandRunner, commandInvocation } from './command.js'
 import { releaseNotesPath } from './release-notes.js'
 
 /**
@@ -23,9 +25,19 @@ const APPROVED_OUTPUTS = [
   /^pnpm-lock\.yaml$/u,
   /^packages\/[^/]+\/package\.json$/u,
   /^packages\/[^/]+\/cordis\.patch\.yml$/u,
-  /^packages\/[^/]+\/lib\/.+$/u,
-  /^packages\/setup\/node_modules\/.+$/u,
+  /^packages\/(?!plugin-codex-subagent\/)[^/]+\/lib\/.+(?:\.d\.ts|\.js|\.d\.ts\.map|\.js\.map)$/u,
+  /^packages\/setup\/node_modules\/(?:@[^/]+\/)?[^/]+\/.+\.(?:js|cjs|mjs|cts|mts|ts|tsx|json|map|md|svg|txt|yaml|yml)$/u,
+  /^packages\/setup\/node_modules\/(?:@[^/]+\/)?[^/]+\/(?:.*\/)?(?:LICENSE|NOTICE)$/u,
 ]
+
+const DEPENDENCY_SECTIONS = [
+  'dependencies',
+  'devDependencies',
+  'optionalDependencies',
+  'peerDependencies',
+] as const
+
+const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u
 
 export interface ReleasePreparationInput {
   readonly root: string
@@ -46,6 +58,7 @@ export interface PreparedReleaseTree {
   readonly head: string
   readonly notesPath: string
   readonly notesFile: string
+  readonly tree?: string
   readonly unexpected: readonly string[]
 }
 
@@ -130,6 +143,102 @@ async function packageVersions(root: string): Promise<PackageVersion[]> {
   return versions
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Check every changed handwritten manifest differs from H only by version and exact workspace refs. */
+async function manifestChangeProblem(
+  input: ReleasePreparationInput,
+  entries: readonly ReleaseOutputEntry[],
+  options: { readonly cwd: string; readonly signal?: AbortSignal },
+  version: string,
+): Promise<string | undefined> {
+  const changed = entries
+    .map((entry) => entry.path)
+    .filter((path) => /^(?:package\.json|packages\/[^/]+\/package\.json)$/u.test(path))
+  if (changed.length === 0) return undefined
+  const packageDirs = await readdir(join(input.root, 'packages'), { withFileTypes: true }).catch(
+    () => [],
+  )
+  const workspaceNames = new Set<string>()
+  for (const entry of packageDirs) {
+    if (!entry.isDirectory() || entry.name === 'setup') continue
+    try {
+      const parsed = JSON.parse(
+        await readFile(join(input.root, 'packages', entry.name, 'package.json'), 'utf8'),
+      ) as unknown
+      if (isRecord(parsed) && typeof parsed.name === 'string') workspaceNames.add(parsed.name)
+    } catch {
+      // A missing or unreadable manifest is reported by the version check.
+    }
+  }
+  for (const path of changed) {
+    const base = await input.git.run('git', ['show', `${input.head}:${path}`], options)
+    if (base.exitCode !== 0) {
+      return `the manifest ${path} at ${input.head} could not be read: ${firstLine(base.stderr)}`
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(base.stdout)
+    } catch {
+      return `the manifest ${path} at ${input.head} is not valid JSON`
+    }
+    if (!isRecord(parsed)) return `the manifest ${path} at ${input.head} is not an object`
+    const expected: Record<string, unknown> = structuredClone(parsed)
+    expected['version'] = version
+    for (const section of DEPENDENCY_SECTIONS) {
+      if (!isRecord(expected[section])) continue
+      const dependencies = expected[section] as Record<string, unknown>
+      for (const [name, specifier] of Object.entries(dependencies)) {
+        if (
+          workspaceNames.has(name) &&
+          typeof specifier === 'string' &&
+          EXACT_VERSION.test(specifier)
+        ) {
+          dependencies[name] = version
+        }
+      }
+    }
+    const current = await readFile(join(input.root, path), 'utf8')
+    if (current !== `${JSON.stringify(expected, null, 2)}\n`) {
+      return `the manifest ${path} carries changes beyond its version and workspace dependency references`
+    }
+  }
+  return undefined
+}
+
+/** Compute the exact tree of the prepared worktree against `head` without touching the real index. */
+export async function preparedTreeSha(input: {
+  readonly root: string
+  readonly git: CommandRunner
+  readonly head: string
+  readonly paths: readonly string[]
+  readonly signal?: AbortSignal
+}): Promise<string | undefined> {
+  const indexFile = join(tmpdir(), `dsh-release-index-${randomUUID()}`)
+  const env = { ...process.env, GIT_INDEX_FILE: indexFile }
+  const options = {
+    cwd: input.root,
+    env,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  }
+  try {
+    const readTree = await input.git.run('git', ['read-tree', input.head], options)
+    if (readTree.exitCode !== 0) return undefined
+    if (input.paths.length > 0) {
+      const added = await input.git.run('git', ['add', '--', ...input.paths], options)
+      if (added.exitCode !== 0) return undefined
+    }
+    const written = await input.git.run('git', ['write-tree'], options)
+    if (written.exitCode !== 0) return undefined
+    const tree = written.stdout.trim()
+    return SHA.test(tree) ? tree : undefined
+  } finally {
+    await rm(indexFile, { force: true }).catch(() => undefined)
+  }
+}
+
 function failed(
   input: ReleasePreparationInput,
   notesPath: string,
@@ -202,6 +311,17 @@ export async function prepareReleaseTree(
     )
   }
 
+  if (!existsSync(join(input.root, 'node_modules'))) {
+    const install = commandInvocation('pnpm', ['install', '--frozen-lockfile'])
+    const installed = await input.runner.run(install.command, install.args, options)
+    if (installed.exitCode !== 0) {
+      return failed(
+        input,
+        notesPath,
+        `the fresh checkout dependencies could not be installed: ${firstLine(installed.stderr)}`,
+      )
+    }
+  }
   const prepared = await input.runner.run(
     process.execPath,
     [join(input.root, 'scripts', 'release-prepare.ts'), '--version', version],
@@ -264,12 +384,27 @@ export async function prepareReleaseTree(
   if (!entries.some((entry) => entry.path === notesPath)) {
     return failed(input, notesPath, 'the prepared tree does not carry its release notes file')
   }
+  const manifestProblem = await manifestChangeProblem(input, entries, options, version)
+  if (manifestProblem !== undefined) {
+    return failed(input, notesPath, manifestProblem)
+  }
+  const tree = await preparedTreeSha({
+    root: input.root,
+    git: input.git,
+    head: input.head,
+    paths: [...new Set(entries.map((entry) => entry.path))].sort(),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (tree === undefined) {
+    return failed(input, notesPath, 'the prepared release tree could not be bound to a tree SHA')
+  }
   return {
     ok: true,
     version,
     head: input.head,
     notesPath,
     notesFile,
+    tree,
     unexpected: [],
   }
 }

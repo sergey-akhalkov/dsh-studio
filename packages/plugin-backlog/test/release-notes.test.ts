@@ -38,6 +38,7 @@ function planFixture(overrides: Partial<ReleaseWindowPlan> = {}): ReleaseWindowP
         name: 'alpha',
         directory: 'openspec/changes/archive/2026-11-24-alpha',
         issues: [7],
+        summary: 'Preserve column order in exported CSV files.',
       },
     ],
     changedFiles: ['docs/releasing.md', 'scripts/release-window.ts'],
@@ -70,7 +71,12 @@ describe('release evidence', () => {
     ])
     expect(evidence.pullRequests.map((pullRequest) => pullRequest.number)).toEqual([41, 42])
     expect(evidence.changes).toEqual([
-      { name: 'alpha', directory: 'openspec/changes/archive/2026-11-24-alpha', issues: [7] },
+      {
+        name: 'alpha',
+        directory: 'openspec/changes/archive/2026-11-24-alpha',
+        issues: [7],
+        summary: 'Preserve column order in exported CSV files.',
+      },
     ])
     expect(evidence.changedFiles).toEqual(['docs/releasing.md', 'scripts/release-window.ts'])
     expect(evidence.issues).toEqual([7, 8])
@@ -100,12 +106,20 @@ describe('release notes', () => {
     expect(validateReleaseNotes(notes, evidence)).toEqual([])
   })
 
-  it('accepts an empty draft and still covers every contribution path', () => {
+  it('requires a meaningful English summary after the draft is cleaned', () => {
     const evidence = evidenceFixture()
-    const notes = renderReleaseNotes(evidence, '')
-    expect(notes).toContain('## Direct commits')
-    expect(notes).toContain('## Changes')
-    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+    expect(validateReleaseNotes(renderReleaseNotes(evidence, ''), evidence)).toContain(
+      'the notes omit a meaningful English summary',
+    )
+    expect(
+      validateReleaseNotes(
+        renderReleaseNotes(evidence, '# heading only\n<!-- hidden -->\nhttps://example.invalid'),
+        evidence,
+      ),
+    ).toContain('the notes omit a meaningful English summary')
+    expect(validateReleaseNotes(renderReleaseNotes(evidence, 'Релиз готов'), evidence)).toContain(
+      'the notes omit a meaningful English summary',
+    )
   })
 
   it('keeps supplied content out of the release identity and its links', () => {
@@ -138,7 +152,7 @@ describe('release notes', () => {
       ],
       commits: [{ sha: DIRECT, subject: 'docs: note\n<!-- hidden -->', path: 'direct' }],
     })
-    const notes = renderReleaseNotes(evidence, '')
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
     expect(notes).not.toContain('<!--')
     expect(notes).toContain('- #43 Fix ## Changes - #9')
     expect(notes).toContain(`- \`${DIRECT.slice(0, 12)}\` docs: note`)
@@ -173,6 +187,36 @@ describe('release notes', () => {
     expect(validateReleaseNotes(`${notes}<!-- hidden -->\n`, evidence)).toContain(
       'the notes carry an HTML comment',
     )
+    expect(
+      validateReleaseNotes(notes.replace('## Direct commits', '## Removed'), evidence),
+    ).toContain(`the notes omit the direct commit ${DIRECT.slice(0, 12)}`)
+    expect(
+      validateReleaseNotes(
+        notes.replace(
+          `- [#7](${issueUrl(REPOSITORY, 7)})`,
+          `- \`[#7](${issueUrl(REPOSITORY, 7)})\``,
+        ),
+        evidence,
+      ),
+    ).toContain('the notes omit the eligible issue #7')
+    const excludedEvidence = evidenceFixture({ issues: [7], excludedIssues: [8] })
+    const excludedNotes = renderReleaseNotes(
+      excludedEvidence,
+      'Updated the export. <HTTPS://github.com/sergey-akhalkov/dsh-studio/issues/8>',
+    )
+    expect(validateReleaseNotes(excludedNotes, excludedEvidence)).toContain(
+      'the notes link an unexpected issue #8',
+    )
+  })
+
+  it('accepts a meaningful summary with no completed issues and no issue links', () => {
+    const evidence = evidenceFixture({ issues: [], excludedIssues: [] })
+    const notes = renderReleaseNotes(evidence, 'A patch release with documentation updates.')
+    expect(notes).not.toContain('## Completed issues')
+    expect(notes).not.toContain('/issues/')
+    expect(notes).toContain('## Direct commits')
+    expect(notes).toContain(compareUrl(REPOSITORY, 'v6.1.0', HEAD))
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
   })
 
   it('caps the listed direct commits deterministically', () => {
@@ -184,7 +228,7 @@ describe('release notes', () => {
     const evidence = evidenceFixture({ commits })
     expect(listedCommits(evidence)).toHaveLength(100)
     expect(listedCommits(evidence)[0]?.sha).toBe(commits[0]?.sha)
-    const notes = renderReleaseNotes(evidence, '')
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
     expect(notes).not.toContain(commits[100]?.sha.slice(0, 12) ?? 'missing')
     expect(validateReleaseNotes(notes, evidence)).toEqual([])
   })

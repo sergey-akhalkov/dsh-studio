@@ -1,4 +1,4 @@
-import type { CommandRunner } from './command.js';
+import { type CommandRunner } from './command.js';
 export interface ReleasePreparationInput {
     readonly root: string;
     readonly git: CommandRunner;
@@ -17,6 +17,7 @@ export interface PreparedReleaseTree {
     readonly head: string;
     readonly notesPath: string;
     readonly notesFile: string;
+    readonly tree?: string;
     readonly unexpected: readonly string[];
 }
 /** One `git status --porcelain -z` entry. */
@@ -30,6 +31,14 @@ export declare function parseStatus(text: string): ReleaseOutputEntry[];
 export declare function approvedReleaseOutputs(version: string): (path: string) => boolean;
 /** Every path the prepared tree may not contain, with the change it would carry. */
 export declare function releaseOutputProblems(entries: readonly ReleaseOutputEntry[], version: string): string[];
+/** Compute the exact tree of the prepared worktree against `head` without touching the real index. */
+export declare function preparedTreeSha(input: {
+    readonly root: string;
+    readonly git: CommandRunner;
+    readonly head: string;
+    readonly paths: readonly string[];
+    readonly signal?: AbortSignal;
+}): Promise<string | undefined>;
 /**
  * Prepare the release tree on the pinned automation checkout.
  *

@@ -97,7 +97,66 @@ const SECRET_KEY = /token|authorization|private.?key|secret|password|credential/
 const MAX_STRING = 4000
 const MAX_ARRAY = 100
 const MAX_KEYS = 100
-const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u
+// A report name adds "-publish" or "-status" to the up-to-128-character run id.
+const REPORT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,135}$/u
+
+/** Remove authentication material from diagnostic strings before persisting them. */
+export function redactReleaseSecrets(text: string): string {
+  return text
+    .replace(
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gu,
+      '[REDACTED PRIVATE KEY]',
+    )
+    .replace(
+      /\b(authorization|proxy-authorization)\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?[^\s,;'"`]+/giu,
+      '$1: [REDACTED]',
+    )
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gu, 'Bearer [REDACTED]')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)/gu, '[REDACTED]')
+    .replace(
+      /\b(access_token|installation_token|token|api[_-]?key|password|secret)\s*[:=]\s*[^\s,;'"`]+/giu,
+      '$1=[REDACTED]',
+    )
+    .replace(/(https?:\/\/)[^/\s:@]+:[^@\s]+@/giu, '$1[REDACTED]@')
+    .replace(/\bx-access-token:[^@\s]+@/giu, 'x-access-token:[REDACTED]@')
+}
+
+function sanitizeState(state: ReleaseState): ReleaseState {
+  return {
+    ...state,
+    ...(state.lastErrorStage === undefined
+      ? {}
+      : { lastErrorStage: redactReleaseSecrets(state.lastErrorStage) }),
+    ...(state.lastError === undefined ? {} : { lastError: redactReleaseSecrets(state.lastError) }),
+    ...(state.workflowRun === undefined
+      ? {}
+      : {
+          workflowRun: {
+            ...state.workflowRun,
+            ...(state.workflowRun.url === undefined
+              ? {}
+              : { url: redactReleaseSecrets(state.workflowRun.url) }),
+            ...(state.workflowRun.name === undefined
+              ? {}
+              : { name: redactReleaseSecrets(state.workflowRun.name) }),
+          },
+        }),
+    ...(state.escalation === undefined
+      ? {}
+      : {
+          escalation: {
+            ...state.escalation,
+            marker: redactReleaseSecrets(state.escalation.marker),
+            ...(state.escalation.url === undefined
+              ? {}
+              : { url: redactReleaseSecrets(state.escalation.url) }),
+            ...(state.escalation.lastSubstantive === undefined
+              ? {}
+              : { lastSubstantive: redactReleaseSecrets(state.escalation.lastSubstantive) }),
+          },
+        }),
+  }
+}
 
 function fail(message: string): never {
   throw new Error(`backlog release state: ${message}`)
@@ -120,7 +179,7 @@ export function releaseReportsDirectory(root: string): string {
 }
 
 export function releaseReportFile(root: string, runId: string): string {
-  if (!RUN_ID.test(runId)) fail(`"${runId}" is not a usable report name`)
+  if (!REPORT_NAME.test(runId)) fail(`"${runId}" is not a usable report name`)
   return join(releaseReportsDirectory(root), `${runId}.json`)
 }
 
@@ -270,15 +329,16 @@ export async function updateReleaseState(
     const current = await readReleaseState(root)
     const next = await mutator(current)
     if (next === undefined) return current
-    validateState(next, file)
-    await writeJsonFile(file, next)
-    return next
+    const clean = sanitizeState(next)
+    validateState(clean, file)
+    await writeJsonFile(file, clean)
+    return clean
   })
 }
 
 function bounded(value: unknown, depth = 0): unknown {
   if (value === null || typeof value === 'boolean' || typeof value === 'number') return value
-  if (typeof value === 'string') return value.slice(0, MAX_STRING)
+  if (typeof value === 'string') return redactReleaseSecrets(value).slice(0, MAX_STRING)
   if (depth >= 4) return undefined
   if (Array.isArray(value)) {
     return value.slice(0, MAX_ARRAY).map((entry) => bounded(entry, depth + 1))

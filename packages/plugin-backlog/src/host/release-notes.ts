@@ -36,6 +36,7 @@ export interface ReleaseNotesEvidence {
     readonly name: string
     readonly directory: string
     readonly issues: readonly number[]
+    readonly summary: string
   }[]
   readonly pullRequests: readonly {
     readonly number: number
@@ -87,6 +88,7 @@ export function releaseEvidence(plan: ReleaseWindowPlan, repository: string): Re
       name: change.name,
       directory: change.directory,
       issues: change.issues,
+      summary: change.summary,
     })),
     pullRequests: plan.pullRequests.map((pullRequest) => ({
       number: pullRequest.number,
@@ -191,46 +193,111 @@ export function renderReleaseNotes(evidence: ReleaseNotesEvidence, draft: string
   return lines.join('\n')
 }
 
+function summaryOf(text: string): string[] {
+  const lines = text.replace(/\r\n/gu, '\n').split('\n')
+  const end = lines.findIndex((line, index) => index > 0 && /^##\s+/u.test(line))
+  return summaryLines(lines.slice(1, end === -1 ? lines.length : end).join('\n'))
+}
+
+function meaningfulEnglishSummary(summary: readonly string[]): boolean {
+  const words = summary.join(' ').match(/[A-Za-z][A-Za-z'-]*/gu) ?? []
+  return words.length >= 2 && words.some((word) => /[A-Za-z]{2,}/u.test(word))
+}
+
+function sectionLines(lines: readonly string[], heading: string): string[] | undefined {
+  const start = lines.findIndex((line) => line.trim() === heading)
+  if (start === -1) return undefined
+  const body: string[] = []
+  for (const line of lines.slice(start + 1)) {
+    if (/^##\s+/u.test(line)) break
+    if (line.trim() !== '') body.push(line.trim())
+  }
+  return body
+}
+
 /**
  * Check one notes file against the planned release. It returns the problems, so
  * the caller refuses a tree it cannot bind to the plan; an empty list accepts it.
  */
 export function validateReleaseNotes(text: string, evidence: ReleaseNotesEvidence): string[] {
   const problems: string[] = []
-  if (!text.includes(`# dsh-studio ${evidence.version}`)) {
+  const normalized = text.replace(/\r\n/gu, '\n')
+  const lines = normalized.split('\n')
+  if (!lines.includes(`# dsh-studio ${evidence.version}`)) {
     problems.push(`the notes do not name the release version ${evidence.version}`)
   }
   if (text.includes('<!--')) problems.push('the notes carry an HTML comment')
+  if (!meaningfulEnglishSummary(summaryOf(normalized))) {
+    problems.push('the notes omit a meaningful English summary')
+  }
+  const canonicalIssueLines = new Map<number, string>()
+  for (const issue of evidence.issues) {
+    canonicalIssueLines.set(issue, `- [#${String(issue)}](${issueUrl(evidence.repository, issue)})`)
+  }
   const linked = new Map<number, number>()
-  for (const match of text.matchAll(
-    /https:\/\/github\.com\/([^/\s)]+)\/([^/\s)]+)\/issues\/(\d+)/gu,
-  )) {
-    const repository = `${match[1] ?? ''}/${match[2] ?? ''}`
-    const issue = Number(match[3])
-    if (repository !== evidence.repository || !evidence.issues.includes(issue)) {
-      problems.push(`the notes link an unexpected issue #${String(issue)}`)
+  const canonicalSet = new Set(canonicalIssueLines.values())
+  const issueSection = sectionLines(lines, '## Completed issues')
+  for (const line of issueSection ?? []) {
+    const canonical = [...canonicalIssueLines.entries()].find(([, expected]) => expected === line)
+    if (canonical !== undefined) continue
+    const match = /\/issues\/(\d+)/iu.exec(line)
+    if (match?.[1] !== undefined && !evidence.issues.includes(Number(match[1]))) {
+      problems.push(`the notes link an unexpected issue #${match[1]}`)
+    } else {
+      problems.push('the completed-issues section carries an unexpected line')
+    }
+  }
+  for (const line of lines) {
+    if (canonicalSet.has(line)) {
+      const issue = [...canonicalIssueLines.entries()].find(
+        ([, expected]) => expected === line,
+      )?.[0]
+      if (issue !== undefined) linked.set(issue, (linked.get(issue) ?? 0) + 1)
       continue
     }
-    linked.set(issue, (linked.get(issue) ?? 0) + 1)
+    for (const match of line.matchAll(
+      /https?:\/\/github\.com\/([^/\s)>`]+)\/([^/\s)>`]+)\/issues\/(\d+)/giu,
+    )) {
+      const repository = `${match[1] ?? ''}/${match[2] ?? ''}`
+      const issue = Number(match[3])
+      if (repository !== evidence.repository || !evidence.issues.includes(issue)) {
+        problems.push(`the notes link an unexpected issue #${String(issue)}`)
+      } else {
+        problems.push(`the notes link issue #${String(issue)} outside the completed-issues list`)
+      }
+    }
   }
   for (const issue of evidence.issues) {
     const count = linked.get(issue) ?? 0
     if (count === 0) problems.push(`the notes omit the eligible issue #${String(issue)}`)
     else if (count > 1) problems.push(`the notes link issue #${String(issue)} more than once`)
   }
-  if (!text.includes(compareUrl(evidence.repository, evidence.baseline.tag, evidence.head))) {
+  if (evidence.issues.length === 0 && /github\.com\/[^)\s]+\/issues\/\d+/iu.test(normalized)) {
+    problems.push('the notes link an issue although the release completed none')
+  }
+  const comparisonLine = `[${evidence.baseline.tag}...${evidence.head.slice(0, 12)}](${compareUrl(
+    evidence.repository,
+    evidence.baseline.tag,
+    evidence.head,
+  )})`
+  if (!lines.includes(comparisonLine)) {
     problems.push('the notes omit the full comparison link')
   }
+  const changeSection = new Set(sectionLines(lines, '## Changes') ?? [])
   for (const change of evidence.changes) {
-    if (!text.includes(change.directory)) problems.push(`the notes omit the change ${change.name}`)
+    const line = `- \`${oneLine(change.name)}\` (\`${change.directory}\`)`
+    if (!changeSection.has(line)) problems.push(`the notes omit the change ${change.name}`)
   }
   for (const pullRequest of evidence.pullRequests) {
-    if (!text.includes(`#${String(pullRequest.number)}`)) {
+    const line = `- #${String(pullRequest.number)} ${oneLine(pullRequest.title)}`
+    if (!changeSection.has(line)) {
       problems.push(`the notes omit the pull request #${String(pullRequest.number)}`)
     }
   }
+  const directSection = new Set(sectionLines(lines, '## Direct commits') ?? [])
   for (const commit of listedCommits(evidence)) {
-    if (!text.includes(commit.sha.slice(0, 12))) {
+    const line = `- \`${commit.sha.slice(0, 12)}\` ${oneLine(commit.subject)}`
+    if (!directSection.has(line)) {
       problems.push(`the notes omit the direct commit ${commit.sha.slice(0, 12)}`)
     }
   }

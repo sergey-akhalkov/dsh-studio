@@ -159,6 +159,8 @@ export interface AutomatedCommitValidationInput {
   readonly version: string
   readonly parentVersion: string
   readonly baselineTagExists: boolean
+  /** Whether the baseline tag's commit is an ancestor of Release-Head. */
+  readonly baselineAncestor?: boolean
   readonly soleParent: boolean
   readonly parentCommit?: string
   readonly notesContent?: string | null
@@ -206,6 +208,10 @@ export function validateAutomatedReleaseCommit(input: AutomatedCommitValidationI
   }
   if (!input.baselineTagExists) {
     problems.push(`Release-Base tag ${trailers.baselineTag} does not exist`)
+  } else if (input.baselineAncestor === false) {
+    problems.push(
+      `Release-Base tag ${trailers.baselineTag} does not point into the history of Release-Head ${trailers.head}`,
+    )
   }
   if (!input.soleParent) {
     problems.push('the automated release commit is not a single-parent commit')

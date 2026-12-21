@@ -1,4 +1,5 @@
 import { readBacklogConfig } from './config.js';
+import { appTokenEnv } from './github.js';
 import { appPushUrl, pushEnvironment } from './implementation.js';
 import { releaseJobEnabled } from './release-gate.js';
 import { readReleaseState, updateReleaseState, writeReleaseReport, } from './release-state.js';
@@ -67,6 +68,67 @@ export async function remoteTag(input) {
         ...(peeled.sha === undefined && direct.sha !== undefined ? { target: direct.sha } : {}),
     };
 }
+function phaseRank(phase) {
+    const order = [
+        'planned',
+        'prepared',
+        'push_pending',
+        'ci_pending',
+        'published',
+        'closing_issues',
+        'completed',
+    ];
+    return order.indexOf(phase);
+}
+function githubRepositoryOf(url) {
+    const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/iu.exec(url.trim());
+    if (match?.[1] === undefined || match[2] === undefined)
+        return undefined;
+    return `${match[1]}/${match[2]}`.toLowerCase();
+}
+async function githubReleaseExists(input) {
+    if (input.gh === undefined) {
+        return {
+            ok: false,
+            exists: false,
+            reason: 'the GitHub CLI seam is unavailable; the existing GitHub Release cannot be ruled out',
+        };
+    }
+    const tagName = `v${input.version}`;
+    const viewed = await input.gh.run('gh', ['release', 'view', tagName, '--json', 'tagName,url,isDraft'], {
+        cwd: input.root,
+        env: appTokenEnv(input.token),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (viewed.exitCode === 0) {
+        try {
+            const parsed = JSON.parse(viewed.stdout);
+            if (typeof parsed === 'object' &&
+                parsed !== null &&
+                !Array.isArray(parsed) &&
+                parsed.tagName === tagName &&
+                typeof parsed.isDraft === 'boolean') {
+                return { ok: true, exists: parsed.isDraft !== true };
+            }
+        }
+        catch {
+            // An unreadable response is uncertain and blocks publication below.
+        }
+        return {
+            ok: false,
+            exists: false,
+            reason: `the GitHub Release ${tagName} returned an unreadable response`,
+        };
+    }
+    if (/not found|no release|404/iu.test(`${viewed.stderr}\n${viewed.stdout}`)) {
+        return { ok: true, exists: false };
+    }
+    return {
+        ok: false,
+        exists: false,
+        reason: `the GitHub Release ${tagName} could not be checked: ${firstLine(viewed.stderr) || `exit ${String(viewed.exitCode)}`}`,
+    };
+}
 /** Reconcile an attempted fast-forward push against remote `main`. */
 export async function reconcilePushOutcome(input) {
     const head = await remoteHead({
@@ -83,13 +145,29 @@ export async function reconcilePushOutcome(input) {
         return { outcome: 'accepted', head: head.sha };
     if (head.sha === input.expectedHead)
         return { outcome: 'not_accepted', head: head.sha };
+    const fetched = await input.git.run('git', ['fetch', '--quiet', '--no-tags', input.url, head.sha], {
+        cwd: input.root,
+        env: pushEnvironment(input.token),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (fetched.exitCode !== 0) {
+        return {
+            outcome: 'unresolved',
+            reason: `the remote history at ${head.sha.slice(0, 12)} could not be fetched: ${firstLine(fetched.stderr)}`,
+        };
+    }
     const ancestor = await input.git.run('git', ['merge-base', '--is-ancestor', input.commit, head.sha], {
         cwd: input.root,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (ancestor.exitCode === 0)
         return { outcome: 'accepted', head: head.sha };
-    return { outcome: 'advanced', head: head.sha };
+    if (ancestor.exitCode === 1)
+        return { outcome: 'advanced', head: head.sha };
+    return {
+        outcome: 'unresolved',
+        reason: `the ancestry of ${input.commit.slice(0, 12)} in remote main could not be checked: ${firstLine(ancestor.stderr)}`,
+    };
 }
 function pushFailureReason(result) {
     if (result.timedOut === true)
@@ -123,7 +201,7 @@ function withPhase(state, phase, nowIso, extra = {}) {
         ...(extra.lastError === undefined ? {} : { lastError: extra.lastError }),
     };
 }
-async function persistState(root, state) {
+async function persistState(root, state, allowBackward = false) {
     const saved = await updateReleaseState(root, (current) => {
         if (current !== undefined &&
             (current.runId !== state.runId ||
@@ -131,7 +209,49 @@ async function persistState(root, state) {
                 current.preparedCommit !== state.preparedCommit)) {
             throw new Error('backlog release: the durable release state changed for another release while publishing; nothing was pushed');
         }
-        return state;
+        if (current === undefined)
+            return state;
+        const currentRank = phaseRank(current.phase);
+        const incomingRank = phaseRank(state.phase);
+        const ahead = !allowBackward &&
+            current.phase !== state.phase &&
+            (current.phase === 'failed' ||
+                current.phase === 'blocked' ||
+                current.phase === 'no_changes' ||
+                current.phase === 'deferred' ||
+                (currentRank >= 0 && incomingRank >= 0 && currentRank > incomingRank));
+        const phase = ahead ? current.phase : state.phase;
+        return {
+            ...current,
+            ...state,
+            phase,
+            ...(current.workflowRun === undefined
+                ? state.workflowRun === undefined
+                    ? {}
+                    : { workflowRun: state.workflowRun }
+                : { workflowRun: current.workflowRun }),
+            ...(current.escalation === undefined
+                ? state.escalation === undefined
+                    ? {}
+                    : { escalation: state.escalation }
+                : { escalation: current.escalation }),
+            ...(ahead
+                ? {
+                    ...(current.lastErrorStage === undefined
+                        ? {}
+                        : { lastErrorStage: current.lastErrorStage }),
+                    ...(current.lastError === undefined ? {} : { lastError: current.lastError }),
+                }
+                : {}),
+            timestamps: {
+                ...current.timestamps,
+                ...state.timestamps,
+                ...(phase === current.phase ? { phaseChangedAt: current.timestamps.phaseChangedAt } : {}),
+                ...(current.timestamps.pushedAt === undefined
+                    ? {}
+                    : { pushedAt: current.timestamps.pushedAt }),
+            },
+        };
     });
     return saved ?? state;
 }
@@ -282,6 +402,18 @@ export async function publishPreparedRelease(input) {
             };
         }
         const remote = { root: input.root, git: input.git, url, token: input.token };
+        const destination = githubRepositoryOf(url);
+        if (destination === undefined ||
+            state.repository.trim() === '' ||
+            destination !== state.repository.trim().toLowerCase()) {
+            return {
+                ok: false,
+                phase: state.phase,
+                commit,
+                reason: `the push destination ${destination ?? 'unreadable'} does not match the prepared release repository ${state.repository === '' ? 'unrecorded' : state.repository}; nothing was pushed`,
+                state,
+            };
+        }
         if (state.phase === 'push_pending') {
             const reconciled = await reconcilePushOutcome({
                 ...remote,
@@ -301,7 +433,7 @@ export async function publishPreparedRelease(input) {
                     head,
                     version,
                 });
-                return { ok: true, accepted: true, phase: 'ci_pending', commit, state: saved };
+                return { ok: true, accepted: true, phase: saved.phase, commit, state: saved };
             }
             if (reconciled.outcome === 'unresolved') {
                 return {
@@ -392,6 +524,33 @@ export async function publishPreparedRelease(input) {
                 state,
             };
         }
+        const release = await githubReleaseExists({
+            gh: input.gh,
+            root: input.root,
+            token: input.token,
+            version,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+        if (!release.ok) {
+            return {
+                ok: false,
+                pending: state.phase === 'push_pending',
+                phase: state.phase,
+                commit,
+                reason: `the existing GitHub Release v${version} could not be ruled out (${release.reason ?? 'unreadable'}); nothing was pushed`,
+                state,
+            };
+        }
+        if (release.exists) {
+            return {
+                ok: false,
+                pending: state.phase === 'push_pending',
+                phase: state.phase,
+                commit,
+                reason: `the GitHub Release v${version} already exists; reconcile it with status instead of publishing again`,
+                state,
+            };
+        }
         if (!releaseJobEnabled(getConfig())) {
             return {
                 ok: false,
@@ -424,7 +583,7 @@ export async function publishPreparedRelease(input) {
                 phase: 'prepared',
                 timestamps: { ...saved.timestamps, phaseChangedAt: nowIso },
             }, 'prepared', new Date(nowMs + 1).toISOString());
-            saved = await persistState(input.root, reverted);
+            saved = await persistState(input.root, reverted, true);
             await writeReleaseReport(input.root, `${runId}-publish`, {
                 action: 'publish',
                 phase: 'prepared',
@@ -480,11 +639,16 @@ export async function publishPreparedRelease(input) {
                     head,
                     version,
                 });
-                return { ok: true, accepted: true, phase: 'ci_pending', commit, state: saved };
+                return { ok: true, accepted: true, phase: saved.phase, commit, state: saved };
             }
             if (confirmed.ok && confirmed.sha !== undefined) {
-                const ancestor = await input.git.run('git', ['merge-base', '--is-ancestor', commit, confirmed.sha], options);
-                if (ancestor.exitCode === 0) {
+                const reconciled = await reconcilePushOutcome({
+                    ...remote,
+                    commit,
+                    expectedHead: head,
+                    ...(input.signal === undefined ? {} : { signal: input.signal }),
+                });
+                if (reconciled.outcome === 'accepted') {
                     const next = withPhase(saved, 'ci_pending', confirmedAt);
                     saved = await persistState(input.root, next);
                     await writeReleaseReport(input.root, `${runId}-publish`, {
@@ -495,7 +659,17 @@ export async function publishPreparedRelease(input) {
                         version,
                         remoteHead: confirmed.sha,
                     });
-                    return { ok: true, accepted: true, phase: 'ci_pending', commit, state: saved };
+                    return { ok: true, accepted: true, phase: saved.phase, commit, state: saved };
+                }
+                if (reconciled.outcome === 'unresolved') {
+                    return {
+                        ok: false,
+                        pending: true,
+                        phase: 'push_pending',
+                        commit,
+                        reason: `the push reported success but its remote ancestry could not be confirmed (${reconciled.reason}); the outcome stays pending reconciliation`,
+                        state: saved,
+                    };
                 }
             }
             return {
@@ -524,7 +698,7 @@ export async function publishPreparedRelease(input) {
                 head,
                 version,
             });
-            return { ok: true, accepted: true, phase: 'ci_pending', commit, state: saved };
+            return { ok: true, accepted: true, phase: saved.phase, commit, state: saved };
         }
         if (pushed.timedOut === true || reconciled.outcome === 'unresolved') {
             return {

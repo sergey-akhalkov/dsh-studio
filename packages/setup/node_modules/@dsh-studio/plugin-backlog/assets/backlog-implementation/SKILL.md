@@ -128,8 +128,9 @@ through the shared daily release planner (`planReleaseWindow`): the same publish
 pinned `origin/main` window, classification, completed-issue attribution, and version decision the
 daily release job uses. The window includes direct commits, ordinary merged pull requests,
 automation implementations, archived proposals, documentation, and internal tests. Patch covers
-compatible fixes, maintenance, documentation, and internal tests; a substantive new capability is a
-minor; a removed capability or requirement (including in an archived delta spec), an explicit
+   compatible fixes, maintenance, documentation, and internal tests; a minor covers either a
+   substantive new capability/ADDED requirement or an explicit compatible `feat:`/`feature:`
+   declaration; a removed capability or requirement (including in an archived delta spec), an explicit
 breaking declaration, or an unresolved compatibility concern stops the run and asks the owner for
 the major version. An empty window returns `none`; an open implementation pull request is excluded
 and does not block the release.

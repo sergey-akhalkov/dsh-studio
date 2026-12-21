@@ -185,6 +185,89 @@ function scenarioFixture(input: Scenario): {
   })
   const gh = new Stub((command, args) => {
     if (command !== 'gh') return failed(`unexpected command ${command}`)
+    if (args[0] === 'api') {
+      const endpoint = args[args.length - 1] ?? ''
+      if (endpoint.includes('/releases')) {
+        if (input.releasesRaw !== undefined) return ok(input.releasesRaw)
+        const releases = (
+          input.releases ?? [
+            {
+              tagName: tag,
+              isDraft: false,
+              isPrerelease: false,
+              publishedAt: '2026-12-01T00:00:00Z',
+            },
+          ]
+        ).map((entry) => {
+          const record = (entry ?? {}) as Record<string, unknown>
+          return {
+            tag_name: record['tagName'],
+            draft: record['isDraft'],
+            prerelease: record['isPrerelease'],
+            published_at: record['publishedAt'],
+          }
+        })
+        return ok(JSON.stringify(releases))
+      }
+      if (endpoint.includes('/pulls?')) {
+        const merged = endpoint.includes('state=closed')
+        if (merged && input.mergedRaw !== undefined) return ok(input.mergedRaw)
+        if (!merged && input.openRaw !== undefined) return ok(input.openRaw)
+        const normalize = (entry: unknown): unknown =>
+          typeof entry === 'object' && entry !== null && !Array.isArray(entry)
+            ? {
+                baseRefName: 'main',
+                author: { login: 'app/dsh-agent', id: 4242 },
+                headRepositoryOwner: { login: 'owner' },
+                ...(entry as Record<string, unknown>),
+              }
+            : entry
+        const entries = merged ? (input.merged ?? []) : (input.open ?? [])
+        return ok(
+          JSON.stringify(
+            entries.map(normalize).map((entry) => {
+              const record = entry as Record<string, unknown>
+              const author = (record['author'] ?? {}) as Record<string, unknown>
+              const owner = (record['headRepositoryOwner'] ?? {}) as Record<string, unknown>
+              const mergeCommit = (record['mergeCommit'] ?? undefined) as
+                | Record<string, unknown>
+                | undefined
+              return {
+                number: record['number'],
+                title: record['title'],
+                body: record['body'],
+                merged_at: '2026-12-01T00:00:00Z',
+                merge_commit_sha: mergeCommit?.['oid'],
+                head: {
+                  ref: record['headRefName'],
+                  repo: { owner: { login: owner['login'] } },
+                },
+                base: { ref: record['baseRefName'] },
+                user: { login: author['login'], id: author['id'] },
+              }
+            }),
+          ),
+        )
+      }
+      const issueMatch = /\/issues\/(\d+)$/u.exec(endpoint)
+      if (issueMatch?.[1] !== undefined) {
+        if (input.issuesRaw !== undefined) return ok(input.issuesRaw)
+        const number = Number(issueMatch[1])
+        const defaultLabels = [...new Set(archived.flatMap((entry) => entry.fixes ?? []))].map(
+          (issue) => ({ number: issue, labels: [] }),
+        )
+        const source = input.labels ?? defaultLabels
+        const found = source.find(
+          (entry) =>
+            typeof entry === 'object' &&
+            entry !== null &&
+            (entry as { number?: unknown }).number === number,
+        )
+        if (found === undefined) return failed('missing')
+        return ok(JSON.stringify(found))
+      }
+      return failed(`unexpected gh api ${endpoint}`)
+    }
     if (args[0] === 'release' && args[1] === 'list') {
       if (input.releasesRaw !== undefined) return ok(input.releasesRaw)
       return ok(
@@ -348,7 +431,7 @@ describe('release window planning', () => {
       archived: [
         {
           directory: 'openspec/changes/archive/2026-11-24-alpha',
-          proposal: '# Proposal\n\nFixes #7\n',
+          proposal: '# Proposal\n\nPreserve column order in exported CSV files.\n\nFixes #7\n',
           fixes: [7],
           specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- a requirement\n' },
         },
@@ -378,6 +461,7 @@ describe('release window planning', () => {
         name: 'alpha',
         directory: 'openspec/changes/archive/2026-11-24-alpha',
         issues: [7],
+        summary: 'Preserve column order in exported CSV files.',
       },
     ])
     expect(plan.issues).toEqual([7])
@@ -717,6 +801,125 @@ describe('release window planning', () => {
     expect(plan.reason).toContain('the plugin API change is undecided')
   })
 
+  it('blocks a compatibility concern recorded in the window commit body through public planning', async () => {
+    const fixture = scenarioFixture({
+      commits: [
+        {
+          sha: DIRECT,
+          subject: 'fix: update',
+          body: 'Unresolved compatibility concern: the plugin API change is undecided',
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
+    expect(plan.reason).toContain('the plugin API change is undecided')
+  })
+
+  it('ignores an empty None capability template when classifying a maintenance window', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-12-empty-template',
+          proposal: '# Proposal\n\n### New Capabilities\n\n- None.\n',
+          specs: {
+            'specs/core/spec.md': '## MODIFIED Requirements\n\n- requirement changed\n',
+          },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('planned')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.bump).toBe('patch')
+    expect(plan.version).toBe('6.1.1')
+  })
+
+  it('keeps breaking declarations from dependency commits in a mixed release window', async () => {
+    const dependencyMerge = 'd5'.repeat(20)
+    const dependencyCommit = 'd6'.repeat(20)
+    const fixture = scenarioFixture({
+      commits: [
+        { sha: DIRECT, subject: 'docs: describe the release' },
+        { sha: dependencyMerge, subject: 'Merge dependency update' },
+        {
+          sha: dependencyCommit,
+          subject: 'fix(deps)!: raise minimum runtime',
+          body: 'BREAKING CHANGE: minimum runtime raised',
+        },
+      ],
+      revLists: { [`${dependencyMerge}^2`]: [dependencyCommit] },
+      merged: [
+        {
+          number: 44,
+          headRefName: 'automation/dependencies/2026-12-14',
+          mergeCommit: { oid: dependencyMerge },
+          title: 'Update dependencies',
+          body: '',
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
+    expect(plan.reason).toContain('declares a breaking change')
+  })
+
+  it('does not treat an ordinary fork pull request with an automation branch prefix as a completed implementation', async () => {
+    const fixture = scenarioFixture({
+      commits: [{ sha: ORDINARY, subject: 'Ordinary fork change' }],
+      merged: [
+        {
+          number: 45,
+          headRefName: 'automation/impl/alpha',
+          mergeCommit: { oid: ORDINARY },
+          title: 'Ordinary fork change',
+          body: 'Refs #12\n',
+          author: { login: 'contributor', id: 7 },
+          headRepositoryOwner: { login: 'fork-owner' },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('planned')
+    expect(plan.pullRequests).toMatchObject([{ number: 45, automation: false }])
+    expect(plan.blockers).toEqual([])
+  })
+
   const inconsistentBaselines: Array<[string, Partial<Scenario>, string]> = [
     [
       'the tag names another package version',
@@ -1006,6 +1209,15 @@ describe('release window planning', () => {
         expect(call.args[1]).toBe('view')
         continue
       }
+      if (call.args[0] === 'api') {
+        const endpoint = call.args.at(-1) ?? ''
+        expect(endpoint.startsWith('repos/{owner}/{repo}/')).toBe(true)
+        if (endpoint.includes('?per_page=')) {
+          expect(call.args[1]).toBe('--paginate')
+          expect(call.args[2]).toBe('--slurp')
+        }
+        continue
+      }
       expect(['release', 'pr', 'issue'].includes(call.args[0] ?? '')).toBe(true)
       expect(call.args[1]).toBe('list')
     }
@@ -1052,10 +1264,10 @@ describe('release window planning', () => {
   })
 
   it.each([
-    ['releases', { releasesRaw: '{"not":"a list"}' }, /gh release list did not return a list/u],
+    ['releases', { releasesRaw: '{"not":"a list"}' }, /published releases did not return a list/u],
     ['merged pull requests', { mergedRaw: '{"not":"a list"}' }, /did not return a list/u],
     ['open pull requests', { openRaw: '{"not":"a list"}' }, /did not return a list/u],
-    ['issue labels', { issuesRaw: '{"not":"a list"}' }, /gh issue list did not return a list/u],
+    ['issue labels', { issuesRaw: '{"not":"a list"}' }, /returned a malformed issue entry/u],
   ])('fails closed when the %s response is not a list', async (_label, raw, expected) => {
     const fixture = scenarioFixture({
       commits: DIRECT_COMMIT,
@@ -1081,25 +1293,33 @@ describe('release window planning', () => {
     ).rejects.toThrow(expected)
   })
 
-  it('refuses a release list at the page limit instead of silently truncating', async () => {
-    const releases = Array.from({ length: 100 }, (_, index) => ({
-      tagName: `v6.0.${String(index)}`,
+  it('paginates past a filled first page of releases to find the baseline', async () => {
+    const releases = Array.from({ length: 150 }, (_, index) => ({
+      tagName: index === 0 ? 'v6.1.0' : `v5.0.${String(index)}`,
       isDraft: false,
       isPrerelease: false,
-      publishedAt: '2026-12-01T00:00:00Z',
+      publishedAt: `2026-${index === 0 ? '12-01' : '11-01'}T00:00:${String(index % 60).padStart(2, '0')}Z`,
     }))
     const fixture = scenarioFixture({ commits: DIRECT_COMMIT, releases })
-    await expect(
-      planReleaseWindow({
-        appLogin: 'app/dsh-agent',
-        appAccountId: 4242,
-        root: ROOT,
-        git: fixture.git,
-        gh: fixture.gh,
-        runner: fixture.runner,
-        token: 'token',
-      }),
-    ).rejects.toThrow(/page limit/u)
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('planned')
+    expect(plan.baseline?.tag).toBe('v6.1.0')
+    expect(
+      fixture.gh.calls.some(
+        (call) =>
+          call.args[0] === 'api' &&
+          (call.args.at(-1) ?? '').includes('/releases') &&
+          call.args.includes('--paginate'),
+      ),
+    ).toBe(true)
   })
 })
 
