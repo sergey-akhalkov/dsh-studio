@@ -79,6 +79,11 @@ export interface CheckRow {
   /** Release tag for a commit row's target. */
   readonly tag?: string
   readonly presence: PresenceFact | null
+  /**
+   * The newest admissible release inside a range row's declared window that is
+   * newer than the running value. Automation-only; the dashboard ignores it.
+   */
+  readonly candidate?: string | null
 }
 
 /** The result of one complete check. */
@@ -343,6 +348,7 @@ async function evaluateRange(
   let information = ''
   let latest: string | null = null
   let latestPrerelease = false
+  let candidate: string | null = null
   try {
     const releases = await releasesFor(row, new RowBudget(budget, 1))
     const normalized = normalizeRange(range)
@@ -369,6 +375,14 @@ async function evaluateRange(
       if (newest !== undefined && compareVersions(newest.version, inside.version) > 0) {
         information += ` ${newest.release.version} is outside the window.`
       }
+      const runningVersion = parseVersion(running)
+      if (
+        position === 'inside' &&
+        runningVersion !== undefined &&
+        compareVersions(inside.version, runningVersion) > 0
+      ) {
+        candidate = inside.release.version
+      }
     } else if (newest !== undefined) {
       information = ` The newest release ${newest.release.version} is outside the window.`
       releaseUrl = releaseLink(row, newest.release)
@@ -388,6 +402,7 @@ async function evaluateRange(
       releaseAvailable,
       releaseUrl,
       presence,
+      candidate,
     }
   }
   return {
@@ -429,6 +444,14 @@ async function evaluateFork(
     presence,
   } as const
   if (compareVersions(newest.version, pinned) > 0) {
+    if (newest.version.major !== pinned.major) {
+      return {
+        ...base,
+        state: 'decision',
+        target: null,
+        detail: `Upstream ${newest.release.version} changes the major version from ${row.pinned}; rebasing the fork is a decision.`,
+      }
+    }
     return {
       ...base,
       state: 'update',

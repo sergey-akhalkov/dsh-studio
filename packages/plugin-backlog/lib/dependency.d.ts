@@ -12,6 +12,7 @@ export interface CheckedRow {
     readonly latest: string | null;
     readonly detail: string;
     readonly releaseAvailable: boolean;
+    readonly candidate?: string | null;
 }
 /** What this module reads of the shared check's outcome. */
 export interface CheckedInventory {
@@ -24,6 +25,8 @@ export interface InventoryRowDocument {
     readonly id: string;
     readonly pinned: string | null;
     readonly shape: string;
+    readonly range?: string | null;
+    readonly runtime?: string;
     readonly owner: {
         readonly document: string;
     };

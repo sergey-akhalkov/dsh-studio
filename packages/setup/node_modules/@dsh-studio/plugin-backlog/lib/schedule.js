@@ -50,14 +50,18 @@ export function jobPrompt(job, checkoutPath, registry, options = {}) {
         ? 'Process every open automation pull request through the monitor protocol.'
         : job.kind === 'release'
             ? 'Run its scheduled release protocol through backlog_release only: plan, then prepare, publish, and status under the Host guards; stop without initiating a release when the registry disables the release job at task entry.'
-            : `Run its discovery or implementation protocol for kind "${job.kind}" and stop at the owner gate.`;
+            : job.kind === 'dependency-update'
+                ? 'Run its scheduled dependency update protocol through backlog_dependency only: let backlog_dependency acquire and release the checkout lock for check, prepare, and open, record the upstream assessments for every selected row, and stop at the owner review gate.'
+                : `Run its discovery or implementation protocol for kind "${job.kind}" and stop at the owner gate.`;
     const lines = [
         `Run the "${job.skill}" skill in this checkout for the backlog job "${job.id}".`,
         kindNote,
         `Task marker: ${backlogTaskMarker(job.id, checkoutPath, registry)}.`,
         job.kind === 'release'
             ? 'Read the registry from .dsh/backlog.json, mint the app token for each write, let backlog_release acquire and release the checkout lock for prepare, publish, and status, and never write to another checkout.'
-            : 'Read the registry from .dsh/backlog.json, mint the app token for each write, acquire the checkout lock through backlog_lock before any HEAD or index work, and never write to another checkout.',
+            : job.kind === 'dependency-update'
+                ? 'Read the registry from .dsh/backlog.json, mint the app token for each write, let backlog_dependency acquire and release the checkout lock for check, prepare, and open, and never write to another checkout.'
+                : 'Read the registry from .dsh/backlog.json, mint the app token for each write, acquire the checkout lock through backlog_lock before any HEAD or index work, and never write to another checkout.',
     ];
     if (job.id === 'retro' && options.mainRoot !== undefined) {
         lines.push(`Evidence root and publisher progress: ${options.mainRoot}. Read the owner's sessions there and pass that path as "root" to session_retro_evidence and session_retro_publish.`);

@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
-const TIMEOUT_MS = 120_000;
+export const DEFAULT_TIMEOUT_MS = 120_000;
+/** Publication gates such as `pnpm check` legitimately run longer than two minutes. */
+export const DEPENDENCY_TIMEOUT_MS = 30 * 60_000;
 /**
  * Quote one argument for a Windows `cmd.exe /c` line. cmd re-parses the line,
  * so a name containing `&`, `|`, `<`, `>` or `^` would otherwise run as a
@@ -37,7 +39,7 @@ export const defaultCommandRunner = {
                 ...(windowsShim ? { windowsVerbatimArguments: true } : {}),
                 windowsHide: true,
                 maxBuffer: MAX_OUTPUT_BYTES,
-                timeout: TIMEOUT_MS,
+                timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
                 encoding: 'utf8',
             }, (error, stdout, stderr) => {
                 const code = error === null ? 0 : typeof error.code === 'number' ? error.code : 1;
@@ -60,3 +62,13 @@ export const defaultCommandRunner = {
         });
     },
 };
+/** Wrap a runner with a default wall-clock bound for long dependency work. */
+export function withTimeout(runner, timeoutMs) {
+    return {
+        run(command, args, options = {}) {
+            return runner.run(command, args, { ...options, timeoutMs: options.timeoutMs ?? timeoutMs });
+        },
+    };
+}
+/** The dependency job's runner: long gates while preserving cancellation and ownership. */
+export const dependencyCommandRunner = withTimeout(defaultCommandRunner, DEPENDENCY_TIMEOUT_MS);

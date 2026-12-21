@@ -7,7 +7,7 @@ import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { checkCheckout } from '@dsh-studio/plugin-dependencies'
 import { buildBoardTool } from './board.js'
-import { defaultCommandRunner } from './command.js'
+import { defaultCommandRunner, dependencyCommandRunner } from './command.js'
 import { readBacklogConfig, trackerBoundaryError } from './config.js'
 import { buildDependencyTool } from './dependency.js'
 import {
@@ -778,7 +778,7 @@ export function apply(ctx: Context): void {
       resolveRoot: workspaceOf,
       git: defaultCommandRunner,
       gh: defaultCommandRunner,
-      run: defaultCommandRunner,
+      run: dependencyCommandRunner,
       readConfig,
       token,
       check: (input) => checkCheckout(input),

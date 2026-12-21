@@ -41,23 +41,37 @@ inventory row names it, for example `README.md`, `NOTICE`, `package.json`, `dsh.
 Before calling `prepare`, also check whether any selected update changes documented behavior or a
 documented requirement. This check is mandatory and independent of `comparison` and of whether
 upstream replaces a local function: an update can change system behavior with a `no-overlap` or
-`retain` result. When such a change is found, stop automatic processing for that update and route
-it to the normal OpenSpec process as a separate change instead of the routine dependency batch; do
-not pass it to `prepare` as a routine row and never merge it through the dependency pull request
-alone. Routine batches only refresh pins, vendored assets, or machine tools within the declared
-ranges.
+`retain` result. When such a change is found and the existing `retire` mechanism cannot remove
+that row from the package, stop the entire automatic package before `prepare` and `open`: do not
+call `prepare` or `open` for any row of that batch, do not exclude only that row or omit its
+assessment, and do not treat a saved `no-overlap` assessment as permission to continue. Route
+the behavior-changing update to the normal OpenSpec process as a separate change. Only
+independent routine rows may proceed when `retire` already defers the affected row and its
+dependent rows. Routine batches only refresh pins, vendored assets, or machine tools within the
+declared ranges.
 
 Record in the assessment for each selected row:
 
 - `row`, the fetched `sha`, `current`, and `target`, bound to this exact selection;
 - `sources`: the release notes, changelogs, documentation, or source diffs actually compared;
-- either `comparison: "no-overlap"` when upstream offers no equivalent local capability, or
-  `comparison: "findings"` with one decision per upstream capability:
-  - `retire` with `local`, `replacement`, and `rationale` when upstream covers a required
-    capability; link the matching `change` and implementation pull request when they exist;
-  - `retain` only with `local`, `rationale`, and the required workflow `gap` plus `evidence` of
-    why upstream still lacks it. Never infer `no-overlap` and never use `retain` without a
-    demonstrated gap. The Host never infers `no-overlap` on its own.
+- either `comparison: "no-overlap"` with no findings when upstream offers no equivalent local
+  capability, or `comparison: "findings"` with a `findings` array holding one decision per
+  upstream capability. Every finding object requires `capability`, `local`, `decision`
+  (`"retire"` or `"retain"`), and `rationale`:
+  - `retire` additionally requires `replacement` and may carry `change`, `pullRequest`, and
+    `evidence`; link the matching OpenSpec change and implementation pull request when they exist;
+  - `retain` additionally requires the required workflow `gap` and `evidence` of why upstream
+    still lacks it. Never infer `no-overlap` and never use `retain` without a demonstrated gap.
+    The Host never infers `no-overlap` on its own.
+
+For `huashu-design`, include one finding with `capability` naming the adapter description
+(`"adapter description"`) and `local` naming the huashu-design adapter, comparing the new
+upstream `SKILL.md` description, trigger words, and scope with `DESCRIPTION` in
+`packages/plugin-huashu-design/src/host/index.ts`. Record `retain` with the comparison
+`gap` and `evidence` when the English catalog description stays in sync; if the triggers,
+scope, or behavior changed, route the update through the normal OpenSpec process with
+`retire` (or stop the whole package as above) and do not mark the row ready. The Host
+refuses `huashu-design` readiness without this finding.
 
 Never reuse stale evidence: if the fetched sha, row id, current value, or target differs, redo the
 research. Missing sources, an undecided finding, or an unjustified `retain` in any row blocks the
@@ -115,8 +129,10 @@ and the monitor never force-pushes. A stall or two consecutive failed attempts e
 Use `backlog_board` to see every open dependency pull request with its state and the next owner
 action outside the change rows.
 
-A merged dependency pull request is not a release candidate and never triggers a release pull
-request; the release planner counts only `automation/impl/` merges. Rollback is disabling the
+A merged dependency pull request never by itself opens a managed release pull request. The shared
+release planner includes merged compatible dependency updates in the unreleased window as
+compatible maintenance classified as a patch together with implementation commits, and an
+enabled daily release job may prepare that patch from the shared plan. Rollback is disabling the
 `dependency-update` job in `.dsh/backlog.json` and running `sync`: its owned task is removed, the
 monitor keeps running for other jobs, and an already open dependency pull request remains for the
 owner to close or merge. Never run `install.ps1`, `git reset`, or a force-push from this job.

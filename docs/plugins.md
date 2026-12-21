@@ -564,9 +564,9 @@ of the pin, and fork rows whose upstream package is newer. Every inventory row h
 procedure: repository pin and owning-document edits (packages, `package.json`, `NOTICE`,
 `dsh.json`, `install.ps1`, `defaults.yml`, docs, and lockfiles), the asset update scripts
 `pnpm openspec:update` / `pnpm ponytail:update` / `pnpm answer-page:update`, the machine-effect
-commands (`openspec-cli` npm global install, `uv self update`, `nuphus-mcp` npm global install,
-Playwright pip and Chromium install), and the `huashu-design` and `codex-fork` repository
-procedures. The running DeepSeek Harness application, `hindsight-embed` installer, and
+commands (`openspec-cli` npm global install, `pnpm` npm global install, `uv self update`,
+`nuphus-mcp` npm global install, Playwright pip and Chromium install), and the `huashu-design` and
+`codex-fork` repository procedures. The running DeepSeek Harness application, `hindsight-embed` installer, and
 documentation-only `rtk`, `python`, and `ffmpeg` rows are reported as owner actions and never
 guessed or run by the session. Every script or machine command runs as fixed argv, its result is
 recorded, and a failure stops the batch with the command and first error.
@@ -600,10 +600,12 @@ branch; a conflict is resolved by merging the base with a normal push and re-run
 with a force-push. A stall or two consecutive failed attempts escalates once. The owner board
 lists every open dependency pull request outside the change rows with its state and next owner
 action (`awaiting owner review`, `approved; merge pending`, or `checks failed; monitor waiting`).
-A merged dependency pull request is never a release candidate and never triggers a release pull
-request; the release planner keeps counting only `automation/impl/` merges. Run state, target SHA,
-selection, assessments, applied edits, gate results, machine and owner actions, and the pull-request
-number live in the automation checkout under `.dsh/backlog/dependency/`.
+A merged dependency pull request never by itself opens a managed release pull request; the shared
+release planner includes merged compatible dependency updates in the unreleased window as
+compatible maintenance classified as a patch together with implementation commits, and an enabled
+daily release job may prepare that patch from the shared plan. Run state, target SHA, selection,
+assessments, applied edits, gate results, machine and owner actions, and the pull-request number
+live in the automation checkout under `.dsh/backlog/dependency/`.
 
 Rollback is disabling `dependency-update` in `.dsh/backlog.json` and running `sync`; its owned task
 is removed while unrelated schedules and history remain, and an already open dependency pull

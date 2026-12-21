@@ -3942,8 +3942,17 @@ describe('package provenance and bundled Codex', () => {
     const notice = readFileSync(join(packageDir, 'NOTICE'), 'utf8')
     const readme = readFileSync(join(packageDir, 'README.md'), 'utf8')
     const license = readFileSync(join(packageDir, 'LICENSE'), 'utf8')
+    const inventory = readFileSync(
+      new URL('../../plugin-dependencies/dependencies.yml', import.meta.url),
+      'utf8',
+    )
+    const start = inventory.indexOf('  - id: codex-fork\n')
+    const end = inventory.indexOf('\n  - id: ', start + 1)
+    const block = inventory.slice(start, end === -1 ? undefined : end)
+    const forkPin = /^ {4}pinned: (.+)$/mu.exec(block)?.[1]
+    expect(forkPin).toBeDefined()
     expect(notice).toContain('@deepseek-ai/dsh-subagent-codex')
-    expect(notice).toContain('0.2.1-rc.3')
+    expect(notice).toContain(`version\n\`${String(forkPin)}\``)
     expect(notice).toContain('@openai/codex')
     expect(notice).toContain('Apache-2.0')
     expect(license).toContain('MIT License')
