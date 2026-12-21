@@ -1003,7 +1003,7 @@ export class ContinuousExecutionManager {
                 owner: session.rootSessionId,
                 subject: session.sessionId,
             })),
-            ...scopedExecutions.flatMap((summary) => summary.lanes.flatMap((lane) => lane.capacityWait === undefined
+            ...scopedExecutions.flatMap((summary) => summary.lanes.flatMap((lane) => lane.capacityWait === undefined || !treeSessionIds.has(lane.capacityWait.ownerSessionId)
                 ? []
                 : [
                     {

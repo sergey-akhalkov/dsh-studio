@@ -100,11 +100,15 @@ The Host SHALL validate observational review coverage against the captured owner
 - **THEN** the Host rejects that action while keeping observation coverage validation independent
 
 ### Requirement: Review input data boundaries
-The Host SHALL minimize and sanitize review input before sending it to the reviewer or persisting a snapshot: include only bounded context needed for the review and strip credentials, secret values, and unrelated session content. Read-only review projections SHALL redact the same classes.
+The Host SHALL minimize and sanitize review input before sending it to the reviewer or persisting a snapshot: include only bounded context needed for the review and strip credentials, secret values, and unrelated session content. Review input SHALL exclude foreign resource-wait observations and include shared capacity only as aggregate occupancy facts. Read-only review projections SHALL redact the same classes.
 
 #### Scenario: Secret value is stripped at the boundary
 - **WHEN** an owner request or tool result contains a credential or secret token
 - **THEN** the reviewer request, stored review record, and projection omit the value and retain a redaction marker
+
+#### Scenario: Neighbor session resource wait is excluded
+- **WHEN** independent root B owns a managed lane waiting on shared capacity while independent root A's review becomes due in the same repository
+- **THEN** root A's review request, stored preview, and record omit root B's execution, lane, reservation, and release-condition identifiers, include only root A's resource waits, and retain shared capacity as aggregate occupancy counts
 
 ### Requirement: Assessment launch enforcement
 The Host SHALL pass read-only mode, no-review-authority, no-delegation, token, output, runtime, and retry bounds to the actual assessment launch boundary and verify effective limits. If the runtime cannot enforce required restrictions or bounds, the Host SHALL refuse to start the assessment and retain a visible gap rather than launching with prompt-only claims.
@@ -159,11 +163,15 @@ The Host SHALL compute deterministic process-health checks without invoking a mo
 - **THEN** the Host records a red flag naming the lane and available capacity
 
 ### Requirement: Red-flag ownership isolation
-Each observed signal SHALL retain its observing session ownership, and every deterministic red flag SHALL carry the verified root session tree that owns its evidence. A review request, capture, and record SHALL include only red flags verified for that tree, excluding flags and evidence owned by another root session in the same repository.
+Each observed signal SHALL retain its observing session ownership, and every deterministic red flag SHALL carry the verified root tree owning its evidence. A review request, capture, and record SHALL include the full red-flag set verified for that tree, excluding flags and evidence owned by another root session in the same repository. A subagent session record carries only flags observed for that session, and executor feedback SHALL stay within its assignment and inherited restrictions under D6.
 
 #### Scenario: Command flags stay inside their root tree
-- **WHEN** independent root B repeats a failing command and independent root A in the same repository has no matching failures
-- **THEN** root A's review input contains no root B flag, command, or attempt evidence, while root B's review and any subagent in its tree receive it
+- **WHEN** independent root B repeats a failing command, a subagent in root B's tree works only on an unrelated documentation assignment, and independent root A in the same repository has no matching failures
+- **THEN** root A's review input contains no root B flag, command, or attempt evidence, root B's tree review includes the complete root B red-flag set including when a subagent threshold triggers it, and the documentation subagent's observed session record and any feedback to it never include the root command because a subagent receives only assignment-local context and inherited restrictions
+
+#### Scenario: Subagent records stay assignment-local
+- **WHEN** root B and one subagent in its tree each repeat a different failing command while a second subagent in the same tree works only on documentation
+- **THEN** root B's tree review record includes both command flags, each failing session's record carries its own flag, and the unrelated documentation subagent's record contains neither command
 
 #### Scenario: Unrelated root red flags are excluded
 - **WHEN** two independent root sessions share one repository and root B repeats a failing command twice while root A has no such failure

@@ -1605,7 +1605,7 @@ export class ContinuousExecutionManager implements ExecutionService {
         })),
       ...scopedExecutions.flatMap((summary) =>
         summary.lanes.flatMap((lane) =>
-          lane.capacityWait === undefined
+          lane.capacityWait === undefined || !treeSessionIds.has(lane.capacityWait.ownerSessionId)
             ? []
             : [
                 {
