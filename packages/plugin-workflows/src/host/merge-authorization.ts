@@ -1608,7 +1608,7 @@ export async function authorizeMerge(input: MergeAuthorizationInput): Promise<Me
     const digest = typeof record.digest === 'string' ? record.digest : 'unknown'
     if (record.verdict === 'FINDINGS') {
       return denial(
-        `the current integration review is settled on FINDINGS (${String(findings.length)} P0/P1) at digest ${digest} (record ${recordPath})${concentratedClassSuffix(findings)}; ${FINDINGS_REPAIR_GUIDANCE}; repair reproduced P0 blockers, defer P1 observations in local review records, and re-review only after the reviewed inputs or conflict coverage change; an unchanged ordinary round is suppressed and the owner exception is a separate host-mediated action`,
+        `the current integration review is settled on FINDINGS (${String(findings.length)} P0/P1) at digest ${digest} (record ${recordPath})${concentratedClassSuffix(findings)}; ${FINDINGS_REPAIR_GUIDANCE}; re-review only after the reviewed inputs or conflict coverage change; an unchanged ordinary round is suppressed and the owner exception is a separate host-mediated action`,
       )
     }
     if (record.verdict === 'ERROR') {

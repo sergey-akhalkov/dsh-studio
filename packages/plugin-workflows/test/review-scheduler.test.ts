@@ -1220,6 +1220,112 @@ describe('owner-authorized exceptional unchanged round', () => {
     expect(calls).toBe(1)
     scheduler.dispose()
   })
+
+  it('preserves prior FINDINGS when an authorized exceptional round returns prose only', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const written = await writeLocalReviewRecord(root, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Lost state',
+          evidence: 'the state is lost',
+          fix: 'repair the state',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const recordFile = join(
+      root,
+      localReviewRecordPath({
+        definition: 'spec-review',
+        change: 'auth',
+        phase: 'spec',
+        scope: 'whole',
+      }),
+    )
+    const priorBytes = await readFile(recordFile, 'utf8')
+    const persisted: WorkflowRun[] = []
+    let calls = 0
+    const until = async (condition: () => boolean): Promise<void> => {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        if (condition()) return
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(
+        `condition not reached: persisted=${String(persisted.length)} calls=${String(calls)}`,
+      )
+    }
+    const grantedRunId = `granted-prose-${String(Date.now())}`
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      ownerOverrideApplies: (runId) => runId === grantedRunId,
+    })
+    const runner: SubagentRunner = {
+      run: async () => {
+        calls += 1
+        return {
+          childId: 'child-prose',
+          completed: true,
+          text: 'Prose only, with no fenced JSON verdict.',
+        }
+      },
+    }
+    const granted = requestFor(root, digest, {
+      runner,
+      run: {
+        ...requestFor(root, digest).run,
+        id: grantedRunId,
+        context: { name: 'auth', ownerOverrideGrant: 'grant-1' },
+      },
+    })
+    await scheduler.enqueue({
+      workspace: root,
+      run: granted.run,
+      request: granted,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => calls === 1 && persisted.length === 1)
+    expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+    const failedRun = persisted[0]
+    expect(failedRun?.status).toBe('failed')
+    const failedStep = failedRun?.steps.find((entry) => entry.id === 'review')
+    expect(failedStep?.state).toBe('failed')
+    expect(failedStep?.failureClass).toBe('invalid-output')
+    expect(failedStep?.reason).toContain('invalid-output')
+    expect((JSON.parse(priorBytes) as ReviewRecord).verdict).toBe('FINDINGS')
+
+    // The preserved FINDINGS still suppresses the next ordinary start.
+    const ordinary = requestFor(root, digest, { runner })
+    await scheduler.enqueue({
+      workspace: root,
+      run: ordinary.run,
+      request: ordinary,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => persisted.length === 2)
+    expect(calls).toBe(1)
+    expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+    scheduler.dispose()
+  })
 })
 
 describe('review scheduler cancellation and phase boundaries', () => {
