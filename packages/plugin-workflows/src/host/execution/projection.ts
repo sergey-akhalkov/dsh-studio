@@ -1,4 +1,4 @@
-import { redactPayload, redactText } from '../redact.js'
+import { redactPayload, redactPrivatePaths, redactText } from '../redact.js'
 import type {
   AssessmentResult,
   AssessmentTrigger,
@@ -1566,26 +1566,12 @@ const SESSION_REVIEW_ACTION_STATUSES = new Set([
   'blocked',
   'no_action',
 ])
-const PRIVATE_PATH_PATTERN =
-  /(?<![\w.~-])(?:[A-Za-z]:[\\/]|\\\\|\/)(?:[^\s"'`<>|,;]*[\\/])*[^\s"'`<>|,;]*/gu
-
-/** Replace an absolute private path with its bounded basename. */
-function redactPrivatePaths(text: string): string {
-  return text.replace(PRIVATE_PATH_PATTERN, (match) => {
-    const trimmed = match.replace(/[).:]+$/u, '')
-    const trailing = match.slice(trimmed.length)
-    const normalized = trimmed.replaceAll('\\', '/').replace(/\/+$/u, '')
-    const base = normalized.split('/').at(-1) ?? ''
-    return `${base === '' ? '[REDACTED PATH]' : base}${trailing}`
-  })
-}
-
 function reviewText(
   value: unknown,
   max: number = EXECUTION_PROJECTION_LIMITS.text,
 ): string | undefined {
   if (typeof value !== 'string' || value === '') return undefined
-  return safeText(redactPrivatePaths(value), max)
+  return safeText(redactPrivatePaths(value, 'basename'), max)
 }
 
 function reviewIdentity(value: unknown): string | undefined {
@@ -1960,13 +1946,29 @@ function projectSessionReviewSession(
   const nextDueActiveMs =
     nextDueActiveValue !== undefined && nextDueActiveValue >= 0 ? nextDueActiveValue : 0
   const remainingActiveMs = Math.max(0, nextDueActiveMs - activeMs)
-  const recordedNextReviewAt = finiteNumber(session.nextReviewAt)
-  const nextReviewAt = recordedNextReviewAt ?? latestReview?.nextReviewAt ?? null
+  const status = SESSION_REVIEW_SESSION_STATUSES.includes(session.status)
+    ? session.status
+    : 'paused'
   const due = session.due === true
+  const recordedNextReviewAt = finiteNumber(session.nextReviewAt)
+  const explicitNextReviewAt = Object.hasOwn(session, 'nextReviewAt')
+    ? session.nextReviewAt
+    : undefined
+  const terminal = status === 'stopped' || status === 'completed'
+  const explicitNull = explicitNextReviewAt === null
+  const nextReviewAt =
+    terminal || explicitNull
+      ? null
+      : status === 'active' && !due
+        ? now + remainingActiveMs
+        : (recordedNextReviewAt ?? latestReview?.nextReviewAt ?? null)
   const dueSince = finiteNumber(session.dueSince)
-  const nextDueAt = due
-    ? (dueSince ?? recordedNextReviewAt ?? latestReview?.nextReviewAt ?? now)
-    : (nextReviewAt ?? (session.status === 'active' ? now + remainingActiveMs : null))
+  const nextDueAt =
+    terminal || explicitNull
+      ? null
+      : due
+        ? (dueSince ?? recordedNextReviewAt ?? latestReview?.nextReviewAt ?? now)
+        : (nextReviewAt ?? (status === 'active' ? now + remainingActiveMs : null))
   const obligations = Array.isArray(session.obligations)
     ? session.obligations
         .map(projectSessionReviewObligation)
@@ -1999,9 +2001,6 @@ function projectSessionReviewSession(
   const lastMilestoneAt = finiteNumber(session.lastMilestoneAt)
   const lastReviewAt = finiteNumber(session.lastReviewAt)
   const lastActivityKind = reviewText(session.lastActivityKind)
-  const status = SESSION_REVIEW_SESSION_STATUSES.includes(session.status)
-    ? session.status
-    : 'paused'
   const role = SESSION_REVIEW_ROLES.includes(session.role) ? session.role : 'root'
   const reviewState: SessionReviewStatus =
     latestReview?.status ?? (status === 'stopped' ? 'stopped' : due ? 'overdue' : 'pending')

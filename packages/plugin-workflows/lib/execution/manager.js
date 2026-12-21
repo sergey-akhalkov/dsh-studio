@@ -17,7 +17,7 @@ import { projectChangePortfolio, projectExecutionStatus, unavailableExecutionPro
 import { collectSessionReviewRedFlags } from './redflags.js';
 import { executionCoordinationPaths } from './registry.js';
 import { verifyArchivedChangeLeadCandidate } from './reviews.js';
-import { computeSchedulingCapacity, createSystemSchedulerClock, ExecutionScheduler, replaceChangeLeadOwner, verifyCapacityWait, } from './scheduler.js';
+import { computeSchedulingCapacity, createSystemSchedulerClock, ExecutionScheduler, evaluateReviewLaneAction, replaceChangeLeadOwner, verifyCapacityWait, } from './scheduler.js';
 import { createInMemoryExecutionService, executionFailure, } from './scope.js';
 import { advanceSessionReviewClocks, appendSessionReviewRecord, recordSessionReviewActivity as applySessionReviewActivity, applyValidatedSessionReview, captureSessionReview, claimDueSessions, closeSessionReview, observeSessionReview, pauseSessionReview, rebaseSessionReviewClocks, replaceRedFlags, sessionReviewState, sessionReviewUsage, validateSessionReviewResult, } from './session-review.js';
 import { admitChangeLeadSubordinate } from './stop.js';
@@ -1629,7 +1629,15 @@ export class ContinuousExecutionManager {
                     continue;
                 if (session.pauseReason !== 'owner_decision')
                     continue;
-                const copy = { ...session, status: 'active', lastAccountedAt: now, updatedAt: now };
+                const copy = {
+                    ...session,
+                    status: 'active',
+                    lastAccountedAt: now,
+                    updatedAt: now,
+                    ...(session.nextReviewAt === null || session.due
+                        ? {}
+                        : { nextReviewAt: now + Math.max(0, session.nextDueActiveMs - session.activeMs) }),
+                };
                 delete copy.pauseReason;
                 resumed.sessions[id] = copy;
             }
@@ -1900,14 +1908,67 @@ export class ContinuousExecutionManager {
                 });
             }
             else {
-                updated.push({ ...action, status: 'executed', executedAt: now });
+                // Pending until the scheduler confirms a launch or queue placement.
+                updated.push(action);
             }
         }
         return updated;
     }
+    async confirmSessionReviewMechanicalActions(workspace, deliveries) {
+        if (deliveries.length === 0)
+            return;
+        const now = this.now();
+        await this.mutateSessionReview(workspace, now, (review, base) => {
+            const actions = { ...review.actions };
+            let changed = false;
+            for (const delivery of deliveries) {
+                const action = actions[delivery.actionId];
+                if (action === undefined ||
+                    action.status !== 'pending' ||
+                    action.delivery !== 'direct_mechanical') {
+                    continue;
+                }
+                const laneId = action.laneId;
+                let confirmed = false;
+                if (laneId !== undefined) {
+                    for (const execution of Object.values(base.executions)) {
+                        if (execution.rootSessionId !== delivery.rootSessionId)
+                            continue;
+                        const assignment = Object.values(base.assignments).some((attempt) => attempt.executionId === execution.executionId &&
+                            attempt.laneId === laneId &&
+                            (attempt.attemptState === 'intent' ||
+                                attempt.attemptState === 'submitted' ||
+                                attempt.attemptState === 'accepted' ||
+                                attempt.attemptState === 'confirmed'));
+                        const lane = execution.lanes.find((entry) => entry.id === laneId);
+                        const waitKey = `${execution.executionId}\u0000${laneId}`;
+                        const queued = lane?.state === 'capacity_wait' &&
+                            (base.waits[waitKey] !== undefined || lane.capacityWait !== undefined);
+                        if (assignment || queued) {
+                            confirmed = true;
+                            break;
+                        }
+                    }
+                }
+                actions[delivery.actionId] = confirmed
+                    ? { ...action, status: 'executed', executedAt: now }
+                    : {
+                        ...action,
+                        status: 'blocked',
+                        blockedReason: `scheduler did not confirm launch or queue placement for lane "${laneId ?? ''}"`,
+                    };
+                changed = true;
+            }
+            return {
+                review: changed ? { ...review, actions } : review,
+                changed,
+                result: undefined,
+            };
+        });
+    }
     async reconcileSessionReviews(workspace) {
         if (this.disposed || !this.sessionReviewEnabled)
-            return;
+            return [];
         const now = this.now();
         this.knownWorkspaces.add(workspace);
         const launches = await this.mutateSessionReview(workspace, now, (review, base) => {
@@ -2071,8 +2132,8 @@ export class ContinuousExecutionManager {
             return { review: next, changed, result: recorded };
         });
         if (launches === undefined)
-            return;
-        let directMechanicalExecuted = false;
+            return [];
+        const mechanicalDeliveries = [];
         for (const launch of launches ?? []) {
             const key = `${foldPath(workspace)}\u0000${launch.record.reviewId}`;
             if (this.sessionReviewRunning.has(key))
@@ -2191,12 +2252,31 @@ export class ContinuousExecutionManager {
                         ? undefined
                         : base.authorizations[activeExecution.authorizationId];
                     const occupiedWriters = activeExecution?.lanes.filter((lane) => ['reserved', 'preparing', 'starting', 'running', 'recovering'].includes(lane.state)).length ?? 0;
+                    const schedulerEnvironment = activeExecution === undefined ? undefined : this.runtimeEnvironment(workspace, base);
+                    const readyLaneIds = [];
+                    const unavailableLaneReasons = {};
+                    if (activeExecution !== undefined && schedulerEnvironment !== undefined) {
+                        for (const lane of activeExecution.lanes) {
+                            if (!['ready', 'planned', 'capacity_wait'].includes(lane.state))
+                                continue;
+                            const eligibility = evaluateReviewLaneAction(base, activeExecution.executionId, lane.id, schedulerEnvironment);
+                            if (eligibility.eligible)
+                                readyLaneIds.push(lane.id);
+                            else
+                                unavailableLaneReasons[lane.id] = eligibility.reason ?? 'lane is unavailable';
+                        }
+                    }
+                    const ownerDecisionObligationIds = validated.value.result.obligations
+                        .filter((obligation) => obligation.requiresOwnerDecision === true)
+                        .map((obligation) => obligation.id);
                     const proposals = validated.value.actions.map((action) => ({
                         ...(action.id === undefined ? {} : { id: action.id }),
                         kind: action.kind,
                         description: action.description,
                         owner: action.owner,
                         ...(action.obligationId === undefined ? {} : { obligationId: action.obligationId }),
+                        ...(action.bottleneckId === undefined ? {} : { bottleneckId: action.bottleneckId }),
+                        ...(action.findingId === undefined ? {} : { findingId: action.findingId }),
                         ...(action.laneId === undefined ? {} : { laneId: action.laneId }),
                         ...(action.expectedEffect === undefined
                             ? {}
@@ -2211,26 +2291,29 @@ export class ContinuousExecutionManager {
                         createdAt: now,
                         findings: validated.value.findings,
                         proposals,
+                        ownerDecisionObligationIds,
                         ...(authorization === undefined || activeExecution === undefined
                             ? {}
                             : {
                                 authority: {
                                     authorization,
-                                    readyLaneIds: activeExecution.lanes
-                                        .filter((lane) => ['ready', 'planned', 'capacity_wait'].includes(lane.state))
-                                        .map((lane) => lane.id),
+                                    readyLaneIds,
+                                    unavailableLaneReasons,
                                     availableCapacity: Math.max(0, Math.min(activeExecution.writingLimit, activeExecution.maxWriteLanes) -
                                         occupiedWriters),
                                 },
                             }),
                     });
                     const treeSessionIds = new Set(launch.capture.treeSessionIds);
-                    const previousBottlenecks = Object.values(review.bottlenecks).filter((bottleneck) => treeSessionIds.has(bottleneck.subject) ||
-                        bottleneck.subject === launch.capture.rootSessionId);
+                    const previousBottlenecks = Object.values(review.bottlenecks).filter((bottleneck) => bottleneck.rootSessionId === launch.capture.rootSessionId ||
+                        (bottleneck.rootSessionId === undefined &&
+                            (treeSessionIds.has(bottleneck.subject) ||
+                                bottleneck.subject === launch.capture.rootSessionId)));
                     const modelBottlenecks = validated.value.bottlenecks;
                     const observedCauses = new Set(modelBottlenecks.map((bottleneck) => bottleneck.cause));
                     const bottleneckAssessment = assessSessionReviewBottlenecks({
                         now,
+                        rootSessionId: launch.capture.rootSessionId,
                         previous: previousBottlenecks,
                         actions: actionPlan.actions,
                         observations: [
@@ -2240,7 +2323,9 @@ export class ContinuousExecutionManager {
                                 description: bottleneck.description,
                                 owner: bottleneck.owner,
                                 subject: bottleneck.subject,
-                                evidence: 'semantic review reported this bottleneck',
+                                ...(bottleneck.releaseObserved === true ? { releaseObserved: true } : {}),
+                                ...(bottleneck.changedObserved === true ? { changedObserved: true } : {}),
+                                evidence: bottleneck.evidence ?? 'semantic review reported this bottleneck',
                             })),
                             ...previousBottlenecks
                                 .filter((bottleneck) => bottleneck.status !== 'released' && !observedCauses.has(bottleneck.cause))
@@ -2319,6 +2404,14 @@ export class ContinuousExecutionManager {
                 if (completion.actions.length > 0) {
                     deliveredActions = await this.deliverSessionReviewActions(workspace, launch.capture.rootSessionId, completion.record, completion.actions, completion.state, now);
                     const statusById = new Map(deliveredActions.map((action) => [action.id, action]));
+                    for (const action of deliveredActions) {
+                        if (action.status === 'pending' && action.delivery === 'direct_mechanical') {
+                            mechanicalDeliveries.push({
+                                actionId: action.id,
+                                rootSessionId: launch.capture.rootSessionId,
+                            });
+                        }
+                    }
                     await this.mutateSessionReview(workspace, now, (review) => {
                         const actions = { ...review.actions };
                         let changed = false;
@@ -2348,9 +2441,6 @@ export class ContinuousExecutionManager {
                             };
                             changed = true;
                         }
-                        if (deliveredActions.some((action) => action.status === 'executed') && actions) {
-                            directMechanicalExecuted ||= deliveredActions.some((action) => action.status === 'executed' && action.delivery === 'direct_mechanical');
-                        }
                         return {
                             review: changed ? { ...review, actions, ownerDecisions: decisions } : review,
                             changed,
@@ -2364,8 +2454,7 @@ export class ContinuousExecutionManager {
                 this.sessionReviewRunning.delete(key);
             }
         }
-        if (directMechanicalExecuted)
-            void this.requestReconcile(workspace).catch(() => undefined);
+        return mechanicalDeliveries;
     }
     async recordOwnerEvent(event) {
         if (this.disposed)
@@ -3539,39 +3628,61 @@ export class ContinuousExecutionManager {
         if (this.disposed || (!this.enabled && !this.sessionReviewEnabled))
             return;
         await this.reconcileChangeLeadInputs(workspace);
-        if (this.sessionReviewEnabled)
-            await this.reconcileSessionReviews(workspace);
-        if (!this.enabled)
+        const pendingMechanicalDeliveries = this.sessionReviewEnabled
+            ? await this.reconcileSessionReviews(workspace)
+            : [];
+        const finish = async () => {
+            if (pendingMechanicalDeliveries.length > 0) {
+                await this.confirmSessionReviewMechanicalActions(workspace, pendingMechanicalDeliveries);
+            }
+        };
+        if (!this.enabled) {
+            await finish();
             return;
+        }
         let loaded = await this.readVerified(workspace);
-        if (loaded.status !== 'ok')
+        if (loaded.status !== 'ok') {
+            await finish();
             return;
+        }
         const active = (state) => Object.values(state.executions).some((summary) => summary.state !== 'stopped' &&
             summary.state !== 'stopping' &&
             summary.state !== 'completed' &&
             summary.state !== 'failed' &&
             state.stopped[summary.executionId] === undefined);
-        if (!active(loaded.state))
+        if (!active(loaded.state)) {
+            await finish();
             return;
+        }
         await this.runAssessmentCycle(workspace);
         await this.deliverLeadReturns(workspace);
         loaded = await this.readVerified(workspace);
-        if (loaded.status !== 'ok' || !active(loaded.state))
+        if (loaded.status !== 'ok' || !active(loaded.state)) {
+            await finish();
             return;
+        }
         const capability = this.runtimeAvailability();
-        if (!capability.ok)
+        if (!capability.ok) {
+            await finish();
             return;
+        }
         await this.prepareWorktrees(workspace, loaded.state);
         loaded = await this.readVerified(workspace);
-        if (loaded.status !== 'ok' || !active(loaded.state))
+        if (loaded.status !== 'ok' || !active(loaded.state)) {
+            await finish();
             return;
+        }
         const state = loaded.state;
         const adapter = this.options.runtime;
-        if (adapter === undefined)
+        if (adapter === undefined) {
+            await finish();
             return;
+        }
         const adapterEnvironment = this.runtimeEnvironment(workspace, state);
-        if (adapterEnvironment === undefined)
+        if (adapterEnvironment === undefined) {
+            await finish();
             return;
+        }
         const observedGenerations = new Map(Object.values(state.executions).map((summary) => [
             summary.executionId,
             summary.cancellationGeneration,
@@ -3713,6 +3824,7 @@ export class ContinuousExecutionManager {
         finally {
             scheduler.dispose();
         }
+        await finish();
     }
     async recordSessionAdmissionMilestone(workspace, _state) {
         // Admission changes are persisted by scheduler state writes; a scope change

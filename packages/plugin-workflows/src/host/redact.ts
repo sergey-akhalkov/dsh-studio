@@ -6,13 +6,87 @@
  * leak a credential.
  */
 
-/** Object keys that always hide their value. */
-const SECRET_KEY =
-  /^(?:authorization|proxy-authorization|token|api[_-]?key|apikey|password|secret|cookie)$/iu
+/** Secret-named object fields and standard composite environment names. */
+function isSecretKeyName(key: string): boolean {
+  if (
+    /^(?:authorization|proxy-authorization|token|api[_-]?key|apikey|password|passwd|secret|cookie)$/iu.test(
+      key,
+    )
+  ) {
+    return true
+  }
+  const words = key
+    .replace(/([a-z0-9])([A-Z])/gu, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/u)
+    .filter((word) => word !== '')
+  if (words.length < 2) return false
+  if (
+    words.some((word) =>
+      [
+        'token',
+        'secret',
+        'password',
+        'passwd',
+        'cookie',
+        'authorization',
+        'credential',
+        'credentials',
+      ].includes(word),
+    )
+  ) {
+    return true
+  }
+  if (words.includes('apikey')) return true
+  return (
+    words.includes('key') &&
+    words.some((word) => ['api', 'access', 'private', 'auth', 'signing'].includes(word))
+  )
+}
 
 /** A secret key followed by a value, quoted or bare, anywhere in free text. */
-const SECRET_KEY_VALUE =
-  /\b(?:authorization|proxy-authorization|token|api[_-]?key|apikey|password|secret|cookie)\b\s*\\?["']?\s*[:=]/iu
+const SECRET_KEY_VALUE_CANDIDATE =
+  /(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)(["']?)(\s*\\?["']?\s*)[:=]/gu
+
+function hasSecretKeyValue(text: string): boolean {
+  for (const match of text.matchAll(SECRET_KEY_VALUE_CANDIDATE)) {
+    const key = match[1]
+    if (key !== undefined && isSecretKeyName(key)) return true
+  }
+  return false
+}
+
+const PRIVATE_PATH_UNQUOTED =
+  /(?<![\w.~-])(?:[A-Za-z]:[\\/][^\s"'`<>|,;]*|\\\\[^\s"'`<>|,;]*|\/(?:(?:[^\s"'`<>|,;]*[\\/])+[^\s"'`<>|,;]*|(?:Users|home|root|tmp|var|opt|etc|private|workspace|workspaces)\b[^\s"'`<>|,;]*))/gu
+
+const PRIVATE_PATH_QUOTED = /(["'`])((?:[A-Za-z]:[\\/]|\\\\|\/)[^"'`\r\n<>|,;]*?)\1/gu
+
+/**
+ * Replace absolute private paths with a marker or their bounded basename.
+ * Quoted paths may contain spaces; unquoted paths end at the first delimiter.
+ */
+export function redactPrivatePaths(
+  text: string,
+  replacement: 'basename' | 'marker' = 'basename',
+): string {
+  const replace = (raw: string): string => {
+    const trimmed = raw.replace(/[).:]+$/u, '')
+    const trailing = raw.slice(trimmed.length)
+    if (replacement === 'marker') return `[private-path]${trailing}`
+    const normalized = trimmed.replaceAll('\\', '/').replace(/\/+$/u, '')
+    const base =
+      normalized
+        .split('/')
+        .filter((part) => part !== '')
+        .at(-1) ?? ''
+    return `${base === '' ? '[REDACTED PATH]' : base}${trailing}`
+  }
+  return text
+    .replace(PRIVATE_PATH_QUOTED, (_match, quote: string, path: string) => {
+      return `${quote}${replace(path)}${quote}`
+    })
+    .replace(PRIVATE_PATH_UNQUOTED, (match) => replace(match))
+}
 
 /** An auth scheme followed by a credential, outside a key-value pair. */
 const AUTH_CREDENTIAL = /\b(?:Bearer|Basic|Digest|Negotiate|Token)\s+[A-Za-z0-9._~+/=-]+/iu
@@ -37,7 +111,7 @@ export const REDACTED_PAYLOAD = '[REDACTED PAYLOAD]'
 
 /** The raw, undecoded credential shapes. */
 function hasRawSecretShape(text: string): boolean {
-  return SECRET_KEY_VALUE.test(text) || AUTH_CREDENTIAL.test(text) || PRIVATE_KEY.test(text)
+  return hasSecretKeyValue(text) || AUTH_CREDENTIAL.test(text) || PRIVATE_KEY.test(text)
 }
 
 /** Whether one decoded JSON value contains a secret key or nested JSON text. */
@@ -61,7 +135,7 @@ function scanDecoded(value: unknown, depth: number): boolean {
   }
   if (value !== null && typeof value === 'object') {
     for (const [key, entry] of Object.entries(value)) {
-      if (SECRET_KEY.test(key) || scanDecoded(entry, depth + 1)) return true
+      if (isSecretKeyName(key) || scanDecoded(entry, depth + 1)) return true
     }
   }
   return false
@@ -111,8 +185,9 @@ export function redactText(text: string): string {
       `$1$2${REDACTED}`,
     )
     .replace(
-      /\b(authorization|proxy-authorization|token|api[_-]?key|apikey|password|secret|cookie)\b(["']?)(\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:Basic|Bearer|Digest|Negotiate|Token)\s+[A-Za-z0-9._~+/=-]+|[^\s,;{}]+)/giu,
-      (_match, key: string, quote: string, separator: string) => {
+      /(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)(["']?)(\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:Basic|Bearer|Digest|Negotiate|Token)\s+[A-Za-z0-9._~+/=-]+|[^\s,;{}]+)/giu,
+      (match, key: string, quote: string, separator: string) => {
+        if (!isSecretKeyName(key)) return match
         const value = quote === '' ? REDACTED : `${quote}${REDACTED}${quote}`
         return `${key}${quote}${separator}${value}`
       },
@@ -141,7 +216,7 @@ export function redactValue(value: unknown, depth = 0, seen = new WeakSet<object
   }
   const output: Record<string, unknown> = {}
   for (const [key, entry] of Object.entries(value)) {
-    output[key] = SECRET_KEY.test(key) ? REDACTED : redactValue(entry, depth + 1, seen)
+    output[key] = isSecretKeyName(key) ? REDACTED : redactValue(entry, depth + 1, seen)
   }
   return output
 }

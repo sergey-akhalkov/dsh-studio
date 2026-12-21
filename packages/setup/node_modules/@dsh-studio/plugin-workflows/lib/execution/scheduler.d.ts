@@ -120,6 +120,16 @@ export declare function executionLaneKey(executionId: string, laneId: string): s
 export declare const capacityWaitKey: typeof executionLaneKey;
 /** Current repository and runtime capacity, including pending scheduler reservations. */
 export declare function computeSchedulingCapacity(state: ExecutionRegistryState, environment: SchedulerEnvironment, options?: CapacitySnapshotOptions): SchedulingCapacity;
+export interface ReviewLaneActionEligibility {
+    readonly eligible: boolean;
+    readonly disposition?: 'launch' | 'queue';
+    readonly reason?: string;
+}
+/**
+ * Whether the scheduler could admit or queue a specific lane for a review
+ * corrective action under the current authorization and dependencies.
+ */
+export declare function evaluateReviewLaneAction(state: ExecutionRegistryState, executionId: string, laneId: string, environment: SchedulerEnvironment, options?: CapacitySnapshotOptions): ReviewLaneActionEligibility;
 /** Verify that a recorded capacity wait still names the current saturated resource. */
 export declare function verifyCapacityWait(wait: CapacityWait, state: ExecutionRegistryState, environment: SchedulerEnvironment, options?: CapacitySnapshotOptions): {
     readonly ok: true;

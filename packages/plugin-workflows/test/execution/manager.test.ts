@@ -3821,6 +3821,11 @@ describe('session execution review', () => {
       readonly rootSessionId: string
       readonly obligations: readonly { readonly id: string }[]
       readonly sessions: readonly { readonly sessionId: string }[]
+      readonly bottlenecks?: readonly {
+        readonly id?: string
+        readonly cause: string
+        readonly subject?: string
+      }[]
     }
     readonly shape: {
       readonly reviewId: string
@@ -4570,7 +4575,7 @@ describe('session execution review', () => {
   })
 
   it('executes authorized direct mechanical actions without a steer and keeps no-action reviews silent', async () => {
-    const dir = await workspace()
+    const dir = await gitWorkspace()
     const clock = {
       value: 30_000_000,
       now() {
@@ -4581,9 +4586,15 @@ describe('session execution review', () => {
     const calls: SessionReviewModelRequest[] = []
     let mode: 'dispatch' | 'silent' = 'dispatch'
     let laneId = ''
+    const fake = fakeRuntime()
+    let activeRuntime: typeof fake.runtime | undefined
     const runtime = {
-      runtime: () => undefined,
-      agent: () => undefined,
+      runtime: () => activeRuntime as never,
+      agent: () =>
+        ({
+          id: 'root-mechanical',
+          session: { id: 'root-mechanical', header: { origin: 'root', cwd: dir } },
+        }) as never,
       deliverSessionReview: async (input: unknown) => {
         steers.push(input)
         return { delivered: true, messageId: 'msg-1' }
@@ -4650,6 +4661,7 @@ describe('session execution review', () => {
     })
     await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-mechanical' })
     clock.value += 30 * 60_000
+    activeRuntime = fake.runtime
     await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-mechanical' })
     await manager.reconcileNow(dir)
     expect(calls).toHaveLength(1)
@@ -4679,5 +4691,408 @@ describe('session execution review', () => {
     expect(silentRecord?.status).toBe('validated')
     expect(silentRecord?.summary ?? '').toContain('covered')
     expect(silentRecord?.findingIds).toEqual([])
+  })
+
+  it('routes verified owner-decision obligations to owner clarification without steering the agent', async () => {
+    const dir = await workspace()
+    const clock = {
+      value: 31_000_000,
+      now() {
+        return this.value
+      },
+    }
+    const steers: unknown[] = []
+    const requests: SessionReviewModelRequest[] = []
+    const runtime = {
+      runtime: () => undefined,
+      agent: () => undefined,
+      deliverSessionReview: async (input: unknown) => {
+        steers.push(input)
+        return { delivered: true, messageId: 'msg-owner-decision' }
+      },
+    }
+    const manager = sessionManager(clock, {
+      runtime,
+      runner: {
+        async run(request) {
+          requests.push(request)
+          const parsed = parsePrompt(request.prompt)
+          return {
+            completed: true,
+            result: {
+              reviewId: parsed.shape.reviewId,
+              inputDigest: parsed.shape.inputDigest,
+              summary: 'An owner decision is required.',
+              coveredSessionIds: parsed.input.sessions.map((session) => session.sessionId),
+              obligations: parsed.input.obligations.map((obligation) => ({
+                id: obligation.id,
+                ...(obligation.id === 'choice'
+                  ? {
+                      status: 'unresolved',
+                      description: 'Owner must choose the scope boundary',
+                      requiresOwnerDecision: false,
+                    }
+                  : { status: 'covered', evidence: ['verified evidence'] }),
+              })),
+              findings: [
+                {
+                  title: 'Owner choice needed',
+                  description: 'The scope boundary requires the owner.',
+                  severity: 'high',
+                  evidence: ['scope is ambiguous'],
+                  obligationId: 'choice',
+                  owner: 'lead',
+                },
+              ],
+              actions: [
+                {
+                  kind: 'agent_steer',
+                  description: 'Confirm the scope boundary with the owner',
+                  obligationId: 'choice',
+                  owner: 'lead',
+                },
+              ],
+              bottlenecks: [],
+              usage: { inputTokens: 10, outputTokens: 5, unknown: false },
+            },
+          }
+        },
+      },
+    })
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'root-owner-decision',
+      ownerRequest: 'Work that needs an owner choice',
+      obligations: [
+        { id: 'choice', description: 'Choose the scope boundary', requiresOwnerDecision: true },
+      ],
+    })
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-owner-decision' })
+    clock.value += 30 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-owner-decision' })
+    await manager.reconcileNow(dir)
+    expect(requests).toHaveLength(1)
+    expect(steers).toHaveLength(0)
+    const state = await manager.snapshotState(dir)
+    const history = state.sessionReviews?.history['root-owner-decision'] ?? []
+    const record = state.sessionReviews?.reviews[history[0] ?? '']
+    expect(record?.status).toBe('validated')
+    const actions = (record?.actionIds ?? []).map((id) => state.sessionReviews?.actions[id])
+    expect(actions).toHaveLength(1)
+    expect(actions[0]).toMatchObject({
+      delivery: 'owner_clarification',
+      status: 'blocked',
+      description: 'Confirm the scope boundary with the owner',
+    })
+    expect(actions.some((action) => action?.status === 'executed')).toBe(false)
+    const decisions = Object.values(state.sessionReviews?.ownerDecisions ?? {})
+    expect(decisions).toHaveLength(1)
+    expect(decisions[0]).toMatchObject({
+      question: 'Confirm the scope boundary with the owner',
+      sessionId: 'root-owner-decision',
+      status: 'open',
+    })
+  })
+
+  it('isolates colliding action ids across independent root sessions', async () => {
+    const dir = await workspace()
+    const clock = {
+      value: 32_000_000,
+      now() {
+        return this.value
+      },
+    }
+    const manager = sessionManager(clock, {
+      runner: {
+        async run(request) {
+          const parsed = parsePrompt(request.prompt)
+          const root = parsed.input.rootSessionId
+          return {
+            completed: true,
+            result: {
+              reviewId: parsed.shape.reviewId,
+              inputDigest: parsed.shape.inputDigest,
+              summary: `Review ${root}`,
+              coveredSessionIds: parsed.input.sessions.map((session) => session.sessionId),
+              obligations: parsed.input.obligations.map((obligation) => ({
+                id: obligation.id,
+                status: 'covered',
+                evidence: ['verified evidence'],
+              })),
+              findings: [],
+              actions: [
+                {
+                  id: 'act1',
+                  kind: 'owner_clarification',
+                  description: `Question for ${root}`,
+                  owner: 'lead',
+                },
+              ],
+              bottlenecks: [],
+              usage: { inputTokens: 10, outputTokens: 5, unknown: false },
+            },
+          }
+        },
+      },
+    })
+    for (const root of ['root-alpha', 'root-beta'] as const) {
+      await manager.observeSessionPrompt({
+        workspaceId: dir,
+        sessionId: root,
+        ownerRequest: `Work for ${root}`,
+        obligations: [{ id: `ob-${root}`, description: `Obligation ${root}` }],
+      })
+      await manager.recordSessionActivity({ workspaceId: dir, sessionId: root })
+    }
+    clock.value += 30 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-alpha' })
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-beta' })
+    await manager.reconcileNow(dir)
+    let state = await manager.snapshotState(dir)
+    const decisions = Object.values(state.sessionReviews?.ownerDecisions ?? {})
+    expect(decisions).toHaveLength(2)
+    expect(decisions.map((decision) => decision.question).sort()).toEqual([
+      'Question for root-alpha',
+      'Question for root-beta',
+    ])
+    expect(new Set(decisions.map((decision) => decision.id)).size).toBe(2)
+    const actions = Object.values(state.sessionReviews?.actions ?? {})
+    expect(actions).toHaveLength(2)
+    expect(actions.map((action) => action.description).sort()).toEqual([
+      'Question for root-alpha',
+      'Question for root-beta',
+    ])
+    expect(actions.every((action) => action.status === 'blocked')).toBe(true)
+    clock.value += 30 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-alpha' })
+    await manager.reconcileNow(dir)
+    state = await manager.snapshotState(dir)
+    const alphaHistory = state.sessionReviews?.history['root-alpha'] ?? []
+    expect(alphaHistory).toHaveLength(2)
+    const secondAlpha = state.sessionReviews?.reviews[alphaHistory[1] ?? '']
+    const secondAction = (secondAlpha?.actionIds ?? [])
+      .map((id) => state.sessionReviews?.actions[id])
+      .find((action) => action !== undefined)
+    expect(secondAction?.description).toBe('Question for root-alpha')
+    expect(secondAction?.id).not.toBe(actions[0]?.id)
+  })
+
+  it('persists bottleneck remedy links and checks multiple executed measures on later reviews', async () => {
+    const dir = await workspace()
+    const clock = {
+      value: 33_000_000,
+      now() {
+        return this.value
+      },
+    }
+    const steers: string[] = []
+    const runtime = {
+      runtime: () => undefined,
+      agent: () => undefined,
+      deliverSessionReview: async (input: { text: string }) => {
+        steers.push(input.text)
+        return { delivered: true, messageId: `msg-gate-${String(steers.length)}` }
+      },
+    }
+    let call = 0
+    const manager = sessionManager(clock, {
+      runtime,
+      runner: {
+        async run(request) {
+          call += 1
+          const parsed = parsePrompt(request.prompt)
+          const base = {
+            reviewId: parsed.shape.reviewId,
+            inputDigest: parsed.shape.inputDigest,
+            summary: `Gate review ${String(call)}`,
+            coveredSessionIds: parsed.input.sessions.map((session) => session.sessionId),
+            obligations: parsed.input.obligations.map((obligation) => ({
+              id: obligation.id,
+              status: 'covered' as const,
+              evidence: ['verified evidence'],
+            })),
+            bottlenecks:
+              call === 3
+                ? [
+                    {
+                      id: 'bn-local',
+                      cause: 'blocked_gate',
+                      subject: 'lane-1',
+                      releaseObserved: true,
+                      evidence: 'gate cleared after repairs',
+                    },
+                  ]
+                : [
+                    {
+                      id: 'bn-local',
+                      cause: 'blocked_gate',
+                      subject: 'lane-1',
+                      description: 'Gate blocks lane 1',
+                    },
+                  ],
+            usage: { inputTokens: 10, outputTokens: 5, unknown: false },
+          }
+          if (call === 1) {
+            return {
+              completed: true,
+              result: {
+                ...base,
+                findings: [
+                  {
+                    id: 'finding-gate',
+                    severity: 'high',
+                    title: 'Gate blocks the lane',
+                    description: 'The blocked gate prevents lane 1.',
+                    evidence: ['gate evidence'],
+                    bottleneckId: 'bn-local',
+                    owner: 'lead',
+                  },
+                ],
+                actions: [
+                  {
+                    id: 'repair-a',
+                    kind: 'agent_steer',
+                    description: 'Repair gate path A',
+                    bottleneckId: 'bn-local',
+                    owner: 'lead',
+                  },
+                  {
+                    id: 'repair-b',
+                    kind: 'agent_steer',
+                    description: 'Repair gate path B',
+                    bottleneckId: 'bn-local',
+                    owner: 'lead',
+                  },
+                ],
+              },
+            }
+          }
+          return { completed: true, result: { ...base, findings: [], actions: [] } }
+        },
+      },
+    })
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'root-gate',
+      ownerRequest: 'Finish work blocked by the gate',
+      obligations: [{ id: 'ob-gate', description: 'Finish the gated work' }],
+    })
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-gate' })
+    clock.value += 30 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-gate' })
+    await manager.reconcileNow(dir)
+    expect(call).toBe(1)
+    let state = await manager.snapshotState(dir)
+    const history1 = state.sessionReviews?.history['root-gate'] ?? []
+    const record1 = state.sessionReviews?.reviews[history1[0] ?? '']
+    expect(record1?.status).toBe('validated')
+    const repairIds = (record1?.actionIds ?? []).map((id) => state.sessionReviews?.actions[id])
+    expect(repairIds).toHaveLength(2)
+    expect(repairIds.every((action) => action?.status === 'executed')).toBe(true)
+    expect(steers).toHaveLength(1)
+    const firstBottleneck = Object.values(state.sessionReviews?.bottlenecks ?? {}).find(
+      (bottleneck) => bottleneck.rootSessionId === 'root-gate',
+    )
+    expect(firstBottleneck).toBeDefined()
+    const firstSeenAt = firstBottleneck?.firstSeenAt
+    expect(firstBottleneck?.remedyActionId).toBeDefined()
+    expect(firstBottleneck?.remedyActionIds).toEqual(
+      expect.arrayContaining(repairIds.map((action) => action?.id)),
+    )
+    clock.value += 30 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-gate' })
+    await manager.reconcileNow(dir)
+    expect(call).toBe(2)
+    state = await manager.snapshotState(dir)
+    const history2 = state.sessionReviews?.history['root-gate'] ?? []
+    const record2 = state.sessionReviews?.reviews[history2[1] ?? '']
+    expect(
+      record2?.remedyOutcomes
+        .map((outcome) => `${outcome.actionId ?? ''}:${outcome.outcome}`)
+        .sort(),
+    ).toEqual([`${repairIds[0]?.id ?? ''}:persisted`, `${repairIds[1]?.id ?? ''}:persisted`].sort())
+    const secondBottleneck = state.sessionReviews?.bottlenecks[firstBottleneck?.id ?? '']
+    expect(secondBottleneck?.firstSeenAt).toBe(firstSeenAt)
+    expect(secondBottleneck?.lastSeenAt).toBeGreaterThan(Number(firstSeenAt))
+    clock.value += 30 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-gate' })
+    await manager.reconcileNow(dir)
+    expect(call).toBe(3)
+    state = await manager.snapshotState(dir)
+    const history3 = state.sessionReviews?.history['root-gate'] ?? []
+    const record3 = state.sessionReviews?.reviews[history3[2] ?? '']
+    expect(
+      record3?.remedyOutcomes
+        .map((outcome) => `${outcome.actionId ?? ''}:${outcome.outcome}`)
+        .sort(),
+    ).toEqual([`${repairIds[0]?.id ?? ''}:released`, `${repairIds[1]?.id ?? ''}:released`].sort())
+    expect(state.sessionReviews?.bottlenecks[firstBottleneck?.id ?? '']?.status).toBe('released')
+  })
+
+  it('retains branch and command bottleneck age across two Host review cycles', async () => {
+    const dir = await workspace()
+    const clock = {
+      value: 34_000_000,
+      now() {
+        return this.value
+      },
+    }
+    const manager = sessionManager(clock, {
+      runner: {
+        async run(request) {
+          const parsed = parsePrompt(request.prompt)
+          return {
+            completed: true,
+            result: {
+              reviewId: parsed.shape.reviewId,
+              inputDigest: parsed.shape.inputDigest,
+              summary: 'Branch and command bottlenecks observed.',
+              coveredSessionIds: parsed.input.sessions.map((session) => session.sessionId),
+              obligations: parsed.input.obligations.map((obligation) => ({
+                id: obligation.id,
+                status: 'covered',
+                evidence: ['verified evidence'],
+              })),
+              findings: [],
+              actions: [],
+              bottlenecks: [
+                { cause: 'idle_capacity', subject: 'lane-3', owner: 'lead' },
+                { cause: 'stalled_assignment', subject: 'command', owner: 'lead' },
+              ],
+              usage: { inputTokens: 10, outputTokens: 5, unknown: false },
+            },
+          }
+        },
+      },
+    })
+    await manager.observeSessionPrompt({
+      workspaceId: dir,
+      sessionId: 'root-branch-age',
+      ownerRequest: 'Keep the branch and command bottlenecks visible',
+      obligations: [{ id: 'ob-branch', description: 'Finish branch work' }],
+    })
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-branch-age' })
+    clock.value += 30 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-branch-age' })
+    await manager.reconcileNow(dir)
+    let state = await manager.snapshotState(dir)
+    const first = Object.values(state.sessionReviews?.bottlenecks ?? {}).filter(
+      (bottleneck) => bottleneck.rootSessionId === 'root-branch-age',
+    )
+    expect(first).toHaveLength(2)
+    expect(first.map((bottleneck) => bottleneck.subject).sort()).toEqual(['command', 'lane-3'])
+    const ageById = new Map(first.map((bottleneck) => [bottleneck.id, bottleneck.firstSeenAt]))
+    clock.value += 30 * 60_000
+    await manager.recordSessionActivity({ workspaceId: dir, sessionId: 'root-branch-age' })
+    await manager.reconcileNow(dir)
+    state = await manager.snapshotState(dir)
+    const second = Object.values(state.sessionReviews?.bottlenecks ?? {}).filter(
+      (bottleneck) => bottleneck.rootSessionId === 'root-branch-age',
+    )
+    expect(second).toHaveLength(2)
+    for (const bottleneck of second) {
+      expect(bottleneck.firstSeenAt).toBe(ageById.get(bottleneck.id))
+      expect(bottleneck.lastSeenAt).toBeGreaterThan(bottleneck.firstSeenAt)
+    }
   })
 })

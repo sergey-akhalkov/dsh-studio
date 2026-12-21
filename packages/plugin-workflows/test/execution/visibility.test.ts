@@ -31,6 +31,16 @@ import {
   unavailableExecutionProjection,
 } from '../../src/host/execution/projection.ts'
 import { computeSchedulingCapacity } from '../../src/host/execution/scheduler.ts'
+import {
+  advanceSessionReviewClocks,
+  applyValidatedSessionReview,
+  captureSessionReview,
+  closeSessionReview,
+  emptySessionReviewState,
+  observeSessionReview,
+  recordSessionReviewActivity,
+  validateSessionReviewResult,
+} from '../../src/host/execution/session-review.ts'
 import { sessionRuns } from '../../src/host/projection.ts'
 import { call, elements, text as elementText, loadClientModules } from '../client-harness.ts'
 
@@ -2452,5 +2462,357 @@ describe('session execution review visibility', () => {
     expect(headers.length).toBeGreaterThan(0)
     expect(headers.every((element) => element.props.scope === 'col')).toBe(true)
     expect(rendered.filter((element) => element.type === 'button')).toHaveLength(0)
+  })
+
+  it('binds validated finding and action ids to each review so neighbors cannot leak through health and runs', async () => {
+    const interval = 1_800_000
+    const base = NOW - 3_600_000
+    let state = emptySessionReviewState()
+    for (const [sessionId, label] of [
+      ['session-a', 'A'],
+      ['session-b', 'B'],
+    ] as const) {
+      state = observeSessionReview(
+        state,
+        {
+          workspaceId: OWN,
+          sessionId,
+          ownerRequest: `Request ${label}`,
+          obligations: [{ id: `ob-${label}`, description: `Work ${label}` }],
+        },
+        base,
+        interval,
+      ).state
+    }
+    const at = base + interval
+    state = advanceSessionReviewClocks(state, at, interval)
+    const applyFor = (sessionId: 'session-a' | 'session-b', label: 'A' | 'B') => {
+      const captured = captureSessionReview(state, sessionId, at)
+      if (!captured.ok) throw new Error(captured.reason)
+      const validated = validateSessionReviewResult(
+        captured.capture,
+        {
+          reviewId: captured.capture.reviewId,
+          inputDigest: captured.capture.inputDigest,
+          summary: `Review ${label}`,
+          coveredSessionIds: captured.capture.treeSessionIds,
+          obligations: captured.capture.obligations.map((obligation) => ({
+            id: obligation.id,
+            status: 'covered',
+            evidence: ['verified evidence'],
+          })),
+          findings: [
+            {
+              id: 'f1',
+              severity: 'high',
+              title: `Finding ${label}`,
+              description: `Finding ${label} detail`,
+              evidence: [],
+            },
+          ],
+          actions: [
+            {
+              id: 'a1',
+              kind: 'agent_steer',
+              description: `Steer ${label}`,
+              owner: 'lead',
+            },
+          ],
+          bottlenecks: [],
+        },
+        at,
+      )
+      if (!validated.ok) throw new Error(validated.reason)
+      const record = {
+        reviewId: captured.capture.reviewId,
+        rootSessionId: sessionId,
+        workspaceId: OWN,
+        treeSessionIds: captured.capture.treeSessionIds,
+        triggerSessionIds: captured.capture.triggerSessionIds,
+        cause: 'timer' as const,
+        status: 'validated' as const,
+        capturedAt: captured.capture.capturedAt,
+        inputDigest: captured.capture.inputDigest,
+        attempts: 1,
+        retries: 0,
+        validatedAt: at,
+        nextReviewAt: at + interval,
+        coveredSessionIds: validated.value.result.coveredSessionIds,
+        coveredObligations: validated.value.coveredObligations,
+        uncoveredObligations: validated.value.uncoveredObligations,
+        missingObligations: validated.value.missingObligations,
+        redFlagIds: captured.capture.redFlags.map((flag) => flag.id),
+        findingIds: validated.value.findings.map((finding) => finding.id),
+        actionIds: validated.value.actions.map((action) => action.id),
+        remedyOutcomes: [],
+        usage: {
+          timer: { runs: 1, inputTokens: 10, outputTokens: 5, unknown: false },
+          events: { runs: 0, inputTokens: 0, outputTokens: 0, unknown: false },
+          retries: 0,
+        },
+        inputPreview: captured.capture.storedPreview,
+      }
+      state = applyValidatedSessionReview(state, captured.capture, validated.value, record, at)
+      return { record, validated }
+    }
+    const alpha = applyFor('session-a', 'A')
+    const beta = applyFor('session-b', 'B')
+    expect(alpha.validated.value.findings[0]?.id).not.toBe(beta.validated.value.findings[0]?.id)
+    expect(alpha.validated.value.actions[0]?.id).not.toBe(beta.validated.value.actions[0]?.id)
+    expect(Object.keys(state.findings)).toHaveLength(2)
+    expect(Object.keys(state.actions)).toHaveLength(2)
+    expect(alpha.record.findingIds).not.toEqual(beta.record.findingIds)
+    expect(alpha.record.actionIds).not.toEqual(beta.record.actionIds)
+    const registry: ExecutionRegistryState = { ...EMPTY_EXECUTION_REGISTRY, sessionReviews: state }
+    const projection = projectExecutionStatus(registry, { workspaceId: OWN, now: at })
+    const workspace = await mkdtemp(join(tmpdir(), 'workflows-review-isolation-'))
+    TEMP_DIRECTORIES.push(workspace)
+    const services: WorkflowApiServices = {
+      agents: {
+        get: (id) => (id === 'session-a' || id === 'session-b' ? { session: { id } } : undefined),
+      },
+      workingDirectory: { get: () => workspace },
+      journal: { read: async () => ({ records: [], next: undefined }) } as never,
+      healthFor: () =>
+        ({
+          snapshot: () => ({ listenerCount: 1, journalWritable: true, triggerCount: 0 }),
+          stateFor: () => 'healthy',
+        }) as never,
+      triggers: [],
+      executionStatusFor: () => projection,
+    }
+    const routes = createWorkflowRoutes(services)
+    const healthRoute = routes.find((entry) => entry.path === HEALTH_ROUTE)
+    const runsRoute = routes.find((entry) => entry.path === RUNS_ROUTE)
+    const healthFor = async (session: string) => {
+      const response = await healthRoute?.fetch(
+        new Request(`http://localhost${HEALTH_ROUTE}?session=${session}`),
+      )
+      expect(response?.status).toBe(200)
+      return JSON.stringify(await response?.json())
+    }
+    const runsFor = async (session: string) => {
+      const response = await runsRoute?.fetch(
+        new Request(`http://localhost${RUNS_ROUTE}?session=${session}`),
+      )
+      expect(response?.status).toBe(200)
+      return JSON.stringify(await response?.json())
+    }
+    for (const [session, own, neighbor] of [
+      ['session-a', 'A', 'B'],
+      ['session-b', 'B', 'A'],
+    ] as const) {
+      const health = await healthFor(session)
+      expect(health).toContain(`Finding ${own}`)
+      expect(health).toContain(`Steer ${own}`)
+      expect(health).not.toContain(`Finding ${neighbor}`)
+      expect(health).not.toContain(`Steer ${neighbor}`)
+      const runs = await runsFor(session)
+      expect(runs).toContain(`Finding ${own}`)
+      expect(runs).toContain(`Steer ${own}`)
+      expect(runs).not.toContain(`Finding ${neighbor}`)
+      expect(runs).not.toContain(`Steer ${neighbor}`)
+    }
+  })
+
+  it('redacts composite environment secrets and quoted Windows paths with spaces from observations and projections', async () => {
+    const interval = 1_800_000
+    const secretValue = 'FAKE_EXAMPLE_42'
+    const privatePath = `${String.fromCharCode(67)}:\\Users\\Alice Smith\\Private\\client-a\\notes.txt`
+    const state = observeSessionReview(
+      emptySessionReviewState(),
+      {
+        workspaceId: OWN,
+        sessionId: 'session-secret',
+        ownerRequest: `Use GITHUB_TOKEN=${secretValue} on "${privatePath}"`,
+        obligations: [
+          {
+            id: 'ob-secret',
+            description: `Run GITHUB_TOKEN=${secretValue} before syncing`,
+          },
+          {
+            id: 'ob-path',
+            description: `Open "${privatePath}"`,
+          },
+        ],
+      },
+      NOW,
+      interval,
+    ).state
+    const registry: ExecutionRegistryState = { ...EMPTY_EXECUTION_REGISTRY, sessionReviews: state }
+    const projection = projectExecutionStatus(registry, { workspaceId: OWN, now: NOW })
+    const workspace = await mkdtemp(join(tmpdir(), 'workflows-review-redact-'))
+    TEMP_DIRECTORIES.push(workspace)
+    const services: WorkflowApiServices = {
+      agents: { get: (id) => ({ session: { id } }) },
+      workingDirectory: { get: () => workspace },
+      journal: { read: async () => ({ records: [], next: undefined }) } as never,
+      healthFor: () =>
+        ({
+          snapshot: () => ({ listenerCount: 1, journalWritable: true, triggerCount: 0 }),
+          stateFor: () => 'healthy',
+        }) as never,
+      triggers: [],
+      executionStatusFor: () => projection,
+    }
+    const routes = createWorkflowRoutes(services)
+    const healthRoute = routes.find((entry) => entry.path === HEALTH_ROUTE)
+    const response = await healthRoute?.fetch(
+      new Request(`http://localhost${HEALTH_ROUTE}?session=session-secret`),
+    )
+    expect(response?.status).toBe(200)
+    const body = (await response?.json()) as { execution?: ExecutionProjection }
+    const obligations = body.execution?.sessionReviews?.sessions.items[0]?.obligations.items ?? []
+    const secretDescription =
+      obligations.find((obligation) => obligation.id === 'ob-secret')?.description ?? ''
+    const pathDescription =
+      obligations.find((obligation) => obligation.id === 'ob-path')?.description ?? ''
+    expect(secretDescription).not.toContain(secretValue)
+    expect(secretDescription).toMatch(/\[REDACTED/u)
+    expect(pathDescription).not.toContain('Alice Smith')
+    expect(pathDescription).not.toContain('Private\\client-a')
+    expect(pathDescription).toMatch(/\[private-path\]|notes\.txt/u)
+    const serialized = JSON.stringify(body)
+    expect(serialized).not.toContain(secretValue)
+    expect(serialized).not.toContain('Alice Smith')
+  })
+
+  it('recomputes next review after pause and resume and hides explicit null after stop and completion in projections and history', async () => {
+    const interval = 1_800_000
+    const start = 1_000_000
+    let state = observeSessionReview(
+      emptySessionReviewState(),
+      { workspaceId: OWN, sessionId: 'root-timer' },
+      start,
+      interval,
+    ).state
+    const dueAt = start + interval
+    state = advanceSessionReviewClocks(state, dueAt, interval)
+    const captured = captureSessionReview(state, 'root-timer', dueAt)
+    if (!captured.ok) throw new Error(captured.reason)
+    const validated = validateSessionReviewResult(
+      captured.capture,
+      {
+        reviewId: captured.capture.reviewId,
+        inputDigest: captured.capture.inputDigest,
+        summary: 'Reviewed timer',
+        coveredSessionIds: ['root-timer'],
+        obligations: [],
+        findings: [],
+        actions: [],
+        bottlenecks: [],
+      },
+      dueAt,
+    )
+    if (!validated.ok) throw new Error(validated.reason)
+    const record = {
+      reviewId: captured.capture.reviewId,
+      rootSessionId: 'root-timer',
+      workspaceId: OWN,
+      treeSessionIds: ['root-timer'],
+      triggerSessionIds: ['root-timer'],
+      cause: 'timer' as const,
+      status: 'validated' as const,
+      capturedAt: dueAt,
+      inputDigest: captured.capture.inputDigest,
+      attempts: 1,
+      retries: 0,
+      validatedAt: dueAt,
+      nextReviewAt: dueAt + interval,
+      coveredSessionIds: ['root-timer'],
+      coveredObligations: [],
+      uncoveredObligations: [],
+      missingObligations: [],
+      redFlagIds: [],
+      findingIds: [],
+      actionIds: [],
+      remedyOutcomes: [],
+      usage: {
+        timer: { runs: 1, inputTokens: 10, outputTokens: 5, unknown: false },
+        events: { runs: 0, inputTokens: 0, outputTokens: 0, unknown: false },
+        retries: 0,
+      },
+    }
+    state = applyValidatedSessionReview(state, captured.capture, validated.value, record, dueAt)
+    const paused = recordSessionReviewActivity(
+      state,
+      { workspaceId: OWN, sessionId: 'root-timer', waitingForOwner: true },
+      dueAt,
+      interval,
+    ).state
+    const resumeAt = dueAt + 3_600_000
+    const resumed = recordSessionReviewActivity(
+      paused,
+      { workspaceId: OWN, sessionId: 'root-timer', waitingForOwner: false },
+      resumeAt,
+      interval,
+    ).state
+    const projection = projectExecutionStatus(
+      { ...EMPTY_EXECUTION_REGISTRY, sessionReviews: resumed },
+      { workspaceId: OWN, now: resumeAt },
+    )
+    const view = projection.sessionReviews?.sessions.items.find(
+      (session) => session.sessionId === 'root-timer',
+    )
+    const expectedDue = resumeAt + interval
+    expect(view).toMatchObject({
+      status: 'active',
+      due: false,
+      activeMs: interval,
+      remainingActiveMs: interval,
+      nextReviewAt: expectedDue,
+      nextDueAt: expectedDue,
+    })
+    const workspace = await mkdtemp(join(tmpdir(), 'workflows-review-timer-'))
+    TEMP_DIRECTORIES.push(workspace)
+    const rows = await sessionRuns(workspace, 'root-timer', undefined, projection)
+    const activeStep = rows
+      .find((row) => row.source === 'execution')
+      ?.steps.find((step) => step.id === 'session-review:active')
+    expect(activeStep?.evidence).toContain(new Date(expectedDue).toISOString())
+    expect(activeStep?.evidence).not.toContain(new Date(dueAt + interval).toISOString())
+    for (const status of ['stopped', 'completed'] as const) {
+      const closed = closeSessionReview(resumed, 'root-timer', status, resumeAt + 1_000)
+      const closedProjection = projectExecutionStatus(
+        { ...EMPTY_EXECUTION_REGISTRY, sessionReviews: closed },
+        { workspaceId: OWN, now: resumeAt + 2_000 },
+      )
+      const closedView = closedProjection.sessionReviews?.sessions.items.find(
+        (session) => session.sessionId === 'root-timer',
+      )
+      expect(closedView).toMatchObject({ status, nextReviewAt: null, nextDueAt: null })
+      const closedRows = await sessionRuns(workspace, 'root-timer', undefined, closedProjection)
+      const closedStep = closedRows
+        .find((row) => row.source === 'execution')
+        ?.steps.find((step) => step.id === 'session-review:active')
+      expect(closedStep?.evidence).toContain('next due unknown')
+      expect(closedStep?.evidence).not.toContain(new Date(expectedDue).toISOString())
+    }
+
+    let dueState = observeSessionReview(
+      emptySessionReviewState(),
+      { workspaceId: OWN, sessionId: 'root-due' },
+      start,
+      interval,
+    ).state
+    dueState = advanceSessionReviewClocks(dueState, dueAt, interval)
+    const duePaused = recordSessionReviewActivity(
+      dueState,
+      { workspaceId: OWN, sessionId: 'root-due', waitingForOwner: true },
+      dueAt,
+      interval,
+    ).state
+    const dueResumed = recordSessionReviewActivity(
+      duePaused,
+      { workspaceId: OWN, sessionId: 'root-due', waitingForOwner: false },
+      resumeAt,
+      interval,
+    ).state
+    const dueView = projectExecutionStatus(
+      { ...EMPTY_EXECUTION_REGISTRY, sessionReviews: dueResumed },
+      { workspaceId: OWN, now: resumeAt },
+    ).sessionReviews?.sessions.items.find((session) => session.sessionId === 'root-due')
+    expect(dueView?.due).toBe(true)
+    expect(dueView?.nextDueAt).toBe(dueAt)
   })
 })

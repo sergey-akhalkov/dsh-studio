@@ -295,6 +295,7 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     isReviewProcessSession(sessionId: string): boolean;
     private runSessionReviewModel;
     private deliverSessionReviewActions;
+    private confirmSessionReviewMechanicalActions;
     private reconcileSessionReviews;
     recordOwnerEvent(event: OwnerEventInput): Promise<OwnerIntakeResult>;
     begin(caller: ExecutionCaller, input: ExecutionBeginInput): Promise<ExecutionResponse<ExecutionBeginResult>>;
