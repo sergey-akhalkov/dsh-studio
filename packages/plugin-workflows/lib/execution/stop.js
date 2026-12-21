@@ -101,6 +101,7 @@ export function applyDurableStop(state, executionId, at, reason) {
             repeated: true,
             preservedWorktrees: preservedWorktreesFor(state, executionId),
             preservedEvidence: preservedEvidenceFor(state, executionId),
+            releasedLeadSessionIds: [],
         };
     }
     if (execution === undefined) {
@@ -124,6 +125,7 @@ export function applyDurableStop(state, executionId, at, reason) {
             repeated: true,
             preservedWorktrees: preservedWorktreesFor(state, executionId),
             preservedEvidence: preservedEvidenceFor(state, executionId),
+            releasedLeadSessionIds: [],
         };
     }
     const generation = Math.max(execution.cancellationGeneration, state.stopped[executionId]?.generation ?? 0) + 1;
@@ -134,6 +136,7 @@ export function applyDurableStop(state, executionId, at, reason) {
         nextAssessmentAt: null,
     };
     const suspendedLeads = {};
+    const releasedLeadSessionIds = [];
     let suspendedAny = false;
     for (const [change, assignment] of Object.entries(state.changeLeads ?? {})) {
         if (assignment.rootExecutionId !== executionId)
@@ -148,6 +151,10 @@ export function applyDurableStop(state, executionId, at, reason) {
             sessionReleasedAt: at,
             updatedAt: at,
         };
+        if (assignment.leadSessionId !== undefined) {
+            releasedLeadSessionIds.push(assignment.leadSessionId);
+            copy.releasedLeadSessionId = assignment.leadSessionId;
+        }
         delete copy.leadSessionId;
         delete copy.writingCallId;
         suspendedLeads[change] = copy;
@@ -167,6 +174,7 @@ export function applyDurableStop(state, executionId, at, reason) {
         repeated: false,
         preservedWorktrees: preservedWorktreesFor(nextState, executionId),
         preservedEvidence: preservedEvidenceFor(nextState, executionId),
+        releasedLeadSessionIds: [...new Set(releasedLeadSessionIds)],
     };
 }
 /**

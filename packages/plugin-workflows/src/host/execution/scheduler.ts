@@ -2513,6 +2513,7 @@ export function replaceChangeLeadOwner(input: {
   const copy: Record<string, unknown> = { ...updated }
   delete copy.sessionReleasedAt
   delete copy.writingCallId
+  delete copy.releasedLeadSessionId
   const nextAssignment = copy as unknown as ChangeLeadAssignment
   const nextState: ExecutionRegistryState = {
     ...input.state,

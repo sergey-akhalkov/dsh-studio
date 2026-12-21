@@ -181,6 +181,7 @@ export interface ExecutionStopResult {
     readonly admissionEnabled: false;
     readonly cancellationRequested: boolean;
     readonly preservedWorktrees: readonly string[];
+    readonly releasedLeadSessionIds?: readonly string[];
 }
 /** Persistence and manager seams for the execution facade. */
 export interface ExecutionHooks {

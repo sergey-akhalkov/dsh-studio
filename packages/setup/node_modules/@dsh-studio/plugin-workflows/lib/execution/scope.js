@@ -412,6 +412,7 @@ function buildExecutionSummary(authorization, units, config, now, triggers, prev
         bottleneckIds: previous?.bottleneckIds ?? [],
         generation: authorization.generation,
         cancellationGeneration: previous?.cancellationGeneration ?? 0,
+        ...(previous?.changeLeadMode === undefined ? {} : { changeLeadMode: previous.changeLeadMode }),
     };
 }
 function effectiveScope(authorization) {
@@ -804,13 +805,41 @@ export class InMemoryExecutionService {
             const priorEntry = Object.entries(registeredDependencies).find(([, existing]) => existing.change === dependency.change &&
                 existing.predecessor === dependency.predecessor &&
                 existing.kind === dependency.kind);
-            const merged = priorEntry !== undefined && priorEntry[1].appliedRevision !== undefined
-                ? {
+            const prior = priorEntry?.[1];
+            const priorDeclared = prior?.declaredRevision ?? prior?.requiredRevision;
+            const declarationChanged = prior !== undefined && dependency.requiredRevision !== priorDeclared;
+            let merged;
+            if (prior === undefined) {
+                merged = {
                     ...dependency,
-                    requiredRevision: priorEntry[1].requiredRevision ?? dependency.requiredRevision,
-                    appliedRevision: priorEntry[1].appliedRevision,
-                }
-                : dependency;
+                    ...(dependency.requiredRevision === undefined
+                        ? {}
+                        : { declaredRevision: dependency.requiredRevision }),
+                };
+            }
+            else if (declarationChanged) {
+                merged = {
+                    ...dependency,
+                    ...(dependency.requiredRevision === undefined
+                        ? {}
+                        : { declaredRevision: dependency.requiredRevision }),
+                    ...(prior.appliedRevision === undefined
+                        ? {}
+                        : { appliedRevision: prior.appliedRevision }),
+                };
+            }
+            else {
+                merged = {
+                    ...dependency,
+                    ...(prior.requiredRevision === undefined
+                        ? {}
+                        : { requiredRevision: prior.requiredRevision }),
+                    ...(prior.appliedRevision === undefined
+                        ? {}
+                        : { appliedRevision: prior.appliedRevision }),
+                    ...(priorDeclared === undefined ? {} : { declaredRevision: priorDeclared }),
+                };
+            }
             if (priorEntry !== undefined) {
                 const [priorKey, priorDependency] = priorEntry;
                 if (priorKey !== merged.id && priorDependency.id !== dependency.id) {
@@ -1300,6 +1329,7 @@ export class InMemoryExecutionService {
             admissionEnabled: false,
             cancellationRequested: true,
             preservedWorktrees: transition.preservedWorktrees,
+            releasedLeadSessionIds: transition.releasedLeadSessionIds,
         };
         if (!transition.repeated) {
             await this.commit(transition.state);

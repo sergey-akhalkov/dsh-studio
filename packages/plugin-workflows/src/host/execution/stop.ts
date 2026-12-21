@@ -59,6 +59,7 @@ export type StopTransition =
       readonly repeated: boolean
       readonly preservedWorktrees: readonly string[]
       readonly preservedEvidence: readonly string[]
+      readonly releasedLeadSessionIds: readonly string[]
     }
   | {
       readonly ok: false
@@ -192,6 +193,7 @@ export function applyDurableStop(
       repeated: true,
       preservedWorktrees: preservedWorktreesFor(state, executionId),
       preservedEvidence: preservedEvidenceFor(state, executionId),
+      releasedLeadSessionIds: [],
     }
   }
   if (execution === undefined) {
@@ -215,6 +217,7 @@ export function applyDurableStop(
       repeated: true,
       preservedWorktrees: preservedWorktreesFor(state, executionId),
       preservedEvidence: preservedEvidenceFor(state, executionId),
+      releasedLeadSessionIds: [],
     }
   }
 
@@ -227,6 +230,7 @@ export function applyDurableStop(
     nextAssessmentAt: null,
   }
   const suspendedLeads: Record<string, ChangeLeadAssignment> = {}
+  const releasedLeadSessionIds: string[] = []
   let suspendedAny = false
   for (const [change, assignment] of Object.entries(state.changeLeads ?? {})) {
     if (assignment.rootExecutionId !== executionId) continue
@@ -238,6 +242,10 @@ export function applyDurableStop(
       stoppedByExecutionId: executionId,
       sessionReleasedAt: at,
       updatedAt: at,
+    }
+    if (assignment.leadSessionId !== undefined) {
+      releasedLeadSessionIds.push(assignment.leadSessionId)
+      copy.releasedLeadSessionId = assignment.leadSessionId
     }
     delete copy.leadSessionId
     delete copy.writingCallId
@@ -258,6 +266,7 @@ export function applyDurableStop(
     repeated: false,
     preservedWorktrees: preservedWorktreesFor(nextState, executionId),
     preservedEvidence: preservedEvidenceFor(nextState, executionId),
+    releasedLeadSessionIds: [...new Set(releasedLeadSessionIds)],
   }
 }
 

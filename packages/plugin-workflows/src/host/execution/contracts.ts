@@ -404,6 +404,8 @@ export interface ChangeDependency {
   readonly requiredRevision?: string
   /** Last confirmed revision of this input adopted by the consumer. */
   readonly appliedRevision?: string
+  /** Last revision explicitly declared by the consumer plan for change detection. */
+  readonly declaredRevision?: string
 }
 
 export interface ChangeDeliveryState {
@@ -442,6 +444,8 @@ export interface ChangeLeadAssignment {
   readonly updatedAt: number
   readonly sessionReleasedAt?: number
   readonly stoppedByExecutionId?: string
+  /** Physical session released by an owner stop, retained for resume reconciliation. */
+  readonly releasedLeadSessionId?: string
   readonly completedOperations: readonly string[]
   readonly obligations: readonly string[]
   readonly delivery: ChangeDeliveryState
@@ -892,6 +896,8 @@ export interface ExecutionSummary {
   readonly bottleneckIds: readonly string[]
   readonly generation: number
   readonly cancellationGeneration: number
+  /** Execution mode frozen at admission so runtime capability changes cannot relax completion. */
+  readonly changeLeadMode?: 'managed' | 'manual'
 }
 
 export interface ExecutionRegistryState {

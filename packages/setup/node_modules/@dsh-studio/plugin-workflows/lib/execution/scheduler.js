@@ -1996,6 +1996,7 @@ export function replaceChangeLeadOwner(input) {
     const copy = { ...updated };
     delete copy.sessionReleasedAt;
     delete copy.writingCallId;
+    delete copy.releasedLeadSessionId;
     const nextAssignment = copy;
     const nextState = {
         ...input.state,
