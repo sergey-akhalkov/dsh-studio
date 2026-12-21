@@ -1,6 +1,7 @@
 import { renameSync } from 'node:fs';
 import { rename } from 'node:fs/promises';
 import type { HostAuth } from './host-auth.js';
+import type { PolicyRefusalEvidence } from './review-policy.js';
 /**
  * Durable workflow obligation runs. A run is one JSON file under
  * `.dsh/workflows/runs/`; every transition replaces the file atomically so a
@@ -117,6 +118,8 @@ export interface RunStep {
     readonly phases?: ReviewPhases;
     /** The producer-owned failure class of a blocked or failed step. */
     readonly failureClass?: string;
+    /** Confirmed CYBER_POLICY refusal kept on a failed exceptional round. */
+    readonly policyRefusal?: PolicyRefusalEvidence;
     /** The structured review settlement this step was last written from. */
     readonly settlement?: StepSettlement;
     /** The per-run frozen review evidence, preserved when a later review replaces the record. */
@@ -346,6 +349,7 @@ export declare function settleStep(run: WorkflowRun, stepId: string, state: Step
     readonly failureClass?: string;
     readonly attempts?: number;
     readonly settlement?: StepSettlement;
+    readonly policyRefusal?: PolicyRefusalEvidence;
 }): WorkflowRun;
 /** Move a run to a terminal or blocked status and stamp it. Pure. */
 export declare function setRunStatus(run: WorkflowRun, status: RunStatus, now?: number, reason?: string): WorkflowRun;

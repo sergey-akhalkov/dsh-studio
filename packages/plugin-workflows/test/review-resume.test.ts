@@ -411,6 +411,31 @@ describe('resume matcher', () => {
 const KEY = 'a'.repeat(64)
 const ONLY_TASK = taskIdOf('Only task')
 
+async function writeCanonicalApprovalHook(workspace: string): Promise<void> {
+  const hooks = join(workspace, '.githooks')
+  await mkdir(hooks, { recursive: true })
+  await writeFile(
+    join(hooks, 'pre-commit'),
+    [
+      '#!/bin/sh',
+      '# Audit the archived changes this commit stages before the commit exists.',
+      '# The audit fails closed: an unreadable staged range or missing approval refuses',
+      '# the commit and points at `pnpm reviews:check --all`.',
+      'if ! command -v pnpm >/dev/null 2>&1; then',
+      '  echo "pre-commit: pnpm was not found; run \'pnpm reviews:check --all\' manually (fails closed)." >&2',
+      '  exit 1',
+      'fi',
+      'exec pnpm reviews:check --staged',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  execFileSync('git', ['config', 'core.hooksPath', '.githooks'], {
+    cwd: workspace,
+    stdio: 'ignore',
+  })
+}
+
 async function gitWorkspace(): Promise<string> {
   const workspace = await mkdtemp(join(tmpdir(), 'workflows-resume-host-'))
   roots.push(workspace)
@@ -511,7 +536,12 @@ function resumeHost(
     }
     if (options.outcome === 'CYBER_POLICY') {
       return {
-        output: [],
+        output: [
+          {
+            type: 'text',
+            text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [] })}\n\`\`\``,
+          },
+        ],
         stopReason: 'error',
         diagnostic: 'Subagent failure (code: CYBER_POLICY)',
       }
@@ -1808,6 +1838,136 @@ describe('policy refusal admission and operator recovery', () => {
       expect(record.verdict).toBe('PASS')
       expect(record.runId).toBe(published.id)
       expect(second.activations).toHaveLength(0)
+    } finally {
+      second.dispose()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
+
+  it('preserves FINDINGS and verifies recovery after an exceptional first CYBER_POLICY refusal', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await gitWorkspace()
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    await writeCanonicalApprovalHook(workspace)
+    const digest = await currentSpecDigest(workspace, 'auth')
+    if (digest === undefined) throw new Error('the test change digest is unavailable')
+    const written = await writeLocalReviewRecord(workspace, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Lost state',
+          evidence: 'the state is lost',
+          fix: 'repair the state',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const recordRelative = localReviewRecordPath({
+      definition: 'spec-review',
+      change: 'auth',
+      scope: 'whole',
+      phase: 'spec',
+    })
+    const recordFile = join(workspace, recordRelative)
+    const before = await readFile(recordFile, 'utf8')
+    const asked: unknown[] = []
+    const questions = {
+      ask: async (request: unknown) => {
+        asked.push(request)
+        return await yesToQuestions()(request)
+      },
+    }
+    const first = resumeHost(workspace, { outcome: 'CYBER_POLICY', questions })
+    let refusedRunId = ''
+    try {
+      apply(first.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      await startWorkflows(first, {
+        action: 'start',
+        definitionId: 'spec-review',
+        change: 'auth',
+        requestOwnerOverride: true,
+      })
+      await waitFor(async () => {
+        const runs = await listAuthenticatedRuns(workspace, auth)
+        return (
+          first.activations.length === 1 &&
+          runs.some((run) => run.steps.some((step) => step.policyRefusal !== undefined))
+        )
+      })
+      const runs = await listAuthenticatedRuns(workspace, auth)
+      const refusalRun = runs.find((run) =>
+        run.steps.some((step) => step.policyRefusal !== undefined),
+      )
+      if (refusalRun === undefined) throw new Error('the refusal run was not persisted')
+      refusedRunId = refusalRun.id
+      expect(refusalRun.status).toBe('failed')
+      const refusedStep = refusalRun.steps.find((step) => step.id === 'review')
+      expect(refusedStep?.state).toBe('failed')
+      expect(refusedStep?.failureClass).toBe('permission')
+      expect(refusedStep?.attempts).toBe(1)
+      expect(refusedStep?.policyRefusal).toMatchObject({
+        code: 'CYBER_POLICY',
+        reviewer: 'codex',
+        attempts: 1,
+        digest,
+        recordPath: recordRelative,
+        recordDigest: (JSON.parse(before) as ReviewRecord).digest,
+      })
+      expect(refusedStep?.policyRefusal?.error).toMatch(/^CYBER_POLICY: /u)
+      expect(asked.length).toBeGreaterThanOrEqual(1)
+      expect(await readFile(recordFile, 'utf8')).toBe(before)
+      expect((JSON.parse(await readFile(recordFile, 'utf8')) as ReviewRecord).verdict).toBe(
+        'FINDINGS',
+      )
+    } finally {
+      first.dispose()
+    }
+    const second = resumeHost(workspace, { questions })
+    try {
+      apply(second.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const ordinary = await startWorkflows(second, {
+        action: 'start',
+        definitionId: 'spec-review',
+        change: 'auth',
+      })
+      expect(ordinary.status).toBe('failed')
+      expect(ordinary.reason ?? '').toContain('CYBER_POLICY')
+      expect(ordinary.reason ?? '').toContain('/workflows retry-policy')
+      expect(second.activations).toHaveLength(0)
+      const exceptional = await startWorkflows(second, {
+        action: 'start',
+        definitionId: 'spec-review',
+        change: 'auth',
+        requestOwnerOverride: true,
+      })
+      expect(exceptional.status).toBe('failed')
+      expect(exceptional.reason ?? '').toContain('CYBER_POLICY')
+      expect(second.activations).toHaveLength(0)
+      expect(await readFile(recordFile, 'utf8')).toBe(before)
+      const questionCount = asked.length
+      const recovery = await runCommand(second, ` retry-policy ${refusedRunId}`)
+      expect(recovery.kind).toBe('success')
+      expect(asked.length).toBe(questionCount + 1)
+      expect(JSON.stringify(asked.at(-1))).toContain('CYBER_POLICY')
+      expect(JSON.stringify(asked.at(-1))).toContain(refusedRunId)
+      await waitFor(async () => second.activations.length === 1)
+      await waitFor(async () => {
+        const text = await readFile(recordFile, 'utf8').catch(() => undefined)
+        return text !== undefined && (JSON.parse(text) as ReviewRecord).verdict === 'PASS'
+      })
+      expect((JSON.parse(await readFile(recordFile, 'utf8')) as ReviewRecord).verdict).toBe('PASS')
+      expect(second.activations).toHaveLength(1)
     } finally {
       second.dispose()
       delete process.env.DSH_WORKFLOWS_HOST_KEY

@@ -11,6 +11,29 @@ export declare function isCyberPolicyDiagnostic(value: unknown): boolean;
 export declare function cyberPolicyDiagnostic(code: unknown, status?: unknown): string | undefined;
 /** The engine-generated bounded error persisted on a policy refusal record. */
 export declare function cyberPolicyError(error: string): string;
+/**
+ * Confirmed policy refusal diagnostics kept on the failed run when an
+ * exceptional round preserves a prior blocking record byte-for-byte.
+ */
+export interface PolicyRefusalEvidence {
+    readonly code: typeof CYBER_POLICY_CODE;
+    readonly error: string;
+    readonly reviewer: string;
+    readonly attempts: number;
+    readonly digest: string;
+    readonly inputDigest?: string;
+    readonly scopeDigest?: string;
+    readonly recordPath: string;
+    readonly recordDigest: string;
+    readonly recordFingerprint: string;
+    readonly covered: readonly string[];
+}
+/** Whether text is the engine-generated canonical policy refusal error. */
+export declare function isCyberPolicyErrorText(value: unknown): boolean;
+/** A stable content fingerprint binding run evidence to the preserved record. */
+export declare function policyRecordFingerprint(record: unknown): string;
+/** Extract a confirmed policy refusal error from an attempt failure. */
+export declare function cyberPolicyFailureError(error: unknown): string | undefined;
 /** Whether a persisted review record is a canonical confirmed policy refusal. */
 export declare function isCyberPolicyRecord(record: {
     readonly verdict?: unknown;

@@ -2,6 +2,7 @@ import { type Definition, type Evidence, type RecordEvidence, type Step } from '
 import { type EvidenceContext } from './evidence.js';
 import type { SubagentRunner } from './executors.js';
 import { type GitRunner } from './git.js';
+import { type PolicyRefusalEvidence } from './review-policy.js';
 import { type FailureClass } from './review-queue.js';
 import { type WorkflowRun } from './runs.js';
 import { type ReviewConformanceRow } from './spec-conformance.js';
@@ -538,6 +539,18 @@ export interface ReviewRecordBaseline {
 export declare function reviewRecordPathOf(input: Pick<ReviewRunInput, 'definition' | 'change' | 'step' | 'task' | 'prepared'>): string;
 /** Read the authoritative record's comparable fingerprint; absent or unreadable is undefined. */
 export declare function readReviewRecordFingerprint(workspace: string, input: Pick<ReviewRunInput, 'definition' | 'change' | 'step' | 'task' | 'prepared'>): Promise<string | undefined>;
+/**
+ * Confirmed run-level policy refusal evidence for an exceptional failure that
+ * preserves a prior blocking verdict. Other failures, including malformed
+ * prose, return undefined and keep their existing handling.
+ */
+export declare function exceptionalPolicyRefusalEvidence(input: {
+    readonly request: ReviewRunInput;
+    readonly failureClass: string;
+    readonly error: unknown;
+    readonly priorRecordText?: string;
+    readonly attempts?: number;
+}): Promise<PolicyRefusalEvidence | undefined>;
 /** Record an engine-side failure (queue full, timeout) as an ERROR review record. */
 export declare function recordReviewFailure(input: {
     readonly run: WorkflowRun;
@@ -647,6 +660,10 @@ export declare function policyRefusalGuidance(record: ReviewRecord, recordPath: 
 export interface PolicyRefusalAdmission {
     readonly record: ReviewRecord;
     readonly recordPath: string;
+    /** Whether the refusal is the record itself or confirmed run evidence over a preserved verdict. */
+    readonly basis: 'record' | 'run-diagnostic';
+    /** The exact preserved record fingerprint when the refusal is run-confirmed. */
+    readonly recordFingerprint?: string;
     /** False only when a verified material change to the reviewed inputs permits a new round. */
     readonly blocked: boolean;
     readonly comparison: 'unchanged' | 'changed' | 'unavailable';
@@ -671,6 +688,8 @@ export declare function policyRefusalFor(input: {
     readonly runGit?: GitRunner;
     readonly signal?: AbortSignal;
     readonly timeoutMs?: number;
+    /** Authenticated history used when a confirmed refusal rides on a preserved verdict. */
+    readonly readRuns?: () => Promise<readonly WorkflowRun[]>;
 }): Promise<PolicyRefusalAdmission | undefined>;
 /** What one review unit may do next at its current reviewed inputs. */
 export type ReviewDisposition = 'approved' | 'live' | 'needs_repair' | 'review_error' | 'due';

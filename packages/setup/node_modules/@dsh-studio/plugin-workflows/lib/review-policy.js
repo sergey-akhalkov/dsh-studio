@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 /**
  * Shared explicit cybersecurity-policy refusal facts. The native DSH local
  * child diagnostic is the only trusted provider form; the persisted record
@@ -23,12 +24,39 @@ export function cyberPolicyDiagnostic(code, status) {
 export function cyberPolicyError(error) {
     return `${CYBER_POLICY_ERROR_PREFIX} (${error}); no approval was produced; inspect the requested objective, authorized scope, expected behavior, and supporting evidence before a revised review or operator-confirmed recovery`;
 }
+/** Whether text is the engine-generated canonical policy refusal error. */
+export function isCyberPolicyErrorText(value) {
+    return typeof value === 'string' && value.startsWith(CYBER_POLICY_ERROR_PREFIX);
+}
+/** A stable content fingerprint binding run evidence to the preserved record. */
+export function policyRecordFingerprint(record) {
+    return createHash('sha256').update(JSON.stringify(record)).digest('hex');
+}
+/** Extract a confirmed policy refusal error from an attempt failure. */
+export function cyberPolicyFailureError(error) {
+    if (typeof error === 'string') {
+        if (isCyberPolicyErrorText(error))
+            return error;
+        return isCyberPolicyDiagnostic(error) ? cyberPolicyError(error) : undefined;
+    }
+    if (typeof error !== 'object' || error === null)
+        return undefined;
+    const providerMessage = error.providerMessage;
+    if (typeof providerMessage === 'string' && isCyberPolicyDiagnostic(providerMessage)) {
+        return cyberPolicyError(providerMessage);
+    }
+    if (!(error instanceof Error))
+        return undefined;
+    const message = error.message;
+    if (isCyberPolicyErrorText(message))
+        return message;
+    return isCyberPolicyDiagnostic(message) ? cyberPolicyError(message) : undefined;
+}
 /** Whether a persisted review record is a canonical confirmed policy refusal. */
 export function isCyberPolicyRecord(record) {
     return (record.verdict === 'ERROR' &&
         record.failureClass === 'permission' &&
-        typeof record.error === 'string' &&
-        record.error.startsWith(CYBER_POLICY_ERROR_PREFIX));
+        isCyberPolicyErrorText(record.error));
 }
 /** The bounded operator explanation for a confirmed refusal record. */
 export function cyberPolicyGuidance(input) {
