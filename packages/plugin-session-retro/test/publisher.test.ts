@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { collectEvidence, type SessionQuery } from '../src/host/evidence.ts'
@@ -85,6 +85,7 @@ interface FakeIssue {
   body: string
   comments: string[]
   pullRequest?: boolean
+  timeline?: unknown[]
 }
 
 function ok(text: string): CommandResult {
@@ -99,6 +100,8 @@ function failed(text = 'stub failure'): CommandResult {
 class FakeGitHub {
   readonly calls: Array<{ program: string; args: string[]; env?: NodeJS.ProcessEnv }> = []
   readonly issues: FakeIssue[] = []
+  /** Timestamp appended to timeline events recorded by fake mutations. */
+  clock = '2026-12-08T12:00:00.000Z'
   labels = ['retro', 'retro:repeat', 'retro:hot']
   pageSize = 100
   nextNumber = 100
@@ -150,6 +153,13 @@ class FakeGitHub {
       if (this.labelListFailure) return failed('label list unavailable')
       return ok(JSON.stringify(this.labels.map((name) => ({ name }))))
     }
+    if (group === 'api' && action === '--paginate' && rest.includes('timeline')) {
+      const url = rest.at(-1) ?? ''
+      const number = Number(/\/issues\/(\d+)\/timeline/u.exec(url)?.[1] ?? Number.NaN)
+      const issue = this.issue(number)
+      if (issue?.timeline === undefined) return failed('timeline unavailable')
+      return ok(JSON.stringify([issue.timeline]))
+    }
     if (group === 'api' && action === '--jq') {
       if (this.apiFailure) return failed('api unavailable')
       // One page per call; the jq projection the script asks for carries only
@@ -199,22 +209,45 @@ class FakeGitHub {
     if (group === 'issue' && action === 'comment') {
       const issue = this.issue(Number(rest[0]))
       const body = option(rest, '--body') ?? ''
-      if (issue !== undefined) issue.comments.push(body)
+      if (issue !== undefined) {
+        issue.comments.push(body)
+        issue.timeline?.push({ event: 'commented', body, created_at: this.clock })
+      }
       return ok(`https://github.com/${REPOSITORY}/issues/${rest[0] ?? ''}#issuecomment-1`)
     }
     if (group === 'issue' && action === 'edit') {
       const issue = this.issue(Number(rest[0]))
-      if (issue !== undefined) issue.labels.push(...optionAll(rest, '--add-label'))
+      const added = optionAll(rest, '--add-label')
+      if (issue !== undefined) {
+        issue.labels.push(...added)
+        for (const label of added) {
+          issue.timeline?.push({
+            event: 'labeled',
+            label: { name: label },
+            created_at: this.clock,
+          })
+        }
+      }
       return ok('edited')
     }
     if (group === 'issue' && action === 'close') {
       const issue = this.issue(Number(rest[0]))
-      if (issue !== undefined) issue.state = 'CLOSED'
+      if (issue !== undefined) {
+        issue.state = 'CLOSED'
+        issue.timeline?.push({
+          event: 'closed',
+          state_reason: 'completed',
+          created_at: this.clock,
+        })
+      }
       return ok('closed')
     }
     if (group === 'issue' && action === 'reopen') {
       const issue = this.issue(Number(rest[0]))
-      if (issue !== undefined) issue.state = 'OPEN'
+      if (issue !== undefined) {
+        issue.state = 'OPEN'
+        issue.timeline?.push({ event: 'reopened', created_at: this.clock })
+      }
       return ok('reopened')
     }
     return failed(`unsupported gh ${args.join(' ')}`)
@@ -1666,6 +1699,149 @@ describe('session-retro publication', () => {
     expect(ordinary.state).toBe('CLOSED')
     expect(ordinary.comments).toHaveLength(1)
     expect(ordinary.comments[0]).toContain('retro:one-off')
+  })
+
+  it('honors the configured completion label and ignores the default literal alone', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(
+      root,
+      '.dsh/backlog.json',
+      JSON.stringify({ labels: { applyDone: 'implementation-merged' } }),
+    )
+    const fake = new FakeGitHub()
+    const configured = fake.seed({
+      number: 31,
+      labels: ['retro', 'implementation-merged'],
+      body: '<!-- dsh-studio:retro-key=idea-configured-1 -->',
+    })
+    const literal = fake.seed({
+      number: 32,
+      labels: ['retro', 'openspec-apply-done'],
+      body: '<!-- dsh-studio:retro-key=idea-literal-1 -->',
+    })
+    const ordinary = fake.seed({
+      number: 33,
+      labels: ['retro'],
+      body: '<!-- dsh-studio:retro-key=idea-quiet-2 -->',
+    })
+    for (let index = 0; index < 4; index += 1) {
+      const now = NOW + index * DAY
+      const window = windowFor(loadProgress(progressFile(root)), now)
+      const planFile = await writePlan(root, planFor(window, []))
+      const { result, error } = runPublish(fake, root, planFile, now)
+      expect(error).toBeUndefined()
+      if (index < 3) expect(result?.closed).toEqual([])
+      else expect(result?.closed).toEqual([32, 33])
+    }
+    expect(configured.state).toBe('OPEN')
+    expect(configured.comments).toEqual([])
+    expect(literal.state).toBe('CLOSED')
+    expect(literal.comments).toHaveLength(1)
+    expect(literal.comments[0]).toContain('retro:one-off')
+    expect(ordinary.state).toBe('CLOSED')
+  })
+
+  it('keeps an issue awaiting release after a confirmed merge whose label update was interrupted', async () => {
+    const root = await tempRepo()
+    const automation = join(dirname(root), `${basename(root)}-automation`)
+    cleanups.push(async () => {
+      await rm(automation, { recursive: true, force: true })
+    })
+    await writeRepoFile(
+      automation,
+      '.dsh/backlog/monitor/7.json',
+      JSON.stringify({
+        kind: 'implementation',
+        mergeConfirmedAt: '2026-12-05T10:00:00.000Z',
+        coveredIssues: [41],
+        completedIssueTransitions: [],
+      }),
+    )
+    const fake = new FakeGitHub()
+    const awaiting = fake.seed({
+      number: 41,
+      labels: ['retro'],
+      body: '<!-- dsh-studio:retro-key=idea-interrupted-1 -->',
+    })
+    const ordinary = fake.seed({
+      number: 42,
+      labels: ['retro'],
+      body: '<!-- dsh-studio:retro-key=idea-quiet-3 -->',
+    })
+    const window = firstWindow()
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: {
+        41: { windows: ['window-1', 'window-2', 'window-3'] },
+        42: { windows: ['window-1', 'window-2', 'window-3'] },
+      },
+      recentWindows: [],
+      pending: window,
+    })
+    const planFile = await writePlan(root, planFor(window, []))
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(result?.closed).toEqual([42])
+    expect(awaiting.state).toBe('OPEN')
+    expect(awaiting.comments).toEqual([])
+    expect(result?.quiet['41']).toEqual(['window-1', 'window-2', 'window-3'])
+    expect(ordinary.state).toBe('CLOSED')
+  })
+
+  it('closes a released issue after a recurrence reopens it and four new quiet windows pass', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const closeout = [
+      'Shipped in v1.0.0.',
+      '',
+      `- Release: https://github.com/${REPOSITORY}/releases/tag/v1.0.0`,
+      '- Change: `openspec/changes/archive/2026-12-01-idea-released`',
+      '',
+      'If this is still present, please reopen this issue.',
+      '',
+      '<!-- dsh-studio:closed-by=v1.0.0 -->',
+    ].join('\n')
+    const released = fake.seed({
+      number: 51,
+      state: 'CLOSED',
+      labels: ['retro', 'openspec-apply-done'],
+      body: '<!-- dsh-studio:retro-key=idea-released-1 -->',
+      comments: [closeout],
+      timeline: [
+        {
+          event: 'labeled',
+          label: { name: 'openspec-apply-done' },
+          created_at: '2026-12-01T10:00:00Z',
+        },
+        { event: 'commented', body: closeout, created_at: '2026-12-02T10:00:00Z' },
+        { event: 'closed', state_reason: 'completed', created_at: '2026-12-02T10:01:00Z' },
+      ],
+    })
+    const reopenWindow = windowFor(loadProgress(progressFile(root)), NOW)
+    const reopenPlan = await writePlan(
+      root,
+      planFor(reopenWindow, [
+        { key: 'idea-released-1', rank: 1, comment: 'The idea returned in a later session.' },
+      ]),
+    )
+    const reopened = runPublish(fake, root, reopenPlan, NOW)
+    expect(reopened.error).toBeUndefined()
+    expect(reopened.result?.reopened).toEqual([51])
+    expect(released.state).toBe('OPEN')
+    expect(released.labels).toContain('openspec-apply-done')
+    for (let index = 0; index < 4; index += 1) {
+      const now = NOW + (index + 1) * DAY
+      const window = windowFor(loadProgress(progressFile(root)), now)
+      const planFile = await writePlan(root, planFor(window, []))
+      const { result, error } = runPublish(fake, root, planFile, now)
+      expect(error).toBeUndefined()
+      if (index < 3) expect(result?.closed).toEqual([])
+      else expect(result?.closed).toEqual([51])
+    }
+    expect(released.state).toBe('CLOSED')
+    expect(released.comments).toHaveLength(3)
+    expect(released.comments.at(-1)).toContain('retro:one-off')
   })
 
   it('does not count a gap as a quiet window and resets the streak', async () => {

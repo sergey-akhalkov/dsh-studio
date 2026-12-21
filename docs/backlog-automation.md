@@ -493,7 +493,10 @@ head invalidates the approval.
   merging the base into the branch with a normal push; the automation never force-pushes.
 - The application of the approval label and decisions to close issues outside the automated release
   completion path remain the owner's; CI release closeout automatically closes eligible completed
-  issues after publication, and the automation never approves its own pull request.
+  issues after publication, and the automation never approves its own pull request. Until that
+  closeout completes, the retrospective excludes an implemented issue from quiet-window close using
+  the configured completion label or the recorded confirmed merge, and a released issue reopened by a
+  recurrence returns to ordinary quiet-window accounting.
 
 ## The owner board
 

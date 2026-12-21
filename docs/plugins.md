@@ -313,8 +313,12 @@ before closing anything.
 
 **Quiet windows and the cap.** After four consecutive fully observed windows without recurrence the
 run closes the open `retro` issue with one `retro:one-off` comment. An interrupted run, a coverage
-gap, or an incomplete window does not count; an empty but complete window does. At most three new
-issues are created per window, including retries, and overflow or withheld candidates are reported
+gap, or an incomplete window does not count; an empty but complete window does. An open issue
+awaiting backlog release closeout does not count as quiet and is not closed: pending release is
+recognized from the configured completion label or a confirmed implementation merge recorded in
+backlog state, including an interrupted label update, and the exclusion ends once release closeout
+completes, so a released issue reopened by a recurrence closes after four new quiet windows. At most
+three new issues are created per window, including retries, and overflow or withheld candidates are reported
 only in the private run report; the configured `retro.cap` is frozen into the pending window at
 preflight and applies through its retries. The only public write scope is retro issues and their
 comments, labels, and open/closed state in the repository reported by
