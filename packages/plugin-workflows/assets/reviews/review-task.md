@@ -59,7 +59,8 @@ Include the complete `previous` list in both `PASS` and `FINDINGS`.
 - `PASS` requires every prior P0 closed, every open confirmation explicitly `P1`, and only P1
   findings. Open prior P1 observations and new P1 observations are permitted and recorded, each as
   a P1 finding. Any open prior P0 or new P0 requires `FINDINGS`, which lists every blocking P0 and
-  any P1 observations.
+  any non-blocking P1 observations. An open prior blocking conformance gap or any new blocking
+  conformance gap also requires `FINDINGS`.
 - Review only the change since the prior reviewed tree; report as new only a P0/P1 introduced by
   that change. A pre-existing problem outside the diff is not a new finding; do not re-report it.
 - The diff is bounded. When the prompt says the patch is truncated, read the full change in the
@@ -101,8 +102,8 @@ causes. A P0 includes its concrete reproduction. A finding without evidence is d
 
 Every finding also carries a `class` naming the failure type, one of: `spec-ambiguity`,
 `missing-test`, `path-boundary`, `state-persistence`, `stale-input`, `api-contract`, `plan-shape`,
-`docs-drift`, `security`, `other`. Pick the closest class; the class is a learning label, so a
-missing or unknown value is stored as `other` and never rejects the verdict.
+`docs-drift`, `security`, `spec-conformance`, `other`. Pick the closest class; the class is a
+learning label, so a missing or unknown value is stored as `other` and never rejects the verdict.
 
 ## Output
 
@@ -230,6 +231,10 @@ evidence of an in-envelope P0.
 Return `PASS` when no in-envelope P0 remains; list remaining P1 observations as P1 findings in that
 `PASS` verdict.
 
+A blocking conformance gap is separate from the P0/P1 severity: a demonstrated contradiction of an
+approved requirement, scenario, proposal goal, or design decision is a `spec-conformance` finding
+that forces `FINDINGS` even when its general severity is P1, and it is never deferred.
+
 ## Repair order and working budget
 
 When recommending or making a repair, choose the first sufficient option in this order:
@@ -248,13 +253,14 @@ and keep the repair within the approved contract.
 
 Budget one initial review plus at most one repair and re-review per unit. A P1-only result is a
 `PASS` on the first round: retain its P1 observations, leave the reviewed inputs unchanged, and
-require no repair round. After `FINDINGS`, repair only reproduced P0 blockers; retain P1
-observations for deferral in existing local review records and make no P1-only fixes in the repair
-round unless the approved repair already resolves them. If a reproduced in-envelope P0 remains or
-newly appears after the repair round, send the work back to design or park the change instead of
-continuing local patch rounds; when the same failure class repeats, reassess the design before
-another edit. The budget never grants approval and does not cap engine review eligibility: only a
-current `PASS` ends the review obligation.
+require no repair round. After `FINDINGS`, repair only reproduced P0 blockers and blocking
+conformance gaps; retain only non-blocking P1 observations for deferral in existing local review
+records and make no P1-only fixes in the repair round unless the approved repair already resolves
+them. A blocking conformance gap is never deferred as a scheduled P1 observation. If a reproduced
+in-envelope P0 or blocking conformance gap remains or newly appears after the repair round, send the
+work back to design or park the change instead of continuing local patch rounds; when the same
+failure class repeats, reassess the design before another edit. The budget never grants approval
+and does not cap engine review eligibility: only a current `PASS` ends the review obligation.
 
 Defer P1 observations by retaining them in the valid verdict and the existing local review record
 under `.dsh/workflows/records/`, and leave the reviewed inputs unchanged. Do not create or edit the

@@ -68,6 +68,14 @@ reason that is the task-review or archive process instead of a work constraint i
 finding. The evidence names the headings or the reason, and the fix asks for the owned paths or for
 one work-level reason.
 
+Check the plan's final task before implementation. The plan MUST include a final serial task that
+checks the delivered implementation against proposal goals, design decisions, and every delta-spec
+requirement and scenario, with concrete code and test/check evidence, and requires repair of every
+discovered discrepancy before the task closes. When `tasks.md` lacks that final task, or the task
+omits proposal or design commitments, any requirement or scenario, concrete code and test/check
+evidence, or repair of discovered discrepancies, report a P0 `plan-shape` finding naming the
+omitted element and do not return `PASS`.
+
 Report nothing below P1. Style, wording, naming, formatting, speculative future features, and
 unsupported or hypothetical concerns without a concrete reproduction are not findings.
 
@@ -81,8 +89,8 @@ evidence is dropped.
 
 Every finding also carries a `class` naming the failure type, one of: `spec-ambiguity`,
 `missing-test`, `path-boundary`, `state-persistence`, `stale-input`, `api-contract`, `plan-shape`,
-`docs-drift`, `security`, `other`. Pick the closest class; the class is a learning label, so a
-missing or unknown value is stored as `other` and never rejects the verdict.
+`docs-drift`, `security`, `spec-conformance`, `other`. Pick the closest class; the class is a
+learning label, so a missing or unknown value is stored as `other` and never rejects the verdict.
 
 ## Output
 
@@ -154,6 +162,10 @@ evidence of an in-envelope P0.
 Return `PASS` when no in-envelope P0 remains; list remaining P1 observations as P1 findings in that
 `PASS` verdict.
 
+A blocking conformance gap is separate from the P0/P1 severity: a demonstrated contradiction of an
+approved requirement, scenario, proposal goal, or design decision is a `spec-conformance` finding
+that forces `FINDINGS` even when its general severity is P1, and it is never deferred.
+
 ## Repair order and working budget
 
 When recommending or making a repair, choose the first sufficient option in this order:
@@ -172,13 +184,14 @@ and keep the repair within the approved contract.
 
 Budget one initial review plus at most one repair and re-review per unit. A P1-only result is a
 `PASS` on the first round: retain its P1 observations, leave the reviewed inputs unchanged, and
-require no repair round. After `FINDINGS`, repair only reproduced P0 blockers; retain P1
-observations for deferral in existing local review records and make no P1-only fixes in the repair
-round unless the approved repair already resolves them. If a reproduced in-envelope P0 remains or
-newly appears after the repair round, send the work back to design or park the change instead of
-continuing local patch rounds; when the same failure class repeats, reassess the design before
-another edit. The budget never grants approval and does not cap engine review eligibility: only a
-current `PASS` ends the review obligation.
+require no repair round. After `FINDINGS`, repair only reproduced P0 blockers and blocking
+conformance gaps; retain only non-blocking P1 observations for deferral in existing local review
+records and make no P1-only fixes in the repair round unless the approved repair already resolves
+them. A blocking conformance gap is never deferred as a scheduled P1 observation. If a reproduced
+in-envelope P0 or blocking conformance gap remains or newly appears after the repair round, send the
+work back to design or park the change instead of continuing local patch rounds; when the same
+failure class repeats, reassess the design before another edit. The budget never grants approval
+and does not cap engine review eligibility: only a current `PASS` ends the review obligation.
 
 Defer P1 observations by retaining them in the valid verdict and the existing local review record
 under `.dsh/workflows/records/`, and leave the reviewed inputs unchanged. Do not create or edit the

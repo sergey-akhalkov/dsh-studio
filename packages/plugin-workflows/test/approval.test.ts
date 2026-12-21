@@ -54,7 +54,7 @@ function recordFor(
 
 describe('finding classification', () => {
   it('accepts the fixed vocabulary and normalizes everything else to other', () => {
-    expect(FINDING_CLASSES).toHaveLength(10)
+    expect(FINDING_CLASSES).toHaveLength(11)
     expect(normalizeFindingClass('path-boundary')).toBe('path-boundary')
     expect(normalizeFindingClass('security')).toBe('security')
     expect(normalizeFindingClass(undefined)).toBe('other')

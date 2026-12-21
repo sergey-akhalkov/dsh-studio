@@ -156,6 +156,10 @@ import { WorkflowHealth } from './health.js'
 import { HostAuth } from './host-auth.js'
 import { advanceIntake } from './intake.js'
 import {
+  integrationConformanceStatus,
+  integrationFreshReviewRemedy,
+} from './integration-conformance.js'
+import {
   evaluateIntegrationReadiness,
   integrationLiveFallbackRefusal,
   settledTaskUnitKey,
@@ -14894,6 +14898,16 @@ export function apply(
     if (!coverageOk) {
       const state = coverageFailureReason === 'missing-file' ? 'missing' : 'stale or invalid'
       return `the archive of "${change}" is refused: the task list is complete and the current integration-review PASS is ${state} (${(coverageDetail ?? 'the evidence is not current').slice(0, 200)}); run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS, or use the archive button as the explicit override`
+    }
+    if (rest.rule === 'integration-review') {
+      const conformance = await integrationConformanceStatus({
+        workspace,
+        change,
+        runGit: defaultGit,
+      })
+      if (!conformance.ok) {
+        return `the archive of "${change}" is refused: the task list is complete and the current integration-review PASS is not accepted (${conformance.detail.slice(0, 300)}); ${integrationFreshReviewRemedy(change)}, or use the archive button as the explicit override`
+      }
     }
     const merge = await readMergeState(workspace, change)
     if (!merge.ok) {

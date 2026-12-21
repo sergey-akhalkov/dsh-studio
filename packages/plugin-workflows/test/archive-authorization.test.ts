@@ -1,12 +1,19 @@
+import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { authorizeUserArchive } from '../src/host/archive-authorization.ts'
-import { currentSpecDigest } from '../src/host/evidence.ts'
+import {
+  authorizeUserArchive,
+  decideArchiveAuthorization,
+} from '../src/host/archive-authorization.ts'
+import { currentSpecDigest, reviewDigest } from '../src/host/evidence.ts'
 import { evaluateArchiveGate } from '../src/host/gates.ts'
+import { defaultGit } from '../src/host/git.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
 import type { WorkflowReceipt } from '../src/host/receipts.ts'
+import { issueAdoptionReceipt } from '../src/host/receipts.ts'
+import { reviewInputTree } from '../src/host/review-snapshot.ts'
 
 /**
  * The required integration review on the archive path: the agent command is
@@ -232,5 +239,270 @@ describe('user-clicked archive override', () => {
       HostAuth.fromKey('test-archive-host-key-0123456789'),
     )
     expect(result).toEqual({ ok: true })
+  })
+})
+
+const CONFORMANCE_SPEC = [
+  '## ADDED Requirements',
+  '',
+  '### Requirement: Alpha',
+  'The system SHALL do alpha.',
+  '',
+  '#### Scenario: One',
+  'Text.',
+  '',
+].join('\n')
+const CONFORMANCE_ROWS = [
+  {
+    id: 'workflows::alpha',
+    status: 'met',
+    evidence: 'src/alpha.ts implements it; test/alpha.test.ts passes',
+  },
+  {
+    id: 'workflows::alpha::one',
+    status: 'met',
+    evidence: 'src/alpha.ts covers it; test/alpha.test.ts passes',
+  },
+]
+
+async function conformanceWorkspace(): Promise<{
+  readonly workspace: string
+  readonly changeDir: string
+  readonly specDigest: string
+  readonly integrationDigest: string
+  readonly auth: HostAuth
+}> {
+  const workspace = await tempWorkspace()
+  const changeDir = join(workspace, 'openspec', 'changes', 'auth')
+  await mkdir(join(changeDir, 'specs', 'workflows'), { recursive: true })
+  await mkdir(join(workspace, 'src'), { recursive: true })
+  await writeFile(join(workspace, 'src', 'alpha.ts'), 'export const alpha = 1\n', 'utf8')
+  await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+  await writeFile(join(changeDir, 'proposal.md'), '# Proposal\n', 'utf8')
+  await writeFile(join(changeDir, 'design.md'), '# Design\n', 'utf8')
+  await writeFile(join(changeDir, 'tasks.md'), '# Tasks\n\n- [x] 1.1 Complete work\n', 'utf8')
+  await writeFile(join(changeDir, 'specs', 'workflows', 'spec.md'), CONFORMANCE_SPEC, 'utf8')
+  const git = (...args: string[]): void => {
+    execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
+  }
+  git('init')
+  git('config', 'user.name', 'archive-conformance-test')
+  git('config', 'user.email', 'archive-conformance-test@example.test')
+  git('add', '-A')
+  git('commit', '-m', 'init')
+  const specDigest = (await currentSpecDigest(workspace, 'auth')) as string
+  await writeJson(workspace, '.dsh/workflows/records/spec-review/auth/spec.json', {
+    rule: 'spec-review',
+    change: 'auth',
+    phase: 'spec',
+    scope: 'whole',
+    verdict: 'PASS',
+    digest: specDigest,
+    findings: [],
+    time: '2026-01-01T00:00:00.000Z',
+    target: { provider: 'codex-subagent' },
+  })
+  const auth = HostAuth.fromKey('test-archive-host-key-0123456789')
+  await issueAdoptionReceipt(workspace, 'auth', specDigest, auth, 1_000)
+  const tree = await reviewInputTree(
+    workspace,
+    { dir: changeDir },
+    defaultGit,
+    AbortSignal.timeout(10_000),
+  )
+  const integrationDigest = reviewDigest({ scope: 'whole', specDigest, tree })
+  return { workspace, changeDir, specDigest, integrationDigest, auth }
+}
+
+async function writeIntegrationConformance(
+  workspace: string,
+  integrationDigest: string,
+  overrides: Record<string, unknown> = {},
+): Promise<void> {
+  await writeJson(workspace, '.dsh/workflows/records/integration-review/auth/integration.json', {
+    rule: 'integration-review',
+    change: 'auth',
+    phase: 'integration',
+    scope: 'whole',
+    verdict: 'PASS',
+    digest: integrationDigest,
+    findings: [],
+    conformance: CONFORMANCE_ROWS,
+    time: '2026-01-01T00:00:00.000Z',
+    target: { provider: 'codex-subagent' },
+    ...overrides,
+  })
+}
+
+async function currentIntegrationDigest(
+  workspace: string,
+  changeDir: string,
+  specDigest: string,
+): Promise<string> {
+  const tree = await reviewInputTree(
+    workspace,
+    { dir: changeDir },
+    defaultGit,
+    AbortSignal.timeout(10_000),
+  )
+  return reviewDigest({ scope: 'whole', specDigest, tree })
+}
+
+describe('agent archive conformance gate', () => {
+  it('refuses without a marker and with archiveGate:false, and allows a complete current PASS', async () => {
+    const { workspace, changeDir, specDigest, auth } = await conformanceWorkspace()
+    const missing = await decideArchiveAuthorization(workspace, 'auth', {
+      auth,
+      definitions: [],
+    })
+    expect(missing.kind).toBe('deny')
+    if (missing.kind === 'deny') {
+      expect(missing.reason).toContain('integration-review')
+      expect(missing.reason).toContain(
+        'workflows(action: "start", definitionId: "integration-review"',
+      )
+    }
+    await writeJson(workspace, 'openspec/review-approval.json', {
+      version: 1,
+      archiveGate: false,
+    })
+    const falseMarkerRefused = await decideArchiveAuthorization(workspace, 'auth', {
+      auth,
+      definitions: [],
+    })
+    expect(falseMarkerRefused.kind).toBe('deny')
+    if (falseMarkerRefused.kind === 'deny') {
+      expect(falseMarkerRefused.reason).toContain('integration-review')
+    }
+    const falseMarkerDigest = await currentIntegrationDigest(workspace, changeDir, specDigest)
+    await writeIntegrationConformance(workspace, falseMarkerDigest)
+    const withFalseMarker = await decideArchiveAuthorization(workspace, 'auth', {
+      auth,
+      definitions: [],
+    })
+    expect(
+      withFalseMarker.kind,
+      withFalseMarker.kind === 'deny' ? withFalseMarker.reason : '',
+    ).toBe('allow')
+    await rm(join(workspace, 'openspec', 'review-approval.json'))
+    const noMarkerDigest = await currentIntegrationDigest(workspace, changeDir, specDigest)
+    await writeIntegrationConformance(workspace, noMarkerDigest)
+    const withoutMarker = await decideArchiveAuthorization(workspace, 'auth', {
+      auth,
+      definitions: [],
+    })
+    expect(withoutMarker.kind, withoutMarker.kind === 'deny' ? withoutMarker.reason : '').toBe(
+      'allow',
+    )
+  })
+
+  it('refuses old-schema, malformed, unknown-ID, and gap-carrying integration records', async () => {
+    const { workspace, integrationDigest, auth } = await conformanceWorkspace()
+    const decide = () => decideArchiveAuthorization(workspace, 'auth', { auth, definitions: [] })
+    await writeIntegrationConformance(workspace, integrationDigest, {
+      conformance: undefined,
+    })
+    const oldSchema = await decide()
+    expect(oldSchema.kind).toBe('deny')
+    if (oldSchema.kind === 'deny') {
+      expect(oldSchema.reason).toContain('predates the conformance ledger')
+      expect(oldSchema.reason).toContain(
+        'workflows(action: "start", definitionId: "integration-review"',
+      )
+    }
+    await writeIntegrationConformance(workspace, integrationDigest, {
+      conformance: [{ id: 'workflows::alpha', status: 'met', evidence: 'partial' }],
+    })
+    const missingRow = await decide()
+    expect(missingRow.kind).toBe('deny')
+    if (missingRow.kind === 'deny') {
+      expect(missingRow.reason).toContain('does not match the current expected IDs')
+    }
+    await writeIntegrationConformance(workspace, integrationDigest, {
+      conformance: [{ id: 'workflows::alpha', status: 'met', evidence: '   ' }],
+    })
+    const malformed = await decide()
+    expect(malformed.kind).toBe('deny')
+    if (malformed.kind === 'deny') {
+      expect(malformed.reason).toContain('invalid')
+    }
+    await writeIntegrationConformance(workspace, integrationDigest, {
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P1',
+          class: 'spec-conformance',
+          title: 'Scenario gap',
+          evidence: 'the scenario fails',
+          fix: 'implement it',
+          conformanceId: 'workflows::alpha::one',
+        },
+      ],
+      conformance: [
+        CONFORMANCE_ROWS[0],
+        {
+          id: 'workflows::alpha::one',
+          status: 'gap',
+          evidence: 'the scenario fails; probe reproduces it',
+        },
+      ],
+    })
+    const gapCarrying = await decide()
+    expect(gapCarrying.kind).toBe('deny')
+    if (gapCarrying.kind === 'deny') {
+      expect(gapCarrying.reason).toContain('FINDINGS')
+      expect(gapCarrying.reason).toContain('fresh integration review')
+    }
+  })
+
+  it('refuses a stale all-met conformance PASS after the worktree changes', async () => {
+    const { workspace, integrationDigest, auth } = await conformanceWorkspace()
+    await writeIntegrationConformance(workspace, integrationDigest)
+    expect(
+      (await decideArchiveAuthorization(workspace, 'auth', { auth, definitions: [] })).kind,
+    ).toBe('allow')
+    await writeFile(join(workspace, 'src', 'alpha.ts'), 'export const alpha = 2\n', 'utf8')
+    const stale = await decideArchiveAuthorization(workspace, 'auth', {
+      auth,
+      definitions: [],
+    })
+    expect(stale.kind).toBe('deny')
+    if (stale.kind === 'deny') {
+      expect(stale.reason).toContain('stale')
+      expect(stale.reason).toContain(
+        'workflows(action: "start", definitionId: "integration-review"',
+      )
+    }
+  })
+
+  it('keeps the user-click archive as the explicit override for incomplete conformance', async () => {
+    const { workspace, integrationDigest, auth } = await conformanceWorkspace()
+    await writeIntegrationConformance(workspace, integrationDigest, {
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P1',
+          class: 'spec-conformance',
+          title: 'Scenario gap',
+          evidence: 'the scenario fails',
+          fix: 'implement it',
+          conformanceId: 'workflows::alpha::one',
+        },
+      ],
+      conformance: [
+        CONFORMANCE_ROWS[0],
+        {
+          id: 'workflows::alpha::one',
+          status: 'gap',
+          evidence: 'the scenario fails; probe reproduces it',
+        },
+      ],
+    })
+    const agent = await decideArchiveAuthorization(workspace, 'auth', {
+      auth,
+      definitions: [],
+    })
+    expect(agent.kind).toBe('deny')
+    expect(await authorizeUserArchive(workspace, 'auth', auth)).toEqual({ ok: true })
   })
 })

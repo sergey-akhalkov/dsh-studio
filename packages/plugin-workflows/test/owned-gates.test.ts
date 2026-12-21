@@ -1655,7 +1655,9 @@ describe('the review unit steer', () => {
       'record .dsh/workflows/records/task-review/change-a/tasks/0123456789abcdef.json',
     )
     expect(text).toContain('start a fresh round')
-    expect(text).toContain('fix reproduced P0 blockers and defer P1 observations')
+    expect(text).toContain(
+      'fix reproduced P0 blockers and blocking conformance gaps, and defer only non-blocking P1 observations',
+    )
     expect(text.length).toBeLessThanOrEqual(900)
   })
 
@@ -1763,7 +1765,7 @@ describe('the review unit steer', () => {
       },
     }
     expect(reviewUnitSummary('change-a', unit)).toBe(
-      `change "change-a" task "1.1 Task" (0123456789abcdef): settled on FINDINGS at digest ${'d'.repeat(12)}… (record ${recordPath}); fix reproduced P0 blockers and defer P1 observations in local review records, then start a fresh round explicitly`,
+      `change "change-a" task "1.1 Task" (0123456789abcdef): settled on FINDINGS at digest ${'d'.repeat(12)}… (record ${recordPath}); fix reproduced P0 blockers and blocking conformance gaps, and defer only non-blocking P1 observations in local review records, then start a fresh round explicitly`,
     )
   })
 

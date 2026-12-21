@@ -154,6 +154,7 @@ function scriptedReviewer(): ScriptedReviewer {
                   digest,
                   verdict,
                   findings,
+                  ...(key.endsWith(':whole:integration') ? { conformance: [] } : {}),
                   ...(focused
                     ? { previous: priorIds.map((id) => ({ id, status: 'closed' })) }
                     : {}),

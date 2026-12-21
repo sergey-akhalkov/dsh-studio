@@ -134,6 +134,15 @@ describe('OpenSpec workflow contribution', () => {
     // the recorded-mockup conditional paragraph instead of failing before the
     // copy/checklist step has run.
     const prompt = specStep?.prompt ?? ''
+    const normalizedPrompt = prompt.replace(/\s+/gu, ' ')
+    expect(normalizedPrompt).toContain('final serial implementation-conformance task')
+    expect(normalizedPrompt).toContain(
+      'proposal goals, design decisions, and every delta-spec requirement and scenario',
+    )
+    expect(normalizedPrompt).toContain('concrete code and test/check evidence')
+    expect(normalizedPrompt).toContain('fix every discrepancy before closing')
+    expect(normalizedPrompt).toContain('also when skip_specs: true')
+    expect(normalizedPrompt).toContain('needs no project-local OpenSpec config rule')
     const conditionalAt = prompt.indexOf('When the interface draft records')
     const commandAt = prompt.indexOf('pnpm design:mockups:check {name}')
     expect(conditionalAt).toBeGreaterThan(-1)

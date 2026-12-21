@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -6,7 +7,8 @@ import { describe, expect, it } from 'vitest'
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const lock = JSON.parse(readFileSync(join(packageDir, 'openspec.lock.json'), 'utf8')) as {
   upstream: { version: string }
-  skills: Array<{ name: string; description: string; path: string }>
+  skills: Array<{ name: string; description: string; path: string; bytes: number; sha256: string }>
+  license: { path: string; bytes: number; sha256: string }
 }
 
 const guidancePath = join(packageDir, 'assets', 'guidance', 'task-lanes.md')
@@ -462,6 +464,44 @@ describe('openspec plugin', () => {
     expect(guidancePath.replaceAll('\\', '/')).not.toContain('/assets/openspec/')
     expect(Buffer.byteLength(guidance, 'utf8')).toBeLessThan(4096)
     expect(guidance).not.toContain('\r')
+  })
+
+  it('requires the final implementation-conformance task in every loaded task skill', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers } = createContext()
+    plugin.apply(ctx)
+    const provider = providers[0]
+    if (provider === undefined) throw new Error('provider was not registered')
+    const candidates = await provider.list()
+    for (const name of guidanceSkills) {
+      const candidate = candidates.find((entry) => entry.name === name)
+      if (candidate === undefined) throw new Error(`${name} was not listed`)
+      const text = ((await provider.get(candidate, {}))?.content ?? '').replace(/\s+/gu, ' ')
+      expect(text).toContain('final serial implementation-conformance task')
+      expect(text).toContain(
+        'proposal goals, design decisions, and every delta-spec requirement and scenario',
+      )
+      expect(text).toContain('concrete code and test/check evidence')
+      expect(text).toContain('fix every discrepancy before closing')
+      expect(text).toContain('needs no project-local `openspec/config.yaml` entry')
+    }
+  })
+
+  it('keeps the conformance rule plugin-owned without project-local config', () => {
+    const text = guidance.replace(/\s+/gu, ' ')
+    expect(text).toContain(
+      'This plugin-owned rule needs no project-local `openspec/config.yaml` entry',
+    )
+    expect(text).toContain('Spec-less changes (`skip_specs: true`) still need this final task')
+    expect(guidancePath.replaceAll('\\', '/')).not.toContain('/assets/openspec/')
+  })
+
+  it('keeps the pinned OpenSpec assets matched to the lock', () => {
+    for (const record of [...lock.skills, lock.license]) {
+      const bytes = readFileSync(join(packageDir, record.path))
+      expect(bytes.byteLength).toBe(record.bytes)
+      expect(createHash('sha256').update(bytes).digest('hex')).toBe(record.sha256)
+    }
   })
 
   it('refuses a lock missing a guidance target', async () => {

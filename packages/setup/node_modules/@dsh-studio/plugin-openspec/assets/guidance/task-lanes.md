@@ -42,3 +42,8 @@ OpenSpec skill.
   happens meanwhile. The waiting close approves nothing and submits no message: it ends the turn for
   the verdict and wakes nothing, and a user stop is never resumed by gate input; collect the record
   before ticking coverage or archive.
+- End every change plan with a final serial implementation-conformance task: compare the delivered
+  tree with proposal goals, design decisions, and every delta-spec requirement and scenario; record
+  concrete code and test/check evidence; and fix every discrepancy before closing. Spec-less changes
+  (`skip_specs: true`) still need this final task for their proposal and design. This plugin-owned
+  rule needs no project-local `openspec/config.yaml` entry.

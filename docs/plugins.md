@@ -1766,6 +1766,17 @@ picker, panel and six skills keep working. The assets are read-only: editing the
 workspace-local copy through the engine's editor and approval flow, the plugin asset stays unchanged,
 and the plugin never writes `.dsh/workflows/`.
 
+The packaged `openspec-propose`, `openspec-update-change`, and `openspec-apply-change` skills append
+the plugin-owned task-lane guidance from `assets/guidance/task-lanes.md`. Besides lane planning, the
+guidance requires every change plan to end with a final serial implementation-conformance task:
+compare the delivered tree with proposal goals, design decisions, and every delta-spec requirement
+and scenario; record concrete code and test/check evidence; and fix every discrepancy before closing.
+Spec-less changes (`skip_specs: true`) still need that final task. The rule lives outside
+`assets/openspec`, needs no project-local `openspec/config.yaml` entry, and remains in place across
+pinned OpenSpec asset refreshes. The contributed `change-intake` definition keeps its read-only
+seven steps, and its `spec` step prompt requires generated `tasks.md` to include the final serial
+conformance task, including for `skip_specs: true`.
+
 The bundle also registers the always-on `dsh-studio:change-delegation` section (order 130, bounded at
 400 estimated tokens) for OpenSpec change work only: research, proposals, designs, delta specs, and
 tasks go to the Codex route, while implementing a change's tasks stays with the lead. The section

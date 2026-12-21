@@ -5,6 +5,7 @@ import { isInside } from './fs-change.js';
 import { redactPayload, redactText } from './redact.js';
 import { snapshotFallbackCategoryOf } from './review-snapshot.js';
 import { definitionRefOf, reviewDurationsView, } from './runs.js';
+import { conformanceLedgerError } from './spec-conformance.js';
 export * from './execution/projection.js';
 const RUN_LIFECYCLES = new Set([
     'completed',
@@ -258,7 +259,8 @@ function validFinding(value) {
         (value.severity === 'P0' || value.severity === 'P1') &&
         nonEmpty(value.title) &&
         nonEmpty(value.evidence) &&
-        nonEmpty(value.fix));
+        nonEmpty(value.fix) &&
+        (value.conformanceId === undefined || nonEmpty(value.conformanceId)));
 }
 function validTarget(value) {
     if (!isRecord(value) || typeof value.provider !== 'string' || value.provider === '')
@@ -316,6 +318,15 @@ export function localRecordError(record) {
     }
     if (record.verdict === 'FINDINGS' && record.findings.length === 0) {
         return 'a FINDINGS record must have at least one finding';
+    }
+    if (record.verdict === 'PASS' &&
+        record.findings.some((finding) => isRecord(finding) && finding.class === 'spec-conformance')) {
+        return 'a PASS record cannot carry a spec-conformance finding';
+    }
+    if (record.conformance !== undefined) {
+        const ledgerError = conformanceLedgerError(record.conformance, record.findings, record.verdict);
+        if (ledgerError !== undefined)
+            return ledgerError;
     }
     if (!validTarget(record.target))
         return 'field "target" must carry a provider';

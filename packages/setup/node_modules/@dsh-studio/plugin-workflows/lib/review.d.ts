@@ -4,6 +4,8 @@ import type { SubagentRunner } from './executors.js';
 import { type GitRunner } from './git.js';
 import { type FailureClass } from './review-queue.js';
 import { type WorkflowRun } from './runs.js';
+import { type ReviewConformanceRow } from './spec-conformance.js';
+export type { ReviewConformanceRow } from './spec-conformance.js';
 /**
  * The native review executor. It resolves a reviewer from the row's
  * `reviewers` map, renders a bundled instruction with the change, task and
@@ -35,7 +37,7 @@ export declare class InputMutationError extends Error {
     constructor(message: string);
 }
 /** The fixed finding vocabulary every review producer shares. */
-export declare const FINDING_CLASSES: readonly ["spec-ambiguity", "missing-test", "path-boundary", "state-persistence", "stale-input", "api-contract", "plan-shape", "docs-drift", "security", "other"];
+export declare const FINDING_CLASSES: readonly ["spec-ambiguity", "missing-test", "path-boundary", "state-persistence", "stale-input", "api-contract", "plan-shape", "docs-drift", "security", "spec-conformance", "other"];
 export type FindingClass = (typeof FINDING_CLASSES)[number];
 export declare function normalizeFindingClass(value: unknown): FindingClass;
 /** One finding class repeated at least twice on a settled record. */
@@ -77,6 +79,8 @@ export interface ReviewFinding {
     readonly fix: string;
     /** A restated deferred prior finding: the confirmation it belongs to. */
     readonly previousId?: string;
+    /** The conformance gap row this finding repairs, when it is a delta-spec gap. */
+    readonly conformanceId?: string;
 }
 /** A focused re-review confirms every prior finding by its stable per-record id. */
 export interface ReviewConfirmation {
@@ -89,6 +93,8 @@ export interface ReviewConfirmation {
 export interface ReviewPriorFinding {
     readonly id: string;
     readonly severity: 'P0' | 'P1';
+    /** A prior blocking conformance finding stays blocking while open. */
+    readonly class?: FindingClass;
 }
 export type ReviewVerdict = 'PASS' | 'FINDINGS' | 'ERROR';
 /** Where a reviewer comes from: a profile target id, never a provider. */
@@ -250,6 +256,8 @@ export interface ReviewRecord {
     readonly previous?: readonly ReviewConfirmation[];
     readonly verdict: ReviewVerdict;
     readonly findings: readonly ReviewFinding[];
+    /** The required integration conformance ledger; absent on pre-change records. */
+    readonly conformance?: readonly ReviewConformanceRow[];
     readonly target: Readonly<{
         provider: string;
         model?: string;
@@ -273,6 +281,7 @@ export type ParsedVerdict = {
     readonly verdict: 'PASS' | 'FINDINGS';
     readonly findings: ReviewFinding[];
     readonly previous?: readonly ReviewConfirmation[];
+    readonly conformance?: readonly ReviewConformanceRow[];
 } | {
     readonly ok: false;
     readonly error: string;
@@ -284,7 +293,7 @@ export type ParsedVerdict = {
  * prior ids the verdict is a focused re-review: it confirms every prior finding
  * by id, and an open prior id is repeated by exactly one finding.
  */
-export declare function parseReviewVerdict(text: string, expectedDigest: string, prior?: readonly (string | ReviewPriorFinding)[]): ParsedVerdict;
+export declare function parseReviewVerdict(text: string, expectedDigest: string, prior?: readonly (string | ReviewPriorFinding)[], expectedConformance?: readonly string[]): ParsedVerdict;
 /** The shipped bundled review instructions live beside the definitions. */
 export declare function reviewAssetsDirectory(): string;
 export declare function readReviewInstruction(id: string): string;
@@ -311,6 +320,8 @@ export interface ReviewChangeSet {
 export interface FocusedReviewContext {
     /** The complete prior-finding inventory, in the prior record's order. */
     readonly previous: readonly FocusedFinding[];
+    /** The prior integration conformance ledger, replayed for a focused verdict. */
+    readonly priorConformance?: readonly ReviewConformanceRow[];
     /** The bounded diff; absent means it could not be built. */
     readonly changes?: ReviewChangeSet;
     /** Why the diff is unavailable, named in the prompt. */
@@ -340,6 +351,11 @@ export interface ReviewPromptInput {
     readonly extra?: string;
     /** The prior findings and bounded diff when this unit's last record is a moved FINDINGS. */
     readonly focused?: FocusedReviewContext;
+    /** Integration conformance coverage expected in the verdict and any prior ledger. */
+    readonly conformance?: {
+        readonly expected: readonly string[];
+        readonly prior?: readonly ReviewConformanceRow[];
+    };
 }
 /**
  * The stable review key: `review:<change>:section:<key>` for a section unit,
@@ -683,6 +699,8 @@ export type ReviewAttemptResult = {
     readonly findings: readonly ReviewFinding[];
     /** The focused re-review confirmations; present only with prior ids. */
     readonly previous?: readonly ReviewConfirmation[];
+    /** The integration conformance ledger; present on integration verdicts. */
+    readonly conformance?: readonly ReviewConformanceRow[];
 } | {
     readonly kind: 'failure';
     readonly error: string;

@@ -508,18 +508,25 @@ the OpenSpec panel's Archive button then works without a blocker. A green code g
 alone, or a fully checked task list alone is not completion. The click remains the owner's final
 authorization, but an agent does not report a change as ready from a subset of that evidence.
 
-Review acceptance is P0-only on every round and scope: only a reproduced in-envelope P0 blocks a
-unit, a `PASS` may carry P1 observations retained in the local record, and a focused `PASS` closes
-every prior P0 with no new P0 while permitting open and new P1 observations. A repair round takes
-the first sufficient in-scope fix in the shared repair order
+Review acceptance is P0-only for ordinary defects on every round and scope: only a reproduced
+in-envelope P0 blocks a unit, a `PASS` may carry non-blocking P1 observations retained in the local
+record, and a focused `PASS` closes every prior P0 with no new P0 while permitting open and new
+non-blocking P1 observations. Integration review also blocks on any blocking conformance gap: a
+demonstrated mismatch with an approved requirement/scenario, proposal goal, or design decision
+forces `FINDINGS` even at P1 severity, is never deferred as an ordinary P1, and requires a complete
+current `conformance` ledger for the delta specs (all `met` on `PASS`, or empty for `skip_specs`).
+A repair round takes the first sufficient in-scope fix in the shared repair order
 ([docs/workflows.md](workflows.md#review-severity-rubric)), keeps required validation, error
 handling, and safety checks, adds a regression at the affected boundary, and does not add scenarios
 outside the approved plan. Each review unit gets one initial review plus at most one repair and
-re-review; a P0 that survives sends the work back to design or parks the change. The budget grants
-no approval, engine review eligibility stays uncapped, and only a current `PASS` ends the unit.
+re-review; a P0 or blocking conformance gap that survives sends the work back to design or parks
+the change. The budget grants no approval, engine review eligibility stays uncapped, and only a
+current `PASS` ends the unit.
 
-Deferring a P1 before archive means retaining it in the existing local review record and leaving
-the reviewed inputs unchanged; never edit the active change's `issues.md` or any reviewed file for
+Only non-blocking P1 observations may be deferred; a blocking conformance gap is never deferred as a
+scheduled observation and remains a repair obligation. Deferring a P1 before archive means retaining
+it in the existing local review record and leaving the reviewed inputs unchanged; never edit the
+active change's `issues.md` or any reviewed file for
 a deferral, because the artifact digest binds it and would invalidate whole-spec and integration
 evidence. Collect unresolved observations through lane handoffs before a record is superseded or a
 worktree retired, and never copy them into portable approvals. The standard archive stays
@@ -528,16 +535,24 @@ observations into the archived change's `issues.md` as a separate documentation 
 existing archive audit rules, preserving entries and avoiding duplicates. A parked or incomplete
 transition keeps the local deferrals.
 
-This repository opts in with `openspec/review-approval.json` (`archiveGate: true`, `taskRule:
-task-review`, the `v0.12.0` cutoff, and the grandfathered changes). With the marker, the workflows
-pre-execute archive gate refuses `openspec archive` and `mv`/`Move-Item`/`git mv` from
-`openspec/changes/<change>` into `changes/archive/` before the command runs, lists every missing
-task and the exact `workflows` review calls, and leaves the change active. It fails closed on an
-unreadable `tasks.md`/record or an invalid marker rule and applies to subagents too. Without the
-marker, or with `archiveGate: false`, nothing changes. The marker pins the reviewer identity: new
-records name `target.provider: "spawn"` (the shipped Codex reviewer's provider, running the internal
-`codex-cli` route), and the accepted list keeps the historical `codex-subagent` name so PASS records
-committed before the single-path change stay valid; no history is rewritten.
+For task approvals this repository opts in with `openspec/review-approval.json` (`archiveGate:
+true`, `taskRule: task-review`, the `v0.12.0` cutoff, and the grandfathered changes). With the
+marker, the workflows pre-execute archive gate refuses `openspec archive` and `mv`/`Move-Item`/
+`git mv` from `openspec/changes/<change>` into `changes/archive/` before the command runs, lists
+every missing task and the exact `workflows` review calls, and leaves the change active. It fails
+closed on an unreadable `tasks.md`/record or an invalid marker rule and applies to subagents too.
+Without the marker, or with `archiveGate: false`, the marker's task-approval checks do not apply,
+but the separate integration conformance archive gate is always on for a complete non-empty plan:
+the current integration `PASS` must carry an all-`met` `conformance` ledger covering the current
+delta-spec requirement/scenario IDs and bound to the current plan and worktree digest (an empty
+ledger for `skip_specs: true`). A missing, stale, malformed, old-schema, or gap-carrying integration
+record is refused with the fresh integration-review remedy, independently of the marker; active
+changes with an old integration record need one fresh review before an agent archive. The explicit
+user-clicked archive remains the override, and archived history is untouched. The marker pins the
+reviewer identity: new records name `target.provider: "spawn"` (the shipped Codex reviewer's
+provider, running the internal `codex-cli` route), and the accepted list keeps the historical
+`codex-subagent` name so PASS records committed before the single-path change stay valid; no
+history is rewritten.
 
 Before archiving run `pnpm reviews:check --change <name>`; before a release run
 `pnpm reviews:check --all` (it reports the v0.12.0 exception and the pre-cutoff baseline). A local
@@ -977,9 +992,13 @@ eligible due row and explicit start without launching a reviewer. After the firs
 focused re-review is used when the latest authoritative PASS/FINDINGS baseline covers the same
 frozen plan and the complete comparison from its reviewed tree fits 200 paths, 400 lines, and
 32 KiB (an empty verified diff is eligible for a post-conflict round); otherwise the full prompt
-is used. Focused review uses the same P0-only acceptance: a focused PASS must close every prior P0
-and contain no new P0, while open and new P1 observations are permitted and recorded, and every open
-prior finding retains its original recorded severity through `FINDINGS` and `PASS`.
+is used. Focused review uses the same P0-only acceptance: a focused integration PASS must close
+every prior P0, contain no new P0 or blocking conformance gap, and carry the complete current
+conformance ledger; affected rows are re-verified, unaffected rows may retain prior evidence, and a
+dropped, duplicate, unknown, or evidence-free row is invalid output with no PASS. A prior record
+without a valid ledger or a changed expected-ID set selects a full round. Open and new non-blocking
+P1 observations are permitted and recorded, and every open prior finding retains its original
+recorded severity through `FINDINGS` and `PASS`.
 
 Verified clean automatic merges, base updates, and the standard archive preserve the integration
 PASS; unreviewed commits, edits hidden in administrative commits, and unverifiable transitions
@@ -988,8 +1007,11 @@ base/branch heads before the failed automatic attempt is aborted, leaving the br
 The obligation survives restart, clean retries, and an identical content digest: resolve the
 conflict on the change branch, run a fresh integration round covering that resolution, and only
 that current PASS clears the obligation. The agent archive gate refuses while integration
-evidence is missing, stale, or uncovered by a conflict resolution; the user-clicked archive is
-the explicit human override and grants no merge permission.
+evidence is missing, stale, malformed, old-schema, gap-carrying, or uncovered by a conflict
+resolution, including when a complete plan's conformance ledger is not all `met` for the current
+expected IDs; this conformance requirement is independent of `openspec/review-approval.json`. The
+user-clicked archive is the explicit human override and grants no merge permission; archived
+history stays untouched.
 
 Immediately before a managed change merge, call
 `workflowsMergeGate.authorize({ workspace, change, branch, base })` against the exact pinned
