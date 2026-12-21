@@ -30,7 +30,7 @@ Commit the reviewed planning artifacts before dispatch. Lanes 1 and 2 can procee
 
 ## 5. Turn-close admission responsiveness — owns `packages/plugin-workflows/src/host/index.ts`, `packages/plugin-workflows/test/admission-lock.test.ts`, `packages/plugin-workflows/test/runtime/turn-close-budget.test.ts`, `docs/workflows.md`
 
-- [x] 5.1 Move heavy read-only completion-due, task-unit settlement, digest and review-unit preparation outside the workspace admission lock in `dispatchDueUnits`; cache tree/worktree digests within one settlement resolver and evaluate task review units across changes in parallel while keeping serialized freshness checks, run starts and due commits.
+- [x] 5.1 Move heavy read-only condition/suppression, completion-due, task-unit settlement, digest and review-unit preparation outside the workspace admission lock in `recordNow` and `dispatchDueUnits`; cache tree/worktree digests within one settlement resolver and evaluate task review units across changes in parallel while keeping serialized freshness checks, run starts and due commits.
 - [x] 5.2 Add a 30 s background turn-close preparation deadline with cooperative expiry, watchdog cleanup of `preparingTurnCloses`, pending cache and waiters, and ownership-safe finalization so an expired attempt cannot publish or clear a replacement.
 - [x] 5.3 Add deterministic admission-lock regression coverage for a timed-out local waiter releasing the queue to the next contender while preserving cancellation, successor-safety and dead-owner tests.
 - [x] 5.4 Update `docs/workflows.md` for the turn-close watchdog, preparation-outside-admission boundary and tool-result continuity; rebuild and regenerate tracked output.

@@ -113,9 +113,9 @@ Count classification, scheduling and resumed decision processing as own work. Pr
 
 ### D8. Keep expensive turn-close preparation outside admission
 
-`dispatchDueUnits()` held the workspace admission lock across plan reads, whole-scope and task-unit settlement, worktree digest calculation, review-unit construction and run starts for every due row. With 18 active changes, 57 stored records (33 `FINDINGS`, 4 `ERROR`, 20 `PASS`) and 86 due rows, this kept the lock for minutes and starved ordinary `tools/result` recording (30 s admission timeout). The host CPU was saturated by repeated digest work.
+`dispatchDueUnits()` held the workspace admission lock across plan reads, whole-scope and task-unit settlement, worktree digest calculation, review-unit construction and run starts for every due row; `recordNow()` similarly held it across condition-context and whole-scope settlement evaluation for every involved change. The incident journal records a 443.6 s `shared-hold` in `recordNow` while 18 changes, 57 stored records (33 `FINDINGS`, 4 `ERROR`, 20 `PASS`) and 86 due rows kept the host busy. Ordinary `tools/result` entries queued behind the per-session `recordQueues` head and were not journaled until the hold ended.
 
-Resolve involved/active changes, plans, completion due rows, settled units and task review units outside the admission lock. Cache scoped/input trees and worktree digests within one `taskUnitSettlementOf` resolver, and evaluate task review units across changes in parallel. Acquire admission only for the freshness proof, serialized starts/reservations and due-state reconciliation. Retain existing review eligibility, coverage and overlap rules; stale preparation cannot authorize a run because the revision proof and start checks still run under admission.
+Resolve involved/active changes, plan inputs, condition decisions, whole-scope suppression, completion due rows, settled units and task review units outside the admission lock in both `recordNow()` and `dispatchDueUnits()`. Cache scoped/input trees and worktree digests within one `taskUnitSettlementOf` resolver, and evaluate task review units across changes in parallel. Acquire admission only for the freshness proof, serialized starts/reservations and due-state reconciliation; recompute prepared event evaluations if the run-store revision moved while waiting. Retain existing review eligibility, coverage and overlap rules; stale preparation cannot authorize a run because the revision proof and start checks still run under admission.
 
 ### D9. Bound turn-close preparation lifecycle
 
@@ -123,7 +123,7 @@ Add one 30 s deadline per background close attempt, covering its preceding recor
 
 ### D10. Keep acceptance and retry semantics
 
-The admission lock already releases local queue ownership on cancellation, timeout, acquisition failure and release; add deterministic timeout cleanup coverage and preserve token-specific file release and successor safety. Moving slow read-only work outside admission lets `tools/result` enter the per-session journal promptly. Keep the existing synthetic pending-step fence so an automatic pending-close retry does not bump external activity or invalidate its own prepared decision; genuine external activity still invalidates stale close revisions according to `closeExternalRevision`.
+The admission lock already releases local queue ownership on cancellation, timeout, acquisition failure and release; add deterministic timeout cleanup coverage and preserve token-specific file release and successor safety. Moving slow read-only work outside admission lets `recordQueues` drain observed results promptly. Keep the existing synthetic pending-step fence so an automatic pending-close retry does not bump external activity or invalidate its own prepared decision; genuine external activity (including ordinary non-owned tool results) still invalidates stale close revisions according to `closeExternalRevision`.
 
 ## Risks / Trade-offs
 
