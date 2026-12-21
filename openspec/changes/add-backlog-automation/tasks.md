@@ -119,7 +119,10 @@ task without its current PASS.
       verify a fresh checkout runs the preflight without a copied script.
 - [x] 5.2 Implement the retro job with the main-checkout evidence root and the main checkout's
       `.dsh/session-retro` publisher progress; verify a completed owner session is in the digest and the saved
-      cutoff, positions, and pending window survive.
+      cutoff, positions, and pending window survive. Exclude open issues awaiting backlog release closeout from
+      automatic quiet close using the configured completion label or a recorded confirmed implementation merge,
+      and end the exclusion once release closeout completes; verify the configured-label, interrupted-label,
+      ordinary-close, and released-reopen regressions.
 - [x] 5.3 Implement the migration: the old weekly task is disabled, a completed window and a pending retry
       both resume without reopening the history; verify both cases and no second publisher state.
 ## 6. Exploratory discovery — `packages/plugin-backlog/assets/backlog-exploratory/`, `packages/plugin-backlog/test/discovery.test.ts`

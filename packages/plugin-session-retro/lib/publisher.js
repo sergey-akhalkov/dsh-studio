@@ -56,8 +56,8 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync, } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync, } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 /** A standalone `Fixes` line closes its issue; a `Refs` line is deliberately not parsed. */
 const FIXES = /^Fixes #(\d+)$/u;
@@ -436,14 +436,15 @@ function clearPendingSubmissions(root) {
 export function recoveryStashFile(savedPlan) {
     return `${savedPlan}.previous`;
 }
-/** The machine-local backlog registry; only the retro job's cap is read here. */
+/** The machine-local backlog registry shared with the backlog automation. */
 const BACKLOG_REGISTRY = join('.dsh', 'backlog.json');
-/**
- * The configured retro job cap, lowered by the global ceiling of three. The
- * registry is owner state shared with the backlog automation; an unreadable or
- * invalid one refuses publication instead of guessing a cap.
- */
-export function retroJobCap(root) {
+/** Default completion label applied by the backlog automation. */
+const DEFAULT_APPLY_DONE_LABEL = 'openspec-apply-done';
+/** Default automation checkout suffix used by the backlog registry. */
+const AUTOMATION_CHECKOUT_SUFFIX = '-automation';
+/** The release closeout marker in an issue comment, current or legacy spelling. */
+const CLOSEOUT_MARKER = /<!-- dsh-(?:studio|setup):closed-by=[^>]*-->/u;
+function readBacklogRegistry(root) {
     const file = resolve(root, BACKLOG_REGISTRY);
     let text;
     try {
@@ -451,7 +452,7 @@ export function retroJobCap(root) {
     }
     catch (error) {
         if (error.code === 'ENOENT')
-            return MAX_CREATES;
+            return undefined;
         throw new RetroError(`the backlog registry is unreadable: ${file}; fix it before the publication`);
     }
     let parsed;
@@ -464,6 +465,18 @@ export function retroJobCap(root) {
     if (!isRecord(parsed)) {
         throw new RetroError(`the backlog registry is malformed: ${file}; fix it before the publication`);
     }
+    return { file, parsed };
+}
+/**
+ * The configured retro job cap, lowered by the global ceiling of three. The
+ * registry is owner state shared with the backlog automation; an unreadable or
+ * invalid one refuses publication instead of guessing a cap.
+ */
+export function retroJobCap(root) {
+    const registry = readBacklogRegistry(root);
+    if (registry === undefined)
+        return MAX_CREATES;
+    const { file, parsed } = registry;
     const jobs = Array.isArray(parsed.jobs) ? parsed.jobs : [];
     const retro = jobs.find((job) => isRecord(job) && job.id === 'retro');
     const cap = isRecord(retro) ? retro.cap : undefined;
@@ -473,6 +486,236 @@ export function retroJobCap(root) {
         throw new RetroError(`the backlog registry's retro cap must be an integer between 1 and 100: ${file}`);
     }
     return Math.min(cap, MAX_CREATES);
+}
+/** Read the configured completion label and the backlog state checkouts. */
+function pendingReleasePolicy(root) {
+    const registry = readBacklogRegistry(root);
+    const file = registry?.file ?? resolve(root, BACKLOG_REGISTRY);
+    const parsed = registry?.parsed ?? {};
+    const rawLabels = parsed.labels;
+    if (rawLabels !== undefined && !isRecord(rawLabels)) {
+        throw new RetroError(`the backlog registry's labels must be an object: ${file}`);
+    }
+    const rawApplyDone = isRecord(rawLabels) ? rawLabels.applyDone : undefined;
+    let applyDoneLabel = DEFAULT_APPLY_DONE_LABEL;
+    if (rawApplyDone !== undefined) {
+        if (typeof rawApplyDone !== 'string' || rawApplyDone.trim() === '') {
+            throw new RetroError(`the backlog registry's labels.applyDone must be a non-empty string: ${file}`);
+        }
+        applyDoneLabel = rawApplyDone.trim();
+    }
+    const rawCheckout = parsed.checkout;
+    const main = resolve(root);
+    let automationRoot;
+    if (rawCheckout === undefined) {
+        automationRoot = join(dirname(main), `${basename(main)}${AUTOMATION_CHECKOUT_SUFFIX}`);
+    }
+    else {
+        if (typeof rawCheckout !== 'string' || rawCheckout.trim() === '') {
+            throw new RetroError(`the backlog registry's checkout must be a non-empty string: ${file}`);
+        }
+        const configured = rawCheckout.trim();
+        automationRoot = isAbsolute(configured) ? configured : resolve(root, configured);
+    }
+    return {
+        applyDoneLabel,
+        stateRoots: automationRoot === main ? [main] : [main, automationRoot],
+    };
+}
+function latestTime(current, candidate) {
+    if (candidate === undefined || candidate === '')
+        return current;
+    return current === undefined || candidate > current ? candidate : current;
+}
+function recordCompletion(completions, issue, at) {
+    const previous = completions.get(issue);
+    const nextAt = latestTime(previous?.at, at);
+    completions.set(issue, nextAt === undefined ? {} : { at: nextAt });
+}
+function backlogStateFile(file) {
+    let text;
+    try {
+        text = readFileSync(file, 'utf8');
+    }
+    catch (error) {
+        if (error.code === 'ENOENT')
+            return undefined;
+        throw new RetroError(`the backlog state file is unreadable: ${file}; fix it before the publication`);
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    }
+    catch {
+        throw new RetroError(`the backlog state file is not valid JSON: ${file}; fix it before the publication`);
+    }
+    if (!isRecord(parsed)) {
+        throw new RetroError(`the backlog state file is malformed: ${file}; fix it before the publication`);
+    }
+    return parsed;
+}
+function backlogStateDirectory(directory) {
+    try {
+        return readdirSync(directory);
+    }
+    catch (error) {
+        if (error.code === 'ENOENT')
+            return [];
+        throw new RetroError(`the backlog state directory is unreadable: ${directory}; fix it before the publication`);
+    }
+}
+/**
+ * Confirmed implementation merges recorded by the backlog monitor. The monitor
+ * writes the merge record before transitioning issue labels, so an interrupted
+ * label update still counts as pending release.
+ */
+function recordedMergeCompletions(stateRoots) {
+    const completions = new Map();
+    for (const root of stateRoots) {
+        const directory = join(root, '.dsh', 'backlog', 'monitor');
+        for (const name of backlogStateDirectory(directory)) {
+            if (!name.endsWith('.json'))
+                continue;
+            const record = backlogStateFile(join(directory, name));
+            if (record === undefined)
+                continue;
+            if (record.kind !== 'implementation' && record.archive === undefined)
+                continue;
+            const mergedAt = typeof record.mergeConfirmedAt === 'string' && record.mergeConfirmedAt !== ''
+                ? record.mergeConfirmedAt
+                : typeof record.mergedAt === 'string' && record.mergedAt !== ''
+                    ? record.mergedAt
+                    : undefined;
+            if (mergedAt === undefined)
+                continue;
+            const covered = Array.isArray(record.coveredIssues) ? record.coveredIssues : [];
+            for (const issue of covered) {
+                if (typeof issue === 'number' && Number.isSafeInteger(issue) && issue > 0) {
+                    recordCompletion(completions, issue, mergedAt);
+                }
+            }
+        }
+    }
+    return completions;
+}
+/** Whether the issue binding recorded a completed apply stage. */
+function recordedApplyCompletion(stateRoots, issue) {
+    let found = false;
+    let at;
+    for (const root of stateRoots) {
+        const file = join(root, '.dsh', 'backlog', 'issues', `${String(issue)}.json`);
+        const record = backlogStateFile(file);
+        if (record === undefined)
+            continue;
+        const history = Array.isArray(record.stageHistory) ? record.stageHistory : [];
+        for (const entry of history) {
+            if (!isRecord(entry) || entry.stage !== 'apply' || entry.status !== 'completed')
+                continue;
+            found = true;
+            if (typeof entry.at === 'string')
+                at = latestTime(at, entry.at);
+        }
+    }
+    if (!found)
+        return undefined;
+    return at === undefined ? {} : { at };
+}
+function readTimelineReleaseFacts(command, repository, issue, applyDoneLabel) {
+    const result = call(command, 'gh', [
+        'api',
+        '--paginate',
+        '--slurp',
+        `repos/${repository}/issues/${String(issue)}/timeline`,
+    ]);
+    if (result.status !== 0)
+        return undefined;
+    let parsed;
+    try {
+        parsed = JSON.parse(result.stdout);
+    }
+    catch {
+        return undefined;
+    }
+    if (!Array.isArray(parsed))
+        return undefined;
+    const events = [];
+    for (const page of parsed) {
+        if (Array.isArray(page))
+            events.push(...page);
+        else
+            events.push(page);
+    }
+    if (events.length === 0)
+        return undefined;
+    const comments = [];
+    const closes = [];
+    const reopens = [];
+    let labelAppliedAt;
+    for (const event of events) {
+        if (!isRecord(event))
+            continue;
+        const at = typeof event.created_at === 'string' ? event.created_at : '';
+        if (event.event === 'labeled') {
+            const label = isRecord(event.label) && typeof event.label.name === 'string' ? event.label.name : '';
+            if (label === applyDoneLabel && at !== '')
+                labelAppliedAt = latestTime(labelAppliedAt, at);
+            continue;
+        }
+        if (event.event === 'closed' && at !== '') {
+            if (event.state_reason === 'completed')
+                closes.push(at);
+            continue;
+        }
+        if (event.event === 'reopened' && at !== '') {
+            reopens.push(at);
+            continue;
+        }
+        if (event.event === 'commented' &&
+            typeof event.body === 'string' &&
+            at !== '' &&
+            CLOSEOUT_MARKER.test(event.body)) {
+            comments.push(at);
+        }
+    }
+    const releaseReopens = [];
+    for (const commentAt of comments) {
+        const closedAt = closes.filter((at) => at > commentAt).sort()[0];
+        if (closedAt === undefined)
+            continue;
+        const reopenedAt = reopens.filter((at) => at > closedAt).sort()[0];
+        if (reopenedAt !== undefined)
+            releaseReopens.push(reopenedAt);
+    }
+    return {
+        releaseReopens,
+        ...(labelAppliedAt === undefined ? {} : { labelAppliedAt }),
+    };
+}
+/** Whether an open issue still awaits backlog release closeout. */
+function awaitingRelease(input) {
+    const { command, repository, policy, merges, issue } = input;
+    const labelPresent = issue.labels.includes(policy.applyDoneLabel);
+    const local = merges.get(issue.number) ?? recordedApplyCompletion(policy.stateRoots, issue.number);
+    if (!labelPresent && local === undefined)
+        return false;
+    const hasCloseoutMarker = issue.comments.some((comment) => CLOSEOUT_MARKER.test(comment));
+    if (!hasCloseoutMarker)
+        return true;
+    // With timeline history, a closeout marker proves release only after its
+    // completed close and a later reopen. A completion newer than that release
+    // (a later implementation merge) starts another pending-release period.
+    const timeline = readTimelineReleaseFacts(command, repository, issue.number, policy.applyDoneLabel);
+    if (timeline === undefined) {
+        // shortcut: when the timeline is unavailable, an open issue carrying a
+        // closeout marker is treated as released; upgrade if a failed close must
+        // stay excluded without GitHub timeline access.
+        return false;
+    }
+    const latestRelease = timeline.releaseReopens.slice().sort().at(-1);
+    if (latestRelease === undefined)
+        return true;
+    const completionAt = latestTime(local?.at, labelPresent ? timeline.labelAppliedAt : undefined);
+    return completionAt !== undefined && completionAt > latestRelease;
 }
 /**
  * Persist a validated plan as the saved recovery plan, atomically and only
@@ -1794,18 +2037,21 @@ function recurOnIssue(command, state, issue, candidate, ownedBy) {
     state.touched.add(issue.number);
 }
 /** Apply quiet accounting and close issues that completed four quiet windows. */
-function applyQuietWindows(command, state) {
+function applyQuietWindows(command, state, root) {
     if (!state.plan.fullyObserved) {
         // A coverage gap breaks the consecutive streak; nothing can be closed.
         for (const key of Object.keys(state.progress.quiet))
             state.progress.quiet[key] = { windows: [] };
         return;
     }
+    const policy = pendingReleasePolicy(root);
+    const merges = recordedMergeCompletions(policy.stateRoots);
     for (const issue of state.inventory) {
         if (issue.state !== 'open' || !issue.labels.includes('retro'))
             continue;
-        // Backlog issues merge with openspec-apply-done and wait for release closeout.
-        if (issue.labels.includes('openspec-apply-done'))
+        // Implemented backlog issues wait for release closeout, identified from the
+        // configured completion label or a recorded confirmed merge.
+        if (awaitingRelease({ command, repository: state.repository, policy, merges, issue }))
             continue;
         if (state.touched.has(issue.number))
             continue;
@@ -2240,7 +2486,7 @@ export function publishPlan(options) {
             }
             createIssue(options.command, state, candidate);
         }
-        applyQuietWindows(options.command, state);
+        applyQuietWindows(options.command, state, options.root);
         // Commit only after every public read-back succeeded. The saved positions
         // come only from the Host-written positions file of this very window: the
         // model's plan cannot lower or raise a position.

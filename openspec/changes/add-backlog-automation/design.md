@@ -224,7 +224,7 @@ labels.
 | `openspec-apply-ready` | Issue | The proposal has merged and its adoption evidence is available |
 | `openspec-apply` | Issue | The owner requests implementation |
 | `openspec-change-applying` | Pull request | The pull request presents the implementation |
-| `openspec-apply-done` | Issue | The implementation and archive have merged |
+| `openspec-apply-done` | Issue | Default completion label name; implementation and archive merged |
 
 The Host distinguishes owner-applied request labels from automation-maintained status labels. It verifies
 the initiating account against the configured repository owner. A status label, a comment, or another
@@ -512,9 +512,14 @@ The job reads completed sessions and owner records from the main checkout and ke
 positions, and pending window in the existing main-checkout `.dsh/session-retro` state. The owner disables
 the previous weekly task before activating the configured cadence.
 
-Issues awaiting backlog release closeout are outside automatic quiet close. An open `retro` issue carrying
-`openspec-apply-done` is not counted as quiet or closed by the retrospective; its closure remains part of
-release closeout, while ordinary retro issues still close after four verified quiet windows.
+Issues awaiting backlog release closeout are outside automatic quiet close. The retrospective determines
+pending release from the configured completion label or a confirmed implementation merge recorded by the
+backlog automation, so a non-default configured label and a confirmed merge whose label update was
+interrupted both stay excluded. It does not count the issue as quiet or close it while release closeout is
+pending; its closure remains part of release closeout, while ordinary retro issues still close after four
+verified quiet windows. The exclusion ends once release closeout has completed: a released issue reopened
+by a later recurrence returns to ordinary quiet-window accounting and closes after four new verified quiet
+windows.
 
 An enabled retrospective job preflights the row, skill, evidence tool, and publisher tool. Missing
 prerequisites stop the job with the corresponding remedy.
@@ -707,9 +712,11 @@ An archive command refused by `workflows` leaves the change active. A locally pr
 authorization remains unpublished and is reconciled before further work. The monitor never treats an
 unconfirmed push as a completed archive.
 
-After confirming the implementation merge, the Host adds `openspec-apply-done` to every covered issue and
-removes the consumed `openspec-apply` and `openspec-apply-ready` labels. It verifies each transition. Issue
-closure remains part of release closeout.
+After confirming the implementation merge, the Host adds the configured completion label
+(`openspec-apply-done` by default) to every covered issue and removes the consumed `openspec-apply` and
+`openspec-apply-ready` labels. It verifies each transition. A confirmed merge is a pending-release fact for
+every covered issue even while its completion-label transition is incomplete or interrupted. Issue closure
+remains part of release closeout.
 
 The former H2 approval added a second owner decision for the archive operation. Allowing an arbitrary
 successor to inherit H1 approval would permit unreviewed implementation changes. Restricting the successor

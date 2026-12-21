@@ -44,7 +44,7 @@ windows.
 
 ### Requirement: Quiet issues close and returning ideas reopen
 
-After four consecutive fully evaluated windows without recurrence, the run SHALL close an open retro issue with one `retro:one-off` comment. A missed, failed, or insufficiently observed window MUST NOT count as a quiet observation. An open issue carrying `openspec-apply-done` awaits backlog release closeout and MUST NOT be closed or counted as a quiet observation by the retrospective; its closure remains part of release closeout. A later recurrence SHALL reopen the canonical issue with one marked evidence comment and apply its earned priority labels.
+After four consecutive fully evaluated windows without recurrence, the run SHALL close an open retro issue with one `retro:one-off` comment. A missed, failed, or insufficiently observed window MUST NOT count as a quiet observation. An open retro issue awaiting backlog release closeout MUST NOT be closed or counted as a quiet observation by the retrospective; its closure remains part of release closeout. Pending release SHALL be determined from the issue's backlog pending-release facts, namely the configured completion label or a confirmed implementation merge recorded by the backlog automation, including when the completion-label transition is incomplete or interrupted; it MUST NOT rely on a fixed label string alone. The exclusion SHALL end once release closeout has completed, so a released issue reopened for a recurrence returns to ordinary quiet-window accounting. A later recurrence SHALL reopen the canonical issue with one marked evidence comment and apply its earned priority labels.
 
 #### Scenario: A quiet idea returns
 
@@ -53,5 +53,10 @@ After four consecutive fully evaluated windows without recurrence, the run SHALL
 
 #### Scenario: An implemented issue awaits release closeout
 
-- **WHEN** an open `retro` issue carries `openspec-apply-done` through four consecutive fully observed quiet windows before the release closes it
+- **WHEN** an open `retro` issue awaits backlog release closeout through four consecutive fully observed quiet windows before the release closes it, including through a configured non-default completion label or a confirmed implementation merge whose completion-label update was interrupted
 - **THEN** the retrospective adds no `retro:one-off` comment, does not close it, and leaves closure to release closeout
+
+#### Scenario: A released issue returns and closes quietly
+
+- **WHEN** release closeout closed an implemented `retro` issue and a later recurrence reopens the canonical issue
+- **THEN** the issue is no longer excluded as awaiting release and closes after four consecutive fully observed quiet windows without recurrence

@@ -333,7 +333,7 @@ The Host SHALL support these OpenSpec workflow labels:
 
 - `openspec-apply` (Issue): The owner requests implementation
 - `openspec-change-applying` (Pull request): The pull request presents the implementation
-- `openspec-apply-done` (Issue): The implementation and archive have merged
+- `openspec-apply-done` (Issue): The default name of the configured completion label; the implementation and archive have merged
 
 #### Scenario: Another account applies a request label
 - **WHEN** an account other than the configured repository owner applies a stage request label
@@ -1431,7 +1431,6 @@ The job SHALL read completed sessions and owner records from the main checkout a
 cutoff, processed positions, and pending window in the main checkout's `.dsh/session-retro`. Backlog state
 SHALL stay in the automation checkout. The job MUST NOT create an OpenSpec change or draft or implement a
 recommendation.
-An open issue carrying `openspec-apply-done` awaits backlog release closeout and MUST NOT be closed or counted as quiet by the retrospective.
 
 #### Scenario: The owner's sessions are included
 - **WHEN** a completed session ran in the main checkout and the retrospective job runs in the automation
@@ -1447,10 +1446,20 @@ An open issue carrying `openspec-apply-done` awaits backlog release closeout and
 - **WHEN** the retrospective job completes
 - **THEN** it has created no OpenSpec change or draft and implemented no recommendation
 
+
+### Requirement: Retrospective release-closeout exclusion
+
+An open issue awaiting backlog release closeout MUST NOT be closed or counted as quiet by the retrospective. The retrospective SHALL identify pending release from the configured completion label or a confirmed implementation merge recorded by backlog automation, including an interrupted label update, never from a fixed label literal alone. The exclusion SHALL end once release closeout completes, so a released issue reopened by a recurrence returns to quiet-window accounting.
+
 #### Scenario: An implemented issue awaits release closeout
 
-- **WHEN** an open `retro` issue carries `openspec-apply-done` through four consecutive fully observed quiet windows before the release closes it
+- **WHEN** an open `retro` issue awaits backlog release closeout through four consecutive fully observed quiet windows before release closeout completes, whether identified by the configured completion label or by a confirmed implementation merge whose label update was interrupted
 - **THEN** the retrospective adds no `retro:one-off` comment, does not close it, and leaves closure to release closeout
+
+#### Scenario: A released issue returns to quiet accounting
+
+- **WHEN** release closeout closes an implemented `retro` issue and a later recurrence reopens the same issue
+- **THEN** the issue is no longer awaiting release and closes after four consecutive fully observed quiet windows without recurrence
 
 
 ### Requirement: Retrospective migration
@@ -2214,9 +2223,11 @@ merge on GitHub. It MUST NOT require an independent H2 approval.
 
 ### Requirement: Issue completion after confirmed merge
 
-Only after confirming the implementation merge SHALL the Host add and verify `openspec-apply-done` on every
-covered issue and remove the consumed `openspec-apply` and `openspec-apply-ready` labels where present.
-Issue closure SHALL remain part of release closeout.
+Only after confirming the implementation merge SHALL the Host add and verify the configured completion
+label (`openspec-apply-done` by default) on every covered issue and remove the consumed `openspec-apply` and
+`openspec-apply-ready` labels where present. Issue closure SHALL remain part of release closeout. A confirmed
+merge SHALL count as a pending-release fact for every covered issue even while its completion-label update is
+incomplete or interrupted.
 
 #### Scenario: The merge result is uncertain
 - **WHEN** the merge operation returns without confirmation of the resulting GitHub merge
@@ -2225,7 +2236,7 @@ Issue closure SHALL remain part of release closeout.
 
 #### Scenario: A confirmed merge completes application
 - **WHEN** GitHub confirms the implementation merge of the expected archive head
-- **THEN** the Host adds and verifies `openspec-apply-done`, removes the consumed `openspec-apply` and
+- **THEN** the Host adds and verifies the configured completion label, removes the consumed `openspec-apply` and
   `openspec-apply-ready` labels where present, and preserves unrelated labels
 
 #### Scenario: A shared implementation completes several issues
@@ -2236,10 +2247,10 @@ Issue closure SHALL remain part of release closeout.
 - **WHEN** the implementation merge is confirmed and only some covered issues received their completion
   labels
 - **THEN** the next run resumes the remaining issue transitions without repeating the merge or
-  implementation
+  implementation, and every covered issue remains in the pending-release period until release closeout
 
 #### Scenario: Implementation completion does not close an issue
-- **WHEN** an issue receives `openspec-apply-done`
+- **WHEN** an issue receives the configured completion label or is covered by a confirmed implementation merge
 - **THEN** it remains available for release closeout and the automation does not close it merely because
   the implementation merged
 
