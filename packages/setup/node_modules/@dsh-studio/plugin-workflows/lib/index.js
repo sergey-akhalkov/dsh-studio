@@ -1109,6 +1109,30 @@ function taskUnitSettlementOf(workspace, definition, step) {
         inputsByChange.set(change, pending);
         return pending;
     };
+    const scopedTrees = new Map();
+    const inputTrees = new Map();
+    let worktreeDigest;
+    const cachedScopedTree = (change, owned) => {
+        const key = `${change}\u0000${owned.join('\u0000')}`;
+        const existing = scopedTrees.get(key);
+        if (existing !== undefined)
+            return existing;
+        const pending = scopedReviewTree(workspace, join(workspace, 'openspec', 'changes', change), owned, defaultGit, AbortSignal.timeout(30_000)).catch(() => undefined);
+        scopedTrees.set(key, pending);
+        return pending;
+    };
+    const cachedInputTree = (change) => {
+        const existing = inputTrees.get(change);
+        if (existing !== undefined)
+            return existing;
+        const pending = reviewInputTree(workspace, { dir: join(workspace, 'openspec', 'changes', change) }, defaultGit, AbortSignal.timeout(30_000)).catch(() => undefined);
+        inputTrees.set(change, pending);
+        return pending;
+    };
+    const cachedWorktreeDigest = () => {
+        worktreeDigest ??= workerWorktreeDigest(workspace, AbortSignal.timeout(30_000)).catch(() => undefined);
+        return worktreeDigest;
+    };
     return async (change, unit) => {
         if (!CHANGE_NAME.test(change))
             return undefined;
@@ -1154,7 +1178,7 @@ function taskUnitSettlementOf(workspace, definition, step) {
             const owned = reviewOwnedPaths(inputs.plan, unit.section === undefined
                 ? { taskId: unit.missing[0]?.id }
                 : { sectionKey: unit.section.key });
-            const scopeTree = await scopedReviewTree(workspace, join(workspace, 'openspec', 'changes', change), owned, defaultGit, AbortSignal.timeout(30_000));
+            const scopeTree = await cachedScopedTree(change, owned);
             const scopeDigest = scopeTree === undefined
                 ? undefined
                 : preparedReviewDigest({
@@ -1167,9 +1191,8 @@ function taskUnitSettlementOf(workspace, definition, step) {
                 return undefined;
         }
         else {
-            const signal = AbortSignal.timeout(30_000);
-            const tree = await reviewInputTree(workspace, { dir: join(workspace, 'openspec', 'changes', change) }, defaultGit, signal).catch(() => undefined);
-            const live = await workerWorktreeDigest(workspace, signal).catch(() => undefined);
+            const tree = await cachedInputTree(change);
+            const live = await cachedWorktreeDigest();
             const digests = reviewUnitDigests({
                 step,
                 ...(section === undefined ? {} : { section }),
@@ -14933,7 +14956,7 @@ export function apply(ctx, config = {}, observers) {
         }
         return texts.length === 0 ? undefined : texts.join('\n');
     };
-    const evaluateTurnCloseRules = async (payload, steer, expectedGeneration) => {
+    const evaluateTurnCloseRules = async (payload, steer, expectedGeneration, expired = () => false) => {
         try {
             if (payload.agent.session.header.origin === 'subagent')
                 return;
@@ -14965,7 +14988,8 @@ export function apply(ctx, config = {}, observers) {
             const stopped = () => pluginDisposed ||
                 stopSignal?.aborted === true ||
                 turnCancelled(liveSessionId, payload.turn) ||
-                expectedGeneration !== sessionGeneration(liveSessionId);
+                expectedGeneration !== sessionGeneration(liveSessionId) ||
+                expired();
             if (stopped()) {
                 if (stopWorkspace !== undefined && executionService.enabled) {
                     await executionService
@@ -15733,6 +15757,76 @@ export function apply(ctx, config = {}, observers) {
                         return;
                     // The close must start from the exact obligations a restart restored.
                     await ensureDueLoaded(workspace);
+                    // Heavy read-only plan/digest evaluation runs before taking the shared
+                    // admission lock. The lock then only guards the freshness proof, the
+                    // run start/reservation and the due-row mutation.
+                    const closeChanges = [
+                        ...(await involvedChangesOf(workspace, sessionId, payload.turn)).changes,
+                    ].sort();
+                    const planStates = new Map();
+                    for (const change of closeChanges) {
+                        const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`, 4 * 1024 * 1024).catch(() => undefined);
+                        if (plan === undefined) {
+                            const presence = await workspaceFilePresence(workspace, `openspec/changes/${change}/tasks.md`).catch(() => 'unreadable');
+                            planStates.set(change, presence === 'absent' ? 'reopened' : 'unknown');
+                            continue;
+                        }
+                        const tasks = numberedTasks(plan.text);
+                        planStates.set(change, tasks.length === 0 || tasks.some((task) => !task.checked) ? 'reopened' : 'complete');
+                    }
+                    const activeNames = await readdir(join(workspace, 'openspec', 'changes')).catch(() => undefined);
+                    const active = activeNames === undefined
+                        ? undefined
+                        : new Set(activeNames.filter((name) => CHANGE_NAME.test(name) && name !== 'archive'));
+                    const dispatchChanges = active === undefined
+                        ? closeChanges
+                        : closeChanges.filter((change) => active.has(change));
+                    const completionTriggered = (id) => {
+                        const definition = definitions.find((entry) => entry.id === id);
+                        if (definition === undefined)
+                            return false;
+                        const step = definition.steps.find((entry) => entry.executor === 'review');
+                        return (definition.id === 'integration-review' &&
+                            definition.settings.gate === 'review' &&
+                            step?.review?.phase === 'integration' &&
+                            definition.trigger.kind === 'turn.stopping');
+                    };
+                    const completionDue = [];
+                    for (const change of dispatchChanges) {
+                        if (planStates.get(change) !== 'complete')
+                            continue;
+                        for (const definition of definitions) {
+                            if (!completionTriggered(definition.id))
+                                continue;
+                            const step = definition.steps.find((entry) => entry.executor === 'review');
+                            if (step === undefined)
+                                continue;
+                            const settled = await settledWholeScopeOf(workspace, definition, step, change, reviewTimeoutMs()).catch(() => undefined);
+                            if (settled?.verdict === 'PASS')
+                                continue;
+                            const digest = await currentWholeScopeDigest(workspace, step, change, reviewTimeoutMs()).catch(() => undefined);
+                            const conflictAt = await currentConflictAt(workspace, change).catch(() => undefined);
+                            completionDue.push({
+                                change,
+                                definition,
+                                ...(digest === undefined ? {} : { digest }),
+                                ...(conflictAt === undefined ? {} : { conflictAt }),
+                            });
+                        }
+                    }
+                    const taskReview = definitions.find((entry) => entry.id === 'task-review');
+                    const taskReviewStep = taskReview?.steps.find((entry) => entry.executor === 'review');
+                    const settledUnitOf = taskReview !== undefined && taskReviewStep !== undefined
+                        ? taskUnitSettlementOf(workspace, taskReview, taskReviewStep)
+                        : undefined;
+                    const unitsByChange = new Map(await Promise.all(dispatchChanges.map(async (change) => [
+                        change,
+                        settledUnitOf === undefined
+                            ? undefined
+                            : await reviewUnits(workspace, change, settledUnitOf),
+                    ])));
+                    if (stopped())
+                        return;
                     // Serialize the final live-coverage decision and the start commit with
                     // the tool and pre-execute starts, so two callers cannot persist two
                     // runs for one unit. Prepare history outside the hold and prove it
@@ -15776,59 +15870,12 @@ export function apply(ctx, config = {}, observers) {
                     }
                     runs.splice(0, runs.length, ...prepared.runs);
                     try {
-                        // The close re-evaluates every involved change's task lanes: replace
-                        // their due rows first so a lane settled since the last close does
-                        // not linger in the panel as `due, not started`.
-                        const closeChanges = [
-                            ...(await involvedChangesOf(workspace, sessionId, payload.turn)).changes,
-                        ].sort();
-                        // Read every plan first: the cached rows must be updated synchronously
-                        // afterwards, so a verdict that retires a row during these reads is
-                        // never overwritten by a stale copy.
-                        const planStates = new Map();
-                        for (const change of closeChanges) {
-                            const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`, 4 * 1024 * 1024).catch(() => undefined);
-                            // An unreadable plan is unknown, not empty: keep the row. A
-                            // confirmed absence means the list no longer exists, so the
-                            // completion-triggered integration row is retired.
-                            if (plan === undefined) {
-                                const presence = await workspaceFilePresence(workspace, `openspec/changes/${change}/tasks.md`).catch(() => 'unreadable');
-                                planStates.set(change, presence === 'absent' ? 'reopened' : 'unknown');
-                                continue;
-                            }
-                            const tasks = numberedTasks(plan.text);
-                            planStates.set(change, tasks.length === 0 || tasks.some((task) => !task.checked) ? 'reopened' : 'complete');
-                        }
-                        // Prune rows for changes that no longer exist by exact active names
-                        // from one listing: a case-only rename must retire the old name, and
-                        // a failed listing must keep every row.
-                        const activeNames = await readdir(join(workspace, 'openspec', 'changes')).catch(() => undefined);
-                        const active = activeNames === undefined
-                            ? undefined
-                            : new Set(activeNames.filter((name) => CHANGE_NAME.test(name) && name !== 'archive'));
                         closeActiveNames = active;
-                        // An evaluation must not re-record a row for a name the listing no
-                        // longer has: a case-only rename retires the old name for good.
-                        const dispatchChanges = active === undefined
-                            ? closeChanges
-                            : closeChanges.filter((change) => active.has(change));
                         // Re-read after the awaits, then apply only synchronous filters.
                         let due = dueReviewsByWorkspace.get(workspace) ?? [];
                         // Only a completion-triggered integration unit is retired when the
                         // task list reopens; an independently triggered integration review
                         // (for example on a proposal edit) keeps its own row and marker.
-                        const completionTriggered = (id) => {
-                            const definition = definitions.find((entry) => entry.id === id);
-                            if (definition === undefined)
-                                return false;
-                            const step = definition.steps.find((entry) => entry.executor === 'review');
-                            // Only the built-in integration definition is completion-triggered;
-                            // a custom turn-close integration review keeps its own condition.
-                            return (definition.id === 'integration-review' &&
-                                definition.settings.gate === 'review' &&
-                                step?.review?.phase === 'integration' &&
-                                definition.trigger.kind === 'turn.stopping');
-                        };
                         for (const change of closeChanges) {
                             // An integration row is due only while the change's task list is
                             // complete; a reopened or absent list retires it, and a failed
@@ -15856,32 +15903,6 @@ export function apply(ctx, config = {}, observers) {
                                     skippedWholeScope.delete(key);
                             }
                         }
-                        // A complete plan owes the completion-triggered integration unit
-                        // even before its readiness settles: the due row names the
-                        // explicit start whose refusal carries the current remedy.
-                        const completionDue = [];
-                        for (const change of dispatchChanges) {
-                            if (planStates.get(change) !== 'complete')
-                                continue;
-                            for (const definition of definitions) {
-                                if (!completionTriggered(definition.id))
-                                    continue;
-                                const step = definition.steps.find((entry) => entry.executor === 'review');
-                                if (step === undefined)
-                                    continue;
-                                const settled = await settledWholeScopeOf(workspace, definition, step, change, reviewTimeoutMs()).catch(() => undefined);
-                                if (settled?.verdict === 'PASS')
-                                    continue;
-                                const digest = await currentWholeScopeDigest(workspace, step, change, reviewTimeoutMs()).catch(() => undefined);
-                                const conflictAt = await currentConflictAt(workspace, change).catch(() => undefined);
-                                completionDue.push({
-                                    change,
-                                    definition,
-                                    ...(digest === undefined ? {} : { digest }),
-                                    ...(conflictAt === undefined ? {} : { conflictAt }),
-                                });
-                            }
-                        }
                         if (active !== undefined)
                             due = due.filter((row) => active.has(row.change));
                         dueReviewsByWorkspace.set(workspace, due);
@@ -15898,13 +15919,10 @@ export function apply(ctx, config = {}, observers) {
                                 command: reviewStartCommand(row.change, row.definition.id),
                             });
                         }
-                        const taskReview = definitions.find((entry) => entry.id === 'task-review');
                         if (taskReview === undefined)
                             return;
-                        const taskReviewStep = taskReview.steps.find((entry) => entry.executor === 'review');
                         if (taskReviewStep === undefined)
                             return;
-                        const settledUnitOf = taskUnitSettlementOf(workspace, taskReview, taskReviewStep);
                         const taskIdsOf = (values) => Array.isArray(values.taskIds)
                             ? values.taskIds.filter((id) => typeof id === 'string')
                             : typeof values.taskId === 'string'
@@ -16119,7 +16137,7 @@ export function apply(ctx, config = {}, observers) {
                                         startedCovered.add(id);
                                 }
                             }
-                            const evaluated = await reviewUnits(workspace, change, settledUnitOf);
+                            const evaluated = unitsByChange.get(change);
                             if (evaluated === undefined) {
                                 // A failed evaluation keeps the previous rows: the panel and
                                 // the close refusal still name the known obligations.
@@ -16165,7 +16183,9 @@ export function apply(ctx, config = {}, observers) {
                                 const refreshedMissingOf = async (sectionKey, fallback) => {
                                     if (sectionKey === undefined)
                                         return fallback;
-                                    const refreshed = await reviewUnits(workspace, change, settledUnitOf);
+                                    const refreshed = settledUnitOf === undefined
+                                        ? undefined
+                                        : await reviewUnits(workspace, change, settledUnitOf);
                                     return (refreshed?.find((entry) => entry.section?.key === sectionKey)?.missing ??
                                         fallback);
                                 };
@@ -16880,6 +16900,7 @@ export function apply(ctx, config = {}, observers) {
     const closePreparationWaiters = new Map();
     const TURN_CLOSE_PREPARATION_WAIT_MS = 5_000;
     const TURN_CLOSE_LOCKED_WAIT_MS = 1_600;
+    const TURN_CLOSE_PREPARATION_TIMEOUT_MS = 30_000;
     const closeRequestGenerations = new Map();
     const closeExternalRevision = (workspace, sessionId, turn) => {
         const workspaceKey = workspaceStoreKey(workspace);
@@ -17047,12 +17068,24 @@ export function apply(ctx, config = {}, observers) {
             if (preparedTurnCloses.begin(baseKey, closeRevision)) {
                 preparingTurnCloses.add(baseKey);
                 backgroundTask(workspace, 'turn-close', async () => {
+                    let timedOut = false;
+                    const deadline = Date.now() + TURN_CLOSE_PREPARATION_TIMEOUT_MS;
+                    const expired = () => timedOut || Date.now() >= deadline;
+                    const watchdog = setTimeout(() => {
+                        timedOut = true;
+                        if (!preparingTurnCloses.has(baseKey))
+                            return;
+                        preparingTurnCloses.delete(baseKey);
+                        preparedTurnCloses.finish(baseKey);
+                        wakeTurnCloseWaiters(baseKey);
+                    }, TURN_CLOSE_PREPARATION_TIMEOUT_MS);
+                    watchdog.unref?.();
                     try {
                         const stopped = () => pluginDisposed ||
                             stopSignal?.aborted === true ||
                             turnCancelled(sessionId, turn) ||
                             generation !== sessionGeneration(sessionId);
-                        if (stopped())
+                        if (stopped() || expired())
                             return;
                         // The observer's close record can create the integration run this
                         // evaluation must advance. This is the background evaluation, never
@@ -17060,23 +17093,26 @@ export function apply(ctx, config = {}, observers) {
                         // the record itself never waits for this evaluation.
                         if (closeRecord !== undefined) {
                             await closeRecord.catch(() => undefined);
-                            if (stopped())
+                            if (stopped() || expired())
                                 return;
                         }
                         const collected = [];
                         await evaluateTurnCloseRules(payload, (text) => {
                             if (!stopped())
                                 collected.push(text);
-                        }, generation);
+                        }, generation, expired);
                         const finalExternal = closeExternalRevision(workspace, sessionId, turn);
-                        if (stopped() || finalExternal !== externalRevision)
+                        if (timedOut || expired() || stopped() || finalExternal !== externalRevision)
                             return;
                         preparedTurnCloses.publish(baseKey, { generation, revision: finalExternal }, collected);
                     }
                     finally {
-                        preparingTurnCloses.delete(baseKey);
-                        preparedTurnCloses.finish(baseKey);
-                        wakeTurnCloseWaiters(baseKey);
+                        clearTimeout(watchdog);
+                        if (!timedOut) {
+                            preparingTurnCloses.delete(baseKey);
+                            preparedTurnCloses.finish(baseKey);
+                            wakeTurnCloseWaiters(baseKey);
+                        }
                     }
                 });
             }

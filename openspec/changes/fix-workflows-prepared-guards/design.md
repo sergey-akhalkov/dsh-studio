@@ -111,6 +111,20 @@ Extend the existing `HandlerSpan` and recorder with minimal accounting for the e
 
 Count classification, scheduling and resumed decision processing as own work. Preserve elapsed-time visibility and existing accounting for unrelated handlers. Do not exempt arbitrary asynchronous work or replace the recorder.
 
+### D8. Keep expensive turn-close preparation outside admission
+
+`dispatchDueUnits()` held the workspace admission lock across plan reads, whole-scope and task-unit settlement, worktree digest calculation, review-unit construction and run starts for every due row. With 18 active changes, 57 stored records (33 `FINDINGS`, 4 `ERROR`, 20 `PASS`) and 86 due rows, this kept the lock for minutes and starved ordinary `tools/result` recording (30 s admission timeout). The host CPU was saturated by repeated digest work.
+
+Resolve involved/active changes, plans, completion due rows, settled units and task review units outside the admission lock. Cache scoped/input trees and worktree digests within one `taskUnitSettlementOf` resolver, and evaluate task review units across changes in parallel. Acquire admission only for the freshness proof, serialized starts/reservations and due-state reconciliation. Retain existing review eligibility, coverage and overlap rules; stale preparation cannot authorize a run because the revision proof and start checks still run under admission.
+
+### D9. Bound turn-close preparation lifecycle
+
+Add one 30 s deadline per background close attempt, covering its preceding record wait, evaluation and publication check. On expiry a watchdog marks the attempt expired, clears `preparingTurnCloses`, finishes the pending cache entry and wakes waiters; the expired attempt cannot publish or clear a replacement's state. Pass the expiry predicate into `evaluateTurnCloseRules()` so cooperative stop checks abort the attempt. Keep the separate 5 s handler readiness wait and never mark the user's turn stopped because the preparation budget expired.
+
+### D10. Keep acceptance and retry semantics
+
+The admission lock already releases local queue ownership on cancellation, timeout, acquisition failure and release; add deterministic timeout cleanup coverage and preserve token-specific file release and successor safety. Moving slow read-only work outside admission lets `tools/result` enter the per-session journal promptly. Keep the existing synthetic pending-step fence so an automatic pending-close retry does not bump external activity or invalidate its own prepared decision; genuine external activity still invalidates stale close revisions according to `closeExternalRevision`.
+
 ## Risks / Trade-offs
 
 - [Slow preparation reaches the deadline] → Preserve the existing pending refusal and verify recovery with a fresh call ID after lock release.

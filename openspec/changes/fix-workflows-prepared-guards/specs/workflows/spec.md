@@ -168,3 +168,49 @@ Workflows SHALL prepare existing host readiness in the background without delayi
 - **WHEN** a protected operation lacks required current authority or its worker is degraded
 - **THEN** the existing pending or denial behavior remains effective without applying the lane preparation wait
 - **AND** no protected side effect occurs
+
+### Requirement: Bounded workspace admission during close preparation
+
+Workflows SHALL perform expensive read-only review settlement, digest and due-unit preparation outside the shared workspace admission lock. Admission SHALL serialize only freshness checks, run reservations, authoritative transitions and due-state commits. A close MUST NOT retain admission while scanning plans/records, calculating worktree digests or activating reviewers.
+
+#### Scenario: Slow settlement with a large due backlog
+
+- **WHEN** a close evaluates multiple changes with stored `FINDINGS`/`ERROR` records while digest or settlement preparation is slow
+- **THEN** an unrelated eligible operation in the same workspace can acquire and release admission before the preparation finishes
+- **AND** repeated whole-scope/task tree digest work is reused within that preparation pass
+
+#### Scenario: Concurrent starts compete for one unit
+
+- **WHEN** automatic close dispatch and another eligible start select the same review unit concurrently
+- **THEN** the serialized admission decision preserves existing coverage and overlap rules
+- **AND** at most one new run is committed for the same admission identity
+
+### Requirement: Bounded turn-close preparation lifecycle
+
+Workflows SHALL bound each complete background turn-close preparation attempt with a single 30 s deadline independent of the 5 s handler readiness wait. Completion, timeout, cancellation, disposal and failure SHALL release preparation ownership, finish the pending cache entry and wake waiters. An expired attempt MUST NOT publish a decision or clear a replacement's ownership.
+
+#### Scenario: Background preparation never settles
+
+- **WHEN** background close preparation remains unresolved past 30 s
+- **THEN** preparation ownership and waiters are released and the expired attempt cannot publish
+- **AND** a later eligible close can prepare again without restarting the host or deleting state
+
+#### Scenario: Admission failure and timeout cleanup
+
+- **WHEN** a local admission waiter times out or is cancelled, or an admitted operation exits with an error
+- **THEN** local queue ownership and the owned file lock are released so the next contender can proceed
+- **AND** token-specific cleanup never removes a successor's owner record
+
+### Requirement: Tool-result continuity and retry-stable close decisions
+
+Workflows SHALL preserve ordinary `tools/result` journal records during slow close preparation and MUST NOT let an automatic Workflows-owned pending-close retry invalidate its own prepared decision or restart expensive preparation for the same live turn and external revision.
+
+#### Scenario: Ordinary result during slow preparation
+
+- **WHEN** an ordinary tool completes while review settlement or digest preparation is slow and the journal is writable
+- **THEN** its `tools/result` record is written with the matching call ID without waiting for the close preparation to finish
+
+#### Scenario: Genuine activity changes close authority
+
+- **WHEN** a genuine tool result, user input, workspace mutation or session change moves the close revision
+- **THEN** the obsolete decision is invalidated and the current turn can obtain a bounded evaluation for current inputs

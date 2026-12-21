@@ -28,6 +28,14 @@ Commit the reviewed planning artifacts before dispatch. Lanes 1 and 2 can procee
 - [ ] 4.2 Run `pnpm verify:changed` with `VITEST_MAX_WORKERS` unset. Verify the affected Workflows suites and existing lifecycle coverage pass, including the held-lock and multi-session regressions. Resolve failures in their owning suites without reducing the configured worker pool.
 - [ ] 4.3 Run `openspec validate fix-workflows-prepared-guards --strict` and `pnpm validate:repo`. Stage only the intended changes, then verify `pnpm build`, `git diff --exit-code` and `pnpm gen:check` leave no generated drift.
 
+## 5. Turn-close admission responsiveness — owns `packages/plugin-workflows/src/host/index.ts`, `packages/plugin-workflows/test/admission-lock.test.ts`, `packages/plugin-workflows/test/runtime/turn-close-budget.test.ts`, `docs/workflows.md`
+
+- [x] 5.1 Move heavy read-only completion-due, task-unit settlement, digest and review-unit preparation outside the workspace admission lock in `dispatchDueUnits`; cache tree/worktree digests within one settlement resolver and evaluate task review units across changes in parallel while keeping serialized freshness checks, run starts and due commits.
+- [x] 5.2 Add a 30 s background turn-close preparation deadline with cooperative expiry, watchdog cleanup of `preparingTurnCloses`, pending cache and waiters, and ownership-safe finalization so an expired attempt cannot publish or clear a replacement.
+- [x] 5.3 Add deterministic admission-lock regression coverage for a timed-out local waiter releasing the queue to the next contender while preserving cancellation, successor-safety and dead-owner tests.
+- [x] 5.4 Update `docs/workflows.md` for the turn-close watchdog, preparation-outside-admission boundary and tool-result continuity; rebuild and regenerate tracked output.
+- [ ] 5.5 Run the isolated multi-session incident reproduction with a large due backlog and delayed digest work, and verify the active-definition `recordNow` admission path under full lifecycle load.
+
 ## Workflow follow-up
 
 - Obtain current independent specification and task-review PASS evidence, integrate the lane commits and verify `pnpm reviews:check --change fix-workflows-prepared-guards`.

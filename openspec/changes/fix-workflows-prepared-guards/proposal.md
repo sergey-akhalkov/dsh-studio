@@ -12,6 +12,10 @@ In 7.10.2, `write` and `edit` can remain permanently blocked because each model 
 - Give `send_message` and tagged worker starts up to one second to consume a background guard decision in the original invocation, preserving reservation ownership and safe timeout behavior.
 - Start existing host readiness preparation earlier to reduce avoidable cold `workflows start` refusals.
 - Account for bounded guard suspension separately from handler own work.
+- Move heavy read-only review settlement, digest and due-unit preparation outside the shared admission lock; keep only freshness checks, reservations and due-state commits serialized.
+- Bound background turn-close preparation with a 30 s watchdog that clears preparation ownership and wakes waiters on completion, timeout, cancellation or failure.
+- Keep ordinary `tools/result` recording responsive during slow close preparation and preserve prepared close decisions across automatic pending-close retries.
+- Extend admission-lock regression coverage for timeout cleanup and lock ownership.
 - Update existing regression tests and documentation, then deliver patch release 7.10.3.
 
 ## Capabilities

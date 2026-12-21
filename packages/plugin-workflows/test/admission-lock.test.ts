@@ -118,6 +118,20 @@ describe('workspace admission file lock', () => {
     await expect(stat(fileLockPath(root, 'queue'))).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
+  it('releases the local queue after a waiter times out so the next contender acquires', async () => {
+    const root = await workspace()
+    const first = await acquireFileLock(root, 'timeout-queue')
+    const waited = acquireFileLock(root, 'timeout-queue', { timeoutMs: 40, pollMs: 5 })
+    await expect(waited).rejects.toBeInstanceOf(AdmissionLockError)
+    const next = acquireFileLock(root, 'timeout-queue', { timeoutMs: 1_000, pollMs: 5 })
+    await first()
+    const second = await next
+    await second()
+    await expect(stat(fileLockPath(root, 'timeout-queue'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    })
+  })
+
   it('releases while a reader holds the owner record open and reclaims a missing record', async () => {
     const root = await workspace()
     const release = await acquireFileLock(root, 'readers')
