@@ -128,7 +128,13 @@ import {
   runReplaceable,
   workspaceRelativePath,
 } from './gates.js'
-import { defaultGit, implementationFingerprint, resolveCommit, unmergedPaths } from './git.js'
+import {
+  defaultGit,
+  implementationFingerprint,
+  resolveCommit,
+  unmergedPaths,
+  worktreeDigest,
+} from './git.js'
 import {
   type PreparedClose,
   preparedCloseSteers,
@@ -6349,6 +6355,14 @@ export function apply(
     }
     let preparedKnown = await prepareKnown()
     if (stopped()) return
+    const needsEventWorktree = workspaceDefinitions.some(
+      (definition) =>
+        definition.trigger.condition !== undefined &&
+        conditionNeedsWorktree(definition.trigger.condition),
+    )
+    const eventWorktree = needsEventWorktree
+      ? await worktreeDigest(workspace, defaultGit).catch(() => undefined)
+      : undefined
     let releaseAdmission = async (): Promise<void> => undefined
     let acquiredHold = false
     for (let attempt = 0; attempt < 64; attempt += 1) {
@@ -6548,7 +6562,7 @@ export function apply(
                 : { command: definitionEvent.command }),
               ...(definitionEvent.path === undefined ? {} : { path: definitionEvent.path }),
             },
-            ...(needsWorktree ? { runGit: defaultGit } : {}),
+            ...(needsWorktree && eventWorktree !== undefined ? { worktree: eventWorktree } : {}),
             // Involvement is retained by session and change: a review condition
             // must still fire on a later turn that writes nothing new.
             involved: conditionChange !== undefined,

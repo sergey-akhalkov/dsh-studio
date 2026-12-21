@@ -63,9 +63,11 @@ export async function buildConditionContext(input) {
     const tasks = numberedTasks(markdown);
     const lanes = taskLanes(markdown);
     const specDigest = change === '' ? undefined : await currentSpecDigest(input.workspace, change);
-    const worktree = input.runGit === undefined
-        ? undefined
-        : await worktreeDigest(input.workspace, input.runGit).catch(() => undefined);
+    const worktree = input.worktree !== undefined
+        ? input.worktree
+        : input.runGit === undefined
+            ? undefined
+            : await worktreeDigest(input.workspace, input.runGit).catch(() => undefined);
     let specRecord;
     const tasksRecords = {};
     if (change !== '') {

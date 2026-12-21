@@ -26,7 +26,7 @@ import { resolveContinuousExecutionSettings } from './execution/scope.js';
 import { adaptUserQuestions, OwnedCalls, requestMainStep, } from './executors.js';
 import { isInside, startFsChangeWatcher, } from './fs-change.js';
 import { authorizationWriteDecision, evaluateIntakeGate, evaluateTurnClose, isSoftSettled, recognizeFileWrite, reviewDeliveryFor, runReplaceable, workspaceRelativePath, } from './gates.js';
-import { defaultGit, implementationFingerprint, resolveCommit, unmergedPaths } from './git.js';
+import { defaultGit, implementationFingerprint, resolveCommit, unmergedPaths, worktreeDigest, } from './git.js';
 import { preparedCloseSteers, turnCloseRevision, } from './handlers/close-state.js';
 import { canonicalLaneRoot, preExecuteOperationKeyOf, protectedExecFingerprintOf, workerLaneGuardIdentityKey, } from './handlers/guard-keys.js';
 import { PreparedDecisionCache } from './handlers/prepared-decisions.js';
@@ -4999,6 +4999,11 @@ export function apply(ctx, config = {}, observers) {
         let preparedKnown = await prepareKnown();
         if (stopped())
             return;
+        const needsEventWorktree = workspaceDefinitions.some((definition) => definition.trigger.condition !== undefined &&
+            conditionNeedsWorktree(definition.trigger.condition));
+        const eventWorktree = needsEventWorktree
+            ? await worktreeDigest(workspace, defaultGit).catch(() => undefined)
+            : undefined;
         let releaseAdmission = async () => undefined;
         let acquiredHold = false;
         for (let attempt = 0; attempt < 64; attempt += 1) {
@@ -5147,7 +5152,7 @@ export function apply(ctx, config = {}, observers) {
                                 : { command: definitionEvent.command }),
                             ...(definitionEvent.path === undefined ? {} : { path: definitionEvent.path }),
                         },
-                        ...(needsWorktree ? { runGit: defaultGit } : {}),
+                        ...(needsWorktree && eventWorktree !== undefined ? { worktree: eventWorktree } : {}),
                         // Involvement is retained by session and change: a review condition
                         // must still fire on a later turn that writes nothing new.
                         involved: conditionChange !== undefined,

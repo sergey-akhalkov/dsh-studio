@@ -68,6 +68,8 @@ export interface ConditionContextInput {
     readonly event: ConditionEvent;
     /** The git seam; absent leaves the worktree digest unavailable. */
     readonly runGit?: GitRunner;
+    /** Precomputed worktree digest shared by one event's condition contexts. */
+    readonly worktree?: string;
     /** Whether this session is attributed to the change. */
     readonly involved?: boolean;
     /** Whether this turn changed the change artifacts. */
