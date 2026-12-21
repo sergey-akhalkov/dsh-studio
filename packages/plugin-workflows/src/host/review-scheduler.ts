@@ -24,7 +24,9 @@ import {
   concentratedFindingClasses,
   consumeReviewRequest,
   containedRecordTarget,
+  exceptionalPolicyRefusalEvidence,
   isTerminalReviewRecord,
+  type PolicyRefusalAdmission,
   policyRefusalFor,
   policyRefusalGuidance,
   portableApprovalPath,
@@ -49,6 +51,7 @@ import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import {
   isCyberPolicyRecord,
   type PolicyRecoveryBinding,
+  policyRecordFingerprint,
   policyReviewerFingerprint,
 } from './review-policy.js'
 import {
@@ -188,6 +191,8 @@ export interface ReviewSchedulerHost {
   readTimeoutMs?: () => number
   /** The next reviewer to try after a failed attempt, when the config declares one. */
   nextReviewer?: (reviewer: ResolvedReviewer) => ResolvedReviewer | undefined
+  /** Authenticated history used to confirm refusals over preserved verdicts. */
+  listRuns?: (workspace: string) => Promise<readonly WorkflowRun[]>
   /** Persist the bounded attempt facts on the stored review step of a run. */
   persistReviewAttempts?: (
     workspace: string,
@@ -1482,11 +1487,20 @@ export class ReviewScheduler {
           const at = Date.now()
           const message = error instanceof Error ? error.message : String(error)
           const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${message}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`
+          const attempts = Math.max(1, entry.file.attempts ?? this.queue.attemptsOf(entry.file.id))
+          const policyRefusal = await exceptionalPolicyRefusalEvidence({
+            request: { ...entry.request, attempts },
+            failureClass,
+            error,
+            attempts,
+          })
           const failed = setRunStatus(
             settleStep(entry.run, entry.request.step.id, 'failed', {
               at,
               reason,
               failureClass,
+              attempts,
+              ...(policyRefusal === undefined ? {} : { policyRefusal }),
             }),
             'failed',
             at,
@@ -1643,6 +1657,7 @@ export class ReviewScheduler {
       entry,
       entry.policyRecovery !== undefined,
       policyChanged,
+      refusal,
     )
     if (stored !== undefined && (await this.settleStoredVerdict(entry, stored))) return
     // The stored-verdict read may have awaited; disposal or a successor can
@@ -1817,6 +1832,7 @@ export class ReviewScheduler {
     const request = entry.request
     if (request.step.review === undefined) return undefined
     const recordId = request.prepared.section?.recordId ?? entry.taskId
+    const listRuns = this.host.listRuns
     return policyRefusalFor({
       workspace: entry.workspace,
       definition: request.definition,
@@ -1830,6 +1846,7 @@ export class ReviewScheduler {
         ? {}
         : { conflictAt: request.prepared.resolutionRevision.conflictAt }),
       ...(request.signal === undefined ? {} : { signal: request.signal }),
+      ...(listRuns === undefined ? {} : { readRuns: () => listRuns(entry.workspace) }),
     }).catch(() => undefined)
   }
 
@@ -1854,6 +1871,7 @@ export class ReviewScheduler {
     entry: ScheduledEntry,
     policyAuthorized = false,
     policyChanged = false,
+    policyRefusal?: PolicyRefusalAdmission,
   ): Promise<SettledReviewRound | undefined> {
     const request = entry.request
     if (request.step.review === undefined) return undefined
@@ -1950,6 +1968,16 @@ export class ReviewScheduler {
     if (disposition === 'due') return undefined
     if (isCyberPolicyRecord(matched.record)) {
       return policyAuthorized || policyChanged ? undefined : matched
+    }
+    if (
+      policyAuthorized &&
+      policyRefusal?.basis === 'run-diagnostic' &&
+      policyRefusal.blocked === true &&
+      policyRefusal.recordPath === matched.recordPath &&
+      policyRefusal.record.digest === matched.digest &&
+      policyRefusal.recordFingerprint === policyRecordFingerprint(matched.record)
+    ) {
+      return undefined
     }
     // A direct owner confirmation authorizes one exceptional unchanged round;
     // the host revalidates it against the exact settled verdict here, under the
@@ -2269,9 +2297,23 @@ export class ReviewScheduler {
     quarantine: boolean,
   ): Promise<void> {
     const at = Date.now()
+    const request = this.attemptRequest(entry)
+    const attempts = request.attempts ?? 1
+    const policyRefusal = await exceptionalPolicyRefusalEvidence({
+      request: { ...request, attempts },
+      failureClass,
+      error,
+      attempts,
+    })
     const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${error}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`
     const failed = setRunStatus(
-      settleStep(entry.run, entry.request.step.id, 'failed', { at, reason, failureClass }),
+      settleStep(entry.run, entry.request.step.id, 'failed', {
+        at,
+        reason,
+        failureClass,
+        attempts,
+        ...(policyRefusal === undefined ? {} : { policyRefusal }),
+      }),
       'failed',
       at,
       reason,
@@ -2550,11 +2592,22 @@ export class ReviewScheduler {
         const now = Date.now()
         const failure = finalOutcome.result
         const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failure.failureClass}: ${failure.error}); the prior blocking verdict is preserved and the failure diagnostic stays on the run`
+        const request = this.attemptRequest(entry)
+        const attempts = request.attempts ?? 1
+        const policyRefusal = await exceptionalPolicyRefusalEvidence({
+          request: { ...request, attempts },
+          failureClass: failure.failureClass,
+          error: failure.error,
+          priorRecordText: priorRecordBytes,
+          attempts,
+        })
         const failedRun = setRunStatus(
           settleStep(entry.run, entry.request.step.id, 'failed', {
             at: now,
             reason,
             failureClass: failure.failureClass,
+            attempts,
+            ...(policyRefusal === undefined ? {} : { policyRefusal }),
           }),
           'failed',
           now,

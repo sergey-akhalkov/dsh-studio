@@ -66,6 +66,8 @@ export interface ReviewSchedulerHost {
     readTimeoutMs?: () => number;
     /** The next reviewer to try after a failed attempt, when the config declares one. */
     nextReviewer?: (reviewer: ResolvedReviewer) => ResolvedReviewer | undefined;
+    /** Authenticated history used to confirm refusals over preserved verdicts. */
+    listRuns?: (workspace: string) => Promise<readonly WorkflowRun[]>;
     /** Persist the bounded attempt facts on the stored review step of a run. */
     persistReviewAttempts?: (workspace: string, runId: string, stepId: string, attempts: number, failureClass?: FailureClass) => Promise<void>;
     /** Persist observed review-cycle boundaries on the stored review step. */

@@ -283,6 +283,23 @@ The persisted refusal predicate requires all of the following.
 
 A bare mention of `CYBER_POLICY` in arbitrary record content does not qualify.
 
+When an owner-authorized exceptional unchanged round over a prior authoritative
+`FINDINGS` or terminal `ERROR` record ends with a confirmed `CYBER_POLICY`
+refusal, preserving that prior record takes precedence over publishing a new
+terminal `ERROR` record. The failure diagnostic stays on the refusing run as
+structured evidence bound to the preserved verdict and reviewed inputs: the
+canonical policy error, actual reviewer identity, attempt count, prepared
+verdict digest, reviewed content or scope identity when applicable, preserved
+record path, record digest, content fingerprint, and exact covered task set.
+Admission and recovery treat the authenticated failed run as the refusal source
+only while the local record still matches that preserved path, digest,
+fingerprint, and coverage, the run matches the review definition, rule, store,
+change, and unit, and the current reviewed-input comparison is equivalent or
+unavailable. A verified material input change permits ordinary admission;
+missing or inconclusive evidence retains the restriction. A bare mention of
+`CYBER_POLICY` in run text without this engine-generated canonical evidence
+and binding does not qualify.
+
 The scheduler's existing transient retry branch remains responsible for
 ordinary transport retries and fallback selection. A policy refusal never
 reaches `nextReviewer()` because its result is permanent. A transient
@@ -316,11 +333,15 @@ failure class together with the trusted persisted diagnostic.
 
 An `invalid-output` error retains its existing terminal behavior. When an
 owner-authorized exceptional unchanged round ends without a new verdict, the
-prior authoritative `FINDINGS` or terminal `ERROR` record remains unchanged
-and the failure diagnostic stays on the run; mandatory publication of a
-malformed-output `ERROR` record applies only when no prior blocking verdict is
-preserved. A confirmed policy refusal receives the additional admission
-restriction. Other permission failures retain their existing handling.
+prior authoritative `FINDINGS` or terminal `ERROR` record remains byte-for-byte
+unchanged and the failure diagnostic stays on the run. This preservation
+precedence applies to malformed output and to a confirmed `CYBER_POLICY`
+refusal alike; mandatory publication of a new terminal `ERROR` record for
+either case applies only when no prior blocking verdict is preserved. On a
+preserved-verdict policy refusal, the confirmed run diagnostic described in
+Decision 3 supplies the additional admission restriction and recovery evidence
+while the prior record stays authoritative. Other permission failures retain
+their existing handling.
 
 Apply the same record-aware decision wherever terminal review state is
 interpreted, including:
@@ -452,6 +473,13 @@ cannot obtain the required current tree, artifacts, scope, or coverage,
 retain the restriction unless existing trusted evidence establishes the
 applicable comparison. Never treat missing digest candidates or a failed
 read as proof of input change.
+
+For a confirmed refusal riding on a preserved blocking verdict, the reviewed
+content identity captured from the refusing run and the preserved record's
+scope and digest fields define the comparison baseline. The preserved record
+fingerprint, path, digest, and coverage bind that run evidence to the verdict
+it accompanied; an unavailable binding or inconclusive comparison retains the
+restriction.
 
 For task and section review, the historical treatment of successful
 approvals remains unchanged. A materially changed implementation can
@@ -590,11 +618,14 @@ The command will:
 
 1. Validate the run id and resolve the affected review in the invoking
    workspace using the existing authenticated run and review record readers.
-2. Verify that the authoritative record still identifies that refusal, the
-   selected review unit, its reviewed inputs, and the applicable reviewer
-   configuration.
+2. Verify that the authoritative record still identifies the selected review
+   unit, its reviewed inputs, and the applicable reviewer configuration, and
+   that either the record itself is the canonical refusal or the record is the
+   preserved blocking verdict linked by path, digest, fingerprint, and coverage
+   to the authenticated refusing run's confirmed policy diagnostic.
 3. Reject an absent, superseded, unrelated, invalid, or already approved
-   record without dispatching a reviewer.
+   record, a run that is not the current confirmed refusal source, or a
+   preserved-verdict binding mismatch without dispatching a reviewer.
 4. Ask through the existing host `userQuestions` service whether the
    underlying issue has been addressed and the operator authorizes one new
    review of the unchanged inputs.
@@ -611,6 +642,10 @@ The command will:
    still current. Reject a stale confirmation.
 9. Admit one fresh round through the normal review start path with
    authorization for exactly one reviewer activation attempt.
+
+The admitted round is a host-confirmed policy recovery round, not an
+exceptional owner-authorized override; it does not inherit an expired grant
+from the refusing run.
 
 The confirmation is a host-owned, single-use authorization bound to the
 specific refused record, reviewed-input identity, current reviewer
@@ -1261,6 +1296,29 @@ authorization permits a fresh round without reviving B.
 Include control cases for a matching `PASS`, an ordinary interrupted
 explicit retry against `FINDINGS` or `invalid-output`, and a published
 outcome from B whose run file was not updated before the restart.
+
+### Preserved blocking verdict with confirmed run refusal
+
+Add a whole-spec regression starting from an authoritative `FINDINGS`
+record, an owner-authorized exceptional unchanged round, and a reviewer that
+returns partial verdict-like text before terminating with confirmed
+`CYBER_POLICY`. Verify:
+
+1. The prior `FINDINGS` record remains byte-for-byte unchanged and no
+   replacement `ERROR`, `PASS`, or portable approval is published.
+2. The failed run records `permission`, canonical `CYBER_POLICY`, the actual
+   reviewer, attempt count, prepared/input identity, and the preserved record
+   path, digest, content fingerprint, and coverage.
+3. After host restart, ordinary, automatic, pending-explicit, and a further
+   exceptional owner request produce zero reviewer activations against the
+   unchanged inputs; the preserved record remains authoritative.
+4. `/workflows retry-policy <refusingRunId>` validates the run-confirmed
+   refusal and preserved-verdict binding, asks the host question, and admits
+   exactly one recovery activation that publishes its replacement verdict.
+5. Recovery failure preserves the prior `FINDINGS`; changed inputs and
+   mismatched or unavailable run binding/comparison fail closed as specified.
+6. A malformed-prose exceptional control still preserves the prior verdict
+   with `invalid-output` and creates no policy refusal basis or recovery.
 
 ### Operator-confirmed recovery
 

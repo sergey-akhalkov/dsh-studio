@@ -30,15 +30,26 @@ import { verifyCleanIntegrationCoverage } from './merge-authorization.js'
 import { localRecordError } from './projection.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import {
+  CYBER_POLICY_CODE,
   cyberPolicyError,
+  cyberPolicyFailureError,
   cyberPolicyGuidance,
   isCyberPolicyDiagnostic,
+  isCyberPolicyErrorText,
   isCyberPolicyRecord,
+  type PolicyRefusalEvidence,
+  policyRecordFingerprint,
 } from './review-policy.js'
 import { classifyFailure, type FailureClass } from './review-queue.js'
 import { reviewInputTree, scopedReviewTree } from './review-snapshot.js'
 import { MAX_FIELD_CHARS, reviewTextTooLong, sanitizeReviewText } from './review-text.js'
-import { type StepSettlement, setRunStatus, settleStep, type WorkflowRun } from './runs.js'
+import {
+  type StepSettlement,
+  sameWorkspace,
+  setRunStatus,
+  settleStep,
+  type WorkflowRun,
+} from './runs.js'
 import {
   conformanceLedgerError,
   conformanceRowsError,
@@ -1856,6 +1867,92 @@ export async function readReviewRecordFingerprint(
   }
 }
 
+/** Whether a prior record is a blocking verdict that may be preserved. */
+function isPreservedBlockingRecord(record: Record<string, unknown>): boolean {
+  return (
+    record.verdict === 'FINDINGS' || (record.verdict === 'ERROR' && isTerminalReviewRecord(record))
+  )
+}
+
+function preservedRecordCoverage(record: Pick<ReviewRecord, 'taskIds' | 'taskId'>): string[] {
+  return record.taskIds !== undefined
+    ? [...record.taskIds]
+    : record.taskId === undefined
+      ? []
+      : [record.taskId]
+}
+
+/**
+ * Confirmed run-level policy refusal evidence for an exceptional failure that
+ * preserves a prior blocking verdict. Other failures, including malformed
+ * prose, return undefined and keep their existing handling.
+ */
+export async function exceptionalPolicyRefusalEvidence(input: {
+  readonly request: ReviewRunInput
+  readonly failureClass: string
+  readonly error: unknown
+  readonly priorRecordText?: string
+  readonly attempts?: number
+}): Promise<PolicyRefusalEvidence | undefined> {
+  if (input.failureClass !== 'permission') return undefined
+  const error = cyberPolicyFailureError(input.error)
+  if (error === undefined) return undefined
+  let recordPath: string
+  try {
+    recordPath = reviewRecordPathOf(input.request)
+  } catch {
+    return undefined
+  }
+  let text = input.priorRecordText
+  if (text === undefined) {
+    const read = await readWorkspaceFile(
+      input.request.context.workspace,
+      recordPath,
+      MAX_REVIEW_RECORD_BYTES,
+    ).catch(() => undefined)
+    text = read?.text
+  }
+  if (text === undefined) return undefined
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  if (!isRecord(raw) || localRecordError(raw) !== undefined) return undefined
+  if (!isPreservedBlockingRecord(raw)) return undefined
+  const record = raw as unknown as ReviewRecord
+  const spec = input.request.step.review
+  if (
+    spec === undefined ||
+    record.change !== input.request.change ||
+    record.rule !== reviewIdentityOf(input.request.definition, input.request.step) ||
+    record.scope !== spec.scope ||
+    record.phase !== reviewPhase(spec.scope, spec.phase) ||
+    typeof record.digest !== 'string'
+  ) {
+    return undefined
+  }
+  const prepared = input.request.prepared
+  const attempts = input.attempts ?? input.request.attempts
+  return {
+    code: CYBER_POLICY_CODE,
+    error,
+    reviewer: input.request.reviewer.id,
+    attempts:
+      typeof attempts === 'number' && Number.isInteger(attempts) && attempts > 0 ? attempts : 1,
+    digest: preparedReviewDigest(prepared, input.request.step),
+    ...(prepared.refusalInputDigest === undefined
+      ? {}
+      : { inputDigest: prepared.refusalInputDigest }),
+    ...(prepared.scopeDigest === undefined ? {} : { scopeDigest: prepared.scopeDigest }),
+    recordPath,
+    recordDigest: record.digest,
+    recordFingerprint: policyRecordFingerprint(record),
+    covered: preservedRecordCoverage(record),
+  }
+}
+
 /**
  * Discard a completion whose authoritative record changed after the start
  * baseline: a superseded or late attempt never writes over its successor.
@@ -2454,10 +2551,65 @@ function sectionFromRecord(
 export interface PolicyRefusalAdmission {
   readonly record: ReviewRecord
   readonly recordPath: string
+  /** Whether the refusal is the record itself or confirmed run evidence over a preserved verdict. */
+  readonly basis: 'record' | 'run-diagnostic'
+  /** The exact preserved record fingerprint when the refusal is run-confirmed. */
+  readonly recordFingerprint?: string
   /** False only when a verified material change to the reviewed inputs permits a new round. */
   readonly blocked: boolean
   readonly comparison: 'unchanged' | 'changed' | 'unavailable'
   readonly detail?: string
+}
+
+async function findConfirmedRunPolicyRefusal(input: {
+  readonly workspace: string
+  readonly definition: Definition
+  readonly step: Step
+  readonly change: string
+  readonly record: ReviewRecord
+  readonly recordPath: string
+  readonly readRuns?: () => Promise<readonly WorkflowRun[]>
+}): Promise<{ readonly run: WorkflowRun; readonly evidence: PolicyRefusalEvidence } | undefined> {
+  if (input.readRuns === undefined) return undefined
+  const runs = await input.readRuns().catch(() => [])
+  const rule = reviewIdentityOf(input.definition, input.step)
+  const store = reviewStoreOf(input.definition, input.step)
+  const fingerprint = policyRecordFingerprint(input.record)
+  const coverage = [...preservedRecordCoverage(input.record)].sort().join('\u0000')
+  const recordScope =
+    typeof input.record.scopeDigest === 'string' ? input.record.scopeDigest : undefined
+  const matches: Array<{ readonly run: WorkflowRun; readonly evidence: PolicyRefusalEvidence }> = []
+  for (const run of runs) {
+    if (run.status !== 'failed' || !sameWorkspace(run.workspaceKey, input.workspace)) continue
+    if (run.definition.id !== input.definition.id || run.context.name !== input.change) continue
+    if (run.reviewRule !== undefined && run.reviewRule !== rule) continue
+    if (run.reviewStore !== undefined && run.reviewStore !== store) continue
+    const step = run.steps.find((entry) => entry.id === input.step.id)
+    const evidence = step?.policyRefusal
+    if (step?.state !== 'failed' || evidence === undefined) continue
+    if (evidence.code !== CYBER_POLICY_CODE || !isCyberPolicyErrorText(evidence.error)) continue
+    if (typeof evidence.reviewer !== 'string' || evidence.reviewer.trim() === '') continue
+    if (!Number.isInteger(evidence.attempts) || evidence.attempts < 1) continue
+    if (typeof evidence.digest !== 'string' || evidence.digest === '') continue
+    if (evidence.recordPath !== input.recordPath) continue
+    if (evidence.recordDigest !== input.record.digest) continue
+    if (evidence.recordFingerprint !== fingerprint) continue
+    if (evidence.inputDigest !== undefined && typeof evidence.inputDigest !== 'string') continue
+    if (evidence.scopeDigest !== undefined && typeof evidence.scopeDigest !== 'string') continue
+    if (!Array.isArray(evidence.covered) || evidence.covered.some((id) => typeof id !== 'string')) {
+      continue
+    }
+    if ([...evidence.covered].sort().join('\u0000') !== coverage) continue
+    const digestBound =
+      (recordScope !== undefined && evidence.scopeDigest === recordScope) ||
+      evidence.digest === input.record.digest
+    if (!digestBound) continue
+    matches.push({ run, evidence })
+  }
+  return matches.sort(
+    (left, right) =>
+      right.run.updatedAt - left.run.updatedAt || right.run.id.localeCompare(left.run.id),
+  )[0]
 }
 
 /**
@@ -2476,6 +2628,8 @@ export async function policyRefusalFor(input: {
   readonly runGit?: GitRunner
   readonly signal?: AbortSignal
   readonly timeoutMs?: number
+  /** Authenticated history used when a confirmed refusal rides on a preserved verdict. */
+  readonly readRuns?: () => Promise<readonly WorkflowRun[]>
 }): Promise<PolicyRefusalAdmission | undefined> {
   const spec = input.step.review
   if (spec === undefined) return undefined
@@ -2500,24 +2654,57 @@ export async function policyRefusalFor(input: {
     return undefined
   }
   if (!isRecord(raw) || localRecordError(raw) !== undefined) return undefined
-  const record = raw as unknown as ReviewRecord
-  if (record.change !== input.change || record.scope !== spec.scope) return undefined
-  if (record.rule !== reviewIdentityOf(input.definition, input.step)) return undefined
-  if (record.phase !== reviewPhase(spec.scope, spec.phase)) return undefined
-  if (spec.scope === 'task' && input.recordId !== undefined && record.taskId !== input.recordId) {
+  const prior = raw as unknown as ReviewRecord
+  if (prior.change !== input.change || prior.scope !== spec.scope) return undefined
+  if (prior.rule !== reviewIdentityOf(input.definition, input.step)) return undefined
+  if (prior.phase !== reviewPhase(spec.scope, spec.phase)) return undefined
+  if (spec.scope === 'task' && input.recordId !== undefined && prior.taskId !== input.recordId) {
     return undefined
   }
-  if (!isCyberPolicyRecord(record)) return undefined
   if (spec.scope === 'task') {
-    if (record.taskIds !== undefined && input.covered !== undefined) {
-      const recorded = [...record.taskIds].sort().join('\u0000')
+    if (prior.taskIds !== undefined && input.covered !== undefined) {
+      const recorded = [...prior.taskIds].sort().join('\u0000')
       if (recorded !== [...input.covered].sort().join('\u0000')) return undefined
     } else if (
-      record.taskId !== undefined &&
+      prior.taskId !== undefined &&
       input.recordId !== undefined &&
-      record.taskId !== input.recordId
+      prior.taskId !== input.recordId
     ) {
       return undefined
+    }
+  }
+  const basis: PolicyRefusalAdmission['basis'] = isCyberPolicyRecord(prior)
+    ? 'record'
+    : 'run-diagnostic'
+  let record: ReviewRecord
+  let recordFingerprint: string | undefined
+  if (basis === 'record') {
+    record = prior
+  } else {
+    if (!isPreservedBlockingRecord(raw)) return undefined
+    const found = await findConfirmedRunPolicyRefusal({
+      workspace: input.workspace,
+      definition: input.definition,
+      step: input.step,
+      change: input.change,
+      record: prior,
+      recordPath,
+      ...(input.readRuns === undefined ? {} : { readRuns: input.readRuns }),
+    })
+    if (found === undefined) return undefined
+    recordFingerprint = found.evidence.recordFingerprint
+    record = {
+      ...prior,
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      error: found.evidence.error,
+      findings: [],
+      reviewer: found.evidence.reviewer,
+      attempts: found.evidence.attempts,
+      runId: found.run.id,
+      ...(found.evidence.inputDigest === undefined || prior.refusalInputDigest !== undefined
+        ? {}
+        : { refusalInputDigest: found.evidence.inputDigest }),
     }
   }
   const outcome = (
@@ -2526,6 +2713,8 @@ export async function policyRefusalFor(input: {
   ): PolicyRefusalAdmission => ({
     record,
     recordPath,
+    basis,
+    ...(recordFingerprint === undefined ? {} : { recordFingerprint }),
     blocked: comparison !== 'changed',
     comparison,
     ...(detail === undefined ? {} : { detail }),
@@ -3183,9 +3372,21 @@ async function writeErrorRecord(
     // An exceptional owner-authorized round never replaces the prior blocking
     // verdict with an ERROR record: the failure diagnostic stays on the run.
     const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${error}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`
+    const policyRefusal = await exceptionalPolicyRefusalEvidence({
+      request: input,
+      failureClass,
+      error,
+      attempts: input.attempts,
+    })
     return {
       run: setRunStatus(
-        settleStep(input.run, input.step.id, 'failed', { at: now, reason, failureClass }),
+        settleStep(input.run, input.step.id, 'failed', {
+          at: now,
+          reason,
+          failureClass,
+          ...(input.attempts === undefined ? {} : { attempts: input.attempts }),
+          ...(policyRefusal === undefined ? {} : { policyRefusal }),
+        }),
         'failed',
         now,
         reason,

@@ -47,13 +47,13 @@ import {
   writePortableApproval,
   writeReviewFileAtomic,
 } from '../src/host/review.ts'
-import { cyberPolicyError } from '../src/host/review-policy.ts'
+import { cyberPolicyError, policyRecordFingerprint } from '../src/host/review-policy.ts'
 import {
   createReviewSnapshot,
   discardReviewSnapshot,
   reviewInputTree,
 } from '../src/host/review-snapshot.ts'
-import { createRun } from '../src/host/runs.ts'
+import { createRun, setRunStatus, settleStep } from '../src/host/runs.ts'
 import { sectionRecordId, taskIdOf } from '../src/host/tasks.ts'
 
 const TASK_ID = '0123456789abcdef'
@@ -6469,6 +6469,139 @@ describe('policy refusal admission comparison', () => {
       covered: [taskId],
     })
     expect(unavailable).toMatchObject({ blocked: true, comparison: 'unavailable' })
+  })
+
+  it('binds a preserved-verdict refusal to the authenticated failed run evidence', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const changeDir = join(root, 'openspec', 'changes', 'auth')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'proposal.md'), '# Proposal\n', 'utf8')
+    const digest = await currentSpecDigest(root, 'auth')
+    if (digest === undefined) throw new Error('the spec digest is unavailable')
+    const definition = wholeDefinition()
+    const step = definition.steps[0]
+    if (step === undefined) throw new Error('the review step is missing')
+    const written = await writeLocalReviewRecord(root, {
+      definition: definition.id,
+      rule: reviewIdentityOf(definition, step),
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Lost state',
+          evidence: 'the state is lost',
+          fix: 'repair the state',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const recordPath = localReviewRecordPath({
+      definition: definition.id,
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+    })
+    const prior = JSON.parse(await readFile(join(root, recordPath), 'utf8')) as ReviewRecord
+    const error = cyberPolicyError('Subagent failure (code: CYBER_POLICY)')
+    const failed = setRunStatus(
+      settleStep(
+        createRun({
+          definition: definition.id,
+          trigger: 'turn.stopping',
+          session: 'session-1',
+          workspace: root,
+          context: { name: 'auth', ownerOverrideGrant: 'grant-1' },
+          steps: ['review'],
+          now: 1_000,
+          id: 'run-refused-preserved',
+        }),
+        'review',
+        'failed',
+        {
+          at: 2_000,
+          failureClass: 'permission',
+          attempts: 1,
+          reason: error,
+          policyRefusal: {
+            code: 'CYBER_POLICY',
+            error,
+            reviewer: 'codex',
+            attempts: 1,
+            digest,
+            recordPath,
+            recordDigest: prior.digest,
+            recordFingerprint: policyRecordFingerprint(prior),
+            covered: [],
+          },
+        },
+      ),
+      'failed',
+      2_000,
+      error,
+    )
+    const refusal = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+      readRuns: async () => [failed],
+    })
+    expect(refusal).toMatchObject({
+      basis: 'run-diagnostic',
+      blocked: true,
+      comparison: 'unchanged',
+      recordPath,
+    })
+    expect(refusal?.record).toMatchObject({
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      error,
+      reviewer: 'codex',
+      attempts: 1,
+      runId: failed.id,
+    })
+    const forged = {
+      ...failed,
+      steps: failed.steps.map((entry) =>
+        entry.id === 'review' && entry.policyRefusal !== undefined
+          ? {
+              ...entry,
+              policyRefusal: {
+                ...entry.policyRefusal,
+                recordFingerprint: 'f'.repeat(64),
+              },
+            }
+          : entry,
+      ),
+    }
+    expect(
+      await policyRefusalFor({
+        workspace: root,
+        definition,
+        step,
+        change: 'auth',
+        readRuns: async () => [forged],
+      }),
+    ).toBeUndefined()
+    await writeFile(join(changeDir, 'proposal.md'), '# Proposal changed\n', 'utf8')
+    expect(
+      await policyRefusalFor({
+        workspace: root,
+        definition,
+        step,
+        change: 'auth',
+        readRuns: async () => [failed],
+      }),
+    ).toMatchObject({ basis: 'run-diagnostic', blocked: false, comparison: 'changed' })
   })
 })
 

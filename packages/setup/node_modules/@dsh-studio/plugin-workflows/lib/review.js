@@ -11,11 +11,11 @@ import { defaultGit, repositoryRoot, resolveCommit, worktreeDigest } from './git
 import { verifyCleanIntegrationCoverage } from './merge-authorization.js';
 import { localRecordError } from './projection.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
-import { cyberPolicyError, cyberPolicyGuidance, isCyberPolicyDiagnostic, isCyberPolicyRecord, } from './review-policy.js';
+import { CYBER_POLICY_CODE, cyberPolicyError, cyberPolicyFailureError, cyberPolicyGuidance, isCyberPolicyDiagnostic, isCyberPolicyErrorText, isCyberPolicyRecord, policyRecordFingerprint, } from './review-policy.js';
 import { classifyFailure } from './review-queue.js';
 import { reviewInputTree, scopedReviewTree } from './review-snapshot.js';
 import { MAX_FIELD_CHARS, reviewTextTooLong, sanitizeReviewText } from './review-text.js';
-import { setRunStatus, settleStep } from './runs.js';
+import { sameWorkspace, setRunStatus, settleStep, } from './runs.js';
 import { conformanceLedgerError, conformanceRowsError, integrationConformanceRecordError, isSafeConformanceId, readExpectedConformance, } from './spec-conformance.js';
 import { reviewOwnedPaths, sectionCoverage, sectionSelector } from './tasks.js';
 export { sanitizeReviewText } from './review-text.js';
@@ -1305,6 +1305,81 @@ export async function readReviewRecordFingerprint(workspace, input) {
         return undefined;
     }
 }
+/** Whether a prior record is a blocking verdict that may be preserved. */
+function isPreservedBlockingRecord(record) {
+    return (record.verdict === 'FINDINGS' || (record.verdict === 'ERROR' && isTerminalReviewRecord(record)));
+}
+function preservedRecordCoverage(record) {
+    return record.taskIds !== undefined
+        ? [...record.taskIds]
+        : record.taskId === undefined
+            ? []
+            : [record.taskId];
+}
+/**
+ * Confirmed run-level policy refusal evidence for an exceptional failure that
+ * preserves a prior blocking verdict. Other failures, including malformed
+ * prose, return undefined and keep their existing handling.
+ */
+export async function exceptionalPolicyRefusalEvidence(input) {
+    if (input.failureClass !== 'permission')
+        return undefined;
+    const error = cyberPolicyFailureError(input.error);
+    if (error === undefined)
+        return undefined;
+    let recordPath;
+    try {
+        recordPath = reviewRecordPathOf(input.request);
+    }
+    catch {
+        return undefined;
+    }
+    let text = input.priorRecordText;
+    if (text === undefined) {
+        const read = await readWorkspaceFile(input.request.context.workspace, recordPath, MAX_REVIEW_RECORD_BYTES).catch(() => undefined);
+        text = read?.text;
+    }
+    if (text === undefined)
+        return undefined;
+    let raw;
+    try {
+        raw = JSON.parse(text);
+    }
+    catch {
+        return undefined;
+    }
+    if (!isRecord(raw) || localRecordError(raw) !== undefined)
+        return undefined;
+    if (!isPreservedBlockingRecord(raw))
+        return undefined;
+    const record = raw;
+    const spec = input.request.step.review;
+    if (spec === undefined ||
+        record.change !== input.request.change ||
+        record.rule !== reviewIdentityOf(input.request.definition, input.request.step) ||
+        record.scope !== spec.scope ||
+        record.phase !== reviewPhase(spec.scope, spec.phase) ||
+        typeof record.digest !== 'string') {
+        return undefined;
+    }
+    const prepared = input.request.prepared;
+    const attempts = input.attempts ?? input.request.attempts;
+    return {
+        code: CYBER_POLICY_CODE,
+        error,
+        reviewer: input.request.reviewer.id,
+        attempts: typeof attempts === 'number' && Number.isInteger(attempts) && attempts > 0 ? attempts : 1,
+        digest: preparedReviewDigest(prepared, input.request.step),
+        ...(prepared.refusalInputDigest === undefined
+            ? {}
+            : { inputDigest: prepared.refusalInputDigest }),
+        ...(prepared.scopeDigest === undefined ? {} : { scopeDigest: prepared.scopeDigest }),
+        recordPath,
+        recordDigest: record.digest,
+        recordFingerprint: policyRecordFingerprint(record),
+        covered: preservedRecordCoverage(record),
+    };
+}
 /**
  * Discard a completion whose authoritative record changed after the start
  * baseline: a superseded or late attempt never writes over its successor.
@@ -1762,6 +1837,60 @@ function sectionFromRecord(plan, record) {
         })),
     };
 }
+async function findConfirmedRunPolicyRefusal(input) {
+    if (input.readRuns === undefined)
+        return undefined;
+    const runs = await input.readRuns().catch(() => []);
+    const rule = reviewIdentityOf(input.definition, input.step);
+    const store = reviewStoreOf(input.definition, input.step);
+    const fingerprint = policyRecordFingerprint(input.record);
+    const coverage = [...preservedRecordCoverage(input.record)].sort().join('\u0000');
+    const recordScope = typeof input.record.scopeDigest === 'string' ? input.record.scopeDigest : undefined;
+    const matches = [];
+    for (const run of runs) {
+        if (run.status !== 'failed' || !sameWorkspace(run.workspaceKey, input.workspace))
+            continue;
+        if (run.definition.id !== input.definition.id || run.context.name !== input.change)
+            continue;
+        if (run.reviewRule !== undefined && run.reviewRule !== rule)
+            continue;
+        if (run.reviewStore !== undefined && run.reviewStore !== store)
+            continue;
+        const step = run.steps.find((entry) => entry.id === input.step.id);
+        const evidence = step?.policyRefusal;
+        if (step?.state !== 'failed' || evidence === undefined)
+            continue;
+        if (evidence.code !== CYBER_POLICY_CODE || !isCyberPolicyErrorText(evidence.error))
+            continue;
+        if (typeof evidence.reviewer !== 'string' || evidence.reviewer.trim() === '')
+            continue;
+        if (!Number.isInteger(evidence.attempts) || evidence.attempts < 1)
+            continue;
+        if (typeof evidence.digest !== 'string' || evidence.digest === '')
+            continue;
+        if (evidence.recordPath !== input.recordPath)
+            continue;
+        if (evidence.recordDigest !== input.record.digest)
+            continue;
+        if (evidence.recordFingerprint !== fingerprint)
+            continue;
+        if (evidence.inputDigest !== undefined && typeof evidence.inputDigest !== 'string')
+            continue;
+        if (evidence.scopeDigest !== undefined && typeof evidence.scopeDigest !== 'string')
+            continue;
+        if (!Array.isArray(evidence.covered) || evidence.covered.some((id) => typeof id !== 'string')) {
+            continue;
+        }
+        if ([...evidence.covered].sort().join('\u0000') !== coverage)
+            continue;
+        const digestBound = (recordScope !== undefined && evidence.scopeDigest === recordScope) ||
+            evidence.digest === input.record.digest;
+        if (!digestBound)
+            continue;
+        matches.push({ run, evidence });
+    }
+    return matches.sort((left, right) => right.run.updatedAt - left.run.updatedAt || right.run.id.localeCompare(left.run.id))[0];
+}
 /**
  * The current authoritative policy refusal for one review unit, compared with
  * the reviewed inputs now. A missing baseline, unreadable tree, or unavailable
@@ -1796,33 +1925,70 @@ export async function policyRefusalFor(input) {
     }
     if (!isRecord(raw) || localRecordError(raw) !== undefined)
         return undefined;
-    const record = raw;
-    if (record.change !== input.change || record.scope !== spec.scope)
+    const prior = raw;
+    if (prior.change !== input.change || prior.scope !== spec.scope)
         return undefined;
-    if (record.rule !== reviewIdentityOf(input.definition, input.step))
+    if (prior.rule !== reviewIdentityOf(input.definition, input.step))
         return undefined;
-    if (record.phase !== reviewPhase(spec.scope, spec.phase))
+    if (prior.phase !== reviewPhase(spec.scope, spec.phase))
         return undefined;
-    if (spec.scope === 'task' && input.recordId !== undefined && record.taskId !== input.recordId) {
+    if (spec.scope === 'task' && input.recordId !== undefined && prior.taskId !== input.recordId) {
         return undefined;
     }
-    if (!isCyberPolicyRecord(record))
-        return undefined;
     if (spec.scope === 'task') {
-        if (record.taskIds !== undefined && input.covered !== undefined) {
-            const recorded = [...record.taskIds].sort().join('\u0000');
+        if (prior.taskIds !== undefined && input.covered !== undefined) {
+            const recorded = [...prior.taskIds].sort().join('\u0000');
             if (recorded !== [...input.covered].sort().join('\u0000'))
                 return undefined;
         }
-        else if (record.taskId !== undefined &&
+        else if (prior.taskId !== undefined &&
             input.recordId !== undefined &&
-            record.taskId !== input.recordId) {
+            prior.taskId !== input.recordId) {
             return undefined;
         }
+    }
+    const basis = isCyberPolicyRecord(prior)
+        ? 'record'
+        : 'run-diagnostic';
+    let record;
+    let recordFingerprint;
+    if (basis === 'record') {
+        record = prior;
+    }
+    else {
+        if (!isPreservedBlockingRecord(raw))
+            return undefined;
+        const found = await findConfirmedRunPolicyRefusal({
+            workspace: input.workspace,
+            definition: input.definition,
+            step: input.step,
+            change: input.change,
+            record: prior,
+            recordPath,
+            ...(input.readRuns === undefined ? {} : { readRuns: input.readRuns }),
+        });
+        if (found === undefined)
+            return undefined;
+        recordFingerprint = found.evidence.recordFingerprint;
+        record = {
+            ...prior,
+            verdict: 'ERROR',
+            failureClass: 'permission',
+            error: found.evidence.error,
+            findings: [],
+            reviewer: found.evidence.reviewer,
+            attempts: found.evidence.attempts,
+            runId: found.run.id,
+            ...(found.evidence.inputDigest === undefined || prior.refusalInputDigest !== undefined
+                ? {}
+                : { refusalInputDigest: found.evidence.inputDigest }),
+        };
     }
     const outcome = (comparison, detail) => ({
         record,
         recordPath,
+        basis,
+        ...(recordFingerprint === undefined ? {} : { recordFingerprint }),
         blocked: comparison !== 'changed',
         comparison,
         ...(detail === undefined ? {} : { detail }),
@@ -2346,8 +2512,20 @@ async function writeErrorRecord(input, record, error, failureClass, now) {
         // An exceptional owner-authorized round never replaces the prior blocking
         // verdict with an ERROR record: the failure diagnostic stays on the run.
         const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${error}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`;
+        const policyRefusal = await exceptionalPolicyRefusalEvidence({
+            request: input,
+            failureClass,
+            error,
+            attempts: input.attempts,
+        });
         return {
-            run: setRunStatus(settleStep(input.run, input.step.id, 'failed', { at: now, reason, failureClass }), 'failed', now, reason),
+            run: setRunStatus(settleStep(input.run, input.step.id, 'failed', {
+                at: now,
+                reason,
+                failureClass,
+                ...(input.attempts === undefined ? {} : { attempts: input.attempts }),
+                ...(policyRefusal === undefined ? {} : { policyRefusal }),
+            }), 'failed', now, reason),
             error,
         };
     }

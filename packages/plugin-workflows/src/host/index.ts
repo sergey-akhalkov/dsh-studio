@@ -328,6 +328,7 @@ import {
   createPolicyRecoveryStore,
   isCyberPolicyRecord,
   type PolicyRecoveryBinding,
+  policyRecordFingerprint,
   policyRecoveryBindingKey,
   policyReviewerFingerprint,
 } from './review-policy.js'
@@ -5772,6 +5773,7 @@ export function apply(
                     ? { covered }
                     : {}),
                   ...(conflictAt === undefined ? {} : { conflictAt }),
+                  readRuns: async () => loaded,
                 }).catch(() => undefined)
                 if (refusal?.blocked === true) {
                   await retirePolicyPending(workspace, run.id, auth)
@@ -11613,6 +11615,10 @@ export function apply(
   /** Advance one run through its verified evidence; a deferred step never steers. */
   const reviewScheduler = new ReviewScheduler(reviewQueue, {
     policyRecovery,
+    listRuns: async (targetWorkspace) => {
+      const auth = storedAuth ?? (await ensureAuth())
+      return auth === undefined ? [] : await listAuthenticatedRuns(targetWorkspace, auth)
+    },
     legacyTaskScopeDigest: async (request, taskId) => {
       const ws = request.context.workspace
       if (typeof ws !== 'string' || ws === '') return undefined
@@ -13017,8 +13023,32 @@ export function apply(
             taskScope && storedRound.verdict !== 'PASS'
               ? await storedRoundIsCurrent(storedRound)
               : true
-          const policyRecoveryRun =
+          let policyRecoveryRun =
             isCyberPolicyRecord(storedRound.record) && policyRecovery.boundTo(reviewRun.id)
+          if (!policyRecoveryRun && policyRecovery.boundTo(reviewRun.id)) {
+            const refusal = await policyRefusalFor({
+              workspace,
+              definition: reviewDefinition,
+              step,
+              change,
+              ...(recordId === undefined ? {} : { recordId }),
+              ...(sectionValue === undefined
+                ? {}
+                : { covered: sectionValue.covered.map((entry) => entry.id) }),
+              ...(spec.phase === 'integration'
+                ? await currentConflictAt(workspace, change).then((conflictAt) =>
+                    conflictAt === undefined ? {} : { conflictAt },
+                  )
+                : {}),
+              readRuns: async () => listAuthenticatedRuns(workspace, auth),
+            }).catch(() => undefined)
+            policyRecoveryRun =
+              refusal?.basis === 'run-diagnostic' &&
+              refusal.blocked === true &&
+              refusal.recordPath === storedRound.recordPath &&
+              refusal.record.digest === storedRound.digest &&
+              refusal.recordFingerprint === policyRecordFingerprint(storedRound.record)
+          }
           if (
             (!taskScope || storedRound.verdict === 'PASS' || current) &&
             !ownerOverrideConsumed &&
@@ -14885,6 +14915,7 @@ export function apply(
           ...(policyRecordId === undefined ? {} : { recordId: policyRecordId }),
           ...(policyStep.review.scope === 'task' && covered !== undefined ? { covered } : {}),
           ...(conflictAt === undefined ? {} : { conflictAt }),
+          readRuns: async () => input.runs,
         }).catch(() => undefined)
         if (refusal?.blocked === true) {
           const record = refusal.record
@@ -15810,6 +15841,7 @@ export function apply(
         ...(recordId === undefined ? {} : { recordId }),
         ...(step.review.scope === 'task' && covered !== undefined ? { covered } : {}),
         ...(conflictAt === undefined ? {} : { conflictAt }),
+        readRuns: async () => listAuthenticatedRuns(workspace, auth),
       }).catch(() => undefined)
       if (refusal?.blocked === true) {
         await retirePolicyPendingLocked(workspace, prior.id, auth)
@@ -24015,6 +24047,7 @@ export function apply(
                   ...(recordId === undefined ? {} : { recordId }),
                   ...(step.review.scope === 'task' && covered !== undefined ? { covered } : {}),
                   ...(conflictAt === undefined ? {} : { conflictAt }),
+                  readRuns: async () => listAuthenticatedRuns(workspace, auth),
                 }).catch(() => undefined)
                 if (refusal === undefined) {
                   return {
@@ -24213,6 +24246,7 @@ export function apply(
                     authorized = target.binding
                     const context = { ...target.run.context, explicitReview: true }
                     delete (context as { explicitReviewConsumed?: unknown }).explicitReviewConsumed
+                    delete (context as { ownerOverrideGrant?: unknown }).ownerOverrideGrant
                     const started = await startOrResumeReview({
                       workspace,
                       sessionId,

@@ -1326,6 +1326,172 @@ describe('owner-authorized exceptional unchanged round', () => {
     expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
     scheduler.dispose()
   })
+
+  it('preserves prior FINDINGS and restricts activation after an exceptional CYBER_POLICY refusal', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const def = definition()
+    const written = await writeLocalReviewRecord(root, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Lost state',
+          evidence: 'the state is lost',
+          fix: 'repair the state',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const recordRelative = localReviewRecordPath({
+      definition: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+    })
+    const recordFile = join(root, recordRelative)
+    const priorBytes = await readFile(recordFile, 'utf8')
+    const prior = JSON.parse(priorBytes) as ReviewRecord
+    const persisted: WorkflowRun[] = []
+    const grantedRunId = `granted-policy-${String(Date.now())}`
+    const runWith = (id: string, context: Readonly<Record<string, unknown>>): WorkflowRun =>
+      createRun({
+        definition: def.id,
+        trigger: 'turn.stopping',
+        session: 'session-1',
+        workspace: root,
+        context: { name: 'auth', ...context },
+        steps: ['review'],
+        now: 1_000,
+        id,
+      })
+    let calls = 0
+    const until = async (condition: () => boolean): Promise<void> => {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        if (condition()) return
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(
+        `condition not reached: persisted=${String(persisted.length)} calls=${String(calls)}`,
+      )
+    }
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      ownerOverrideApplies: (runId) => runId === grantedRunId,
+      listRuns: async () => persisted,
+    })
+    const partialRunner: SubagentRunner = {
+      run: async () => {
+        calls += 1
+        return {
+          childId: 'child-policy-partial',
+          completed: false,
+          text: fencedPASS(digest),
+          error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+        }
+      },
+    }
+    const granted = requestFor(root, digest, {
+      runner: partialRunner,
+      run: runWith(grantedRunId, { ownerOverrideGrant: 'grant-1' }),
+    })
+    await scheduler.enqueue({
+      workspace: root,
+      run: granted.run,
+      request: granted,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => calls === 1 && persisted.length === 1)
+    expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+    const failedRun = persisted[0]
+    const failedStep = failedRun?.steps.find((entry) => entry.id === 'review')
+    expect(failedRun?.status).toBe('failed')
+    expect(failedStep?.state).toBe('failed')
+    expect(failedStep?.failureClass).toBe('permission')
+    expect(failedStep?.attempts).toBe(1)
+    expect(failedStep?.reason).toContain('CYBER_POLICY')
+    expect(failedStep?.policyRefusal).toMatchObject({
+      code: 'CYBER_POLICY',
+      reviewer: 'codex',
+      attempts: 1,
+      digest,
+      recordPath: recordRelative,
+      recordDigest: prior.digest,
+      covered: [],
+    })
+    expect(failedStep?.policyRefusal?.error).toMatch(/^CYBER_POLICY: /u)
+    expect(failedStep?.policyRefusal?.recordFingerprint).toMatch(/^[a-f0-9]{64}$/u)
+    scheduler.dispose()
+
+    let restartCalls = 0
+    const restartRunner: SubagentRunner = {
+      run: async () => {
+        restartCalls += 1
+        return { childId: 'child-restart', completed: true, text: fencedPASS(digest) }
+      },
+    }
+    const restarted = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      ownerOverrideApplies: () => true,
+      listRuns: async () => persisted,
+    })
+    const ordinary = requestFor(root, digest, {
+      runner: restartRunner,
+      run: runWith('ordinary-after-refusal', {}),
+    })
+    await restarted.enqueue({
+      workspace: root,
+      run: ordinary.run,
+      request: ordinary,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => persisted.length === 2)
+    expect(restartCalls).toBe(0)
+    expect(persisted[1]?.steps.find((entry) => entry.id === 'review')?.reason).toContain(
+      'CYBER_POLICY',
+    )
+    expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+    const newGrant = requestFor(root, digest, {
+      runner: restartRunner,
+      run: runWith('granted-after-refusal', { ownerOverrideGrant: 'grant-2' }),
+    })
+    await restarted.enqueue({
+      workspace: root,
+      run: newGrant.run,
+      request: newGrant,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => persisted.length === 3)
+    expect(restartCalls).toBe(0)
+    expect(persisted[2]?.steps.find((entry) => entry.id === 'review')?.reason).toContain(
+      'CYBER_POLICY',
+    )
+    expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+    restarted.dispose()
+  })
 })
 
 describe('review scheduler cancellation and phase boundaries', () => {
