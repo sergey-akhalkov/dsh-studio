@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import z from '@deepseek-ai/schemastery';
-import { AdmissionLockError, acquireFileLock } from './admission-lock.js';
+import { AdmissionLockError, acquireFileLock, fileLockPath } from './admission-lock.js';
 import { adoptChange, verifyAdoptionEvidence } from './adoption.js';
 import { registerWorkflowRoutes } from './api.js';
 import { installDefinition, loadApprovedDefinitions } from './approval-store.js';
@@ -16838,6 +16838,7 @@ export function apply(ctx, config = {}, observers) {
     const preparingTurnCloses = new Set();
     const closePreparationWaiters = new Map();
     const TURN_CLOSE_PREPARATION_WAIT_MS = 5_000;
+    const TURN_CLOSE_LOCKED_WAIT_MS = 1_600;
     const closeRequestGenerations = new Map();
     const closeExternalRevision = (workspace, sessionId, turn) => {
         const workspaceKey = workspaceStoreKey(workspace);
@@ -16882,21 +16883,36 @@ export function apply(ctx, config = {}, observers) {
         if (stopSignal?.aborted === true || pluginDisposed)
             revoke();
     };
-    const waitForTurnClosePreparation = (baseKey) => new Promise((resolve) => {
+    const waitForTurnClosePreparation = (workspace, baseKey) => new Promise((resolve) => {
         let settled = false;
+        let firstTimer;
+        let secondTimer;
         const wake = () => {
             if (settled)
                 return;
             settled = true;
-            clearTimeout(timer);
+            if (firstTimer !== undefined)
+                clearTimeout(firstTimer);
+            if (secondTimer !== undefined)
+                clearTimeout(secondTimer);
             const waiters = closePreparationWaiters.get(baseKey);
             waiters?.delete(wake);
             if (waiters !== undefined && waiters.size === 0)
                 closePreparationWaiters.delete(baseKey);
             resolve();
         };
-        const timer = setTimeout(wake, TURN_CLOSE_PREPARATION_WAIT_MS);
-        timer.unref?.();
+        firstTimer = setTimeout(() => {
+            firstTimer = undefined;
+            if (settled)
+                return;
+            if (existsSync(fileLockPath(workspace, 'admission'))) {
+                wake();
+                return;
+            }
+            secondTimer = setTimeout(wake, TURN_CLOSE_PREPARATION_WAIT_MS - TURN_CLOSE_LOCKED_WAIT_MS);
+            secondTimer.unref?.();
+        }, TURN_CLOSE_LOCKED_WAIT_MS);
+        firstTimer.unref?.();
         const waiters = closePreparationWaiters.get(baseKey) ?? new Set();
         waiters.add(wake);
         closePreparationWaiters.set(baseKey, waiters);
@@ -17025,7 +17041,7 @@ export function apply(ctx, config = {}, observers) {
             // background decision gets a bounded wait before the legacy retry
             // steer is used. The synthetic step is fenced out of external activity
             // so a fallback steer cannot invalidate the decision it is waiting for.
-            return waitForTurnClosePreparation(baseKey).then(() => {
+            return waitForTurnClosePreparation(workspace, baseKey).then(() => {
                 if (stopSignal?.aborted === true ||
                     pluginDisposed ||
                     turnCancelled(sessionId, turn) ||
