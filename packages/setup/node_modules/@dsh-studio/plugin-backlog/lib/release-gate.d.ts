@@ -78,7 +78,7 @@ export interface PrepareReleaseResult {
     readonly gate?: ReleaseGateResult;
     readonly state?: ReleaseState;
 }
-export declare function releaseJobEnabled(config: BacklogConfig): boolean;
+export declare function releaseJobEnabled(config: BacklogConfig, jobId?: string): boolean;
 /**
  * Prepare one validated release commit in the automation checkout.
  *

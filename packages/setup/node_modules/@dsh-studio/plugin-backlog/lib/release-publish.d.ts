@@ -68,6 +68,7 @@ export interface PublishPreparedReleaseInput {
     readonly token: string;
     readonly config?: BacklogConfig;
     readonly readConfig?: (root: string) => BacklogConfig;
+    readonly jobId: string;
     readonly runId: string;
     readonly waitMs?: number;
     readonly now?: number;

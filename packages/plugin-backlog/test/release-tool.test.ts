@@ -167,11 +167,42 @@ function planStub(extra?: {
   })
 }
 
+function publishStub(): Stub {
+  let remote = HEAD
+  return new Stub((command, args) => {
+    if (command === 'gh') {
+      if (args[0] === 'release' && args[1] === 'view') return failed('not found')
+      return failed(`unexpected gh ${args.join(' ')}`)
+    }
+    if (command !== 'git') return failed(`unexpected ${command}`)
+    if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return ok('HEAD\n')
+    if (args[0] === 'rev-parse' && args[1] === '--verify' && args[2]?.startsWith(COMMIT)) {
+      return ok(`${COMMIT}\n`)
+    }
+    if (args[0] === 'rev-list' && args[1] === '--parents') return ok(`${COMMIT} ${HEAD}\n`)
+    if (args[0] === 'rev-parse' && args[1] === `${COMMIT}^{tree}`) return ok(`${TREE}\n`)
+    if (args[0] === 'remote' && args[1] === 'get-url') {
+      return ok('https://github.com/owner/repo.git\n')
+    }
+    if (args[0] === 'ls-remote') {
+      const ref = args[2] ?? ''
+      if (ref === 'refs/heads/main') return ok(remote === '' ? '' : `${remote}\t${ref}\n`)
+      return ok('')
+    }
+    if (args[0] === '-c' && args[2] === 'push') {
+      remote = COMMIT
+      return ok()
+    }
+    return ok()
+  })
+}
+
 function toolFor(
   root: string,
   stub: Stub,
   config: ReturnType<typeof parseBacklogConfig>,
   tokenCalls = { count: 0 },
+  readConfig?: () => ReturnType<typeof parseBacklogConfig>,
 ) {
   return buildReleaseTool({
     resolveRoot: () => root,
@@ -182,7 +213,7 @@ function toolFor(
       tokenCalls.count += 1
       return Promise.resolve('app-token')
     },
-    readConfig: () => config,
+    readConfig: readConfig ?? (() => config),
     reviews: () => ({ live: () => Promise.resolve([]) }),
     now: () => NOW,
   })
@@ -564,5 +595,69 @@ describe('backlog_release Host tool', () => {
     }
     expect(published.ok).toBe(false)
     expect(published.reason).toContain('no prepared commit')
+  })
+
+  it('rechecks the authorized caller job when the other release task stays enabled', async () => {
+    const rrule = 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY'
+    for (const caller of ['release', 'extra-release'] as const) {
+      const root = await tempRoot(false)
+      await writeTaskBinding(root, {
+        checkout: root,
+        jobs: { release: 'task-1', 'extra-release': 'task-2' },
+      })
+      const configFor = (disabled?: 'release' | 'extra-release') =>
+        parseBacklogConfig(
+          JSON.stringify({
+            jobs: [
+              { id: 'release', enabled: disabled !== 'release' },
+              {
+                id: 'extra-release',
+                kind: 'release',
+                skill: 'backlog-release',
+                enabled: disabled !== 'extra-release',
+                rrule,
+              },
+            ],
+          }),
+          root,
+        )
+      const enabled = configFor()
+      await updateReleaseState(root, () => ({
+        ...initialReleaseState({
+          repository: 'owner/repo',
+          occurrence: '2026-12-14',
+          runId: 'run-1',
+          baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+          head: HEAD,
+          version: '1.2.4',
+          expectedIssues: [7],
+          phase: 'prepared',
+          now: NOW,
+        }),
+        preparedCommit: COMMIT,
+        preparedTree: TREE,
+      }))
+      const stub = publishStub()
+      let reads = 0
+      const readConfig = () => {
+        reads += 1
+        return reads < 5 ? enabled : configFor(caller)
+      }
+      const tokenCalls = { count: 0 }
+      const tool = toolFor(root, stub, enabled, tokenCalls, readConfig)
+      const result = (await tool.execute(
+        { action: 'publish', runId: 'run-1' },
+        scheduledExec(root, caller),
+      )) as { ok: boolean; reason: string }
+      expect(result.ok).toBe(false)
+      expect(result.reason).toContain('disabled immediately before push')
+      expect(
+        stub.calls.some(
+          (call) => call.command === 'git' && call.args[0] === '-c' && call.args[2] === 'push',
+        ),
+      ).toBe(false)
+      expect((await readReleaseState(root))?.phase).toBe('prepared')
+      expect(tokenCalls.count).toBe(1)
+    }
   })
 })

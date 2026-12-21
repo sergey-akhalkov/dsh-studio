@@ -561,6 +561,7 @@ describe('release reconciliation', () => {
               JSON.stringify({ jobs: [{ id: 'release', enabled: true }] }),
               root,
             ),
+            jobId: 'release',
             runId: 'run-1',
             now: NOW + 1000,
           })

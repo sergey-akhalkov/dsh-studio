@@ -266,10 +266,11 @@ export async function publishPreparedRelease(input) {
     const runId = input.runId.trim();
     if (runId === '')
         return { ok: false, reason: 'publish needs the runId that holds the checkout lock' };
+    const jobId = typeof input.jobId === 'string' ? input.jobId : '';
     const getConfig = () => input.readConfig !== undefined
         ? input.readConfig(input.root)
         : (input.config ?? readBacklogConfig(input.root));
-    if (!releaseJobEnabled(getConfig())) {
+    if (!releaseJobEnabled(getConfig(), jobId)) {
         return {
             ok: false,
             reason: 'the release job is disabled in .dsh/backlog.json; no release commit was published',
@@ -344,7 +345,7 @@ export async function publishPreparedRelease(input) {
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     })).owned;
     try {
-        if (!releaseJobEnabled(getConfig())) {
+        if (!releaseJobEnabled(getConfig(), jobId)) {
             return {
                 ok: false,
                 phase: initial.phase,
@@ -551,7 +552,7 @@ export async function publishPreparedRelease(input) {
                 state,
             };
         }
-        if (!releaseJobEnabled(getConfig())) {
+        if (!releaseJobEnabled(getConfig(), jobId)) {
             return {
                 ok: false,
                 phase: state.phase,
@@ -577,7 +578,7 @@ export async function publishPreparedRelease(input) {
             head,
             version,
         });
-        if (!releaseJobEnabled(getConfig())) {
+        if (!releaseJobEnabled(getConfig(), jobId)) {
             const reverted = withPhase({
                 ...saved,
                 phase: 'prepared',

@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -292,6 +292,96 @@ describe('isolated daily release acceptance', () => {
     expect(schedule.edits.some((edit) => (edit as { action?: string }).action === 'delete')).toBe(
       false,
     )
+  })
+
+  it('keeps a standard task retyped as release disabled through load, sync, and Host refusal', async () => {
+    const checkout = await tempDir('backlog-release-retyped-checkout-')
+    const main = await tempDir('backlog-release-retyped-main-')
+    const rrule = 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY'
+    await mkdir(join(main, '.dsh'), { recursive: true })
+    await writeFile(
+      join(main, '.dsh', 'backlog.json'),
+      JSON.stringify({
+        jobs: [
+          { id: 'release', enabled: false },
+          { id: 'proposal', kind: 'release', skill: 'backlog-release', rrule },
+        ],
+      }),
+      'utf8',
+    )
+    const config = readBacklogConfig(main)
+    expect(config.jobs.find((job) => job.id === 'proposal')).toMatchObject({
+      kind: 'release',
+      enabled: false,
+    })
+    expect(config.jobs.some((job) => job.kind === 'release' && job.enabled)).toBe(false)
+    const schedule = new FakeSchedule()
+    const plan = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: main,
+      schedule,
+    })
+    expect(plan.created).not.toContain('proposal')
+    expect(schedule.tasks.some((task) => task.title === backlogTaskTitle('proposal'))).toBe(false)
+    expect(schedule.creates.some((create) => create.prompt.includes('backlog_release'))).toBe(false)
+    const base = planStub()
+    let commandCalls = 0
+    const stub: CommandRunner = {
+      run(command, args, options) {
+        commandCalls += 1
+        return base.run(command, args, options)
+      },
+    }
+    let tokenCalls = 0
+    const tool = buildReleaseTool({
+      resolveRoot: () => checkout,
+      gh: stub,
+      git: stub,
+      runner: stub,
+      token: () => {
+        tokenCalls += 1
+        return Promise.resolve('app-token')
+      },
+      readConfig: () => config,
+      reviews: () => ({ live: () => Promise.resolve([]) }),
+      now: () => NOW,
+    })
+    const scheduled = {
+      signal: undefined,
+      agent: {
+        session: {
+          snapshotEvents: () => [
+            {
+              type: 'user/message',
+              data: {
+                source: { kind: 'schedule' },
+                content: [
+                  {
+                    type: 'text',
+                    text: `Task marker: ${backlogTaskMarker('proposal', checkout, registryIdOf(main))}`,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    } as never
+    const prepared = (await tool.execute({ action: 'prepare', runId: 'run-1' }, scheduled)) as {
+      ok: boolean
+      reason: string
+    }
+    expect(prepared.ok).toBe(false)
+    expect(prepared.reason).toContain('disabled')
+    const published = (await tool.execute({ action: 'publish', runId: 'run-1' }, scheduled)) as {
+      ok: boolean
+      reason: string
+    }
+    expect(published.ok).toBe(false)
+    expect(published.reason).toContain('disabled')
+    expect(tokenCalls).toBe(0)
+    expect(commandCalls).toBe(0)
   })
 
   it('performs a read-only plan on the designated configuration shape without enabling or initiating a release', async () => {

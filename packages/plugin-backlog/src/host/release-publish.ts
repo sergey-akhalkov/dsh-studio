@@ -258,6 +258,7 @@ export interface PublishPreparedReleaseInput {
   readonly token: string
   readonly config?: BacklogConfig
   readonly readConfig?: (root: string) => BacklogConfig
+  readonly jobId: string
   readonly runId: string
   readonly waitMs?: number
   readonly now?: number
@@ -399,11 +400,12 @@ export async function publishPreparedRelease(
   const runId = input.runId.trim()
   if (runId === '')
     return { ok: false, reason: 'publish needs the runId that holds the checkout lock' }
+  const jobId = typeof input.jobId === 'string' ? input.jobId : ''
   const getConfig = (): BacklogConfig =>
     input.readConfig !== undefined
       ? input.readConfig(input.root)
       : (input.config ?? readBacklogConfig(input.root))
-  if (!releaseJobEnabled(getConfig())) {
+  if (!releaseJobEnabled(getConfig(), jobId)) {
     return {
       ok: false,
       reason: 'the release job is disabled in .dsh/backlog.json; no release commit was published',
@@ -492,7 +494,7 @@ export async function publishPreparedRelease(
       })
     ).owned
   try {
-    if (!releaseJobEnabled(getConfig())) {
+    if (!releaseJobEnabled(getConfig(), jobId)) {
       return {
         ok: false,
         phase: initial.phase,
@@ -711,7 +713,7 @@ export async function publishPreparedRelease(
         state,
       }
     }
-    if (!releaseJobEnabled(getConfig())) {
+    if (!releaseJobEnabled(getConfig(), jobId)) {
       return {
         ok: false,
         phase: state.phase,
@@ -738,7 +740,7 @@ export async function publishPreparedRelease(
       head,
       version,
     })
-    if (!releaseJobEnabled(getConfig())) {
+    if (!releaseJobEnabled(getConfig(), jobId)) {
       const reverted = withPhase(
         {
           ...saved,
