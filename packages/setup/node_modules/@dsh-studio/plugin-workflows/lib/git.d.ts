@@ -28,7 +28,7 @@ export declare function repositoryRootStrict(cwd: string, runGit: GitRunner, sig
  * when git cannot read the tree; the caller then falls back to the write
  * observations.
  */
-export declare function implementationFingerprint(cwd: string, runGit: GitRunner, signal?: AbortSignal): Promise<string | undefined>;
+export declare function implementationFingerprint(cwd: string, runGit: GitRunner, signal?: AbortSignal, notBefore?: number): Promise<string | undefined>;
 /** Verified content entries a caller already indexed, keyed by repository-relative path. */
 export type WorktreeDigestPreloadedValue = string | {
     /** SHA-256 hex of the current bytes. */

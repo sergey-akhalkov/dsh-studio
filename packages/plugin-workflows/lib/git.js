@@ -163,7 +163,7 @@ async function committedImplementationState(root, runGit, signal) {
  * when git cannot read the tree; the caller then falls back to the write
  * observations.
  */
-export async function implementationFingerprint(cwd, runGit, signal) {
+export async function implementationFingerprint(cwd, runGit, signal, notBefore) {
     const root = await repositoryRoot(cwd, runGit, signal);
     let status;
     try {
@@ -174,6 +174,19 @@ export async function implementationFingerprint(cwd, runGit, signal) {
         return undefined;
     }
     const entries = parseStatus(status).filter((entry) => isImplementationPath(entry.path));
+    if (notBefore !== undefined) {
+        for (const entry of entries) {
+            signal?.throwIfAborted();
+            try {
+                const info = await lstat(resolve(root, entry.path));
+                if (info.mtimeMs >= notBefore || info.ctimeMs >= notBefore)
+                    return undefined;
+            }
+            catch (error) {
+                rethrowIfAborted(error, signal);
+            }
+        }
+    }
     const parts = ['implementation-v1'];
     for (const entry of entries.sort((left, right) => left.path.localeCompare(right.path))) {
         signal?.throwIfAborted();

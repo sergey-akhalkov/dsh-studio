@@ -86,6 +86,9 @@ export function createPolicyRecoveryStore() {
         consume(binding, runId) {
             return remove(policyRecoveryBindingKey(binding), runId);
         },
+        boundTo(runId) {
+            return authorizations.some((entry) => entry.runId === runId);
+        },
         revoke(binding, runId) {
             remove(policyRecoveryBindingKey(binding), runId);
         },

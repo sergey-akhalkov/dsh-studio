@@ -6156,15 +6156,16 @@ describe('review completion lifecycle faults', { timeout: 300_000 }, () => {
     const host = delayedReviewHost(workspace, 'PASS')
     let releaseFileLock: (() => Promise<void>) | undefined
     try {
-      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
       const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
       const firstTask = taskIdOf('Task')
       const secondTask = taskIdOf(secondText)
-      await host.watches.wait(() => true)
-      const seeded = await seedWaitingCompletion(workspace, definition, 'session-1')
-      await writeRun(workspace, setRunStatus(seeded, 'interrupted', Date.now()), auth)
       await writeTaskApproval(workspace, firstTask, '01')
       await writeTaskApproval(workspace, secondTask, '02')
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      await host.watches.wait(() => true)
+      await host.signals.recoveries.wait((event) => event.workspace === workspace)
+      const seeded = await seedWaitingCompletion(workspace, definition, 'session-1')
+      await writeRun(workspace, setRunStatus(seeded, 'interrupted', Date.now()), auth)
       releaseFileLock = await acquireFileLock(workspace, `run-${seeded.id}`)
       const closingStop = new AbortController()
       const closingAgent = {

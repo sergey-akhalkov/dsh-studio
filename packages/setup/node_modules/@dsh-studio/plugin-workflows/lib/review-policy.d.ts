@@ -61,6 +61,8 @@ export interface PolicyRecoveryStore {
     match(binding: PolicyRecoveryBinding, runId?: string): boolean;
     /** Atomically consume one matching confirmation immediately before dispatch. */
     consume(binding: PolicyRecoveryBinding, runId?: string): boolean;
+    /** Whether one admitted run carries a bound recovery authorization. */
+    boundTo(runId: string): boolean;
     /** Discard a confirmation that could not be dispatched. */
     revoke(binding: PolicyRecoveryBinding, runId?: string): void;
 }

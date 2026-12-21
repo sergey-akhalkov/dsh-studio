@@ -2334,6 +2334,8 @@ export interface WorkflowsObservers {
   ) => void
   /** Called after the host's internal review settlement handling. */
   readonly reviewSettled?: (status: ReviewSettlementStatus) => void
+  /** Called once after startup recovery settles a workspace. */
+  readonly recoverySettled?: (workspace: string) => void
   /** Called once with each handler's own-work span; an isolated metrics sink. */
   readonly handlerSpan?: (span: HandlerSpan) => void
   /** Test-only override for the compiled heavy worker entry; production uses the sibling file. */
@@ -5478,7 +5480,11 @@ export function apply(
     const promise = (async () => {
       try {
         if ((await storedRuns(workspace)).length === 0 || pluginDisposed) {
-          if (!pluginDisposed) recoveriesSettled.add(workspace)
+          if (!pluginDisposed) {
+            recoveriesSettled.add(workspace)
+            const observer = observers?.recoverySettled
+            notifyObserver(observer === undefined ? undefined : () => observer(workspace))
+          }
           return
         }
         const auth = await ensureAuth()
@@ -5615,7 +5621,11 @@ export function apply(
           // Retention runs at boot, before the next session adds history.
           await pruneRuns(workspace, { auth })
           await refreshPromptRuns(workspace)
-          if (!failedRecoveries.has(workspace)) recoveriesSettled.add(workspace)
+          if (!failedRecoveries.has(workspace)) {
+            recoveriesSettled.add(workspace)
+            const observer = observers?.recoverySettled
+            notifyObserver(observer === undefined ? undefined : () => observer(workspace))
+          }
         }
       } catch (error) {
         recoveriesSettled.delete(workspace)
@@ -8317,8 +8327,14 @@ export function apply(
             implementationBaseline.get(sessionId)?.turn !== payload.turn
           ) {
             if (origin === 'root') {
+              const baselineStartedAt = Date.now()
               const pending = runInBackground(activeWorkspace, 'implementation-baseline', () =>
-                implementationFingerprint(activeWorkspace, defaultGit, payload.signal),
+                implementationFingerprint(
+                  activeWorkspace,
+                  defaultGit,
+                  payload.signal,
+                  baselineStartedAt,
+                ),
               )
               implementationBaseline.set(sessionId, {
                 turn: payload.turn,
@@ -8743,7 +8759,6 @@ export function apply(
                   [...metrics.ticked].map(([change, ids]) => [change, new Set(ids)] as const),
                 )
                 const calls = [...(sessionToolCalls.get(sessionId) ?? [])]
-                const baseline = baselineFingerprintOf(sessionId, turn)
                 const lastWriteAt = metrics.lastWriteAt
                 backgroundTask(activeWorkspace, 'lane-early', async () => {
                   try {
@@ -8753,6 +8768,12 @@ export function apply(
                       signal?.aborted === true ||
                       turnCancelled(sessionId, turn)
                     if (stopped()) return
+                    const pendingBaseline = implementationBaseline.get(sessionId)
+                    if (pendingBaseline?.turn === turn && pendingBaseline.pending !== undefined) {
+                      await pendingBaseline.pending.catch(() => undefined)
+                    }
+                    if (stopped()) return
+                    const baseline = baselineFingerprintOf(sessionId, turn)
                     const active = await activeChangeNames(activeWorkspace).catch(() => undefined)
                     if (active === undefined || stopped()) return
                     const tickedChanges = [...tickedSnapshot.keys()].filter((change) =>
@@ -11479,32 +11500,34 @@ export function apply(
     persistRun: async (targetWorkspace, settledRun) => {
       const auth = storedAuth
       if (auth === undefined) return settledRun
-      // The settlement guard compares against the durable pre-settlement
-      // revision, not the new timestamp the settlement itself carries.
-      const stored = await readAuthenticatedRun(targetWorkspace, settledRun.id, auth).catch(
-        () => undefined,
-      )
-      // A reviewer settlement must not erase the current once-only refusal
-      // budget or its recorded violations.
-      const merged =
-        stored === undefined
-          ? settledRun
-          : {
-              ...settledRun,
-              ...(stored.turnBlocks === undefined ? {} : { turnBlocks: stored.turnBlocks }),
-              ...(stored.turnBlocksTurn === undefined
-                ? {}
-                : { turnBlocksTurn: stored.turnBlocksTurn }),
-              violations: stored.violations,
-            }
-      const persisted = await persistRun(
-        targetWorkspace,
-        merged,
-        auth,
-        runGeneration(settledRun.id),
-        undefined,
-        stored?.updatedAt,
-      )
+      const persisted = await withRunLock(targetWorkspace, settledRun.id, async () => {
+        // The settlement guard compares against the durable pre-settlement
+        // revision, not the new timestamp the settlement itself carries.
+        const stored = await readAuthenticatedRun(targetWorkspace, settledRun.id, auth).catch(
+          () => undefined,
+        )
+        // A reviewer settlement must not erase the current once-only refusal
+        // budget or its recorded violations.
+        const merged =
+          stored === undefined
+            ? settledRun
+            : {
+                ...settledRun,
+                ...(stored.turnBlocks === undefined ? {} : { turnBlocks: stored.turnBlocks }),
+                ...(stored.turnBlocksTurn === undefined
+                  ? {}
+                  : { turnBlocksTurn: stored.turnBlocksTurn }),
+                violations: stored.violations,
+              }
+        return await persistRunLocked(
+          targetWorkspace,
+          merged,
+          auth,
+          runGeneration(settledRun.id),
+          undefined,
+          stored?.updatedAt,
+        )
+      })
       // A cancelled or failed attempt must not hold the definition's turn key.
       forgetSettledTriggerKey(seen, settledRun)
       return persisted
@@ -12686,7 +12709,13 @@ export function apply(
             taskScope && storedRound.verdict !== 'PASS'
               ? await storedRoundIsCurrent(storedRound)
               : true
-          if ((!taskScope || storedRound.verdict === 'PASS' || current) && !ownerOverrideConsumed) {
+          const policyRecoveryRun =
+            isCyberPolicyRecord(storedRound.record) && policyRecovery.boundTo(reviewRun.id)
+          if (
+            (!taskScope || storedRound.verdict === 'PASS' || current) &&
+            !ownerOverrideConsumed &&
+            !policyRecoveryRun
+          ) {
             const settledRun = await settleStoredReviewRound({
               run: reviewRun,
               definition: reviewDefinition,

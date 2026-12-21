@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { lstat, readdir, readFile, readlink, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
-import { defaultGit } from '../git.js';
+import { defaultGit, ignoredForDigest } from '../git.js';
 /**
  * A rebuildable, incremental view of one worktree. Git proves the tracked
  * baseline; dirty, untracked and symlink entries are hashed from the bytes on
@@ -271,6 +271,9 @@ function parseStatus(raw) {
                 originalPath = undefined;
             }
         }
+        if (ignoredForDigest(path) || (originalPath !== undefined && ignoredForDigest(originalPath))) {
+            continue;
+        }
         records.push({
             code,
             path,
@@ -313,10 +316,19 @@ function parseIndex(raw) {
             if (stage !== '0')
                 continue;
         }
+        if (ignoredForDigest(path))
+            continue;
         seen.add(path);
         records.push({ path, mode, oid, stage });
     }
     return { records, complete };
+}
+function statusKey(raw) {
+    const parsed = parseStatus(raw);
+    return JSON.stringify([
+        parsed.complete,
+        parsed.records.map((record) => [record.code, record.path, record.originalPath ?? null]),
+    ]);
 }
 /**
  * Per-worktree incremental index. `refresh` always reconciles the Git view;
@@ -549,7 +561,7 @@ export class WorktreeIndex {
                         throwIfAborted(signal, error);
                     }
                     throwIfAborted(signal);
-                    if (reconciledStatus?.equals(this.lastStatus) === true) {
+                    if (reconciledStatus !== undefined && statusKey(reconciledStatus) === this.lastStatus) {
                         return this;
                     }
                 }
@@ -744,7 +756,8 @@ export class WorktreeIndex {
                         throwIfAborted(signal, error);
                     }
                     throwIfAborted(signal);
-                    if (reconciledStatus === undefined || !reconciledStatus.equals(statusRaw)) {
+                    if (reconciledStatus === undefined ||
+                        statusKey(reconciledStatus) !== statusKey(statusRaw)) {
                         if (attempt < 2)
                             continue;
                         throw new Error('the worktree index could not be reconciled with Git status');
@@ -761,7 +774,7 @@ export class WorktreeIndex {
                 this.gitIdentityKey = identityKey;
                 this.hasGitlinks = hasGitlinks;
                 this.statHints = statHints;
-                this.lastStatus = statusRaw === undefined ? undefined : Buffer.from(statusRaw);
+                this.lastStatus = statusRaw === undefined ? undefined : statusKey(statusRaw);
                 this.hasState = true;
                 this.canonicalCache = undefined;
                 return this;
