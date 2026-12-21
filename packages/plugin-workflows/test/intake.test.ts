@@ -26,6 +26,7 @@ import {
   concentratedFindingClasses,
   provisionalReviewSteps,
 } from '../src/host/review.ts'
+import { cyberPolicyError } from '../src/host/review-policy.ts'
 import {
   createRun,
   setRunStatus,
@@ -904,6 +905,59 @@ describe('change-intake engine', () => {
     expect(review?.at).toBe(1_500)
     expect(review?.reason).toBe(original)
     expect(result.run.updatedAt).toBe(1_500)
+  })
+
+  it('keeps a current task-scope CYBER_POLICY refusal blocked with recovery guidance', async () => {
+    const setup = await taskErrorSetup('permission')
+    await writeFile(
+      join(setup.workspace, setup.recordPath),
+      `${JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        phase: 'task',
+        scope: 'task',
+        taskId: setup.taskId,
+        digest: setup.digest,
+        verdict: 'ERROR',
+        failureClass: 'permission',
+        error: cyberPolicyError('Subagent failure (code: CYBER_POLICY)'),
+        findings: [],
+        reviewer: 'codex',
+        target: { provider: 'codex-subagent' },
+        runId: 'run-policy-00000001',
+        time: '2026-11-08T00:00:00.000Z',
+      })}\n`,
+      'utf8',
+    )
+    const run = settleStep(setup.run, 'review', 'failed', {
+      at: 1_500,
+      evidence: { kind: 'record', path: setup.recordPath, digest: setup.digest },
+      failureClass: 'permission',
+    })
+    let reviewStarts = 0
+    const result = await advanceIntake({
+      run,
+      definition: setup.definition,
+      values: { name: 'auth', taskId: setup.taskId },
+      evidenceContext: {
+        workspace: setup.workspace,
+        values: { name: 'auth', taskId: setup.taskId },
+      },
+      owned: new OwnedCalls(),
+      installedLegacy: new Set(),
+      now: 2_000,
+      reviewStep: async () => {
+        reviewStarts += 1
+        return undefined
+      },
+    })
+    expect(reviewStarts).toBe(0)
+    const review = result.run.steps.find((step) => step.id === 'review')
+    expect(review?.state).toBe('blocked')
+    expect(review?.failureClass).toBe('permission')
+    expect(review?.reason).toContain('CYBER_POLICY')
+    expect(review?.reason).toContain('/workflows retry-policy')
+    expect(review?.reason).not.toContain('fix the findings')
   })
 
   it('dispatches a retryable task-scope ERROR regardless of the finding classes', async () => {

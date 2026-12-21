@@ -21,6 +21,7 @@ import { readMergeState } from './merge-authorization.js'
 import { bindingAcceptsProvider, reviewerBinding, strictPortableApprovalError } from './parity.js'
 import { localRecordError } from './projection.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
+import { isCyberPolicyRecord } from './review-policy.js'
 import type { ReviewLiveEntry, ReviewSettledEntry } from './review-status.js'
 import { numberedTasks } from './tasks.js'
 
@@ -208,7 +209,7 @@ async function committedApprovalsAt(
 async function specPassDigest(
   workspace: string,
   change: string,
-): Promise<{ readonly digest?: string; readonly invalid?: string }> {
+): Promise<{ readonly digest?: string; readonly invalid?: string; readonly policyRefusal?: true }> {
   const read = await readWorkspaceFile(
     workspace,
     `.dsh/workflows/records/${SPEC_RECORD}/${change}/spec.json`,
@@ -232,8 +233,16 @@ async function specPassDigest(
   ) {
     return { invalid: 'the whole-spec record belongs to another rule, change, or scope' }
   }
-  if (parsed.verdict !== 'PASS')
+  if (parsed.verdict !== 'PASS') {
+    if (isCyberPolicyRecord(parsed as never)) {
+      return {
+        invalid:
+          'the whole-spec review was refused under CYBER_POLICY; repeating the unchanged request is suspended',
+        policyRefusal: true,
+      }
+    }
     return { invalid: `the whole-spec verdict is ${String(parsed.verdict)}` }
+  }
   return typeof parsed.digest === 'string' ? { digest: parsed.digest } : {}
 }
 
@@ -514,6 +523,12 @@ export async function evaluateIntegrationReadiness(
     .sort((left, right) => Date.parse(right.settledAt) - Date.parse(left.settledAt))
   const firstSettled = settled[0]
   if (firstSettled !== undefined) {
+    if (firstSettled.policyRefusal === true) {
+      return incomplete(
+        `the current task review was refused under CYBER_POLICY for change "${change}" (failure class ${firstSettled.failureClass ?? 'permission'})`,
+        'no approval was produced and repeating the unchanged request is suspended; inspect the requested scope and evidence, then use a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) before integration review',
+      )
+    }
     return incomplete(
       `the current task review settled ${firstSettled.verdict} for change "${change}"${firstSettled.failureClass === undefined ? '' : ` (${firstSettled.failureClass})`}`,
       firstSettled.verdict === 'FINDINGS'
@@ -527,7 +542,9 @@ export async function evaluateIntegrationReadiness(
       spec.invalid === undefined
         ? `change "${change}" has no whole-spec PASS`
         : bounded(spec.invalid),
-      reviewStart(SPEC_RECORD, change),
+      spec.policyRefusal === true
+        ? 'a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) can start a new round before integration review'
+        : reviewStart(SPEC_RECORD, change),
     )
   }
   const currentDigest = await currentSpecDigest(workspace, change)

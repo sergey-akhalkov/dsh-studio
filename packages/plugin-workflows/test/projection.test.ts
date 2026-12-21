@@ -10,6 +10,7 @@ import {
   hashSession,
   RECORDS_DIR,
   type RunView,
+  readLocalReviewRecords,
   sessionRuns,
   workspaceRuns,
 } from '../src/host/projection.ts'
@@ -330,6 +331,38 @@ describe('native review projection', () => {
     )
     const row = (await workspaceRuns(workspace)).find((run) => run.error !== undefined)
     expect(row?.error).toContain('.dsh/workflows/records/task-review/change-x/tasks/bad.json')
+  })
+
+  it('keeps a canonical policy refusal readable with its reviewed input identity', async () => {
+    const workspace = await tempWorkspace()
+    const taskId = '0123456789abcdef'
+    await writeJson(workspace, `${RECORDS_DIR}/task-review/change-x/tasks/${taskId}.json`, {
+      definition: 'task-review',
+      rule: 'task-review',
+      change: 'change-x',
+      phase: 'task',
+      scope: 'task',
+      taskId,
+      digest: 'a'.repeat(64),
+      refusalInputDigest: 'b'.repeat(64),
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      error:
+        'CYBER_POLICY: the provider refused this review under its cybersecurity policy (Subagent failure (code: CYBER_POLICY)); no approval was produced',
+      findings: [],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      runId: 'run-policy-00000001',
+      time: '2026-11-07T10:12:00.000Z',
+    })
+    const read = await readLocalReviewRecords(workspace)
+    expect(read.failures).toEqual([])
+    const entry = read.records.find((candidate) => candidate.file.includes(taskId))
+    expect(entry?.record).toMatchObject({
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      refusalInputDigest: 'b'.repeat(64),
+    })
   })
 
   it('attributes a portable review only through a matching native local record', async () => {

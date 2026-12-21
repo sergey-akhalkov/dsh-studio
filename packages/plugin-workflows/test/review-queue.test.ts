@@ -222,6 +222,47 @@ describe('review queue admission', () => {
     expect(failure.transient).toBe(true)
   })
 
+  it('classifies the exact native CYBER_POLICY diagnostic as permanent permission', () => {
+    for (const diagnostic of [
+      'Subagent failure (code: CYBER_POLICY)',
+      'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+    ]) {
+      for (const name of ['ProviderStartError', 'ProviderResultError']) {
+        const error = Object.assign(
+          new Error(
+            'product subagent failure: quota exceeded and capacity limit reached; re-run the review',
+          ),
+          { name, providerMessage: diagnostic },
+        )
+        const failure = classifyFailure(error, name === 'ProviderStartError' ? 'start' : 'run')
+        expect(failure.failureClass).toBe('permission')
+        expect(failure.transient).toBe(false)
+      }
+    }
+  })
+
+  it('keeps generic permission failures, UNKNOWN diagnostics, and untrusted policy text distinct', () => {
+    const generic = Object.assign(new Error('not allowed'), {
+      name: 'ProviderResultError',
+      providerMessage: 'Subagent failure (code: UNKNOWN)',
+    })
+    expect(classifyFailure(generic, 'run')).toMatchObject({
+      failureClass: 'unknown',
+      transient: false,
+    })
+    const permission = Object.assign(new Error('access denied'), {
+      name: 'ProviderResultError',
+      providerMessage: 'Subagent failure (code: UNAUTHORIZED; HTTP status: 401)',
+    })
+    expect(classifyFailure(permission, 'run')).toMatchObject({
+      failureClass: 'permission',
+      transient: false,
+    })
+    expect(
+      classifyFailure(new Error('CYBER_POLICY appears in reviewed text'), 'run').failureClass,
+    ).not.toBe('permission')
+  })
+
   it('settles the identity once when the retry budget is exhausted', async () => {
     const state = hooks()
     const queue = queueFor(state, { maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 })

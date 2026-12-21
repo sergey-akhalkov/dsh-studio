@@ -112,6 +112,8 @@ export interface ReviewFindingClassCount {
 /** One settled review the header panel keeps until the owner clears it. */
 export interface ReviewSettledEntry extends Omit<ReviewLiveEntry, 'state' | 'prompt'> {
     readonly state: 'settled';
+    /** A validated canonical CYBER_POLICY refusal record (never arbitrary text). */
+    readonly policyRefusal?: true;
     /** The installed definition's display name; the definition id when unknown. */
     readonly title: string;
     /** The record store the settlement was published to; a gated producer writes it. */

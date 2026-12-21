@@ -270,6 +270,12 @@ export interface ReviewRecord {
     readonly attempts?: number;
     readonly failureClass?: string;
     readonly error?: string;
+    /**
+     * The reviewed content identity of a policy-refused unscoped task or section
+     * attempt: the snapshot input selection and normalized artifacts, never the
+     * ordinary live-fallback verdict digest. Local admission evidence only.
+     */
+    readonly refusalInputDigest?: string;
     readonly time: string;
     /** The actual publication time; older records lack it and fall back to `time`. */
     readonly settledAt?: string;
@@ -470,6 +476,11 @@ export interface ReviewRunInput {
         readonly threadSequence?: number;
         /** The authoritative section coverage of a section-scope task review. */
         readonly section?: SectionReview;
+        /**
+         * The reviewed content identity captured for an unscoped task or section
+         * attempt; persisted on a CYBER_POLICY refusal for later admission checks.
+         */
+        readonly refusalInputDigest?: string;
         /** Re-check the reviewed input set after the run; a reason discards the verdict. */
         readonly liveGuard?: () => Promise<string | undefined>;
     };
@@ -614,6 +625,50 @@ export interface SettledReviewRound {
 }
 /** Whether an ERROR record carries the terminal failure class. */
 export declare function isTerminalReviewError(failureClass: unknown): boolean;
+/** Whether a persisted ERROR record is a terminal settled review outcome. */
+export declare function isTerminalReviewRecord(record: {
+    readonly verdict?: unknown;
+    readonly failureClass?: unknown;
+    readonly error?: unknown;
+}): boolean;
+/** Whether a record is a canonical confirmed CYBER_POLICY refusal. */
+export declare function isPolicyRefusalRecord(record: unknown): boolean;
+/** The reviewed unit label a refusal explanation names. */
+export declare function reviewUnitLabel(record: {
+    readonly phase?: unknown;
+    readonly section?: unknown;
+    readonly taskId?: unknown;
+}): string;
+/** The bounded operator recovery explanation for a confirmed refusal record. */
+export declare function policyRefusalGuidance(record: ReviewRecord, recordPath: string): string;
+export interface PolicyRefusalAdmission {
+    readonly record: ReviewRecord;
+    readonly recordPath: string;
+    /** False only when a verified material change to the reviewed inputs permits a new round. */
+    readonly blocked: boolean;
+    readonly comparison: 'unchanged' | 'changed' | 'unavailable';
+    readonly detail?: string;
+}
+/**
+ * The current authoritative policy refusal for one review unit, compared with
+ * the reviewed inputs now. A missing baseline, unreadable tree, or unavailable
+ * artifact digest is inconclusive and retains the restriction.
+ */
+export declare function policyRefusalFor(input: {
+    readonly workspace: string;
+    readonly definition: Definition;
+    readonly step: Step;
+    readonly change: string;
+    readonly recordId?: string;
+    readonly covered?: readonly string[];
+    readonly conflictAt?: {
+        readonly baseHead: string;
+        readonly branchHead: string;
+    };
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+    readonly timeoutMs?: number;
+}): Promise<PolicyRefusalAdmission | undefined>;
 /**
  * The explicit fresh-round command naming the settled unit, so following it
  * retries that section or task instead of the first unapproved unit a bare

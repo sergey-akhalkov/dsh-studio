@@ -2361,6 +2361,47 @@ describe('durable settled reviews', () => {
     expect(entries).toEqual([])
   })
 
+  it('marks only canonical policy refusal records with the validated refusal indication', async () => {
+    const workspace = await tempWorkspace()
+    const base = {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      verdict: 'ERROR',
+      findings: [],
+      failureClass: 'permission',
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      digest: 'f'.repeat(64),
+    }
+    await writeJson(workspace, '.dsh/workflows/records/spec-review/auth/spec.json', {
+      ...base,
+      error:
+        'CYBER_POLICY: the provider refused this review under its cybersecurity policy (Subagent failure (code: CYBER_POLICY)); no approval was produced',
+      runId: 'run-policy-00000001',
+      time: '2026-11-18T20:56:00.000Z',
+    })
+    const entries = await settledFromRecords(workspace, shipped)
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      policyRefusal: true,
+    })
+    // Free-form text mentioning the provider policy is not a validated refusal.
+    await writeJson(workspace, '.dsh/workflows/records/spec-review/auth/spec.json', {
+      ...base,
+      error: 'the provider mentioned CYBER_POLICY in an ordinary failure',
+      runId: 'run-policy-00000002',
+      time: '2026-11-18T20:57:00.000Z',
+    })
+    const ordinary = await settledFromRecords(workspace, shipped)
+    expect(ordinary).toHaveLength(1)
+    expect(ordinary[0]?.policyRefusal).toBeUndefined()
+  })
+
   it('merges the host tail with durable rows once per run id, newest settlement first', () => {
     const make = (runId: string, settledAt: string): ReviewSettledEntry => ({
       session: 'session-1',

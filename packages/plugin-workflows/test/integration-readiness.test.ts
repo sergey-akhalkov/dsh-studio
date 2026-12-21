@@ -601,6 +601,24 @@ describe('integration readiness', () => {
         'fix reproduced P0 blockers and blocking conformance gaps, and defer only non-blocking P1 observations in local review records',
       ),
     })
+    const policyRefused = await evaluateIntegrationReadiness({
+      workspace: root,
+      change: 'auth',
+      runGit: defaultGit,
+      settled: [
+        settledEntry({
+          verdict: 'ERROR',
+          failureClass: 'permission',
+          policyRefusal: true,
+          findings: 0,
+        }),
+      ],
+    })
+    expect(policyRefused).toMatchObject({
+      ready: false,
+      detail: expect.stringContaining('CYBER_POLICY'),
+      remedy: expect.stringContaining('/workflows retry-policy'),
+    })
     // The same settlement for another change does not block this one.
     expect(
       await evaluateIntegrationReadiness({

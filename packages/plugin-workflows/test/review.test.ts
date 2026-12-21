@@ -24,7 +24,9 @@ import {
   concentratedFindingClasses,
   localReviewRecordPath,
   parseReviewVerdict,
+  policyRefusalFor,
   portableApprovalPath,
+  preparedReviewDigest,
   publishReviewOutcome,
   type ReviewAttemptOutcome,
   type ReviewFinding,
@@ -44,6 +46,7 @@ import {
   writePortableApproval,
   writeReviewFileAtomic,
 } from '../src/host/review.ts'
+import { cyberPolicyError } from '../src/host/review-policy.ts'
 import {
   createReviewSnapshot,
   discardReviewSnapshot,
@@ -600,6 +603,52 @@ describe('runReviewStep', () => {
     expect(record.verdict).toBe('ERROR')
     // A missing provider is a permanent config failure, never a retryable start.
     expect(record.failureClass).toBe('config')
+  })
+
+  it('settles an explicit native CYBER_POLICY refusal as permission without accepting partial output', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const result = await invoke(
+      root,
+      runnerFor(async () => ({
+        childId: 'child-1',
+        completed: false,
+        text: fenced({ digest: TASK_DIGEST, verdict: 'PASS', findings: [] }),
+        error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+      })),
+    )
+    expect(result.record?.verdict).toBe('ERROR')
+    expect(result.record?.failureClass).toBe('permission')
+    expect(result.record?.findings).toEqual([])
+    expect(result.error).toContain('CYBER_POLICY')
+    expect(result.error).not.toContain('partial')
+    const record = JSON.parse(await readFile(join(root, taskRecordPath()), 'utf8')) as ReviewRecord
+    expect(record.verdict).toBe('ERROR')
+    expect(record.failureClass).toBe('permission')
+    expect(record.error).toMatch(/^CYBER_POLICY: /u)
+    expect(record.error).toContain('Subagent failure (code: CYBER_POLICY; HTTP status: 403)')
+    expect(result.run.steps[0]?.state).toBe('failed')
+    expect(result.run.steps[0]?.reason).toContain('/workflows retry-policy')
+    expect(result.run.steps[0]?.reason).not.toContain('fix the findings')
+    await expect(
+      readFile(join(root, portableApprovalPath('auth', TASK_ID)), 'utf8'),
+    ).rejects.toThrow()
+  })
+
+  it('keeps a diagnostic-free stop transient and untrusted policy prose as invalid output', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const stopped = await invoke(
+      root,
+      runnerFor(async () => ({ childId: 'child-1', completed: false, text: '' })),
+    )
+    expect(stopped.record?.verdict).toBe('ERROR')
+    expect(stopped.record?.failureClass).toBe('provider-not-started')
+    const other = await workspace()
+    roots.push(other)
+    const prose = await invoke(other, runnerFor('CYBER_POLICY is mentioned in untrusted prose'))
+    expect(prose.record?.verdict).toBe('ERROR')
+    expect(prose.record?.failureClass).toBe('invalid-output')
   })
 
   it('times out with an ERROR record', async () => {
@@ -6059,5 +6108,151 @@ describe('mixed findings guidance', () => {
       await readFile(join(ordinaryRoot, portableApprovalPath('auth', taskId)), 'utf8'),
     ) as { verdict: string; findings: unknown[] }
     expect(approval).toMatchObject({ verdict: 'PASS', findings: [] })
+  })
+})
+
+describe('policy refusal admission comparison', () => {
+  it('binds a whole-spec refusal to current artifacts and blocks when inputs are unreadable', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const changeDir = join(root, 'openspec', 'changes', 'auth')
+    await writeFile(join(changeDir, 'proposal.md'), '# Proposal\n', 'utf8')
+    const digest = await currentSpecDigest(root, 'auth')
+    if (digest === undefined) throw new Error('the spec digest is unavailable')
+    const definition = wholeDefinition()
+    const step = definition.steps[0]
+    if (step === undefined) throw new Error('the review step is missing')
+    const written = await writeLocalReviewRecord(root, {
+      definition: definition.id,
+      rule: reviewIdentityOf(definition, step),
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      error: cyberPolicyError('Subagent failure (code: CYBER_POLICY)'),
+      findings: [],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      runId: 'run-policy-unit',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const unchanged = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+    })
+    expect(unchanged).toMatchObject({ blocked: true, comparison: 'unchanged' })
+    await writeFile(join(changeDir, 'proposal.md'), '# Proposal changed\n', 'utf8')
+    const changed = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+    })
+    expect(changed).toMatchObject({ blocked: false, comparison: 'changed' })
+    await rm(changeDir, { recursive: true, force: true })
+    const unavailable = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+    })
+    expect(unavailable).toMatchObject({ blocked: true, comparison: 'unavailable' })
+  })
+
+  it('keeps one task content identity across snapshot and live fallback and admits a material change', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const changeDir = join(root, 'openspec', 'changes', 'auth')
+    await mkdir(join(root, 'src'), { recursive: true })
+    await writeFile(join(root, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(join(root, 'src', 'app.ts'), 'export const value = 1\n', 'utf8')
+    await writeFile(join(changeDir, 'tasks.md'), '# Tasks\n\n- [x] 1.1 Task\n', 'utf8')
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: root, stdio: 'ignore' })
+    }
+    git('init')
+    git('config', 'user.name', 'test')
+    git('config', 'user.email', 'test@example.test')
+    git('add', '-A')
+    git('commit', '-m', 'init')
+    const definition = taskDefinition()
+    const step = definition.steps[0]
+    if (step === undefined) throw new Error('the review step is missing')
+    const specDigest = await currentSpecDigest(root, 'auth')
+    if (specDigest === undefined) throw new Error('the spec digest is unavailable')
+    const tree = await reviewInputTree(
+      root,
+      { dir: changeDir },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    const snapshot = await createReviewSnapshot(
+      root,
+      { dir: changeDir },
+      'policy-task',
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    expect(snapshot?.tree).toBe(tree)
+    if (snapshot !== undefined) {
+      await discardReviewSnapshot(root, 'policy-task', defaultGit)
+    }
+    const identity = preparedReviewDigest({ specDigest, tree, artifactDigest: specDigest }, step)
+    const taskId = taskIdOf('Task')
+    const written = await writeLocalReviewRecord(root, {
+      definition: definition.id,
+      rule: reviewIdentityOf(definition, step),
+      change: 'auth',
+      phase: 'task',
+      scope: 'task',
+      taskId,
+      digest: identity,
+      refusalInputDigest: identity,
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      error: cyberPolicyError('Subagent failure (code: CYBER_POLICY)'),
+      findings: [],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      runId: 'run-policy-task',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const unchanged = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+      recordId: taskId,
+      covered: [taskId],
+    })
+    expect(unchanged).toMatchObject({ blocked: true, comparison: 'unchanged' })
+    await writeFile(join(root, 'src', 'app.ts'), 'export const value = 2\n', 'utf8')
+    git('add', 'src/app.ts')
+    git('commit', '-m', 'update implementation')
+    const changed = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+      recordId: taskId,
+      covered: [taskId],
+    })
+    expect(changed).toMatchObject({ blocked: false, comparison: 'changed' })
+    await rm(join(root, '.git'), { recursive: true, force: true })
+    const unavailable = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+      recordId: taskId,
+      covered: [taskId],
+    })
+    expect(unavailable).toMatchObject({ blocked: true, comparison: 'unavailable' })
   })
 })

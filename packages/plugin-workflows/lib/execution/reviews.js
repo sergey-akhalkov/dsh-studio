@@ -1288,7 +1288,8 @@ export async function submitCodeOnlyCorrection(input) {
             correctionReviewMatches(entry, verdict.correctedDigest) &&
             (entry.verdict === 'PASS' ||
                 entry.verdict === 'FINDINGS' ||
-                (entry.verdict === 'ERROR' && entry.failureClass === 'invalid-output')));
+                (entry.verdict === 'ERROR' &&
+                    (entry.failureClass === 'invalid-output' || entry.policyRefusal === true))));
         if (settledMatch !== undefined) {
             return adopt('published', settledMatch.runId, settledMatch.verdict, 'published');
         }

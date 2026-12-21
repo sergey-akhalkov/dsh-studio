@@ -26,6 +26,8 @@ export interface CodexWireFailureFacts {
   readonly httpStatus?: number | undefined
   /** Codex reported an authentication refusal rather than another policy refusal. */
   readonly unauthorized?: true
+  /** Codex explicitly classified the failed turn as `cyberPolicy`, not another access-policy failure. */
+  readonly cyberPolicy?: true
 }
 /**
  * One app-server connection and its single ephemeral thread/turn.
@@ -139,7 +141,7 @@ export declare class CodexAppServerWire {
   /**
    * The structured failure fact observed for this published turn.
    * Call only after a non-completed return or rejection from {@link runTurn}.
-   * @returns the fixed stage/category pair and optional HTTP status.
+   * @returns the fixed stage/category pair, optional HTTP status, and structured provider flags.
    */
   collectFailure(): CodexWireFailureFacts | undefined
   /**

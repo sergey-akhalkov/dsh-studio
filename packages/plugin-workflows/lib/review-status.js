@@ -10,6 +10,7 @@ import { conflictObligationStatus, verifyIntegrationCoverage } from './merge-aut
 import { checkedTaskLines, portableTaskReview, reviewerBinding, } from './parity.js';
 import { localRecordError } from './projection.js';
 import { concentratedFindingClasses, currentReviewUnitDigests, localReviewRecordPath, reviewPhase, sanitizeReviewText, workspacePattern, } from './review.js';
+import { isCyberPolicyRecord } from './review-policy.js';
 import { reviewInputTree, scopedCommitTree, scopedReviewTree, snapshotFallbackCategoryOf, } from './review-snapshot.js';
 import { RUN_ID, reviewDurationsView, sameWorkspace, } from './runs.js';
 import { numberedTasks, resolveTaskSection, reviewOwnedPaths, sectionRecordId, taskOf, } from './tasks.js';
@@ -147,9 +148,13 @@ export function settledReviewCovers(entry, row) {
             return false;
         }
     }
-    // A transport failure that delivered no verdict is not a settlement.
-    if (entry.verdict === 'ERROR' && entry.failureClass !== 'invalid-output')
+    // A transport failure that delivered no verdict is not a settlement; an
+    // explicit validated policy refusal is a terminal settled outcome.
+    if (entry.verdict === 'ERROR' &&
+        entry.failureClass !== 'invalid-output' &&
+        entry.policyRefusal !== true) {
         return false;
+    }
     if (row.unit !== 'tasks') {
         return (row.digest !== undefined && (entry.digest === row.digest || entry.scopeDigest === row.digest));
     }
@@ -1530,6 +1535,9 @@ export function mergeSettledReviews(memory, durable, cap = MAX_RETAINED_REVIEWS)
             ...(prior.failureClass === undefined && entry.failureClass !== undefined
                 ? { failureClass: entry.failureClass }
                 : {}),
+            ...(prior.policyRefusal === undefined && entry.policyRefusal !== undefined
+                ? { policyRefusal: entry.policyRefusal }
+                : {}),
             ...(prior.reviewMode === undefined && entry.reviewMode !== undefined
                 ? { reviewMode: entry.reviewMode }
                 : {}),
@@ -1844,6 +1852,7 @@ export async function settledFromRecords(workspace, definitions, authenticatedRu
                 ...(scopeDigest === undefined ? {} : { scopeDigest }),
                 ...(conflictAt === undefined ? {} : { conflictAt }),
                 ...(failureClass === undefined ? {} : { failureClass }),
+                ...(isCyberPolicyRecord(raw) ? { policyRefusal: true } : {}),
                 title: producer?.name ?? definition?.name ?? key,
                 state: 'settled',
                 attempt,

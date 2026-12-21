@@ -1616,6 +1616,103 @@ describe('engine host wiring', () => {
     const hint = command?.input?.hint
     expect(typeof hint).toBe('string')
     expect(hint).toContain('adopt <name>')
+    expect(hint).toContain('retry-policy <runId>')
+  })
+
+  it('never prompts ordinary status calls and asks once for a refused policy recovery', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const changeDir = join(workspace, 'openspec', 'changes', 'auth')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'proposal.md'), '# Proposal\n', 'utf8')
+    const [{ HostAuth }, runs, { currentSpecDigest }, review] = await Promise.all([
+      import('../src/host/host-auth.ts'),
+      import('../src/host/runs.ts'),
+      import('../src/host/evidence.ts'),
+      import('../src/host/review.ts'),
+    ])
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const run = runs.createRun({
+      definition: { id: 'spec-review', name: 'Whole-spec review', version: 1 },
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth' },
+      steps: ['review'],
+      now: 1_000,
+    })
+    await runs.writeRun(workspace, run, auth)
+    const digest = await currentSpecDigest(workspace, 'auth')
+    if (digest === undefined) throw new Error('the change digest is unavailable')
+    const written = await review.writeLocalReviewRecord(workspace, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      error:
+        'CYBER_POLICY: the provider refused this review under its cybersecurity policy (Subagent failure (code: CYBER_POLICY)); no approval was produced',
+      findings: [],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      runId: run.id,
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const asked: unknown[] = []
+    const host = fakeHost(workspace)
+    ;(host.ctx as { provide: (name: string, value: unknown) => void }).provide('userQuestions', {
+      ask: async (request: {
+        questions: ReadonlyArray<{ id: string }>
+      }): Promise<{ answers: Array<{ id: string; selected: string[] }> }> => {
+        asked.push(request)
+        return {
+          answers: request.questions.map((question) => ({
+            id: question.id,
+            selected: ['no'],
+          })),
+        }
+      },
+    })
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const command = host.commands.find((entry) => entry.name === 'workflows') as {
+      handler: (invocation: unknown) => Promise<{ kind?: string; text?: string }>
+    }
+    const status = await command.handler({
+      agent: host.agent,
+      commandId: 'cmd-policy-status',
+      rawInput: ' status',
+      attachments: [],
+      signal: new AbortController().signal,
+    })
+    expect(status.kind).not.toBe('error')
+    expect(asked).toHaveLength(0)
+    const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+      execute: (
+        args: Record<string, unknown>,
+        context: { agent: unknown; signal?: AbortSignal },
+      ) => Promise<{ text?: string }>
+    }
+    await tool.execute({ action: 'status', runId: run.id }, { agent: host.agent })
+    expect(asked).toHaveLength(0)
+    const refused = await command.handler({
+      agent: host.agent,
+      commandId: 'cmd-policy-recover',
+      rawInput: ` retry-policy ${run.id}`,
+      attachments: [],
+      signal: new AbortController().signal,
+    })
+    expect(refused.kind).toBe('error')
+    expect(refused.text).toContain('not confirmed')
+    expect(asked).toHaveLength(1)
+    const serialized = JSON.stringify(asked[0])
+    expect(serialized).toContain('CYBER_POLICY')
+    expect(serialized).toContain(run.id)
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
   })
 })
 

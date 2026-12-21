@@ -1,3 +1,4 @@
+import { isCyberPolicyDiagnostic } from './review-policy.js';
 /** An unexpected queue failure the engine may recover from by a direct start. */
 export class QueueInternalError extends Error {
     causeError;
@@ -63,6 +64,8 @@ export function classifyFailure(error, phase) {
         // Classify the provider cause alone: rule ids and explanatory text must not
         // turn a transient rejection into config/permission or the reverse.
         const cause = providerCause(error, message);
+        if (isCyberPolicyDiagnostic(cause))
+            return { failureClass: 'permission', transient: false };
         const matchesCause = (pattern) => pattern.test(cause);
         if (matchesCause(CHILD_LIMIT_PATTERN)) {
             return { failureClass: 'child-limit', transient: true, ...retryEvidence(retryAfterMs) };
@@ -75,6 +78,10 @@ export function classifyFailure(error, phase) {
     }
     if (name === 'ProviderResultError') {
         const cause = providerCause(error, message);
+        // The native DSH policy refusal is a trusted structured provider fact: it
+        // wins over generic permission, capacity, or product failure wording.
+        if (isCyberPolicyDiagnostic(cause))
+            return { failureClass: 'permission', transient: false };
         const matchesCause = (pattern) => pattern.test(cause);
         if (matchesCause(PERMISSION_PATTERN))
             return { failureClass: 'permission', transient: false };
@@ -629,7 +636,11 @@ export class ReviewQueue {
                 return;
             const failure = classifyFailure(error, 'start');
             entry.failureClass = failure.failureClass;
-            if (this.limits.enabled && failure.transient && entry.attempts < this.limits.maxAttempts) {
+            const policyRecoveryActive = entry.run.policyRecoveryActive === true;
+            if (this.limits.enabled &&
+                failure.transient &&
+                entry.attempts < this.limits.maxAttempts &&
+                !policyRecoveryActive) {
                 await this.scheduleRetry(entry.run, failure, error);
                 return;
             }
