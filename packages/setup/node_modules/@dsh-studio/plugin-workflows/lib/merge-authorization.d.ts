@@ -52,6 +52,8 @@ export type MergeStateUpdate = {
 };
 /** The workspace-relative merge state path for one change. */
 export declare function mergeStatePath(change: string): string;
+/** The durable witness that a merge attempt was established for this change. */
+export declare function mergeAttemptPath(change: string): string;
 /** Read the merge state; a missing record is the valid initial condition. */
 export declare function readMergeState(workspace: string, change: string): Promise<MergeStateRead>;
 /** Write one merge state atomically: a temp file beside it, then a rename. */

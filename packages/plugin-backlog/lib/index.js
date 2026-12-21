@@ -8,7 +8,7 @@ import { defaultCommandRunner } from './command.js';
 import { readBacklogConfig, trackerBoundaryError } from './config.js';
 import { buildDependencyTool } from './dependency.js';
 import { fetchGithubApi, mintInstallationToken, readPrivateKey, } from './github.js';
-import { buildImplementationTool, } from './implementation.js';
+import { buildImplementationTool, integrationPassContractError, integrationStatusContractError, } from './implementation.js';
 import { buildIssueTool } from './issue-delivery.js';
 import { buildMonitorTool } from './monitor.js';
 import { PERFORMANCE_JOB, PROJECT_EVIDENCE_SERVICE, } from './performance-contract.js';
@@ -162,18 +162,38 @@ export function reviewStatusService(service) {
     if (!isRecord(service) || typeof service.summaries !== 'function')
         return undefined;
     const summaries = service.summaries.bind(service);
+    const integrationPass = typeof service.integrationPass === 'function'
+        ? service.integrationPass.bind(service)
+        : undefined;
+    const integrationStatus = typeof service.integrationStatus === 'function'
+        ? service.integrationStatus.bind(service)
+        : undefined;
     return {
         summaries,
-        ...(typeof service.integrationPass === 'function'
-            ? {
-                integrationPass: service.integrationPass.bind(service),
-            }
-            : {}),
-        ...(typeof service.integrationStatus === 'function'
-            ? {
-                integrationStatus: service.integrationStatus.bind(service),
-            }
-            : {}),
+        ...(integrationPass === undefined
+            ? {}
+            : {
+                integrationPass: async (workspace, change) => {
+                    const result = await integrationPass(workspace, change);
+                    const problem = integrationPassContractError(result);
+                    if (problem !== undefined) {
+                        throw new Error(`the workflows integrationPass response is incompatible: ${problem}`);
+                    }
+                    return result;
+                },
+            }),
+        ...(integrationStatus === undefined
+            ? {}
+            : {
+                integrationStatus: async (workspace, change) => {
+                    const result = await integrationStatus(workspace, change);
+                    const problem = integrationStatusContractError(result);
+                    if (problem !== undefined) {
+                        throw new Error(`the workflows integrationStatus response is incompatible: ${problem}`);
+                    }
+                    return result;
+                },
+            }),
         ...(typeof service.sectionVerdicts === 'function'
             ? {
                 sectionVerdicts: service.sectionVerdicts.bind(service),

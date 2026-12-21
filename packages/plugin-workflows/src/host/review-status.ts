@@ -11,7 +11,7 @@ import {
   type Step,
 } from './definitions.js'
 import {
-  committedChangeSpecDigest,
+  cleanTransitionWorktreeCurrent,
   currentSpecDigest,
   MAX_REVIEW_RECORD_BYTES,
   readWorkspaceFile,
@@ -23,7 +23,7 @@ import {
   workspaceFilePresence,
 } from './evidence.js'
 import { isInside } from './fs-change.js'
-import { defaultGit, type GitRunner, resolveCommit } from './git.js'
+import { defaultGit, type GitRunner } from './git.js'
 import type { IntegrationReadiness } from './integration-readiness.js'
 import { SESSION_ID } from './involvement.js'
 import type { MergeConflictIdentity, MergeStateStatus } from './merge-authorization.js'
@@ -49,8 +49,6 @@ import { isCyberPolicyRecord } from './review-policy.js'
 import {
   reviewInputTree,
   type SnapshotFallbackCategory,
-  scopedCommitTree,
-  scopedReviewTree,
   snapshotFallbackCategoryOf,
 } from './review-snapshot.js'
 import {
@@ -64,7 +62,6 @@ import {
 import {
   numberedTasks,
   resolveTaskSection,
-  reviewOwnedPaths,
   sectionRecordId,
   type TaskSection,
   taskOf,
@@ -655,40 +652,6 @@ async function readSpecState(
     reviewer: nonEmpty(raw.reviewer) ?? nonEmpty(target.provider) ?? 'reviewer',
     ...(model === undefined ? {} : { model }),
   }
-}
-
-/**
- * A clean base update may preserve a PASS, but only while the current reviewed
- * worktree still matches the resulting branch head. A committed or uncommitted
- * self edit to the reviewed scope is not part of that automatic merge.
- */
-async function cleanTransitionWorktreeCurrent(
-  workspace: string,
-  change: string,
-  currentDigest: string | undefined,
-  record: Record<string, unknown>,
-  runGit: GitRunner,
-): Promise<boolean> {
-  if (currentDigest === undefined) return false
-  const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`)
-  if (plan === undefined) return false
-  const scoped = typeof record.scopeDigest === 'string'
-  const owned = scoped ? reviewOwnedPaths(plan.text, {}) : undefined
-  if (scoped && (owned === undefined || owned.length === 0)) return false
-  const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined)
-  if (head === undefined) return false
-  const committedDigest = await committedChangeSpecDigest(workspace, change, head, runGit).catch(
-    () => undefined,
-  )
-  if (committedDigest === undefined || committedDigest !== currentDigest) return false
-  const changeDir = join(workspace, 'openspec', 'changes', change)
-  const signal = AbortSignal.timeout(60_000)
-  const worktree =
-    owned === undefined
-      ? await reviewInputTree(workspace, { dir: changeDir }, runGit, signal).catch(() => undefined)
-      : await scopedReviewTree(workspace, changeDir, owned, runGit, signal)
-  const committed = await scopedCommitTree(workspace, changeDir, owned, head, runGit, signal)
-  return worktree !== undefined && committed !== undefined && worktree === committed
 }
 
 /**
@@ -2389,19 +2352,24 @@ export function createSettledReviewCache(options: SettledReviewCacheOptions): Se
   }
 }
 
-/**
- * The durable settled tail: terminal review records under
- * `.dsh/workflows/records/**`, selected by settlement time, deduplicated by run
- * id plus unit and bounded to MAX_RETAINED_REVIEWS. The read is tolerant and stays inside
- * the workspace; a malformed, linked, or above-the-publisher-bound record is
- * skipped, and a disk-derived identity that looks like a path is never returned.
- */
-export async function settledFromRecords(
+interface SettledRecordsCoreOptions {
+  readonly files?: readonly string[]
+  readonly strict?: boolean
+}
+
+async function settledRecordsCore(
   workspace: string,
   definitions: readonly Definition[],
   authenticatedRun?: AuthenticatedRunReader,
-): Promise<ReviewSettledEntry[]> {
-  const files = await recordFiles(join(workspace, '.dsh', 'workflows', 'records'))
+  options: SettledRecordsCoreOptions = {},
+): Promise<{
+  readonly entries: readonly ReviewSettledEntry[]
+  readonly errors: readonly string[]
+}> {
+  const files =
+    options.files ?? (await recordFiles(join(workspace, '.dsh', 'workflows', 'records')))
+  const errors: string[] = []
+  let produced = 0
   // The record's `time` is the attempt start, but the panel's order is the run
   // start and a record written before `settledAt` existed ranks by the run's
   // latest step event. Both come from the durable, contained run metadata.
@@ -2478,7 +2446,11 @@ export async function settledFromRecords(
         relative(workspace, file).replaceAll('\\', '/'),
         MAX_REVIEW_RECORD_BYTES,
       )
-      if (read === undefined) continue
+      if (read === undefined) {
+        if (options.strict)
+          errors.push(`the local review record "${relative(workspace, file)}" is unreadable`)
+        continue
+      }
       const raw: unknown = JSON.parse(read.text)
       if (!isRecord(raw)) continue
       const verdict = raw.verdict
@@ -2680,10 +2652,22 @@ export async function settledFromRecords(
         rememberReviewIdentity(entry, { stepId: matchingStep.id, covered: coveredIds })
       }
       entries.push(entry)
-    } catch {}
+      produced += 1
+    } catch (error) {
+      if (options.strict) {
+        errors.push(
+          `the local review record "${relative(workspace, file)}" is unreadable: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        )
+      }
+    }
+  }
+  if (options.strict && produced < files.length && errors.length === 0) {
+    errors.push('a local task or section review record is malformed')
   }
   const seen = new Set<string>()
-  return entries
+  const retained = entries
     .sort((left, right) => Date.parse(right.settledAt) - Date.parse(left.settledAt))
     .filter((entry) => {
       const key = settledEntryKey(entry)
@@ -2691,5 +2675,85 @@ export async function settledFromRecords(
       seen.add(key)
       return true
     })
-    .slice(0, MAX_RETAINED_REVIEWS)
+  return { entries: retained, errors }
+}
+
+/**
+ * The durable settled tail: terminal review records under
+ * `.dsh/workflows/records/**`, selected by settlement time, deduplicated by run
+ * id plus unit and bounded to MAX_RETAINED_REVIEWS. The read is tolerant and stays inside
+ * the workspace; a malformed, linked, or above-the-publisher-bound record is
+ * skipped, and a disk-derived identity that looks like a path is never returned.
+ */
+export async function settledFromRecords(
+  workspace: string,
+  definitions: readonly Definition[],
+  authenticatedRun?: AuthenticatedRunReader,
+): Promise<ReviewSettledEntry[]> {
+  const result = await settledRecordsCore(workspace, definitions, authenticatedRun)
+  return result.entries.slice(0, MAX_RETAINED_REVIEWS)
+}
+
+async function changeRecordFiles(directory: string, files: string[], depth: number): Promise<void> {
+  if (depth > 4 || files.length >= 5000) return
+  const entries = await readdir(directory, { withFileTypes: true }).catch(() => [])
+  for (const entry of entries) {
+    if (files.length >= 5000) return
+    const path = join(directory, entry.name)
+    if (entry.isDirectory()) {
+      await changeRecordFiles(path, files, depth + 1)
+      continue
+    }
+    if (entry.isFile() && entry.name.endsWith('.json')) files.push(path)
+  }
+}
+
+export type ChangeSettledReviews =
+  | { readonly ok: true; readonly entries: readonly ReviewSettledEntry[] }
+  | { readonly ok: false; readonly reason: string }
+
+/**
+ * The current task and section settlements of one change, read from its own
+ * record directories without the panel's history limit. An existing unreadable
+ * or malformed record is a read failure, never a missing settlement.
+ */
+export async function settledReviewsForChange(
+  workspace: string,
+  change: string,
+  definitions: readonly Definition[],
+  authenticatedRun?: AuthenticatedRunReader,
+): Promise<ChangeSettledReviews> {
+  if (!CHANGE_NAME.test(change)) {
+    return { ok: false, reason: `"${change.slice(0, 60)}" is not a valid change name` }
+  }
+  const stores = new Set<string>(['task-review'])
+  for (const definition of definitions) {
+    for (const step of definition.steps) {
+      if (step.executor !== 'review' || step.review?.scope !== 'task') continue
+      try {
+        stores.add(reviewStoreOf(definition, step))
+      } catch {
+        // A partial legacy definition carries no store key.
+      }
+    }
+  }
+  const files: string[] = []
+  for (const store of stores) {
+    await changeRecordFiles(
+      join(workspace, '.dsh', 'workflows', 'records', store, change),
+      files,
+      0,
+    )
+  }
+  const result = await settledRecordsCore(workspace, definitions, authenticatedRun, {
+    files,
+    strict: true,
+  })
+  if (result.errors.length > 0) {
+    return { ok: false, reason: result.errors[0] ?? 'a local review record is unreadable' }
+  }
+  return {
+    ok: true,
+    entries: result.entries.filter((entry) => entry.change === change && entry.unit === 'tasks'),
+  }
 }

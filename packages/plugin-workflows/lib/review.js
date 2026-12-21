@@ -8,7 +8,7 @@ import { retryReviewDefinitionId, reviewIdentityOf, reviewStoreOf, } from './def
 import { currentSpecDigest, declaresSkipSpecs, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewDigest, verifyEvidence, } from './evidence.js';
 import { isInside } from './fs-change.js';
 import { defaultGit, repositoryRoot, resolveCommit, worktreeDigest } from './git.js';
-import { reconcileConflictObligation, verifyCleanIntegrationCoverage, } from './merge-authorization.js';
+import { verifyCleanIntegrationCoverage } from './merge-authorization.js';
 import { localRecordError } from './projection.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { cyberPolicyError, cyberPolicyGuidance, isCyberPolicyDiagnostic, isCyberPolicyRecord, } from './review-policy.js';
@@ -2064,6 +2064,8 @@ export async function readSettledReviewRound(input) {
         if (input.conflictAt !== undefined) {
             const revision = record.resolutionRevision;
             if (revision === undefined ||
+                typeof revision.head !== 'string' ||
+                revision.head !== record.reviewedHead ||
                 revision.conflictAt.baseHead !== input.conflictAt.baseHead ||
                 revision.conflictAt.branchHead !== input.conflictAt.branchHead) {
                 return undefined;
@@ -3171,15 +3173,6 @@ export async function publishReviewOutcome(input, outcome, now = input.now ?? Da
     }
     const settled = await settleFromRecord(input, published, local.path, now);
     const run = consumeReviewRequest(settled.run);
-    const authoritative = settled.settled?.record ?? published;
-    if (authoritative.verdict === 'PASS' &&
-        authoritative.scope === 'whole' &&
-        authoritative.phase === 'integration') {
-        await reconcileConflictObligation({
-            workspace: input.context.workspace,
-            change: authoritative.change,
-        }).catch(() => undefined);
-    }
     // The verified publication the step settled from — candidate or replacement.
     // An unsettled attempt returns none, so completion and notifications never
     // read the original candidate.

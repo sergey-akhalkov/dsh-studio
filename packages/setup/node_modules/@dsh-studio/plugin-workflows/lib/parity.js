@@ -545,19 +545,8 @@ export function readPortableApproval(workspace, change, taskId, changeDirectory 
 export function bindingAcceptsProvider(binding, provider) {
     return binding?.providers === undefined || binding.providers.includes(String(provider));
 }
-/** The marker-pinned reviewer and archive-gate settings, or an error when the marker is invalid. */
-export function reviewerBinding(workspace) {
-    let raw;
-    try {
-        raw = JSON.parse(readFileSync(join(workspace, 'openspec', 'review-approval.json'), 'utf8'));
-    }
-    catch (error) {
-        // An absent marker means no binding; an unreadable or malformed marker is
-        // a configuration error that must not silently drop the binding.
-        return error.code === 'ENOENT'
-            ? undefined
-            : { invalid: 'openspec/review-approval.json is unreadable or not valid JSON' };
-    }
+/** Parse the marker's JSON value; an error identifies an invalid marker. */
+export function parseReviewerBinding(raw) {
     if (!isRecord(raw))
         return { invalid: 'openspec/review-approval.json is not a JSON object' };
     const markerKeys = new Set([
@@ -625,6 +614,21 @@ export function reviewerBinding(workspace) {
         archiveGate: raw.archiveGate,
         ...(raw.taskRule === undefined ? {} : { taskRule: raw.taskRule }),
     };
+}
+/** The marker-pinned reviewer and archive-gate settings, or an error when the marker is invalid. */
+export function reviewerBinding(workspace) {
+    let raw;
+    try {
+        raw = JSON.parse(readFileSync(join(workspace, 'openspec', 'review-approval.json'), 'utf8'));
+    }
+    catch (error) {
+        // An absent marker means no binding; an unreadable or malformed marker is
+        // a configuration error that must not silently drop the binding.
+        return error.code === 'ENOENT'
+            ? undefined
+            : { invalid: 'openspec/review-approval.json is unreadable or not valid JSON' };
+    }
+    return parseReviewerBinding(raw);
 }
 /** One task number list bounded so the steer's action never falls off the end. */
 const MAX_UNIT_NUMBERS = 20;

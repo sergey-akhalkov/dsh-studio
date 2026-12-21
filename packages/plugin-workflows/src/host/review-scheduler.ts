@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { writeAtomic } from './approval-store.js'
 import { type Definition, reviewStoreOf } from './definitions.js'
 import { reviewDigest } from './evidence.js'
-import type { MergeConflictIdentity } from './merge-authorization.js'
+import { type MergeConflictIdentity, reconcileConflictObligation } from './merge-authorization.js'
 import {
   beginPendingPublication,
   completePendingPublicationPath,
@@ -1537,6 +1537,17 @@ export class ReviewScheduler {
         this.scopeDigests.delete(entry.run.id)
         this.conflicts.delete(entry.run.id)
         this.lastSettled.delete(entry.run.id)
+        if (
+          !fenced &&
+          info?.quarantined !== true &&
+          state === 'completed' &&
+          entry.request.step.review?.phase === 'integration'
+        ) {
+          await reconcileConflictObligation({
+            workspace: entry.workspace,
+            change: entry.change,
+          }).catch(() => undefined)
+        }
         if (!this.disposed) {
           this.host.onSettled?.({
             workspace: entry.workspace,

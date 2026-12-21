@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { writeAtomic } from './approval-store.js';
 import { reviewStoreOf } from './definitions.js';
 import { reviewDigest } from './evidence.js';
+import { reconcileConflictObligation } from './merge-authorization.js';
 import { beginPendingPublication, completePendingPublicationPath, priorApprovalBytes, readPendingPublications, replacePendingPublications, rollbackPendingPublication, settlePendingPublication, withPendingPublicationJournalLock, } from './publication-journal.js';
 import { beginReviewAttempt, concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, containedRecordTarget, isTerminalReviewRecord, policyRefusalFor, policyRefusalGuidance, portableApprovalPath, preparedReviewDigest, publishReviewOutcome, readReviewRecordFingerprint, readSettledReviewRound, recordReviewFailure, reviewDisposition, reviewRecordPathOf, sectionReviewDigest, settleStoredReviewRound, } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
@@ -1112,6 +1113,15 @@ export class ReviewScheduler {
                 this.scopeDigests.delete(entry.run.id);
                 this.conflicts.delete(entry.run.id);
                 this.lastSettled.delete(entry.run.id);
+                if (!fenced &&
+                    info?.quarantined !== true &&
+                    state === 'completed' &&
+                    entry.request.step.review?.phase === 'integration') {
+                    await reconcileConflictObligation({
+                        workspace: entry.workspace,
+                        change: entry.change,
+                    }).catch(() => undefined);
+                }
                 if (!this.disposed) {
                     this.host.onSettled?.({
                         workspace: entry.workspace,

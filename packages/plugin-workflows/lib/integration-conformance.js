@@ -1,7 +1,8 @@
 import { join } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
-import { declaresSkipSpecs, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, verifyEvidence, } from './evidence.js';
+import { declaresSkipSpecs, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile } from './evidence.js';
 import { defaultGit } from './git.js';
+import { verifyIntegrationCoverage } from './merge-authorization.js';
 import { localRecordError } from './projection.js';
 import { conformanceLedgerError, readExpectedConformance, } from './spec-conformance.js';
 export function integrationRecordPath(change) {
@@ -111,20 +112,15 @@ export async function integrationConformanceStatus(input) {
             detail: `the integration-review PASS conformance ledger does not match the current expected IDs (${parts.join('; ')}); run a fresh integration review`,
         };
     }
-    const current = await verifyEvidence({
-        kind: 'record',
-        rule: 'integration-review',
-        change: '{name}',
-        phase: 'integration',
-        scope: 'whole',
-        verdict: 'PASS',
-        digest: 'current-worktree',
-        path,
-    }, { workspace, values: { name: change }, runGit });
+    const current = await verifyIntegrationCoverage({
+        workspace,
+        change,
+        ...(input.runGit === undefined ? {} : { runGit }),
+    });
     if (!current.ok) {
         return {
             ok: false,
-            detail: `the integration-review PASS is stale for the current plan or worktree: ${current.failure.detail}`,
+            detail: `the integration-review PASS is stale for the current plan or worktree: ${current.detail ?? 'the reviewed evidence is not current'}`,
         };
     }
     return { ok: true };

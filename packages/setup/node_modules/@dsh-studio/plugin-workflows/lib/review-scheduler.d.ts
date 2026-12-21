@@ -1,4 +1,4 @@
-import type { MergeConflictIdentity } from './merge-authorization.js';
+import { type MergeConflictIdentity } from './merge-authorization.js';
 import { type ConcentratedFindingClass, type ResolvedReviewer, type ReviewRunInput, type ReviewRunResult, type SettledReviewRound } from './review.js';
 import { type PolicyRecoveryBinding } from './review-policy.js';
 import { type FailureClass, type QueueLimits, type SettledRunState } from './review-queue.js';

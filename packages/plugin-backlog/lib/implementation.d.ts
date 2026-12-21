@@ -161,6 +161,10 @@ export interface AutomationReceiptApi {
 }
 /** The live time source every safe-point check reads; never a pinned number. */
 type Clock = () => number;
+/** The incompatible integrationPass response, or undefined when it is a boolean. */
+export declare function integrationPassContractError(value: unknown): string | undefined;
+/** The incompatible integrationStatus response shape, or undefined when it is coherent. */
+export declare function integrationStatusContractError(value: unknown): string | undefined;
 /** One pull-request review as GitHub reports it: the CLI may report a string id. */
 export interface OwnerReview {
     readonly id: number | string;

@@ -161,6 +161,12 @@ export declare function reviewDigest(input: {
 /** The scoped whole-worktree digest a scoped integration record binds. */
 export declare function scopedCurrentWorktreeDigest(workspace: string, change: string, specDigest: string | undefined, runGit: GitRunner): Promise<string | undefined>;
 /**
+ * A clean base update may preserve a PASS, but only while the current reviewed
+ * worktree still matches the resulting branch head. A committed or uncommitted
+ * self edit to the reviewed scope is not part of that automatic merge.
+ */
+export declare function cleanTransitionWorktreeCurrent(workspace: string, change: string, currentDigest: string | undefined, record: Readonly<Record<string, unknown>>, runGit: GitRunner): Promise<boolean>;
+/**
  * The committed-input check for an integration record that names its reviewed
  * revision. The reviewed commit must be contained in the current branch, and no
  * reviewed implementation path may have changed since it. A worktree that

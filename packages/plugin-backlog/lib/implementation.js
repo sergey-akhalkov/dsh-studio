@@ -43,6 +43,49 @@ const PUBLICATION_JOB = 'implementation';
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+function valueKind(value) {
+    if (value === null)
+        return 'null';
+    if (Array.isArray(value))
+        return 'array';
+    return typeof value;
+}
+/** The incompatible integrationPass response, or undefined when it is a boolean. */
+export function integrationPassContractError(value) {
+    return typeof value === 'boolean'
+        ? undefined
+        : `expected a boolean readiness acknowledgement, got ${valueKind(value)}`;
+}
+/** The incompatible integrationStatus response shape, or undefined when it is coherent. */
+export function integrationStatusContractError(value) {
+    if (!isRecord(value))
+        return `expected an object, got ${valueKind(value)}`;
+    const readiness = value['readiness'];
+    if (!isRecord(readiness))
+        return 'readiness must be an object';
+    if (typeof readiness['ready'] !== 'boolean')
+        return 'readiness.ready must be a boolean';
+    if (typeof readiness['state'] !== 'string')
+        return 'readiness.state must be a string';
+    if (typeof readiness['detail'] !== 'string')
+        return 'readiness.detail must be a string';
+    if (typeof readiness['remedy'] !== 'string')
+        return 'readiness.remedy must be a string';
+    if (value['state'] !== 'ready' && value['state'] !== 'review-required') {
+        return 'state must be "ready" or "review-required"';
+    }
+    const conflict = value['conflictAt'];
+    if (conflict !== undefined) {
+        if (!isRecord(conflict) ||
+            typeof conflict['baseHead'] !== 'string' ||
+            typeof conflict['branchHead'] !== 'string' ||
+            !COMMIT.test(conflict['baseHead']) ||
+            !COMMIT.test(conflict['branchHead'])) {
+            return 'conflictAt must name two 40-hex commit ids';
+        }
+    }
+    return undefined;
+}
 function parseJson(text, what) {
     try {
         return JSON.parse(text);
@@ -3657,7 +3700,24 @@ async function requireIntegrationPass(input) {
         git: input.git,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
-    if (!(await reviews.integrationPass(workspace, input.change))) {
+    let pass;
+    try {
+        pass = await reviews.integrationPass(workspace, input.change);
+    }
+    catch (error) {
+        return {
+            ok: false,
+            reason: `the integration review of "${input.change}" could not be verified: ${error instanceof Error ? error.message : String(error)}`,
+        };
+    }
+    const contractError = integrationPassContractError(pass);
+    if (contractError !== undefined) {
+        return {
+            ok: false,
+            reason: `the workflows integrationPass response is incompatible (${contractError}); no archive may proceed`,
+        };
+    }
+    if (pass !== true) {
         return {
             ok: false,
             reason: `the integration review of "${input.change}" has no current PASS; start it and wait for the PASS before archiving`,
@@ -3897,8 +3957,17 @@ async function confirmArchiveHead(input, checkout) {
     });
     if (!remarks.ok)
         return remarks;
+    // The H1 adoption receipt and whole-spec PASS live in the dedicated change
+    // worktree, never in the automation root that holds the monitor records.
+    const receiptWorkspace = checkout ??
+        (await resolveChangeWorkspace({
+            root: input.root,
+            change: input.change,
+            git: input.git,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        }));
     const receipt = await input.receipts.verify({
-        workspace: input.root,
+        workspace: receiptWorkspace,
         change: input.change,
         commit: input.h1,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -3908,7 +3977,7 @@ async function confirmArchiveHead(input, checkout) {
         // adoption receipt at H1 through the workflows Host; only the live owner
         // review on the presented H1 and its checks are supplied, never a digest.
         const issued = await input.receipts.issue({
-            workspace: input.root,
+            workspace: receiptWorkspace,
             change: input.change,
             presentation: {
                 headSha: input.h1,
@@ -4532,7 +4601,7 @@ export async function unarchiveChange(input) {
         };
     }
     const archivedDirectory = archived[0];
-    const diff = await input.git.run('git', ['diff', archive.h1, archive.h2, '--', 'openspec/specs'], { cwd: workspace, ...signal });
+    const diff = await input.git.run('git', ['diff', archive.h1, archive.h2, '--full-index', '--', 'openspec/specs'], { cwd: workspace, ...signal });
     if (diff.exitCode !== 0) {
         return {
             ok: false,
@@ -4551,11 +4620,22 @@ export async function unarchiveChange(input) {
         if (beforeApply !== undefined)
             return { ok: false, reason: beforeApply };
         await writeFile(patch, diff.stdout, 'utf8');
-        const applied = await input.git.run('git', ['apply', '--reverse', '--index', patch], {
+        // A three-way reverse apply keeps independent edits beside the archived
+        // hunk (for example a renamed sibling scenario) and still reverses only
+        // the H1 -> H2 spec synchronization; the verification below rechecks it.
+        const applied = await input.git.run('git', ['apply', '--reverse', '--3way', '--index', patch], {
             cwd: workspace,
         });
         await rm(patch, { force: true });
         if (applied.exitCode !== 0) {
+            if (deltas.length > 0) {
+                await input.git.run('git', [
+                    'checkout',
+                    'HEAD',
+                    '--',
+                    ...deltas.map((entry) => `openspec/specs/${entry.capability}/spec.md`),
+                ], { cwd: workspace });
+            }
             await input.git.run('git', ['mv', repositoryPath(input.change), repositoryPath(`archive/${archivedDirectory}`)], { cwd: workspace });
             return {
                 ok: false,

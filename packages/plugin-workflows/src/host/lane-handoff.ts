@@ -111,14 +111,19 @@ function serialized<T>(key: string, run: () => Promise<T>): Promise<T> {
   return next
 }
 
+export type LaneHandoffWrite =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: string }
+
 async function writeHandoff(
   workspace: string,
   change: string,
   update: (lanes: readonly LaneHandoffEntry[]) => readonly LaneHandoffEntry[],
-): Promise<void> {
-  if (!CHANGE_NAME.test(change)) return
+): Promise<LaneHandoffWrite> {
+  if (!CHANGE_NAME.test(change))
+    return { ok: false, reason: `"${change.slice(0, 60)}" is not a valid change name` }
   const key = `${workspace}\u0000${change}`
-  await serialized(key, async () => {
+  return await serialized(key, async (): Promise<LaneHandoffWrite> => {
     const read = await readLaneHandoff(workspace, change)
     const current = read.ok
       ? read.deliveries.map((entry) => ({
@@ -132,7 +137,7 @@ async function writeHandoff(
       !read.ok &&
       (await workspaceFilePresence(workspace, laneHandoffPath(change))) !== 'absent'
     ) {
-      return
+      return { ok: false, reason: read.reason }
     }
     const next = update(current)
     const file = join(workspace, ...laneHandoffPath(change).split('/'))
@@ -142,8 +147,15 @@ async function writeHandoff(
       const value: LaneHandoff = { version: 1, change, lanes: next }
       await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
       await rename(temporary, file)
-    } catch {
+      return { ok: true }
+    } catch (error) {
       await unlink(temporary).catch(() => undefined)
+      return {
+        ok: false,
+        reason: `the lane handoff could not be written: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      }
     }
   })
 }
@@ -154,14 +166,15 @@ export async function recordLaneDispatch(
   change: string,
   lane: string,
   assignment?: string,
-): Promise<void> {
-  if (!LANE_NAME.test(lane)) return
+): Promise<LaneHandoffWrite> {
+  if (!LANE_NAME.test(lane))
+    return { ok: false, reason: `"${lane.slice(0, 60)}" is not a valid lane name` }
   const owner =
     assignment !== undefined && assignment.length <= 200 && LANE_NAME.test(assignment)
       ? assignment
       : undefined
   const fresh: LaneHandoffEntry = { lane, ...(owner === undefined ? {} : { assignment: owner }) }
-  await writeHandoff(workspace, change, (lanes) =>
+  return await writeHandoff(workspace, change, (lanes) =>
     lanes.some((entry) => entry.lane === lane)
       ? lanes.map((entry) => (entry.lane === lane ? fresh : entry))
       : [...lanes, fresh],
@@ -175,9 +188,11 @@ export async function recordLaneDelivery(
   lane: string,
   head: string,
   assignment?: string,
-): Promise<void> {
-  if (!LANE_NAME.test(lane) || !COMMIT_ID.test(head)) return
-  await writeHandoff(workspace, change, (lanes) => {
+): Promise<LaneHandoffWrite> {
+  if (!LANE_NAME.test(lane) || !COMMIT_ID.test(head)) {
+    return { ok: false, reason: 'the lane delivery has an invalid lane name or head' }
+  }
+  return await writeHandoff(workspace, change, (lanes) => {
     const found = lanes.some((entry) => entry.lane === lane)
     if (!found) {
       return [...lanes, { lane, head, ...(assignment === undefined ? {} : { assignment }) }]
