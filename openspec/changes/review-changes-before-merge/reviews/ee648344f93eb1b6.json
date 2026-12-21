@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "review-changes-before-merge",
+  "scope": "task",
+  "taskId": "ee648344f93eb1b6",
+  "digest": "dfd1197579233d814cd995394265962a747dcc55f24a9ef0fb9614e49cc1520f",
+  "worktreeDigest": "2a1e86b2f4256fcdde872d9a615ae5fd610fa9cff1fcae5a6ce45eaa8dc02f12",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
+  },
+  "time": "2026-12-21T06:26:02.608Z"
+}
