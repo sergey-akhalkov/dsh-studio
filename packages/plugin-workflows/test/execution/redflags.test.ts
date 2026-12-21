@@ -282,6 +282,7 @@ describe('deterministic session review red flags', () => {
           commandAttempts: [
             {
               callId: 'call-1',
+              sessionId: 'session-command',
               command,
               at: T0 + 1 * MINUTE,
               exitCode: 1,
@@ -292,6 +293,7 @@ describe('deterministic session review red flags', () => {
             },
             {
               callId: 'call-2',
+              sessionId: 'session-command',
               command,
               at: T0 + 2 * MINUTE,
               exitCode: 1,
@@ -302,6 +304,7 @@ describe('deterministic session review red flags', () => {
             },
             {
               callId: 'call-3',
+              sessionId: 'session-command',
               command,
               at: T0 + 3 * MINUTE,
               exitCode: 2,
@@ -336,6 +339,7 @@ describe('deterministic session review red flags', () => {
 
     it('does not flag single failures, different signatures, changed inputs or a success between failures', () => {
       const base = {
+        sessionId: 'session-command',
         command: 'pnpm build',
         at: T0 + 1 * MINUTE,
         exitCode: 1,
@@ -382,6 +386,51 @@ describe('deterministic session review red flags', () => {
           ],
         }).active,
       ).toEqual([])
+    })
+
+    it('groups command failures by owning session and root tree', () => {
+      const attempt = (callId: string, sessionId: string, at: number): RedFlagCommandAttempt => ({
+        callId,
+        sessionId,
+        command: 'pnpm test team-only',
+        at,
+        exitCode: 1,
+        kind: 'test',
+        failureSignature: 'exit:1',
+        changeDigest: 'tree-a',
+      })
+      const separateSessions = collectSessionReviewRedFlags({
+        now: T0 + 5 * MINUTE,
+        rootSessionId: 'root-a',
+        commandAttempts: [
+          attempt('a-1', 'root-a', T0 + 1 * MINUTE),
+          attempt('b-1', 'root-b', T0 + 2 * MINUTE),
+        ],
+      })
+      expect(separateSessions.active).toEqual([])
+      const a = collectSessionReviewRedFlags({
+        now: T0 + 5 * MINUTE,
+        rootSessionId: 'root-a',
+        commandAttempts: [
+          attempt('a-1', 'root-a', T0 + 1 * MINUTE),
+          attempt('a-2', 'root-a', T0 + 2 * MINUTE),
+        ],
+      })
+      const b = collectSessionReviewRedFlags({
+        now: T0 + 5 * MINUTE,
+        rootSessionId: 'root-b',
+        commandAttempts: [
+          attempt('b-1', 'root-b', T0 + 1 * MINUTE),
+          attempt('b-2', 'root-b', T0 + 2 * MINUTE),
+        ],
+      })
+      const flagA = a.active.find((entry) => entry.kind === 'identical_failed_command')
+      const flagB = b.active.find((entry) => entry.kind === 'identical_failed_command')
+      expect(flagA).toMatchObject({ rootSessionId: 'root-a', sessionId: 'root-a' })
+      expect(flagB).toMatchObject({ rootSessionId: 'root-b', sessionId: 'root-b' })
+      expect(flagA?.id).not.toBe(flagB?.id)
+      expect(flagA?.evidence).toContain('session:root-a')
+      expect(flagA?.evidence).not.toContain('command-attempt:b-1')
     })
 
     it('flags stalled, exited, failed and idle agents that still have unfinished obligations', () => {
@@ -754,6 +803,7 @@ describe('deterministic session review red flags', () => {
         commandAttempts: [
           {
             callId: 'c1',
+            sessionId: 'session-recurrence',
             command: 'pnpm build',
             at: T0 + 1 * MINUTE,
             exitCode: 1,
@@ -763,6 +813,7 @@ describe('deterministic session review red flags', () => {
           },
           {
             callId: 'c2',
+            sessionId: 'session-recurrence',
             command: 'pnpm build',
             at: T0 + 2 * MINUTE,
             exitCode: 1,
@@ -772,6 +823,7 @@ describe('deterministic session review red flags', () => {
           },
           {
             callId: 'c3',
+            sessionId: 'session-recurrence',
             command: 'pnpm build',
             at: T0 + 12 * MINUTE,
             exitCode: 1,
@@ -810,6 +862,7 @@ describe('deterministic session review red flags', () => {
       const attempts: RedFlagCommandAttempt[] = [
         {
           callId: 'c1',
+          sessionId: 'session-recurrence',
           command: 'pnpm build',
           at: T0 + 1 * MINUTE,
           exitCode: 1,
@@ -819,6 +872,7 @@ describe('deterministic session review red flags', () => {
         },
         {
           callId: 'c2',
+          sessionId: 'session-recurrence',
           command: 'pnpm build',
           at: T0 + 2 * MINUTE,
           exitCode: 1,
@@ -1208,6 +1262,7 @@ describe('deterministic session review red flags', () => {
       ]
       const commandAttempts: RedFlagCommandAttempt[] = toolJobs.map(({ kind, result }) => ({
         callId: result.callId,
+        sessionId: SESSION_AC12,
         command: result.command,
         at: result.at,
         exitCode: result.exitCode,
@@ -1342,6 +1397,7 @@ describe('deterministic session review red flags', () => {
         commandAttempts: [
           {
             callId: 'secret-1',
+            sessionId: 'session-secret',
             command,
             at: T0 + 1 * MINUTE,
             exitCode: 1,
@@ -1349,6 +1405,7 @@ describe('deterministic session review red flags', () => {
           },
           {
             callId: 'secret-2',
+            sessionId: 'session-secret',
             command,
             at: T0 + 2 * MINUTE,
             exitCode: 1,

@@ -56,10 +56,12 @@ export interface SessionReviewCapture {
     readonly cause: SessionReviewRecord['cause'];
     readonly inputDigest: string;
     readonly ownerRequests: readonly {
+        readonly id: string;
         readonly sessionId: string;
         readonly sessionIdRoot: string;
         readonly text: string;
         readonly sourceEventId?: string;
+        readonly observedAt: number;
     }[];
     readonly obligations: readonly {
         readonly id: string;

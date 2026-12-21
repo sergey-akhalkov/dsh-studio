@@ -14,7 +14,7 @@ import { acceptedMainSpecRevision, changeDependencyBlockers, evaluateChangeDepen
 import { batchFailureRecipients, evaluateLiveReviewExclusion, freezeIntegrationBatch, groupCompatiblePreparedRevisions, integrateRootCandidate, verifyIntegrationBatch as runIntegrationBatchGate, validateBatchCoverage, verifyAdministrativeTransition, verifyBaseTransitionForBatch, } from './integration.js';
 import { ASSESSMENT_BOUNDS, captureAssessmentInputs, createAssessmentSchedule, recordAssessmentTrigger, resolveAssessmentRoute, } from './planning.js';
 import { projectChangePortfolio, projectExecutionStatus, unavailableExecutionProjection, } from './projection.js';
-import { collectSessionReviewRedFlags } from './redflags.js';
+import { collectSessionReviewRedFlags, } from './redflags.js';
 import { executionCoordinationPaths } from './registry.js';
 import { verifyArchivedChangeLeadCandidate } from './reviews.js';
 import { computeSchedulingCapacity, createSystemSchedulerClock, ExecutionScheduler, evaluateReviewLaneAction, replaceChangeLeadOwner, verifyCapacityWait, } from './scheduler.js';
@@ -200,6 +200,10 @@ function mergePreservingStops(previous, proposed) {
         }
         assessmentSchedules[id] = keepProposed ? proposedSchedule : previousSchedule;
     }
+    const sessionReviewSignals = {
+        ...(previousManager.sessionReviewSignals ?? {}),
+        ...(proposedManager.sessionReviewSignals ?? {}),
+    };
     const leadObligations = {
         ...(previousManager.leadObligations ?? {}),
         ...(proposedManager.leadObligations ?? {}),
@@ -267,6 +271,7 @@ function mergePreservingStops(previous, proposed) {
         ...(Object.keys(changeLeads).length === 0 ? {} : { changeLeads }),
         ...(Object.keys(changeDependencies).length === 0 ? {} : { changeDependencies }),
         ...(Object.keys(integrationBatches).length === 0 ? {} : { integrationBatches }),
+        ...(Object.keys(sessionReviewSignals).length === 0 ? {} : { sessionReviewSignals }),
         ...((proposed.sessionReviews ?? previous.sessionReviews) === undefined
             ? {}
             : { sessionReviews: proposed.sessionReviews ?? previous.sessionReviews }),
@@ -906,8 +911,12 @@ export class ContinuousExecutionManager {
         }
         return result;
     }
-    redFlagInputFor(review, base, now, signals) {
-        const sessions = Object.values(review.sessions);
+    redFlagInputFor(review, base, now, signals, rootSessionId) {
+        const allSessions = Object.values(review.sessions);
+        const sessions = rootSessionId === undefined
+            ? allSessions
+            : allSessions.filter((session) => session.rootSessionId === rootSessionId);
+        const treeSessionIds = new Set(sessions.map((session) => session.sessionId));
         const agents = sessions.map((session) => ({
             sessionId: session.sessionId,
             ...(session.parentSessionId === undefined
@@ -934,7 +943,11 @@ export class ContinuousExecutionManager {
                 : { lastActivityKind: session.lastActivityKind }),
         }));
         const obligations = sessions.flatMap((session) => session.obligations.filter((obligation) => obligation.status === 'open'));
-        const ownerDecisions = Object.values(review.ownerDecisions).map((decision) => ({
+        const ownerDecisions = Object.values(review.ownerDecisions)
+            .filter((decision) => rootSessionId === undefined ||
+            decision.sessionId === rootSessionId ||
+            treeSessionIds.has(decision.sessionId))
+            .map((decision) => ({
             id: decision.id,
             sessionId: decision.sessionId,
             question: decision.question,
@@ -969,6 +982,9 @@ export class ContinuousExecutionManager {
                 ? []
                 : [{ at: session.lastProgressAt, evidence: 'verified progress observed' }],
         }));
+        const scopedExecutions = rootSessionId === undefined
+            ? Object.values(base.executions)
+            : Object.values(base.executions).filter((summary) => summary.rootSessionId === rootSessionId);
         const waits = [
             ...sessions
                 .filter((session) => session.status === 'paused' && session.pauseReason === 'owner_decision')
@@ -981,7 +997,7 @@ export class ContinuousExecutionManager {
                 owner: session.rootSessionId,
                 subject: session.sessionId,
             })),
-            ...Object.values(base.executions).flatMap((summary) => summary.lanes.flatMap((lane) => lane.capacityWait === undefined
+            ...scopedExecutions.flatMap((summary) => summary.lanes.flatMap((lane) => lane.capacityWait === undefined
                 ? []
                 : [
                     {
@@ -995,7 +1011,7 @@ export class ContinuousExecutionManager {
                     },
                 ])),
         ];
-        const executions = Object.values(base.executions).filter((summary) => summary.state !== 'stopped' &&
+        const executions = scopedExecutions.filter((summary) => summary.state !== 'stopped' &&
             summary.state !== 'stopping' &&
             summary.state !== 'completed' &&
             summary.state !== 'failed');
@@ -1028,9 +1044,60 @@ export class ContinuousExecutionManager {
             ...(capacityObservation === undefined ? {} : { capacity: capacityObservation }),
         };
     }
+    mergeSessionReviewSignals(signals, sessionIds) {
+        if (signals === undefined)
+            return undefined;
+        const entries = [...sessionIds]
+            .sort()
+            .map((id) => signals[id])
+            .filter((entry) => entry !== undefined);
+        if (entries.length === 0)
+            return undefined;
+        let merged = {};
+        const reviewRounds = [];
+        const seenRounds = new Set();
+        const commandAttempts = [];
+        const seenAttempts = new Set();
+        for (const entry of entries) {
+            merged = { ...merged, ...entry };
+            for (const round of entry.reviewRounds ?? []) {
+                if (seenRounds.has(round.id))
+                    continue;
+                seenRounds.add(round.id);
+                reviewRounds.push(round);
+            }
+            for (const attempt of entry.commandAttempts ?? []) {
+                const key = `${attempt.sessionId}\u0000${attempt.callId}`;
+                if (seenAttempts.has(key))
+                    continue;
+                seenAttempts.add(key);
+                commandAttempts.push(attempt);
+            }
+        }
+        return {
+            ...merged,
+            ...(reviewRounds.length === 0 ? {} : { reviewRounds }),
+            ...(commandAttempts.length === 0 ? {} : { commandAttempts }),
+        };
+    }
     refreshSessionReviewFlags(review, base, now, signals) {
-        const collection = collectSessionReviewRedFlags(this.redFlagInputFor(review, base, now, signals));
-        return replaceRedFlags(review, collection.active);
+        const roots = [
+            ...new Set(Object.values(review.sessions).map((session) => session.rootSessionId)),
+        ].sort();
+        const active = [];
+        for (const rootSessionId of roots) {
+            const sessionIds = new Set(Object.values(review.sessions)
+                .filter((session) => session.rootSessionId === rootSessionId)
+                .map((session) => session.sessionId));
+            const previousFlags = Object.values(review.redFlags).filter((flag) => flag.rootSessionId === rootSessionId);
+            const collection = collectSessionReviewRedFlags({
+                ...this.redFlagInputFor(review, base, now, this.mergeSessionReviewSignals(signals, sessionIds), rootSessionId),
+                rootSessionId,
+                previousFlags,
+            });
+            active.push(...collection.active);
+        }
+        return replaceRedFlags(review, active);
     }
     async stateFile(workspace) {
         const cached = this.stateFiles.get(workspace);
@@ -1549,7 +1616,7 @@ export class ContinuousExecutionManager {
      * Observe an ordinary root prompt or subagent independently of authorization,
      * goal presence, OpenSpec scope, or execution_begin.
      */
-    async recordSessionReviewSignals(workspace, signals) {
+    async recordSessionReviewSignals(workspace, sessionId, signals) {
         if (this.disposed || !this.sessionReviewEnabled)
             return;
         const now = this.now();
@@ -1557,9 +1624,13 @@ export class ContinuousExecutionManager {
         try {
             await this.mutateLocked(workspace, async (base) => {
                 const managerState = base;
+                const existing = managerState.sessionReviewSignals ?? {};
                 const merged = {
-                    ...(managerState.sessionReviewSignals ?? {}),
-                    ...signals,
+                    ...existing,
+                    [sessionId]: {
+                        ...(existing[sessionId] ?? {}),
+                        ...signals,
+                    },
                 };
                 const review = this.refreshSessionReviewFlags(sessionReviewState(base), base, now, merged);
                 return {
@@ -2017,7 +2088,19 @@ export class ContinuousExecutionManager {
                         : { reviewId: existing.reviewId, triggerSessionIds: existing.triggerSessionIds }),
                 });
                 if (!captureResult.ok) {
-                    if (existing === undefined && dueRoots.includes(rootSessionId)) {
+                    if (existing !== undefined) {
+                        next = appendSessionReviewRecord(next, {
+                            ...existing,
+                            status: 'overdue',
+                            overdueSince: existing.overdueSince ?? now,
+                            overdueCause: captureResult.reason,
+                            error: captureResult.reason,
+                            capabilityGap: captureResult.reason,
+                        });
+                        changed = true;
+                        continue;
+                    }
+                    if (dueRoots.includes(rootSessionId)) {
                         const blockedRecord = {
                             reviewId: `session-review:${rootSessionId}:blocked:${String(now)}`,
                             rootSessionId,

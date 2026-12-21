@@ -32,6 +32,8 @@ export interface RedFlagReviewRound {
 /** One tool/job command observation, mapped from ShellResultObservation. */
 export interface RedFlagCommandAttempt {
     readonly callId: string;
+    /** Observed session that ran the command; attempts never combine across sessions. */
+    readonly sessionId: string;
     readonly command: string;
     readonly at: number;
     readonly exitCode: number;
@@ -141,6 +143,8 @@ export interface RedFlagOwnerDecisionObservation {
 }
 export interface SessionReviewRedFlagInput {
     readonly now: number;
+    /** Root tree owning the observed facts; emitted flags carry this ownership. */
+    readonly rootSessionId?: string;
     readonly thresholds?: Partial<SessionReviewRedFlagThresholds>;
     readonly previousFlags?: readonly SessionReviewRedFlag[] | Readonly<Record<string, SessionReviewRedFlag>>;
     /** Workflows review records: repeated rounds, unchanged digests, FINDINGS loops. */

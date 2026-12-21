@@ -242,6 +242,7 @@ export declare class ContinuousExecutionManager implements ExecutionService {
     private stripReviewProcessSessions;
     private mutateSessionReview;
     private redFlagInputFor;
+    private mergeSessionReviewSignals;
     private refreshSessionReviewFlags;
     private stateFile;
     private repositoryKey;
@@ -265,7 +266,7 @@ export declare class ContinuousExecutionManager implements ExecutionService {
      * Observe an ordinary root prompt or subagent independently of authorization,
      * goal presence, OpenSpec scope, or execution_begin.
      */
-    recordSessionReviewSignals(workspace: string, signals: SessionReviewSignals): Promise<void>;
+    recordSessionReviewSignals(workspace: string, sessionId: string, signals: SessionReviewSignals): Promise<void>;
     observeSessionPrompt(input: SessionReviewObservationInput): Promise<{
         readonly ok: boolean;
         readonly sessionId?: string;

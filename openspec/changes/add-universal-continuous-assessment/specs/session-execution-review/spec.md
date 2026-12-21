@@ -132,6 +132,17 @@ Every semantic review SHALL examine the complete owner request and current plan,
 - **WHEN** a subagent crosses its 30-minute threshold while another obligation of the root session remains unfinished outside its assignment
 - **THEN** the review covers both obligations and rejects a result that examines only the subagent's slice
 
+### Requirement: Owner requirement retention
+The Host SHALL retain every distinct authenticated owner request and clarification as a separate requirement record with the full content needed to verify each open requirement, or expose a visible coverage gap when a bounded store cannot preserve it completely. A later clarification MUST NOT erase an earlier unfinished requirement.
+
+#### Scenario: Clarification preserves the original requirement
+- **WHEN** an original 732-character owner request ending in `REPORT_B` is followed by an authenticated clarification before the review is due
+- **THEN** the review input retains both requirements including `REPORT_B`, coverage must address both, and omitting either requirement is rejected
+
+#### Scenario: Incomplete requirement exposes a visible gap
+- **WHEN** a bounded requirement store cannot retain the full content needed to verify an open owner requirement
+- **THEN** the review is not validated against truncated content and remains visibly overdue with the coverage gap recorded
+
 ### Requirement: Deterministic process red flags
 The Host SHALL compute deterministic process-health checks without invoking a model, covering repeated reviews on unchanged inputs after `FINDINGS`, repeated rounds without intervening work changes, identical failed commands or builds, stalled or idle agents, unused compatible capacity, long waits, blocked gates without a next action, cyclic workflow transitions without result change, and recurrence after a claimed fix. Each red flag SHALL include evidence and severity.
 
@@ -146,6 +157,17 @@ The Host SHALL compute deterministic process-health checks without invoking a mo
 #### Scenario: Idle capacity is flagged
 - **WHEN** a ready independent lane has no active writer while compatible capacity is free
 - **THEN** the Host records a red flag naming the lane and available capacity
+
+### Requirement: Red-flag ownership isolation
+Each observed signal SHALL retain its observing session ownership, and every deterministic red flag SHALL carry the verified root session tree that owns its evidence. A review request, capture, and record SHALL include only red flags verified for that tree, excluding flags and evidence owned by another root session in the same repository.
+
+#### Scenario: Command flags stay inside their root tree
+- **WHEN** independent root B repeats a failing command and independent root A in the same repository has no matching failures
+- **THEN** root A's review input contains no root B flag, command, or attempt evidence, while root B's review and any subagent in its tree receive it
+
+#### Scenario: Unrelated root red flags are excluded
+- **WHEN** two independent root sessions share one repository and root B repeats a failing command twice while root A has no such failure
+- **THEN** the resulting flag belongs to root B's tree and root A's review request, stored record, and projection omit root B's flag and command evidence
 
 ### Requirement: Progress and obligation red flags
 The Host SHALL deterministically flag active time or token usage increasing without verified progress, and stale obligations or unresolved owner decisions that block completion. Each flag SHALL record evidence and first-seen time and MUST NOT itself invoke a model.

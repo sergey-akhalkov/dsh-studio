@@ -503,6 +503,115 @@ describe('session execution review records and observation', () => {
     expect(state.sessions['root-ru']?.status).toBe('active')
     expect(state.sessions['root-en']?.status).toBe('active')
   })
+
+  it('retains original and clarification requirements for complete review coverage', () => {
+    const interval = 30 * 60_000
+    let state = emptySessionReviewState()
+    const prefix = 'Work through the release checklist. '
+    const original = `${prefix}${'x'.repeat(732 - prefix.length - 'REPORT_B'.length)}REPORT_B`
+    const clarification = 'Clarification: keep REPORT_B open until it is verified.'
+    state = observeSessionReview(
+      state,
+      {
+        workspaceId: '/workspace',
+        sessionId: 'root-requirements',
+        ownerRequest: original,
+        requestEventId: 'user:1',
+      },
+      1_000,
+      interval,
+    ).state
+    state = observeSessionReview(
+      state,
+      {
+        workspaceId: '/workspace',
+        sessionId: 'root-requirements',
+        ownerRequest: clarification,
+        requestEventId: 'clarification:2',
+      },
+      1_000 + 10 * 60_000,
+      interval,
+    ).state
+    const session = state.sessions['root-requirements']
+    expect(session?.ownerRequests?.map((request) => request.text)).toEqual([
+      original,
+      clarification,
+    ])
+    expect(session?.ownerRequests?.every((request) => request.complete)).toBe(true)
+    expect(session?.ownerRequestGap).toBeUndefined()
+    expect(session?.obligations.filter((entry) => entry.status === 'open')).toHaveLength(2)
+    state = advanceSessionReviewClocks(state, 1_000 + interval, interval)
+    const captured = captureSessionReview(state, 'root-requirements', 1_000 + interval)
+    expect(captured.ok).toBe(true)
+    if (!captured.ok) return
+    expect(captured.capture.ownerRequests.map((request) => request.text)).toEqual([
+      original,
+      clarification,
+    ])
+    expect(captured.capture.prompt).toContain('REPORT_B')
+    expect(captured.capture.prompt).toContain(clarification)
+    const base = {
+      reviewId: captured.capture.reviewId,
+      inputDigest: captured.capture.inputDigest,
+      summary: 'Reviewed both owner requirements.',
+      coveredSessionIds: ['root-requirements'],
+      findings: [],
+      actions: [],
+      bottlenecks: [],
+    }
+    const truncated = validateSessionReviewResult(
+      captured.capture,
+      {
+        ...base,
+        obligations: captured.capture.obligations.slice(1).map((obligation) => ({
+          id: obligation.id,
+          status: 'covered',
+          evidence: ['verified later requirement only'],
+        })),
+      },
+      2_000,
+    )
+    expect(truncated.ok).toBe(false)
+    if (!truncated.ok) expect(truncated.reason).toContain('omits captured obligation')
+    const complete = validateSessionReviewResult(
+      captured.capture,
+      {
+        ...base,
+        obligations: captured.capture.obligations.map((obligation) => ({
+          id: obligation.id,
+          status: 'covered',
+          evidence: ['verified original and clarification'],
+        })),
+      },
+      2_000,
+    )
+    expect(complete.ok).toBe(true)
+  })
+
+  it('exposes a visible coverage gap when owner requirement storage is incomplete', () => {
+    const interval = 30 * 60_000
+    let state = emptySessionReviewState()
+    state = observeSessionReview(
+      state,
+      {
+        workspaceId: '/workspace',
+        sessionId: 'root-oversized',
+        ownerRequest: `${'x'.repeat(16_500)}TAIL_REQUIREMENT`,
+        requestEventId: 'user:1',
+      },
+      1_000,
+      interval,
+    ).state
+    const session = state.sessions['root-oversized']
+    expect(session?.ownerRequests?.[0]?.complete).toBe(false)
+    expect(session?.ownerRequestGap).toContain('stored incomplete')
+    state = advanceSessionReviewClocks(state, 1_000 + interval, interval)
+    const captured = captureSessionReview(state, 'root-oversized', 1_000 + interval)
+    expect(captured.ok).toBe(false)
+    if (captured.ok) return
+    expect(captured.reason).toContain('incomplete')
+    expect(captured.reason).toContain('coverage gap')
+  })
 })
 describe('automatic owner intake and complete scope reconciliation', () => {
   it('registers the complete requested outcome from an authenticated owner message', async () => {

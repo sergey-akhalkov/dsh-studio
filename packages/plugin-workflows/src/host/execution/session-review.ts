@@ -22,6 +22,8 @@ import { ASSESSMENT_BOUNDS } from './planning.js'
 
 const LIMITS = {
   ownerRequest: 2_000,
+  ownerRequestText: 16_000,
+  ownerRequests: 20,
   description: 400,
   evidence: 300,
   summary: 600,
@@ -45,10 +47,18 @@ function stableHash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
+function sanitizeSessionReviewTextDetailed(
+  value: string,
+  max: number,
+): { readonly text: string; readonly truncated: boolean } {
+  const redacted = redactPrivatePaths(redactText(value), 'marker').replace(/\s+/gu, ' ').trim()
+  if (redacted.length <= max) return { text: redacted, truncated: false }
+  return { text: `${redacted.slice(0, Math.max(0, max - 1))}…`, truncated: true }
+}
+
 /** Redact secrets and private absolute paths before review text is stored or sent. */
 export function sanitizeSessionReviewText(value: string, max: number): string {
-  const redacted = redactPrivatePaths(redactText(value), 'marker')
-  return bounded(redacted, max)
+  return sanitizeSessionReviewTextDetailed(value, max).text
 }
 
 function sanitizeList(values: readonly unknown[] | undefined, max: number): readonly string[] {
@@ -288,6 +298,32 @@ export function observeSessionReview(
   const ownerRequestDigest =
     ownerRequest === undefined ? existing?.ownerRequestDigest : stableHash(ownerRequest)
   const ownerRequestSourceEventId = input.requestEventId ?? existing?.ownerRequestSourceEventId
+  const storedRequests = [...(existing?.ownerRequests ?? [])]
+  let ownerRequestGap = existing?.ownerRequestGap
+  if (input.ownerRequest !== undefined) {
+    const detailed = sanitizeSessionReviewTextDetailed(input.ownerRequest, LIMITS.ownerRequestText)
+    if (detailed.text !== '') {
+      const digest = stableHash(detailed.text)
+      const id = `request:${stableHash({ sessionId: input.sessionId, digest }).slice(0, 16)}`
+      if (!storedRequests.some((request) => request.id === id)) {
+        if (storedRequests.length >= LIMITS.ownerRequests) {
+          ownerRequestGap = `owner requirement storage bound ${String(LIMITS.ownerRequests)} reached; an authenticated owner request for session ${input.sessionId} was not stored`
+        } else {
+          storedRequests.push({
+            id,
+            text: detailed.text,
+            digest,
+            observedAt: now,
+            ...(input.requestEventId === undefined ? {} : { sourceEventId: input.requestEventId }),
+            complete: !detailed.truncated,
+          })
+          if (detailed.truncated) {
+            ownerRequestGap = `owner request ${id} for session ${input.sessionId} exceeded ${String(LIMITS.ownerRequestText)} characters and was stored incomplete`
+          }
+        }
+      }
+    }
+  }
   const workspaceId = bounded(input.workspaceId, LIMITS.text)
   const repositoryId = bounded(input.repositoryId ?? input.workspaceId, LIMITS.text)
   const next: SessionReviewObservedSession = {
@@ -312,6 +348,8 @@ export function observeSessionReview(
     ...(ownerRequest === undefined ? {} : { ownerRequest }),
     ...(ownerRequestDigest === undefined ? {} : { ownerRequestDigest }),
     ...(ownerRequestSourceEventId === undefined ? {} : { ownerRequestSourceEventId }),
+    ...(storedRequests.length === 0 ? {} : { ownerRequests: storedRequests }),
+    ...(ownerRequestGap === undefined ? {} : { ownerRequestGap }),
     childDelegation: delegation,
     delegationSource,
     obligations: existing?.obligations ?? [],
@@ -362,12 +400,13 @@ export function observeSessionReview(
       review = addObligation(review, input.sessionId, obligation, now, 'owner_request').state
     }
   } else if (input.ownerRequest !== undefined) {
-    const description = sanitizeSessionReviewText(input.ownerRequest, LIMITS.description)
+    const stored = sanitizeSessionReviewText(input.ownerRequest, LIMITS.ownerRequestText)
+    const description = sanitizeSessionReviewText(stored, LIMITS.description)
     if (description !== '') {
       review = addObligation(
         review,
         input.sessionId,
-        { id: `owner:${input.sessionId}:${stableHash(description).slice(0, 12)}`, description },
+        { id: `owner:${input.sessionId}:${stableHash(stored).slice(0, 12)}`, description },
         now,
         'owner_request',
       ).state
@@ -604,10 +643,12 @@ export interface SessionReviewCapture {
   readonly cause: SessionReviewRecord['cause']
   readonly inputDigest: string
   readonly ownerRequests: readonly {
+    readonly id: string
     readonly sessionId: string
     readonly sessionIdRoot: string
     readonly text: string
     readonly sourceEventId?: string
+    readonly observedAt: number
   }[]
   readonly obligations: readonly {
     readonly id: string
@@ -717,8 +758,57 @@ export function captureSessionReview(
     }
   }
   const workspaceId = tree[0]?.workspaceId ?? ''
+  const treeSessionIds = new Set(tree.map((session) => session.sessionId))
+  const incomplete = tree.find(
+    (session) =>
+      session.ownerRequestGap !== undefined ||
+      (session.ownerRequests ?? []).some((request) => !request.complete),
+  )
+  if (incomplete !== undefined) {
+    const gap =
+      incomplete.ownerRequestGap ??
+      `owner request for session ${incomplete.sessionId} was stored incomplete`
+    return {
+      ok: false,
+      reason: `${gap}; review remains overdue with a visible coverage gap`,
+      rootSessionId,
+      inputDigest: stableHash({ rootSessionId, triggerSessionIds, gap }),
+      triggerSessionIds,
+    }
+  }
+  const ownerRequests = tree.flatMap((session) => {
+    const requests =
+      session.ownerRequests ??
+      (session.ownerRequest === undefined
+        ? []
+        : [
+            {
+              id: `request:${stableHash({ sessionId: session.sessionId, digest: session.ownerRequestDigest ?? stableHash(session.ownerRequest) }).slice(0, 16)}`,
+              text: session.ownerRequest,
+              digest: session.ownerRequestDigest ?? stableHash(session.ownerRequest),
+              observedAt: session.firstSeenAt,
+              ...(session.ownerRequestSourceEventId === undefined
+                ? {}
+                : { sourceEventId: session.ownerRequestSourceEventId }),
+              complete: true,
+            },
+          ])
+    return requests.map((request) => ({
+      id: request.id,
+      sessionId: session.sessionId,
+      sessionIdRoot: session.rootSessionId,
+      text: request.text,
+      observedAt: request.observedAt,
+      ...(request.sourceEventId === undefined ? {} : { sourceEventId: request.sourceEventId }),
+    }))
+  })
   const redFlags = Object.values(state.redFlags)
-    .filter((flag) => flag.active)
+    .filter(
+      (flag) =>
+        flag.active &&
+        flag.rootSessionId === rootSessionId &&
+        (flag.sessionId === undefined || treeSessionIds.has(flag.sessionId)),
+    )
     .slice(-LIMITS.redFlags)
   const history = (state.history[rootSessionId] ?? []).slice(-5)
   const priorRecords = history
@@ -759,16 +849,7 @@ export function captureSessionReview(
     capturedAt: now,
     triggerSessionIds,
     treeSessionIds: tree.map((session) => session.sessionId),
-    ownerRequests: tree
-      .filter((session) => session.ownerRequest !== undefined)
-      .map((session) => ({
-        sessionId: session.sessionId,
-        sessionIdRoot: session.rootSessionId,
-        text: session.ownerRequest ?? '',
-        ...(session.ownerRequestSourceEventId === undefined
-          ? {}
-          : { sourceEventId: session.ownerRequestSourceEventId }),
-      })),
+    ownerRequests,
     obligations,
     sessions: tree.map((session) => ({
       sessionId: session.sessionId,
@@ -1489,13 +1570,7 @@ export function replaceRedFlags(
     sessions[id] = {
       ...session,
       redFlagIds: Object.values(boundedFlags)
-        .filter(
-          (flag) =>
-            flag.active &&
-            (flag.subject === session.sessionId ||
-              flag.subject === session.rootSessionId ||
-              session.redFlagIds.includes(flag.id)),
-        )
+        .filter((flag) => flag.active && flag.rootSessionId === session.rootSessionId)
         .map((flag) => flag.id)
         .slice(-LIMITS.redFlags),
     }
