@@ -6,10 +6,10 @@ import { automaticMergeOutcome, automaticMergeTree, commitChanges, commitIdentit
 import { archivedChangeReadiness, evaluateIntegrationReadiness, } from './integration-readiness.js';
 import { bindingAcceptsProvider, reviewerBinding } from './parity.js';
 import { localRecordError } from './projection.js';
-import { normalizeBlock, parseDelta, parseSpec } from './spec-conformance.js';
 import { pendingRollbackBlocks } from './publication-journal.js';
 import { concentratedClassSuffix, isTerminalReviewError } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
+import { normalizeBlock, parseDelta, parseSpec } from './spec-conformance.js';
 /**
  * The durable merge state and the managed change-merge decision. The state is a
  * workspace-local companion record beside the integration review record: it

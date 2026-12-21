@@ -24,7 +24,6 @@ import {
   concentratedFindingClasses,
   consumeReviewRequest,
   containedRecordTarget,
-  isTerminalReviewError,
   isTerminalReviewRecord,
   policyRefusalFor,
   policyRefusalGuidance,
