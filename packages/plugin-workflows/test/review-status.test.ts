@@ -1020,6 +1020,49 @@ describe('review summaries', () => {
     expect(summary?.tasks).toMatchObject({ checked: 2, passed: 2, missing: [] })
   })
 
+  it('withholds a portable approval while rollback is pending or the journal is unreadable', async () => {
+    const workspace = await tempWorkspace()
+    await currentChange(workspace, '- [x] 1.1 Only task\n')
+    await writeApproval(workspace, 'Only task')
+    expect((await reviewSummary(workspace, CHANGE))?.tasks).toMatchObject({
+      checked: 1,
+      passed: 1,
+      missing: [],
+    })
+    const journal = join(workspace, '.dsh/workflows/pending-publications.json')
+    await mkdir(join(journal, '..'), { recursive: true })
+    await writeFile(
+      journal,
+      JSON.stringify({
+        v: 1,
+        publications: [
+          {
+            change: CHANGE,
+            runId: 'run-1',
+            paths: [{ path: `openspec/changes/${CHANGE}/reviews/${taskId('Only task')}.json` }],
+          },
+        ],
+      }),
+      'utf8',
+    )
+    expect((await reviewSummary(workspace, CHANGE))?.tasks).toMatchObject({
+      checked: 1,
+      passed: 0,
+      missing: ['1.1'],
+    })
+    await writeFile(journal, '{broken', 'utf8')
+    expect((await reviewSummary(workspace, CHANGE))?.tasks).toMatchObject({
+      checked: 1,
+      passed: 0,
+      missing: ['1.1'],
+    })
+    await rm(journal)
+    expect((await reviewSummary(workspace, CHANGE))?.tasks).toMatchObject({
+      checked: 1,
+      passed: 1,
+      missing: [],
+    })
+  })
   it('marks a PASS outdated after the artifacts changed', async () => {
     const workspace = await tempWorkspace()
     const digest = await currentChange(workspace)

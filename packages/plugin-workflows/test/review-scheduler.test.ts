@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +8,10 @@ import { currentSpecDigest } from '../src/host/evidence.ts'
 import { OwnedCalls, type SubagentRunner } from '../src/host/executors.ts'
 import { defaultGit } from '../src/host/git.ts'
 import { advanceIntake } from '../src/host/intake.ts'
+import {
+  beginPendingPublication,
+  readPendingPublications,
+} from '../src/host/publication-journal.ts'
 import {
   localReviewRecordPath,
   portableApprovalPath,
@@ -4579,5 +4583,146 @@ describe('codex policy refusal scheduling', () => {
     expect(record.verdict).toBe('PASS')
     expect(record.runId).toBe(request.run.id)
     scheduler.dispose()
+  })
+})
+
+describe('exceptional publication restart recovery guards', () => {
+  const recoveryHost = () => ({
+    persistRun: async (_workspace: string, run: WorkflowRun) => run,
+    discardSnapshot: async () => undefined,
+  })
+
+  function priorFindings(digest: string): string {
+    return `${JSON.stringify(
+      {
+        definition: 'task-review',
+        rule: 'task-review',
+        change: 'auth',
+        phase: 'task',
+        scope: 'task',
+        taskId: TASK_ID,
+        digest,
+        verdict: 'FINDINGS',
+        findings: [{ severity: 'P0', title: 'Open', evidence: 'x', fix: 'y' }],
+        target: { provider: 'codex-subagent' },
+        time: '2026-12-18T00:00:00.000Z',
+      },
+      null,
+      2,
+    )}\n`
+  }
+
+  function passedApproval(digest: string, time: string): string {
+    return `${JSON.stringify(
+      {
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId: TASK_ID,
+        digest,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time,
+      },
+      null,
+      2,
+    )}\n`
+  }
+
+  it('rolls back an unfinished approval moved into the archive on restart', async () => {
+    const { root } = await reviewWorkspace()
+    const specDigest = 'a'.repeat(64)
+    const taskDigest = reviewDigest({ scope: 'task', specDigest })
+    const relativeApproval = portableApprovalPath('auth', TASK_ID)
+    const recordRelative = `.dsh/workflows/records/task-review/auth/tasks/${TASK_ID}.json`
+    const recordFile = taskRecordPath(root)
+    await mkdir(join(root, 'openspec/changes/auth/reviews'), { recursive: true })
+    await mkdir(join(root, '.dsh/workflows/records/task-review/auth/tasks'), { recursive: true })
+    const time = '2026-12-19T00:00:00.000Z'
+    await writeFile(recordFile, priorFindings(taskDigest), 'utf8')
+    await beginPendingPublication(root, {
+      change: 'auth',
+      runId: 'run-new',
+      recordPath: recordRelative,
+      approvalTime: time,
+      paths: [{ path: relativeApproval }],
+    })
+    await writeFile(join(root, relativeApproval), passedApproval(taskDigest, time), 'utf8')
+    const archiveDir = join(root, 'openspec/changes/archive/2026-12-19-auth')
+    await mkdir(join(root, 'openspec/changes/archive'), { recursive: true })
+    await rename(join(root, 'openspec/changes/auth'), archiveDir)
+    expect(readPendingPublications(root).kind).toBe('ok')
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), recoveryHost())
+    expect(await scheduler.settlePendingRollbacks(root)).toBe(true)
+    scheduler.dispose()
+    expect(readPendingPublications(root)).toEqual({ kind: 'none' })
+    await expect(readFile(join(archiveDir, 'reviews', `${TASK_ID}.json`), 'utf8')).rejects.toThrow()
+    const prior = JSON.parse(await readFile(recordFile, 'utf8')) as ReviewRecord
+    expect(prior.verdict).toBe('FINDINGS')
+  })
+
+  it('keeps a committed approval when the written verdict is temporarily unreadable', async () => {
+    const { root } = await reviewWorkspace()
+    const specDigest = 'a'.repeat(64)
+    const taskDigest = reviewDigest({ scope: 'task', specDigest })
+    const relativeApproval = portableApprovalPath('auth', TASK_ID)
+    const recordRelative = `.dsh/workflows/records/task-review/auth/tasks/${TASK_ID}.json`
+    const recordFile = taskRecordPath(root)
+    await mkdir(join(root, 'openspec/changes/auth/reviews'), { recursive: true })
+    await mkdir(join(root, '.dsh/workflows/records/task-review/auth/tasks'), { recursive: true })
+    const time = '2026-12-19T00:00:00.000Z'
+    await writeFile(recordFile, priorFindings(taskDigest), 'utf8')
+    await beginPendingPublication(root, {
+      change: 'auth',
+      runId: 'run-new',
+      recordPath: recordRelative,
+      approvalTime: time,
+      paths: [{ path: relativeApproval }],
+    })
+    await writeFile(join(root, relativeApproval), passedApproval(taskDigest, time), 'utf8')
+    await writeFile(
+      recordFile,
+      `${JSON.stringify(
+        {
+          definition: 'task-review',
+          rule: 'task-review',
+          change: 'auth',
+          phase: 'task',
+          scope: 'task',
+          taskId: TASK_ID,
+          digest: taskDigest,
+          verdict: 'PASS',
+          findings: [],
+          target: { provider: 'codex-subagent' },
+          runId: 'run-new',
+          time,
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+    fsFaults.lockedApproval = { suffix: recordRelative, until: Date.now() + 60_000 }
+    const first = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), recoveryHost())
+    try {
+      expect(await first.settlePendingRollbacks(root)).toBe(false)
+      expect(readPendingPublications(root).kind).toBe('ok')
+      expect(existsSync(join(root, relativeApproval))).toBe(true)
+    } finally {
+      first.dispose()
+      fsFaults.lockedApproval = undefined
+    }
+    const second = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), recoveryHost())
+    try {
+      expect(await second.settlePendingRollbacks(root)).toBe(true)
+    } finally {
+      second.dispose()
+    }
+    expect(readPendingPublications(root)).toEqual({ kind: 'none' })
+    expect(existsSync(join(root, relativeApproval))).toBe(true)
+    const committed = JSON.parse(await readFile(recordFile, 'utf8')) as ReviewRecord
+    expect(committed.runId).toBe('run-new')
+    expect(committed.verdict).toBe('PASS')
   })
 })

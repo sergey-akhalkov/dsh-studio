@@ -3367,7 +3367,7 @@ export function apply(
     // change before moving its directory; an unreadable or unfinished rollback
     // keeps the click refused instead of archiving unfinished evidence.
     const rollbackSettled = await reviewScheduler
-      .settlePendingRollbacks(workspace)
+      .settlePendingRollbacks(workspace, change)
       .catch(() => false)
     if (!rollbackSettled) {
       return {

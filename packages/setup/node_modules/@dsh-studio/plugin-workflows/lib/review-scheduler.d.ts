@@ -163,7 +163,7 @@ export declare class ReviewScheduler {
      * Returns false while any held rollback remains (for example an unreadable
      * destination): the caller must keep the archive refused and fail closed.
      */
-    settlePendingRollbacks(workspace: string): Promise<boolean>;
+    settlePendingRollbacks(workspace: string, change?: string): Promise<boolean>;
     private beginPublication;
     /** Rollbacks held until the approval lock can confirm the destination. */
     private readonly pendingRestores;

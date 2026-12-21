@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 /**
@@ -278,9 +278,131 @@ export async function completePendingPublicationPath(workspace, path, identity) 
  * when a destination is unreadable or ownership cannot be proven (fail closed).
  */
 export async function rollbackPendingPublication(workspace, publication) {
+    const settleTarget = async (entry, target, current) => {
+        if (current !== undefined) {
+            let currentTime;
+            try {
+                const parsed = JSON.parse(current);
+                currentTime = typeof parsed.time === 'string' ? parsed.time : undefined;
+            }
+            catch {
+                // Unreadable/corrupt destination is never ours to overwrite.
+                return false;
+            }
+            if (publication.approvalTime === undefined) {
+                // Without the attempt's ownership stamp, never touch existing evidence.
+                return false;
+            }
+            if (currentTime !== publication.approvalTime) {
+                // A newer successor approval owns the destination: preserve it.
+                return true;
+            }
+        }
+        try {
+            if (entry.prior !== undefined) {
+                const temporary = `${target}.rollback.${process.pid}`;
+                await writeFile(temporary, entry.prior, 'utf8');
+                await rename(temporary, target);
+            }
+            else if (current !== undefined) {
+                await unlink(target);
+            }
+            return true;
+        }
+        catch {
+            return false;
+        }
+    };
     let complete = true;
     for (const entry of publication.paths) {
-        const target = join(workspace, entry.path);
+        const normalized = entry.path.replaceAll('\\', '/');
+        const change = portableApprovalChangeOf(normalized);
+        const taskFile = normalized.slice(normalized.lastIndexOf('/') + 1);
+        if (change === undefined) {
+            complete = false;
+            continue;
+        }
+        const target = join(workspace, normalized);
+        if (!normalized.startsWith('openspec/changes/archive/')) {
+            let active;
+            try {
+                active = readFileSync(target, 'utf8');
+            }
+            catch (error) {
+                if (error.code !== 'ENOENT') {
+                    complete = false;
+                    continue;
+                }
+            }
+            if (active !== undefined) {
+                if (!(await settleTarget(entry, target, active)))
+                    complete = false;
+                continue;
+            }
+            // The active approval is absent: only an existing active change directory
+            // confirms that absence. A moved directory must be checked in the archive.
+            const activeChangeDir = join(workspace, 'openspec', 'changes', change);
+            let activeDirExists;
+            try {
+                activeDirExists =
+                    statSync(activeChangeDir, { throwIfNoEntry: false })?.isDirectory() === true;
+            }
+            catch {
+                activeDirExists = undefined;
+            }
+            if (activeDirExists === undefined) {
+                complete = false;
+                continue;
+            }
+            if (activeDirExists) {
+                if (!(await settleTarget(entry, target, undefined)))
+                    complete = false;
+                continue;
+            }
+            const archiveRoot = join(workspace, 'openspec', 'changes', 'archive');
+            let directories;
+            try {
+                directories = readdirSync(archiveRoot, { withFileTypes: true })
+                    .filter((candidate) => candidate.isDirectory())
+                    .map((candidate) => candidate.name)
+                    .filter((name) => name.replace(/^\d{4}-\d{2}-\d{2}-/u, '') === change)
+                    .sort();
+            }
+            catch (error) {
+                directories = error.code === 'ENOENT' ? [] : undefined;
+            }
+            if (directories === undefined || directories.length === 0) {
+                complete = false;
+                continue;
+            }
+            const archivedTargets = directories.map((directory) => join(archiveRoot, directory, 'reviews', taskFile));
+            let found = false;
+            for (const archivedTarget of archivedTargets) {
+                let archived;
+                try {
+                    archived = readFileSync(archivedTarget, 'utf8');
+                }
+                catch (error) {
+                    if (error.code === 'ENOENT')
+                        continue;
+                    complete = false;
+                    continue;
+                }
+                found = true;
+                if (!(await settleTarget(entry, archivedTarget, archived)))
+                    complete = false;
+            }
+            if (!found && entry.prior !== undefined) {
+                if (archivedTargets.length !== 1) {
+                    complete = false;
+                    continue;
+                }
+                const only = archivedTargets[0];
+                if (!(await settleTarget(entry, only, undefined)))
+                    complete = false;
+            }
+            continue;
+        }
         let current;
         try {
             current = readFileSync(target, 'utf8');
@@ -293,40 +415,8 @@ export async function rollbackPendingPublication(workspace, publication) {
                 continue;
             }
         }
-        if (current !== undefined) {
-            let currentTime;
-            try {
-                const parsed = JSON.parse(current);
-                currentTime = typeof parsed.time === 'string' ? parsed.time : undefined;
-            }
-            catch {
-                // Unreadable/corrupt destination is never ours to overwrite.
-                complete = false;
-                continue;
-            }
-            if (publication.approvalTime === undefined) {
-                // Without the attempt's ownership stamp, never touch existing evidence.
-                complete = false;
-                continue;
-            }
-            if (currentTime !== publication.approvalTime) {
-                // A newer successor approval owns the destination: preserve it.
-                continue;
-            }
-        }
-        try {
-            if (entry.prior !== undefined) {
-                const temporary = `${target}.rollback.${process.pid}`;
-                await writeFile(temporary, entry.prior, 'utf8');
-                await rename(temporary, target);
-            }
-            else if (current !== undefined) {
-                await unlink(target);
-            }
-        }
-        catch {
+        if (!(await settleTarget(entry, target, current)))
             complete = false;
-        }
     }
     return complete;
 }

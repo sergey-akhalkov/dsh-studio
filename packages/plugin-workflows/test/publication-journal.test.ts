@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -133,5 +133,55 @@ describe('pending publication journal', () => {
     if (read.kind === 'ok') {
       expect(read.publications.map((entry) => entry.change).sort()).toEqual(['auth', 'other'])
     }
+  })
+  it('rolls back an approval moved into the archive and fails closed when the active directory vanishes', async () => {
+    const root = await workspace()
+    const activeDir = join(root, 'openspec/changes/auth')
+    await mkdir(join(activeDir, 'reviews'), { recursive: true })
+    await writeFile(join(root, activePath), '{"time":"t1"}\n', 'utf8')
+    const archivedDir = join(root, 'openspec/changes/archive/2026-12-19-auth')
+    await mkdir(join(root, 'openspec/changes/archive'), { recursive: true })
+    await rename(activeDir, archivedDir)
+    expect(
+      await rollbackPendingPublication(root, {
+        change: 'auth',
+        runId: 'run-1',
+        approvalTime: 't1',
+        paths: [{ path: activePath }],
+      }),
+    ).toBe(true)
+    await expect(
+      readFile(join(archivedDir, 'reviews/0123456789abcdef.json'), 'utf8'),
+    ).rejects.toThrow()
+
+    // A replaced approval is restored at its moved archive location.
+    const restoredDir = join(root, 'openspec/changes/archive/2026-12-20-auth')
+    await mkdir(join(restoredDir, 'reviews'), { recursive: true })
+    await writeFile(
+      join(restoredDir, 'reviews/0123456789abcdef.json'),
+      '{"time":"t2","attempt":true}\n',
+      'utf8',
+    )
+    expect(
+      await rollbackPendingPublication(root, {
+        change: 'auth',
+        runId: 'run-2',
+        approvalTime: 't2',
+        paths: [{ path: activePath, prior: '{"prior":true}\n' }],
+      }),
+    ).toBe(true)
+    expect(await readFile(join(restoredDir, 'reviews/0123456789abcdef.json'), 'utf8')).toBe(
+      '{"prior":true}\n',
+    )
+
+    // A vanished active directory with no matching archive confirms nothing.
+    const vanished = await workspace()
+    expect(
+      await rollbackPendingPublication(vanished, {
+        change: 'auth',
+        runId: 'run-3',
+        paths: [{ path: activePath }],
+      }),
+    ).toBe(false)
   })
 })

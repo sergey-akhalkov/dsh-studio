@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
@@ -344,19 +344,11 @@ export async function rollbackPendingPublication(
   workspace: string,
   publication: PendingPublication,
 ): Promise<boolean> {
-  let complete = true
-  for (const entry of publication.paths) {
-    const target = join(workspace, entry.path)
-    let current: string | undefined
-    try {
-      current = readFileSync(target, 'utf8')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') current = undefined
-      else {
-        complete = false
-        continue
-      }
-    }
+  const settleTarget = async (
+    entry: PendingPublicationPath,
+    target: string,
+    current: string | undefined,
+  ): Promise<boolean> => {
     if (current !== undefined) {
       let currentTime: string | undefined
       try {
@@ -364,17 +356,15 @@ export async function rollbackPendingPublication(
         currentTime = typeof parsed.time === 'string' ? parsed.time : undefined
       } catch {
         // Unreadable/corrupt destination is never ours to overwrite.
-        complete = false
-        continue
+        return false
       }
       if (publication.approvalTime === undefined) {
         // Without the attempt's ownership stamp, never touch existing evidence.
-        complete = false
-        continue
+        return false
       }
       if (currentTime !== publication.approvalTime) {
         // A newer successor approval owns the destination: preserve it.
-        continue
+        return true
       }
     }
     try {
@@ -385,9 +375,105 @@ export async function rollbackPendingPublication(
       } else if (current !== undefined) {
         await unlink(target)
       }
+      return true
     } catch {
-      complete = false
+      return false
     }
+  }
+  let complete = true
+  for (const entry of publication.paths) {
+    const normalized = entry.path.replaceAll('\\', '/')
+    const change = portableApprovalChangeOf(normalized)
+    const taskFile = normalized.slice(normalized.lastIndexOf('/') + 1)
+    if (change === undefined) {
+      complete = false
+      continue
+    }
+    const target = join(workspace, normalized)
+    if (!normalized.startsWith('openspec/changes/archive/')) {
+      let active: string | undefined
+      try {
+        active = readFileSync(target, 'utf8')
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          complete = false
+          continue
+        }
+      }
+      if (active !== undefined) {
+        if (!(await settleTarget(entry, target, active))) complete = false
+        continue
+      }
+      // The active approval is absent: only an existing active change directory
+      // confirms that absence. A moved directory must be checked in the archive.
+      const activeChangeDir = join(workspace, 'openspec', 'changes', change)
+      let activeDirExists: boolean | undefined
+      try {
+        activeDirExists =
+          statSync(activeChangeDir, { throwIfNoEntry: false })?.isDirectory() === true
+      } catch {
+        activeDirExists = undefined
+      }
+      if (activeDirExists === undefined) {
+        complete = false
+        continue
+      }
+      if (activeDirExists) {
+        if (!(await settleTarget(entry, target, undefined))) complete = false
+        continue
+      }
+      const archiveRoot = join(workspace, 'openspec', 'changes', 'archive')
+      let directories: string[] | undefined
+      try {
+        directories = readdirSync(archiveRoot, { withFileTypes: true })
+          .filter((candidate) => candidate.isDirectory())
+          .map((candidate) => candidate.name)
+          .filter((name) => name.replace(/^\d{4}-\d{2}-\d{2}-/u, '') === change)
+          .sort()
+      } catch (error) {
+        directories = (error as NodeJS.ErrnoException).code === 'ENOENT' ? [] : undefined
+      }
+      if (directories === undefined || directories.length === 0) {
+        complete = false
+        continue
+      }
+      const archivedTargets = directories.map((directory) =>
+        join(archiveRoot, directory, 'reviews', taskFile),
+      )
+      let found = false
+      for (const archivedTarget of archivedTargets) {
+        let archived: string | undefined
+        try {
+          archived = readFileSync(archivedTarget, 'utf8')
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+          complete = false
+          continue
+        }
+        found = true
+        if (!(await settleTarget(entry, archivedTarget, archived))) complete = false
+      }
+      if (!found && entry.prior !== undefined) {
+        if (archivedTargets.length !== 1) {
+          complete = false
+          continue
+        }
+        const only = archivedTargets[0] as string
+        if (!(await settleTarget(entry, only, undefined))) complete = false
+      }
+      continue
+    }
+    let current: string | undefined
+    try {
+      current = readFileSync(target, 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') current = undefined
+      else {
+        complete = false
+        continue
+      }
+    }
+    if (!(await settleTarget(entry, target, current))) complete = false
   }
   return complete
 }

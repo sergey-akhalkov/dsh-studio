@@ -183,7 +183,7 @@ export class ReviewScheduler {
      * Returns false while any held rollback remains (for example an unreadable
      * destination): the caller must keep the archive refused and fail closed.
      */
-    async settlePendingRollbacks(workspace) {
+    async settlePendingRollbacks(workspace, change) {
         await this.loadPendingRestores(workspace);
         await this.recoverPendingPublications(workspace);
         for (const [key, pending] of [...this.pendingRestores]) {
@@ -191,7 +191,14 @@ export class ReviewScheduler {
                 continue;
             await this.retryPendingRestore(key).catch(() => undefined);
         }
-        return !this.hasPendingRollback(workspace);
+        if (this.hasPendingRollback(workspace))
+            return false;
+        const pending = readPendingPublications(workspace);
+        if (pending.kind === 'malformed')
+            return false;
+        if (pending.kind === 'none')
+            return true;
+        return !pending.publications.some((entry) => change === undefined || entry.change === change);
     }
     beginPublication(workspace) {
         this.publicationTransactions.set(workspace, (this.publicationTransactions.get(workspace) ?? 0) + 1);
@@ -682,16 +689,33 @@ export class ReviewScheduler {
                 return;
             const remaining = [];
             for (const publication of read.publications) {
+                let committed = false;
+                let indeterminate = false;
                 if (publication.recordPath !== undefined) {
                     try {
                         const raw = await readFile(join(workspace, publication.recordPath), 'utf8');
-                        const record = JSON.parse(raw);
-                        if (record.runId === publication.runId && record.verdict === 'PASS')
-                            continue;
+                        try {
+                            const record = JSON.parse(raw);
+                            if (record.runId === publication.runId && record.verdict === 'PASS')
+                                committed = true;
+                        }
+                        catch {
+                            // The commit record exists but is unreadable: fail closed.
+                            indeterminate = true;
+                        }
                     }
-                    catch {
-                        // Not committed yet (or unreadable): rollback ownership rules decide.
+                    catch (error) {
+                        // Only a confirmed absent record means the verdict did not commit;
+                        // an unreadable written verdict must stay blocking until it is readable.
+                        if (error.code !== 'ENOENT')
+                            indeterminate = true;
                     }
+                }
+                if (committed)
+                    continue;
+                if (indeterminate) {
+                    remaining.push(publication);
+                    continue;
                 }
                 const done = await rollbackPendingPublication(workspace, publication).catch(() => false);
                 if (!done)

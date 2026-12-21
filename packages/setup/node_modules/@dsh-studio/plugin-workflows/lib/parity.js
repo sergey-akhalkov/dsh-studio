@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveOwnership, sourceOf, } from './definitions.js';
 import { adHocLaneFingerprint, LANE_ID, PLAN_LANE_ID, planHeadingFingerprint, startTagsOf, tagNamesLane, } from './lanes.js';
-import { pendingRollbackBlocks } from './publication-journal.js';
+import { pendingRollbackBlocks, readPendingPublications, stagedApprovalPending, } from './publication-journal.js';
 import { sectionSelectable, sectionSelector, taskLanes, taskSections, } from './tasks.js';
 /**
  * The release-bound retirement parity: the tracked report, its template
@@ -531,6 +531,11 @@ export function strictPortableApprovalError(record) {
     return undefined;
 }
 export function readPortableApproval(workspace, change, taskId, changeDirectory = join(workspace, 'openspec', 'changes', change)) {
+    const pending = readPendingPublications(workspace);
+    if (pending.kind === 'malformed' ||
+        stagedApprovalPending(pending, `openspec/changes/${change}/reviews/${taskId}.json`)) {
+        return undefined;
+    }
     try {
         const raw = JSON.parse(readFileSync(join(changeDirectory, 'reviews', `${taskId}.json`), 'utf8'));
         if (!isRecord(raw))
@@ -709,9 +714,20 @@ export function reviewUnitText(change, unit, options = {}) {
  * definition, so the row can never disagree with the gate.
  */
 export function portableTaskReview(workspace, change, task, rule, reviewer, changeDirectory) {
-    const record = readPortableApproval(workspace, change, task.id, changeDirectory);
+    const approvalPath = `openspec/changes/${change}/reviews/${task.id}.json`;
+    const pending = readPendingPublications(workspace);
+    const pendingProblem = pending.kind === 'malformed'
+        ? 'pending exceptional-publication rollback data is unreadable'
+        : stagedApprovalPending(pending, approvalPath)
+            ? 'pending exceptional-publication rollback'
+            : undefined;
+    const record = pendingProblem === undefined
+        ? readPortableApproval(workspace, change, task.id, changeDirectory)
+        : undefined;
     const mismatch = [];
-    if (record === undefined)
+    if (pendingProblem !== undefined)
+        mismatch.push(pendingProblem);
+    else if (record === undefined)
         mismatch.push('no portable PASS record');
     else {
         if (record.rule !== rule)

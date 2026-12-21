@@ -232,6 +232,41 @@ describe('the goal-complete guard', () => {
     await writePortablePass(root, taskIdOf('Owned task'))
     expect(await goalCompletionRefusal(input)).toBeUndefined()
   })
+  it('refuses completion while a portable approval is pending rollback or the journal is unreadable', async () => {
+    const root = await workspace('# Tasks\n\n- [x] 1.1 Owned task\n')
+    const taskId = taskIdOf('Owned task')
+    await writePortablePass(root, taskId)
+    const input = {
+      workspace: root,
+      definitions: [taskReview],
+      exec: complete,
+      involved: involvedIn('change-a'),
+    }
+    expect(await goalCompletionRefusal(input)).toBeUndefined()
+    const journal = join(root, '.dsh/workflows/pending-publications.json')
+    await mkdir(join(journal, '..'), { recursive: true })
+    await writeFile(
+      journal,
+      JSON.stringify({
+        v: 1,
+        publications: [
+          {
+            change: 'change-a',
+            runId: 'run-1',
+            paths: [{ path: `openspec/changes/change-a/reviews/${taskId}.json` }],
+          },
+        ],
+      }),
+      'utf8',
+    )
+    expect(await goalCompletionRefusal(input)).toContain('pending exceptional-publication rollback')
+    await writeFile(journal, '{broken', 'utf8')
+    expect(await goalCompletionRefusal(input)).toContain(
+      'pending exceptional-publication rollback data is unreadable',
+    )
+    await rm(journal)
+    expect(await goalCompletionRefusal(input)).toBeUndefined()
+  })
 
   it('allows completion when the session is involved in no change', async () => {
     const root = await workspace('# Tasks\n\n- [x] 1.1 Other session task\n')

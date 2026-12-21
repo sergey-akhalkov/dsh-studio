@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
+import { ReviewScheduler } from '../../packages/plugin-workflows/src/host/review-scheduler.ts'
 import { taskIdOf } from '../../packages/plugin-workflows/src/shared/approval.ts'
 import { auditActive, auditAll, auditPush, auditStaged, readMarker } from '../reviews-check.ts'
 
@@ -620,6 +621,107 @@ describe('pending exceptional publication audit guards', () => {
       'openspec/changes/archive/2026-10-10-change-a/reviews',
     )
     expect(result.lines.join('\n')).toContain('exceptional publication rollback is pending')
+  })
+  it('recovers a manually archived unfinished approval so retrying the same index is refused', async () => {
+    const root = await initRepo()
+    await writeMarker(root)
+    const activeDir = join(root, 'openspec/changes/auth')
+    await mkdir(activeDir, { recursive: true })
+    const taskId = taskIdOf('Fresh one')
+    await writeFile(join(activeDir, 'tasks.md'), '# Tasks\n\n- [x] 1.1 Fresh one\n', 'utf8')
+    await commit(root, 'plan the change')
+    const time = '2026-12-19T00:00:00.000Z'
+    await mkdir(join(activeDir, 'reviews'), { recursive: true })
+    await writeFile(
+      join(activeDir, 'reviews', `${taskId}.json`),
+      JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId,
+        digest: DIGEST_A,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time,
+      }),
+      'utf8',
+    )
+    const priorRecord = join(
+      root,
+      '.dsh/workflows/records/task-review/auth/tasks',
+      `${taskId}.json`,
+    )
+    await mkdir(join(priorRecord, '..'), { recursive: true })
+    await writeFile(
+      priorRecord,
+      JSON.stringify({
+        definition: 'task-review',
+        rule: 'task-review',
+        change: 'auth',
+        phase: 'task',
+        scope: 'task',
+        taskId,
+        digest: DIGEST_A,
+        verdict: 'FINDINGS',
+        findings: [{ severity: 'P0', title: 'Open', evidence: 'x', fix: 'y' }],
+        target: { provider: 'codex-subagent' },
+        time: '2026-12-18T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    const journal = join(root, '.dsh/workflows/pending-publications.json')
+    await mkdir(join(journal, '..'), { recursive: true })
+    await writeFile(
+      journal,
+      JSON.stringify({
+        v: 1,
+        publications: [
+          {
+            change: 'auth',
+            runId: 'run-new',
+            recordPath: `.dsh/workflows/records/task-review/auth/tasks/${taskId}.json`,
+            approvalTime: time,
+            paths: [{ path: `openspec/changes/auth/reviews/${taskId}.json` }],
+          },
+        ],
+      }),
+      'utf8',
+    )
+    const archiveDir = join(root, 'openspec/changes/archive/2026-12-19-auth')
+    await mkdir(join(root, 'openspec/changes/archive'), { recursive: true })
+    await rename(activeDir, archiveDir)
+    git(root, ['add', '-A'])
+    const before = git(root, ['diff', '--cached', '--name-status'])
+    expect(before).toContain('2026-12-19-auth')
+    const first = await auditStaged(root)
+    expect(first.ok).toBe(false)
+    expect(first.lines.join('\n')).toContain('exceptional publication rollback is pending')
+    const scheduler = new ReviewScheduler(
+      {
+        enabled: true,
+        concurrency: 1,
+        maxQueued: 2,
+        maxAttempts: 1,
+        baseDelayMs: 0,
+        maxDelayMs: 0,
+        waitTimeoutMs: 10_000,
+      },
+      { persistRun: async (_workspace, run) => run, discardSnapshot: async () => undefined },
+    )
+    try {
+      expect(await scheduler.settlePendingRollbacks(root)).toBe(true)
+    } finally {
+      scheduler.dispose()
+    }
+    expect(existsSync(journal)).toBe(false)
+    expect(existsSync(join(archiveDir, 'reviews', `${taskId}.json`))).toBe(false)
+    expect(git(root, ['diff', '--cached', '--name-status'])).toBe(before)
+    const retry = await auditStaged(root)
+    expect(retry.ok).toBe(false)
+    expect(retry.lines.join('\n')).toContain(
+      'does not match the currently accepted on-disk approval',
+    )
   })
 })
 
