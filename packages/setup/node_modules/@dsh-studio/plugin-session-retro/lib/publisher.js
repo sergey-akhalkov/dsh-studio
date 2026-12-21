@@ -1804,6 +1804,9 @@ function applyQuietWindows(command, state) {
     for (const issue of state.inventory) {
         if (issue.state !== 'open' || !issue.labels.includes('retro'))
             continue;
+        // Backlog issues merge with openspec-apply-done and wait for release closeout.
+        if (issue.labels.includes('openspec-apply-done'))
+            continue;
         if (state.touched.has(issue.number))
             continue;
         const current = state.progress.quiet[String(issue.number)] ?? { windows: [] };

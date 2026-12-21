@@ -173,7 +173,9 @@ hold the checkout lock. A session resuming after another session used the checko
 continuing.
 
 The retrospective retains its existing exception. It reads completed sessions and owner records from the main
-checkout and maintains its private publisher progress in the main checkout's `.dsh/session-retro`.
+checkout and maintains its private publisher progress in the main checkout's `.dsh/session-retro`. Review
+records and signed receipts bind the automation checkout as their `workflows` workspace; the main checkout is
+a separate workspace for the retrospective's private progress and is never the automation receipt workspace.
 
 Using the owner's checkout would expose concurrent work to branch switches and index changes. Giving each
 issue an unrelated clone would fragment workspace-local review evidence and receipts. The shared automation
@@ -509,6 +511,10 @@ labels and publication limit remain in effect.
 The job reads completed sessions and owner records from the main checkout and keeps its cutoff, processed
 positions, and pending window in the existing main-checkout `.dsh/session-retro` state. The owner disables
 the previous weekly task before activating the configured cadence.
+
+Issues awaiting backlog release closeout are outside automatic quiet close. An open `retro` issue carrying
+`openspec-apply-done` is not counted as quiet or closed by the retrospective; its closure remains part of
+release closeout, while ordinary retro issues still close after four verified quiet windows.
 
 An enabled retrospective job preflights the row, skill, evidence tool, and publisher tool. Missing
 prerequisites stop the job with the corresponding remedy.
