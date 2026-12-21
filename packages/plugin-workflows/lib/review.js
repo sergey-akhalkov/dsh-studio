@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CHANGE_NAME } from './command-parse.js';
 import { retryReviewDefinitionId, reviewIdentityOf, reviewStoreOf, } from './definitions.js';
-import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewDigest, verifyEvidence, } from './evidence.js';
+import { currentSpecDigest, declaresSkipSpecs, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewDigest, verifyEvidence, } from './evidence.js';
 import { isInside } from './fs-change.js';
 import { defaultGit, repositoryRoot, resolveCommit, worktreeDigest } from './git.js';
 import { reconcileConflictObligation, verifyCleanIntegrationCoverage, } from './merge-authorization.js';
@@ -14,6 +14,7 @@ import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { classifyFailure } from './review-queue.js';
 import { reviewInputTree } from './review-snapshot.js';
 import { setRunStatus, settleStep } from './runs.js';
+import { conformanceLedgerError, conformanceRowsError, readExpectedConformance, } from './spec-conformance.js';
 import { sectionSelector } from './tasks.js';
 /**
  * The native review executor. It resolves a reviewer from the row's
@@ -72,6 +73,7 @@ export const FINDING_CLASSES = [
     'plan-shape',
     'docs-drift',
     'security',
+    'spec-conformance',
     'other',
 ];
 const FINDING_CLASS_SET = new Set(FINDING_CLASSES);
@@ -496,7 +498,7 @@ function balancedObjectEnd(text, start) {
  * prior ids the verdict is a focused re-review: it confirms every prior finding
  * by id, and an open prior id is repeated by exactly one finding.
  */
-export function parseReviewVerdict(text, expectedDigest, prior) {
+export function parseReviewVerdict(text, expectedDigest, prior, expectedConformance) {
     const blocks = [];
     // Every fenced block counts, whatever its language: one verdict, no extras.
     const fence = /```[^\n]*\r?\n([\s\S]*?)```/g;
@@ -558,6 +560,16 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
         if (typeof raw.fix !== 'string' || raw.fix.trim() === '') {
             return { ok: false, error: `${position}.fix must be a non-empty string` };
         }
+        if (raw.conformanceId !== undefined &&
+            (typeof raw.conformanceId !== 'string' || raw.conformanceId.trim() === '')) {
+            return { ok: false, error: `${position}.conformanceId must be a non-empty string` };
+        }
+        if (expectedConformance === undefined && raw.conformanceId !== undefined) {
+            return {
+                ok: false,
+                error: `${position}.conformanceId is only valid with an integration conformance ledger`,
+            };
+        }
         findings.push({
             severity: raw.severity,
             class: normalizeFindingClass(raw.class),
@@ -565,6 +577,7 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
             evidence: sanitizeReviewText(raw.evidence),
             fix: sanitizeReviewText(raw.fix),
             ...(typeof raw.previousId === 'string' ? { previousId: raw.previousId } : {}),
+            ...(typeof raw.conformanceId === 'string' ? { conformanceId: raw.conformanceId } : {}),
         });
     }
     let previous;
@@ -586,11 +599,16 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
     }
     if (prior !== undefined) {
         const priorSeverities = new Map();
+        const priorClasses = new Map();
         for (const entry of prior) {
-            if (typeof entry === 'string')
+            if (typeof entry === 'string') {
                 priorSeverities.set(entry, undefined);
-            else
+                priorClasses.set(entry, undefined);
+            }
+            else {
                 priorSeverities.set(entry.id, entry.severity);
+                priorClasses.set(entry.id, entry.class);
+            }
         }
         const priorOrder = [...priorSeverities.keys()];
         const rawPrevious = value.previous;
@@ -682,6 +700,7 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
             const confirmation = confirmed.find((entry) => entry.id === id);
             const finding = findings.find((entry) => entry.previousId === id);
             const original = priorSeverities.get(id);
+            const priorClass = priorClasses.get(id);
             if (confirmation === undefined || finding === undefined) {
                 return { ok: false, error: `the open prior finding "${id}" has no linked confirmation` };
             }
@@ -715,7 +734,68 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
                     error: 'verdict PASS requires every open prior finding to be severity "P1"',
                 };
             }
+            if (verdict === 'PASS' && priorClass === 'spec-conformance') {
+                return {
+                    ok: false,
+                    error: 'verdict PASS cannot leave a prior blocking conformance gap open; report it as FINDINGS',
+                };
+            }
         }
+    }
+    let conformance;
+    if (expectedConformance !== undefined) {
+        const expectedSet = new Set(expectedConformance);
+        const rawConformance = value.conformance;
+        if (!Array.isArray(rawConformance)) {
+            return {
+                ok: false,
+                error: 'the verdict conformance must be a list with exactly one row for every expected conformance ID',
+            };
+        }
+        conformance = [];
+        const seen = new Set();
+        for (const [index, raw] of rawConformance.entries()) {
+            const position = `conformance row #${String(index + 1)}`;
+            if (!isRecord(raw))
+                return { ok: false, error: `${position} must be an object` };
+            if (typeof raw.id !== 'string' || raw.id.trim() === '') {
+                return { ok: false, error: `${position}.id must be a non-empty string` };
+            }
+            if (!expectedSet.has(raw.id)) {
+                return {
+                    ok: false,
+                    error: `${position} names unknown conformance ID "${raw.id}"; use the expected IDs listed in the prompt`,
+                };
+            }
+            if (seen.has(raw.id)) {
+                return {
+                    ok: false,
+                    error: `${position} repeats conformance ID "${raw.id}"; exactly one row per expected ID is required`,
+                };
+            }
+            if (raw.status !== 'met' && raw.status !== 'gap') {
+                return { ok: false, error: `${position}.status must be "met" or "gap"` };
+            }
+            if (typeof raw.evidence !== 'string' || raw.evidence.trim() === '') {
+                return { ok: false, error: `${position}.evidence must be a non-empty string` };
+            }
+            seen.add(raw.id);
+            conformance.push({
+                id: raw.id,
+                status: raw.status,
+                evidence: sanitizeReviewText(raw.evidence),
+            });
+        }
+        const missing = expectedConformance.filter((id) => !seen.has(id));
+        if (missing.length > 0) {
+            return {
+                ok: false,
+                error: `the verdict omits expected conformance ID(s) ${missing.join(', ')}; every expected requirement and scenario needs exactly one row`,
+            };
+        }
+        const ledgerError = conformanceLedgerError(conformance, findings, verdict);
+        if (ledgerError !== undefined)
+            return { ok: false, error: ledgerError };
     }
     if (verdict === 'PASS' && findings.length > 0) {
         // A PASS may list the remaining P1 observations; a P0 finding is a failure
@@ -727,6 +807,12 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
             };
         }
     }
+    if (verdict === 'PASS' && findings.some((finding) => finding.class === 'spec-conformance')) {
+        return {
+            ok: false,
+            error: 'verdict PASS cannot carry a spec-conformance finding; report the conformance gap as FINDINGS',
+        };
+    }
     if (verdict === 'FINDINGS' && findings.length === 0) {
         return { ok: false, error: 'verdict FINDINGS requires at least one P0/P1 finding' };
     }
@@ -735,6 +821,7 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
         verdict,
         findings,
         ...(previous === undefined ? {} : { previous }),
+        ...(conformance === undefined ? {} : { conformance }),
     };
 }
 /** The shipped bundled review instructions live beside the definitions. */
@@ -845,6 +932,15 @@ function unavailableDiffBlock(focused) {
     const cause = focused.diffUnavailable ?? 'the prior diff is unavailable';
     return `The diff since the prior reviewed tree is unavailable: ${cause}. Confirm the prior findings above from the current reviewed state, and report as new only a P0/P1 introduced since the prior review.`;
 }
+/** The prior conformance ledger replayed into a focused integration prompt. */
+function priorConformanceBlock(prior) {
+    const lines = ['## Prior conformance ledger', ''];
+    if (prior.length === 0)
+        lines.push('(none)');
+    for (const row of prior)
+        lines.push(`- ${row.id} [${row.status}] ${row.evidence}`);
+    return lines.join('\n');
+}
 /** Render the bundled instruction with the review's digest-bound context. */
 export function renderReviewPrompt(input) {
     const lines = [
@@ -906,9 +1002,22 @@ export function renderReviewPrompt(input) {
         // diff never carries the artifacts the digest also binds.
         lines.push('', 'The change artifacts (proposal, design, delta specs, and tasks) are outside this tree diff; read them in the current snapshot before confirming.');
     }
-    lines.push('', '- Severity rubric. Only a reproduced blocking failure inside the supported envelope is P0; other demonstrated in-envelope defects are P1. A P0 needs a concrete reproduction or evidence of lost or corrupted persisted state (run, approval, record), a gate or security bypass, reviewer activation contrary to a stop recorded in the same process, a main-path crash, or a concrete failure of an approved guarantee. P1 observations are scheduled work and do not block the unit on their own; unsupported or speculative concerns and theoretical interleavings without a reproduction are not findings (P2 hardening may be mentioned in prose only). Budget one initial review plus at most one repair and re-review per unit: repair only reproduced P0 blockers, defer P1 observations in local review records, and if a reproduced in-envelope P0 remains or newly appears after the repair round send the work back to design or park the change. The budget never grants approval and does not cap engine review eligibility: only a current PASS ends the obligation. If every finding is P1, return PASS and record those P1 observations; FINDINGS requires at least one reproduced P0. In the repair order, remove the unnecessary path, eliminate the state that permits the failure, simplify or tighten the contract, reuse or consolidate an existing mechanism, repair the shared root cause, and add a local guard only when the earlier options cannot satisfy the approved contract; keep required validation, error handling, and safety checks. Optional simplification advice belongs in prose outside the verdict and is non-blocking.', '', 'Return exactly one fenced JSON block whose `digest` is the value above, `verdict` is `PASS` or `FINDINGS`, and `findings` lists only P0/P1 items with `class`, `title`, `evidence`, and `fix`. Prose outside that block is ignored.');
+    if (input.conformance !== undefined) {
+        lines.push('', '## Conformance ledger', '', 'Return `conformance` with exactly one `{ "id", "status": "met" | "gap", "evidence" }` row for every expected ID listed below: no missing, duplicate, unknown, or evidence-free row. Each evidence names the concrete implementation (file or symbol) and a test or check. A `gap` row must be linked by exactly one finding carrying `conformanceId`; a proposal or design contradiction is a `spec-conformance` finding without a delta-spec ID. Every gap is a blocking conformance gap even at severity P1: return FINDINGS for any gap and never return PASS with a gap.', '', 'Expected conformance IDs:');
+        if (input.conformance.expected.length === 0)
+            lines.push('(none)');
+        for (const id of input.conformance.expected)
+            lines.push(`- ${id}`);
+        if (input.conformance.prior !== undefined) {
+            lines.push('', priorConformanceBlock(input.conformance.prior), '', 'This focused re-review must return the complete current conformance ledger: re-verify rows affected by the diff against the current tree and retain the prior evidence for unaffected rows.');
+        }
+    }
+    lines.push('', '- Severity rubric. Only a reproduced blocking failure inside the supported envelope is P0; other demonstrated in-envelope defects are P1. A P0 needs a concrete reproduction or evidence of lost or corrupted persisted state (run, approval, record), a gate or security bypass, reviewer activation contrary to a stop recorded in the same process, a main-path crash, or a concrete failure of an approved guarantee. A blocking conformance gap is a separate blocking condition: a conformance ledger `gap` row or a P1 finding of class `spec-conformance` (a demonstrated failure of an approved requirement, scenario, proposal goal, or design decision) forces FINDINGS even at severity P1 and is never deferred. P1 observations outside approved change commitments are scheduled work and do not block the unit on their own; unsupported or speculative concerns and theoretical interleavings without a reproduction are not findings (P2 hardening may be mentioned in prose only). Budget one initial review plus at most one repair and re-review per unit: repair only reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and if a reproduced in-envelope P0 or blocking conformance gap remains or newly appears after the repair round send the work back to design or park the change. The budget never grants approval and does not cap engine review eligibility: only a current PASS ends the obligation. If every finding is a non-blocking P1 and conformance coverage is all `met`, return PASS and record those P1 observations; FINDINGS is required for at least one reproduced P0 or blocking conformance gap. In the repair order, remove the unnecessary path, eliminate the state that permits the failure, simplify or tighten the contract, reuse or consolidate an existing mechanism, repair the shared root cause, and add a local guard only when the earlier options cannot satisfy the approved contract; keep required validation, error handling, and safety checks. Optional simplification advice belongs in prose outside the verdict and is non-blocking.', '', 'Return exactly one fenced JSON block whose `digest` is the value above, `verdict` is `PASS` or `FINDINGS`, and `findings` lists only P0/P1 items with `class`, `title`, `evidence`, and `fix`. Prose outside that block is ignored.');
     if (input.focused !== undefined) {
-        lines.push('', 'This is a focused re-review: also return `previous` with exactly one `{ "id": "f1", "status": "closed" | "open" }` entry for every prior id listed above (use `[]` when there are none). Each `open` prior id must be repeated by exactly one finding carrying `previousId` with that id; a `closed` prior id must not be named by a finding. Preserve the recorded prior severity in the linked finding and in any explicit confirmation severity on both PASS and FINDINGS. On PASS, every prior P0 must be closed, every open confirmation must explicitly carry `"severity": "P1"`, and only P1 findings are allowed; open prior P1 observations and new P1 observations are permitted and recorded. Any open prior P0 or new P0 requires FINDINGS.');
+        lines.push('', 'This is a focused re-review: also return `previous` with exactly one `{ "id": "f1", "status": "closed" | "open" }` entry for every prior id listed above (use `[]` when there are none). Each `open` prior id must be repeated by exactly one finding carrying `previousId` with that id; a `closed` prior id must not be named by a finding. Preserve the recorded prior severity in the linked finding and in any explicit confirmation severity on both PASS and FINDINGS. On PASS, every prior P0 must be closed, every open confirmation must explicitly carry `"severity": "P1"`, and only P1 findings are allowed; open prior P1 observations and new P1 observations are permitted and recorded. Any open prior P0, new P0, or open blocking conformance gap requires FINDINGS.');
+        if (input.conformance !== undefined) {
+            lines.push('', 'A focused integration verdict must also carry the complete current `conformance` ledger: re-verify affected rows against the current tree and retain prior evidence for unaffected rows. A dropped or unknown row is invalid output and writes no PASS.');
+        }
     }
     return lines.join('\n');
 }
@@ -1962,11 +2071,25 @@ function priorFindingsOf(value, acceptPass) {
             title: raw.title,
             evidence: raw.evidence,
             fix: raw.fix,
+            ...(typeof raw.conformanceId === 'string' ? { conformanceId: raw.conformanceId } : {}),
         });
+    }
+    let conformance;
+    if (value.conformance !== undefined && conformanceRowsError(value.conformance) === undefined) {
+        const rows = value.conformance.map((row) => ({
+            id: row.id,
+            status: row.status,
+            // Replayed evidence passes the same sanitizer and bound as stored evidence.
+            evidence: sanitizeReviewText(row.evidence),
+        }));
+        if (conformanceLedgerError(rows, findings, value.verdict) === undefined) {
+            conformance = rows;
+        }
     }
     return {
         digest: value.digest,
         findings,
+        ...(conformance === undefined ? {} : { conformance }),
         ...(typeof value.reviewedTree === 'string' ? { reviewedTree: value.reviewedTree } : {}),
         ...(() => {
             const revision = isRecord(value.resolutionRevision) ? value.resolutionRevision : undefined;
@@ -2103,7 +2226,7 @@ async function changesSince(input, priorTree) {
  * and the complete tree diff prove the comparison accounts for the current
  * inputs. Anything less is a full round.
  */
-async function focusedAttempt(input, record) {
+async function focusedAttempt(input, record, expectedConformance) {
     const spec = input.step.review;
     if (spec === undefined)
         return undefined;
@@ -2138,6 +2261,15 @@ async function focusedAttempt(input, record) {
         });
         if (reproduced !== prior.digest)
             return undefined;
+        // A pre-change record or a prior ledger for another expected set is not a
+        // valid conformance baseline: the round is full and recomputes the ledger.
+        if (prior.conformance === undefined || expectedConformance === undefined)
+            return undefined;
+        const priorIds = prior.conformance.map((row) => row.id);
+        if (priorIds.length !== expectedConformance.length ||
+            !expectedConformance.every((id) => priorIds.includes(id))) {
+            return undefined;
+        }
         const built = await changesSince(input, prior.reviewedTree);
         if (built.changes === undefined ||
             built.changes.pathsTruncated ||
@@ -2150,9 +2282,14 @@ async function focusedAttempt(input, record) {
             finding,
         }));
         return {
-            prior: previous.map(({ id, finding }) => ({ id, severity: finding.severity })),
+            prior: previous.map(({ id, finding }) => ({
+                id,
+                severity: finding.severity,
+                class: finding.class,
+            })),
             context: {
                 previous,
+                priorConformance: prior.conformance,
                 changes: built.changes,
                 ...(requiredConflict === undefined
                     ? {}
@@ -2190,7 +2327,11 @@ async function focusedAttempt(input, record) {
     }));
     const built = await changesSince(input, prior.reviewedTree);
     return {
-        prior: previous.map(({ id, finding }) => ({ id, severity: finding.severity })),
+        prior: previous.map(({ id, finding }) => ({
+            id,
+            severity: finding.severity,
+            class: finding.class,
+        })),
         context: {
             previous,
             ...(built.changes === undefined ? {} : { changes: built.changes }),
@@ -2220,7 +2361,23 @@ async function prepareAttempt(input, now) {
         return { kind: 'failed', outcome: failureOutcome(undefined, reason, 'config', false) };
     }
     const record = baseRecord(input, now);
-    const focused = await focusedAttempt(input, record);
+    const integration = spec.scope !== 'task' && reviewPhase(spec.scope, spec.phase) === 'integration';
+    let expectedConformance;
+    if (integration) {
+        const changeDir = input.prepared.reviewCwd !== undefined
+            ? join(input.prepared.reviewCwd, 'openspec', 'changes', input.change)
+            : join(input.context.workspace, 'openspec', 'changes', input.change);
+        const skipSpecs = await declaresSkipSpecs(changeDir);
+        const derived = await readExpectedConformance(changeDir, { skipSpecs });
+        if (!derived.ok) {
+            return {
+                kind: 'failed',
+                outcome: failureOutcome(record, `the change's delta specs cannot derive the required integration conformance ledger: ${derived.error}; make the requirement and scenario headings unique and readable, then start a fresh integration review`, 'config', false),
+            };
+        }
+        expectedConformance = derived.expected.ids;
+    }
+    const focused = await focusedAttempt(input, record, expectedConformance);
     if (focused !== undefined) {
         // The complete inventory is never truncated; if it cannot fit whole, the
         // attempt fails loud instead of dropping findings the reviewer must confirm.
@@ -2244,6 +2401,16 @@ async function prepareAttempt(input, now) {
         snapshot: input.prepared.reviewCwd !== undefined,
         ...(input.step.prompt === undefined ? {} : { extra: input.step.prompt }),
         ...(focused === undefined ? {} : { focused: focused.context }),
+        ...(expectedConformance === undefined
+            ? {}
+            : {
+                conformance: {
+                    expected: expectedConformance,
+                    ...(focused?.context.priorConformance === undefined
+                        ? {}
+                        : { prior: focused.context.priorConformance }),
+                },
+            }),
     };
     try {
         const prompt = (input.renderPrompt ?? renderReviewPrompt)(promptInput);
@@ -2254,6 +2421,7 @@ async function prepareAttempt(input, now) {
             prompt,
             preview,
             ...(focused === undefined ? {} : { prior: focused.prior }),
+            ...(expectedConformance === undefined ? {} : { expectedConformance }),
         };
     }
     catch (error) {
@@ -2274,7 +2442,7 @@ function resultFailure(error, fallback) {
         ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
     };
 }
-async function executeAttempt(input, record, prompt, prior, controller, stopped) {
+async function executeAttempt(input, record, prompt, prior, expectedConformance, controller, stopped) {
     if (controller.signal.aborted) {
         return {
             record,
@@ -2383,7 +2551,7 @@ async function executeAttempt(input, record, prompt, prior, controller, stopped)
             },
         });
     }
-    const parsed = parseReviewVerdict(child.text, record.digest, prior);
+    const parsed = parseReviewVerdict(child.text, record.digest, prior, expectedConformance);
     if (!parsed.ok) {
         return withThread({
             record,
@@ -2416,6 +2584,7 @@ async function executeAttempt(input, record, prompt, prior, controller, stopped)
             verdict: parsed.verdict,
             findings: parsed.findings,
             ...(parsed.previous === undefined ? {} : { previous: parsed.previous }),
+            ...(parsed.conformance === undefined ? {} : { conformance: parsed.conformance }),
         },
     });
 }
@@ -2464,7 +2633,7 @@ export async function beginReviewAttempt(input) {
             reject(new Error('the review timed out after the configured review timeout'));
         }, input.timeoutMs);
     });
-    const result = executeAttempt(input, prepared.record, prepared.prompt, prepared.prior, controller, stopped)
+    const result = executeAttempt(input, prepared.record, prepared.prompt, prepared.prior, prepared.expectedConformance, controller, stopped)
         .finally(() => {
         if (timer !== undefined)
             clearTimeout(timer);
@@ -2604,6 +2773,7 @@ export async function publishReviewOutcome(input, outcome, now = input.now ?? Da
         verdict: result.verdict,
         findings: result.findings,
         ...(result.previous === undefined ? {} : { previous: result.previous }),
+        ...(result.conformance === undefined ? {} : { conformance: result.conformance }),
     };
     // The verdict is checked against its own record bound before anything is
     // committed: a verdict too large to publish is unusable output, not a bare

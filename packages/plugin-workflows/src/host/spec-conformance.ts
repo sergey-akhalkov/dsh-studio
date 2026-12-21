@@ -1,3 +1,4 @@
+import type { Dirent, Stats } from 'node:fs'
 import { lstat, readdir, readFile } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 
@@ -222,7 +223,7 @@ export async function readExpectedConformance(
 ): Promise<ExpectedConformanceResult> {
   if (options.skipSpecs === true) return { ok: true, expected: { rows: [], ids: [] } }
   const specsDir = join(changeDir, 'specs')
-  let info
+  let info: Stats
   try {
     info = await lstat(specsDir)
   } catch (error) {
@@ -236,7 +237,7 @@ export async function readExpectedConformance(
   }
   const specs: Array<{ capability: string; markdown: string }> = []
   const walk = async (directory: string, prefix: string): Promise<string | undefined> => {
-    let entries
+    let entries: Dirent[]
     try {
       entries = await readdir(directory, { withFileTypes: true })
     } catch (error) {

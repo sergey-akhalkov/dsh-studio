@@ -506,6 +506,37 @@ describe('integration conformance verdict validation', () => {
       expect(evidence.length).toBeLessThanOrEqual(2000)
     }
   })
+
+  it('keeps an open prior conformance P1 blocking while an ordinary open P1 permits PASS', () => {
+    const priorFinding = (findingClass: string) => ({
+      id: 'f1',
+      severity: 'P1',
+      class: findingClass,
+      title: 'Prior observation',
+      evidence: 'recorded in the prior round',
+      fix: 'repair it',
+      previousId: 'f1',
+    })
+    const passWithOpen = (findingClass: string) =>
+      parseReviewVerdict(
+        fenced({
+          digest: DIGEST,
+          verdict: 'PASS',
+          previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+          findings: [priorFinding(findingClass)],
+          conformance: allMet(),
+        }),
+        DIGEST,
+        [{ id: 'f1', severity: 'P1', class: findingClass }],
+        EXPECTED,
+      )
+    const blocked = passWithOpen('spec-conformance')
+    expect(blocked.ok).toBe(false)
+    if (!blocked.ok) expect(blocked.error).toContain('blocking conformance gap')
+    const ordinary = passWithOpen('missing-test')
+    expect(ordinary.ok).toBe(true)
+    if (ordinary.ok) expect(ordinary.verdict).toBe('PASS')
+  })
 })
 
 function testFinding(): Record<string, unknown> {

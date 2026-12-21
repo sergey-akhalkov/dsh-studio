@@ -6,6 +6,7 @@ import { automaticMergeOutcome, automaticMergeTree, commitChanges, commitIdentit
 import { archivedChangeReadiness, evaluateIntegrationReadiness, } from './integration-readiness.js';
 import { bindingAcceptsProvider, reviewerBinding } from './parity.js';
 import { localRecordError } from './projection.js';
+import { normalizeBlock, parseDelta, parseSpec } from './spec-conformance.js';
 /**
  * The durable merge state and the managed change-merge decision. The state is a
  * workspace-local companion record beside the integration review record: it
@@ -309,42 +310,6 @@ function blobMapOf(entries) {
 }
 function under(prefix, path) {
     return path === prefix || path.startsWith(`${prefix}/`);
-}
-function normalizeBlock(text) {
-    return text
-        .split('\n')
-        .map((line) => line.trimEnd())
-        .join('\n')
-        .replace(/\n{3,}/gu, '\n\n')
-        .trim();
-}
-/** Split one spec file at its `### Requirement:` headings. */
-function parseSpec(markdown) {
-    const matches = [...markdown.matchAll(/^### Requirement:[ \t]*(.+?)[ \t]*$/gmu)];
-    if (matches.length === 0)
-        return { preamble: normalizeBlock(markdown), blocks: [] };
-    const preamble = normalizeBlock(markdown.slice(0, matches[0]?.index ?? 0));
-    const blocks = [];
-    for (const [index, match] of matches.entries()) {
-        const start = match.index ?? 0;
-        const end = matches[index + 1]?.index ?? markdown.length;
-        blocks.push({ name: (match[1] ?? '').trim(), text: normalizeBlock(markdown.slice(start, end)) });
-    }
-    return { preamble, blocks };
-}
-function parseDelta(markdown) {
-    const sections = [...markdown.matchAll(/^## (ADDED|MODIFIED|REMOVED) Requirements[ \t]*$/gmu)];
-    const result = new Map();
-    for (const [index, section] of sections.entries()) {
-        const kind = section[1];
-        const start = (section.index ?? 0) + section[0].length;
-        const end = sections[index + 1]?.index ?? markdown.length;
-        const parsed = parseSpec(markdown.slice(start, end));
-        if (parsed.preamble !== '')
-            return undefined;
-        result.set(kind, [...(result.get(kind) ?? []), ...parsed.blocks]);
-    }
-    return sections.length === 0 ? undefined : result;
 }
 /**
  * Apply one capability delta to its main spec the way the standard archive

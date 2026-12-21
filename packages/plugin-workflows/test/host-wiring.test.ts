@@ -17805,7 +17805,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
             output: [
               {
                 type: 'text',
-                text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [] })}\n\`\`\``,
+                text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [], conformance: [] })}\n\`\`\``,
               },
             ],
             stopReason: 'completed',
@@ -19688,7 +19688,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
             output: [
               {
                 type: 'text',
-                text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [] })}\n\`\`\``,
+                text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [], conformance: [] })}\n\`\`\``,
               },
             ],
             stopReason: 'completed',
@@ -20283,7 +20283,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
             output: [
               {
                 type: 'text',
-                text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [] })}\n\`\`\``,
+                text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [], conformance: [] })}\n\`\`\``,
               },
             ],
             stopReason: 'completed',

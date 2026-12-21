@@ -452,7 +452,7 @@ describe('review recovery classes', { timeout: 300_000 }, () => {
     expect(settled.reason).toContain('FINDINGS (2 P0/P1)')
     expect(settled.reason).toContain('state-persistence (2)')
     expect(settled.reason).toContain(
-      'fix reproduced P0 blockers and defer P1 observations in local review records',
+      'fix reproduced P0 blockers and blocking conformance gaps, and defer only non-blocking P1 observations in local review records',
     )
     expect(settled.reason).toContain('then re-review the repaired unit')
     expect(settled.reason).not.toContain('fix the findings')

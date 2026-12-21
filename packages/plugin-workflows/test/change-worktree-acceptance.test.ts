@@ -147,7 +147,7 @@ describe('change worktree acceptance', () => {
             run: async () => ({
               childId: `child-${change}`,
               completed: true,
-              text: fenced({ digest, verdict: 'PASS', findings: [] }),
+              text: fenced({ digest, verdict: 'PASS', findings: [], conformance: [] }),
             }),
           },
           context: { workspace: worktree, values: { name: change }, runGit: defaultGit },

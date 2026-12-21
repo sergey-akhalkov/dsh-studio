@@ -598,7 +598,7 @@ describe('integration readiness', () => {
       ready: false,
       detail: expect.stringContaining('FINDINGS'),
       remedy: expect.stringContaining(
-        'fix reproduced P0 blockers and defer P1 observations in local review records',
+        'fix reproduced P0 blockers and blocking conformance gaps, and defer only non-blocking P1 observations in local review records',
       ),
     })
     // The same settlement for another change does not block this one.

@@ -679,7 +679,7 @@ function delayedReviewHost(
                   output: [
                     {
                       type: 'text',
-                      text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [] })}\n\`\`\``,
+                      text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [], conformance: [] })}\n\`\`\``,
                     },
                   ],
                   stopReason: 'completed',
@@ -698,7 +698,7 @@ function delayedReviewHost(
                 output: [
                   {
                     type: 'text',
-                    text: `\`\`\`json\n${JSON.stringify({ digest, verdict, findings })}\n\`\`\``,
+                    text: `\`\`\`json\n${JSON.stringify({ digest, verdict, findings, conformance: [] })}\n\`\`\``,
                   },
                 ],
                 stopReason: 'completed',
@@ -1604,7 +1604,7 @@ describe('native review host admission', { timeout: 300_000 }, () => {
     await mkdir(integrationRecordDir, { recursive: true })
     await writeFile(
       join(integrationRecordDir, 'integration.json'),
-      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', verdict: 'PASS', digest: reviewDigest({ scope: 'whole', specDigest: creationDigest, tree }), findings: [], time: '2026-11-17T00:02:00.000Z', target: { provider: 'codex-subagent' } })}\n`,
+      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', verdict: 'PASS', digest: reviewDigest({ scope: 'whole', specDigest: creationDigest, tree }), findings: [], conformance: [], time: '2026-11-17T00:02:00.000Z', target: { provider: 'codex-subagent' } })}\n`,
       'utf8',
     )
     // The archive accepts the creation PASS: no spec re-review, no new receipt.
