@@ -343,10 +343,11 @@ coordinates them and drafts the English summary. The Host owns every decision an
   commits, ordinary merged pull requests, automation implementations, archived proposals, changed
   files, documentation, and internal tests, excludes local unpublished commits and unmerged pull
   requests, and returns the proposed version, eligible completed issues, blockers, and any competing
-  release pull request. It creates no commit, push, tag, release, or issue comment, and its input
-  reads fail closed on unreadable or truncated GitHub lists.
+  release pull request. It creates no commit, push, tag, release, or issue comment, paginates GitHub
+  releases, pull requests, and issue labels, and fails closed on unreadable or incomplete reads.
 - **Version policy and exclusive initiation.** Compatible maintenance, documentation, and internal
-  tests produce a patch; a substantive new capability produces a minor. Removed capabilities or
+  tests produce a patch; a minor covers either a substantive new capability/ADDED requirement or an
+  explicit compatible `feat:`/`feature:` declaration. Removed capabilities or
   requirements, explicit breaking declarations, unresolved compatibility concerns, or missing
   canonical issue attribution block preparation and stop for owner review of a major version; the
   automation never selects a major. The implementation job's `release` action uses the same shared
@@ -357,8 +358,12 @@ coordinates them and drafts the English summary. The Host owns every decision an
 - **Notes and prepared tree.** An automated release carries tracked `docs/release-notes/v<V>.md` with
   an English summary, generated verified issue links for the canonical completed set, the change and
   pull-request inventory, direct commits, and the full comparison link. The Host validates the
-  proposed notes against the planned evidence before accepting them; repository and GitHub text is
-  untrusted summary input and cannot change the version, authority, or permitted files. Preparation
+  proposed notes against the planned evidence before accepting them. The canonical completed-issue
+  set comes only from standalone `Fixes #N` lines in archived proposals; `Refs #N`, incidental
+  mentions, and issues labelled `wontfix` or `invalid` are excluded from closeout. The summary must
+  be meaningful English, and the Host alone renders issue and comparison links. Repository and
+  GitHub text is untrusted summary input and cannot change the version, authority, or permitted
+  files. Preparation
   runs in the dedicated automation checkout only, requires the bootstrap-recorded checkout binding
   and a clean tree, defers while another operation holds the checkout lock or a live review is
   running, pins the detached planned head, runs `pnpm release:prepare --version X.Y.Z`, accepts only
@@ -366,18 +371,21 @@ coordinates them and drafts the English summary. The Host owns every decision an
   the intended notes file), rejects unexpected tracked/untracked changes or deletions, and cleans its
   own failed preparation without deleting foreign files.
 - **Complete local gate and guarded commit.** After preparation the Host runs, in order:
-  `pnpm build`, `pnpm verify:changed`, `pnpm reviews:check --all`, `pnpm validate:composition`,
+  `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
   `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and `pnpm issues:close`. The last
   command is a dry run against the planned baseline tag whose issue set must equal the canonical
   planned set. Any failed stage stops the gate without creating a commit. Only approved outputs are
   staged by explicit path; the Host checks the staged diff, `git diff --exit-code`, and
   `git diff --cached --check`, then creates one commit whose sole parent is the planned head and
-  whose message is `release: X.Y.Z` with exactly the three trailers `Backlog-Release: X.Y.Z`,
-  `Release-Base: v<previous>`, and `Release-Head: <H>`. The validated tree and commit are persisted
+  whose message is `release: X.Y.Z` with the required trailers `Backlog-Release: X.Y.Z`,
+  `Release-Base: v<previous>`, and `Release-Head: <H>` plus `Backlog-Occurrence: YYYY-MM-DD` for
+  the scheduled daily occurrence used by recovery. The app identity authors and commits the
+  release under the confirmed GitHub App, and the validated tree and commit are persisted
   in `.dsh/backlog/release/state.json`.
 - **Direct App push authority.** `publish` re-reads the enabled flag on entry and immediately before
   push, revalidates the prepared commit, sole parent, tree, and remote `main` equal to the planned
-  parent, refuses when the target tag already exists, records `push_pending` before the external
+  parent, verifies the push destination matches the prepared repository, refuses when the target
+  tag or GitHub Release already exists, records `push_pending` before the external
   action, and pushes only `C:refs/heads/main` through the GitHub App HTTPS URL with the temporary
   installation-token header in the environment (never in argv), `push.followTags=false`, and
   `--force-with-lease=refs/heads/main:<H>` so a remote old object ID other than the planned parent is
@@ -402,7 +410,10 @@ coordinates them and drafts the English summary. The Host owns every decision an
   push carrying the same version, whether already released or still pending, never claims
   publication on a different commit.
   A lost push response is confirmed from remote history and resumes observation without a second
-  push. When the expected tag already points to the verified release SHA without a GitHub Release,
+  push. If remote `main` still equals `H` and the commit was not accepted, status keeps
+  `push_pending`: recheck `H` and retry an explicit `publish` only through the same guards; if
+  remote `main` moved, stop and require a new plan. When the expected tag already points to the
+  verified release SHA without a GitHub Release,
   CI recovery resumes only the release stage via a verified `workflow_dispatch` with `resume_sha`
   and `resume_stage` (`release`, `close-issues`, or `publish`); a tag pointing to another commit
   blocks recovery and records an incident without moving the tag. When the Release exists and
@@ -412,8 +423,9 @@ coordinates them and drafts the English summary. The Host owns every decision an
   `wontfix`, and `invalid` issues stay excluded. Disabling the job does not discard state or closeout
   progress.
 - **Monitoring and the two-hour threshold.** The existing monitor's `scan` includes read-only
-  observation of any persisted release and never builds, pushes, merges, or initiates a release.
-  For unfinished releases the monitor calls `backlog_release status`. An explicit failure, a
+  reconciliation of persisted or missing release state and never builds, pushes, merges, or
+  initiates a release. The monitor calls `backlog_release status` to persist the reconciled phase
+  for unfinished or completed releases. An explicit failure, a
   compatibility block, an inconsistent remote state, or publication still pending
   (`prepared`, `push_pending`, `ci_pending`, `published`, `closing_issues`) after two hours
   escalates through one GitHub App incident issue identified by a stable hidden marker derived from
@@ -458,8 +470,9 @@ head invalidates the approval.
 - A receipt for another plan, a stale `PASS`, or a red check refuses the archive or the merge; a
   remark after the archive restores the change and requires a new approval. A conflict is resolved by
   merging the base into the branch with a normal push; the automation never force-pushes.
-- The application of the approval label and the closing of issues are the owner's; the automation
-  never approves its own pull request.
+- The application of the approval label and decisions to close issues outside the automated release
+  completion path remain the owner's; CI release closeout automatically closes eligible completed
+  issues after publication, and the automation never approves its own pull request.
 
 ## The owner board
 

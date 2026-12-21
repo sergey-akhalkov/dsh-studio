@@ -22,7 +22,7 @@ import {
   writeReleaseReport,
 } from './release-state.js'
 import { statusRelease } from './release-status.js'
-import { prepareReleaseTree } from './release-tree.js'
+import { approvedReleaseOutputs, parseStatus, prepareReleaseTree } from './release-tree.js'
 import {
   acquireCheckoutLock,
   holdCheckoutLock,
@@ -43,7 +43,7 @@ import {
 /** The exact local gate sequence of design D6 after `release:prepare`. */
 export const RELEASE_GATE_STEPS = [
   'pnpm build',
-  'pnpm verify:changed',
+  'pnpm validate',
   'pnpm reviews:check --all',
   'pnpm validate:composition',
   'pnpm validate:installer',
@@ -60,13 +60,13 @@ export interface ReleaseGateCommand {
 /** The pnpm argument list of each gate step; `issues:close` asks for JSON. */
 export const RELEASE_GATE_COMMANDS: readonly ReleaseGateCommand[] = [
   { name: 'pnpm build', args: ['run', 'build'] },
-  { name: 'pnpm verify:changed', args: ['run', 'verify:changed'] },
+  { name: 'pnpm validate', args: ['run', 'validate'] },
   { name: 'pnpm reviews:check --all', args: ['run', 'reviews:check', '--', '--all'] },
   { name: 'pnpm validate:composition', args: ['run', 'validate:composition'] },
   { name: 'pnpm validate:installer', args: ['run', 'validate:installer'] },
   { name: 'pnpm dogfood', args: ['run', 'dogfood'] },
   { name: 'pnpm gen:check', args: ['run', 'gen:check'] },
-  { name: 'pnpm issues:close', args: ['run', 'issues:close', '--', '--json'] },
+  { name: 'pnpm issues:close', args: ['--silent', 'run', 'issues:close', '--json'] },
 ]
 
 export interface ReleaseGateStage {
@@ -101,6 +101,7 @@ export async function runReleaseGate(input: {
   readonly root: string
   readonly runner: CommandRunner
   readonly expectedIssues?: readonly number[]
+  readonly excludedIssues?: readonly number[]
   readonly baselineTag?: string
   readonly signal?: AbortSignal
 }): Promise<ReleaseGateResult> {
@@ -133,7 +134,12 @@ export async function runReleaseGate(input: {
       }
     }
     if (step.name === 'pnpm issues:close') {
-      const preview = parseCloseout(result.stdout, input.expectedIssues)
+      const preview = parseCloseout(
+        result.stdout,
+        input.expectedIssues === undefined
+          ? undefined
+          : [...input.expectedIssues, ...(input.excludedIssues ?? [])],
+      )
       if (!preview.ok) {
         return {
           ok: false,
@@ -258,7 +264,7 @@ async function repositoryFromGh(input: {
 }
 
 export function releaseJobEnabled(config: BacklogConfig): boolean {
-  return config.jobs.some((job) => job.kind === 'release' && job.enabled)
+  return config.jobs.some((job) => job.id === 'release' && job.kind === 'release' && job.enabled)
 }
 
 function activePhase(phase: ReleasePhase): boolean {
@@ -351,16 +357,34 @@ async function cleanupPreparedTree(input: {
   readonly root: string
   readonly git: CommandRunner
   readonly head: string
+  readonly version: string
   readonly notesPath: string
   readonly notesExisted: boolean
   readonly signal?: AbortSignal
 }): Promise<void> {
-  await input.git.run('git', ['reset', '--hard', input.head], {
+  const options = {
     cwd: input.root,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
-  })
-  if (!input.notesExisted) {
-    await rm(join(input.root, input.notesPath), { force: true }).catch(() => undefined)
+  }
+  const status = await input.git
+    .run('git', ['status', '--porcelain', '-z'], options)
+    .catch(() => undefined)
+  if (status === undefined || status.exitCode !== 0) return
+  const approved = approvedReleaseOutputs(input.version)
+  for (const entry of parseStatus(status.stdout)) {
+    const own = entry.path === input.notesPath || approved(entry.path)
+    if (!own) continue
+    if (entry.status === '??' || (entry.path === input.notesPath && !input.notesExisted)) {
+      await rm(join(input.root, ...entry.path.split('/')), { force: true }).catch(() => undefined)
+      continue
+    }
+    await input.git
+      .run(
+        'git',
+        ['restore', `--source=${input.head}`, '--staged', '--worktree', '--', entry.path],
+        options,
+      )
+      .catch(() => undefined)
   }
 }
 
@@ -431,6 +455,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
   let notesPath = ''
   let notesExisted = false
   let plannedHead = ''
+  let releaseVersion = ''
   try {
     const reviews = input.reviews
     if (reviews === undefined || typeof reviews.live !== 'function') {
@@ -485,7 +510,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
       previous = await updateReleaseState(input.root, (current) => current)
     }
     if (previous !== undefined) {
-      if (activePhase(previous.phase)) {
+      if (activePhase(previous.phase) && previous.phase !== 'planned') {
         return {
           ok: false,
           phase: previous.phase,
@@ -609,6 +634,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
       fail('the target repository could not be resolved for the release notes')
     }
     const version = plan.version
+    releaseVersion = version
     const baselineTag = plan.baseline.tag
     const evidence = releaseEvidence(plan, repository)
     let notes: string
@@ -694,12 +720,13 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
     treeStarted = true
-    if (!prepared.ok) {
+    if (!prepared.ok || prepared.tree === undefined) {
       if ((await checkoutOwnership()).owned) {
         await cleanupPreparedTree({
           root: input.root,
           git: input.git,
           head: plan.head,
+          version,
           notesPath,
           notesExisted,
           ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -733,6 +760,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
       root: input.root,
       runner: input.runner,
       expectedIssues: plan.issues,
+      excludedIssues: plan.excludedIssues,
       baselineTag: plan.baseline.tag,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
@@ -742,6 +770,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
           root: input.root,
           git: input.git,
           head: plan.head,
+          version,
           notesPath,
           notesExisted,
           ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -798,6 +827,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
       version,
       baselineTag,
       occurrence,
+      expectedTree: prepared.tree,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
     if (!committed.ok) {
@@ -806,6 +836,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
           root: input.root,
           git: input.git,
           head: plan.head,
+          version,
           notesPath,
           notesExisted,
           ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -881,6 +912,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
         root: input.root,
         git: input.git,
         head: plannedHead,
+        version: releaseVersion,
         notesPath,
         notesExisted,
         ...(input.signal === undefined ? {} : { signal: input.signal }),

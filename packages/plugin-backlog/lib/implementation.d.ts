@@ -3,7 +3,7 @@ import { type CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
 import { type IssueSessionApi } from './issue-delivery.js';
 import { type IssueDiscussionComment } from './proposal.js';
-import { type ReleaseBump } from './release.js';
+import { type ReleaseBaseline, type ReleaseBump, type ReleaseClassification } from './release.js';
 import type { ScheduleApi } from './schedule.js';
 import { type ArchiveRecord, type MonitorRecord, type PresentationRecord } from './state.js';
 /**
@@ -552,6 +552,10 @@ export interface ReleasePlan {
     readonly reason: string;
     readonly merged: readonly number[];
     readonly head?: string;
+    readonly baseline?: ReleaseBaseline;
+    readonly classification?: ReleaseClassification;
+    readonly issues?: readonly number[];
+    readonly excludedIssues?: readonly number[];
     readonly bump?: ReleaseBump;
     readonly version?: string;
     readonly major?: string;

@@ -58,12 +58,38 @@ function planStub(extra?: {
   readonly releaseView?: () => CommandResult
   readonly runList?: () => CommandResult
   readonly issueView?: (issue: number) => CommandResult
+  readonly logSubject?: string
+  readonly logBody?: string
+  readonly incidentIssues?: Array<Record<string, unknown>>
 }): Stub {
   return new Stub((command, args) => {
     if (command === process.execPath) {
       return ok(JSON.stringify({ from: 'v1.2.3', to: HEAD, changes: [], issues: [] }))
     }
     if (command === 'gh') {
+      if (args[0] === 'api') {
+        const endpoint = args.at(-1) ?? ''
+        if (endpoint.includes('/releases')) {
+          return ok(
+            JSON.stringify([
+              {
+                tag_name: 'v1.2.3',
+                draft: false,
+                prerelease: false,
+                published_at: '2026-12-01T00:00:00Z',
+              },
+            ]),
+          )
+        }
+        if (endpoint.includes('/pulls?')) return ok('[]')
+        if (endpoint.includes('/issues?')) {
+          return ok(JSON.stringify([extra?.incidentIssues ?? []]))
+        }
+        if (/\/issues\/\d+$/u.test(endpoint)) {
+          return ok(JSON.stringify({ number: Number(endpoint.split('/').pop()), labels: [] }))
+        }
+        return failed(`unexpected gh api ${endpoint}`)
+      }
       if (args[0] === 'release' && args[1] === 'list') {
         return ok(
           JSON.stringify([
@@ -80,9 +106,24 @@ function planStub(extra?: {
         return extra?.releaseView?.() ?? failed('not found')
       }
       if (args[0] === 'pr' && args[1] === 'list') return ok('[]')
-      if (args[0] === 'issue' && args[1] === 'list') return ok('[]')
+      if (args[0] === 'issue' && args[1] === 'list') {
+        return ok(JSON.stringify(extra?.incidentIssues ?? []))
+      }
       if (args[0] === 'issue' && args[1] === 'view') {
+        const number = Number(args[2])
+        const created = extra?.incidentIssues?.find((entry) => entry.number === number)
+        if (created !== undefined) return ok(JSON.stringify(created))
         return extra?.issueView?.(Number(args[2])) ?? failed('missing')
+      }
+      if (args[0] === 'issue' && args[1] === 'create') {
+        const body = args[args.indexOf('--body') + 1] ?? ''
+        const issue = {
+          number: 55,
+          body,
+          url: 'https://github.com/owner/repo/issues/55',
+        }
+        extra?.incidentIssues?.push(issue)
+        return ok(`${issue.url}\n`)
       }
       if (args[0] === 'run' && args[1] === 'list') {
         return extra?.runList?.() ?? ok('[]')
@@ -112,7 +153,12 @@ function planStub(extra?: {
       }
       return failed('missing')
     }
-    if (args[0] === 'log') return ok('')
+    if (args[0] === 'log') {
+      if (extra?.logSubject === undefined) return ok('')
+      if (args.includes('--diff-filter=A')) return ok('')
+      if ((args[1] ?? '').includes('%b')) return ok(`${HEAD}\x1f${extra.logBody ?? ''}\x1e\n`)
+      return ok(`${HEAD}\x1f${extra.logSubject}\x1e\n`)
+    }
     if (args[0] === 'diff') return ok('docs/releasing.md\n')
     if (args[0] === 'ls-tree') return ok('')
     if (args[0] === 'tag') return ok('v1.2.3\n')
@@ -217,6 +263,60 @@ describe('backlog_release Host tool', () => {
     expect(await readReleaseState(root)).toBeUndefined()
   })
 
+  it('refuses a disabled release task even when another release-kind job is enabled', async () => {
+    const root = await tempRoot()
+    await writeTaskBinding(root, {
+      checkout: root,
+      jobs: { release: 'task-1', 'extra-release': 'task-2' },
+    })
+    const stub = planStub()
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        jobs: [
+          { id: 'release', enabled: false },
+          {
+            id: 'extra-release',
+            kind: 'release',
+            skill: 'backlog-release',
+            enabled: true,
+            rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY',
+          },
+        ],
+      }),
+      root,
+    )
+    const tokenCalls = { count: 0 }
+    const tool = toolFor(root, stub, config, tokenCalls)
+    const exec = {
+      signal: undefined,
+      agent: {
+        session: {
+          snapshotEvents: () => [
+            {
+              type: 'user/message',
+              data: {
+                content: [
+                  {
+                    type: 'text',
+                    text: 'Task marker: [dsh-studio:backlog-task registry=0123456789abcdef job=release checkout=x]',
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    } as never
+    const prepared = (await tool.execute({ action: 'prepare', runId: 'run-1' }, exec)) as {
+      ok: boolean
+      reason: string
+    }
+    expect(prepared.ok).toBe(false)
+    expect(prepared.reason).toContain('disabled')
+    expect(tokenCalls.count).toBe(0)
+    expect(stub.calls).toEqual([])
+  })
+
   it('refuses prepare and publish from a checkout bootstrap did not bind', async () => {
     const root = await tempRoot(false)
     const stub = planStub()
@@ -303,5 +403,54 @@ describe('backlog_release Host tool', () => {
             call.args[1] !== 'list'),
       ),
     ).toBe(false)
+  })
+
+  it('persists a scheduled blocked planning decision and creates one escalation', async () => {
+    const root = await tempRoot()
+    const incidentIssues: Array<Record<string, unknown>> = []
+    const stub = planStub({
+      logSubject: 'fix: update',
+      logBody: 'Unresolved compatibility concern: the plugin API change is undecided',
+      incidentIssues,
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const tool = toolFor(root, stub, config)
+    const exec = {
+      signal: undefined,
+      agent: {
+        session: {
+          snapshotEvents: () => [
+            {
+              type: 'user/message',
+              data: {
+                content: [
+                  {
+                    type: 'text',
+                    text: 'Task marker: [dsh-studio:backlog-task registry=0123456789abcdef job=release checkout=x]',
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    } as never
+    const result = (await tool.execute({ action: 'plan' }, exec)) as {
+      plan: { decision: string; blockers: string[] }
+    }
+    expect(result.plan.decision).toBe('blocked')
+    expect(result.plan.blockers.join(' ')).toContain('plugin API change is undecided')
+    const state = await readReleaseState(root)
+    expect(state).toMatchObject({
+      phase: 'blocked',
+      lastErrorStage: 'plan',
+      repository: 'owner/repo',
+    })
+    expect(state?.escalation?.issue).toBe(55)
+    expect(incidentIssues).toHaveLength(1)
+    expect(String(incidentIssues[0]?.body)).toContain('release-incident')
   })
 })

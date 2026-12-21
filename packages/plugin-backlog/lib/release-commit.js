@@ -1,4 +1,6 @@
+import { releaseNotesPath } from './release-notes.js';
 import { parseStatus, releaseOutputProblems } from './release-tree.js';
+import { readIdentity } from './state.js';
 /** The exact commit message of an automated release, with its three trailers. */
 export function releaseCommitMessage(input) {
     if (input.occurrence !== undefined) {
@@ -68,6 +70,18 @@ export async function stageAndCommitRelease(input) {
         cwd: input.root,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     };
+    const identity = input.appIdentity ?? (await readIdentity(input.root).catch(() => undefined));
+    if (identity === undefined ||
+        identity.appLogin.trim() === '' ||
+        identity.appAccountId === undefined ||
+        String(identity.appAccountId).trim() === '') {
+        return {
+            ok: false,
+            reason: 'the GitHub App identity is not recorded; the release commit was not created',
+        };
+    }
+    const authorName = identity.appLogin.trim();
+    const authorEmail = `${String(identity.appAccountId).trim()}+${authorName}@users.noreply.github.com`;
     const head = await input.git.run('git', ['rev-parse', 'HEAD'], options);
     if (head.exitCode !== 0) {
         return { ok: false, reason: `the checkout head could not be read: ${firstLine(head.stderr)}` };
@@ -98,6 +112,14 @@ export async function stageAndCommitRelease(input) {
             ok: false,
             reason: `the prepared tree carries unexpected changes: ${problems.join('; ')}`,
         };
+    }
+    for (const required of [releaseNotesPath(input.version), 'package.json']) {
+        if (!entries.some((entry) => entry.path === required)) {
+            return {
+                ok: false,
+                reason: `the prepared tree is missing the required release file ${required}; nothing was committed`,
+            };
+        }
     }
     const paths = [...new Set(entries.map((entry) => entry.path))].sort();
     const added = await input.git.run('git', ['add', '--', ...paths], options);
@@ -141,6 +163,28 @@ export async function stageAndCommitRelease(input) {
             reason: `the staged release diff failed whitespace validation: ${firstLine(check.stdout || check.stderr)}`,
         };
     }
+    const stagedTreeRead = await input.git.run('git', ['write-tree'], options);
+    const stagedTree = stagedTreeRead.stdout.trim();
+    if (stagedTreeRead.exitCode !== 0 || !/^[0-9a-f]{40}$/u.test(stagedTree)) {
+        return {
+            ok: false,
+            reason: `the staged release tree could not be bound to a tree SHA: ${firstLine(stagedTreeRead.stderr)}`,
+        };
+    }
+    if (input.expectedTree !== undefined && stagedTree !== input.expectedTree) {
+        return {
+            ok: false,
+            reason: `the staged release tree ${stagedTree} differs from the validated tree ${input.expectedTree}; nothing was committed`,
+        };
+    }
+    const validatedTree = input.expectedTree ?? stagedTree;
+    const identityEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: authorName,
+        GIT_AUTHOR_EMAIL: authorEmail,
+        GIT_COMMITTER_NAME: authorName,
+        GIT_COMMITTER_EMAIL: authorEmail,
+    };
     const committed = await input.git.run('git', [
         'commit',
         '-m',
@@ -150,7 +194,7 @@ export async function stageAndCommitRelease(input) {
             head: input.head,
             ...(input.occurrence === undefined ? {} : { occurrence: input.occurrence }),
         }),
-    ], options);
+    ], { ...options, env: identityEnv });
     if (committed.exitCode !== 0) {
         return {
             ok: false,
@@ -161,6 +205,20 @@ export async function stageAndCommitRelease(input) {
     const commit = created.stdout.trim();
     if (created.exitCode !== 0 || commit === '') {
         return { ok: false, reason: 'the created release commit could not be read back' };
+    }
+    const commitIdentity = await input.git.run('git', ['show', '-s', '--format=%an%x1f%ae%x1f%cn%x1f%ce', commit], options);
+    const identityFields = commitIdentity.stdout.trim().split('\u001f');
+    if (commitIdentity.exitCode !== 0 ||
+        identityFields.length !== 4 ||
+        identityFields[0] !== authorName ||
+        identityFields[1] !== authorEmail ||
+        identityFields[2] !== authorName ||
+        identityFields[3] !== authorEmail) {
+        await input.git.run('git', ['reset', '--soft', input.head], options);
+        return {
+            ok: false,
+            reason: `the release commit identity could not be confirmed as the GitHub App ${authorName}; nothing was committed`,
+        };
     }
     const parents = await input.git.run('git', ['rev-list', '--parents', '-n', '1', commit], options);
     const ids = parents.stdout
@@ -177,6 +235,12 @@ export async function stageAndCommitRelease(input) {
     const treeSha = tree.stdout.trim();
     if (tree.exitCode !== 0 || treeSha === '') {
         return { ok: false, reason: 'the release commit tree could not be read back' };
+    }
+    if (treeSha !== validatedTree) {
+        return {
+            ok: false,
+            reason: `the created release commit tree ${treeSha} differs from the validated tree ${validatedTree}`,
+        };
     }
     return { ok: true, commit, tree: treeSha };
 }

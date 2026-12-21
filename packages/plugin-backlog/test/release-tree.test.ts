@@ -13,6 +13,7 @@ import {
 
 const HEAD = 'b2'.repeat(20)
 const OTHER = 'c3'.repeat(20)
+const TREE = 'e5'.repeat(20)
 
 interface RecordedCall {
   readonly command: string
@@ -70,17 +71,33 @@ async function tempRoot(): Promise<string> {
   return root
 }
 
-async function writeManifest(root: string, path: string, version: string): Promise<void> {
+async function writeManifest(
+  root: string,
+  path: string,
+  version: string,
+  description?: string,
+): Promise<void> {
   const file = join(root, path)
   await mkdir(dirname(file), { recursive: true })
-  await writeFile(file, `${JSON.stringify({ name: path, version }, null, 2)}\n`, 'utf8')
+  await writeFile(
+    file,
+    `${JSON.stringify({ name: path, version, ...(description === undefined ? {} : { description }) }, null, 2)}\n`,
+    'utf8',
+  )
 }
 
-async function workspace(input: { readonly pluginVersion?: string } = {}): Promise<string> {
+async function workspace(
+  input: {
+    readonly pluginVersion?: string
+    readonly nodeModules?: boolean
+    readonly description?: string
+  } = {},
+): Promise<string> {
   const root = await tempRoot()
-  await writeManifest(root, 'package.json', '6.1.1')
+  await writeManifest(root, 'package.json', '6.1.1', input.description)
   await writeManifest(root, 'packages/plugin-x/package.json', input.pluginVersion ?? '6.1.1')
   await writeManifest(root, 'packages/setup/package.json', '6.1.1')
+  if (input.nodeModules !== false) await mkdir(join(root, 'node_modules'), { recursive: true })
   return root
 }
 
@@ -89,6 +106,7 @@ interface TreeScenario {
   readonly clean?: string
   readonly prepare?: CommandResult
   readonly status?: string
+  readonly baseDescription?: string
 }
 
 function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
@@ -100,10 +118,28 @@ function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
         ? ok(input.status ?? statusOf(DEFAULT_STATUS))
         : ok(input.clean ?? '')
     }
+    if (args[0] === 'show') {
+      const spec = args[1] ?? ''
+      const path = spec.slice(spec.indexOf(':') + 1)
+      if (/^(?:package\.json|packages\/[^/]+\/package\.json)$/u.test(path)) {
+        const manifest: Record<string, unknown> = { name: path, version: '6.1.0' }
+        if (path === 'package.json' && input.baseDescription !== undefined) {
+          manifest['description'] = input.baseDescription
+        }
+        return ok(`${JSON.stringify(manifest, null, 2)}\n`)
+      }
+      return failed('missing')
+    }
+    if (args[0] === 'read-tree') return ok()
+    if (args[0] === 'add') return ok()
+    if (args[0] === 'write-tree') return ok(`${TREE}\n`)
     return failed(`unexpected git ${args[0] ?? ''}`)
   })
-  const runner = new Stub((command) => {
-    if (command !== process.execPath) return failed(`unexpected command ${command}`)
+  const runner = new Stub((command, args) => {
+    if (command !== process.execPath) {
+      if (args.some((arg) => arg.includes('install'))) return ok()
+      return failed(`unexpected command ${command}`)
+    }
     return input.prepare ?? ok()
   })
   return { git, runner }
@@ -299,6 +335,68 @@ describe('prepared release tree', () => {
     expect(tree.ok).toBe(false)
     expect(tree.reason).toContain('release notes are empty')
     expect(fixture.git.calls).toEqual([])
+  })
+
+  it('installs the frozen lockfile dependencies in a fresh automation clone before release:prepare', async () => {
+    const root = await workspace({ nodeModules: false })
+    const fixture = treeFixture()
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(true)
+    const installIndex = fixture.runner.calls.findIndex((call) =>
+      call.args.some((arg) => arg.includes('install')),
+    )
+    const prepareIndex = fixture.runner.calls.findIndex((call) =>
+      call.args.includes(join(root, 'scripts', 'release-prepare.ts')),
+    )
+    expect(installIndex).toBeGreaterThanOrEqual(0)
+    expect(prepareIndex).toBeGreaterThan(installIndex)
+    expect(fixture.runner.calls[installIndex]?.args.join(' ')).toContain('--frozen-lockfile')
+  })
+
+  it('refuses a file inside lib that is not a TypeScript build output', async () => {
+    const root = await workspace()
+    const fixture = treeFixture({
+      status: statusOf([...DEFAULT_STATUS, ['??', 'packages/plugin-x/lib/debug.log']]),
+    })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.unexpected).toContain('packages/plugin-x/lib/debug.log')
+    expect(tree.reason).toContain('outside the approved release output set')
+    expect(approvedReleaseOutputs('6.1.1')('packages/plugin-codex-subagent/lib/index.js')).toBe(
+      false,
+    )
+  })
+
+  it('rejects unrelated manifest field changes even when the version is correct', async () => {
+    const root = await workspace({
+      description: 'unexpected manifest edit',
+      nodeModules: true,
+    })
+    const fixture = treeFixture({ baseDescription: 'original description' })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('beyond its version and workspace dependency references')
   })
 })
 

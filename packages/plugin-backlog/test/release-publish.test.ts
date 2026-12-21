@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
-import { publishPreparedRelease } from '../src/host/release-publish.ts'
+import { publishPreparedRelease as publishPreparedReleaseWithDeps } from '../src/host/release-publish.ts'
 import {
   initialReleaseState,
   readReleaseState,
@@ -86,10 +86,13 @@ interface Scenario {
   readonly tree?: string
   readonly head?: string
   readonly tag?: string
+  readonly url?: string
   readonly push?: CommandResult
   readonly remoteAfterPush?: string
   readonly lsRemoteFailAfterPush?: boolean
   readonly remoteFail?: boolean
+  readonly ancestorResult?: CommandResult
+  readonly fetchFail?: boolean
 }
 
 function gitStub(input: Scenario = {}) {
@@ -110,7 +113,8 @@ function gitStub(input: Scenario = {}) {
       if (args[0] === 'rev-parse' && args[1] === `${COMMIT}^{tree}`) {
         return Promise.resolve(ok(`${input.tree ?? TREE}\n`))
       }
-      if (args[0] === 'remote' && args[1] === 'get-url') return Promise.resolve(ok(`${URL}\n`))
+      if (args[0] === 'remote' && args[1] === 'get-url')
+        return Promise.resolve(ok(`${input.url ?? URL}\n`))
       if (args[0] === 'ls-remote') {
         const ref = args[2] ?? ''
         if (input.remoteFail === true) return Promise.resolve(failed('network down'))
@@ -135,8 +139,12 @@ function gitStub(input: Scenario = {}) {
         return Promise.resolve(input.push ?? ok())
       }
       if (args[0] === 'merge-base') {
+        if (input.ancestorResult !== undefined) return Promise.resolve(input.ancestorResult)
         const result = remote === COMMIT ? 0 : 1
         return Promise.resolve({ exitCode: result, stdout: '', stderr: '' })
+      }
+      if (args[0] === 'fetch') {
+        return Promise.resolve(input.fetchFail === true ? failed('fetch failed') : ok())
       }
       return Promise.resolve(ok())
     },
@@ -146,6 +154,23 @@ function gitStub(input: Scenario = {}) {
 
 function pushCalls(calls: readonly Call[]): readonly Call[] {
   return calls.filter((call) => call.args[0] === '-c' && call.args[2] === 'push')
+}
+
+function missingReleaseGh(): CommandRunner {
+  return {
+    run(_command, args) {
+      if (args[0] === 'release' && args[1] === 'view') {
+        return Promise.resolve(failed('release not found'))
+      }
+      return Promise.resolve(failed(`unexpected gh ${args.join(' ')}`))
+    },
+  }
+}
+
+function publishPreparedRelease(
+  input: Parameters<typeof publishPreparedReleaseWithDeps>[0],
+): ReturnType<typeof publishPreparedReleaseWithDeps> {
+  return publishPreparedReleaseWithDeps({ gh: missingReleaseGh(), ...input })
 }
 
 describe('guarded release publication', () => {
@@ -391,5 +416,124 @@ describe('guarded release publication', () => {
     expect(result).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending', commit: COMMIT })
     expect(pushCalls(calls)).toEqual([])
     expect((await readReleaseState(root))?.phase).toBe('ci_pending')
+  })
+
+  it('refuses a push destination that differs from the prepared release repository', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const { git, calls } = gitStub({ url: 'https://github.com/owner/other-repo.git' })
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain('does not match the prepared release repository')
+    expect(pushCalls(calls)).toEqual([])
+  })
+
+  it('blocks an existing GitHub Release and an uncertain Release lookup before push', async () => {
+    for (const response of [
+      ok(JSON.stringify({ tagName: 'v1.2.4', isDraft: false, url: 'https://example.test/r' })),
+      failed('HTTP 503 service unavailable'),
+    ]) {
+      const root = await tempRoot()
+      await preparedRoot(root)
+      const { git, calls } = gitStub({ push: ok() })
+      const result = await publishPreparedRelease({
+        root,
+        git,
+        gh: { run: () => Promise.resolve(response) },
+        token: 'app-token',
+        config: configAt(root, true),
+        runId: 'run-1',
+        now: NOW,
+      })
+      expect(result.ok).toBe(false)
+      expect(pushCalls(calls)).toEqual([])
+    }
+  })
+
+  it('fetches remote ancestry before confirming a push to a descendant commit', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const descendant = 'f7'.repeat(20)
+    const accepted = gitStub({
+      remoteAfterPush: descendant,
+      ancestorResult: { exitCode: 0, stdout: '', stderr: '' },
+    })
+    const result = await publishPreparedRelease({
+      root,
+      git: accepted.git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending' })
+    expect(accepted.calls.some((call) => call.args[0] === 'fetch')).toBe(true)
+  })
+
+  it('keeps push_pending when remote ancestry cannot be read and preserves concurrent monitor fields', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const descendant = 'f8'.repeat(20)
+    const ambiguous = gitStub({
+      remoteAfterPush: descendant,
+      ancestorResult: { exitCode: 128, stdout: '', stderr: 'bad object' },
+    })
+    const unresolved = await publishPreparedRelease({
+      root,
+      git: ambiguous.git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(unresolved).toMatchObject({ ok: false, pending: true, phase: 'push_pending' })
+    expect((await readReleaseState(root))?.phase).toBe('push_pending')
+    expect(ambiguous.calls.some((call) => call.args[0] === 'fetch')).toBe(true)
+
+    const concurrentRoot = await tempRoot()
+    await preparedRoot(concurrentRoot)
+    const base = gitStub({ push: ok() })
+    const concurrent: CommandRunner = {
+      async run(command, args, options) {
+        if (args[0] === '-c' && args[2] === 'push') {
+          await updateReleaseState(concurrentRoot, (current) =>
+            current === undefined
+              ? undefined
+              : {
+                  ...current,
+                  phase: 'failed',
+                  workflowRun: { id: 42, status: 'completed', conclusion: 'failure' },
+                  escalation: { marker: 'marker', issue: 99, pending: false },
+                  lastErrorStage: 'ci',
+                  lastError: 'workflow failed',
+                },
+          )
+        }
+        return base.git.run(command, args, options)
+      },
+    }
+    const published = await publishPreparedRelease({
+      root: concurrentRoot,
+      git: concurrent,
+      token: 'app-token',
+      config: configAt(concurrentRoot, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(published.ok).toBe(true)
+    const state = await readReleaseState(concurrentRoot)
+    expect(state).toMatchObject({
+      phase: 'failed',
+      workflowRun: { id: 42, conclusion: 'failure' },
+      escalation: { marker: 'marker', issue: 99 },
+      lastErrorStage: 'ci',
+    })
   })
 })

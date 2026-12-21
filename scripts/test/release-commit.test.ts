@@ -22,6 +22,7 @@ interface FixtureInput {
   readonly files?: Readonly<Record<string, string>>
   readonly tags?: Readonly<Record<string, string | undefined>>
   readonly parents?: string
+  readonly baselineAncestor?: boolean
 }
 
 function fixture(input: FixtureInput): Command {
@@ -51,6 +52,11 @@ function fixture(input: FixtureInput): Command {
     }
     if (args[0] === 'rev-list') {
       return { status: 0, stdout: input.parents ?? `${SHA} ${PARENT}\n`, stderr: '' }
+    }
+    if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
+      return input.baselineAncestor === false
+        ? { status: 1, stdout: '', stderr: '' }
+        : { status: 0, stdout: '', stderr: '' }
     }
     if (args[0] === 'show') {
       const spec = args[1] ?? ''
@@ -170,6 +176,9 @@ describe('release commit message parsing', () => {
     expect(validateAutomatedReleaseCommit({ ...base, baselineTagExists: false }).join(' ')).toMatch(
       /does not exist/u,
     )
+    expect(validateAutomatedReleaseCommit({ ...base, baselineAncestor: false }).join(' ')).toMatch(
+      /does not point into the history of Release-Head/u,
+    )
     expect(validateAutomatedReleaseCommit({ ...base, soleParent: false }).join(' ')).toMatch(
       /single-parent/u,
     )
@@ -255,7 +264,7 @@ describe('release workflow commit gate', () => {
     [
       'missing trailers from an automated sender',
       'release: 1.2.4\n',
-      /without release trailers|malformed/u,
+      /without valid automated release metadata|malformed/u,
     ],
     ['missing notes', messageFor(), /notes file .* is missing/u],
     ['version mismatch', messageFor('1.2.5'), /does not match the repository version/u],
@@ -333,6 +342,47 @@ describe('release workflow commit gate', () => {
       previous_version: '1.2.4',
       publish: 'false',
     })
+  })
+
+  it('requires automated metadata from an automated sender regardless of the subject spelling', () => {
+    for (const message of ['release:1.2.4\n', 'Release v1.2.4\n']) {
+      const result = check({
+        automatedSender: true,
+        command: fixture({ message, tags: { 'v1.2.3': BASE } }),
+      })
+      expect(result.code).toBe(1)
+      expect(result.errors.join(' ')).toMatch(/automated sender changed the release version/u)
+    }
+  })
+
+  it('accepts valid manual prerelease and build metadata versions', () => {
+    for (const version of ['1.2.4-beta-test.1', '1.2.4+build.1']) {
+      const result = check({
+        command: fixture({
+          message: 'Release candidate\n',
+          version,
+          tags: { 'v1.2.3': BASE },
+        }),
+      })
+      expect(result.code).toBe(0)
+      expect(result.outputs).toMatchObject({
+        automated: 'false',
+        version,
+        publish: 'true',
+      })
+    }
+  })
+
+  it('refuses an automated Release-Base tag whose commit is outside Release-Head history', () => {
+    const result = check({
+      command: fixture({
+        message: messageFor(),
+        tags: { 'v1.2.3': BASE },
+        baselineAncestor: false,
+      }),
+    })
+    expect(result.code).toBe(1)
+    expect(result.errors.join(' ')).toMatch(/does not point into the history/u)
   })
 
   it('keeps the historical manual release subject on the generated-notes path', () => {

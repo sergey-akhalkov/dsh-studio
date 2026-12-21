@@ -144,6 +144,20 @@ describe('backlog registry', () => {
     expect(() => config(JSON.stringify({ jobs: [{ id: 'release', kind: 'publish' }] }))).toThrow(
       /jobs\[0\]\.kind.*publish.*release/u,
     )
+    expect(() =>
+      config(
+        JSON.stringify({
+          jobs: [{ id: 'release', rrule: 'DTSTART:20260230T061500Z\nRRULE:FREQ=DAILY' }],
+        }),
+      ),
+    ).toThrow(/invalid DTSTART/u)
+    expect(() =>
+      config(
+        JSON.stringify({
+          jobs: [{ id: 'release', rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY;INTERVAL=0' }],
+        }),
+      ),
+    ).toThrow(/invalid INTERVAL/u)
     // Every pre-existing kind remains accepted; monitor stays single.
     for (const kind of [
       'proposal',
@@ -169,6 +183,43 @@ describe('backlog registry', () => {
       ).toBe(true)
     }
     expect(config(undefined).jobs.filter((job) => job.kind === 'monitor')).toHaveLength(1)
+  })
+
+  it('preserves an existing custom release-id job with another kind and enabled defaulting to true', () => {
+    const resolved = config(
+      JSON.stringify({
+        jobs: [
+          {
+            id: 'release',
+            kind: 'discovery',
+            skill: 'backlog-docs',
+            cap: 1,
+            rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=WEEKLY',
+          },
+        ],
+      }),
+    )
+    const job = resolved.jobs.find((entry) => entry.id === 'release')
+    expect(job).toMatchObject({ kind: 'discovery', skill: 'backlog-docs', enabled: true })
+    expect(resolved.jobs.some((entry) => entry.kind === 'release')).toBe(false)
+  })
+
+  it('does not implicitly enable a new release-kind job without an explicit enabled true', () => {
+    const resolved = config(
+      JSON.stringify({
+        jobs: [
+          { id: 'release', enabled: false },
+          {
+            id: 'extra-release',
+            kind: 'release',
+            skill: 'backlog-release',
+            rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY',
+          },
+        ],
+      }),
+    )
+    expect(resolved.jobs.find((job) => job.id === 'extra-release')?.enabled).toBe(false)
+    expect(resolved.jobs.some((job) => job.kind === 'release' && job.enabled)).toBe(false)
   })
 
   it('ships the performance-tuning discovery job disabled with its daily 03:00 UTC rule', () => {

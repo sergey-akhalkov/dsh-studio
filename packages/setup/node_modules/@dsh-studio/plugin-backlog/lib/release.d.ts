@@ -26,6 +26,8 @@ export interface ReleaseChange {
     readonly name: string;
     readonly directory: string;
     readonly issues: readonly number[];
+    /** A bounded summary of the archived proposal for the release-note skill. */
+    readonly summary: string;
 }
 export interface ReleaseWindowPlan {
     readonly decision: ReleaseDecision;
@@ -64,6 +66,8 @@ export interface ReleasePlannerInput {
 }
 /** The next version for a bump; a prerelease releases its own core version on a patch batch. */
 export declare function nextVersion(current: string, bump: ReleaseBump): string;
+/** A bounded plain-text summary of one archived proposal for release notes. */
+export declare function proposalSummary(text: string): string;
 export interface ChangeClassification {
     readonly addsCapability: boolean;
     /** The removed capability or requirement, when the change removes one. */

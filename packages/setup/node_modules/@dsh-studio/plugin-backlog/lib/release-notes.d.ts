@@ -23,6 +23,7 @@ export interface ReleaseNotesEvidence {
         readonly name: string;
         readonly directory: string;
         readonly issues: readonly number[];
+        readonly summary: string;
     }[];
     readonly pullRequests: readonly {
         readonly number: number;

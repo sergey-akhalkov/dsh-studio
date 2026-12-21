@@ -133,7 +133,25 @@ describe('durable release state', () => {
     expect(String(nested.long)).toHaveLength(4000)
     expect(parsed.list as unknown[]).toHaveLength(100)
     expect(JSON.stringify(parsed)).not.toContain('secret-token')
+    await writeReleaseReport(root, 'run-1', {
+      reason: 'Authorization: Bearer synthetic-secret failed',
+      detail: 'https://x-access-token:synthetic-secret@github.com/owner/repo.git',
+      lastError: 'token=synthetic-secret',
+    })
+    const redacted = await readFile(releaseReportFile(root, 'run-1'), 'utf8')
+    expect(redacted).not.toContain('synthetic-secret')
+    expect(redacted).toContain('[REDACTED]')
+    await updateReleaseState(root, () =>
+      stateFixture({
+        lastError: 'Authorization: Bearer synthetic-secret failed; token=synthetic-secret',
+      }),
+    )
+    const stored = await readFile(releaseStateFile(root), 'utf8')
+    expect(stored).not.toContain('synthetic-secret')
     await expect(writeReleaseReport(root, '../escape', {})).rejects.toThrow(/report name/u)
+    const longRun = 'a'.repeat(121)
+    expect(releaseReportFile(root, longRun)).toContain(`${longRun}.json`)
+    expect(releaseReportFile(root, `${longRun}-publish`)).toContain(`${longRun}-publish.json`)
   })
 
   it('derives the UTC occurrence from the scheduled instant', () => {

@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { appTokenEnv } from './github.js';
 import { sanitizePublicContent } from './publisher.js';
+import { readReleaseState, redactReleaseSecrets } from './release-state.js';
+import { withStateLock } from './state.js';
 /**
  * One GitHub App escalation issue per unresolved release incident.
  *
@@ -46,7 +49,9 @@ function incidentBody(repository, state, marker) {
         `- Planned head: ${state.head}`,
         ...(state.preparedCommit === undefined ? [] : [`- Prepared commit: ${state.preparedCommit}`]),
         ...(state.workflowRun?.url === undefined ? [] : [`- Workflow run: ${state.workflowRun.url}`]),
-        ...(state.lastError === undefined ? [] : [`- Last error: ${state.lastError.slice(0, 300)}`]),
+        ...(state.lastError === undefined
+            ? []
+            : [`- Last error: ${redactReleaseSecrets(state.lastError).slice(0, 300)}`]),
         '',
         'Recovery: run `backlog_release status` to reconcile the release, then follow the recovery procedure in docs/releasing.md. Do not move an existing tag or bump the version again before reconciliation.',
         '',
@@ -75,149 +80,206 @@ function parseJson(text) {
 export async function ensureReleaseIncident(input) {
     const identity = releaseIdentityOf(input.state);
     const marker = incidentMarker(input.repository, identity);
-    const substantive = releaseIncidentSignature(input.state);
-    const options = {
-        cwd: input.root,
-        env: appTokenEnv(input.token),
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-    };
-    const fullBody = incidentBody(input.repository, input.state, marker);
-    let body = fullBody;
-    const fullCheck = sanitizePublicContent(fullBody);
-    if (!fullCheck.ok) {
-        // The last error may carry a private path; keep the deterministic incident
-        // payload without it rather than publishing the raw text.
-        const withoutError = incidentBody(input.repository, { ...input.state, lastError: undefined }, marker);
-        const retry = sanitizePublicContent(withoutError);
-        if (!retry.ok) {
-            return {
-                status: 'rejected',
-                marker,
-                substantive,
-                reason: `the release incident body was rejected by the public-content sanitizer (${retry.rule})`,
-            };
+    const lock = join(input.root, '.dsh', 'backlog', 'release', 'incidents', `${createHash('sha256').update(`${input.repository}\n${identity}`).digest('hex').slice(0, 32)}.json`);
+    return withStateLock(lock, async () => {
+        const latest = await readReleaseState(input.root).catch(() => undefined);
+        const state = latest !== undefined &&
+            latest.runId === input.state.runId &&
+            latest.version === input.state.version &&
+            latest.head === input.state.head
+            ? {
+                ...latest,
+                ...(latest.escalation === undefined && input.state.escalation !== undefined
+                    ? { escalation: input.state.escalation }
+                    : {}),
+            }
+            : input.state;
+        const substantive = releaseIncidentSignature(state);
+        const options = {
+            cwd: input.root,
+            env: appTokenEnv(input.token),
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        };
+        const fullBody = incidentBody(input.repository, state, marker);
+        let body = fullBody;
+        const fullCheck = sanitizePublicContent(fullBody);
+        if (!fullCheck.ok) {
+            // The last error may carry a private path; keep the deterministic incident
+            // payload without it rather than publishing the raw text.
+            const withoutError = incidentBody(input.repository, { ...state, lastError: undefined }, marker);
+            const retry = sanitizePublicContent(withoutError);
+            if (!retry.ok) {
+                return {
+                    status: 'rejected',
+                    marker,
+                    substantive,
+                    reason: `the release incident body was rejected by the public-content sanitizer (${retry.rule})`,
+                };
+            }
+            body = withoutError;
         }
-        body = withoutError;
-    }
-    const listed = await input.gh.run('gh', ['issue', 'list', '--state', 'all', '--limit', '100', '--json', 'number,body,url'], options);
-    if (listed.exitCode !== 0) {
-        return {
+        const pendingList = (reason) => ({
             status: 'pending',
             marker,
             substantive,
-            reason: `the release incident list could not be read: ${firstLine(listed.stderr)}; the escalation stays pending`,
-        };
-    }
-    const parsed = parseJson(listed.stdout);
-    if (!Array.isArray(parsed)) {
-        return {
-            status: 'pending',
-            marker,
-            substantive,
-            reason: 'the release incident list returned no issue list; the escalation stays pending',
-        };
-    }
-    const existing = parsed.find((entry) => isRecord(entry) &&
-        typeof entry.number === 'number' &&
-        typeof entry.body === 'string' &&
-        entry.body.includes(marker));
-    if (existing !== undefined) {
-        const issue = existing.number;
-        const url = typeof existing.url === 'string' ? existing.url : undefined;
-        if (input.state.escalation?.issue === issue &&
-            input.state.escalation.lastSubstantive === substantive) {
+            reason,
+        });
+        let existing;
+        const savedIssue = state.escalation?.issue;
+        if (typeof savedIssue === 'number' && Number.isSafeInteger(savedIssue) && savedIssue > 0) {
+            const viewedSaved = await input.gh.run('gh', ['issue', 'view', String(savedIssue), '--json', 'number,body,url'], options);
+            if (viewedSaved.exitCode === 0) {
+                const parsedSaved = parseJson(viewedSaved.stdout);
+                if (isRecord(parsedSaved) &&
+                    parsedSaved.number === savedIssue &&
+                    typeof parsedSaved.body === 'string' &&
+                    parsedSaved.body.includes(marker)) {
+                    existing = parsedSaved;
+                }
+            }
+            else if (!/not found|no issue|404/iu.test(`${viewedSaved.stderr}\n${viewedSaved.stdout}`)) {
+                return pendingList(`the saved release incident #${String(savedIssue)} could not be read: ${firstLine(viewedSaved.stderr)}; the escalation stays pending`);
+            }
+        }
+        if (existing === undefined) {
+            const apiPath = `repos/${input.repository}/issues?state=all&per_page=100`;
+            const listed = await input.gh.run('gh', ['api', '--paginate', '--slurp', apiPath], options);
+            if (listed.exitCode === 0) {
+                const parsed = parseJson(listed.stdout);
+                if (!Array.isArray(parsed)) {
+                    return pendingList('the release incident search returned no issue list; the escalation stays pending');
+                }
+                const issues = [];
+                for (const page of parsed) {
+                    if (Array.isArray(page))
+                        issues.push(...page);
+                    else
+                        issues.push(page);
+                }
+                existing = issues.find((entry) => isRecord(entry) &&
+                    typeof entry.number === 'number' &&
+                    typeof entry.body === 'string' &&
+                    entry.body.includes(marker));
+            }
+            else {
+                const fallback = await input.gh.run('gh', ['issue', 'list', '--state', 'all', '--limit', '100', '--json', 'number,body,url'], options);
+                if (fallback.exitCode !== 0) {
+                    return pendingList(`the release incident list could not be read: ${firstLine(fallback.stderr)}; the escalation stays pending`);
+                }
+                const parsed = parseJson(fallback.stdout);
+                if (!Array.isArray(parsed)) {
+                    return pendingList('the release incident list returned no issue list; the escalation stays pending');
+                }
+                if (parsed.length >= 100) {
+                    return pendingList('the release incident search reached its page limit without confirming the marker; the escalation stays pending');
+                }
+                existing = parsed.find((entry) => isRecord(entry) &&
+                    typeof entry.number === 'number' &&
+                    typeof entry.body === 'string' &&
+                    entry.body.includes(marker));
+            }
+        }
+        if (existing !== undefined) {
+            const issue = existing.number;
+            const url = typeof existing.url === 'string'
+                ? existing.url
+                : typeof existing.html_url === 'string'
+                    ? existing.html_url
+                    : undefined;
+            if (state.escalation?.issue === issue && state.escalation.lastSubstantive === substantive) {
+                return {
+                    status: 'unchanged',
+                    marker,
+                    issue,
+                    ...(url === undefined ? {} : { url }),
+                    substantive,
+                };
+            }
+            if (existing.body === body) {
+                return {
+                    status: 'unchanged',
+                    marker,
+                    issue,
+                    ...(url === undefined ? {} : { url }),
+                    substantive,
+                };
+            }
+            const edited = await input.gh.run('gh', ['issue', 'edit', String(issue), '--body', body], options);
+            if (edited.exitCode !== 0) {
+                return {
+                    status: 'pending',
+                    marker,
+                    issue,
+                    ...(url === undefined ? {} : { url }),
+                    substantive,
+                    reason: `the existing release incident #${String(issue)} could not be updated: ${firstLine(edited.stderr)}`,
+                };
+            }
             return {
-                status: 'unchanged',
+                status: 'updated',
                 marker,
                 issue,
                 ...(url === undefined ? {} : { url }),
                 substantive,
             };
         }
-        if (existing.body === body) {
+        const title = `Release incident: v${state.version === '' ? 'unreleased' : state.version} ${state.lastErrorStage ?? state.phase}`;
+        const created = await input.gh.run('gh', ['issue', 'create', '--title', title, '--body', body], options);
+        if (created.exitCode !== 0) {
             return {
-                status: 'unchanged',
+                status: 'pending',
                 marker,
-                issue,
-                ...(url === undefined ? {} : { url }),
                 substantive,
+                reason: `the release incident could not be created: ${firstLine(created.stderr) || `exit ${String(created.exitCode)}`}; the escalation stays pending`,
             };
         }
-        const edited = await input.gh.run('gh', ['issue', 'edit', String(issue), '--body', body], options);
-        if (edited.exitCode !== 0) {
+        const match = /\/issues\/(\d+)/u.exec(created.stdout);
+        const issue = match?.[1] === undefined ? undefined : Number(match[1]);
+        const url = created.stdout
+            .trim()
+            .split(/\s+/u)
+            .find((value) => /^https?:\/\//u.test(value));
+        if (issue === undefined || !Number.isSafeInteger(issue) || issue <= 0) {
+            return {
+                status: 'pending',
+                marker,
+                substantive,
+                reason: 'the created release incident carries no readable issue number; the next attempt checks the marker before creating again',
+            };
+        }
+        const verified = await input.gh.run('gh', ['issue', 'view', String(issue), '--json', 'number,body,url'], options);
+        if (verified.exitCode !== 0) {
             return {
                 status: 'pending',
                 marker,
                 issue,
                 ...(url === undefined ? {} : { url }),
                 substantive,
-                reason: `the existing release incident #${String(issue)} could not be updated: ${firstLine(edited.stderr)}`,
+                reason: `the created release incident #${String(issue)} could not be read back; the next attempt verifies the marker`,
             };
         }
+        const viewed = parseJson(verified.stdout);
+        if (!isRecord(viewed) ||
+            viewed.number !== issue ||
+            typeof viewed.body !== 'string' ||
+            !viewed.body.includes(marker)) {
+            return {
+                status: 'pending',
+                marker,
+                issue,
+                ...(url === undefined ? {} : { url }),
+                substantive,
+                reason: `the created release incident #${String(issue)} could not be verified by its marker`,
+            };
+        }
+        const verifiedUrl = typeof viewed.url === 'string' ? viewed.url : url;
         return {
-            status: 'updated',
+            status: 'created',
             marker,
             issue,
-            ...(url === undefined ? {} : { url }),
+            ...(verifiedUrl === undefined ? {} : { url: verifiedUrl }),
             substantive,
         };
-    }
-    const title = `Release incident: v${input.state.version === '' ? 'unreleased' : input.state.version} ${input.state.lastErrorStage ?? input.state.phase}`;
-    const created = await input.gh.run('gh', ['issue', 'create', '--title', title, '--body', body], options);
-    if (created.exitCode !== 0) {
-        return {
-            status: 'pending',
-            marker,
-            substantive,
-            reason: `the release incident could not be created: ${firstLine(created.stderr) || `exit ${String(created.exitCode)}`}; the escalation stays pending`,
-        };
-    }
-    const match = /\/issues\/(\d+)/u.exec(created.stdout);
-    const issue = match?.[1] === undefined ? undefined : Number(match[1]);
-    const url = created.stdout
-        .trim()
-        .split(/\s+/u)
-        .find((value) => /^https?:\/\//u.test(value));
-    if (issue === undefined || !Number.isSafeInteger(issue) || issue <= 0) {
-        return {
-            status: 'pending',
-            marker,
-            substantive,
-            reason: 'the created release incident carries no readable issue number; the next attempt checks the marker before creating again',
-        };
-    }
-    const verified = await input.gh.run('gh', ['issue', 'view', String(issue), '--json', 'number,body,url'], options);
-    if (verified.exitCode !== 0) {
-        return {
-            status: 'pending',
-            marker,
-            issue,
-            ...(url === undefined ? {} : { url }),
-            substantive,
-            reason: `the created release incident #${String(issue)} could not be read back; the next attempt verifies the marker`,
-        };
-    }
-    const viewed = parseJson(verified.stdout);
-    if (!isRecord(viewed) ||
-        viewed.number !== issue ||
-        typeof viewed.body !== 'string' ||
-        !viewed.body.includes(marker)) {
-        return {
-            status: 'pending',
-            marker,
-            issue,
-            ...(url === undefined ? {} : { url }),
-            substantive,
-            reason: `the created release incident #${String(issue)} could not be verified by its marker`,
-        };
-    }
-    const verifiedUrl = typeof viewed.url === 'string' ? viewed.url : url;
-    return {
-        status: 'created',
-        marker,
-        issue,
-        ...(verifiedUrl === undefined ? {} : { url: verifiedUrl }),
-        substantive,
-    };
+    });
 }
 export { RELEASE_PENDING_THRESHOLD_MS, releaseMonitorDecision } from './release-monitor.js';

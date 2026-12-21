@@ -66,6 +66,8 @@ export interface ReleaseState {
 }
 /** Bounded, sanitized snapshot of one run, written under the reports directory. */
 export type ReleaseReport = Readonly<Record<string, unknown>>;
+/** Remove authentication material from diagnostic strings before persisting them. */
+export declare function redactReleaseSecrets(text: string): string;
 export declare function releaseStateFile(root: string): string;
 export declare function releaseReportsDirectory(root: string): string;
 export declare function releaseReportFile(root: string, runId: string): string;

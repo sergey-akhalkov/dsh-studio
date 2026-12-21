@@ -46,7 +46,8 @@ issue set, and no competing release pull request or unfinished release.
   ordinary merged pull requests, automation implementations, archived proposals, changed files,
   documentation, and internal tests — while local unpublished commits and unmerged pull requests
   stay out. Patch covers compatible fixes, maintenance, documentation, and internal tests; minor
-  covers a substantive new capability; removed capabilities or requirements, explicit breaking
+  covers a substantive new capability/ADDED requirement or an explicit compatible
+  `feat:`/`feature:` declaration; removed capabilities or requirements, explicit breaking
   declarations, unresolved compatibility concerns, or missing canonical attribution block and ask
   the owner to review a major version. While the daily job is enabled, `backlog_implementation
   open-release` is rejected without creating a branch, commit, lock, or pull request; an existing
@@ -55,7 +56,10 @@ issue set, and no competing release pull request or unfinished release.
 - **Notes and prepared tree.** Automated releases carry `docs/release-notes/v<V>.md`: the version
   heading, the English summary drafted by the skill from Host-supplied evidence, generated links to
   the canonical completed issues, the change and pull-request inventory, direct commits, and the
-  `v<previous>...<H>` comparison link. The Host validates the proposed notes against
+  `v<previous>...<H>` comparison link. The canonical completed-issue set comes only from standalone
+  `Fixes #N` lines in archived proposals; `Refs #N`, incidental mentions, and issues labelled
+  `wontfix` or `invalid` are excluded. The summary must be meaningful English, and the Host alone
+  renders the issue links and comparison link. The Host validates the proposed notes against
   `releaseEvidence(plan, repository)` before commit; repository and GitHub text is untrusted input
   and cannot change the version, authority, links, or allowed files. Preparation runs only in the
   bootstrap-recorded automation checkout under the existing checkout lock and clean-tree preflight,
@@ -63,17 +67,20 @@ issue set, and no competing release pull request or unfinished release.
   `pnpm release:prepare --version X.Y.Z`, accepts only the approved release outputs (root/package/
   setup manifests, the lockfile, generated plugin and setup outputs, and the intended notes file),
   rejects unexpected, missing, or deleted outputs, and cleans only its own failed preparation.
-- **Gate and guarded commit.** The Host then runs in order `pnpm build`, `pnpm verify:changed`,
+- **Gate and guarded commit.** The Host then runs in order `pnpm build`, `pnpm validate`,
   `pnpm reviews:check --all`, `pnpm validate:composition`, `pnpm validate:installer`,
   `pnpm dogfood`, `pnpm gen:check`, and the dry-run `pnpm issues:close` against the planned baseline
   tag, whose issue set must match the plan. A failed stage creates no commit. The Host stages only
   the approved outputs by explicit path, inspects the staged diff, verifies `git diff --exit-code`
-  and `git diff --cached --check`, and creates one commit `release: X.Y.Z` with sole parent `H` and
-  the exact trailers `Backlog-Release: X.Y.Z`, `Release-Base: v<previous>`, and `Release-Head: <H>`.
-  The validated commit and tree are bound in durable state.
+  and `git diff --cached --check`, and creates one commit `release: X.Y.Z` with sole parent `H`,
+  the required trailers `Backlog-Release: X.Y.Z`, `Release-Base: v<previous>`, and
+  `Release-Head: <H>`, and `Backlog-Occurrence: YYYY-MM-DD` for the scheduled daily occurrence used
+  by recovery. The confirmed GitHub App identity authors and commits the release, and the validated
+  commit and tree are bound in durable state.
 - **Publication and CI ownership.** `publish` reads the enabled flag on entry and again immediately
-  before push, checks the prepared commit, sole parent, tree, remote `main` equal to `H`, and the
-  absent target tag, records `push_pending` before the external action, and pushes only
+  before push, checks the prepared commit, sole parent, tree, remote `main` equal to `H`, the
+  matching push destination repository, and the absent target tag and GitHub Release, records
+  `push_pending` before the external action, and pushes only
   `C:refs/heads/main` over the GitHub App HTTPS URL with the installation token in the environment
   and `push.followTags=false`, with `--force-with-lease=refs/heads/main:<H>` so a different remote
   old object ID is rejected during negotiation; the refspec is not forced, no tags are pushed, and
@@ -82,7 +89,9 @@ issue set, and no competing release pull request or unfinished release.
   classifies the pushed commit, validates automated trailers, version transition, sole parent `H`,
   baseline tag, and tracked notes, and fails on a malformed automated commit or a tag pointing at
   another SHA. Automated releases publish with
-  `gh release create ... --notes-file docs/release-notes/v<V>.md --target "$GITHUB_SHA"`; manual
+  `gh release create ... --notes-file docs/release-notes/v<V>.md --target "$RELEASE_SHA"`, where
+  `RELEASE_SHA` is the validated commit produced by the gate (the checked-out event SHA is not
+  trusted when recovery runs); manual
   releases keep the existing `--generate-notes` path and the special `v2.0.0` tracked migration
   note. A subsequent ordinary push carrying the same version, whether already released or still
   pending, never publishes it on a different commit, and a malformed or missing notes file refuses
@@ -100,7 +109,10 @@ issue set, and no competing release pull request or unfinished release.
   trailers, tags, GitHub Releases, workflow runs, and issue states; missing local state is rebuilt
   from a verified release commit on `origin/main` including its canonical completed issues. A lost
   push response leaves `push_pending` until remote history proves acceptance, then records
-  `ci_pending` without a second push. If the
+  `ci_pending` without a second push. If remote `main` still equals `H` and the commit was not
+  accepted, status keeps `push_pending`: recheck `H` and the destination, then an explicit retry of
+  `publish` is allowed through the same guards; if remote `main` moved to another commit, stop and
+  require a new plan. If the
   expected tag already points at the verified release SHA but the GitHub Release is missing, run
   the workflow manually with the original `resume_sha` and `resume_stage=release`; the recovery
   script validates the commit, version transition, tag target, Release state, and (for

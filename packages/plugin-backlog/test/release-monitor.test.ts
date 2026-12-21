@@ -105,6 +105,31 @@ describe('release monitor decision', () => {
     }
   })
 
+  it('anchors the two-hour threshold at the publication attempt start across phase changes', () => {
+    const oldAttempt = new Date(NOW - RELEASE_PENDING_THRESHOLD_MS).toISOString()
+    const laterPhase = new Date(NOW - 60_000).toISOString()
+    const transitioned = stateFixture({
+      phase: 'ci_pending',
+      timestamps: {
+        createdAt: oldAttempt,
+        updatedAt: laterPhase,
+        phaseChangedAt: laterPhase,
+        pushedAt: oldAttempt,
+      },
+    })
+    expect(releaseMonitorDecision(transitioned, NOW).decision).toBe('escalate')
+    const recentAttempt = stateFixture({
+      phase: 'closing_issues',
+      timestamps: {
+        createdAt: oldAttempt,
+        updatedAt: laterPhase,
+        phaseChangedAt: oldAttempt,
+        pushedAt: new Date(NOW - 60_000).toISOString(),
+      },
+    })
+    expect(releaseMonitorDecision(recentAttempt, NOW).decision).toBe('observe')
+  })
+
   it('creates no incident for completed, no_changes, or deferred outcomes', () => {
     for (const phase of ['completed', 'no_changes', 'deferred'] as const) {
       expect(releaseMonitorDecision(stateFixture({ phase }), NOW).decision).toBe('none')

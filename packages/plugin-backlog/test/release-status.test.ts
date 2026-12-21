@@ -555,6 +555,7 @@ describe('release reconciliation', () => {
           published = await publishPreparedRelease({
             root,
             git: publishGit,
+            gh: baseGh,
             token: 'token',
             config: parseBacklogConfig(
               JSON.stringify({ jobs: [{ id: 'release', enabled: true }] }),
@@ -582,6 +583,103 @@ describe('release reconciliation', () => {
     expect(state?.timestamps.pushedAt).toBe(
       published?.state?.timestamps.pushedAt ?? 'missing pushedAt',
     )
+  })
+
+  it('escalates an explicit CI failure even when the GitHub Release is published', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () =>
+      stateFixture({
+        phase: 'ci_pending',
+        timestamps: {
+          createdAt: new Date(NOW - 60_000).toISOString(),
+          updatedAt: new Date(NOW - 60_000).toISOString(),
+          phaseChangedAt: new Date(NOW - 60_000).toISOString(),
+          pushedAt: new Date(NOW - 60_000).toISOString(),
+        },
+      }),
+    )
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      release: {},
+      run: {
+        databaseId: 1,
+        status: 'completed',
+        conclusion: 'failure',
+        url: 'https://github.com/owner/repo/actions/runs/1',
+        name: 'release',
+        headSha: COMMIT,
+      },
+      issues: { 7: { number: 7, state: 'CLOSED', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.phase).toBe('failed')
+    expect(result.observation.recoveryStage).toBe('close-issues')
+    expect(result.incident?.status).toBe('created')
+    expect(stub.counts().createCalls).toBe(1)
+  })
+
+  it.each([
+    ['without a GitHub Release', undefined],
+    ['with a GitHub Release', {}],
+  ])('blocks and escalates a matching tag outside main %s', async (_label, release) => {
+    const root = await tempRoot()
+    const stub = fixture({
+      remoteMain: HEAD,
+      tag: COMMIT,
+      presentOnMain: false,
+      ...(release === undefined ? {} : { release }),
+    })
+    const observation = await observeRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      state: stateFixture(),
+      now: NOW,
+    })
+    expect(observation.phase).toBe('blocked')
+    expect(observation.incident).toBe('inconsistent')
+    expect(observation.reason).toContain('not on origin/main')
+  })
+
+  it('recovers a release commit far beyond the last fifty commits and does not cap the history read', async () => {
+    const root = await tempRoot()
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+    const filler = Array.from(
+      { length: 60 },
+      (_, index) =>
+        `${String(index).padStart(40, '0')}\u001fchore: filler ${String(index)}\u001e\n`,
+    ).join('')
+    const log = `${filler}${COMMIT}\u001f${message}\u001e\n`
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      presentOnMain: true,
+      log,
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.found).toBe(true)
+    const logCall = stub.git.calls.find(
+      (call) => call.args[0] === 'log' && call.args.includes('origin/main'),
+    )
+    expect(logCall?.args).not.toContain('-n')
+    expect((await readReleaseState(root))?.preparedCommit).toBe(COMMIT)
   })
 
   it('keeps the prepare report when status runs with the same runId', async () => {

@@ -1,4 +1,5 @@
 import type { CommandRunner } from './command.js';
+import { type IdentityRecord } from './state.js';
 /**
  * The one guarded release commit and the issue-closeout preview comparison.
  *
@@ -38,6 +39,10 @@ export interface StageAndCommitInput {
     readonly version: string;
     readonly baselineTag: string;
     readonly occurrence?: string;
+    /** The tree SHA bound by preparation and validation. */
+    readonly expectedTree?: string;
+    /** The installed app identity; read from the checkout when omitted. */
+    readonly appIdentity?: Pick<IdentityRecord, 'appLogin' | 'appAccountId'>;
     readonly signal?: AbortSignal;
 }
 export type StageAndCommitResult = {

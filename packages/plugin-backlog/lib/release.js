@@ -39,6 +39,26 @@ function parseJson(text, what) {
         return fail(`${what} returned unreadable JSON`);
     }
 }
+/** Flatten the page arrays `gh api --paginate --slurp` prints into one list. */
+function flattenedPages(parsed, what) {
+    if (!Array.isArray(parsed))
+        fail(`${what} did not return a list`);
+    const entries = [];
+    for (const page of parsed) {
+        if (Array.isArray(page))
+            entries.push(...page);
+        else
+            entries.push(page);
+    }
+    return entries;
+}
+async function paginatedGhApi(input) {
+    const result = await input.gh.run('gh', ['api', '--paginate', '--slurp', input.endpoint], input.tokenOptions);
+    if (result.exitCode !== 0) {
+        fail(`${input.what} could not be read: ${firstLine(result.stderr)}`);
+    }
+    return flattenedPages(parseJson(result.stdout, input.what), input.what);
+}
 /** The next version for a bump; a prerelease releases its own core version on a patch batch. */
 export function nextVersion(current, bump) {
     const match = VERSION_TEXT.exec(current.trim());
@@ -77,12 +97,37 @@ function headingSection(text, heading) {
 function withoutComments(text) {
     return text.replace(/<!--[\s\S]*?-->/gu, '');
 }
+const MAX_CHANGE_SUMMARY = 1200;
+/** A bounded plain-text summary of one archived proposal for release notes. */
+export function proposalSummary(text) {
+    return withoutComments(text)
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter((line) => line !== '' &&
+        !line.startsWith('#') &&
+        !/^(?:Fixes|Refs) #\d+$/u.test(line) &&
+        !/^[-*]\s+(?:none|n\/a)\.?$/iu.test(line))
+        .join(' ')
+        .replace(/\s+/gu, ' ')
+        .trim()
+        .slice(0, MAX_CHANGE_SUMMARY);
+}
+/** Explicit unresolved compatibility concerns recorded in commit or proposal text. */
+function compatibilityConcerns(text) {
+    const concerns = [];
+    for (const line of withoutComments(text).split(/\r?\n/u)) {
+        const match = /^\s*(?:unresolved\s+)?compatibility concern:\s*(.+)$/iu.exec(line);
+        if (match?.[1] !== undefined && match[1].trim() !== '')
+            concerns.push(match[1].trim());
+    }
+    return concerns;
+}
 /** Whether a section carries substantive content; a blank, comment-only, or "None." template does not. */
 function hasContent(text) {
     return withoutComments(text)
         .split(/\r?\n/u)
         .some((line) => {
-        const trimmed = line.trim();
+        const trimmed = line.trim().replace(/^[-*]\s+/u, '');
         return trimmed !== '' && !/^(?:none|n\/a)\.?$/iu.test(trimmed);
     });
 }
@@ -96,7 +141,7 @@ export function classifyChangeText(text) {
     const removed = headingSection(text, '### Removed Capabilities');
     const added = headingSection(text, '## ADDED Requirements');
     const removedRequirements = headingSection(text, '## REMOVED Requirements');
-    const addsCapability = /^\s*-\s+\S/mu.test(newCapabilities) || hasContent(added);
+    const addsCapability = hasContent(newCapabilities) || hasContent(added);
     const removal = hasContent(removed)
         ? 'a removed capability'
         : hasContent(removedRequirements)
@@ -302,6 +347,18 @@ export async function planReleaseWindow(input) {
         issues: [],
         excludedIssues: [],
     };
+    let repositoryOwner = '';
+    if (input.gh !== undefined) {
+        const repository = await input.gh.run('gh', ['repo', 'view', '--json', 'nameWithOwner'], tokenOptions);
+        const parsedRepository = repository.exitCode === 0 ? parseJson(repository.stdout, 'gh repo view') : undefined;
+        const repositoryName = isRecord(parsedRepository) && typeof parsedRepository.nameWithOwner === 'string'
+            ? parsedRepository.nameWithOwner
+            : '';
+        if (repository.exitCode !== 0 || !/^[^/]+\/[^/]+$/u.test(repositoryName)) {
+            fail('the repository identity could not be read; no implementation merge can be confirmed');
+        }
+        repositoryOwner = repositoryName.split('/')[0];
+    }
     /** Every published stable release tag the checkout carries whose target is on `head` history. */
     const applicableTags = [];
     if (input.gh === undefined) {
@@ -316,32 +373,27 @@ export async function planReleaseWindow(input) {
         }
     }
     else {
-        // shortcut: 100 published releases; a repository with more history needs
-        // pagination before the applicable baseline can fall outside this page.
-        const releases = await input.gh.run('gh', ['release', 'list', '--limit', '100', '--json', 'tagName,isDraft,isPrerelease,publishedAt'], tokenOptions);
-        if (releases.exitCode !== 0) {
-            fail(`the published releases could not be read: ${firstLine(releases.stderr)}`);
-        }
-        const parsed = parseJson(releases.stdout, 'gh release list');
-        if (!Array.isArray(parsed))
-            fail('gh release list did not return a list');
-        if (parsed.length >= 100) {
-            fail('gh release list reached its 100-release page limit; pagination is required before the release baseline can be decided');
-        }
+        const parsed = await paginatedGhApi({
+            gh: input.gh,
+            root: input.root,
+            tokenOptions,
+            endpoint: 'repos/{owner}/{repo}/releases?per_page=100',
+            what: 'the published releases',
+        });
         const published = [];
         for (const entry of parsed) {
-            if (!isRecord(entry) || typeof entry.tagName !== 'string') {
-                fail('gh release list returned a malformed release entry');
+            if (!isRecord(entry) || typeof entry.tag_name !== 'string') {
+                fail('the published releases returned a malformed release entry');
             }
-            if (entry.isDraft === true || entry.isPrerelease === true)
+            if (entry.draft === true || entry.prerelease === true)
                 continue;
-            const version = STABLE_TAG.exec(entry.tagName)?.[1];
+            const version = STABLE_TAG.exec(entry.tag_name)?.[1];
             if (version === undefined)
                 continue;
             published.push({
-                tag: entry.tagName,
+                tag: entry.tag_name,
                 version,
-                publishedAt: typeof entry.publishedAt === 'string' ? entry.publishedAt : '',
+                publishedAt: typeof entry.published_at === 'string' ? entry.published_at : '',
             });
         }
         published.sort((left, right) => right.publishedAt.localeCompare(left.publishedAt));
@@ -448,52 +500,50 @@ export async function planReleaseWindow(input) {
     }
     state.issues = [...window.value.issues];
     let mergedPullRequests = [];
-    let repositoryOwner = '';
     if (input.gh !== undefined) {
-        const repository = await input.gh.run('gh', ['repo', 'view', '--json', 'nameWithOwner'], tokenOptions);
-        const parsedRepository = repository.exitCode === 0 ? parseJson(repository.stdout, 'gh repo view') : undefined;
-        const repositoryName = isRecord(parsedRepository) && typeof parsedRepository.nameWithOwner === 'string'
-            ? parsedRepository.nameWithOwner
-            : '';
-        if (repository.exitCode !== 0 || !/^[^/]+\/[^/]+$/u.test(repositoryName)) {
-            fail('the repository identity could not be read; no implementation merge can be confirmed');
-        }
-        repositoryOwner = repositoryName.split('/')[0];
-        // shortcut: 100 merged pull requests; a window with more merges classifies
-        // its older commits as direct commits, so paginate before a window can exceed that.
-        const merged = await input.gh.run('gh', [
-            'pr',
-            'list',
-            '--state',
-            'merged',
-            '--limit',
-            '100',
-            '--json',
-            'number,headRefName,baseRefName,mergeCommit,title,body,author,headRepositoryOwner',
-        ], tokenOptions);
-        if (merged.exitCode !== 0) {
-            fail(`the merged pull requests could not be read: ${firstLine(merged.stderr)}`);
-        }
-        const mergedParsed = parseJson(merged.stdout, 'gh pr list');
-        if (Array.isArray(mergedParsed) && mergedParsed.length >= 100) {
-            fail('gh pr list (merged) reached its 100-pull-request page limit; pagination is required before the release window can be decided');
-        }
-        mergedPullRequests = parsePullRequests(mergedParsed, 'gh pr list');
-        const open = await input.gh.run('gh', ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,headRefName'], tokenOptions);
-        if (open.exitCode !== 0) {
-            fail(`the open pull requests could not be read: ${firstLine(open.stderr)}`);
-        }
-        const openList = parseJson(open.stdout, 'gh pr list');
-        if (!Array.isArray(openList))
-            fail('gh pr list (open) did not return a list');
-        if (openList.length >= 100) {
-            fail('gh pr list (open) reached its 100-pull-request page limit; pagination is required before competing release pull requests can be ruled out');
-        }
+        const normalizePullRequest = (entry) => {
+            if (!isRecord(entry))
+                return entry;
+            const head = isRecord(entry.head) ? entry.head : undefined;
+            const base = isRecord(entry.base) ? entry.base : undefined;
+            const author = isRecord(entry.user) ? entry.user : undefined;
+            const headRepo = head !== undefined && isRecord(head.repo) ? head.repo : undefined;
+            const owner = headRepo !== undefined && isRecord(headRepo.owner) ? headRepo.owner : undefined;
+            return {
+                number: entry.number,
+                headRefName: head?.ref,
+                baseRefName: base?.ref,
+                title: entry.title,
+                body: entry.body,
+                ...(typeof entry.merge_commit_sha === 'string' && entry.merge_commit_sha !== ''
+                    ? { mergeCommit: { oid: entry.merge_commit_sha } }
+                    : {}),
+                ...(author === undefined ? {} : { author: { login: author.login, id: author.id } }),
+                ...(owner === undefined ? {} : { headRepositoryOwner: { login: owner.login } }),
+            };
+        };
+        const mergedParsed = (await paginatedGhApi({
+            gh: input.gh,
+            root: input.root,
+            tokenOptions,
+            endpoint: 'repos/{owner}/{repo}/pulls?state=closed&per_page=100',
+            what: 'the merged pull requests',
+        }))
+            .filter((entry) => !isRecord(entry) || entry.merged_at !== null)
+            .map(normalizePullRequest);
+        mergedPullRequests = parsePullRequests(mergedParsed, 'the merged pull requests');
+        const openList = (await paginatedGhApi({
+            gh: input.gh,
+            root: input.root,
+            tokenOptions,
+            endpoint: 'repos/{owner}/{repo}/pulls?state=open&per_page=100',
+            what: 'the open pull requests',
+        })).map(normalizePullRequest);
         for (const entry of openList) {
             if (!isRecord(entry) ||
                 typeof entry.number !== 'number' ||
                 typeof entry.headRefName !== 'string') {
-                fail('gh pr list (open) returned a malformed pull request entry');
+                fail('the open pull requests returned a malformed pull request entry');
             }
             if (!entry.headRefName.startsWith(RELEASE_PREFIX))
                 continue;
@@ -583,11 +633,13 @@ export async function planReleaseWindow(input) {
         }
     }
     const classifications = new Map();
+    const recordedConcerns = [];
     let archivedFeature = false;
     let archivedBreaking = false;
     const archivedBlockers = [];
     for (const directory of [...archived].sort()) {
         const proposal = await readRevisionFile(input.git, head, `${directory}/proposal.md`, options);
+        recordedConcerns.push(...compatibilityConcerns(proposal));
         for (const artifact of ['design.md', 'tasks.md']) {
             const shownArtifact = await input.git.run('git', ['show', `${head}:${directory}/${artifact}`], options);
             if (shownArtifact.exitCode !== 0) {
@@ -655,6 +707,7 @@ export async function planReleaseWindow(input) {
             name,
             directory,
             issues: window.value.changes.get(name) ?? [],
+            summary: proposalSummary(proposal),
         });
     }
     const dependencyMerges = inWindow.filter((entry) => entry.headRefName.startsWith('automation/dependencies/'));
@@ -719,26 +772,19 @@ export async function planReleaseWindow(input) {
     // Eligibility: a completed issue the tracker closed as wontfix or invalid is
     // not released content. The caller reads the labels; the Host owns the rule.
     if (input.gh !== undefined && state.issues.length > 0) {
-        // shortcut: 200 issues; a completed set beyond one page leaves the extra
-        // labels unread, so paginate when a release can complete more issues.
-        const listedIssues = await input.gh.run('gh', ['issue', 'list', '--state', 'all', '--limit', '200', '--json', 'number,labels'], tokenOptions);
-        if (listedIssues.exitCode !== 0) {
-            fail(`the issue labels could not be read: ${firstLine(listedIssues.stderr)}`);
-        }
-        const parsed = parseJson(listedIssues.stdout, 'gh issue list');
-        if (!Array.isArray(parsed))
-            fail('gh issue list did not return a list');
-        if (parsed.length >= 200) {
-            fail('gh issue list reached its 200-issue page limit; pagination is required before issue eligibility can be decided');
-        }
         const labels = new Map();
-        for (const entry of parsed) {
+        for (const issue of state.issues) {
+            const shown = await input.gh.run('gh', ['api', `repos/{owner}/{repo}/issues/${String(issue)}`], tokenOptions);
+            if (shown.exitCode !== 0) {
+                fail(`the labels of completed issue #${String(issue)} could not be read: ${firstLine(shown.stderr)}`);
+            }
+            const entry = parseJson(shown.stdout, `the completed issue #${String(issue)}`);
             if (!isRecord(entry) || typeof entry.number !== 'number' || !Array.isArray(entry.labels)) {
-                fail('gh issue list returned a malformed issue entry');
+                fail(`the completed issue #${String(issue)} returned a malformed issue entry`);
             }
             const names = entry.labels.map((label) => {
                 if (!isRecord(label) || typeof label.name !== 'string') {
-                    fail(`gh issue list returned a malformed label on issue #${String(entry.number)}`);
+                    fail(`the completed issue #${String(issue)} returned a malformed label`);
                 }
                 return label.name;
             });
@@ -758,7 +804,7 @@ export async function planReleaseWindow(input) {
     let feature = archivedFeature;
     let breaking = archivedBreaking;
     for (const entry of inWindow) {
-        if (!entry.headRefName.startsWith(IMPLEMENTATION_PREFIX))
+        if (!confirmedAutomation(entry))
             continue;
         const missing = attributedIssues(entry.body).filter((issue) => !canonicalIssues.has(issue));
         if (missing.length === 0)
@@ -767,7 +813,7 @@ export async function planReleaseWindow(input) {
             .map((issue) => `#${String(issue)}`)
             .join(', ')} but the archived proposals carry no completion directive for it`);
     }
-    for (const record of commitLog) {
+    for (const record of rawLog) {
         const declared = declaredClassification(record.text.trim(), bodyByCommit.get(record.sha) ?? '');
         if (declared === 'breaking') {
             breaking = true;
@@ -776,11 +822,15 @@ export async function planReleaseWindow(input) {
         if (declared === 'feature')
             feature = true;
     }
-    for (const concern of input.concerns ?? []) {
-        if (concern.trim() === '')
-            continue;
+    for (const record of rawLog) {
+        recordedConcerns.push(...compatibilityConcerns(bodyByCommit.get(record.sha) ?? ''));
+    }
+    const concerns = [
+        ...new Set([...(input.concerns ?? []), ...recordedConcerns].map((concern) => concern.trim())),
+    ].filter((concern) => concern !== '');
+    for (const concern of concerns) {
         breaking = true;
-        blockers.push(`an unresolved compatibility concern: ${concern.trim()}`);
+        blockers.push(`an unresolved compatibility concern: ${concern}`);
     }
     if (blockers.length > 0) {
         return finishPlan(state, {

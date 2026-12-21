@@ -11,7 +11,12 @@ import {
   readReleaseState,
   updateReleaseState,
 } from '../src/host/release-state.ts'
-import { acquireCheckoutLock, readCheckoutLock, releaseCheckoutLock } from '../src/host/state.ts'
+import {
+  acquireCheckoutLock,
+  readCheckoutLock,
+  releaseCheckoutLock,
+  writeIdentity,
+} from '../src/host/state.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -26,6 +31,12 @@ async function tempRoot(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'backlog-release-gate-'))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
+  await writeIdentity(root, {
+    appLogin: 'dsh-agent[bot]',
+    appAccountId: 4242,
+    ownerLogin: 'owner',
+    monitorLogin: 'dsh-agent[bot]',
   })
   return root
 }
@@ -90,7 +101,7 @@ describe('complete local release gate', () => {
   it('runs the exact gate sequence through pnpm in the prepared checkout', async () => {
     expect(RELEASE_GATE_STEPS).toEqual([
       'pnpm build',
-      'pnpm verify:changed',
+      'pnpm validate',
       'pnpm reviews:check --all',
       'pnpm validate:composition',
       'pnpm validate:installer',
@@ -164,7 +175,8 @@ describe('complete local release gate', () => {
     expect(result.ok).toBe(true)
     const last = runner.calls.at(-1)
     expect(last?.args).toEqual(
-      commandInvocation('pnpm', ['run', 'issues:close', '--', '--json', '--from', 'v6.1.0']).args,
+      commandInvocation('pnpm', ['--silent', 'run', 'issues:close', '--json', '--from', 'v6.1.0'])
+        .args,
     )
   })
 })
@@ -359,6 +371,26 @@ describe('isolated release preparation preflight', () => {
         return ok(JSON.stringify({ from: 'v1.2.3', to: head, changes: [], issues: [] }))
       }
       if (command === 'gh') {
+        if (args[0] === 'api') {
+          const endpoint = args.at(-1) ?? ''
+          if (endpoint.includes('/releases')) {
+            return ok(
+              JSON.stringify([
+                {
+                  tag_name: 'v1.2.3',
+                  draft: false,
+                  prerelease: false,
+                  published_at: '2026-01-01T00:00:00Z',
+                },
+              ]),
+            )
+          }
+          if (endpoint.includes('/pulls?')) return ok('[]')
+          if (/\/issues\/\d+$/u.test(endpoint)) {
+            return ok(JSON.stringify({ number: Number(endpoint.split('/').pop()), labels: [] }))
+          }
+          return ok('[]')
+        }
         if (args[0] === 'repo' && args[1] === 'view') {
           return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
         }
@@ -457,6 +489,7 @@ describe('isolated release preparation preflight', () => {
       if (args[0] === 'fetch') return ok()
       if (args[0] === 'rev-parse' && args[1] === 'origin/main') return ok(`${head}\n`)
       if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return ok('main\n')
+      if (args[0] === 'merge-base') return ok()
       if (args[0] === 'rev-parse' && args.includes('refs/tags/v1.2.3^{commit}')) {
         return ok(`${baseline}\n`)
       }
@@ -617,6 +650,26 @@ describe('isolated release preparation preflight', () => {
     })
     const gh = new Stub((command, args) => {
       if (command !== 'gh') return failed(`unexpected ${command}`)
+      if (args[0] === 'api') {
+        const endpoint = args.at(-1) ?? ''
+        if (endpoint.includes('/releases')) {
+          return ok(
+            JSON.stringify([
+              {
+                tag_name: 'v1.2.3',
+                draft: false,
+                prerelease: false,
+                published_at: '2026-12-01T00:00:00Z',
+              },
+            ]),
+          )
+        }
+        if (endpoint.includes('/pulls?')) return ok('[]')
+        if (/\/issues\/\d+$/u.test(endpoint)) {
+          return ok(JSON.stringify({ number: Number(endpoint.split('/').pop()), labels: [] }))
+        }
+        return ok('[]')
+      }
       if (args[0] === 'repo' && args[1] === 'view') {
         return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
       }
@@ -655,6 +708,7 @@ describe('isolated release preparation preflight', () => {
       repository: 'owner/repo',
       runId: 'new-run',
       now,
+      summary: 'Prepare the next release.',
       lockWaitMs: 0,
     })
     expect(result.ok).toBe(false)

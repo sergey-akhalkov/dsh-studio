@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
+import { valid as validSemver } from 'semver'
 import {
   isAutomatedSender,
   parseReleaseCommitMessage,
@@ -17,7 +18,6 @@ import {
  */
 
 const SHA = /^[0-9a-f]{40}$/u
-const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z-]+)*)?$/u
 
 export interface CommandResult {
   readonly status: number | null
@@ -108,8 +108,8 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
       return fail(`the pushed setup manifest could not be read: ${detailOf(setupVersion)}`)
     }
     const version = parseVersion(setupVersion.stdout)
-    if (version === undefined || !VERSION.test(version)) {
-      return fail('the pushed setup manifest carries no stable X.Y.Z version')
+    if (version === undefined || validSemver(version) === null) {
+      return fail('the pushed setup manifest carries no valid semver version')
     }
     const rootManifest = command('git', ['show', `${sha}:package.json`])
     if (rootManifest.status === 0) {
@@ -127,6 +127,17 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
       const parsed = parseVersion(previousManifest.stdout)
       previousVersion = parsed ?? ''
     }
+    const changed = previousVersion === '' || previousVersion !== version
+    if (changed && automatedSender) {
+      const classifiedForSender = parseReleaseCommitMessage(message.stdout, {
+        automatedSender: true,
+      })
+      if (classifiedForSender.kind !== 'automated') {
+        return fail(
+          'an automated sender changed the release version without valid automated release metadata; the automated release commit is malformed or missing',
+        )
+      }
+    }
     const classified = parseReleaseCommitMessage(message.stdout, { automatedSender })
     if (classified.kind === 'malformed') {
       return fail(`the pushed automated release commit is malformed: ${classified.reason}`)
@@ -139,6 +150,10 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         '--quiet',
         `refs/tags/${trailers.baselineTag}^{commit}`,
       ])
+      const ancestor =
+        baseline.status === 0
+          ? command('git', ['merge-base', '--is-ancestor', baseline.stdout.trim(), parent ?? sha])
+          : undefined
       const notes = command('git', ['show', `${sha}:docs/release-notes/v${trailers.version}.md`])
       const problems = validateAutomatedReleaseCommit({
         trailers,
@@ -146,6 +161,7 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         version,
         parentVersion: previousVersion,
         baselineTagExists: baseline.status === 0,
+        ...(ancestor === undefined ? {} : { baselineAncestor: ancestor.status === 0 }),
         soleParent,
         ...(parent === undefined ? {} : { parentCommit: parent }),
         notesContent: notes.status === 0 ? notes.stdout : undefined,
@@ -186,7 +202,6 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         reason,
       }
     }
-    const changed = previousVersion === '' || previousVersion !== version
     const tag = command('git', [
       'rev-parse',
       '--verify',

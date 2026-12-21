@@ -259,6 +259,7 @@ describe('isolated release pipeline end to end', () => {
     const published = await publishPreparedRelease({
       root: fixture.automation,
       git: wrapper,
+      gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
       runId: 'run-e2e',
@@ -321,6 +322,7 @@ describe('isolated release pipeline end to end', () => {
     const rejected = await publishPreparedRelease({
       root: fixture.automation,
       git: wrapper,
+      gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
       runId: 'run-e2e',
@@ -349,6 +351,7 @@ describe('isolated release pipeline end to end', () => {
     const first = await publishPreparedRelease({
       root: fixture.automation,
       git: wrapper,
+      gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
       runId: 'run-e2e',
@@ -362,6 +365,7 @@ describe('isolated release pipeline end to end', () => {
     const retried = await publishPreparedRelease({
       root: fixture.automation,
       git: wrapper,
+      gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
       runId: 'run-e2e',
@@ -393,12 +397,7 @@ describe('isolated release pipeline end to end', () => {
     expect(failed.incident?.status).toBe('created')
     expect(failedGh.creates()).toBe(1)
     // A confirmed tag without its GitHub Release is partial publication: resume the release stage.
-    git(fixture.automation, [
-      'push',
-      '-q',
-      'origin',
-      `${fixture.commit}:refs/heads/release-candidate`,
-    ])
+    git(fixture.automation, ['push', '-q', 'origin', `${fixture.commit}:refs/heads/main`])
     git(fixture.remote, ['tag', 'v1.2.4', fixture.commit])
     git(fixture.automation, ['fetch', '-q', '--tags', 'origin'])
     await updateReleaseState(fixture.automation, (current) =>
@@ -462,6 +461,7 @@ describe('isolated release pipeline end to end', () => {
     const before = await publishPreparedRelease({
       root: fixture.automation,
       git: wrapper,
+      gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: parseBacklogConfig(undefined, fixture.automation),
       runId: 'run-e2e',
@@ -474,6 +474,7 @@ describe('isolated release pipeline end to end', () => {
     const pushed = await publishPreparedRelease({
       root: fixture.automation,
       git: wrapper,
+      gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
       runId: 'run-e2e',

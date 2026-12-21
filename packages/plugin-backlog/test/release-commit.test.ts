@@ -11,17 +11,29 @@ const HEAD = 'a1'.repeat(20)
 const COMMIT = 'b2'.repeat(20)
 const TREE = 'c3'.repeat(20)
 const NOTES = 'docs/release-notes/v1.2.4.md'
+const IDENTITY = { appLogin: 'dsh-agent[bot]', appAccountId: 4242 } as const
+const IDENTITY_LINE =
+  'dsh-agent[bot]\u001f4242+dsh-agent[bot]@users.noreply.github.com\u001fdsh-agent[bot]\u001f4242+dsh-agent[bot]@users.noreply.github.com\n'
 
 interface Call {
   readonly command: string
   readonly args: readonly string[]
+  readonly env?: NodeJS.ProcessEnv
 }
 
 class Stub implements CommandRunner {
   readonly calls: Call[] = []
   constructor(private readonly handle: (args: readonly string[]) => CommandResult) {}
-  run(command: string, args: readonly string[]): Promise<CommandResult> {
-    this.calls.push({ command, args: [...args] })
+  run(
+    command: string,
+    args: readonly string[],
+    options?: { readonly env?: NodeJS.ProcessEnv },
+  ): Promise<CommandResult> {
+    this.calls.push({
+      command,
+      args: [...args],
+      ...(options?.env === undefined ? {} : { env: options.env }),
+    })
     return Promise.resolve(this.handle(args))
   }
 }
@@ -63,6 +75,7 @@ interface CommitScenario {
   readonly tree?: string
   readonly commitResult?: CommandResult
   readonly checkoutHead?: string
+  readonly identityLine?: string
 }
 
 async function stageFixture(input: CommitScenario = {}) {
@@ -87,7 +100,10 @@ async function stageFixture(input: CommitScenario = {}) {
     if (args[0] === 'add') return ok()
     if (args[0] === 'diff' && args[1] === '--exit-code') return input.drift ?? ok()
     if (args[0] === 'diff' && args[1] === '--cached') return input.check ?? ok()
+    if (args[0] === 'write-tree') return ok(`${TREE}\n`)
     if (args[0] === 'commit') return input.commitResult ?? ok()
+    if (args[0] === 'show' && args[1] === '-s') return ok(input.identityLine ?? IDENTITY_LINE)
+    if (args[0] === 'reset') return ok()
     if (args[0] === 'rev-list') return ok(input.parent ?? `${COMMIT} ${HEAD}\n`)
     if (args[0] === 'rev-parse' && args[1] === `${COMMIT}^{tree}`)
       return ok(`${input.tree ?? TREE}\n`)
@@ -118,6 +134,7 @@ describe('release commit message and closeout preview', () => {
     await stageAndCommitRelease({
       root: '/automation',
       git,
+      appIdentity: IDENTITY,
       head: HEAD,
       version: '1.2.4',
       baselineTag: 'v1.2.3',
@@ -152,6 +169,7 @@ describe('guarded release commit', () => {
     const result = await stageAndCommitRelease({
       root: '/automation',
       git,
+      appIdentity: IDENTITY,
       head: HEAD,
       version: '1.2.4',
       baselineTag: 'v1.2.3',
@@ -184,6 +202,7 @@ describe('guarded release commit', () => {
     const result = await stageAndCommitRelease({
       root: '/automation',
       git,
+      appIdentity: IDENTITY,
       head: HEAD,
       version: '1.2.4',
       baselineTag: 'v1.2.3',
@@ -198,6 +217,7 @@ describe('guarded release commit', () => {
     const drifted = await stageAndCommitRelease({
       root: '/automation',
       git: drift.git,
+      appIdentity: IDENTITY,
       head: HEAD,
       version: '1.2.4',
       baselineTag: 'v1.2.3',
@@ -209,6 +229,7 @@ describe('guarded release commit', () => {
     const bad = await stageAndCommitRelease({
       root: '/automation',
       git: check.git,
+      appIdentity: IDENTITY,
       head: HEAD,
       version: '1.2.4',
       baselineTag: 'v1.2.3',
@@ -225,6 +246,7 @@ describe('guarded release commit', () => {
     const outside = await stageAndCommitRelease({
       root: '/automation',
       git: unexpected.git,
+      appIdentity: IDENTITY,
       head: HEAD,
       version: '1.2.4',
       baselineTag: 'v1.2.3',
@@ -235,6 +257,7 @@ describe('guarded release commit', () => {
     const wrongHead = await stageAndCommitRelease({
       root: '/automation',
       git: moved.git,
+      appIdentity: IDENTITY,
       head: HEAD,
       version: '1.2.4',
       baselineTag: 'v1.2.3',
@@ -245,6 +268,7 @@ describe('guarded release commit', () => {
     const parent = await stageAndCommitRelease({
       root: '/automation',
       git: badParent.git,
+      appIdentity: IDENTITY,
       head: HEAD,
       version: '1.2.4',
       baselineTag: 'v1.2.3',
@@ -256,11 +280,13 @@ describe('guarded release commit', () => {
     const tree = await stageAndCommitRelease({
       root: '/automation',
       git: badTree.git,
+      appIdentity: IDENTITY,
       head: HEAD,
       version: '1.2.4',
       baselineTag: 'v1.2.3',
     })
-    expect(tree).toEqual({ ok: true, commit: COMMIT, tree: otherTree })
+    expect(tree.ok).toBe(false)
+    expect(tree.ok ? '' : tree.reason).toContain('differs from the validated tree')
   })
 
   it('creates no commit when git commit fails', async () => {
@@ -268,11 +294,75 @@ describe('guarded release commit', () => {
     const result = await stageAndCommitRelease({
       root: '/automation',
       git: failedCommit.git,
+      appIdentity: IDENTITY,
       head: HEAD,
       version: '1.2.4',
       baselineTag: 'v1.2.3',
     })
     expect(result.ok).toBe(false)
     expect(result.ok ? '' : result.reason).toContain('could not be created')
+  })
+
+  it('refuses a prepared tree whose required notes disappeared or whose staged tree changed', async () => {
+    const missingNotes = await stageFixture({
+      prepared: statusOf(PREPARED.filter(([, path]) => path !== NOTES)),
+    })
+    const missing = await stageAndCommitRelease({
+      root: '/automation',
+      git: missingNotes.git,
+      appIdentity: IDENTITY,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(missing.ok).toBe(false)
+    expect(missing.ok ? '' : missing.reason).toContain('missing the required release file')
+    expect(missingNotes.calls.some((call) => call.args[0] === 'commit')).toBe(false)
+    const changed = await stageFixture()
+    const mismatch = await stageAndCommitRelease({
+      root: '/automation',
+      git: changed.git,
+      appIdentity: IDENTITY,
+      expectedTree: 'f6'.repeat(20),
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(mismatch.ok).toBe(false)
+    expect(mismatch.ok ? '' : mismatch.reason).toContain('differs from the validated tree')
+    expect(changed.calls.some((call) => call.args[0] === 'commit')).toBe(false)
+  })
+
+  it('uses the confirmed GitHub App identity for both author and committer', async () => {
+    const fixture = await stageFixture()
+    const result = await stageAndCommitRelease({
+      root: '/automation',
+      git: fixture.git,
+      appIdentity: IDENTITY,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(result.ok).toBe(true)
+    const commit = fixture.git.calls.find((call) => call.args[0] === 'commit')
+    expect(commit?.env).toMatchObject({
+      GIT_AUTHOR_NAME: 'dsh-agent[bot]',
+      GIT_AUTHOR_EMAIL: '4242+dsh-agent[bot]@users.noreply.github.com',
+      GIT_COMMITTER_NAME: 'dsh-agent[bot]',
+      GIT_COMMITTER_EMAIL: '4242+dsh-agent[bot]@users.noreply.github.com',
+    })
+    const wrongIdentity = await stageFixture({
+      identityLine: 'Owner\u001fowner@example.org\u001fOwner\u001fowner@example.org\n',
+    })
+    const refused = await stageAndCommitRelease({
+      root: '/automation',
+      git: wrongIdentity.git,
+      appIdentity: IDENTITY,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(refused.ok).toBe(false)
+    expect(refused.ok ? '' : refused.reason).toContain('identity could not be confirmed')
   })
 })
