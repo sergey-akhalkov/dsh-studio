@@ -1697,7 +1697,7 @@ describe('task-review P0 regressions', () => {
 
   it('does not inherit an explicit round limit from a previous completed goal', async () => {
     const h = createHarness({
-      goal: { id: 'goal-2', objective: 'Second goal', roundsStarted: 0, maxGoalRounds: 10 },
+      goal: { id: 'goal-2' as never, objective: 'Second goal', roundsStarted: 0, maxGoalRounds: 10 },
     })
     const events = h.agent.session.events
     events.push(
