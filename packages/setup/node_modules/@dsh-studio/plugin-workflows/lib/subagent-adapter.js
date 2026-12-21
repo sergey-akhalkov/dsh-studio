@@ -40,85 +40,246 @@ function textOf(blocks) {
         .join('\n')
         .trim();
 }
+const CANDIDATE_LIMIT = 256;
 /**
  * Request-scoped observation of the child's committed turn endings. It keeps
  * only correlation ids (child, message, turn, residency epoch) and the bounded
  * policy diagnostic; no prompt, output, command, or transcript content is read.
+ * Before acceptance the candidates are bounded; after acceptance only the
+ * accepted child's message, turn, and activation epoch are retained.
  */
-function observeTurnEvidence(ctx) {
-    if (ctx === undefined || typeof ctx.on !== 'function') {
-        return { evidence: () => undefined, dispose: () => undefined };
+function observeTurnEvidence(ctx, endCtx, initialChildId) {
+    let resolveEnded = () => undefined;
+    const endedPromise = new Promise((resolve) => {
+        resolveEnded = resolve;
+    });
+    if ((ctx === undefined || typeof ctx.on !== 'function') &&
+        (endCtx === undefined || typeof endCtx.on !== 'function')) {
+        return {
+            evidence: () => undefined,
+            bind: () => undefined,
+            ended: () => endedPromise,
+            dispose: () => undefined,
+        };
     }
+    let boundChild = initialChildId;
+    let boundMessage;
+    let bound = false;
     const epochs = new Map();
+    const starts = [];
     const claims = [];
     const endings = [];
+    const ends = [];
+    let pinned;
+    let diagnostic;
+    let sequence = 0;
+    let endSettled = false;
     const disposers = [];
-    const register = (event, listener) => {
-        const off = ctx.on(event, listener);
+    const register = (hub, event, listener) => {
+        const off = hub.on(event, listener);
         if (typeof off === 'function')
             disposers.push(off);
     };
-    register('subagent/start', (info) => {
-        const childId = String(info?.id ?? '');
-        if (childId === '')
+    const runIdOf = (value) => typeof value === 'string' && value !== '' ? value : undefined;
+    const runIdFor = (childId, epoch) => {
+        for (let index = starts.length - 1; index >= 0; index -= 1) {
+            const candidate = starts[index];
+            if (candidate !== undefined && candidate.childId === childId && candidate.epoch === epoch) {
+                return candidate.runId;
+            }
+        }
+        return undefined;
+    };
+    const endMatches = (candidate) => {
+        if (candidate.childId !== boundChild || boundMessage === undefined)
+            return false;
+        if (pinned !== undefined) {
+            if (candidate.epoch !== pinned.epoch || candidate.seq <= pinned.seq)
+                return false;
+            const expectedRunId = runIdFor(candidate.childId, pinned.epoch);
+            if (candidate.runId !== undefined &&
+                expectedRunId !== undefined &&
+                candidate.runId !== expectedRunId) {
+                return false;
+            }
+            return true;
+        }
+        // With no claim for the accepted message, a settlement is attributable only
+        // when the runtime emitted no native run start to distinguish activations.
+        if (!candidate.bound)
+            return false;
+        return !starts.some((start) => start.childId === candidate.childId);
+    };
+    const settleEnd = (candidate) => {
+        if (endSettled)
             return;
-        epochs.set(childId, (epochs.get(childId) ?? 0) + 1);
-        // Keep earlier epochs' bounded candidates: a new residency of the same
-        // durable child must not erase the matching evidence for our own request.
-    });
-    register('agent/inbox/claimed', (payload) => {
-        const childId = String(payload?.agent?.id ?? '');
-        const messageId = typeof payload?.message?.id === 'string' ? payload.message.id : undefined;
-        const turn = typeof payload?.turn === 'number' ? payload.turn : undefined;
-        if (childId === '' || messageId === undefined || turn === undefined)
+        endSettled = true;
+        resolveEnded(candidate.info);
+    };
+    const maybeSettleEnd = () => {
+        if (endSettled)
             return;
-        claims.push({ childId, messageId, turn, epoch: epochs.get(childId) ?? 0 });
-        if (claims.length > 256)
-            claims.shift();
-    });
-    register('session/event', (session, event) => {
-        if (event?.type !== 'turn/end' || event.data?.reason?.kind !== 'error')
+        for (const candidate of ends) {
+            if (endMatches(candidate)) {
+                settleEnd(candidate);
+                return;
+            }
+        }
+    };
+    const pinClaim = (childId, messageId) => {
+        if (pinned !== undefined || boundChild !== childId || boundMessage !== messageId)
             return;
-        const code = event.data.reason.error?.code;
-        if (code !== 'CYBER_POLICY')
-            return;
-        const childId = String(session?.id ?? '');
-        const turn = typeof event.data.turn === 'number' ? event.data.turn : undefined;
-        if (childId === '' || turn === undefined)
-            return;
-        const diagnostic = cyberPolicyDiagnostic(code, event.data.reason.error?.status);
-        if (diagnostic === undefined)
-            return;
-        endings.push({ childId, turn, epoch: epochs.get(childId) ?? 0, diagnostic });
-        if (endings.length > 256)
-            endings.shift();
-    });
-    return {
-        evidence(childId, messageId) {
-            if (messageId === undefined)
-                return undefined;
-            let claim;
-            for (let index = claims.length - 1; index >= 0; index -= 1) {
-                const candidate = claims[index];
-                if (candidate !== undefined &&
-                    candidate.childId === childId &&
-                    candidate.messageId === messageId) {
-                    claim = candidate;
+        for (let index = claims.length - 1; index >= 0; index -= 1) {
+            const candidate = claims[index];
+            if (candidate === undefined ||
+                candidate.childId !== childId ||
+                candidate.messageId !== messageId) {
+                continue;
+            }
+            pinned = candidate;
+            for (let endingIndex = endings.length - 1; endingIndex >= 0; endingIndex -= 1) {
+                const ending = endings[endingIndex];
+                if (ending !== undefined &&
+                    ending.childId === candidate.childId &&
+                    ending.turn === candidate.turn &&
+                    ending.epoch === candidate.epoch) {
+                    diagnostic = ending.diagnostic;
                     break;
                 }
             }
-            if (claim === undefined)
-                return undefined;
-            for (let index = endings.length - 1; index >= 0; index -= 1) {
-                const candidate = endings[index];
-                if (candidate !== undefined &&
-                    candidate.childId === childId &&
-                    candidate.turn === claim.turn &&
-                    candidate.epoch === claim.epoch) {
-                    return candidate.diagnostic;
-                }
+            maybeSettleEnd();
+            return;
+        }
+    };
+    const pruneToChild = (items, childId) => {
+        for (let index = items.length - 1; index >= 0; index -= 1) {
+            if (items[index]?.childId !== childId)
+                items.splice(index, 1);
+        }
+    };
+    if (ctx !== undefined && typeof ctx.on === 'function') {
+        register(ctx, 'subagent/start', (info) => {
+            const childId = String(info?.id ?? '');
+            if (childId === '' || (boundChild !== undefined && childId !== boundChild))
+                return;
+            if (!epochs.has(childId) && epochs.size >= CANDIDATE_LIMIT) {
+                const oldest = epochs.keys().next().value;
+                if (oldest !== undefined)
+                    epochs.delete(oldest);
             }
-            return undefined;
+            const epoch = (epochs.get(childId) ?? 0) + 1;
+            epochs.set(childId, epoch);
+            sequence += 1;
+            const runId = runIdOf(info?.runId);
+            starts.push({
+                childId,
+                epoch,
+                ...(runId === undefined ? {} : { runId }),
+            });
+            if (starts.length > CANDIDATE_LIMIT)
+                starts.shift();
+            // Keep earlier epochs' bounded candidates: a new residency of the same
+            // durable child must not erase the matching evidence for our own request.
+        });
+        register(ctx, 'agent/inbox/claimed', (payload) => {
+            const childId = String(payload?.agent?.id ?? '');
+            const messageId = typeof payload?.message?.id === 'string' ? payload.message.id : undefined;
+            const turn = typeof payload?.turn === 'number' ? payload.turn : undefined;
+            if (childId === '' || messageId === undefined || turn === undefined)
+                return;
+            if (boundChild !== undefined && childId !== boundChild)
+                return;
+            if (pinned !== undefined)
+                return;
+            sequence += 1;
+            claims.push({
+                childId,
+                messageId,
+                turn,
+                epoch: epochs.get(childId) ?? 0,
+                seq: sequence,
+            });
+            if (claims.length > CANDIDATE_LIMIT)
+                claims.shift();
+            if (bound && childId === boundChild && messageId === boundMessage) {
+                pinClaim(childId, messageId);
+            }
+        });
+        register(ctx, 'session/event', (session, event) => {
+            if (event?.type !== 'turn/end' || event.data?.reason?.kind !== 'error')
+                return;
+            const code = event.data.reason.error?.code;
+            if (code !== 'CYBER_POLICY')
+                return;
+            const childId = String(session?.id ?? '');
+            const turn = typeof event.data.turn === 'number' ? event.data.turn : undefined;
+            if (childId === '' || turn === undefined)
+                return;
+            if (boundChild !== undefined && childId !== boundChild)
+                return;
+            const policyDiagnostic = cyberPolicyDiagnostic(code, event.data.reason.error?.status);
+            if (policyDiagnostic === undefined)
+                return;
+            sequence += 1;
+            const epoch = epochs.get(childId) ?? 0;
+            if (pinned !== undefined) {
+                if (childId === boundChild && turn === pinned.turn && epoch === pinned.epoch) {
+                    diagnostic = policyDiagnostic;
+                }
+                return;
+            }
+            endings.push({ childId, turn, epoch, diagnostic: policyDiagnostic });
+            if (endings.length > CANDIDATE_LIMIT)
+                endings.shift();
+        });
+    }
+    if (endCtx !== undefined && typeof endCtx.on === 'function') {
+        register(endCtx, 'subagent/end', (info) => {
+            const childId = String(info?.id ?? '');
+            if (childId === '' || (boundChild !== undefined && childId !== boundChild))
+                return;
+            const runId = runIdOf(info.runId);
+            sequence += 1;
+            ends.push({
+                childId,
+                epoch: epochs.get(childId) ?? 0,
+                ...(runId === undefined ? {} : { runId }),
+                seq: sequence,
+                info,
+                bound,
+            });
+            if (ends.length > CANDIDATE_LIMIT)
+                ends.shift();
+            if (bound)
+                maybeSettleEnd();
+        });
+    }
+    return {
+        bind(childId, messageId) {
+            boundChild = childId;
+            boundMessage = messageId;
+            bound = true;
+            pruneToChild(claims, childId);
+            pruneToChild(endings, childId);
+            pruneToChild(starts, childId);
+            pruneToChild(ends, childId);
+            for (const key of [...epochs.keys()]) {
+                if (key !== childId)
+                    epochs.delete(key);
+            }
+            if (messageId !== undefined)
+                pinClaim(childId, messageId);
+        },
+        evidence(childId, messageId) {
+            if (!bound || messageId === undefined)
+                return undefined;
+            if (childId !== boundChild || messageId !== boundMessage)
+                return undefined;
+            pinClaim(childId, messageId);
+            return pinned === undefined ? undefined : diagnostic;
+        },
+        ended() {
+            return endedPromise;
         },
         dispose() {
             for (const off of disposers.splice(0)) {
@@ -131,6 +292,8 @@ function observeTurnEvidence(ctx) {
             }
             claims.length = 0;
             endings.length = 0;
+            ends.length = 0;
+            starts.length = 0;
             epochs.clear();
         },
     };
@@ -430,6 +593,7 @@ export function hostSubagentRunner(runtime, agent) {
                         : {}),
                 };
                 activation = await runtime.startActivation(activationSpec);
+                evidence.bind(String(activation.childId), activation.messageId === undefined ? undefined : String(activation.messageId));
                 resolveActivation(activation);
                 request.onChildStarted?.(String(activation.childId));
                 unresolved.dispose = () => activation.dispose();
@@ -559,9 +723,11 @@ export function hostSubagentRunner(runtime, agent) {
         // stored thread into it before the child resumes.
         if (before !== undefined)
             await restoreReviewRoleThread(role.cwd, before).catch(() => undefined);
-        // Register before sendMessage so claims and committed endings emitted before
-        // admission resolves are retained for correlation with the accepted message.
-        const evidence = observeTurnEvidence(eventRoot);
+        // Register before sendMessage so claims, committed endings, and the
+        // activation's settlement emitted before admission resolves are retained
+        // for correlation with the accepted message. The target child is already
+        // known, so unrelated sessions' events are discarded from the start.
+        const evidence = observeTurnEvidence(eventRoot, rootAgent.ctx, childId);
         if (stopped()) {
             evidence.dispose();
             const error = stoppedBeforeDispatch(role.key.reviewer, provider);
@@ -569,22 +735,10 @@ export function hostSubagentRunner(runtime, agent) {
             throw error;
         }
         let settled = false;
-        let off;
         // The settlement must belong to the activation that consumed the accepted
         // prompt. A closing manual follow-up can settle after this listener is
         // registered but before admission; that end is stale and is ignored.
         let accepted = false;
-        const end = new Promise((resolve) => {
-            off = rootAgent.ctx.on('subagent/end', (info) => {
-                if (String(info.id) !== childId)
-                    return;
-                if (!accepted)
-                    return;
-                off?.();
-                settled = true;
-                resolve(info);
-            });
-        });
         let interrupted = false;
         const stop = () => {
             if (interrupted)
@@ -609,7 +763,7 @@ export function hostSubagentRunner(runtime, agent) {
                 const outcome = await admission.then(() => 'accepted', () => 'rejected');
                 if (outcome === 'rejected')
                     return;
-                await end.catch(() => undefined);
+                await evidence.ended().catch(() => undefined);
             },
         };
         pendingTeardowns.push(item);
@@ -623,8 +777,10 @@ export function hostSubagentRunner(runtime, agent) {
             });
             const delivered = await admission;
             accepted = true;
+            evidence.bind(childId, String(delivered));
             settleStart();
-            const ended = await end;
+            const ended = await evidence.ended();
+            settled = true;
             const text = textOf(ended.lastAssistantMessage);
             const endedDiagnostic = ended.diagnostic;
             const diagnostic = evidence.evidence(childId, String(delivered)) ??
@@ -665,7 +821,6 @@ export function hostSubagentRunner(runtime, agent) {
                 const index = pendingTeardowns.indexOf(item);
                 if (index >= 0)
                     pendingTeardowns.splice(index, 1);
-                off?.();
             }
         }
     }
