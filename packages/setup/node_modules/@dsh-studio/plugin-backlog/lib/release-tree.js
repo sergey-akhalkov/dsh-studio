@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -16,15 +16,11 @@ import { releaseNotesPath } from './release-notes.js';
  */
 const VERSION = /^\d+\.\d+\.\d+$/u;
 const SHA = /^[0-9a-f]{40}$/u;
-/** The files a version release may change: manifests, generated bundles, and the notes. */
-const APPROVED_OUTPUTS = [
-    /^package\.json$/u,
-    /^pnpm-lock\.yaml$/u,
-    /^packages\/[^/]+\/package\.json$/u,
-    /^packages\/[^/]+\/cordis\.patch\.yml$/u,
-    /^packages\/(?!plugin-codex-subagent\/)[^/]+\/lib\/.+(?:\.d\.ts|\.js|\.d\.ts\.map|\.js\.map)$/u,
-    /^packages\/setup\/node_modules\/(?:@[^/]+\/)?[^/]+\/.+\.(?:js|cjs|mjs|cts|mts|ts|tsx|json|map|md|svg|txt|yaml|yml)$/u,
-    /^packages\/setup\/node_modules\/(?:@[^/]+\/)?[^/]+\/(?:.*\/)?(?:LICENSE|NOTICE)$/u,
+const VENDOR_PREFIX = 'packages/setup/node_modules/';
+/** Third-party runtime dependencies vendored beside the setup plugins. */
+const VENDOR_RUNTIME_OUTPUTS = [
+    /^packages\/setup\/node_modules\/(?!@dsh-studio\/plugin-)(?:@[^/]+\/)?[^/]+\/.+\.(?:js|cjs|mjs|cts|mts|ts|tsx|json|map|md|svg|txt|yaml|yml)$/u,
+    /^packages\/setup\/node_modules\/(?!@dsh-studio\/plugin-)(?:@[^/]+\/)?[^/]+\/(?:.*\/)?(?:LICENSE|NOTICE)$/u,
 ];
 const DEPENDENCY_SECTIONS = [
     'dependencies',
@@ -52,14 +48,180 @@ export function parseStatus(text) {
     }
     return entries;
 }
+function manifestOf(directory) {
+    try {
+        const parsed = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8'));
+        return isRecord(parsed) ? parsed : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function stringField(record, key) {
+    const value = record?.[key];
+    return typeof value === 'string' ? value : '';
+}
+function stringList(value) {
+    return Array.isArray(value)
+        ? value.filter((entry) => typeof entry === 'string')
+        : [];
+}
+function globToRegExp(pattern) {
+    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*');
+    return new RegExp(`^${escaped}$`);
+}
+function walkFiles(directory, prefix = '') {
+    const found = [];
+    let entries;
+    try {
+        entries = readdirSync(directory, { withFileTypes: true });
+    }
+    catch {
+        return found;
+    }
+    for (const entry of entries) {
+        const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+        if (entry.isDirectory())
+            found.push(...walkFiles(join(directory, entry.name), relative));
+        else if (entry.isFile())
+            found.push(relative);
+    }
+    return found;
+}
+function manifestLibEntries(manifest) {
+    const entries = new Set();
+    for (const key of ['main', 'types']) {
+        const value = stringField(manifest, key).replaceAll('\\', '/').replace(/^\.\//u, '');
+        if (value !== '')
+            entries.add(value);
+    }
+    for (const pattern of stringList(manifest?.files)) {
+        if (pattern.startsWith('lib/') && !pattern.includes('*')) {
+            entries.add(pattern.replace(/^\.\//u, ''));
+        }
+    }
+    return [...entries];
+}
+/** The actual TypeScript build outputs of one plugin package, from its sources or manifest. */
+function packageLibOutputs(packageDir, packageRelative, manifest) {
+    const outputs = new Set();
+    const sourceRoot = join(packageDir, 'src', 'host');
+    if (existsSync(sourceRoot) && statSync(sourceRoot).isDirectory()) {
+        for (const relative of walkFiles(sourceRoot)) {
+            if (!relative.endsWith('.ts'))
+                continue;
+            const base = relative.slice(0, -'.ts'.length);
+            outputs.add(`${packageRelative}/lib/${base}.js`);
+            outputs.add(`${packageRelative}/lib/${base}.d.ts`);
+        }
+    }
+    else {
+        for (const entry of manifestLibEntries(manifest)) {
+            outputs.add(`${packageRelative}/${entry}`);
+        }
+    }
+    const dsh = isRecord(manifest?.dsh) ? manifest.dsh : undefined;
+    if (dsh !== undefined && isRecord(dsh.client)) {
+        outputs.add(`${packageRelative}/lib/client.js`);
+    }
+    return outputs;
+}
+function approvedReleasePaths(root, version) {
+    const allowed = new Set([releaseNotesPath(version), 'package.json', 'pnpm-lock.yaml']);
+    const packagesRoot = join(root, 'packages');
+    let packageEntries = [];
+    try {
+        packageEntries = readdirSync(packagesRoot, { withFileTypes: true })
+            .filter((entry) => entry.isDirectory())
+            .map((entry) => ({ name: entry.name, dir: join(packagesRoot, entry.name) }));
+    }
+    catch {
+        packageEntries = [];
+    }
+    for (const pkg of packageEntries) {
+        allowed.add(`packages/${pkg.name}/package.json`);
+        allowed.add(`packages/${pkg.name}/cordis.patch.yml`);
+        if (!pkg.name.startsWith('plugin-') || pkg.name === 'plugin-codex-subagent')
+            continue;
+        const packageRelative = `packages/${pkg.name}`;
+        for (const output of packageLibOutputs(pkg.dir, packageRelative, manifestOf(pkg.dir))) {
+            allowed.add(output);
+        }
+    }
+    for (const pkg of packageEntries) {
+        if (!pkg.name.startsWith('plugin-'))
+            continue;
+        const manifest = manifestOf(pkg.dir);
+        const packageName = stringField(manifest, 'name');
+        if (packageName === '')
+            continue;
+        const vendorRoot = `${VENDOR_PREFIX}${packageName}`;
+        allowed.add(`${vendorRoot}/package.json`);
+        allowed.add(`${vendorRoot}/cordis.patch.yml`);
+        const packageRelative = `packages/${pkg.name}`;
+        const libEntries = new Map();
+        for (const output of packageLibOutputs(pkg.dir, packageRelative, manifest)) {
+            const relative = output.slice(packageRelative.length + 1);
+            if (relative.startsWith('lib/'))
+                libEntries.set(relative, output);
+        }
+        for (const pattern of stringList(manifest?.files)) {
+            if (pattern.includes('node_modules'))
+                continue;
+            if (pattern === 'package.json' || pattern === 'cordis.patch.yml')
+                continue;
+            if (pattern.startsWith('lib/')) {
+                if (!pattern.includes('*')) {
+                    if (libEntries.has(pattern))
+                        allowed.add(`${vendorRoot}/${pattern}`);
+                    continue;
+                }
+                const slash = pattern.lastIndexOf('/');
+                const directory = pattern.slice(0, slash);
+                const matcher = globToRegExp(pattern.slice(slash + 1));
+                for (const relative of libEntries.keys()) {
+                    const relSlash = relative.lastIndexOf('/');
+                    if (relative.slice(0, relSlash) === directory &&
+                        matcher.test(relative.slice(relSlash + 1))) {
+                        allowed.add(`${vendorRoot}/${relative}`);
+                    }
+                }
+                continue;
+            }
+            if (!pattern.includes('*')) {
+                allowed.add(`${vendorRoot}/${pattern.replace(/^\.\//u, '')}`);
+                continue;
+            }
+            const slash = pattern.lastIndexOf('/');
+            const directory = slash === -1 ? '.' : pattern.slice(0, slash);
+            const matcher = globToRegExp(pattern.slice(slash + 1));
+            let names = [];
+            try {
+                names = readdirSync(join(pkg.dir, directory));
+            }
+            catch {
+                names = [];
+            }
+            for (const name of names) {
+                if (!matcher.test(name))
+                    continue;
+                const relative = directory === '.' ? name : `${directory}/${name}`;
+                allowed.add(`${vendorRoot}/${relative}`);
+            }
+        }
+    }
+    return allowed;
+}
 /** Whether one changed path belongs to the approved release output set. */
-export function approvedReleaseOutputs(version) {
-    const notes = releaseNotesPath(version);
-    return (path) => path === notes || APPROVED_OUTPUTS.some((pattern) => pattern.test(path));
+export function approvedReleaseOutputs(version, root = process.cwd()) {
+    const allowed = approvedReleasePaths(root, version);
+    return (path) => allowed.has(path) ||
+        /^packages\/[^/]+\/(?:package\.json|cordis\.patch\.yml)$/u.test(path) ||
+        VENDOR_RUNTIME_OUTPUTS.some((pattern) => pattern.test(path));
 }
 /** Every path the prepared tree may not contain, with the change it would carry. */
-export function releaseOutputProblems(entries, version) {
-    const approved = approvedReleaseOutputs(version);
+export function releaseOutputProblems(entries, version, root = process.cwd()) {
+    const approved = approvedReleaseOutputs(version, root);
     const problems = [];
     for (const entry of entries) {
         const change = entry.status.trim();
@@ -263,9 +425,9 @@ export async function prepareReleaseTree(input) {
         return failed(input, notesPath, `the prepared tree could not be inspected: ${firstLine(status.stderr)}`);
     }
     const entries = parseStatus(status.stdout);
-    const problems = releaseOutputProblems(entries, version);
+    const problems = releaseOutputProblems(entries, version, input.root);
     if (problems.length > 0) {
-        const approved = approvedReleaseOutputs(version);
+        const approved = approvedReleaseOutputs(version, input.root);
         return failed(input, notesPath, `the prepared tree carries unexpected changes: ${problems.join('; ')}`, entries.filter((entry) => !approved(entry.path)).map((entry) => entry.path));
     }
     if (!entries.some((entry) => entry.path === 'package.json')) {

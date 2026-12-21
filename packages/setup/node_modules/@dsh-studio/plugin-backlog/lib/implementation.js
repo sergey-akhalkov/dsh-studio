@@ -4774,6 +4774,17 @@ export async function planRelease(input) {
                 : {}),
         };
     }
+    if (window.dependencyOnly === true) {
+        return {
+            action: 'none',
+            reason: window.reason,
+            merged,
+            head: window.head,
+            ...shared,
+            ...(window.bump === undefined ? {} : { bump: window.bump }),
+            ...(window.version === undefined ? {} : { version: window.version }),
+        };
+    }
     return {
         action: window.competingReleasePullRequest === undefined ? 'open' : 'update',
         reason: window.reason,

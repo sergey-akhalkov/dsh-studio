@@ -159,7 +159,7 @@ async function repositoryFromGh(input) {
     return undefined;
 }
 export function releaseJobEnabled(config) {
-    return config.jobs.some((job) => job.id === 'release' && job.kind === 'release' && job.enabled);
+    return config.jobs.some((job) => job.kind === 'release' && job.enabled);
 }
 function activePhase(phase) {
     return (phase === 'planned' ||
@@ -234,7 +234,7 @@ async function cleanupPreparedTree(input) {
         .catch(() => undefined);
     if (status === undefined || status.exitCode !== 0)
         return;
-    const approved = approvedReleaseOutputs(input.version);
+    const approved = approvedReleaseOutputs(input.version, input.root);
     for (const entry of parseStatus(status.stdout)) {
         const own = entry.path === input.notesPath || approved(entry.path);
         if (!own)

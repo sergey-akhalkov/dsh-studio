@@ -204,6 +204,41 @@ describe('backlog registry', () => {
     expect(resolved.jobs.some((entry) => entry.kind === 'release')).toBe(false)
   })
 
+  it('preserves standard job field-merge behavior when an entry changes kind', () => {
+    const rrule = 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY'
+    const dependency = config(
+      JSON.stringify({
+        jobs: [
+          {
+            id: 'dependency-update',
+            kind: 'discovery',
+            skill: 'backlog-refactoring',
+            rrule,
+          },
+        ],
+      }),
+    )
+    expect(dependency.jobs.find((job) => job.id === 'dependency-update')).toMatchObject({
+      kind: 'discovery',
+      skill: 'backlog-refactoring',
+      enabled: false,
+      rrule,
+      cap: 1,
+    })
+    const proposal = config(
+      JSON.stringify({
+        jobs: [{ id: 'proposal', kind: 'discovery', skill: 'backlog-refactoring' }],
+      }),
+    )
+    expect(proposal.jobs.find((job) => job.id === 'proposal')).toMatchObject({
+      kind: 'discovery',
+      skill: 'backlog-refactoring',
+      enabled: true,
+      rrule: 'DTSTART:20260101T033000Z\nRRULE:FREQ=DAILY',
+      cap: 1,
+    })
+  })
+
   it('does not implicitly enable a new release-kind job without an explicit enabled true', () => {
     const resolved = config(
       JSON.stringify({

@@ -5297,6 +5297,8 @@ function releaseSharedStub(input: {
   readonly validationResult?: CommandResult
   /** Existing release branch starts behind the target until a normal merge. */
   readonly staleReleaseBranch?: boolean
+  /** Name of the open existing release branch when it differs from the new version. */
+  readonly releaseBranch?: string
   /** Whether release-prepare leaves version files dirty. */
   readonly prepareWrites?: boolean
 }): Stub {
@@ -5315,7 +5317,7 @@ function releaseSharedStub(input: {
   let viewNumber = 45
   let viewTitle = 'Release v1.2.4'
   let viewBody = 'Release batch\n'
-  let viewBranch = 'automation/release/1.2.4'
+  let viewBranch = input.releaseBranch ?? 'automation/release/1.2.4'
   const changeName = (directory: string): string =>
     (directory.split('/').pop() ?? directory).replace(/^\d{4}-\d{2}-\d{2}-/u, '')
   const fixesOf = (proposal: string): number[] => {
@@ -5508,7 +5510,8 @@ function releaseSharedStub(input: {
       return ok('https://github.com/owner/repo.git\n')
     }
     if (command === 'git' && args[0] === 'rev-parse') {
-      if (args[1] === '--abbrev-ref') return ok('automation/release/1.2.4\n')
+      if (args[1] === '--abbrev-ref')
+        return ok(`${input.releaseBranch ?? 'automation/release/1.2.4'}\n`)
       if (args[1] === 'origin/main') {
         return ok(`${input.headEqualsBase === true ? base : head}\n`)
       }
@@ -5684,7 +5687,7 @@ describe('release planning', () => {
     })
   })
 
-  it('ignores a merged dependency pull request', async () => {
+  it('keeps a dependency-only patch candidate out of implementation release requests', async () => {
     const root = await tempRoot()
     const dependency = 'a7'.repeat(20)
     const stub = releaseSharedStub({
@@ -5702,7 +5705,32 @@ describe('release planning', () => {
       ],
     })
     const plan = await planRelease({ root, git: stub, gh: stub, token: 'token', now: NOW })
-    expect(plan).toMatchObject({ action: 'none', merged: [] })
+    expect(plan).toMatchObject({
+      action: 'none',
+      merged: [],
+      bump: 'patch',
+      version: '1.2.4',
+      classification: 'maintenance',
+    })
+    const window = await planReleaseWindow({
+      root,
+      git: stub,
+      gh: stub,
+      token: 'token',
+      runner: stub,
+    })
+    expect(window).toMatchObject({
+      decision: 'planned',
+      bump: 'patch',
+      version: '1.2.4',
+      dependencyOnly: true,
+    })
+    const tool = implementationTool(root, { git: stub, gh: stub, openspec: stub })
+    const viaTool = (await tool.execute({ action: 'release' }, EXEC)) as {
+      action: string
+      merged: number[]
+    }
+    expect(viaTool).toMatchObject({ action: 'none', merged: [] })
   })
 
   it('returns none when origin/main equals the published release', async () => {
@@ -6246,6 +6274,59 @@ describe('release planning', () => {
     expect(confirmed?.data?.['revision']).toBe('e8'.repeat(20))
     expect(confirmed?.data?.['merged']).toEqual([17])
     expect(confirmed?.data?.['head']).toBe(SHA)
+  })
+
+  it('updates an open release pull request whose branch carries the previous version label', async () => {
+    const root = await tempRoot()
+    await bindReleaseIdentity(root)
+    await acquireRunLock(root, 'run-1')
+    const branch = 'automation/release/1.2.3'
+    const existingPr = {
+      number: 52,
+      headRefName: branch,
+      state: 'OPEN',
+      baseRefName: 'main',
+      title: 'Release v1.2.3',
+      body: 'Release batch\n',
+      author: { login: 'app/dsh-agent', id: 4242 },
+      headRepositoryOwner: { login: 'owner' },
+      headRefOid: 'f0'.repeat(20),
+    }
+    const stub = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [AUTH_RELEASE_ARCHIVE],
+      open: [existingPr],
+      releaseBranch: branch,
+      staleReleaseBranch: true,
+      prepareWrites: false,
+    })
+    const opened = await openReleasePullRequest({
+      root,
+      config: configAt(root),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: stub,
+      gh: stub,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(opened).toMatchObject({ ok: true, number: 52 })
+    expect(
+      stub.calls.some(
+        (call) =>
+          call.command === 'git' &&
+          call.args[0] === 'push' &&
+          call.args.includes(`HEAD:refs/heads/${branch}`),
+      ),
+    ).toBe(true)
+    expect(
+      stub.calls.some(
+        (call) => call.command === 'gh' && call.args[0] === 'pr' && call.args[1] === 'edit',
+      ),
+    ).toBe(true)
   })
 
   it('refuses to open the release pull request after another run took the checkout lock', async () => {

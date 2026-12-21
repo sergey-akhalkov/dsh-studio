@@ -209,6 +209,49 @@ describe('release notes', () => {
     )
   })
 
+  it('rejects invisible Markdown and non-English summaries with isolated Latin tokens', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    const hiddenDefinition = notes.replace(
+      'A patch release.',
+      '[release details]: /docs/releasing.md\n\nИсправлен экспорт CSV в Excel.',
+    )
+    const hiddenProblems = validateReleaseNotes(hiddenDefinition, evidence)
+    expect(hiddenProblems).toContain('the notes carry a Markdown reference definition')
+    expect(hiddenProblems).toContain('the notes omit a meaningful English summary')
+    expect(
+      validateReleaseNotes(
+        notes.replace('A patch release.', 'Исправлен экспорт CSV в Excel.'),
+        evidence,
+      ),
+    ).toContain('the notes omit a meaningful English summary')
+    const rendered = renderReleaseNotes(evidence, '[release details]: /docs/releasing.md')
+    expect(rendered).not.toContain('[release details]')
+    expect(validateReleaseNotes(rendered, evidence)).toContain(
+      'the notes omit a meaningful English summary',
+    )
+  })
+
+  it('rejects summary Markdown that opens a code fence or defines an extraneous link', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, 'Fixed CSV export.')
+    const fenced = notes.replace('Fixed CSV export.', 'Fixed CSV export.\n~~~')
+    expect(validateReleaseNotes(fenced, evidence)).toContain(
+      'the notes carry a Markdown code fence',
+    )
+    const reference = notes.replace(
+      'Fixed CSV export.',
+      '[details]: /docs/releasing.md CSV export. See [issue][details].',
+    )
+    const referenceProblems = validateReleaseNotes(reference, evidence)
+    expect(referenceProblems).toContain('the notes carry a Markdown reference definition')
+    expect(referenceProblems).toContain('the notes carry Markdown structure in the summary')
+    const sanitized = renderReleaseNotes(evidence, 'Fixed CSV export.\n~~~\nSee [issue][details].')
+    expect(sanitized).not.toContain('~~~')
+    expect(sanitized).not.toContain('[issue]')
+    expect(validateReleaseNotes(sanitized, evidence)).toEqual([])
+  })
+
   it('accepts a meaningful summary with no completed issues and no issue links', () => {
     const evidence = evidenceFixture({ issues: [], excludedIssues: [] })
     const notes = renderReleaseNotes(evidence, 'A patch release with documentation updates.')

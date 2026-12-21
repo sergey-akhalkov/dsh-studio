@@ -166,7 +166,7 @@ export async function stageAndCommitRelease(
       reason: 'the prepared tree carries no release changes; nothing was committed',
     }
   }
-  const problems = releaseOutputProblems(entries, input.version)
+  const problems = releaseOutputProblems(entries, input.version, input.root)
   if (problems.length > 0) {
     return {
       ok: false,
@@ -202,7 +202,7 @@ export async function stageAndCommitRelease(
       entry.status === '??' ||
       entry.status[1] !== ' ' ||
       !paths.includes(entry.path) ||
-      !releaseOutputProblems([entry], input.version).every(
+      !releaseOutputProblems([entry], input.version, input.root).every(
         (problem) => !problem.includes('unexpected'),
       ),
   )

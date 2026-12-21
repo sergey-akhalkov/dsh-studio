@@ -111,20 +111,37 @@ export function listedCommits(evidence: ReleaseNotesEvidence): ReleaseNotesEvide
   return evidence.commits.filter((commit) => commit.path === 'direct').slice(0, MAX_LISTED_COMMITS)
 }
 
+/** Markdown characters that could change links, code, HTML, or table structure. */
+const MARKDOWN_SYNTAX = /[`~[\]<>\\|]/u
+const MARKDOWN_CONTROL = /[`~[\]<>\\|]/gu
+
+/** Render one plain text line: links, URLs, and structural Markdown are removed. */
+function plainText(text: string): string {
+  return text
+    .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
+    .replace(/https?:\/\/\S+/gu, ' ')
+    .replace(MARKDOWN_CONTROL, ' ')
+}
+
 /**
- * Reduce the skill's draft to plain summary lines. Headings, HTML comments, and
- * links are dropped: the note's identity, its issue links, and its comparison
- * link are generated from the evidence, never supplied by the draft.
+ * Reduce the skill's draft to plain summary lines. Headings, comments, reference
+ * definitions, list markers, links, and structural Markdown are removed: the
+ * note's identity, links, and sections are generated from the evidence only.
  */
 function summaryLines(draft: string): string[] {
   return draft
     .split(/\r?\n/u)
     .map((line) => line.trim())
-    .filter((line) => line !== '' && !line.startsWith('#') && !line.includes('<!--'))
+    .filter(
+      (line) =>
+        line !== '' &&
+        !line.startsWith('#') &&
+        !line.includes('<!--') &&
+        !/^\s{0,3}\[[^\]]+\]:/u.test(line),
+    )
     .map((line) =>
-      line
-        .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
-        .replace(/https?:\/\/\S+/gu, '')
+      plainText(line)
+        .replace(/^\s*(?:[-+*]|\d+[.)])\s+/u, ' ')
         .replace(/\s+/gu, ' ')
         .trim(),
     )
@@ -142,6 +159,7 @@ function oneLine(text: string): string {
     .replace(/<!--[\s\S]*?-->/gu, '')
     .replace(/<!--|-->/gu, '')
     .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
+    .replace(MARKDOWN_CONTROL, ' ')
     .replace(/\s+/gu, ' ')
     .trim()
     .slice(0, MAX_SUMMARY_LINE_LENGTH)
@@ -165,7 +183,7 @@ export function renderReleaseNotes(evidence: ReleaseNotesEvidence, draft: string
   if (evidence.changes.length > 0 || evidence.pullRequests.length > 0) {
     lines.push('## Changes', '')
     for (const change of evidence.changes) {
-      lines.push(`- \`${oneLine(change.name)}\` (\`${change.directory}\`)`)
+      lines.push(`- \`${oneLine(change.name)}\` (\`${oneLine(change.directory)}\`)`)
     }
     for (const pullRequest of evidence.pullRequests) {
       lines.push(`- #${String(pullRequest.number)} ${oneLine(pullRequest.title)}`)
@@ -195,13 +213,27 @@ export function renderReleaseNotes(evidence: ReleaseNotesEvidence, draft: string
 
 function summaryOf(text: string): string[] {
   const lines = text.replace(/\r\n/gu, '\n').split('\n')
-  const end = lines.findIndex((line, index) => index > 0 && /^##\s+/u.test(line))
-  return summaryLines(lines.slice(1, end === -1 ? lines.length : end).join('\n'))
+  const title = lines.findIndex((line) => /^#\s+/u.test(line))
+  const start = title === -1 ? 1 : title + 1
+  const end = lines.findIndex((line, index) => index >= start && /^##\s+/u.test(line))
+  return lines.slice(start, end === -1 ? lines.length : end)
+}
+
+function isPlainSummaryLine(line: string): boolean {
+  const text = line.trim()
+  return !MARKDOWN_SYNTAX.test(text) && !/^(?:#{1,6}\s|>|[-+*]\s|\d+[.)]\s)/u.test(text)
 }
 
 function meaningfulEnglishSummary(summary: readonly string[]): boolean {
-  const words = summary.join(' ').match(/[A-Za-z][A-Za-z'-]*/gu) ?? []
-  return words.length >= 2 && words.some((word) => /[A-Za-z]{2,}/u.test(word))
+  const text = summary.join(' ')
+  const latinLetters = text.match(/[A-Za-z]/gu)?.length ?? 0
+  const letters = text.match(/\p{L}/gu)?.length ?? 0
+  if (latinLetters === 0 || latinLetters <= letters - latinLetters) return false
+  const words = text.match(/[A-Za-z][A-Za-z'-]*/gu) ?? []
+  const englishWords = words.filter(
+    (word) => word.length >= 2 && /[a-z]/u.test(word) && !/^[A-Z]+$/u.test(word),
+  )
+  return englishWords.length >= 2
 }
 
 function sectionLines(lines: readonly string[], heading: string): string[] | undefined {
@@ -210,7 +242,7 @@ function sectionLines(lines: readonly string[], heading: string): string[] | und
   const body: string[] = []
   for (const line of lines.slice(start + 1)) {
     if (/^##\s+/u.test(line)) break
-    if (line.trim() !== '') body.push(line.trim())
+    if (line.trim() !== '') body.push(line)
   }
   return body
 }
@@ -227,7 +259,28 @@ export function validateReleaseNotes(text: string, evidence: ReleaseNotesEvidenc
     problems.push(`the notes do not name the release version ${evidence.version}`)
   }
   if (text.includes('<!--')) problems.push('the notes carry an HTML comment')
-  if (!meaningfulEnglishSummary(summaryOf(normalized))) {
+  if (lines.some((line) => /^\s{0,3}(?:`{3,}|~{3,})/u.test(line))) {
+    problems.push('the notes carry a Markdown code fence')
+  }
+  if (lines.some((line) => /^\s{0,3}\[[^\]]+\]:/u.test(line))) {
+    problems.push('the notes carry a Markdown reference definition')
+  }
+  const knownHeadings = new Set([
+    '## Completed issues',
+    '## Changes',
+    '## Direct commits',
+    '## Comparison',
+  ])
+  for (const line of lines) {
+    if (/^##\s+/u.test(line) && !knownHeadings.has(line.trim())) {
+      problems.push(`the notes carry an unexpected section "${line.trim()}"`)
+    }
+  }
+  const rawSummary = summaryOf(normalized)
+  if (rawSummary.some((line) => line.trim() !== '' && !isPlainSummaryLine(line))) {
+    problems.push('the notes carry Markdown structure in the summary')
+  }
+  if (!meaningfulEnglishSummary(summaryLines(rawSummary.join('\n')))) {
     problems.push('the notes omit a meaningful English summary')
   }
   const canonicalIssueLines = new Map<number, string>()
@@ -236,8 +289,8 @@ export function validateReleaseNotes(text: string, evidence: ReleaseNotesEvidenc
   }
   const linked = new Map<number, number>()
   const canonicalSet = new Set(canonicalIssueLines.values())
-  const issueSection = sectionLines(lines, '## Completed issues')
-  for (const line of issueSection ?? []) {
+  const issueSection = sectionLines(lines, '## Completed issues') ?? []
+  for (const line of issueSection) {
     const canonical = [...canonicalIssueLines.entries()].find(([, expected]) => expected === line)
     if (canonical !== undefined) continue
     const match = /\/issues\/(\d+)/iu.exec(line)
@@ -247,14 +300,18 @@ export function validateReleaseNotes(text: string, evidence: ReleaseNotesEvidenc
       problems.push('the completed-issues section carries an unexpected line')
     }
   }
+  for (const line of issueSection) {
+    if (!canonicalSet.has(line)) continue
+    const issue = [...canonicalIssueLines.entries()].find(([, expected]) => expected === line)?.[0]
+    if (issue !== undefined) linked.set(issue, (linked.get(issue) ?? 0) + 1)
+  }
+  const totalIssueLines = lines.filter((line) => canonicalSet.has(line)).length
+  const sectionIssueLines = issueSection.filter((line) => canonicalSet.has(line)).length
+  if (totalIssueLines !== sectionIssueLines) {
+    problems.push('the notes link a completed issue outside the completed-issues list')
+  }
   for (const line of lines) {
-    if (canonicalSet.has(line)) {
-      const issue = [...canonicalIssueLines.entries()].find(
-        ([, expected]) => expected === line,
-      )?.[0]
-      if (issue !== undefined) linked.set(issue, (linked.get(issue) ?? 0) + 1)
-      continue
-    }
+    if (canonicalSet.has(line)) continue
     for (const match of line.matchAll(
       /https?:\/\/github\.com\/([^/\s)>`]+)\/([^/\s)>`]+)\/issues\/(\d+)/giu,
     )) {
@@ -280,25 +337,44 @@ export function validateReleaseNotes(text: string, evidence: ReleaseNotesEvidenc
     evidence.baseline.tag,
     evidence.head,
   )})`
-  if (!lines.includes(comparisonLine)) {
+  const comparisonSection = sectionLines(lines, '## Comparison') ?? []
+  if (!comparisonSection.includes(comparisonLine)) {
     problems.push('the notes omit the full comparison link')
   }
-  const changeSection = new Set(sectionLines(lines, '## Changes') ?? [])
+  for (const line of comparisonSection) {
+    if (line !== comparisonLine) problems.push('the comparison section carries an unexpected line')
+  }
+  const changeSection = sectionLines(lines, '## Changes') ?? []
+  const changeSet = new Set(changeSection)
+  const expectedChanges = new Set<string>()
   for (const change of evidence.changes) {
-    const line = `- \`${oneLine(change.name)}\` (\`${change.directory}\`)`
-    if (!changeSection.has(line)) problems.push(`the notes omit the change ${change.name}`)
+    const line = `- \`${oneLine(change.name)}\` (\`${oneLine(change.directory)}\`)`
+    expectedChanges.add(line)
+    if (!changeSet.has(line)) problems.push(`the notes omit the change ${change.name}`)
   }
   for (const pullRequest of evidence.pullRequests) {
     const line = `- #${String(pullRequest.number)} ${oneLine(pullRequest.title)}`
-    if (!changeSection.has(line)) {
+    expectedChanges.add(line)
+    if (!changeSet.has(line)) {
       problems.push(`the notes omit the pull request #${String(pullRequest.number)}`)
     }
   }
-  const directSection = new Set(sectionLines(lines, '## Direct commits') ?? [])
+  for (const line of changeSection) {
+    if (!expectedChanges.has(line)) problems.push('the changes section carries an unexpected line')
+  }
+  const directSection = sectionLines(lines, '## Direct commits') ?? []
+  const directSet = new Set(directSection)
+  const expectedDirect = new Set<string>()
   for (const commit of listedCommits(evidence)) {
     const line = `- \`${commit.sha.slice(0, 12)}\` ${oneLine(commit.subject)}`
-    if (!directSection.has(line)) {
+    expectedDirect.add(line)
+    if (!directSet.has(line)) {
       problems.push(`the notes omit the direct commit ${commit.sha.slice(0, 12)}`)
+    }
+  }
+  for (const line of directSection) {
+    if (!expectedDirect.has(line)) {
+      problems.push('the direct-commits section carries an unexpected line')
     }
   }
   return problems

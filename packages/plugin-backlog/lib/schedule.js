@@ -24,8 +24,9 @@ export function registryIdOf(root) {
 export function backlogTaskMarker(jobId, checkoutPath, registry) {
     return `[dsh-studio:backlog-task registry=${registry} job=${jobId} checkout=${encodeURIComponent(checkoutPath)}]`;
 }
-function markerOf(task) {
-    const match = typeof task.prompt === 'string' ? TASK_MARKER.exec(task.prompt) : null;
+/** Parse the private backlog task marker from prompt or message text. */
+export function parseBacklogTaskMarker(text) {
+    const match = TASK_MARKER.exec(text);
     if (match === null ||
         match[1] === undefined ||
         match[2] === undefined ||
@@ -38,6 +39,9 @@ function markerOf(task) {
     catch {
         return undefined;
     }
+}
+function markerOf(task) {
+    return typeof task.prompt === 'string' ? parseBacklogTaskMarker(task.prompt) : undefined;
 }
 /**
  * The job prompt: the skill, its registry entry, its owner marker, and the shared

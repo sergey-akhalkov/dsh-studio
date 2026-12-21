@@ -10,6 +10,7 @@ import {
   updateReleaseState,
 } from '../src/host/release-state.ts'
 import { buildReleaseTool } from '../src/host/release-tool.ts'
+import { backlogTaskMarker, registryIdOf } from '../src/host/schedule.ts'
 import { writeTaskBinding } from '../src/host/state.ts'
 
 const NOW = Date.parse('2026-12-14T06:15:00.000Z')
@@ -189,6 +190,30 @@ function toolFor(
 
 const EXEC = { signal: undefined } as never
 
+function scheduledExec(root: string, job = 'release'): never {
+  return {
+    signal: undefined,
+    agent: {
+      session: {
+        snapshotEvents: () => [
+          {
+            type: 'user/message',
+            data: {
+              source: { kind: 'schedule' },
+              content: [
+                {
+                  type: 'text',
+                  text: `Task marker: ${backlogTaskMarker(job, root, registryIdOf(root))}`,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    },
+  } as never
+}
+
 describe('backlog_release Host tool', () => {
   it('registers exactly plan, prepare, publish, and status and rejects unknown actions', async () => {
     const root = await tempRoot()
@@ -287,26 +312,7 @@ describe('backlog_release Host tool', () => {
     )
     const tokenCalls = { count: 0 }
     const tool = toolFor(root, stub, config, tokenCalls)
-    const exec = {
-      signal: undefined,
-      agent: {
-        session: {
-          snapshotEvents: () => [
-            {
-              type: 'user/message',
-              data: {
-                content: [
-                  {
-                    type: 'text',
-                    text: 'Task marker: [dsh-studio:backlog-task registry=0123456789abcdef job=release checkout=x]',
-                  },
-                ],
-              },
-            },
-          ],
-        },
-      },
-    } as never
+    const exec = scheduledExec(root)
     const prepared = (await tool.execute({ action: 'prepare', runId: 'run-1' }, exec)) as {
       ok: boolean
       reason: string
@@ -418,26 +424,7 @@ describe('backlog_release Host tool', () => {
       root,
     )
     const tool = toolFor(root, stub, config)
-    const exec = {
-      signal: undefined,
-      agent: {
-        session: {
-          snapshotEvents: () => [
-            {
-              type: 'user/message',
-              data: {
-                content: [
-                  {
-                    type: 'text',
-                    text: 'Task marker: [dsh-studio:backlog-task registry=0123456789abcdef job=release checkout=x]',
-                  },
-                ],
-              },
-            },
-          ],
-        },
-      },
-    } as never
+    const exec = scheduledExec(root)
     const result = (await tool.execute({ action: 'plan' }, exec)) as {
       plan: { decision: string; blockers: string[] }
     }
@@ -452,5 +439,130 @@ describe('backlog_release Host tool', () => {
     expect(state?.escalation?.issue).toBe(55)
     expect(incidentIssues).toHaveLength(1)
     expect(String(incidentIssues[0]?.body)).toContain('release-incident')
+  })
+
+  it('ignores a quoted task marker in an ordinary planning message', async () => {
+    const root = await tempRoot()
+    const incidentIssues: Array<Record<string, unknown>> = []
+    const stub = planStub({
+      logSubject: 'fix: update',
+      logBody: 'Unresolved compatibility concern: the plugin API change is undecided',
+      incidentIssues,
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const tool = toolFor(root, stub, config)
+    const quoted = {
+      signal: undefined,
+      agent: {
+        session: {
+          snapshotEvents: () => [
+            {
+              type: 'user/message',
+              data: {
+                content: [
+                  {
+                    type: 'text',
+                    text: `Inspect this marker: ${backlogTaskMarker('release', root, registryIdOf(root))}`,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    } as never
+    const result = (await tool.execute({ action: 'plan' }, quoted)) as {
+      plan: { decision: string }
+    }
+    expect(result.plan.decision).toBe('blocked')
+    expect(await readReleaseState(root)).toBeUndefined()
+    expect(incidentIssues).toHaveLength(0)
+    expect(
+      stub.calls.some(
+        (call) => call.command === 'gh' && call.args[0] === 'issue' && call.args[1] === 'create',
+      ),
+    ).toBe(false)
+  })
+
+  it('preserves an existing failed release recovery record when a scheduled plan is blocked', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => ({
+      ...initialReleaseState({
+        repository: 'owner/repo',
+        occurrence: '2026-12-13',
+        runId: 'run-old',
+        baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+        head: HEAD,
+        version: '1.2.4',
+        expectedIssues: [7],
+        phase: 'failed',
+        now: NOW - 86_400_000,
+      }),
+      preparedCommit: COMMIT,
+      preparedTree: TREE,
+      workflowRun: { id: 99, status: 'completed', conclusion: 'failure' },
+      lastErrorStage: 'ci',
+      lastError: 'CI failed',
+    }))
+    const incidentIssues: Array<Record<string, unknown>> = []
+    const stub = planStub({
+      logSubject: 'fix: update',
+      logBody: 'Unresolved compatibility concern: the plugin API change is undecided',
+      incidentIssues,
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const tool = toolFor(root, stub, config)
+    await tool.execute({ action: 'plan' }, scheduledExec(root))
+    const state = await readReleaseState(root)
+    expect(state?.preparedCommit).toBe(COMMIT)
+    expect(state?.preparedTree).toBe(TREE)
+    expect(state?.workflowRun?.id).toBe(99)
+    expect(state?.expectedIssues).toEqual([7])
+  })
+
+  it('runs an explicitly enabled extra release-kind job through its bound task', async () => {
+    const root = await tempRoot()
+    await writeTaskBinding(root, { checkout: root, jobs: { 'extra-release': 'task-2' } })
+    const incidentIssues: Array<Record<string, unknown>> = []
+    const stub = planStub({
+      logSubject: 'fix: update',
+      logBody: 'Unresolved compatibility concern: the plugin API change is undecided',
+      incidentIssues,
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        repository: 'owner/repo',
+        jobs: [
+          { id: 'release', enabled: false },
+          {
+            id: 'extra-release',
+            kind: 'release',
+            skill: 'backlog-release',
+            enabled: true,
+            rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY',
+          },
+        ],
+      }),
+      root,
+    )
+    const tool = toolFor(root, stub, config)
+    const exec = scheduledExec(root, 'extra-release')
+    const result = (await tool.execute({ action: 'plan' }, exec)) as {
+      plan: { decision: string }
+    }
+    expect(result.plan.decision).toBe('blocked')
+    expect((await readReleaseState(root))?.phase).toBe('blocked')
+    const published = (await tool.execute({ action: 'publish', runId: 'run-1' }, exec)) as {
+      ok: boolean
+      reason: string
+    }
+    expect(published.ok).toBe(false)
+    expect(published.reason).toContain('no prepared commit')
   })
 })

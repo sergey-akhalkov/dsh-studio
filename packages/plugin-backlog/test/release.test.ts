@@ -518,18 +518,17 @@ describe('release window planning', () => {
     ])
   })
 
-  it('does not classify a dependency-only merge as release content', async () => {
+  it('classifies a dependency-only merge as a compatible maintenance patch candidate', async () => {
     const dependency = 'a7'.repeat(20)
+    const subject = 'chore(deps): update plugin dependencies — 2026-12-14'
     const fixture = scenarioFixture({
-      commits: [
-        { sha: dependency, subject: 'chore(deps): update plugin dependencies — 2026-12-14' },
-      ],
+      commits: [{ sha: dependency, subject }],
       merged: [
         {
           number: 42,
           headRefName: 'automation/dependencies/2026-12-14',
           mergeCommit: { oid: dependency },
-          title: 'chore(deps): update plugin dependencies — 2026-12-14',
+          title: subject,
           body: '',
         },
       ],
@@ -544,12 +543,16 @@ describe('release window planning', () => {
       runner: fixture.runner,
       token: 'token',
     })
-    expect(plan.decision).toBe('no_changes')
-    expect(plan.commits).toEqual([])
-    expect(plan.pullRequests).toEqual([])
+    expect(plan.decision).toBe('planned')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.bump).toBe('patch')
+    expect(plan.version).toBe('6.1.1')
+    expect(plan.dependencyOnly).toBe(true)
+    expect(plan.commits).toEqual([{ sha: dependency, subject, path: 'pull-request' }])
+    expect(plan.pullRequests).toEqual([{ number: 42, title: subject, automation: false }])
   })
 
-  it('excludes the branch commits of a real dependency merge commit and keeps mixed main/implementation changes', async () => {
+  it('includes dependency branch commits as pull-request content and keeps mixed main/implementation changes', async () => {
     const dependencyMerge = 'e6'.repeat(20)
     const dependencyBranch = 'a7'.repeat(20)
     const mainDirect = 'f7'.repeat(20)
@@ -579,8 +582,21 @@ describe('release window planning', () => {
       runner: only.runner,
       token: 'token',
     })
-    expect(onlyPlan.decision).toBe('no_changes')
-    expect(onlyPlan.commits).toEqual([])
+    expect(onlyPlan.decision).toBe('planned')
+    expect(onlyPlan.classification).toBe('maintenance')
+    expect(onlyPlan.version).toBe('6.1.1')
+    expect(onlyPlan.dependencyOnly).toBe(true)
+    expect(onlyPlan.commits.map((commit) => [commit.sha, commit.path])).toEqual([
+      [dependencyMerge, 'pull-request'],
+      [dependencyBranch, 'pull-request'],
+    ])
+    expect(onlyPlan.pullRequests).toEqual([
+      {
+        number: 42,
+        title: 'chore(deps): update plugin dependencies — 2026-12-14',
+        automation: false,
+      },
+    ])
 
     const automation = 'e5'.repeat(20)
     const mixed = scenarioFixture({
@@ -630,11 +646,19 @@ describe('release window planning', () => {
       token: 'token',
     })
     expect(mixedPlan.decision).toBe('planned')
+    expect(mixedPlan.dependencyOnly).toBeUndefined()
     expect(mixedPlan.commits.map((commit) => [commit.sha, commit.path])).toEqual([
+      [dependencyMerge, 'pull-request'],
+      [dependencyBranch, 'pull-request'],
       [mainDirect, 'direct'],
       [automation, 'automation'],
     ])
     expect(mixedPlan.pullRequests).toEqual([
+      {
+        number: 42,
+        title: 'chore(deps): update plugin dependencies — 2026-12-14',
+        automation: false,
+      },
       { number: 43, title: 'Implement alpha', automation: true, change: 'alpha' },
     ])
   })
@@ -798,6 +822,29 @@ describe('release window planning', () => {
       concerns: ['the plugin API change is undecided'],
     })
     expect(plan.decision).toBe('blocked')
+    expect(plan.reason).toContain('the plugin API change is undecided')
+  })
+
+  it('blocks a compatibility concern recorded in the window commit subject through public planning', async () => {
+    const fixture = scenarioFixture({
+      commits: [
+        {
+          sha: DIRECT,
+          subject: 'Unresolved compatibility concern: the plugin API change is undecided',
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
     expect(plan.reason).toContain('the plugin API change is undecided')
   })
 
@@ -1293,14 +1340,23 @@ describe('release window planning', () => {
     ).rejects.toThrow(expected)
   })
 
-  it('paginates past a filled first page of releases to find the baseline', async () => {
-    const releases = Array.from({ length: 150 }, (_, index) => ({
-      tagName: index === 0 ? 'v6.1.0' : `v5.0.${String(index)}`,
-      isDraft: false,
-      isPrerelease: false,
-      publishedAt: `2026-${index === 0 ? '12-01' : '11-01'}T00:00:${String(index % 60).padStart(2, '0')}Z`,
+  it('reads the slurped second release page to find the baseline', async () => {
+    const older = Array.from({ length: 100 }, (_, index) => ({
+      tag_name: `v5.0.${String(index)}`,
+      draft: false,
+      prerelease: false,
+      published_at: `2026-11-01T00:00:${String(index % 60).padStart(2, '0')}Z`,
     }))
-    const fixture = scenarioFixture({ commits: DIRECT_COMMIT, releases })
+    const newest = {
+      tag_name: 'v6.1.0',
+      draft: false,
+      prerelease: false,
+      published_at: '2026-12-01T00:00:00Z',
+    }
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      releasesRaw: JSON.stringify([older, [newest]]),
+    })
     const plan = await planReleaseWindow({
       appLogin: 'app/dsh-agent',
       appAccountId: 4242,
@@ -1317,7 +1373,8 @@ describe('release window planning', () => {
         (call) =>
           call.args[0] === 'api' &&
           (call.args.at(-1) ?? '').includes('/releases') &&
-          call.args.includes('--paginate'),
+          call.args.includes('--paginate') &&
+          call.args.includes('--slurp'),
       ),
     ).toBe(true)
   })

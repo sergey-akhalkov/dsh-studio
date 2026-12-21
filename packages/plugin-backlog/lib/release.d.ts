@@ -45,6 +45,8 @@ export interface ReleaseWindowPlan {
     readonly blockers: readonly string[];
     /** A competing open release pull request defers publication, never the plan. */
     readonly deferred: boolean;
+    /** The window carries only merged dependency maintenance. */
+    readonly dependencyOnly?: boolean;
     readonly competingReleasePullRequest?: number;
     readonly bump?: ReleaseBump;
     readonly version?: string;

@@ -78,6 +78,8 @@ export interface ReleaseWindowPlan {
   readonly blockers: readonly string[]
   /** A competing open release pull request defers publication, never the plan. */
   readonly deferred: boolean
+  /** The window carries only merged dependency maintenance. */
+  readonly dependencyOnly?: boolean
   readonly competingReleasePullRequest?: number
   readonly bump?: ReleaseBump
   readonly version?: string
@@ -301,6 +303,7 @@ interface WindowState {
   issues: number[]
   excludedIssues: number[]
   competingReleasePullRequest?: number
+  dependencyOnly?: boolean
 }
 
 interface WindowOutcome {
@@ -329,6 +332,7 @@ function finishPlan(state: WindowState, outcome: WindowOutcome): ReleaseWindowPl
     excludedIssues: state.excludedIssues,
     blockers: outcome.blockers ?? [],
     deferred: outcome.deferred ?? false,
+    ...(state.dependencyOnly === true ? { dependencyOnly: true } : {}),
     ...(state.competingReleasePullRequest === undefined
       ? {}
       : { competingReleasePullRequest: state.competingReleasePullRequest }),
@@ -931,10 +935,12 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     entry.headRefName.startsWith('automation/dependencies/'),
   )
   const dependencyShas = new Set<string>()
+  const dependencyCommitOwners = new Map<string, PullRequestEntry>()
   for (const entry of dependencyMerges) {
     if (entry.mergeCommit === undefined) continue
     const merge = entry.mergeCommit
     dependencyShas.add(merge)
+    dependencyCommitOwners.set(merge, entry)
     // A dependency PR merged with --merge brings its own branch commits into
     // the first-parent history; excluding only the merge tip would classify
     // them as direct main-branch changes and trigger a release.
@@ -952,15 +958,18 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     }
     for (const line of branch.stdout.split(/\r?\n/u)) {
       const sha = line.trim()
-      if (sha !== '') dependencyShas.add(sha)
+      if (sha !== '') {
+        dependencyShas.add(sha)
+        dependencyCommitOwners.set(sha, entry)
+      }
     }
   }
-  const commitLog = rawLog.filter((record) => !dependencyShas.has(record.sha))
   const mergedByCommit = new Map<string, PullRequestEntry>()
   for (const entry of inWindow) {
     if (entry.mergeCommit !== undefined) mergedByCommit.set(entry.mergeCommit, entry)
   }
-  for (const record of commitLog) {
+  for (const [sha, entry] of dependencyCommitOwners) mergedByCommit.set(sha, entry)
+  for (const record of rawLog) {
     const entry = mergedByCommit.get(record.sha)
     const automation = entry !== undefined && confirmedAutomation(entry)
     const path: ContributionPath =
@@ -968,7 +977,6 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     state.commits.push({ sha: record.sha, subject: record.text.trim(), path })
   }
   state.pullRequests = inWindow
-    .filter((entry) => !entry.headRefName.startsWith('automation/dependencies/'))
     .map((entry) => {
       const automation = confirmedAutomation(entry)
       const changeName = automation ? entry.headRefName.slice(IMPLEMENTATION_PREFIX.length) : ''
@@ -981,19 +989,11 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     })
     .sort((left, right) => left.number - right.number)
 
-  if (
+  state.dependencyOnly =
     dependencyMerges.length > 0 &&
-    state.commits.length === 0 &&
+    rawLog.every((record) => dependencyShas.has(record.sha)) &&
     state.changes.length === 0 &&
     state.issues.length === 0
-  ) {
-    return finishPlan(state, {
-      decision: 'no_changes',
-      classification: 'empty',
-      reason:
-        'only dependency update pull requests merged after the last release; no release content is eligible',
-    })
-  }
 
   // Eligibility: a completed issue the tracker closed as wontfix or invalid is
   // not released content. The caller reads the labels; the Host owns the rule.
@@ -1051,15 +1051,15 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     )
   }
   for (const record of rawLog) {
-    const declared = declaredClassification(record.text.trim(), bodyByCommit.get(record.sha) ?? '')
+    const subject = record.text.trim()
+    const body = bodyByCommit.get(record.sha) ?? ''
+    const declared = declaredClassification(subject, body)
     if (declared === 'breaking') {
       breaking = true
       blockers.push(`the commit ${record.sha.slice(0, 12)} declares a breaking change`)
     }
     if (declared === 'feature') feature = true
-  }
-  for (const record of rawLog) {
-    recordedConcerns.push(...compatibilityConcerns(bodyByCommit.get(record.sha) ?? ''))
+    recordedConcerns.push(...compatibilityConcerns(`${subject}\n${body}`))
   }
   const concerns = [
     ...new Set([...(input.concerns ?? []), ...recordedConcerns].map((concern) => concern.trim())),
