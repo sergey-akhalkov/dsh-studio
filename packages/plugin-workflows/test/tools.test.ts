@@ -754,6 +754,50 @@ describe('batch review start', () => {
     expect(calls.starts).toBe(2)
   })
 
+  it('reports a policy-refused unit with its guidance while other batch units start', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const entry = definition('spec-review', { settings: settings() })
+    const asks: string[] = []
+    const target: WorkflowsToolHost = {
+      ...host([entry], [], calls),
+      questions: {
+        ask: async () => {
+          asks.push('ask')
+          return { answer: 'yes' }
+        },
+      },
+      dueReviewStarts: async () => [
+        {
+          definition: 'spec-review',
+          change: 'auth',
+          unit: 'spec',
+          selection: { change: 'auth' },
+        },
+        {
+          definition: 'spec-review',
+          change: 'other',
+          unit: 'spec',
+          selection: { change: 'other' },
+        },
+      ],
+      startRun: async (_definition, _at, selection) => {
+        calls.starts += 1
+        if (selection?.change === 'auth') {
+          throw new Error(
+            'CYBER_POLICY permission refusal for auth phase spec: no approval was produced and unchanged redispatch is suspended; use /workflows retry-policy run-a',
+          )
+        }
+        return { run: runFor('/workspace', 'run-other'), firstStep: 'requirements' }
+      },
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    expect(text.split('\n')[0]).toBe('2 due review units: 1 started, 1 refused, 0 already live')
+    expect(text).toContain('refused (CYBER_POLICY')
+    expect(text).toContain(': started')
+    expect(asks).toEqual([])
+    expect(calls.starts).toBe(2)
+  })
+
   it('keeps the definition and the unit distinguishable in a refusal line', async () => {
     const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
     const entry = definition('task-review', { settings: settings() })
@@ -860,6 +904,64 @@ describe('workflows command and prompt context', () => {
     const no = { ...commandHost({}), questions: { ask: async () => ({ answer: 'no' }) } }
     expect(await runWorkflowCommand('install x.json', no)).toMatchObject({ kind: 'error' })
     expect(await runWorkflowCommand('unknown', host)).toMatchObject({ kind: 'error' })
+  })
+
+  it('confirms policy recovery only on an explicit non-timeout yes and passes the token once', async () => {
+    const calls: Record<string, number> = {}
+    const recovered: Array<readonly [string, string | undefined]> = []
+    const asked: string[] = []
+    const base = commandHost(calls)
+    const host = {
+      ...base,
+      questions: {
+        ask: async (request: { question: string }) => {
+          asked.push(request.question)
+          return { answer: 'yes' }
+        },
+      },
+      retryPolicyQuestion: async (runId: string) => ({
+        question: `Confirm one recovery for ${runId}?`,
+        token: 'single-use-token',
+      }),
+      retryPolicy: async (runId: string, token?: string) => {
+        recovered.push([runId, token])
+        return { ok: true, text: 'one-review policy recovery authorized' }
+      },
+    }
+    expect(await runWorkflowCommand('retry-policy run-1', host)).toEqual({
+      kind: 'result',
+      text: 'one-review policy recovery authorized',
+    })
+    expect(recovered).toEqual([['run-1', 'single-use-token']])
+    expect(asked).toEqual(['Confirm one recovery for run-1?'])
+
+    for (const answer of [
+      { answer: 'no' },
+      { answer: 'yes!' },
+      { timedOut: true, answer: 'yes' },
+      {},
+    ]) {
+      const refusedHost = {
+        ...host,
+        questions: { ask: async () => answer },
+        retryPolicy: async (runId: string, token?: string) => {
+          recovered.push([runId, token])
+          return { ok: true, text: 'must not dispatch' }
+        },
+      }
+      const result = await runWorkflowCommand('retry-policy run-2', refusedHost)
+      expect(result.kind).toBe('error')
+      expect(result.text).toContain('not confirmed')
+    }
+    expect(recovered).toEqual([['run-1', 'single-use-token']])
+
+    const unavailable = await runWorkflowCommand('retry-policy run-1', base)
+    expect(unavailable.kind).toBe('error')
+    expect(unavailable.text).toContain('unavailable')
+    expect(await runWorkflowCommand('retry-policy', host)).toMatchObject({ kind: 'error' })
+    expect(await runWorkflowCommand('retry-policy run-1 extra', host)).toMatchObject({
+      kind: 'error',
+    })
   })
 
   it('renders no context when no run is active and caps the active lines', () => {

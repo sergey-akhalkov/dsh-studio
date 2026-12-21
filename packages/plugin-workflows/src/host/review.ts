@@ -31,8 +31,6 @@ import {
 import { localRecordError } from './projection.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import {
-  CYBER_POLICY_ERROR_PREFIX,
-  cyberPolicyDiagnostic,
   cyberPolicyError,
   cyberPolicyGuidance,
   isCyberPolicyDiagnostic,
@@ -2131,16 +2129,16 @@ async function settleFromRecord(
     const reason = policy
       ? `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, and no automatic retry or unchanged redispatch starts: ${policyRefusalGuidance(record, recordPath)}`
       : isTerminalReviewRecord(record)
-      ? `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic retry starts at this digest: ${detail.slice(0, 160)}; ${reviewFreshRoundCommand(
-          {
-            definition: input.definition,
-            run: input.run,
-            change: record.change,
-            ...(record.section === undefined ? {} : { section: record.section }),
-            ...(record.taskId === undefined ? {} : { taskId: record.taskId }),
-          },
-        )}`
-      : `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and the next close retries the review: ${detail.slice(0, 160)}`
+        ? `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic retry starts at this digest: ${detail.slice(0, 160)}; ${reviewFreshRoundCommand(
+            {
+              definition: input.definition,
+              run: input.run,
+              change: record.change,
+              ...(record.section === undefined ? {} : { section: record.section }),
+              ...(record.taskId === undefined ? {} : { taskId: record.taskId }),
+            },
+          )}`
+        : `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and the next close retries the review: ${detail.slice(0, 160)}`
     return {
       run: withFrozenReviewEvidence(
         settleStep(input.run, input.step.id, 'failed', {
@@ -2251,6 +2249,7 @@ export function policyRefusalGuidance(record: ReviewRecord, recordPath: string):
     reviewer: record.reviewer,
     digest: record.digest,
     recordPath,
+    ...(record.runId === undefined ? {} : { runId: record.runId }),
   })
 }
 
@@ -2341,7 +2340,11 @@ export async function policyRefusalFor(input: {
     if (record.taskIds !== undefined && input.covered !== undefined) {
       const recorded = [...record.taskIds].sort().join('\u0000')
       if (recorded !== [...input.covered].sort().join('\u0000')) return undefined
-    } else if (record.taskId !== undefined && input.recordId !== undefined && record.taskId !== input.recordId) {
+    } else if (
+      record.taskId !== undefined &&
+      input.recordId !== undefined &&
+      record.taskId !== input.recordId
+    ) {
       return undefined
     }
   }
@@ -2375,9 +2378,18 @@ export async function policyRefusalFor(input: {
       if (owned.length === 0) {
         return outcome('changed', 'the plan no longer declares owned paths for this unit')
       }
-      const section = sectionFromRecord(plan, record)
-      if (record.section !== undefined && section === undefined) {
-        return outcome('unavailable', 'the refused section coverage could not be resolved')
+      let section: SectionReview | undefined
+      if (record.section !== undefined) {
+        const coverage = sectionCoverage(plan, record.section, record.taskIds ?? [])
+        if ('error' in coverage) {
+          return /covered task set differs/u.test(coverage.error)
+            ? outcome('changed', 'the section reviewed coverage changed')
+            : outcome('unavailable', 'the refused section coverage could not be resolved')
+        }
+        section = sectionFromRecord(plan, record)
+        if (section === undefined) {
+          return outcome('unavailable', 'the refused section coverage could not be resolved')
+        }
       }
       const scopeTree = await scopedReviewTree(
         input.workspace,
@@ -2418,6 +2430,10 @@ export async function policyRefusalFor(input: {
       }
       section = sectionFromRecord(plan, record)
       if (section === undefined) {
+        const coverage = sectionCoverage(plan, record.section, record.taskIds ?? [])
+        if ('error' in coverage && /covered task set differs/u.test(coverage.error)) {
+          return outcome('changed', 'the section reviewed coverage changed')
+        }
         return outcome('unavailable', 'the refused section coverage could not be resolved')
       }
     }

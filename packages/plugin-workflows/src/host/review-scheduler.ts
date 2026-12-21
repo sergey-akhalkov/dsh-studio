@@ -13,7 +13,6 @@ import {
   concentratedFindingClasses,
   consumeReviewRequest,
   containedRecordTarget,
-  isCyberPolicyRecord,
   isTerminalReviewRecord,
   policyRefusalFor,
   policyRefusalGuidance,
@@ -35,6 +34,7 @@ import {
 } from './review.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import {
+  isCyberPolicyRecord,
   type PolicyRecoveryBinding,
   policyReviewerFingerprint,
 } from './review-policy.js'
@@ -148,9 +148,9 @@ interface ScheduledEntry extends QueueRun {
 /** Host-owned, single-use, in-memory policy recovery confirmations. */
 export interface PolicyRecoveryHost {
   /** Whether a live, unconsumed confirmation matches this refusal and activation. */
-  match(binding: PolicyRecoveryBinding): boolean
+  match(binding: PolicyRecoveryBinding, runId?: string): boolean
   /** Atomically consume the matching confirmation immediately before dispatch. */
-  consume(binding: PolicyRecoveryBinding): boolean
+  consume(binding: PolicyRecoveryBinding, runId?: string): boolean
 }
 
 /** The host-owned operations the scheduler cannot perform alone. */
@@ -1325,6 +1325,11 @@ export class ReviewScheduler {
           const refusal = await this.currentPolicyRefusal(entry).catch(() => undefined)
           if (refusal?.blocked === true) {
             entry.file.failureClass = failureClass
+            await this.persistPolicyRecoveryFailure(
+              entry,
+              failureClass,
+              error instanceof Error ? error.message : String(error),
+            )
             this.rememberSettled(entry, 'failed')
             return
           }
@@ -1434,7 +1439,7 @@ export class ReviewScheduler {
     let policyChanged = false
     if (refusal?.blocked === true) {
       const binding = this.policyBindingFor(entry, refusal)
-      if (this.host.policyRecovery?.match(binding) === true) {
+      if (this.host.policyRecovery?.match(binding, entry.run.id) === true) {
         entry.policyRecovery = binding
       } else {
         await this.settleStoredVerdict(entry, {
@@ -1462,16 +1467,13 @@ export class ReviewScheduler {
       entry.policyRecovery !== undefined,
       policyChanged,
     )
-    if (process.env.POLICY_DEBUG === '1') {
-      console.error('DEBUG start', JSON.stringify({ policy: refusal === undefined ? null : { blocked: refusal.blocked, comparison: refusal.comparison }, stored: stored === undefined ? null : { verdict: stored.verdict, digest: stored.digest }, attempts: entry.file.attempts }))
-    }
     if (stored !== undefined && (await this.settleStoredVerdict(entry, stored))) return
     // The stored-verdict read may have awaited; disposal or a successor can
     // land while it is pending, so ownership is checked again before start.
     if (this.disposed || !this.queue.owns(entry.file.id)) return
     if (entry.policyRecovery !== undefined) {
       const binding = entry.policyRecovery
-      const consumed = this.host.policyRecovery?.consume(binding) === true
+      const consumed = this.host.policyRecovery?.consume(binding, entry.run.id) === true
       if (!consumed) {
         const refusal = await this.currentPolicyRefusal(entry)
         if (refusal !== undefined) {
@@ -1554,6 +1556,20 @@ export class ReviewScheduler {
       if (started === 'timeout') {
         if (this.disposed || !this.queue.owns(entry.file.id)) return
         void attempt.result.catch(() => undefined)
+        if (
+          entry.policyRecoveryActive === true &&
+          (await this.currentPolicyRefusal(entry).catch(() => undefined))?.blocked === true
+        ) {
+          entry.file.failureClass = 'timeout'
+          await this.persistPolicyRecoveryFailure(
+            entry,
+            'timeout',
+            'provider activation timed out before the reviewer started; the reviewer could not be confirmed cancelled',
+          )
+          this.rememberSettled(entry, 'failed')
+          this.quarantine(entry, 'failed')
+          return
+        }
         const failure = await recordReviewFailure({
           ...this.attemptRequest(entry),
           error:
@@ -1681,9 +1697,6 @@ export class ReviewScheduler {
               : { scopeDigests: [request.prepared.scopeDigest] }),
           }),
     }).catch(() => undefined)
-    if (process.env.POLICY_DEBUG === '1') {
-      console.error('DEBUG storedVerdictFor', JSON.stringify({ settled: settled === undefined ? null : { verdict: settled.verdict, digest: settled.digest }, digest, recordId, scope: request.step.review.scope, explicitPending: request.run.context.explicitReview === true && request.run.context.explicitReviewConsumed !== true }))
-    }
     if (settled === undefined) return undefined
     const recordScope =
       typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined
@@ -1732,13 +1745,6 @@ export class ReviewScheduler {
       })
       const accepted =
         settledRun.steps.find((step) => step.id === entry.request.step.id)?.state === 'done'
-      if (process.env.POLICY_DEBUG === '1') {
-        console.error('DEBUG PASS settle', JSON.stringify({
-          accepted,
-          step: settledRun.steps.find((step) => step.id === entry.request.step.id),
-          record: settled.record,
-        }))
-      }
       const explicitPending =
         entry.request.run.context.explicitReview === true &&
         entry.request.run.context.explicitReviewConsumed !== true
@@ -1839,13 +1845,12 @@ export class ReviewScheduler {
       settled.verdict === 'ERROR' && typeof settled.record.failureClass === 'string'
         ? ` (${settled.record.failureClass})`
         : ''
-    const reason =
-      policy
-        ? `the review is settled on ERROR${failureClass} at digest ${settled.digest} (record ${settled.recordPath}); ${policyRefusalGuidance(settled.record, settled.recordPath)}; ${remedy}`
-        : settled.verdict === 'FINDINGS'
+    const reason = policy
+      ? `the review is settled on ERROR${failureClass} at digest ${settled.digest} (record ${settled.recordPath}); ${policyRefusalGuidance(settled.record, settled.recordPath)}; ${remedy}`
+      : settled.verdict === 'FINDINGS'
         ? `the review is settled on FINDINGS (${String(findings)} P0/P1) at digest ${settled.digest} (record ${settled.recordPath})${concentratedClassSuffix(settled.record.findings)}; ${remedy}`
         : `the review is settled on ERROR${failureClass} at digest ${settled.digest} (record ${settled.recordPath})${detail}${concentratedClassSuffix(settled.record.findings)}; ${remedy}`
-    const run = setRunStatus(
+    const settledRun = setRunStatus(
       settleStep(entry.run, entry.request.step.id, 'blocked', {
         at: now,
         reason,
@@ -1865,6 +1870,7 @@ export class ReviewScheduler {
       now,
       reason,
     )
+    const run = isCyberPolicyRecord(settled.record) ? consumeReviewRequest(settledRun) : settledRun
     await this.host.persistRun(entry.workspace, run).catch(() => undefined)
     this.lastSettled.set(entry.run.id, {
       state: 'failed',
@@ -1956,6 +1962,11 @@ export class ReviewScheduler {
       // failure settles this run once with its own diagnostics, with no retry,
       // no fallback, and no replacement record over the authoritative refusal.
       entry.file.failureClass = result.failureClass
+      await this.persistPolicyRecoveryFailure(
+        entry,
+        result.failureClass,
+        result.error ?? 'the authorized policy recovery attempt failed',
+      )
       this.rememberSettled(entry, 'failed')
       if (await this.teardownConfirmed(entry)) await this.queue.complete(entry, 'failed')
       else this.quarantine(entry, 'failed')
@@ -2004,6 +2015,34 @@ export class ReviewScheduler {
       ...entry.request,
       attempts: Math.max(1, entry.file.attempts ?? this.queue.attemptsOf(entry.file.id)),
     }
+  }
+
+  /**
+   * Settle an authorized recovery attempt as an unsuccessful run without
+   * publishing a replacement review record over the authoritative refusal.
+   */
+  private async persistPolicyRecoveryFailure(
+    entry: ScheduledEntry,
+    failureClass: FailureClass,
+    detail: string,
+  ): Promise<void> {
+    if (this.disposed) return
+    const at = Date.now()
+    const reason = `the authorized policy recovery attempt failed (${failureClass}): ${detail.slice(0, 200)}; the previous CYBER_POLICY refusal remains authoritative and no new review record was published`
+    const failed = consumeReviewRequest(
+      setRunStatus(
+        settleStep(entry.run, entry.request.step.id, 'failed', {
+          at,
+          reason,
+          failureClass,
+          attempts: Math.max(1, entry.file.attempts ?? this.queue.attemptsOf(entry.file.id)),
+        }),
+        'failed',
+        at,
+        reason,
+      ),
+    )
+    await this.host.persistRun(entry.workspace, failed).catch(() => undefined)
   }
 
   /**
@@ -2133,6 +2172,20 @@ export class ReviewScheduler {
     // A verdict from a reviewer that may still be alive is never published.
     if (outcome.result.kind === 'verdict') {
       if (!teardownConfirmed) {
+        if (
+          entry.policyRecoveryActive === true &&
+          (await this.currentPolicyRefusal(entry).catch(() => undefined))?.blocked === true
+        ) {
+          entry.file.failureClass = 'timeout'
+          await this.persistPolicyRecoveryFailure(
+            entry,
+            'timeout',
+            'the reviewer teardown could not be confirmed, so its verdict is not published',
+          )
+          this.rememberSettled(entry, 'failed')
+          this.quarantine(entry, 'failed')
+          return
+        }
         const failure = await recordReviewFailure({
           ...this.attemptRequest(entry),
           error:

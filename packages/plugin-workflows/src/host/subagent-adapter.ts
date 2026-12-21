@@ -140,30 +140,14 @@ function observeTurnEvidence(
     const childId = String(info?.id ?? '')
     if (childId === '') return
     epochs.set(childId, (epochs.get(childId) ?? 0) + 1)
-    // Drop candidates of earlier residency epochs of this child.
-    for (let index = claims.length - 1; index >= 0; index -= 1) {
-      const claim = claims[index]
-      if (claim !== undefined && claim.childId === childId && claim.epoch !== epochs.get(childId)) {
-        claims.splice(index, 1)
-      }
-    }
-    for (let index = endings.length - 1; index >= 0; index -= 1) {
-      const ending = endings[index]
-      if (
-        ending !== undefined &&
-        ending.childId === childId &&
-        ending.epoch !== epochs.get(childId)
-      ) {
-        endings.splice(index, 1)
-      }
-    }
+    // Keep earlier epochs' bounded candidates: a new residency of the same
+    // durable child must not erase the matching evidence for our own request.
   })
   register(
     'agent/inbox/claimed',
     (payload: { agent?: { id?: unknown }; message?: { id?: unknown }; turn?: unknown }) => {
       const childId = String(payload?.agent?.id ?? '')
-      const messageId =
-        typeof payload?.message?.id === 'string' ? payload.message.id : undefined
+      const messageId = typeof payload?.message?.id === 'string' ? payload.message.id : undefined
       const turn = typeof payload?.turn === 'number' ? payload.turn : undefined
       if (childId === '' || messageId === undefined || turn === undefined) return
       claims.push({ childId, messageId, turn, epoch: epochs.get(childId) ?? 0 })
@@ -595,7 +579,8 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
           .map((block) => block.text)
           .join('\n')
           .trim()
-        const messageId = activation.messageId === undefined ? undefined : String(activation.messageId)
+        const messageId =
+          activation.messageId === undefined ? undefined : String(activation.messageId)
         const diagnostic =
           result.stopReason === 'completed'
             ? undefined
@@ -713,7 +698,10 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
       settleStart()
       const ended = await end
       const text = textOf(ended.lastAssistantMessage)
-      const diagnostic = evidence.evidence(childId, String(delivered))
+      const endedDiagnostic = (ended as { readonly diagnostic?: unknown }).diagnostic
+      const diagnostic =
+        evidence.evidence(childId, String(delivered)) ??
+        (typeof endedDiagnostic === 'string' ? endedDiagnostic : undefined)
       // The settled turn already wrote its provider thread into the checkout.
       await preserveReviewRoleThread(role.workspace, role.key, childId, role.cwd).catch(
         () => undefined,

@@ -36,7 +36,6 @@ import {
   type TaskLine,
 } from './parity.js'
 import { localRecordError } from './projection.js'
-import { isCyberPolicyRecord } from './review-policy.js'
 import {
   concentratedFindingClasses,
   currentReviewUnitDigests,
@@ -46,6 +45,7 @@ import {
   sanitizeReviewText,
   workspacePattern,
 } from './review.js'
+import { isCyberPolicyRecord } from './review-policy.js'
 import {
   reviewInputTree,
   type SnapshotFallbackCategory,

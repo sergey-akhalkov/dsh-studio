@@ -10,7 +10,7 @@ import { type FetchRoute, LIVE_REVIEWS_ROUTE } from '../src/host/api.ts'
 import { validateDefinition } from '../src/host/definitions.ts'
 import { currentSpecDigest, reviewDigest } from '../src/host/evidence.ts'
 import { SOFT_SETTLEMENT } from '../src/host/gates.ts'
-import { defaultGit } from '../src/host/git.ts'
+import { defaultGit, worktreeDigest } from '../src/host/git.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
 import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
 import { issueAdoptionReceipt, readReceipt } from '../src/host/receipts.ts'
@@ -572,7 +572,7 @@ interface DelayedReviewHost {
 /** A fake host whose reviewer activations stay pending until each is released. */
 function delayedReviewHost(
   workspace: string,
-  verdict: 'PASS' | 'FINDINGS',
+  verdict: 'PASS' | 'FINDINGS' | 'CYBER_POLICY',
   findings: ReadonlyArray<Record<string, unknown>> = verdict === 'FINDINGS'
     ? [
         {
@@ -689,6 +689,20 @@ function delayedReviewHost(
             }
             digests.push(digest)
             activations.increment()
+            if (verdict === 'CYBER_POLICY') {
+              return {
+                childId: `child-${String(digests.length)}`,
+                result: Promise.resolve({
+                  output: [],
+                  stopReason: 'error',
+                  diagnostic: 'Subagent failure (code: CYBER_POLICY)',
+                }),
+                dispose: async () => {
+                  confirmDispose?.()
+                  disposals.increment()
+                },
+              }
+            }
             const pending = new Promise<void>((resolve) => {
               releases.push(resolve)
             })
@@ -6429,6 +6443,149 @@ describe('review history route diagnostic identity', { timeout: 300_000 }, () =>
       }
     } finally {
       for (const release of host.releases) release()
+    }
+  }, 300_000)
+})
+
+describe('policy refusal reviewed content identity', { timeout: 300_000 }, () => {
+  it('keeps an unscoped live-fallback refusal across another task’s approval and admits a material change', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const changeDir = join(workspace, 'openspec', 'changes', 'auth')
+    await mkdir(join(workspace, 'src'), { recursive: true })
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(join(workspace, 'src', 'app.ts'), 'export const version = 1\n', 'utf8')
+    await writeFile(join(changeDir, 'proposal.md'), '# Proposal\n', 'utf8')
+    await writeFile(
+      join(changeDir, 'tasks.md'),
+      '# Tasks\n\n- [x] 1.1 Task A\n- [x] 1.2 Task B\n',
+      'utf8',
+    )
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
+    }
+    git('init')
+    git('config', 'user.name', 'review-host')
+    git('config', 'user.email', 'review-host@example.test')
+    git('add', '-A')
+    git('commit', '-m', 'init')
+    // The negation keeps `.dsh` unignored: snapshot creation refuses and the
+    // review uses the supported live fallback.
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n!.dsh/\n', 'utf8')
+    const definition = reviewDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const taskA = taskIdOf('Task A')
+    const taskB = taskIdOf('Task B')
+    const recordPath = join(
+      workspace,
+      '.dsh',
+      'workflows',
+      'records',
+      definition.id,
+      'auth',
+      'tasks',
+      `${taskA}.json`,
+    )
+    const approvalPath = join(changeDir, 'reviews', `${taskB}.json`)
+    const approvalText = `${JSON.stringify(
+      {
+        rule: definition.id,
+        change: 'auth',
+        scope: 'task',
+        taskId: taskB,
+        digest: 'c'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time: '2026-01-01T00:00:00.000Z',
+      },
+      null,
+      2,
+    )}\n`
+    const host = delayedReviewHost(workspace, 'CYBER_POLICY')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+        execute: (
+          args: Record<string, unknown>,
+          context: { agent: unknown; signal?: AbortSignal },
+        ) => Promise<{ text?: string }>
+      }
+      const startA = (current: DelayedReviewHost) => {
+        const currentTool = current.toolDefinitions.find((entry) => entry.name === 'workflows') as
+          | typeof tool
+          | undefined
+        if (currentTool === undefined) throw new Error('the workflows tool is unavailable')
+        return currentTool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth', task: taskA },
+          { agent: current.agent, signal: new AbortController().signal },
+        )
+      }
+      const first = await acceptMutation(host, startA(host))
+      await host.signals.waitForReview(
+        (status) => status.workspace === workspace && status.run.id === first.runId,
+      )
+      const original = await readFile(recordPath, 'utf8')
+      const recordA = JSON.parse(original) as {
+        readonly verdict: string
+        readonly failureClass: string
+        readonly error: string
+        readonly digest: string
+        readonly refusalInputDigest?: string
+      }
+      expect(recordA.verdict).toBe('ERROR')
+      expect(recordA.failureClass).toBe('permission')
+      expect(recordA.error).toMatch(/^CYBER_POLICY: /u)
+      expect(recordA.refusalInputDigest).toMatch(/^[a-f0-9]{64}$/u)
+      expect(host.digests).toHaveLength(1)
+      const beforeApproval = await worktreeDigest(workspace, defaultGit)
+      expect(beforeApproval).toBeTypeOf('string')
+
+      await mkdir(join(changeDir, 'reviews'), { recursive: true })
+      await writeFile(approvalPath, approvalText, 'utf8')
+      const afterApproval = await worktreeDigest(workspace, defaultGit)
+      expect(afterApproval).toBeTypeOf('string')
+      expect(afterApproval).not.toBe(beforeApproval)
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const repeated = await settleMutation(host, startA(host))
+        expect(repeated.status).toBe('failed')
+        expect(repeated.reason).toContain('CYBER_POLICY')
+        expect(repeated.reason).toContain('/workflows retry-policy')
+      }
+      expect(host.digests).toHaveLength(1)
+      expect(await readFile(recordPath, 'utf8')).toBe(original)
+      expect(await readFile(approvalPath, 'utf8')).toBe(approvalText)
+
+      // Recovery in a fresh host lifetime preserves the same restriction.
+      const recoveredHost = delayedReviewHost(workspace, 'CYBER_POLICY')
+      apply(recoveredHost.ctx as never, {
+        reviewers: { codex: { provider: 'codex-subagent' } },
+      })
+      const recoveredRefusal = await settleMutation(recoveredHost, startA(recoveredHost))
+      expect(recoveredRefusal.status).toBe('failed')
+      expect(recoveredRefusal.reason).toContain('/workflows retry-policy')
+      expect(recoveredHost.digests).toHaveLength(0)
+      expect(await readFile(recordPath, 'utf8')).toBe(original)
+      expect(await readFile(approvalPath, 'utf8')).toBe(approvalText)
+
+      // A material implementation change becomes an eligible fresh round.
+      await writeFile(join(workspace, 'src', 'app.ts'), 'export const version = 2\n', 'utf8')
+      git('add', 'src/app.ts')
+      git('commit', '-m', 'change implementation')
+      const revised = await acceptMutation(recoveredHost, startA(recoveredHost))
+      expect(revised.runId).not.toBe(first.runId)
+      await recoveredHost.signals.waitForReview(
+        (status) => status.workspace === workspace && status.run.id === revised.runId,
+      )
+      expect(recoveredHost.digests).toHaveLength(1)
+    } finally {
+      unregister()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
     }
   }, 300_000)
 })

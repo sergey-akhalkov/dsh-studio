@@ -4,8 +4,9 @@ import { join } from 'node:path';
 import { writeAtomic } from './approval-store.js';
 import { reviewStoreOf } from './definitions.js';
 import { reviewDigest } from './evidence.js';
-import { beginReviewAttempt, concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, containedRecordTarget, isTerminalReviewError, preparedReviewDigest, publishReviewOutcome, readReviewRecordFingerprint, readSettledReviewRound, recordReviewFailure, reviewFreshRoundCommand, sectionReviewDigest, settleStoredReviewRound, } from './review.js';
+import { beginReviewAttempt, concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, containedRecordTarget, isTerminalReviewRecord, policyRefusalFor, policyRefusalGuidance, preparedReviewDigest, publishReviewOutcome, readReviewRecordFingerprint, readSettledReviewRound, recordReviewFailure, reviewFreshRoundCommand, sectionReviewDigest, settleStoredReviewRound, } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
+import { isCyberPolicyRecord, policyReviewerFingerprint, } from './review-policy.js';
 import { ReviewQueue, retryDelayMs, } from './review-queue.js';
 import { readReviewThreadEntry, readReviewThreadSequenceStrict, reviewThreadSettlementSequence, } from './review-snapshot.js';
 import { sameWorkspace, setRunStatus, settleStep, stampReviewPhase, workspaceStoreKey, } from './runs.js';
@@ -941,6 +942,17 @@ export class ReviewScheduler {
             fail: async (entry, error, failureClass) => {
                 if (this.disposed)
                     return;
+                if (entry.policyRecoveryActive === true) {
+                    // A confirmed recovery attempt failed while the original refusal is
+                    // still authoritative: settle the run without replacing that record.
+                    const refusal = await this.currentPolicyRefusal(entry).catch(() => undefined);
+                    if (refusal?.blocked === true) {
+                        entry.file.failureClass = failureClass;
+                        await this.persistPolicyRecoveryFailure(entry, failureClass, error instanceof Error ? error.message : String(error));
+                        this.rememberSettled(entry, 'failed');
+                        return;
+                    }
+                }
                 const failure = await recordReviewFailure({
                     ...this.attemptRequest(entry),
                     error: error instanceof Error ? error.message : String(error),
@@ -1036,17 +1048,62 @@ export class ReviewScheduler {
         }
         if (this.disposed || !this.queue.owns(entry.file.id))
             return;
+        const refusal = await this.currentPolicyRefusal(entry);
+        let policyChanged = false;
+        if (refusal?.blocked === true) {
+            const binding = this.policyBindingFor(entry, refusal);
+            if (this.host.policyRecovery?.match(binding, entry.run.id) === true) {
+                entry.policyRecovery = binding;
+            }
+            else {
+                await this.settleStoredVerdict(entry, {
+                    record: refusal.record,
+                    verdict: 'ERROR',
+                    digest: refusal.record.digest,
+                    recordPath: refusal.recordPath,
+                    covered: refusal.record.taskIds ??
+                        (refusal.record.taskId === undefined ? [] : [refusal.record.taskId]),
+                });
+                return;
+            }
+        }
+        else if (refusal !== undefined) {
+            // A verified material change to the reviewed inputs permits ordinary
+            // admission; the prior refusal no longer covers the current inputs.
+            policyChanged = true;
+        }
         // A settled verdict on the digest this attempt would review is final: a
         // queued or supervisor retry must not start another reviewer on unchanged
         // inputs. An unconsumed explicit request stays the owner's fresh round, so a
         // rejected stored PASS leaves it to dispatch instead of consuming it.
-        const stored = await this.storedVerdictFor(entry);
+        const stored = await this.storedVerdictFor(entry, entry.policyRecovery !== undefined, policyChanged);
         if (stored !== undefined && (await this.settleStoredVerdict(entry, stored)))
             return;
         // The stored-verdict read may have awaited; disposal or a successor can
         // land while it is pending, so ownership is checked again before start.
         if (this.disposed || !this.queue.owns(entry.file.id))
             return;
+        if (entry.policyRecovery !== undefined) {
+            const binding = entry.policyRecovery;
+            const consumed = this.host.policyRecovery?.consume(binding, entry.run.id) === true;
+            if (!consumed) {
+                const refusal = await this.currentPolicyRefusal(entry);
+                if (refusal !== undefined) {
+                    await this.settleStoredVerdict(entry, {
+                        record: refusal.record,
+                        verdict: 'ERROR',
+                        digest: refusal.record.digest,
+                        recordPath: refusal.recordPath,
+                        covered: refusal.record.taskIds ??
+                            (refusal.record.taskId === undefined ? [] : [refusal.record.taskId]),
+                    });
+                    return;
+                }
+            }
+            else {
+                entry.policyRecoveryActive = true;
+            }
+        }
         entry.started = true;
         // A fresh provider attempt needs a fresh settlement identity. A resumed run
         // keeps its run id, and a restarted queue restarts its attempt count, so
@@ -1106,6 +1163,14 @@ export class ReviewScheduler {
                 if (this.disposed || !this.queue.owns(entry.file.id))
                     return;
                 void attempt.result.catch(() => undefined);
+                if (entry.policyRecoveryActive === true &&
+                    (await this.currentPolicyRefusal(entry).catch(() => undefined))?.blocked === true) {
+                    entry.file.failureClass = 'timeout';
+                    await this.persistPolicyRecoveryFailure(entry, 'timeout', 'provider activation timed out before the reviewer started; the reviewer could not be confirmed cancelled');
+                    this.rememberSettled(entry, 'failed');
+                    this.quarantine(entry, 'failed');
+                    return;
+                }
                 const failure = await recordReviewFailure({
                     ...this.attemptRequest(entry),
                     error: 'provider activation timed out before the reviewer started; the reviewer could not be confirmed cancelled, so its review slot stays held until teardown completes',
@@ -1159,7 +1224,40 @@ export class ReviewScheduler {
      * unit. The record's own digest is computed by the same formula the attempt
      * would record, so a retry of unchanged inputs is recognized exactly.
      */
-    async storedVerdictFor(entry) {
+    async currentPolicyRefusal(entry) {
+        const request = entry.request;
+        if (request.step.review === undefined)
+            return undefined;
+        const recordId = request.prepared.section?.recordId ?? entry.taskId;
+        return policyRefusalFor({
+            workspace: entry.workspace,
+            definition: request.definition,
+            step: request.step,
+            change: entry.change,
+            ...(recordId === undefined ? {} : { recordId }),
+            ...(request.prepared.section === undefined
+                ? {}
+                : { covered: request.prepared.section.covered.map((task) => task.id) }),
+            ...(request.prepared.resolutionRevision === undefined
+                ? {}
+                : { conflictAt: request.prepared.resolutionRevision.conflictAt }),
+            ...(request.signal === undefined ? {} : { signal: request.signal }),
+        }).catch(() => undefined);
+    }
+    policyBindingFor(entry, refusal) {
+        const record = refusal.record;
+        return {
+            workspace: entry.workspace,
+            change: entry.change,
+            rule: entry.rule,
+            recordPath: refusal.recordPath,
+            recordDigest: record.digest,
+            recordError: record.error ?? '',
+            inputDigest: record.refusalInputDigest ?? record.scopeDigest ?? record.digest,
+            reviewerFingerprint: policyReviewerFingerprint(entry.request.reviewer),
+        };
+    }
+    async storedVerdictFor(entry, policyAuthorized = false, policyChanged = false) {
         const request = entry.request;
         if (request.step.review === undefined)
             return undefined;
@@ -1201,6 +1299,9 @@ export class ReviewScheduler {
                 : undefined;
         if (matched === undefined)
             return undefined;
+        if (isCyberPolicyRecord(matched.record)) {
+            return policyAuthorized || policyChanged ? undefined : matched;
+        }
         // An unconsumed explicit request is the owner's deliberate fresh round: a
         // stored FINDINGS or terminal ERROR must not silently replace it. A matching
         // PASS published meanwhile still settles the explicit retry.
@@ -1307,19 +1408,24 @@ export class ReviewScheduler {
                     : { taskId: settled.record.taskId }
                 : { taskId: entry.taskId }),
         });
-        const remedy = settled.verdict === 'FINDINGS'
-            ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
-            : `fix the findings so the reviewed digest moves, or ${freshRound}`;
-        const detail = settled.verdict === 'ERROR' && typeof settled.record.error === 'string'
+        const policy = isCyberPolicyRecord(settled.record);
+        const remedy = policy
+            ? `the provider refused this review under its cybersecurity policy; repeating the unchanged request is suspended. A revised eligible review or a deliberate operator-confirmed recovery (run /workflows retry-policy <runId> for the refused run ${settled.record.runId ?? '<runId>'}) after the external issue is resolved can start a new round`
+            : settled.verdict === 'FINDINGS'
+                ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
+                : `fix the findings so the reviewed digest moves, or ${freshRound}`;
+        const detail = !policy && settled.verdict === 'ERROR' && typeof settled.record.error === 'string'
             ? `: ${settled.record.error.slice(0, 160)}`
             : '';
         const failureClass = settled.verdict === 'ERROR' && typeof settled.record.failureClass === 'string'
             ? ` (${settled.record.failureClass})`
             : '';
-        const reason = settled.verdict === 'FINDINGS'
-            ? `the review is settled on FINDINGS (${String(findings)} P0/P1) at digest ${settled.digest} (record ${settled.recordPath})${concentratedClassSuffix(settled.record.findings)}; ${remedy}`
-            : `the review is settled on ERROR${failureClass} at digest ${settled.digest} (record ${settled.recordPath})${detail}${concentratedClassSuffix(settled.record.findings)}; ${remedy}`;
-        const run = setRunStatus(settleStep(entry.run, entry.request.step.id, 'blocked', {
+        const reason = policy
+            ? `the review is settled on ERROR${failureClass} at digest ${settled.digest} (record ${settled.recordPath}); ${policyRefusalGuidance(settled.record, settled.recordPath)}; ${remedy}`
+            : settled.verdict === 'FINDINGS'
+                ? `the review is settled on FINDINGS (${String(findings)} P0/P1) at digest ${settled.digest} (record ${settled.recordPath})${concentratedClassSuffix(settled.record.findings)}; ${remedy}`
+                : `the review is settled on ERROR${failureClass} at digest ${settled.digest} (record ${settled.recordPath})${detail}${concentratedClassSuffix(settled.record.findings)}; ${remedy}`;
+        const settledRun = setRunStatus(settleStep(entry.run, entry.request.step.id, 'blocked', {
             at: now,
             reason,
             evidence: { kind: 'record', path: settled.recordPath, digest: settled.digest },
@@ -1334,6 +1440,7 @@ export class ReviewScheduler {
                 ? { failureClass: settled.record.failureClass }
                 : {}),
         }), 'blocked', now, reason);
+        const run = isCyberPolicyRecord(settled.record) ? consumeReviewRequest(settledRun) : settledRun;
         await this.host.persistRun(entry.workspace, run).catch(() => undefined);
         this.lastSettled.set(entry.run.id, {
             state: 'failed',
@@ -1423,6 +1530,21 @@ export class ReviewScheduler {
         }
         const result = outcome.result;
         if (result.kind === 'failure' &&
+            entry.policyRecoveryActive === true &&
+            (await this.currentPolicyRefusal(entry))?.blocked === true) {
+            // The operator authorized exactly one activation attempt. A transient
+            // failure settles this run once with its own diagnostics, with no retry,
+            // no fallback, and no replacement record over the authoritative refusal.
+            entry.file.failureClass = result.failureClass;
+            await this.persistPolicyRecoveryFailure(entry, result.failureClass, result.error ?? 'the authorized policy recovery attempt failed');
+            this.rememberSettled(entry, 'failed');
+            if (await this.teardownConfirmed(entry))
+                await this.queue.complete(entry, 'failed');
+            else
+                this.quarantine(entry, 'failed');
+            return;
+        }
+        if (result.kind === 'failure' &&
             result.transient &&
             this.queue.attemptsOf(entry.file.id) < this.limits.maxAttempts) {
             if (!(await this.teardownConfirmed(entry))) {
@@ -1460,6 +1582,23 @@ export class ReviewScheduler {
             ...entry.request,
             attempts: Math.max(1, entry.file.attempts ?? this.queue.attemptsOf(entry.file.id)),
         };
+    }
+    /**
+     * Settle an authorized recovery attempt as an unsuccessful run without
+     * publishing a replacement review record over the authoritative refusal.
+     */
+    async persistPolicyRecoveryFailure(entry, failureClass, detail) {
+        if (this.disposed)
+            return;
+        const at = Date.now();
+        const reason = `the authorized policy recovery attempt failed (${failureClass}): ${detail.slice(0, 200)}; the previous CYBER_POLICY refusal remains authoritative and no new review record was published`;
+        const failed = consumeReviewRequest(setRunStatus(settleStep(entry.run, entry.request.step.id, 'failed', {
+            at,
+            reason,
+            failureClass,
+            attempts: Math.max(1, entry.file.attempts ?? this.queue.attemptsOf(entry.file.id)),
+        }), 'failed', at, reason));
+        await this.host.persistRun(entry.workspace, failed).catch(() => undefined);
     }
     /**
      * Attempt-specific thread evidence: trusted provider metadata wins; without
@@ -1572,6 +1711,14 @@ export class ReviewScheduler {
         // A verdict from a reviewer that may still be alive is never published.
         if (outcome.result.kind === 'verdict') {
             if (!teardownConfirmed) {
+                if (entry.policyRecoveryActive === true &&
+                    (await this.currentPolicyRefusal(entry).catch(() => undefined))?.blocked === true) {
+                    entry.file.failureClass = 'timeout';
+                    await this.persistPolicyRecoveryFailure(entry, 'timeout', 'the reviewer teardown could not be confirmed, so its verdict is not published');
+                    this.rememberSettled(entry, 'failed');
+                    this.quarantine(entry, 'failed');
+                    return;
+                }
                 const failure = await recordReviewFailure({
                     ...this.attemptRequest(entry),
                     error: 'the reviewer teardown could not be confirmed, so its verdict is not published; the review slot stays held until teardown completes',
@@ -1725,7 +1872,7 @@ export class ReviewScheduler {
         const confirmedAt = Date.now();
         const stepId = entry.request.step.id;
         const confirmedPublication = result.record !== undefined && result.recordPath !== undefined && result.discarded !== true;
-        const retryableError = result.record?.verdict === 'ERROR' && !isTerminalReviewError(result.record.failureClass);
+        const retryableError = result.record?.verdict === 'ERROR' && !isTerminalReviewRecord(result.record);
         if (confirmedPublication && !retryableError) {
             publishedRun = stampReviewPhase(publishedRun, stepId, { verdictAt: confirmedAt });
         }

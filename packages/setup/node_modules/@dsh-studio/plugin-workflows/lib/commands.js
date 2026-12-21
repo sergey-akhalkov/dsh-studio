@@ -118,9 +118,42 @@ export async function runWorkflowCommand(input, host) {
             };
         }
     }
+    if (action === 'retry-policy') {
+        const runId = rest[0];
+        if (runId === undefined || rest.length !== 1) {
+            return { kind: 'error', text: 'usage: /workflows retry-policy <runId>' };
+        }
+        if (host.retryPolicyQuestion === undefined || host.retryPolicy === undefined) {
+            return { kind: 'error', text: 'policy recovery is unavailable on this Host' };
+        }
+        try {
+            const request = await host.retryPolicyQuestion(runId);
+            if ('error' in request)
+                return { kind: 'error', text: bounded(request.error) };
+            if (!(await confirm(host, request.question))) {
+                return {
+                    kind: 'error',
+                    text: 'policy recovery was not confirmed; the refusal remains in effect',
+                };
+            }
+            const result = await host.retryPolicy(runId, request.token);
+            return result.ok
+                ? {
+                    kind: 'result',
+                    text: bounded(result.text ?? `one policy recovery review authorized for run "${runId}"`),
+                }
+                : { kind: 'error', text: bounded(result.reason ?? 'the policy recovery was refused') };
+        }
+        catch (error) {
+            return {
+                kind: 'error',
+                text: bounded(String(error instanceof Error ? error.message : error)),
+            };
+        }
+    }
     return {
         kind: 'error',
-        text: 'usage: /workflows [run <id> | resume <runId> | install <path> | adopt <name> | integration [status] | status]',
+        text: 'usage: /workflows [run <id> | resume <runId> | retry-policy <runId> | install <path> | adopt <name> | integration [status] | status]',
     };
 }
 /** A display-only archive parse seam used by the archive gate tests. */

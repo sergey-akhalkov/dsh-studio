@@ -25,12 +25,12 @@ import {
   concentratedClassText,
   concentratedFindingClasses,
   errorContractOf,
-  isCyberPolicyRecord,
   isTerminalReviewRecord,
   passContractOf,
   policyRefusalGuidance,
   reviewFreshRoundCommand,
 } from './review.js'
+import { isCyberPolicyRecord } from './review-policy.js'
 import { readUnitReviewRecord } from './review-restart.js'
 import {
   MAX_TOOL_STEP_ATTEMPTS,
@@ -704,7 +704,7 @@ export async function advanceIntake(input: IntakeAdvanceInput): Promise<IntakeAd
               typeof record.failureClass === 'string' ? ` (${record.failureClass})` : ''
             const policy = isCyberPolicyRecord(record)
             const detail = policy
-              ? `; ${policyRefusalGuidance(record as never, existingError.evidence.path)}`
+              ? `; ${policyRefusalGuidance(record as never, existingError.evidence.path ?? '')}`
               : typeof record.error === 'string'
                 ? `: ${record.error.slice(0, 160)}`
                 : ''

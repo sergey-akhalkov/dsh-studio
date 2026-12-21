@@ -35,6 +35,19 @@ export interface WorkflowCommandHost {
         readonly ok: boolean;
         readonly reason?: string;
     }>;
+    /** Bounded confirmation question for an eligible refused review. */
+    retryPolicyQuestion?(runId: string): Promise<{
+        readonly question: string;
+        readonly token?: string;
+    } | {
+        readonly error: string;
+    }>;
+    /** Revalidate after an affirmative answer and issue one single-use authorization. */
+    retryPolicy?(runId: string, token?: string): Promise<{
+        readonly ok: boolean;
+        readonly reason?: string;
+        readonly text?: string;
+    }>;
     status(): Promise<string>;
     /** Bounded Change Lead integration queue status; absent means unsupported. */
     integrationQueueStatus?(): Promise<string>;

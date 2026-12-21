@@ -869,6 +869,8 @@ export interface ReviewUnitSettlement {
   readonly recordPath: string
   /** The terminal ERROR's failure class, when the verdict is `ERROR`. */
   readonly failureClass?: string
+  /** A validated canonical CYBER_POLICY refusal: no unchanged redispatch is permitted. */
+  readonly policyRefusal?: true
   /** The settled record's repeated finding classes, when any class repeats. */
   readonly classes?: ConcentratedClassSummary
 }

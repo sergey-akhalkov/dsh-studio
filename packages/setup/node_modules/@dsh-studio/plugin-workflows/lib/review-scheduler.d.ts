@@ -1,5 +1,6 @@
 import type { MergeConflictIdentity } from './merge-authorization.js';
 import { type ConcentratedFindingClass, type ResolvedReviewer, type ReviewRunInput, type ReviewRunResult } from './review.js';
+import { type PolicyRecoveryBinding } from './review-policy.js';
 import { type FailureClass, type QueueLimits, type SettledRunState } from './review-queue.js';
 import { type ReviewPhases, type WorkflowRun } from './runs.js';
 /**
@@ -42,6 +43,13 @@ export interface ScheduledReview {
      */
     readonly reprepare?: (reprepared: boolean) => Promise<ReviewReprepareOutcome>;
 }
+/** Host-owned, single-use, in-memory policy recovery confirmations. */
+export interface PolicyRecoveryHost {
+    /** Whether a live, unconsumed confirmation matches this refusal and activation. */
+    match(binding: PolicyRecoveryBinding, runId?: string): boolean;
+    /** Atomically consume the matching confirmation immediately before dispatch. */
+    consume(binding: PolicyRecoveryBinding, runId?: string): boolean;
+}
 /** The host-owned operations the scheduler cannot perform alone. */
 export interface ReviewSchedulerHost {
     persistRun: (workspace: string, run: WorkflowRun) => Promise<WorkflowRun>;
@@ -69,6 +77,8 @@ export interface ReviewSchedulerHost {
     onSettled?: (status: ReviewSettlementStatus) => void;
     /** Every terminal record this scheduler writes, before queue settlement bookkeeping. */
     onRecordedReview?: (workspace: string, result: ReviewRunResult, stepId?: string) => void;
+    /** Active host-lifetime confirmation store for `/workflows retry-policy`. */
+    policyRecovery?: PolicyRecoveryHost;
 }
 /** One settled review's bounded facts, for the read-only review panel. */
 export interface ReviewSettlementStatus {
@@ -248,6 +258,8 @@ export declare class ReviewScheduler {
      * unit. The record's own digest is computed by the same formula the attempt
      * would record, so a retry of unchanged inputs is recognized exactly.
      */
+    private currentPolicyRefusal;
+    private policyBindingFor;
     private storedVerdictFor;
     /**
      * Settle the queued attempt from the stored record without a new reviewer.
@@ -261,6 +273,11 @@ export declare class ReviewScheduler {
     private finish;
     /** The request stamped with the transport attempts this settlement used. */
     private attemptRequest;
+    /**
+     * Settle an authorized recovery attempt as an unsuccessful run without
+     * publishing a replacement review record over the authoritative refusal.
+     */
+    private persistPolicyRecoveryFailure;
     /**
      * Attempt-specific thread evidence: trusted provider metadata wins; without
      * it the checkout's map is compared (never `resumed`) or the fields are omitted.

@@ -24,6 +24,11 @@ import {
   writeLocalReviewRecord,
   writePortableApproval,
 } from '../src/host/review.ts'
+import {
+  createPolicyRecoveryStore,
+  cyberPolicyError,
+  policyReviewerFingerprint,
+} from '../src/host/review-policy.ts'
 import type { QueueLimits } from '../src/host/review-queue.ts'
 import {
   ReviewScheduler as RealReviewScheduler,
@@ -4170,6 +4175,297 @@ describe('review scheduler unit ownership', () => {
         phase: 'task',
       }),
     ).toBeUndefined()
+    scheduler.dispose()
+  })
+})
+
+describe('codex policy refusal scheduling', () => {
+  async function refusalWorkspace(): Promise<{
+    readonly root: string
+    readonly digest: string
+    readonly recordError: string
+  }> {
+    const { root, digest } = await reviewWorkspace()
+    const recordError = cyberPolicyError('Subagent failure (code: CYBER_POLICY; HTTP status: 403)')
+    const written = await writeLocalReviewRecord(root, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      error: recordError,
+      findings: [],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      runId: 'run-a',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    return { root, digest, recordError }
+  }
+
+  function bindingFor(root: string, digest: string, recordError: string, reviewer = reviewers()) {
+    return {
+      workspace: root,
+      change: 'auth',
+      rule: 'spec-review',
+      recordPath: localReviewRecordPath({
+        definition: 'spec-review',
+        change: 'auth',
+        scope: 'whole',
+        phase: 'spec',
+      }),
+      recordDigest: digest,
+      recordError,
+      inputDigest: digest,
+      reviewerFingerprint: policyReviewerFingerprint(reviewer),
+    }
+  }
+
+  it('settles a native CYBER_POLICY refusal once without retry timers or fallback selection', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const seen: string[] = []
+    let nextReviewerCalls = 0
+    const statuses: ReviewSettlementStatus[] = []
+    const recorded: ReviewRunResult[] = []
+    const persisted: WorkflowRun[] = []
+    const scheduler = scheduledWithSignals(
+      limitsFor({ maxAttempts: 3, baseDelayMs: 10, maxDelayMs: 10 }),
+      {
+        nextReviewer: () => {
+          nextReviewerCalls += 1
+          return { id: 'flash', provider: 'spawn', model: 'deepseek-flash' }
+        },
+        persistRun: async (_workspace, run) => {
+          persisted.push(run)
+          return run
+        },
+        discardSnapshot: async () => undefined,
+        onSettled: (status) => statuses.push(status),
+        onRecordedReview: (_workspace, result) => recorded.push(result),
+      },
+    )
+    const runner: SubagentRunner = {
+      run: async (request) => {
+        seen.push(String(request.reviewer))
+        return {
+          childId: 'child-1',
+          completed: false,
+          error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+        }
+      },
+    }
+    const request = requestFor(root, digest, { runner })
+    await scheduler.enqueue({
+      workspace: root,
+      run: request.run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await waitFor(async () => statuses.length === 1 && persisted.length >= 1)
+    expect(seen).toEqual(['codex'])
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toHaveLength(1)
+    expect(statuses[0]).toMatchObject({ state: 'failed', verdict: 'ERROR' })
+    expect(recorded).toHaveLength(1)
+    const record = JSON.parse(await readFile(recordPath(root), 'utf8')) as ReviewRecord
+    expect(record.verdict).toBe('ERROR')
+    expect(record.failureClass).toBe('permission')
+    expect(record.error).toMatch(/^CYBER_POLICY: /u)
+    expect(record.attempts).toBe(1)
+    const step = persisted[0]?.steps[0]
+    expect(step?.state).toBe('failed')
+    expect(step?.failureClass).toBe('permission')
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(seen).toEqual(['codex'])
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toHaveLength(1)
+    scheduler.dispose()
+  })
+
+  it('settles a diagnostic-free authorized recovery once and preserves the refusal', async () => {
+    const { root, digest, recordError } = await refusalWorkspace()
+    const before = await readFile(recordPath(root), 'utf8')
+    const seen: string[] = []
+    let nextReviewerCalls = 0
+    const statuses: ReviewSettlementStatus[] = []
+    const recorded: ReviewRunResult[] = []
+    const persisted: WorkflowRun[] = []
+    const policyRecovery = createPolicyRecoveryStore()
+    const scheduler = scheduledWithSignals(
+      limitsFor({ maxAttempts: 3, baseDelayMs: 20, maxDelayMs: 20 }),
+      {
+        policyRecovery,
+        nextReviewer: () => {
+          nextReviewerCalls += 1
+          return { id: 'flash', provider: 'spawn', model: 'deepseek-flash' }
+        },
+        persistRun: async (_workspace, run) => {
+          persisted.push(run)
+          return run
+        },
+        discardSnapshot: async () => undefined,
+        onSettled: (status) => statuses.push(status),
+        onRecordedReview: (_workspace, result) => recorded.push(result),
+      },
+    )
+    const runner: SubagentRunner = {
+      run: async (request) => {
+        seen.push(String(request.reviewer))
+        return { childId: 'child-1', completed: false }
+      },
+    }
+    const request = requestFor(root, digest, { runner })
+    const binding = bindingFor(root, digest, recordError)
+    policyRecovery.authorize(binding)
+    expect(policyRecovery.bind(binding, request.run.id)).toBe(true)
+    await scheduler.enqueue({
+      workspace: root,
+      run: request.run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await waitFor(async () => statuses.length === 1)
+    expect(seen).toEqual(['codex'])
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toHaveLength(1)
+    expect(statuses[0]?.state).toBe('failed')
+    expect(recorded).toEqual([])
+    expect(await readFile(recordPath(root), 'utf8')).toBe(before)
+    expect(policyRecovery.match(binding)).toBe(false)
+    expect(policyRecovery.match(binding, request.run.id)).toBe(false)
+    const settled = persisted.find((run) => run.id === request.run.id)
+    expect(settled?.status).toBe('failed')
+    expect(settled?.steps[0]?.state).toBe('failed')
+    expect(settled?.steps[0]?.failureClass).toBe('provider-not-started')
+    expect(settled?.steps[0]?.attempts).toBe(1)
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    expect(seen).toEqual(['codex'])
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toHaveLength(1)
+    expect(await readFile(recordPath(root), 'utf8')).toBe(before)
+
+    const later = requestFor(root, digest, { runner })
+    await scheduler.enqueue({
+      workspace: root,
+      run: later.run,
+      request: later,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await waitFor(async () => statuses.length === 2)
+    expect(seen).toEqual(['codex'])
+    expect(nextReviewerCalls).toBe(0)
+    expect(recorded).toEqual([])
+    expect(await readFile(recordPath(root), 'utf8')).toBe(before)
+    scheduler.dispose()
+  })
+
+  it('settles a transient authorized start rejection without retry or fallback', async () => {
+    const { root, digest, recordError } = await refusalWorkspace()
+    const before = await readFile(recordPath(root), 'utf8')
+    let calls = 0
+    let nextReviewerCalls = 0
+    const statuses: ReviewSettlementStatus[] = []
+    const persisted: WorkflowRun[] = []
+    const policyRecovery = createPolicyRecoveryStore()
+    const scheduler = scheduledWithSignals(
+      limitsFor({ maxAttempts: 3, baseDelayMs: 20, maxDelayMs: 20 }),
+      {
+        policyRecovery,
+        nextReviewer: () => {
+          nextReviewerCalls += 1
+          return { id: 'flash', provider: 'spawn', model: 'deepseek-flash' }
+        },
+        persistRun: async (_workspace, run) => {
+          persisted.push(run)
+          return run
+        },
+        discardSnapshot: async () => undefined,
+        onSettled: (status) => statuses.push(status),
+      },
+    )
+    const runner: SubagentRunner = {
+      run: async () => {
+        calls += 1
+        throw new Error('active child limit reached')
+      },
+    }
+    const request = requestFor(root, digest, { runner })
+    const binding = bindingFor(root, digest, recordError)
+    policyRecovery.authorize(binding)
+    policyRecovery.bind(binding, request.run.id)
+    await scheduler.enqueue({
+      workspace: root,
+      run: request.run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await waitFor(async () => statuses.length === 1)
+    expect(calls).toBe(1)
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toHaveLength(1)
+    expect(statuses[0]?.state).toBe('failed')
+    expect(policyRecovery.match(binding)).toBe(false)
+    expect(policyRecovery.match(binding, request.run.id)).toBe(false)
+    expect(await readFile(recordPath(root), 'utf8')).toBe(before)
+    const settled = persisted.find((run) => run.id === request.run.id)
+    expect(settled?.steps[0]?.failureClass).toBe('child-limit')
+    expect(settled?.steps[0]?.attempts).toBe(1)
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    expect(calls).toBe(1)
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toHaveLength(1)
+    scheduler.dispose()
+  })
+
+  it('lets a successful authorized round replace the refusal and consumes its authorization', async () => {
+    const { root, digest, recordError } = await refusalWorkspace()
+    const seen: string[] = []
+    const statuses: ReviewSettlementStatus[] = []
+    const policyRecovery = createPolicyRecoveryStore()
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 3 }), {
+      policyRecovery,
+      persistRun: async (_workspace, run) => run,
+      discardSnapshot: async () => undefined,
+      onSettled: (status) => statuses.push(status),
+    })
+    const runner: SubagentRunner = {
+      run: async (request) => {
+        seen.push(String(request.reviewer))
+        return { childId: 'child-1', completed: true, text: fencedPASS(digest) }
+      },
+    }
+    const request = requestFor(root, digest, { runner })
+    const binding = bindingFor(root, digest, recordError)
+    policyRecovery.authorize(binding)
+    policyRecovery.bind(binding, request.run.id)
+    await scheduler.enqueue({
+      workspace: root,
+      run: request.run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await waitFor(async () => statuses.length === 1)
+    expect(seen).toEqual(['codex'])
+    expect(statuses[0]).toMatchObject({ state: 'completed', verdict: 'PASS' })
+    expect(policyRecovery.match(binding)).toBe(false)
+    expect(policyRecovery.match(binding, request.run.id)).toBe(false)
+    const record = JSON.parse(await readFile(recordPath(root), 'utf8')) as ReviewRecord
+    expect(record.verdict).toBe('PASS')
+    expect(record.runId).toBe(request.run.id)
     scheduler.dispose()
   })
 })

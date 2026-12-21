@@ -11,10 +11,11 @@ import { defaultGit, repositoryRoot, resolveCommit, worktreeDigest } from './git
 import { reconcileConflictObligation, verifyCleanIntegrationCoverage, } from './merge-authorization.js';
 import { localRecordError } from './projection.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
+import { cyberPolicyError, cyberPolicyGuidance, isCyberPolicyDiagnostic, isCyberPolicyRecord, } from './review-policy.js';
 import { classifyFailure } from './review-queue.js';
-import { reviewInputTree } from './review-snapshot.js';
+import { reviewInputTree, scopedReviewTree } from './review-snapshot.js';
 import { setRunStatus, settleStep } from './runs.js';
-import { sectionSelector } from './tasks.js';
+import { reviewOwnedPaths, sectionCoverage, sectionSelector } from './tasks.js';
 /**
  * The native review executor. It resolves a reviewer from the row's
  * `reviewers` map, renders a bundled instruction with the change, task and
@@ -906,7 +907,7 @@ export function renderReviewPrompt(input) {
         // diff never carries the artifacts the digest also binds.
         lines.push('', 'The change artifacts (proposal, design, delta specs, and tasks) are outside this tree diff; read them in the current snapshot before confirming.');
     }
-    lines.push('', '- Severity rubric. Only a reproduced blocking failure inside the supported envelope is P0; other demonstrated in-envelope defects are P1. A P0 needs a concrete reproduction or evidence of lost or corrupted persisted state (run, approval, record), a gate or security bypass, reviewer activation contrary to a stop recorded in the same process, a main-path crash, or a concrete failure of an approved guarantee. P1 observations are scheduled work and do not block the unit on their own; unsupported or speculative concerns and theoretical interleavings without a reproduction are not findings (P2 hardening may be mentioned in prose only). Budget one initial review plus at most one repair and re-review per unit: repair only reproduced P0 blockers, defer P1 observations in local review records, and if a reproduced in-envelope P0 remains or newly appears after the repair round send the work back to design or park the change. The budget never grants approval and does not cap engine review eligibility: only a current PASS ends the obligation. If every finding is P1, return PASS and record those P1 observations; FINDINGS requires at least one reproduced P0. In the repair order, remove the unnecessary path, eliminate the state that permits the failure, simplify or tighten the contract, reuse or consolidate an existing mechanism, repair the shared root cause, and add a local guard only when the earlier options cannot satisfy the approved contract; keep required validation, error handling, and safety checks. Optional simplification advice belongs in prose outside the verdict and is non-blocking.', '', 'Return exactly one fenced JSON block whose `digest` is the value above, `verdict` is `PASS` or `FINDINGS`, and `findings` lists only P0/P1 items with `class`, `title`, `evidence`, and `fix`. Prose outside that block is ignored.');
+    lines.push('', '## Shared review rubric', '', 'The bundled phase instruction owns phase-specific evidence selection, required coverage, and examples; this shared rubric owns severity, repair budget, safety constraints, and verdict semantics.', '- Severity. Only a reproduced blocking failure inside the supported envelope is P0; other demonstrated in-envelope defects are P1. A P0 needs a concrete reproduction or evidence of lost or corrupted persisted state (run, approval, record), a gate or security bypass, reviewer activation contrary to a stop recorded in the same process, a main-path crash, or a concrete failure of an approved guarantee. P1 observations are scheduled work and do not block the unit on their own; unsupported or speculative concerns and theoretical interleavings without a reproduction are not findings (P2 hardening may be mentioned in prose only).', '- Budget. Budget one initial review plus at most one repair and re-review per unit: repair only reproduced P0 blockers, defer P1 observations in local review records, and if a reproduced in-envelope P0 remains or newly appears after the repair round send the work back to design or park the change. The budget never grants approval and does not cap engine review eligibility: only a current PASS ends the obligation.', '- Review posture. Review for the simplest sufficient solution. Findings identify concrete defects and their observable consequences rather than style preferences. In the repair order, remove the unnecessary path, eliminate the state that permits the failure, simplify or tighten the contract, reuse or consolidate an existing mechanism, repair the shared root cause, and add a local guard only when the earlier options cannot satisfy the approved contract; never recommend removing required validation, error handling, or safety checks. Optional simplification advice belongs in prose outside the verdict and is non-blocking.', '- Evidence and safety. Ground each finding in the reviewed artifacts, relevant source contracts, and proportional read-only investigation; respect the supported deployment, read-only and trust boundaries, and never claim an unperformed check. Preserve the complete required scope, reviewer independence, and required security and data-loss criteria without concealing the objective, suppressing findings, or weakening safeguards.', '- Verdict. If every finding is P1, return PASS and record those P1 observations; FINDINGS requires at least one reproduced P0. Return exactly one fenced JSON block whose `digest` is the value above, `verdict` is `PASS` or `FINDINGS`, and `findings` lists only P0/P1 items with `severity`, `class`, `title`, `evidence`, and `fix`. Prose outside that block is ignored.');
     if (input.focused !== undefined) {
         lines.push('', 'This is a focused re-review: also return `previous` with exactly one `{ "id": "f1", "status": "closed" | "open" }` entry for every prior id listed above (use `[]` when there are none). Each `open` prior id must be repeated by exactly one finding carrying `previousId` with that id; a `closed` prior id must not be named by a finding. Preserve the recorded prior severity in the linked finding and in any explicit confirmation severity on both PASS and FINDINGS. On PASS, every prior P0 must be closed, every open confirmation must explicitly carry `"severity": "P1"`, and only P1 findings are allowed; open prior P1 observations and new P1 observations are permitted and recorded. Any open prior P0 or new P0 requires FINDINGS.');
     }
@@ -1338,6 +1339,9 @@ function baseRecord(input, now) {
                 ]),
                 reviewedTree: input.prepared.tree,
             }),
+        ...(input.prepared.refusalInputDigest === undefined
+            ? {}
+            : { refusalInputDigest: input.prepared.refusalInputDigest }),
         ...(input.attempts === undefined ? {} : { attempts: input.attempts }),
         target: targetIdentity(input.reviewer),
         reviewer: input.reviewer.id,
@@ -1505,15 +1509,18 @@ async function settleFromRecord(input, record, recordPath, now) {
     if (provisional?.ok === true) {
         const detail = record.error ?? (check.ok ? '' : check.failure.detail);
         const failureClass = typeof record.failureClass === 'string' ? ` (${record.failureClass})` : '';
-        const reason = isTerminalReviewError(record.failureClass)
-            ? `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic retry starts at this digest: ${detail.slice(0, 160)}; ${reviewFreshRoundCommand({
-                definition: input.definition,
-                run: input.run,
-                change: record.change,
-                ...(record.section === undefined ? {} : { section: record.section }),
-                ...(record.taskId === undefined ? {} : { taskId: record.taskId }),
-            })}`
-            : `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and the next close retries the review: ${detail.slice(0, 160)}`;
+        const policy = isCyberPolicyRecord(record);
+        const reason = policy
+            ? `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, and no automatic retry or unchanged redispatch starts: ${policyRefusalGuidance(record, recordPath)}`
+            : isTerminalReviewRecord(record)
+                ? `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic retry starts at this digest: ${detail.slice(0, 160)}; ${reviewFreshRoundCommand({
+                    definition: input.definition,
+                    run: input.run,
+                    change: record.change,
+                    ...(record.section === undefined ? {} : { section: record.section }),
+                    ...(record.taskId === undefined ? {} : { taskId: record.taskId }),
+                })}`
+                : `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and the next close retries the review: ${detail.slice(0, 160)}`;
         return {
             run: withFrozenReviewEvidence(settleStep(input.run, input.step.id, 'failed', {
                 at: now,
@@ -1563,6 +1570,241 @@ const TERMINAL_ERROR_CLASS = 'invalid-output';
 /** Whether an ERROR record carries the terminal failure class. */
 export function isTerminalReviewError(failureClass) {
     return failureClass === TERMINAL_ERROR_CLASS;
+}
+/** Whether a persisted ERROR record is a terminal settled review outcome. */
+export function isTerminalReviewRecord(record) {
+    return (record.verdict === 'ERROR' &&
+        (isTerminalReviewError(record.failureClass) || isCyberPolicyRecord(record)));
+}
+/** Whether a record is a canonical confirmed CYBER_POLICY refusal. */
+export function isPolicyRefusalRecord(record) {
+    return isRecord(record) && isCyberPolicyRecord(record);
+}
+/** The reviewed unit label a refusal explanation names. */
+export function reviewUnitLabel(record) {
+    if (typeof record.section === 'string' && record.section !== '') {
+        return `section ${record.section}`;
+    }
+    if (typeof record.taskId === 'string' && record.taskId !== '')
+        return `task ${record.taskId}`;
+    return `phase ${typeof record.phase === 'string' ? record.phase : 'review'}`;
+}
+/** The bounded operator recovery explanation for a confirmed refusal record. */
+export function policyRefusalGuidance(record, recordPath) {
+    return cyberPolicyGuidance({
+        change: record.change,
+        unit: reviewUnitLabel(record),
+        reviewer: record.reviewer,
+        digest: record.digest,
+        recordPath,
+        ...(record.runId === undefined ? {} : { runId: record.runId }),
+    });
+}
+/** The section review a persisted record names, re-resolved from the current plan. */
+function sectionFromRecord(plan, record) {
+    if (record.section === undefined)
+        return undefined;
+    const coverage = sectionCoverage(plan, record.section, record.taskIds ?? []);
+    if ('error' in coverage)
+        return undefined;
+    return {
+        key: coverage.section.key,
+        title: coverage.section.title,
+        headingOrdinal: coverage.section.headingOrdinal,
+        recordId: record.taskId ?? coverage.section.key,
+        covered: coverage.covered.map((task) => ({
+            id: task.id,
+            number: task.number,
+            text: task.text,
+        })),
+        unchecked: coverage.section.unchecked.map((task) => ({
+            id: task.id,
+            number: task.number,
+            text: task.text,
+        })),
+    };
+}
+/**
+ * The current authoritative policy refusal for one review unit, compared with
+ * the reviewed inputs now. A missing baseline, unreadable tree, or unavailable
+ * artifact digest is inconclusive and retains the restriction.
+ */
+export async function policyRefusalFor(input) {
+    const spec = input.step.review;
+    if (spec === undefined)
+        return undefined;
+    let recordPath;
+    try {
+        recordPath = localReviewRecordPath({
+            definition: reviewStoreOf(input.definition, input.step),
+            change: input.change,
+            scope: spec.scope,
+            ...(spec.phase === undefined ? {} : { phase: spec.phase }),
+            ...(input.recordId === undefined ? {} : { taskId: input.recordId }),
+        });
+    }
+    catch {
+        return undefined;
+    }
+    const read = await readWorkspaceFile(input.workspace, recordPath, MAX_REVIEW_RECORD_BYTES);
+    if (read === undefined)
+        return undefined;
+    let raw;
+    try {
+        raw = JSON.parse(read.text);
+    }
+    catch {
+        return undefined;
+    }
+    if (!isRecord(raw) || localRecordError(raw) !== undefined)
+        return undefined;
+    const record = raw;
+    if (record.change !== input.change || record.scope !== spec.scope)
+        return undefined;
+    if (record.rule !== reviewIdentityOf(input.definition, input.step))
+        return undefined;
+    if (record.phase !== reviewPhase(spec.scope, spec.phase))
+        return undefined;
+    if (spec.scope === 'task' && input.recordId !== undefined && record.taskId !== input.recordId) {
+        return undefined;
+    }
+    if (!isCyberPolicyRecord(record))
+        return undefined;
+    if (spec.scope === 'task') {
+        if (record.taskIds !== undefined && input.covered !== undefined) {
+            const recorded = [...record.taskIds].sort().join('\u0000');
+            if (recorded !== [...input.covered].sort().join('\u0000'))
+                return undefined;
+        }
+        else if (record.taskId !== undefined &&
+            input.recordId !== undefined &&
+            record.taskId !== input.recordId) {
+            return undefined;
+        }
+    }
+    const outcome = (comparison, detail) => ({
+        record,
+        recordPath,
+        blocked: comparison !== 'changed',
+        comparison,
+        ...(detail === undefined ? {} : { detail }),
+    });
+    const runGit = input.runGit ?? defaultGit;
+    const signal = input.signal ?? AbortSignal.timeout(input.timeoutMs ?? 60_000);
+    const changeDir = join(input.workspace, 'openspec', 'changes', input.change);
+    const plan = await readFile(join(changeDir, 'tasks.md'), 'utf8').catch(() => undefined);
+    const specDigest = await currentSpecDigest(input.workspace, input.change).catch(() => undefined);
+    if (specDigest === undefined) {
+        return outcome('unavailable', 'the current change artifacts could not be read');
+    }
+    if (spec.scope === 'task') {
+        if (typeof record.scopeDigest === 'string') {
+            if (plan === undefined) {
+                return outcome('unavailable', 'the current tasks plan could not be read');
+            }
+            const owned = reviewOwnedPaths(plan, record.section !== undefined ? { sectionKey: record.section } : { taskId: record.taskId });
+            if (owned.length === 0) {
+                return outcome('changed', 'the plan no longer declares owned paths for this unit');
+            }
+            let section;
+            if (record.section !== undefined) {
+                const coverage = sectionCoverage(plan, record.section, record.taskIds ?? []);
+                if ('error' in coverage) {
+                    return /covered task set differs/u.test(coverage.error)
+                        ? outcome('changed', 'the section reviewed coverage changed')
+                        : outcome('unavailable', 'the refused section coverage could not be resolved');
+                }
+                section = sectionFromRecord(plan, record);
+                if (section === undefined) {
+                    return outcome('unavailable', 'the refused section coverage could not be resolved');
+                }
+            }
+            const scopeTree = await scopedReviewTree(input.workspace, changeDir, owned, runGit, signal).catch(() => undefined);
+            if (scopeTree === undefined) {
+                return outcome('unavailable', 'the current scoped reviewed tree could not be read');
+            }
+            const current = preparedReviewDigest({
+                specDigest,
+                tree: scopeTree,
+                artifactDigest: specDigest,
+                ...(section === undefined ? {} : { section }),
+            }, input.step);
+            return current === record.scopeDigest
+                ? outcome('unchanged')
+                : outcome('changed', 'the scoped reviewed inputs changed');
+        }
+        if (typeof record.refusalInputDigest !== 'string') {
+            return outcome('unavailable', 'the refusal record carries no reviewed content identity');
+        }
+        const tree = await reviewInputTree(input.workspace, { dir: changeDir }, runGit, signal).catch(() => undefined);
+        if (tree === undefined) {
+            return outcome('unavailable', 'the current reviewed content tree could not be read');
+        }
+        let section;
+        if (record.section !== undefined) {
+            if (plan === undefined) {
+                return outcome('unavailable', 'the current tasks plan could not be read');
+            }
+            section = sectionFromRecord(plan, record);
+            if (section === undefined) {
+                const coverage = sectionCoverage(plan, record.section, record.taskIds ?? []);
+                if ('error' in coverage && /covered task set differs/u.test(coverage.error)) {
+                    return outcome('changed', 'the section reviewed coverage changed');
+                }
+                return outcome('unavailable', 'the refused section coverage could not be resolved');
+            }
+        }
+        const current = preparedReviewDigest({
+            specDigest,
+            tree,
+            artifactDigest: specDigest,
+            ...(section === undefined ? {} : { section }),
+        }, input.step);
+        return current === record.refusalInputDigest
+            ? outcome('unchanged')
+            : outcome('changed', 'the reviewed implementation or artifacts changed');
+    }
+    if (spec.phase === 'integration') {
+        const recorded = record.resolutionRevision?.conflictAt;
+        const current = input.conflictAt;
+        if (current !== undefined &&
+            (recorded === undefined ||
+                recorded.baseHead !== current.baseHead ||
+                recorded.branchHead !== current.branchHead)) {
+            return outcome('changed', 'the applicable conflict resolution changed');
+        }
+    }
+    const bindsWorktree = input.step.evidence?.kind === 'record' && input.step.evidence.digest === 'current-worktree';
+    if (!bindsWorktree) {
+        return specDigest === record.digest
+            ? outcome('unchanged')
+            : outcome('changed', 'the change artifacts changed');
+    }
+    if (typeof record.scopeDigest === 'string') {
+        if (plan === undefined) {
+            return outcome('unavailable', 'the current tasks plan could not be read');
+        }
+        const owned = reviewOwnedPaths(plan, {});
+        if (owned.length === 0) {
+            return outcome('changed', 'the plan no longer declares owned paths for this change');
+        }
+        const scopeTree = await scopedReviewTree(input.workspace, changeDir, owned, runGit, signal).catch(() => undefined);
+        if (scopeTree === undefined) {
+            return outcome('unavailable', 'the current scoped reviewed tree could not be read');
+        }
+        const current = reviewDigest({ scope: 'whole', specDigest, tree: scopeTree });
+        return current === record.scopeDigest
+            ? outcome('unchanged')
+            : outcome('changed', 'the scoped reviewed inputs changed');
+    }
+    const tree = await reviewInputTree(input.workspace, { dir: changeDir }, runGit, signal).catch(() => undefined);
+    if (tree === undefined) {
+        return outcome('unavailable', 'the current reviewed content tree could not be read');
+    }
+    const current = reviewDigest({ scope: 'whole', specDigest, tree });
+    return current === record.digest
+        ? outcome('unchanged')
+        : outcome('changed', 'the reviewed implementation or artifacts changed');
 }
 /**
  * The explicit fresh-round command naming the settled unit, so following it
@@ -1662,7 +1904,7 @@ export async function readSettledReviewRound(input) {
         return undefined;
     if (spec.scope === 'task' && record.taskId !== input.recordId)
         return undefined;
-    if (record.verdict === 'ERROR' && !isTerminalReviewError(record.failureClass))
+    if (record.verdict === 'ERROR' && !isTerminalReviewRecord(record))
         return undefined;
     if (spec.scope === 'task') {
         // A task or section verdict is historical: the record at the unit's path is
@@ -1845,7 +2087,10 @@ export async function settleStoredReviewRound(input) {
         ...(settled.record.section === undefined ? {} : { section: settled.record.section }),
         ...(settled.record.taskId === undefined ? {} : { taskId: settled.record.taskId }),
     });
-    const remedy = `fix the findings so the reviewed digest moves, or ${freshRound}`;
+    const policy = isCyberPolicyRecord(settled.record);
+    const remedy = policy
+        ? `the provider refused this review under its cybersecurity policy; repeating the unchanged request is suspended. A revised eligible review or a deliberate operator-confirmed recovery (run /workflows retry-policy <runId> for the refused run ${settled.record.runId ?? '<runId>'}) after the external issue is resolved can start a new round`
+        : `fix the findings so the reviewed digest moves, or ${freshRound}`;
     const findingsRemedy = `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`;
     if (settled.verdict === 'FINDINGS') {
         const classSummary = concentratedClassSuffix(settled.record.findings);
@@ -1872,7 +2117,9 @@ export async function settleStoredReviewRound(input) {
     }
     return withFrozenReviewEvidence(settleStep(run, step.id, 'failed', {
         at: input.now,
-        reason: `the review settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} at digest ${settled.digest} (record ${settled.recordPath})${detail}${classSummary}; ${remedy}`,
+        reason: policy
+            ? `the review settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} at digest ${settled.digest} (record ${settled.recordPath}); ${policyRefusalGuidance(settled.record, settled.recordPath)}; ${remedy}`
+            : `the review settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} at digest ${settled.digest} (record ${settled.recordPath})${detail}${classSummary}; ${remedy}`,
         evidence,
         settlement: signature,
         ...(failureClass === undefined ? {} : { failureClass }),
@@ -2349,13 +2596,19 @@ async function executeAttempt(input, record, prompt, prior, controller, stopped)
         : undefined;
     const withThread = (outcome) => thread === undefined ? outcome : { ...outcome, thread };
     if (!child.completed) {
+        // An explicit native policy refusal is a permanent permission failure with
+        // a canonical, bounded persisted diagnostic; partial output never counts.
+        if (child.error !== undefined && isCyberPolicyDiagnostic(child.error)) {
+            const refusal = new ProviderResultError(cyberPolicyError(child.error), child.error);
+            return withThread({ record, result: resultFailure(refusal, 'permission') });
+        }
         // The provider reported a terminal stop: classify its diagnostic rather
         // than assuming every non-completion is a transient start failure.
         const diagnostic = child.error === undefined ? '' : `: ${child.error.slice(0, 200)}`;
         const providerMessage = child.error === undefined
             ? 'the reviewer stopped without completing'
             : `the reviewer stopped without completing: ${child.error}`;
-        const failure = new ProviderResultError(`review target "${input.reviewer.id}" (provider "${input.reviewer.provider}") did not complete${diagnostic}; check the provider, then re-run the review`, providerMessage);
+        const failure = new ProviderResultError(`review target "${input.reviewer.id}" (provider "${input.reviewer.provider}") did not complete${diagnostic}; check the provider, then re-run the review`, child.error ?? providerMessage);
         // A stop with no diagnostic is a provider-side stop (quota, crash); keep it
         // transient so the scheduler hands the retry to the configured fallback
         // reviewer instead of settling a whole round as a generic failure.

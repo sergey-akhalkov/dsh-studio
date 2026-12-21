@@ -10,7 +10,7 @@ const NATIVE_POLICY_DIAGNOSTIC =
   /^Subagent failure \(code: CYBER_POLICY(?:; HTTP status: \d{3})?\)$/u
 
 /** Whether a trusted native result diagnostic explicitly names CYBER_POLICY. */
-export function isCyberPolicyDiagnostic(value: unknown): value is string {
+export function isCyberPolicyDiagnostic(value: unknown): boolean {
   return typeof value === 'string' && NATIVE_POLICY_DIAGNOSTIC.test(value.trim())
 }
 
@@ -50,8 +50,9 @@ export function cyberPolicyGuidance(input: {
   readonly reviewer?: string
   readonly digest: string
   readonly recordPath: string
+  readonly runId?: string
 }): string {
-  return `the provider refused the review of ${input.change} ${input.unit}${input.reviewer === undefined ? '' : ` by reviewer "${input.reviewer}"`} under its cybersecurity policy (CYBER_POLICY, failure class permission, digest ${input.digest}, record ${input.recordPath}); no approval was produced and repeating the unchanged request is suspended. Inspect the requested objective, authorized scope, expected behavior, and supporting evidence. The exact trigger is unknown and provider classification is external. A revised eligible review, or a deliberate operator-confirmed recovery after the external issue is resolved, can start a new round.`
+  return `CYBER_POLICY permission refusal for ${input.change} ${input.unit}${input.reviewer === undefined ? '' : ` by reviewer "${input.reviewer}"`}: the provider refused review (digest ${input.digest}, record ${input.recordPath}); no approval was produced and unchanged redispatch is suspended. A revised eligible review or operator-confirmed /workflows retry-policy ${input.runId ?? '<runId>'} after external resolution can start a new round. Inspect the objective, scope, expected behavior, and evidence; the exact trigger is unknown and provider classification is external.`
 }
 
 /** One host-owned, single-use policy recovery authorization's binding facts. */
@@ -83,7 +84,8 @@ export function policyReviewerFingerprint(reviewer: {
   ])
 }
 
-function bindingKey(binding: PolicyRecoveryBinding): string {
+/** The exact refusal and activation binding an operator confirmation covers. */
+export function policyRecoveryBindingKey(binding: PolicyRecoveryBinding): string {
   return JSON.stringify([
     binding.workspace,
     binding.change,
@@ -96,38 +98,59 @@ function bindingKey(binding: PolicyRecoveryBinding): string {
   ])
 }
 
+interface PolicyRecoveryEntry {
+  readonly key: string
+  runId?: string
+}
+
 /** Host-lifetime, single-use, in-memory confirmation records. */
 export interface PolicyRecoveryStore {
   /** Remember one deliberate operator confirmation for the exact binding. */
   authorize(binding: PolicyRecoveryBinding): void
-  /** Whether an unconsumed confirmation matches this refusal and activation. */
-  match(binding: PolicyRecoveryBinding): boolean
+  /** Bind one unbound confirmation to the round it admitted. */
+  bind(binding: PolicyRecoveryBinding, runId: string): boolean
+  /**
+   * Whether an unconsumed confirmation matches this refusal. Without `runId`
+   * only an unbound confirmation matches an admission check; with `runId` only
+   * the confirmation bound to that admitted round matches the dispatch.
+   */
+  match(binding: PolicyRecoveryBinding, runId?: string): boolean
   /** Atomically consume one matching confirmation immediately before dispatch. */
-  consume(binding: PolicyRecoveryBinding): boolean
+  consume(binding: PolicyRecoveryBinding, runId?: string): boolean
   /** Discard a confirmation that could not be dispatched. */
-  revoke(binding: PolicyRecoveryBinding): void
+  revoke(binding: PolicyRecoveryBinding, runId?: string): void
 }
 
 export function createPolicyRecoveryStore(): PolicyRecoveryStore {
-  const authorizations: string[] = []
-  const remove = (key: string): boolean => {
-    const index = authorizations.indexOf(key)
+  const authorizations: PolicyRecoveryEntry[] = []
+  const matches = (entry: PolicyRecoveryEntry, key: string, runId?: string): boolean =>
+    entry.key === key && (runId === undefined ? entry.runId === undefined : entry.runId === runId)
+  const remove = (key: string, runId?: string): boolean => {
+    const index = authorizations.findIndex((entry) => matches(entry, key, runId))
     if (index < 0) return false
     authorizations.splice(index, 1)
     return true
   }
   return {
     authorize(binding) {
-      authorizations.push(bindingKey(binding))
+      authorizations.push({ key: policyRecoveryBindingKey(binding) })
     },
-    match(binding) {
-      return authorizations.includes(bindingKey(binding))
+    bind(binding, runId) {
+      const key = policyRecoveryBindingKey(binding)
+      const entry = authorizations.find((candidate) => matches(candidate, key))
+      if (entry === undefined) return false
+      entry.runId = runId
+      return true
     },
-    consume(binding) {
-      return remove(bindingKey(binding))
+    match(binding, runId) {
+      const key = policyRecoveryBindingKey(binding)
+      return authorizations.some((entry) => matches(entry, key, runId))
     },
-    revoke(binding) {
-      remove(bindingKey(binding))
+    consume(binding, runId) {
+      return remove(policyRecoveryBindingKey(binding), runId)
+    },
+    revoke(binding, runId) {
+      remove(policyRecoveryBindingKey(binding), runId)
     },
   }
 }

@@ -5,7 +5,8 @@ import { runHumanStep, runSubagentStep, runToolStep, } from './executors.js';
 import { runDeferredStep } from './gates.js';
 import { conflictObligationStatus } from './merge-authorization.js';
 import { issueCompletionReceipt } from './receipts.js';
-import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, errorContractOf, isTerminalReviewError, passContractOf, reviewFreshRoundCommand, } from './review.js';
+import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, errorContractOf, isTerminalReviewRecord, passContractOf, policyRefusalGuidance, reviewFreshRoundCommand, } from './review.js';
+import { isCyberPolicyRecord } from './review-policy.js';
 import { readUnitReviewRecord } from './review-restart.js';
 import { MAX_TOOL_STEP_ATTEMPTS, resetReviewOutcomePhases, setRunStatus, settleStep, writeRun, } from './runs.js';
 import { checkedTaskIdsOf, reviewedUnitCurrent } from './tasks.js';
@@ -35,7 +36,7 @@ async function unchangedTerminalError(run, step, input) {
         : undefined;
     if (record === undefined ||
         record.verdict !== 'ERROR' ||
-        !isTerminalReviewError(record.failureClass) ||
+        !isTerminalReviewRecord(record) ||
         record.digest !== stored.evidence.digest) {
         return false;
     }
@@ -493,7 +494,7 @@ export async function advanceIntake(input) {
                     // state: a start, transport, or discarded-input ERROR carries no
                     // verdict, so the review is retried before any finding is rendered.
                     // The finding classes only shape the terminal ERROR's text.
-                    if (isTerminalReviewError(record.failureClass)) {
+                    if (isTerminalReviewRecord(record)) {
                         const recordFindings = Array.isArray(record.findings)
                             ? record.findings
                             : [];
@@ -515,7 +516,12 @@ export async function advanceIntake(input) {
                             return { run, completed: false, waiting: waitingFor(step, stepContext) };
                         }
                         const failureClass = typeof record.failureClass === 'string' ? ` (${record.failureClass})` : '';
-                        const detail = typeof record.error === 'string' ? `: ${record.error.slice(0, 160)}` : '';
+                        const policy = isCyberPolicyRecord(record);
+                        const detail = policy
+                            ? `; ${policyRefusalGuidance(record, existingError.evidence.path ?? '')}`
+                            : typeof record.error === 'string'
+                                ? `: ${record.error.slice(0, 160)}`
+                                : '';
                         const remedy = change === undefined
                             ? 'start a fresh round'
                             : reviewFreshRoundCommand({
@@ -525,7 +531,9 @@ export async function advanceIntake(input) {
                                 ...(section === undefined ? {} : { section }),
                                 ...(recordId === undefined ? {} : { taskId: recordId }),
                             });
-                        const reason = `the current review record is an ERROR${failureClass} at digest ${record.digest} (record ${existingError.evidence.path})${detail}${concentratedClassSuffix(recordFindings)}; ${remedy}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic retry starts at this digest`;
+                        const reason = policy
+                            ? `the current review record is an ERROR${failureClass} at digest ${record.digest} (record ${existingError.evidence.path})${detail}; repeating the unchanged request is suspended; a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) can start a new round; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic or unchanged redispatch starts`
+                            : `the current review record is an ERROR${failureClass} at digest ${record.digest} (record ${existingError.evidence.path})${detail}${concentratedClassSuffix(recordFindings)}; ${remedy}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic retry starts at this digest`;
                         const evidence = {
                             kind: 'record',
                             path: existingError.evidence.path,

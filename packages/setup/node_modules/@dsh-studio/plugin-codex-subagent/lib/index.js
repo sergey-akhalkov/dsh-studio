@@ -639,7 +639,10 @@ function failureInfo(turn) {
 		case "usageLimitExceeded": return { category: "limit" };
 		case "serverOverloaded":
 		case "internalServerError": return { category: "service" };
-		case "cyberPolicy":
+		case "cyberPolicy": return {
+			category: "access-policy",
+			cyberPolicy: true
+		};
 		case "misalignmentPolicyViolation": return { category: "access-policy" };
 		case "unauthorized": return {
 			category: "access-policy",
@@ -958,7 +961,8 @@ var CodexAppServerWire = class {
 				stage: "turn",
 				category: parsed.category,
 				...parsed.httpStatus === void 0 ? {} : { httpStatus: parsed.httpStatus },
-				...parsed.unauthorized === void 0 ? {} : { unauthorized: parsed.unauthorized }
+				...parsed.unauthorized === void 0 ? {} : { unauthorized: parsed.unauthorized },
+				...parsed.cyberPolicy === void 0 ? {} : { cyberPolicy: parsed.cyberPolicy }
 			});
 			if (parsed.sandboxFailure) this.recordDiagnostic("sandbox execution", "failed", "Codex reported a sandbox failure", completed.order);
 			if (parsed.maxTokens) return {
@@ -1368,6 +1372,7 @@ function failureDiagnostic(facts) {
 		`category: ${facts.category}`
 	];
 	if (facts.httpStatus !== void 0) fields.push(`HTTP status: ${facts.httpStatus}`);
+	if (facts.cyberPolicy === true) fields.push("policy: cyberPolicy", "code: CYBER_POLICY");
 	const processFields = [["exit code", facts.outcome?.exitCode], ["signal", facts.outcome?.signal]];
 	for (const [label, value] of processFields) if (value !== null && value !== void 0) fields.push(`${label}: ${value}`);
 	return `Product subagent failure (${fields.join("; ")})`;
@@ -1648,6 +1653,16 @@ function isInvalidCredential(facts) {
 	return facts.httpStatus === 401 || facts.unauthorized === true;
 }
 /**
+* Select the terminal DSH failure code from structured provider facts.
+* Only an explicit `cyberPolicy` fact establishes `CYBER_POLICY`.
+* @param facts - structured failure facts.
+* @returns the native failure code.
+*/
+function adapterFailureCode(facts) {
+	if (facts.cyberPolicy === true) return "CYBER_POLICY";
+	return isInvalidCredential(facts) ? "INVALID_CREDENTIAL" : "UNKNOWN";
+}
+/**
 * Project the selected final answer as one DSH text block.
 * @param text - non-blank selected answer.
 * @returns the ordered block chunks.
@@ -1682,9 +1697,11 @@ function* answerTextChunks(text) {
  */
 function adapterFailureDiagnostic(facts, executable, permission) {
 	const login = isInvalidCredential(facts) ? codexLoginHint(executable) : void 0;
+	const policy = facts.cyberPolicy === true ? "Codex refused the turn under its cybersecurity policy (code: CYBER_POLICY)." : void 0;
 	return [
 		failureDiagnostic(facts),
 		...login === void 0 ? [] : [login],
+		...policy === void 0 ? [] : [policy],
 		...permission === void 0 ? [] : [permission]
 	].join("\n");
 }
@@ -1919,6 +1936,17 @@ async function* streamCodexAdapter(options, spec) {
 	} catch (error) {
 		const usage = wire.collectUsage();
 		const answer = wire.collectOutput();
+		const wireFailure = wire.collectFailure();
+		const failureFacts = error instanceof CodexRunFailure && wireFailure?.cyberPolicy !== true ? {
+			...error.facts,
+			codexVersion: codex.version
+		} : {
+			...(wireFailure ?? {
+				stage,
+				category: "unknown"
+			}),
+			codexVersion: codex.version
+		};
 		yield* progressChunks();
 		let disposeFailure;
 		try {
@@ -1935,8 +1963,10 @@ async function* streamCodexAdapter(options, spec) {
 		};
 		if (disposeFailure !== void 0) {
 			const facts = teardownFacts(disposeFailure);
-			yield adapterErrorFinish(adapterFailureDiagnostic(facts, codex.path, wire.collectDiagnostic()), facts.httpStatus, "UNKNOWN");
-			return;
+			if (failureFacts.cyberPolicy !== true) {
+				yield adapterErrorFinish(adapterFailureDiagnostic(facts, codex.path, wire.collectDiagnostic()), facts.httpStatus, "UNKNOWN");
+				return;
+			}
 		}
 		if (signal?.aborted || runAbort.signal.aborted) {
 			yield adapterAbortedFinish("subagent-codex: the Codex turn was aborted");
@@ -1946,17 +1976,7 @@ async function* streamCodexAdapter(options, spec) {
 			yield adapterAbortedFinish("subagent-codex: the Codex turn was interrupted");
 			return;
 		}
-		const facts = error instanceof CodexRunFailure ? {
-			...error.facts,
-			codexVersion: codex.version
-		} : {
-			...(wire.collectFailure() ?? {
-				stage,
-				category: "unknown"
-			}),
-			codexVersion: codex.version
-		};
-		yield adapterErrorFinish(adapterFailureDiagnostic(facts, codex.path, wire.collectDiagnostic()), facts.httpStatus, isInvalidCredential(facts) ? "INVALID_CREDENTIAL" : "UNKNOWN");
+		yield adapterErrorFinish(adapterFailureDiagnostic(failureFacts, codex.path, wire.collectDiagnostic()), failureFacts.httpStatus, adapterFailureCode(failureFacts));
 	} finally {
 		if (!disposed) {
 			try {
@@ -2184,4 +2204,3 @@ function apply(ctx, config = {}) {
 }
 //#endregion
 export { BUNDLED_CODEX_PACKAGE, CODEX_PERMISSION_MODES, CODEX_SANDBOX_MODES, CodexAppServerWire, CodexCliError, Config, DEFAULT_CODEX_PERMISSION_MODE, DEFAULT_DISPOSE_GRACE_MS, apply, bundledCodexInfo, codexAppServerArgs, codexLoginCommand, codexSpawnPlan, codexSubagentStatus, codexTargetTriple, discoverCodexPath, inject, name, parseCodexVersion, resolveCodexCli };
-

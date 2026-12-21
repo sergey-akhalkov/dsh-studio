@@ -259,10 +259,12 @@ import {
   DEFAULT_REVIEW_QUEUE,
   DEFAULT_REVIEW_TIMEOUT_MS,
   InputMutationError,
-  isTerminalReviewError,
+  isTerminalReviewRecord,
   localReviewRecordPath,
   ProviderStartError,
   passContractOf,
+  policyRefusalFor,
+  policyRefusalGuidance,
   preparedReviewDigest,
   provisionalReviewSteps,
   REVIEW_QUEUE_LIMITS,
@@ -271,10 +273,6 @@ import {
   type ReviewRunInput,
   type ReviewRunResult,
   type ReviewSubagentRunner,
-  isCyberPolicyRecord,
-  isTerminalReviewRecord,
-  policyRefusalFor,
-  policyRefusalGuidance,
   readSettledReviewRound,
   recordReviewFailure,
   resolveReviewer,
@@ -297,7 +295,9 @@ import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js'
 import {
   createPolicyRecoveryStore,
+  isCyberPolicyRecord,
   type PolicyRecoveryBinding,
+  policyRecoveryBindingKey,
   policyReviewerFingerprint,
 } from './review-policy.js'
 import {
@@ -1392,8 +1392,10 @@ function settledWholeScopeText(
   settled: SettledReviewRound,
 ): string {
   const freshRound = `start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`
-  const remedy =
-    settled.verdict === 'FINDINGS'
+  const policy = isCyberPolicyRecord(settled.record)
+  const remedy = policy
+    ? `the provider refused this review under its cybersecurity policy; repeating the unchanged request is suspended; a revised eligible review or deliberate operator-confirmed recovery (run /workflows retry-policy <runId> for the refused run ${settled.record.runId ?? '<runId>'}) after the external issue is resolved can start a new round`
+    : settled.verdict === 'FINDINGS'
       ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
       : `fix the findings so the reviewed digest moves, or ${freshRound}`
   if (settled.verdict === 'FINDINGS') {
@@ -1401,6 +1403,9 @@ function settledWholeScopeText(
   }
   if (settled.verdict === 'ERROR') {
     const failureClass = settled.record.failureClass
+    if (policy) {
+      return `the ${definition.id} review is settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} under CYBER_POLICY at digest ${settled.digest} (record ${settled.recordPath}); ${policyRefusalGuidance(settled.record, settled.recordPath)}; ${remedy}`
+    }
     const detail =
       settled.record.error === undefined ? '' : `: ${settled.record.error.slice(0, 160)}`
     return `the ${definition.id} review is settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} at digest ${settled.digest} (record ${settled.recordPath})${detail}${concentratedClassSuffix(settled.record.findings)}; ${remedy}`
@@ -1417,10 +1422,14 @@ function settledWholeScopeSuppression(
   // `digest: <hash>` keeps the journal's credential-shape scanner from reading
   // the verdict line as an HTTP Digest credential and redacting the whole row;
   // "digest <word>" would match it, so the remedy does not repeat that shape.
-  const remedy =
-    settled.verdict === 'FINDINGS'
+  const remedy = isCyberPolicyRecord(settled.record)
+    ? 'the provider refused this review under its cybersecurity policy; repeating the unchanged request is suspended; a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) can start a new round'
+    : settled.verdict === 'FINDINGS'
       ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
       : 'fix the findings and re-review'
+  if (isCyberPolicyRecord(settled.record)) {
+    return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); ${policyRefusalGuidance(settled.record, settled.recordPath)}; ${remedy}`
+  }
   return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); ${remedy}, or start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`
 }
 
@@ -1844,6 +1853,24 @@ function taskUnitSettlementOf(
       ...(unit.section === undefined ? {} : { covered: unit.covered.map((task) => task.id) }),
     })
     if (settled === undefined || settled.verdict === 'PASS') return undefined
+    if (isCyberPolicyRecord(settled.record)) {
+      const refusal = await policyRefusalFor({
+        workspace,
+        definition,
+        step,
+        change,
+        recordId,
+        ...(unit.section === undefined ? {} : { covered: unit.covered.map((task) => task.id) }),
+      }).catch(() => undefined)
+      if (refusal?.comparison === 'changed') return undefined
+      return {
+        verdict: 'ERROR',
+        digest: settled.digest,
+        recordPath: settled.recordPath,
+        failureClass: 'permission',
+        policyRefusal: true,
+      }
+    }
     const inputs = await currentInputsOf(change)
     if (inputs === undefined) return undefined
     let section: SectionReview | undefined
@@ -4543,8 +4570,9 @@ export function apply(
                       : {}),
                     ...(recordId === undefined ? {} : { taskId: recordId }),
                   })
-                  const remedy =
-                    verdict === 'FINDINGS'
+                  const remedy = isCyberPolicyRecord(record)
+                    ? `the provider refused this review under its cybersecurity policy; repeating the unchanged request is suspended; a revised eligible review or deliberate operator-confirmed recovery (run /workflows retry-policy <runId> for the refused run ${typeof record.runId === 'string' ? record.runId : '<runId>'}) after the external issue is resolved can start a new round`
+                    : verdict === 'FINDINGS'
                       ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
                       : `fix the findings so the reviewed digest moves, or ${freshRound}`
                   const classSummary = concentratedClassSuffix(recordFindings)
@@ -4557,6 +4585,9 @@ export function apply(
                       ? ` (${record.failureClass})`
                       : ''
                   const digestText = digest ?? ''
+                  if (verdict === 'ERROR' && isCyberPolicyRecord(record)) {
+                    return `the review settled on ERROR (permission) under CYBER_POLICY at digest ${digestText} (record ${recordPath}); ${policyRefusalGuidance(record as never, recordPath)}; ${remedy}`
+                  }
                   return verdict === 'FINDINGS'
                     ? `the review settled on FINDINGS (${String(recordFindings.length)} P0/P1) at digest ${digestText} (record ${recordPath})${classSummary}; ${remedy}`
                     : `the review settled on ERROR${failureClass} at digest ${digestText} (record ${recordPath})${detail}${classSummary}; ${remedy}`
@@ -5288,6 +5319,45 @@ export function apply(
             if (change === undefined) continue
             const definition = definitions.find((entry) => entry.id === run.definition.id)
             if (definition === undefined) continue
+            if (
+              run.context.explicitReview === true &&
+              run.context.explicitReviewConsumed !== true
+            ) {
+              const reviewStep = definition.steps.find((entry) => entry.executor === 'review')
+              if (
+                reviewStep?.review !== undefined &&
+                resumableStep(run) === reviewStep.id &&
+                CHANGE_NAME.test(change)
+              ) {
+                const recordId =
+                  typeof run.context.taskId === 'string' ? run.context.taskId : undefined
+                const covered = Array.isArray(run.context.taskIds)
+                  ? run.context.taskIds.filter((id): id is string => typeof id === 'string')
+                  : recordId === undefined
+                    ? undefined
+                    : reviewStep.review.scope === 'task' && run.context.section === undefined
+                      ? [recordId]
+                      : undefined
+                const conflictAt =
+                  reviewStep.review.phase === 'integration'
+                    ? await currentConflictAt(workspace, change).catch(() => undefined)
+                    : undefined
+                const refusal = await policyRefusalFor({
+                  workspace,
+                  definition,
+                  step: reviewStep,
+                  change,
+                  ...(recordId === undefined ? {} : { recordId }),
+                  ...(reviewStep.review.scope === 'task' && covered !== undefined
+                    ? { covered }
+                    : {}),
+                  ...(conflictAt === undefined ? {} : { conflictAt }),
+                }).catch(() => undefined)
+                if (refusal?.blocked === true) {
+                  await retirePolicyPending(workspace, run.id, auth)
+                }
+              }
+            }
             const coverageStep = coverageStepOf(definition)
             const reviewStep = definition.steps.find((entry) => entry.executor === 'review')
             if (coverageStep === undefined || reviewStep === undefined) continue
@@ -10591,6 +10661,38 @@ export function apply(
     bumpRunGeneration(runId)
     return resumed
   }
+  /**
+   * Retire an interrupted, unauthorized explicit review request under the
+   * current policy refusal: the run keeps its history but loses pending
+   * dispatch eligibility through the existing explicit-request consumption.
+   */
+  const retirePolicyPending = async (
+    workspace: string,
+    runId: string,
+    auth: HostAuth,
+  ): Promise<void> => {
+    await withRunLock(workspace, runId, () =>
+      retirePolicyPendingLocked(workspace, runId, auth),
+    ).catch(() => undefined)
+  }
+  /** The locked form for callers already holding the per-run lifecycle lock. */
+  const retirePolicyPendingLocked = async (
+    workspace: string,
+    runId: string,
+    auth: HostAuth,
+  ): Promise<void> => {
+    const current = await readAuthenticatedRun(workspace, runId, auth).catch(() => undefined)
+    if (current === undefined || current.status !== 'interrupted') return
+    if (
+      current.context.explicitReview !== true ||
+      current.context.explicitReviewConsumed === true
+    ) {
+      return
+    }
+    const retired = consumeReviewRequest(current)
+    if (retired === current) return
+    await writeCommit(workspace, retired, auth).catch(() => undefined)
+  }
   const settledReviewsByWorkspace = new WorkspaceKeyedMap<readonly ReviewSettledEntry[]>()
   /**
    * The durable record scan is cached briefly; a 4s poll must not re-read the
@@ -10702,6 +10804,10 @@ export function apply(
     })
   }
   const policyRecovery = createPolicyRecoveryStore()
+  const pendingPolicyConfirmations = new Map<
+    string,
+    { readonly runId: string; readonly binding: PolicyRecoveryBinding; readonly bindingKey: string }
+  >()
   /** Advance one run through its verified evidence; a deferred step never steers. */
   const reviewScheduler = new ReviewScheduler(reviewQueue, {
     policyRecovery,
@@ -12445,7 +12551,13 @@ export function apply(
                     section: frozen,
                     ...(scopeDigest === undefined ? {} : { scopeDigest }),
                     ...(scopeDigest === undefined
-                      ? { refusalInputDigest: sectionReviewDigest(frozen, snapshot.specDigest, snapshot.tree) }
+                      ? {
+                          refusalInputDigest: sectionReviewDigest(
+                            frozen,
+                            snapshot.specDigest,
+                            snapshot.tree,
+                          ),
+                        }
                       : {}),
                   },
                   digest: sectionReviewDigest(frozen, snapshot.specDigest, snapshot.tree),
@@ -12548,7 +12660,13 @@ export function apply(
                   ...(scopeDigest === undefined ? {} : { scopeDigest }),
                   ...(contentTree === undefined
                     ? {}
-                    : { refusalInputDigest: sectionReviewDigest(liveSection, specDigest, contentTree) }),
+                    : {
+                        refusalInputDigest: sectionReviewDigest(
+                          liveSection,
+                          specDigest,
+                          contentTree,
+                        ),
+                      }),
                 },
                 digest: sectionReviewDigest(liveSection, specDigest, liveTree),
                 liveDigest:
@@ -13623,13 +13741,30 @@ export function apply(
         CHANGE_NAME.test(policyChange)
       ) {
         const policyRecordId =
-          typeof input.context.taskId === 'string' ? input.context.taskId : undefined
-        const covered =
-          Array.isArray(input.context.taskIds)
-            ? input.context.taskIds.filter((id): id is string => typeof id === 'string')
-            : policyRecordId === undefined
-              ? undefined
-              : [policyRecordId]
+          typeof input.context.taskId === 'string'
+            ? input.context.taskId
+            : policyStep.review.scope === 'task' &&
+                typeof input.context.section === 'string' &&
+                input.context.section !== ''
+              ? sectionRecordId(input.context.section)
+              : undefined
+        let covered: string[] | undefined = Array.isArray(input.context.taskIds)
+          ? input.context.taskIds.filter((id): id is string => typeof id === 'string')
+          : undefined
+        if (covered === undefined && policyStep.review.scope === 'task') {
+          if (typeof input.context.section === 'string' && input.context.section !== '') {
+            try {
+              const plan = await readTasksPlan(input.workspace, policyChange)
+              covered = resolveTaskSection(plan, input.context.section, policyChange).covered.map(
+                (task) => task.id,
+              )
+            } catch {
+              covered = undefined
+            }
+          } else if (typeof input.context.taskId === 'string') {
+            covered = [input.context.taskId]
+          }
+        }
         const conflictAt =
           policyStep.review.phase === 'integration'
             ? await currentConflictAt(input.workspace, policyChange).catch(() => undefined)
@@ -13663,13 +13798,48 @@ export function apply(
           if (policyRecovery.match(binding)) {
             // The operator confirmed one new activation; the scheduler consumes
             // the single-use authorization at its dispatch boundary.
-          } else if (input.explicit) {
-            return {
-              kind: 'refused',
-              reason: policyRefusalGuidance(record, refusal.recordPath),
-            }
           } else {
-            return { kind: 'skipped' }
+            // No valid host-confirmed authorization: retire every pending
+            // explicit request for this unit so recovery, coverage rebinding,
+            // and later closes cannot preserve it as dispatchable work.
+            const retireIds = new Set<string>()
+            if (input.targetId !== undefined) retireIds.add(input.targetId)
+            const wantedKey =
+              policyStep.review?.scope === 'task'
+                ? reviewKeyOfContext(policyStep, { ...input.context, name: policyChange })
+                : undefined
+            for (const run of input.runs) {
+              if (
+                run.status !== 'interrupted' ||
+                run.session !== input.sessionId ||
+                run.definition.id !== input.definition.id ||
+                run.context.name !== policyChange
+              ) {
+                continue
+              }
+              if (
+                run.context.explicitReview !== true ||
+                run.context.explicitReviewConsumed === true
+              ) {
+                continue
+              }
+              if (wantedKey !== undefined) {
+                const runKey = run.reviewKey ?? reviewKeyOfContext(policyStep, run.context)
+                if (runKey !== undefined && runKey !== wantedKey) continue
+              }
+              retireIds.add(run.id)
+            }
+            for (const runId of retireIds) {
+              await retirePolicyPending(input.workspace, runId, input.auth)
+            }
+            if (input.explicit) {
+              return {
+                kind: 'refused',
+                reason: policyRefusalGuidance(record, refusal.recordPath),
+              }
+            } else {
+              return { kind: 'skipped' }
+            }
           }
         }
       }
@@ -14499,6 +14669,7 @@ export function apply(
   const integrationResumeRefusal = async (
     workspace: string,
     prior: WorkflowRun,
+    auth: HostAuth,
   ): Promise<string | undefined> => {
     await loadDefinitions(workspace)
     const definitions = definitionsByWorkspace.get(workspace) ?? []
@@ -14506,6 +14677,37 @@ export function apply(
     const stepId = resumableStep(prior)
     if (definition === undefined || stepId === undefined) return undefined
     const step = definition.steps.find((entry) => entry.id === stepId)
+    const change = prior.context.name
+    if (
+      step?.executor === 'review' &&
+      step.review !== undefined &&
+      typeof change === 'string' &&
+      CHANGE_NAME.test(change)
+    ) {
+      const recordId = typeof prior.context.taskId === 'string' ? prior.context.taskId : undefined
+      const covered = Array.isArray(prior.context.taskIds)
+        ? prior.context.taskIds.filter((id): id is string => typeof id === 'string')
+        : recordId === undefined
+          ? undefined
+          : [recordId]
+      const conflictAt =
+        step.review.phase === 'integration'
+          ? await currentConflictAt(workspace, change).catch(() => undefined)
+          : undefined
+      const refusal = await policyRefusalFor({
+        workspace,
+        definition,
+        step,
+        change,
+        ...(recordId === undefined ? {} : { recordId }),
+        ...(step.review.scope === 'task' && covered !== undefined ? { covered } : {}),
+        ...(conflictAt === undefined ? {} : { conflictAt }),
+      }).catch(() => undefined)
+      if (refusal?.blocked === true) {
+        await retirePolicyPendingLocked(workspace, prior.id, auth)
+        return policyRefusalGuidance(refusal.record, refusal.recordPath)
+      }
+    }
     if (
       definition.id !== 'integration-review' ||
       step?.executor !== 'review' ||
@@ -14513,7 +14715,6 @@ export function apply(
     ) {
       return undefined
     }
-    const change = prior.context.name
     if (typeof change !== 'string' || !CHANGE_NAME.test(change)) {
       return 'the integration review run names no valid change'
     }
@@ -15165,7 +15366,11 @@ export function apply(
                         try {
                           const prior = await readAuthenticatedRun(workspace, runId, activeAuth)
                           if (prior !== undefined) {
-                            const denied = await integrationResumeRefusal(workspace, prior)
+                            const denied = await integrationResumeRefusal(
+                              workspace,
+                              prior,
+                              activeAuth,
+                            )
                             if (denied !== undefined) {
                               refusal = denied
                               return undefined
@@ -21704,7 +21909,7 @@ export function apply(
             const prior = await readAuthenticatedRun(workspace, runId, auth)
             if (stopped()) return undefined
             if (prior !== undefined) {
-              const denied = await integrationResumeRefusal(workspace, prior)
+              const denied = await integrationResumeRefusal(workspace, prior, auth)
               if (stopped()) return undefined
               if (denied !== undefined) {
                 refusal = denied
@@ -22140,11 +22345,11 @@ export function apply(
           definitionId: '@dsh-studio/plugin-workflows/workflows',
           name: 'workflows',
           description:
-            'Open the Workflows view, run/resume a workflow, install a definition after confirmation, adopt an existing change, inspect the integration queue, or print a bounded status.',
+            'Open the Workflows view, run/resume a workflow, confirm one policy recovery, install a definition after confirmation, adopt an existing change, inspect the integration queue, or print a bounded status.',
           // A command without an input descriptor counts as complete in the
           // composer, so Tab/Enter would run it before the user types arguments.
           input: {
-            hint: 'run <definitionId> | resume <runId> | install <path> | adopt <name> | integration [status] | status',
+            hint: 'run <definitionId> | resume <runId> | retry-policy <runId> | install <path> | adopt <name> | integration [status] | status',
           },
           handler: async (invocation: {
             agent: Agent
@@ -22286,7 +22491,8 @@ export function apply(
                 if (refusal === undefined) {
                   return {
                     ok: false as const,
-                    reason: 'the authoritative record is not a current CYBER_POLICY refusal for this run',
+                    reason:
+                      'the authoritative record is not a current CYBER_POLICY refusal for this run',
                   }
                 }
                 if (refusal.record.runId !== runId) {
@@ -22341,7 +22547,7 @@ export function apply(
                   binding,
                   digest: refusal.record.digest,
                   reviewer: reviewer.id,
-                  question: `The provider refused review of ${change} ${unit} by reviewer "${reviewer.id}" under its cybersecurity policy (digest ${refusal.record.digest}). Has the underlying issue been addressed and do you authorize one new review of these unchanged inputs? Reply "yes" to authorize one reviewer activation attempt.`,
+                  question: `The provider refused review of ${change} ${unit} by reviewer "${reviewer.id}" for refused run ${runId} under its cybersecurity policy (CYBER_POLICY, failure class permission, digest ${refusal.record.digest}, record ${refusal.recordPath}). Has the underlying issue been addressed and do you authorize one new review of these unchanged inputs? Reply "yes" to authorize one reviewer activation attempt.`,
                 }
               }
               const host: WorkflowCommandHost = {
@@ -22366,7 +22572,7 @@ export function apply(
                     try {
                       const prior = await readAuthenticatedRun(workspace, runId, auth)
                       if (prior !== undefined) {
-                        const denied = await integrationResumeRefusal(workspace, prior)
+                        const denied = await integrationResumeRefusal(workspace, prior, auth)
                         if (denied !== undefined) {
                           refusal = denied
                           return undefined
@@ -22419,19 +22625,64 @@ export function apply(
                 },
                 retryPolicyQuestion: async (runId) => {
                   const target = await policyRecoveryTarget(runId)
-                  return target.ok ? { question: target.question } : { error: target.reason }
+                  if (!target.ok) return { error: target.reason }
+                  const token = randomUUID()
+                  if (pendingPolicyConfirmations.size >= 64) {
+                    const oldest = pendingPolicyConfirmations.keys().next().value
+                    if (oldest !== undefined) pendingPolicyConfirmations.delete(oldest)
+                  }
+                  pendingPolicyConfirmations.set(token, {
+                    runId,
+                    binding: target.binding,
+                    bindingKey: policyRecoveryBindingKey(target.binding),
+                  })
+                  return { question: target.question, token }
                 },
-                retryPolicy: async (runId) => {
-                  const target = await withRunLock(workspace, runId, () =>
-                    policyRecoveryTarget(runId),
-                  )
-                  if (!target.ok) return { ok: false, reason: target.reason }
-                  policyRecovery.authorize(target.binding)
+                retryPolicy: async (runId, token) => {
+                  const pending =
+                    token === undefined ? undefined : pendingPolicyConfirmations.get(token)
+                  if (token !== undefined) pendingPolicyConfirmations.delete(token)
+                  if (pending === undefined || pending.runId !== runId) {
+                    return {
+                      ok: false,
+                      reason: 'the policy recovery confirmation is missing, stale, or already used',
+                    }
+                  }
+                  await recoverIfNeeded(workspace).catch(() => undefined)
+                  let authorized: PolicyRecoveryBinding | undefined
+                  let advance:
+                    | { readonly run: WorkflowRun; readonly definition: Definition }
+                    | undefined
+                  let result: {
+                    readonly ok: boolean
+                    readonly reason?: string
+                    readonly text?: string
+                  } = { ok: false, reason: 'the policy recovery round was not admitted' }
+                  const release = await acquireAdmission(workspace)
                   try {
+                    const target = await withRunLock(workspace, runId, () =>
+                      policyRecoveryTarget(runId),
+                    )
+                    if (!target.ok) return { ok: false, reason: target.reason }
+                    if (policyRecoveryBindingKey(target.binding) !== pending.bindingKey) {
+                      return {
+                        ok: false,
+                        reason:
+                          'the refusal, reviewed inputs, or reviewer configuration changed while the confirmation was pending; the refusal remains in effect',
+                      }
+                    }
                     const listing = await listAuthenticatedRunsReporting(workspace, auth).catch(
                       () => undefined,
                     )
-                    const runs = listing?.complete === true ? [...listing.runs] : []
+                    if (listing === undefined || !listing.complete) {
+                      return {
+                        ok: false,
+                        reason:
+                          'the run history could not be read completely, so no policy recovery round was admitted',
+                      }
+                    }
+                    policyRecovery.authorize(target.binding)
+                    authorized = target.binding
                     const context = { ...target.run.context, explicitReview: true }
                     delete (context as { explicitReviewConsumed?: unknown }).explicitReviewConsumed
                     const started = await startOrResumeReview({
@@ -22443,35 +22694,81 @@ export function apply(
                       context,
                       explicit: true,
                       requestedAt: journal.time(),
-                      runs,
-                      historyComplete: listing?.complete === true,
-                      create: createRunFor(target.definition),
+                      runs: [...listing.runs],
+                      historyComplete: true,
+                      create: (selection, cancelled) =>
+                        startRunForUnlocked(
+                          workspace,
+                          sessionId,
+                          auth,
+                          target.definition,
+                          selection,
+                          undefined,
+                          cancelled,
+                        ),
                     })
-                    if (started.kind === 'started' || started.kind === 'live') {
-                      if (started.kind === 'started') {
-                        await steerPending(invocation.agent, started.run.id)
+                    if (started.kind === 'started') {
+                      if (!policyRecovery.bind(target.binding, started.run.id)) {
+                        policyRecovery.revoke(target.binding)
+                        authorized = undefined
+                        return {
+                          ok: false,
+                          reason:
+                            'the confirmed authorization could not be bound to the admitted review run',
+                        }
                       }
+                      authorized = undefined
+                      reviewStarting.set(started.run.id, started.run)
+                      advance = { run: started.run, definition: target.definition }
                       void refreshPromptRuns(workspace)
-                      return {
+                      result = {
                         ok: true,
-                        text: `one-review policy recovery authorized for ${target.change} ${target.unit} (digest ${target.digest}); ${started.kind === 'started' ? `run ${started.run.id} started` : `live run ${started.run.id} covers the round`}`,
+                        text: `one-review policy recovery authorized for ${target.change} ${target.unit} (digest ${target.digest}); run ${started.run.id} started`,
                       }
-                    }
-                    policyRecovery.revoke(target.binding)
-                    return {
-                      ok: false,
-                      reason:
-                        started.kind === 'refused' || started.kind === 'failed'
-                          ? started.reason
-                          : 'the confirmed review round could not be admitted',
+                    } else if (started.kind === 'live') {
+                      policyRecovery.revoke(target.binding)
+                      authorized = undefined
+                      void refreshPromptRuns(workspace)
+                      result = {
+                        ok: true,
+                        text: `live run ${started.run.id} already covers ${target.change} ${target.unit}; no additional reviewer activation was authorized`,
+                      }
+                    } else {
+                      policyRecovery.revoke(target.binding)
+                      authorized = undefined
+                      result = {
+                        ok: false,
+                        reason:
+                          started.kind === 'refused' || started.kind === 'failed'
+                            ? started.reason
+                            : 'the confirmed review round could not be admitted',
+                      }
                     }
                   } catch (error) {
-                    policyRecovery.revoke(target.binding)
-                    return {
-                      ok: false,
-                      reason: boundedError(error),
-                    }
+                    result = { ok: false, reason: boundedError(error) }
+                  } finally {
+                    if (authorized !== undefined) policyRecovery.revoke(authorized)
+                    await release()
                   }
+                  if (advance !== undefined) {
+                    const legacy = legacySignalState()
+                    const run = advance.run
+                    void advanceRun(
+                      workspace,
+                      run,
+                      advance.definition,
+                      invocation.agent,
+                      auth,
+                      legacy.installed,
+                      legacy.enabled,
+                      turns.get(sessionId) ?? 0,
+                    )
+                      .catch(() => undefined)
+                      .finally(() => {
+                        reviewStarting.delete(run.id)
+                      })
+                  }
+                  return result
                 },
                 status: async () => {
                   await recoverIfNeeded(workspace)
