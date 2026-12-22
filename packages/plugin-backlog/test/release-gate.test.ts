@@ -213,6 +213,23 @@ function isolatedRunner(
   }
 }
 
+async function writeFixtureVersion(cwd: string, version: string): Promise<void> {
+  for (const file of [
+    join(cwd, 'package.json'),
+    join(cwd, 'packages', 'plugin-x', 'package.json'),
+    join(cwd, 'packages', 'setup', 'package.json'),
+  ]) {
+    const manifest = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
+    await writeFile(file, `${JSON.stringify({ ...manifest, version }, null, 2)}\n`, 'utf8')
+  }
+  const lockfile = await readFile(join(cwd, 'pnpm-lock.yaml'), 'utf8')
+  await writeFile(
+    join(cwd, 'pnpm-lock.yaml'),
+    lockfile.replace('specifier: 1.2.3', `specifier: ${version}`),
+    'utf8',
+  )
+}
+
 describe('complete local release gate', () => {
   it('runs the exact gate sequence through pnpm in the prepared checkout', async () => {
     expect(RELEASE_GATE_STEPS).toEqual([
@@ -1303,6 +1320,276 @@ describe('isolated release preparation preflight', () => {
     expect(existsSync(join(root, 'docs', 'release-notes', 'v1.2.4.md'))).toBe(false)
     expect(await readCheckoutLock(root)).toBeUndefined()
   })
+
+  it('restores its own preparation changes when preparation is cancelled', async () => {
+    const { root, head } = await isolatedAutomationRepo()
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      appAccountId: 4242,
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const controller = new AbortController()
+    const runner = isolatedRunner(async (cwd, version) => {
+      await writeFixtureVersion(cwd, version)
+      controller.abort()
+      return failed('preparation cancelled')
+    })
+    const callsAfterAbort: Array<{
+      readonly args: readonly string[]
+      readonly signalAborted: boolean
+      readonly timeoutMs: number | undefined
+    }> = []
+    const git: CommandRunner = {
+      run(command, args, options) {
+        if (controller.signal.aborted) {
+          callsAfterAbort.push({
+            args: [...args],
+            signalAborted: options?.signal?.aborted === true,
+            timeoutMs: options?.timeoutMs,
+          })
+        }
+        if (options?.signal?.aborted === true) return Promise.resolve(failed('git aborted'))
+        return defaultCommandRunner.run(command, args, options)
+      },
+    }
+    const result = await prepareRelease({
+      root,
+      git,
+      runner,
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'cancel-prepare',
+      summary: 'A compatible patch release.',
+      now: Date.parse('2026-12-14T06:15:00.000Z'),
+      lockWaitMs: 0,
+      signal: controller.signal,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.phase).toBe('failed')
+    expect(result.reason).toContain('preparation cancelled')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      lastErrorStage: 'prepare',
+    })
+    expect(gitOutput(root, ['status', '--porcelain'])).toBe('')
+    expect(gitOutput(root, ['rev-parse', 'HEAD'])).toBe(head)
+    expect(
+      JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as Record<string, unknown>,
+    ).toMatchObject({ version: '1.2.3' })
+    expect(await readFile(join(root, 'pnpm-lock.yaml'), 'utf8')).toBe(FIXTURE_LOCKFILE)
+    expect(existsSync(join(root, 'docs', 'release-notes', 'v1.2.4.md'))).toBe(false)
+    expect(await readCheckoutLock(root)).toBeUndefined()
+    expect(
+      callsAfterAbort.some((call) => call.args[0] === 'status' && call.args.includes('-z')),
+    ).toBe(true)
+    expect(callsAfterAbort.every((call) => !call.signalAborted)).toBe(true)
+    expect(callsAfterAbort.every((call) => typeof call.timeoutMs === 'number')).toBe(true)
+  })
+
+  it('restores its own preparation changes when validation is cancelled', async () => {
+    const { root, head } = await isolatedAutomationRepo()
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      appAccountId: 4242,
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const controller = new AbortController()
+    const prepare = isolatedRunner(async (cwd, version) => {
+      await writeFixtureVersion(cwd, version)
+      return undefined
+    })
+    const runner: CommandRunner = {
+      run(command, args, options) {
+        if (isValidateStep(args)) {
+          controller.abort()
+          return Promise.resolve(failed('validation cancelled'))
+        }
+        return prepare.run(command, args, options)
+      },
+    }
+    const callsAfterAbort: Array<{
+      readonly args: readonly string[]
+      readonly signalAborted: boolean
+      readonly timeoutMs: number | undefined
+    }> = []
+    const git: CommandRunner = {
+      run(command, args, options) {
+        if (controller.signal.aborted) {
+          callsAfterAbort.push({
+            args: [...args],
+            signalAborted: options?.signal?.aborted === true,
+            timeoutMs: options?.timeoutMs,
+          })
+        }
+        if (options?.signal?.aborted === true) return Promise.resolve(failed('git aborted'))
+        return defaultCommandRunner.run(command, args, options)
+      },
+    }
+    const result = await prepareRelease({
+      root,
+      git,
+      runner,
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'cancel-validate',
+      summary: 'A compatible patch release.',
+      now: Date.parse('2026-12-14T06:15:00.000Z'),
+      lockWaitMs: 0,
+      signal: controller.signal,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.phase).toBe('failed')
+    expect(result.gate?.failedStage).toBe('pnpm validate')
+    expect(result.reason).toContain('validation cancelled')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      lastErrorStage: 'pnpm validate',
+    })
+    expect(gitOutput(root, ['status', '--porcelain'])).toBe('')
+    expect(gitOutput(root, ['rev-parse', 'HEAD'])).toBe(head)
+    expect(
+      JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as Record<string, unknown>,
+    ).toMatchObject({ version: '1.2.3' })
+    expect(await readFile(join(root, 'pnpm-lock.yaml'), 'utf8')).toBe(FIXTURE_LOCKFILE)
+    expect(existsSync(join(root, 'docs', 'release-notes', 'v1.2.4.md'))).toBe(false)
+    expect(await readCheckoutLock(root)).toBeUndefined()
+    expect(
+      callsAfterAbort.some((call) => call.args[0] === 'status' && call.args.includes('-z')),
+    ).toBe(true)
+    expect(callsAfterAbort.every((call) => !call.signalAborted)).toBe(true)
+    expect(callsAfterAbort.every((call) => typeof call.timeoutMs === 'number')).toBe(true)
+  })
+
+  it.each(['head', 'parent', 'tree'] as const)(
+    'rolls back a created release commit when its %s read-back fails',
+    async (failedRead) => {
+      const { root, head } = await isolatedAutomationRepo()
+      await writeIdentity(root, {
+        appLogin: 'dsh-agent[bot]',
+        appAccountId: 4242,
+        ownerLogin: 'owner',
+        monitorLogin: 'dsh-agent[bot]',
+      })
+      const runner = isolatedRunner(async (cwd, version) => {
+        await writeFixtureVersion(cwd, version)
+        return undefined
+      })
+      let committed = false
+      const git: CommandRunner = {
+        async run(command, args, options) {
+          if (command === 'git' && committed) {
+            if (failedRead === 'parent' && args[0] === 'rev-list') {
+              return failed('parent read failed')
+            }
+            if (
+              failedRead === 'tree' &&
+              args[0] === 'rev-parse' &&
+              (args[1] ?? '').endsWith('^{tree}')
+            ) {
+              return failed('tree read failed')
+            }
+            if (failedRead === 'head' && args[0] === 'rev-parse' && args[1] === 'HEAD') {
+              return failed('head read failed')
+            }
+          }
+          const result = await defaultCommandRunner.run(command, args, options)
+          if (command === 'git' && args[0] === 'commit' && result.exitCode === 0) {
+            committed = true
+          }
+          return result
+        },
+      }
+      const result = await prepareRelease({
+        root,
+        git,
+        runner,
+        config: enabledConfig(root),
+        reviews: { live: () => Promise.resolve([]) },
+        repository: 'owner/repo',
+        runId: `commit-${failedRead}-read`,
+        summary: 'A compatible patch release.',
+        now: Date.parse('2026-12-14T06:15:00.000Z'),
+        lockWaitMs: 0,
+      })
+      expect(result.ok).toBe(false)
+      expect(result.phase).toBe('failed')
+      expect(result.reason).toMatch(/release commit/u)
+      expect(await readReleaseState(root)).toMatchObject({
+        phase: 'failed',
+        lastErrorStage: 'commit',
+      })
+      expect(gitOutput(root, ['status', '--porcelain'])).toBe('')
+      expect(gitOutput(root, ['diff', '--cached', '--name-only'])).toBe('')
+      expect(gitOutput(root, ['rev-parse', 'HEAD'])).toBe(head)
+      expect(
+        JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as Record<string, unknown>,
+      ).toMatchObject({ version: '1.2.3' })
+      expect(await readFile(join(root, 'pnpm-lock.yaml'), 'utf8')).toBe(FIXTURE_LOCKFILE)
+      expect(existsSync(join(root, 'docs', 'release-notes', 'v1.2.4.md'))).toBe(false)
+      expect(await readCheckoutLock(root)).toBeUndefined()
+    },
+  )
+
+  it('records reconciliation when the checkout lock is lost after a post-commit verification failure', async () => {
+    const { root, head } = await isolatedAutomationRepo()
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      appAccountId: 4242,
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const runner = isolatedRunner(async (cwd, version) => {
+      await writeFixtureVersion(cwd, version)
+      return undefined
+    })
+    let committed = false
+    let createdCommit = ''
+    const git: CommandRunner = {
+      async run(command, args, options) {
+        if (command === 'git' && committed && args[0] === 'rev-list') {
+          return failed('parent read failed')
+        }
+        const result = await defaultCommandRunner.run(command, args, options)
+        if (command === 'git' && args[0] === 'commit' && result.exitCode === 0) {
+          committed = true
+          createdCommit = gitOutput(root, ['rev-parse', 'HEAD'])
+          const held = await readCheckoutLock(root)
+          if (held !== undefined) {
+            await releaseCheckoutLock(root, held.runId, held.job, held.attempt)
+          }
+        }
+        return result
+      },
+    }
+    const result = await prepareRelease({
+      root,
+      git,
+      runner,
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'commit-lock-lost',
+      summary: 'A compatible patch release.',
+      now: Date.parse('2026-12-14T06:15:00.000Z'),
+      lockWaitMs: 0,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.phase).toBe('failed')
+    expect(result.reason).toContain('checkout requires reconciliation')
+    expect(result.reason).toContain('checkout lock')
+    const state = await readReleaseState(root)
+    expect(state).toMatchObject({ phase: 'failed', lastErrorStage: 'commit' })
+    expect(state?.lastError).toContain('checkout requires reconciliation')
+    expect(createdCommit).not.toBe(head)
+    expect(gitOutput(root, ['rev-parse', 'HEAD'])).toBe(createdCommit)
+    expect(gitOutput(root, ['status', '--porcelain'])).toBe('')
+    expect(await readCheckoutLock(root)).toBeUndefined()
+  })
+
   it('fails closed when archived proposal history times out while reconstructing a release', async () => {
     const root = await tempRoot()
     const now = Date.parse('2026-12-14T06:15:00.000Z')
@@ -1418,11 +1705,7 @@ describe('isolated release preparation preflight', () => {
     await writeTaskBinding(root, { checkout: root, jobs: { release: 'task-1' } })
     let remote = state?.head ?? ''
     const gh = new Stub((command, args) => {
-      if (
-        command === 'gh' &&
-        args[0] === 'api' &&
-        (args.at(-1) ?? '').includes('/releases')
-      ) {
+      if (command === 'gh' && args[0] === 'api' && (args.at(-1) ?? '').includes('/releases')) {
         return ok('[]')
       }
       if (command === 'gh' && args[0] === 'release' && args[1] === 'view') {
