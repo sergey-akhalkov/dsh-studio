@@ -31,16 +31,21 @@ export function normalizeBlock(text: string): string {
     .trim()
 }
 
+function stripLeadingBom(markdown: string): string {
+  return markdown.replace(/^\uFEFF/u, '')
+}
+
 /** Split one spec file at its `### Requirement:` headings. */
 export function parseSpec(markdown: string): ParsedSpec {
-  const matches = [...markdown.matchAll(/^### Requirement:[ \t]*(.+?)[ \t]*$/gmu)]
-  if (matches.length === 0) return { preamble: normalizeBlock(markdown), blocks: [] }
-  const preamble = normalizeBlock(markdown.slice(0, matches[0]?.index ?? 0))
+  const text = stripLeadingBom(markdown)
+  const matches = [...text.matchAll(/^### Requirement:[ \t]*(.+?)[ \t]*$/gmu)]
+  if (matches.length === 0) return { preamble: normalizeBlock(text), blocks: [] }
+  const preamble = normalizeBlock(text.slice(0, matches[0]?.index ?? 0))
   const blocks: SpecBlock[] = []
   for (const [index, match] of matches.entries()) {
     const start = match.index ?? 0
-    const end = matches[index + 1]?.index ?? markdown.length
-    blocks.push({ name: (match[1] ?? '').trim(), text: normalizeBlock(markdown.slice(start, end)) })
+    const end = matches[index + 1]?.index ?? text.length
+    blocks.push({ name: (match[1] ?? '').trim(), text: normalizeBlock(text.slice(start, end)) })
   }
   return { preamble, blocks }
 }
@@ -51,13 +56,14 @@ export function parseDelta(
   markdown: string,
   options: { readonly allowPreamble?: boolean } = {},
 ): Map<DeltaKind, SpecBlock[]> | undefined {
-  const sections = [...markdown.matchAll(/^## (ADDED|MODIFIED|REMOVED) Requirements[ \t]*$/gmu)]
+  const text = stripLeadingBom(markdown)
+  const sections = [...text.matchAll(/^## (ADDED|MODIFIED|REMOVED) Requirements[ \t]*$/gmu)]
   const result = new Map<DeltaKind, SpecBlock[]>()
   for (const [index, section] of sections.entries()) {
     const kind = section[1] as DeltaKind
     const start = (section.index ?? 0) + section[0].length
-    const end = sections[index + 1]?.index ?? markdown.length
-    const parsed = parseSpec(markdown.slice(start, end))
+    const end = sections[index + 1]?.index ?? text.length
+    const parsed = parseSpec(text.slice(start, end))
     if (parsed.preamble !== '') {
       const orphanScenario = parsed.preamble
         .split(/\r?\n/u)
@@ -167,12 +173,13 @@ export function deriveExpectedConformanceFromSpec(
   capability: string,
   markdown: string,
 ): ExpectedConformanceResult {
-  const malformed = headingError(capability, markdown)
+  const text = stripLeadingBom(markdown)
+  const malformed = headingError(capability, text)
   if (malformed !== undefined) return { ok: false, error: malformed }
-  const deltaSections = [...markdown.matchAll(DELTA_HEADING)]
+  const deltaSections = [...text.matchAll(DELTA_HEADING)]
   let blocks: readonly SpecBlock[]
   if (deltaSections.length > 0) {
-    const parsed = parseDelta(markdown, { allowPreamble: true })
+    const parsed = parseDelta(text, { allowPreamble: true })
     if (parsed === undefined) {
       return {
         ok: false,
@@ -181,7 +188,7 @@ export function deriveExpectedConformanceFromSpec(
     }
     blocks = [...parsed.values()].flat()
   } else {
-    const parsed = parseSpec(markdown)
+    const parsed = parseSpec(text)
     if (parsed.preamble.split('\n').some((line) => ANY_SCENARIO_HEADING.test(line))) {
       return {
         ok: false,
