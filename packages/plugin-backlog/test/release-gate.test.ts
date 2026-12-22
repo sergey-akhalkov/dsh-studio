@@ -1418,6 +1418,13 @@ describe('isolated release preparation preflight', () => {
     await writeTaskBinding(root, { checkout: root, jobs: { release: 'task-1' } })
     let remote = state?.head ?? ''
     const gh = new Stub((command, args) => {
+      if (
+        command === 'gh' &&
+        args[0] === 'api' &&
+        (args.at(-1) ?? '').includes('/releases')
+      ) {
+        return ok('[]')
+      }
       if (command === 'gh' && args[0] === 'release' && args[1] === 'view') {
         return failed('release not found')
       }

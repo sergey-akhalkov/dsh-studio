@@ -351,7 +351,7 @@ describe('monitor release observation', () => {
                 stderr: '',
               })
             }
-            if (spec === `${COMMIT}:${proposal}`) {
+            if (spec === `${HEAD}:${proposal}` || spec === `${COMMIT}:${proposal}`) {
               return Promise.resolve({
                 exitCode: 0,
                 stdout: '# Proposal\n\nFixes #7\n',

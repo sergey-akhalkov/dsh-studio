@@ -340,6 +340,7 @@ describe('release commit message parsing', () => {
       soleParent: true,
       parentCommit: PARENT,
       repository: 'owner/repo',
+      completedIssues: [],
     }
     for (const summary of [
       'Fixed export.\n---',
