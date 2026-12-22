@@ -111,9 +111,10 @@ export function listedCommits(evidence: ReleaseNotesEvidence): ReleaseNotesEvide
   return evidence.commits.filter((commit) => commit.path === 'direct').slice(0, MAX_LISTED_COMMITS)
 }
 
-/** Markdown characters that could change links, code, HTML, or table structure. */
-const MARKDOWN_SYNTAX = /[`~[\]<>\\|]/u
+/** Markdown characters that could change links, code, HTML, table structure, or emphasis. */
+const MARKDOWN_SYNTAX = /[`~[\]<>\\|*_]/u
 const MARKDOWN_CONTROL = /[`~[\]<>\\|]/gu
+const MARKDOWN_EMPHASIS = /[*_]/gu
 /** Automatic links that GitHub Markdown turns into anchors without explicit link syntax. */
 const SUMMARY_LINK =
   /(?:\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\bmailto:|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/iu
@@ -223,6 +224,7 @@ function plainText(text: string): string {
     .replace(SUMMARY_LINKS, ' ')
     .replace(INVISIBLE, '')
     .replace(MARKDOWN_CONTROL, ' ')
+    .replace(MARKDOWN_EMPHASIS, '')
 }
 
 /** Markdown setext, thematic-break, and table rules that can turn or split prose into structure. */
@@ -236,11 +238,19 @@ function stripSummaryPrefixes(text: string): string {
   for (;;) {
     const next = current
       .replace(/^(?:>\s*)+/u, '')
-      .replace(/^(?:[-+*]|\d+[.)])\s+/u, '')
+      .replace(/^(?:[-+*]|\d+[.)])(?:\s+|$)/u, '')
       .trim()
     if (next === current) return current
     current = next
   }
+}
+
+function canonicalSummaryLine(line: string): string {
+  const cleaned = stripSummaryPrefixes(plainText(line.trim()))
+  if (cleaned === '' || /^#{1,6}(?:\s|$)/u.test(cleaned) || isMarkdownRule(cleaned)) {
+    return ''
+  }
+  return cleaned.replace(/\s+/gu, ' ').trim().slice(0, MAX_SUMMARY_LINE_LENGTH).trimEnd()
 }
 
 /**
@@ -260,15 +270,8 @@ function summaryLines(draft: string): string[] {
         !/^\s{0,3}\[[^\]]+\]:/u.test(line) &&
         !isMarkdownRule(line),
     )
-    .map((line) => stripSummaryPrefixes(plainText(line)))
-    .map((line) => {
-      if (line === '' || /^#{1,6}(?:\s|$)/u.test(line) || isMarkdownRule(line)) {
-        return ''
-      }
-      return line.replace(/\s+/gu, ' ').trim()
-    })
-    .filter((line) => visibleText(line) !== '')
-    .map((line) => line.slice(0, MAX_SUMMARY_LINE_LENGTH))
+    .map(canonicalSummaryLine)
+    .filter((line) => line !== '' && visibleText(line) !== '')
     .slice(0, MAX_SUMMARY_LINES)
 }
 
@@ -368,10 +371,11 @@ function summaryOf(text: string): string[] {
 function isPlainSummaryLine(line: string): boolean {
   const text = line.trim()
   return (
-    !/^(?: {4}|\t)/u.test(line) &&
+    line === text &&
     !MARKDOWN_SYNTAX.test(text) &&
-    !/^(?:#{1,6}(?:\s|$)|>|[-+*]\s|\d+[.)]\s)/u.test(text) &&
-    !isMarkdownRule(text)
+    !/^(?:#{1,6}(?:\s|$)|>|[-+*](?:\s|$)|\d+[.)](?:\s|$))/u.test(text) &&
+    !isMarkdownRule(text) &&
+    canonicalSummaryLine(line) === line
   )
 }
 
@@ -512,18 +516,52 @@ const ENGLISH_WORDS = new Set(
     .filter((word) => word !== ''),
 )
 
+function commonEnglishWord(word: string): boolean {
+  return ENGLISH_WORDS.has(word.toLowerCase().replace(/’/gu, "'"))
+}
+
 function meaningfulEnglishSummary(summary: readonly string[]): boolean {
   const text = visibleText(summary.join(' '))
+  const words = [...text.matchAll(/[\p{L}]+(?:['’][\p{L}]+)*/gu)]
+  const compound = new Set<number>()
+  const capitalizedLatin = (word: string): boolean =>
+    /^\p{Lu}\p{Script=Latin}*(?:['’]\p{Script=Latin}+)*$/u.test(word)
+  for (let start = 0; start < words.length; ) {
+    let end = start + 1
+    while (
+      end < words.length &&
+      capitalizedLatin(words[end - 1]?.[0] ?? '') &&
+      capitalizedLatin(words[end]?.[0] ?? '') &&
+      /^\s+$/u.test(
+        text.slice(
+          (words[end - 1]?.index ?? 0) + (words[end - 1]?.[0].length ?? 0),
+          words[end]?.index ?? 0,
+        ),
+      )
+    ) {
+      end += 1
+    }
+    if (end - start >= 2) {
+      const first = words[start]?.[0] ?? ''
+      const restAreCommon = words
+        .slice(start + 1, end)
+        .every((match) => commonEnglishWord(match[0]))
+      const skipFrom = commonEnglishWord(first) && !restAreCommon ? start + 1 : start
+      for (let index = skipFrom; index < end; index += 1) compound.add(index)
+    }
+    start = end
+  }
   let foreignLetters = 0
   let proseLetters = 0
   let commonWords = 0
   let previousEnd = 0
-  for (const match of text.matchAll(/[\p{L}]+(?:['’][\p{L}]+)*/gu)) {
+  for (const [index, match] of words.entries()) {
     const word = match[0]
     const start = match.index ?? 0
     const before = text.slice(previousEnd, start)
     const sentenceStart = previousEnd === 0 || /[.!?;:]\s*$/u.test(before)
     previousEnd = start + word.length
+    if (compound.has(index)) continue
     if (!/^\p{Script=Latin}+(?:['’]\p{Script=Latin}+)*$/u.test(word)) {
       foreignLetters += word.replace(/[^\p{L}]/gu, '').length
       continue
@@ -535,7 +573,7 @@ function meaningfulEnglishSummary(summary: readonly string[]): boolean {
       continue
     }
     proseLetters += letters.length
-    if (ENGLISH_WORDS.has(word.toLowerCase().replace(/’/gu, "'"))) commonWords += 1
+    if (commonEnglishWord(word)) commonWords += 1
   }
   if (commonWords < 2) return false
   if (foreignLetters > 0) return proseLetters > foreignLetters
@@ -755,6 +793,7 @@ export function validateReleaseNotesDocument(
 ): string[] {
   const problems: string[] = []
   const normalized = text.replace(/\r\n/gu, '\n')
+  if (normalized.includes('\r')) problems.push('the notes carry a lone carriage return')
   const lines = normalized.split('\n')
   const title = `# dsh-studio ${expected.version}`
   if (lines[0] !== title) {

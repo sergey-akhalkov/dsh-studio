@@ -418,6 +418,98 @@ describe('release notes', () => {
       expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toEqual([])
     }
   })
+  it('does not count words from compound product names as substantive English prose', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    for (const summary of [
+      'Windows Server and Microsoft Excel.',
+      'Windows Server. Windows Server.',
+    ]) {
+      expect(validateReleaseNotes(notes.replace('A patch release.', summary), evidence)).toContain(
+        'the notes omit a meaningful English summary',
+      )
+      expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toContain(
+        'the notes omit a meaningful English summary',
+      )
+    }
+    const positive = 'Windows Server update fixes export.'
+    expect(validateReleaseNotes(notes.replace('A patch release.', positive), evidence)).toEqual([])
+    expect(validateReleaseNotes(renderReleaseNotes(evidence, positive), evidence)).toEqual([])
+  })
+
+  it('strips Markdown emphasis and standalone list markers from drafts and rejects them in prepared notes', () => {
+    const evidence = evidenceFixture()
+    const emphasized = renderReleaseNotes(evidence, '**Fixed export** with _Excel_.')
+    expect(emphasized).toContain('\n\nFixed export with Excel.\n\n')
+    expect(emphasized).not.toContain('*')
+    expect(emphasized).not.toContain('_')
+    expect(validateReleaseNotes(emphasized, evidence)).toEqual([])
+    for (const draft of ['+\nFixed CSV export.', '1.\nFixed CSV export.']) {
+      const sanitized = renderReleaseNotes(evidence, draft)
+      expect(sanitized).toContain('\n\nFixed CSV export.\n\n')
+      expect(validateReleaseNotes(sanitized, evidence)).toEqual([])
+    }
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    for (const summary of [
+      '**Fixed export** with _Excel_.',
+      '__Fixed export__',
+      '+\nFixed CSV export.',
+      '1.\nFixed CSV export.',
+    ]) {
+      const crafted = notes.replace('A patch release.', summary)
+      expect(validateReleaseNotes(crafted, evidence)).toContain(
+        'the notes carry Markdown structure in the summary',
+      )
+      expect(
+        validateReleaseNotesDocument(crafted, {
+          version: '6.1.1',
+          baselineTag: 'v6.1.0',
+          head: HEAD,
+          repository: REPOSITORY,
+          issues: [7, 8],
+        }),
+      ).toContain('the notes carry Markdown structure in the summary')
+    }
+  })
+
+  it('shared validation rejects noncanonical inventory text, lone CR, and indentation while accepting bare entries', () => {
+    const evidence = evidenceFixture({
+      pullRequests: [{ number: 42, title: 'https://example.com/bug', automation: false }],
+      commits: [{ sha: DIRECT, subject: 'https://example.com/bug', path: 'direct' }],
+    })
+    const notes = renderReleaseNotes(evidence, 'Fixed CSV export.')
+    const directLine = `- \`${DIRECT.slice(0, 12)}\``
+    expect(notes).toContain('- #42\n')
+    expect(notes).toContain(`${directLine}\n`)
+    const expected = {
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      head: HEAD,
+      repository: REPOSITORY,
+      issues: [7, 8],
+    }
+    expect(validateReleaseNotesDocument(notes, expected)).toEqual([])
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+    const mutations = [
+      notes.replace('- #42', '- #42 www.example.com'),
+      notes.replace('- #42', '- #42 name@example.com'),
+      notes.replace(directLine, `${directLine} www.example.com`),
+      notes.replace('Fixed CSV export.', 'Fixed CSV export.\r## Unexpected'),
+      notes.replace('Fixed CSV export.', ' \tFixed CSV export.'),
+      notes.replace('Fixed CSV export.', 'Fixed  CSV export.'),
+      notes.replace('`alpha`', '`alpha www.example.com`'),
+    ]
+    for (const mutated of mutations) {
+      expect(validateReleaseNotesDocument(mutated, expected).length).toBeGreaterThan(0)
+      expect(validateReleaseNotes(mutated, evidence).length).toBeGreaterThan(0)
+    }
+    expect(validateReleaseNotesDocument(mutations[3] ?? '', expected)).toContain(
+      'the notes carry a lone carriage return',
+    )
+    expect(validateReleaseNotesDocument(mutations[4] ?? '', expected)).toContain(
+      'the notes carry Markdown structure in the summary',
+    )
+  })
   it('rejects summary Markdown that opens a code fence or defines an extraneous link', () => {
     const evidence = evidenceFixture()
     const notes = renderReleaseNotes(evidence, 'Fixed CSV export.')

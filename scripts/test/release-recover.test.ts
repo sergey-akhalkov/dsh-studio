@@ -334,6 +334,58 @@ describe('verified release recovery', () => {
     expect(substituted.errors.join(' ')).toMatch(/unexpected issue #8/u)
   })
 
+  it('rejects invalid prose, noncanonical notes, and inventory text while accepting canonical recovery', () => {
+    const baseFiles = {
+      'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+      'package.json': JSON.stringify({ version: '1.2.4' }),
+    }
+    const run = (notes: string) =>
+      check({
+        sha: SHA,
+        stage: 'release',
+        command: fixture({
+          files: { ...baseFiles, 'docs/release-notes/v1.2.4.md': notes },
+        }),
+      })
+    for (const summary of [
+      'Windows Server and Microsoft Excel.',
+      'Windows Server. Windows Server.',
+      '**Fixed export** with _Excel_.',
+      '+\nFixed CSV export.',
+      '1.\nFixed CSV export.',
+      'Fixed CSV export.\r## Unexpected',
+      ' \tFixed CSV export.',
+    ]) {
+      const result = run(NOTES.replace('A patch release.', summary))
+      expect(result.code).toBe(1)
+      expect(result.outputs).toEqual({})
+    }
+    const valid = run(NOTES.replace('A patch release.', 'Windows Server update fixes export.'))
+    expect(valid.code).toBe(0)
+    expect(valid.outputs.resume).toBe('true')
+    const directLine = `- \`${SHA.slice(0, 12)}\``
+    const canonicalInventory =
+      '# dsh-studio 1.2.4\n\nFixed export.\n\n## Changes\n\n- #42\n\n## Direct commits\n\n' +
+      directLine +
+      '\n\n## Comparison\n\n[v1.2.3...' +
+      PARENT.slice(0, 12) +
+      '](https://github.com/owner/repo/compare/v1.2.3...' +
+      PARENT +
+      ')\n'
+    const inventoryValid = run(canonicalInventory)
+    expect(inventoryValid.code).toBe(0)
+    expect(inventoryValid.outputs.resume).toBe('true')
+    for (const notes of [
+      canonicalInventory.replace('- #42', '- #42 www.example.com'),
+      canonicalInventory.replace('- #42', '- #42 name@example.com'),
+      canonicalInventory.replace(directLine, `${directLine} www.example.com`),
+    ]) {
+      const result = run(notes)
+      expect(result.code).toBe(1)
+      expect(result.outputs).toEqual({})
+    }
+  })
+
   it('validates the publication stage and refuses an existing Release or invalid stage/SHA', () => {
     const publish = check({
       sha: SHA,

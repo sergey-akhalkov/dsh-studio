@@ -682,9 +682,18 @@ describe('isolated release preparation preflight', () => {
     for (const notes of [
       `<pre>\n${canonical}`,
       `${canonical}\n## Changes\n\n- [#8](/owner/repo/issues/8)\n`,
-      ...['Fixed export.\n---', 'Fixed export.\n===', 'Fixed export at www.example.com today.'].map(
-        (summary) => canonical.replace('A patch release.', summary),
-      ),
+      ...[
+        'Fixed export.\n---',
+        'Fixed export.\n===',
+        'Fixed export at www.example.com today.',
+        'Windows Server and Microsoft Excel.',
+        'Windows Server. Windows Server.',
+        '**Fixed export** with _Excel_.',
+        '+\nFixed CSV export.',
+        '1.\nFixed CSV export.',
+        'Fixed CSV export.\r## Unexpected',
+        ' \tFixed CSV export.',
+      ].map((summary) => canonical.replace('A patch release.', summary)),
     ]) {
       const result = await attempt(notes)
       expect(result.ok).toBe(false)
@@ -699,6 +708,8 @@ describe('isolated release preparation preflight', () => {
       '&nbsp; &nbsp;',
       '&and; &or;',
       'Windows Server',
+      'Windows Server and Microsoft Excel.',
+      'Windows Server. Windows Server.',
       'Исправлен экспорт CSV в Microsoft Excel Online.',
     ]) {
       const rejected = await prepareRelease({
@@ -721,6 +732,10 @@ describe('isolated release preparation preflight', () => {
     }
     const accepted = await attempt(canonical)
     expect(accepted.reason ?? '').not.toContain('proposed release notes are invalid')
+    const productAccepted = await attempt(
+      canonical.replace('A patch release.', 'Windows Server update fixes export.'),
+    )
+    expect(productAccepted.reason ?? '').not.toContain('proposed release notes are invalid')
     expect(git.calls.some((call) => call.args[0] === 'rev-parse' && call.args[1] === 'HEAD')).toBe(
       true,
     )
