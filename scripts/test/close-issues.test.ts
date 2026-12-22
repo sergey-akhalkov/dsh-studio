@@ -447,6 +447,13 @@ describe('close-issues apply', () => {
           ),
         )
       }
+      if (name === 'gh' && args[0] === 'run' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            jobs: [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+          }),
+        )
+      }
       if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {
         return ok(JSON.stringify(issue))
       }
@@ -457,6 +464,81 @@ describe('close-issues apply', () => {
     expect(issue.state).toBe('OPEN')
     expect(calls.some((call) => call[1] === 'issue')).toBe(false)
     expect(lines).toEqual(['v2.0.0: skipped, closeout already completed'])
+  })
+
+  it('applies closeout when a successful rerun skipped the failed close-issues job', () => {
+    const plan = planFromChanges([
+      {
+        name: 'demo',
+        date: '2026-11-24',
+        changePath: 'openspec/changes/archive/2026-11-24-demo',
+        fixes: [7],
+      },
+    ])
+    const issue: FakeIssue = {
+      state: 'OPEN',
+      labels: [],
+      comments: [{ body: '<!-- dsh-studio:closed-by=v2.0.0 -->' }],
+      url: 'https://github.com/o/r/issues/7',
+    }
+    const command: Command = (name, args) => {
+      if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            tagName: args[2],
+            isDraft: false,
+            url: `https://github.com/o/r/releases/tag/${String(args[2])}`,
+          }),
+        )
+      }
+      if (name === 'gh' && args[0] === 'run' && args[1] === 'list') {
+        const event = args[args.indexOf('--event') + 1]
+        return ok(
+          JSON.stringify(
+            event === 'push'
+              ? [
+                  {
+                    databaseId: 5,
+                    attempt: 2,
+                    status: 'completed',
+                    conclusion: 'success',
+                    headSha: SHA,
+                    event: 'push',
+                    displayTitle: 'release',
+                    name: 'release',
+                  },
+                ]
+              : [],
+          ),
+        )
+      }
+      if (name === 'gh' && args[0] === 'run' && args[1] === 'view') {
+        const attemptAt = args.indexOf('--attempt')
+        const attempt = attemptAt === -1 ? '1' : (args[attemptAt + 1] ?? '1')
+        return ok(
+          JSON.stringify({
+            jobs:
+              attempt === '2'
+                ? [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }]
+                : [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+          }),
+        )
+      }
+      if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+        if (args.includes('--jq')) return ok('OPEN')
+        return ok(JSON.stringify(issue))
+      }
+      if (name === 'gh' && args[0] === 'issue' && args[1] === 'close') {
+        issue.state = 'CLOSED'
+        return ok('')
+      }
+      return ok('')
+    }
+    const lines: string[] = []
+    applyPlan(plan, 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('CLOSED')
+    expect(lines.some((line) => line.includes('skipped, closeout already completed'))).toBe(false)
   })
 
   it.each([

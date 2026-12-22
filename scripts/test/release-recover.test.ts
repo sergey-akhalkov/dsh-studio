@@ -29,6 +29,7 @@ interface FixtureInput {
   readonly baselineAncestor?: boolean
   readonly runs?: readonly unknown[]
   readonly recoveryRuns?: readonly unknown[]
+  readonly jobs?: Readonly<Record<string, readonly unknown[]>>
   readonly issues?: Readonly<Record<number, unknown>>
   readonly log?: string
   readonly pushActors?: readonly string[]
@@ -109,6 +110,14 @@ function fixture(input: FixtureInput = {}): Command {
       const event = eventIndex >= 0 ? args[eventIndex + 1] : undefined
       const runs = event === 'push' ? (input.runs ?? []) : (input.recoveryRuns ?? [])
       return { status: 0, stdout: JSON.stringify(runs), stderr: '' }
+    }
+    if (command === 'gh' && args[0] === 'run' && args[1] === 'view') {
+      const attemptAt = args.indexOf('--attempt')
+      const attempt = attemptAt === -1 ? '1' : (args[attemptAt + 1] ?? '1')
+      const jobs = input.jobs?.[`${args[2] ?? ''}:${attempt}`]
+      return jobs === undefined
+        ? { status: 1, stdout: '', stderr: 'run jobs not found' }
+        : { status: 0, stdout: JSON.stringify({ jobs }), stderr: '' }
     }
     if (command === 'gh' && args[0] === 'release' && args[1] === 'view') {
       return input.release === true
@@ -553,6 +562,9 @@ describe('verified release recovery', () => {
             name: 'release',
           },
         ],
+        jobs: {
+          '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+        },
       }),
     })
     expect(reopened.code).toBe(0)
@@ -595,6 +607,96 @@ describe('verified release recovery', () => {
     })
     expect(recovered.code).toBe(0)
     expect(recovered.outputs).toMatchObject({ closeout_issues: '', closeout_completed: 'true' })
+  })
+
+  it('does not treat a successful rerun that skipped close-issues as completed closeout', () => {
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const proposalText = '# Proposal\n\nFixes #7\n'
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: fixture({
+        release: true,
+        log: `${proposal}\n`,
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+          'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+          [`parent:${proposal}`]: proposalText,
+          [proposal]: proposalText,
+        },
+        issues: {
+          7: {
+            number: 7,
+            state: 'OPEN',
+            labels: [],
+            comments: [{ body: '<!-- dsh-studio:closed-by=v1.2.4 -->' }],
+          },
+        },
+        runs: [
+          {
+            databaseId: 5,
+            attempt: 2,
+            status: 'completed',
+            conclusion: 'success',
+            headSha: SHA,
+            event: 'push',
+            displayTitle: 'release',
+            name: 'release',
+          },
+        ],
+        jobs: {
+          '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+          '5:2': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+        },
+      }),
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toMatchObject({ closeout_issues: '7', closeout_completed: 'false' })
+  })
+
+  it('does not confirm closeout from a recovery dispatch for another stage', () => {
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const proposalText = '# Proposal\n\nFixes #7\n'
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: fixture({
+        release: true,
+        log: `${proposal}\n`,
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+          'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+          [`parent:${proposal}`]: proposalText,
+          [proposal]: proposalText,
+        },
+        issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+        runs: [
+          {
+            databaseId: 5,
+            status: 'completed',
+            conclusion: 'failure',
+            headSha: SHA,
+            event: 'push',
+            displayTitle: 'release',
+            name: 'release',
+          },
+        ],
+        recoveryRuns: [
+          {
+            databaseId: 8,
+            status: 'completed',
+            conclusion: 'success',
+            displayTitle: `release recovery ${SHA} publish`,
+            event: 'workflow_dispatch',
+            name: 'release',
+          },
+        ],
+      }),
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toMatchObject({ closeout_issues: '7', closeout_completed: 'false' })
   })
 
   it('still resumes closeout for a commented open issue without confirmed completion', () => {

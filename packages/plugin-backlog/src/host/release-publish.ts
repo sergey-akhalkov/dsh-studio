@@ -785,7 +785,7 @@ export async function publishPreparedRelease(
         pending: state.phase === 'push_pending',
         phase: state.phase,
         commit,
-        reason: `the open release pull requests could not be confirmed (${error instanceof Error ? error.message : String(error)}); nothing was pushed`,
+        reason: `the open release pull requests could not be confirmed (${redactReleaseSecrets(error instanceof Error ? error.message : String(error))}); nothing was pushed`,
         state,
       }
     }

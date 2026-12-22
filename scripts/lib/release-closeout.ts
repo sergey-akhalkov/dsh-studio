@@ -1,10 +1,12 @@
 /**
  * Shared GitHub Actions evidence for confirmed release closeout completion.
  *
- * A successful release workflow push run for the original release commit, or
- * a later successful `release recovery <sha> <stage>` dispatch, proves the
- * closeout stage completed. Current issue state alone cannot distinguish an
- * interrupted closeout from an owner reopening a released issue.
+ * The close-issues job succeeding in the original push run (any attempt), or a
+ * later successful `release recovery <sha> close-issues` dispatch, proves the
+ * closeout stage completed. Run-level success alone is insufficient: a rerun
+ * can skip close-issues when the Release already exists. Current issue state
+ * alone cannot distinguish an interrupted closeout from an owner reopening a
+ * released issue.
  */
 
 export interface CloseoutCommandResult {
@@ -20,7 +22,8 @@ export type CloseoutCompletion =
   | { readonly ok: false; readonly reason: string }
 
 const RECOVERY_TITLE = /^release recovery ([0-9a-f]{40}) (release|close-issues|publish)$/u
-const RUN_FIELDS = 'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt'
+const RUN_FIELDS =
+  'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt,attempt'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -41,6 +44,57 @@ function runCreatedAt(entry: Record<string, unknown>): number | undefined {
   if (typeof entry.createdAt !== 'string') return undefined
   const at = Date.parse(entry.createdAt)
   return Number.isNaN(at) ? undefined : at
+}
+
+function runAttempt(entry: Record<string, unknown>): number {
+  const raw = entry.attempt
+  const value =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && /^[1-9]\d*$/u.test(raw)
+        ? Number(raw)
+        : NaN
+  return Number.isSafeInteger(value) && value >= 1 ? value : 1
+}
+
+function closeoutJobSucceeded(payload: unknown): boolean {
+  const jobs = Array.isArray(payload)
+    ? payload
+    : isRecord(payload) && Array.isArray(payload.jobs)
+      ? payload.jobs
+      : undefined
+  if (jobs === undefined) return false
+  return jobs.some(
+    (job) =>
+      isRecord(job) &&
+      job.name === 'close-issues' &&
+      job.conclusion === 'success' &&
+      (job.status === undefined || job.status === 'completed'),
+  )
+}
+
+/** Confirm the original push run's close-issues job succeeded in any attempt. */
+function pushRunCloseoutConfirmed(
+  command: CloseoutCommand,
+  run: Record<string, unknown> | undefined,
+): boolean {
+  if (run === undefined) return false
+  const id = runNumericId(run)
+  if (id === undefined) return false
+  const latestAttempt = runAttempt(run)
+  for (let attempt = latestAttempt; attempt >= 1; attempt -= 1) {
+    const args = ['run', 'view', String(id)]
+    if (latestAttempt > 1) args.push('--attempt', String(attempt))
+    args.push('--json', 'jobs')
+    const viewed = command('gh', args)
+    if (viewed.status !== 0) continue
+    try {
+      if (closeoutJobSucceeded(JSON.parse(viewed.stdout))) return true
+    } catch {
+      // An unreadable job list cannot confirm the closeout job succeeded.
+    }
+  }
+  return false
 }
 
 function runLaterThan(
@@ -118,7 +172,9 @@ export function confirmedCloseoutCompletion(input: {
       originalPushRun = entry
     }
   }
-  if (originalPushRun?.conclusion === 'success') return { ok: true, completed: true }
+  if (pushRunCloseoutConfirmed(input.command, originalPushRun)) {
+    return { ok: true, completed: true }
+  }
   const recovery = readRuns({
     command: input.command,
     repository: input.repository,
@@ -139,6 +195,7 @@ export function confirmedCloseoutCompletion(input: {
     }
     const match = RECOVERY_TITLE.exec(entry.displayTitle.trim())
     if (match === null || match[1] !== input.sha) continue
+    if (match[2] !== 'close-issues') continue
     if (originalPushRun === undefined || runLaterThan(entry, originalPushRun)) {
       return { ok: true, completed: true }
     }
