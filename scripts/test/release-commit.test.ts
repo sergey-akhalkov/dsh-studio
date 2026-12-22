@@ -854,6 +854,19 @@ describe('release workflow commit gate', () => {
     expect(foreign.code).toBe(1)
   })
 
+  it('requires the canonical issue link when an archived proposal carries an inline-code HTML comment marker', () => {
+    const inlineArchived = {
+      [proposal]: '# Proposal\n\nPreserve the literal `<!--` marker.\n\nFixes #7\n',
+    }
+    const valid = archivedCheck({ archived: inlineArchived, notes: notesWithIssues([7]) })
+    expect(valid.code).toBe(0)
+    expect(valid.outputs.publish).toBe('true')
+    const removed = archivedCheck({ archived: inlineArchived, notes: NOTES })
+    expect(removed.code).toBe(1)
+    expect(removed.errors.join(' ')).toMatch(/omit the eligible issue #7/u)
+    expect(removed.outputs).toEqual({})
+  })
+
   it('accepts exact issue links with exclusions pinned in the release commit metadata', () => {
     const rangeArchived = {
       'openspec/changes/archive/2026-11-24-alpha/proposal.md': '# Proposal\n\nFixes #7\n',

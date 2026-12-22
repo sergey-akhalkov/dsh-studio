@@ -346,6 +346,49 @@ describe('release reconciliation', () => {
     expect((await readReleaseState(root))?.expectedIssues).toEqual([7])
   })
 
+  it('reconstructs canonical expected issues around Markdown examples and inline-code markers', async () => {
+    const root = await tempRoot()
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\n`
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const proposalText = [
+      '# Proposal',
+      '',
+      '<!--',
+      'Fixes #8',
+      '-->',
+      '',
+      '```text',
+      'Fixes #9',
+      '```',
+      '',
+      'Preserve the literal `<!--` marker.',
+      '',
+      'Fixes #7',
+    ].join('\n')
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      presentOnMain: true,
+      log: `${COMMIT}\u001f${message}\u001e\n`,
+      diffLog: `${proposal}\n`,
+      files: { [`${HEAD}:${proposal}`]: proposalText },
+      release: {},
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.found).toBe(true)
+    expect(result.phase).toBe('closing_issues')
+    expect(result.observation.issues).toMatchObject({ total: 1, open: [7], closed: 0 })
+    expect((await readReleaseState(root))?.expectedIssues).toEqual([7])
+  })
+
   it('excludes pinned completed issues when reconstructing missing local state', async () => {
     const root = await tempRoot()
     const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'

@@ -112,6 +112,25 @@ describe('release window', () => {
     expect(parseFixes(proposal)).toEqual([20])
   })
 
+  it('keeps HTML comment markers inside inline code from opening comments or fences', () => {
+    const proposal = [
+      '# Proposal',
+      '',
+      'Preserve the literal `<!--` marker.',
+      '',
+      'Nested `` `<!--` `` and ```<!--``` markers.',
+      '',
+      '```<!--```',
+      '',
+      '```text `<!--` and ``-->`` markers.',
+      '',
+      'Double ``<!--`` and triple ```<!--``` markers.',
+      '',
+      'Fixes #7',
+    ].join('\n')
+    expect(parseFixes(proposal)).toEqual([7])
+  })
+
   it('plans no issue for a reference-only proposal with Markdown Fixes examples', async () => {
     const root = await gitRepo()
     git(root, ['tag', 'v1.0.0'])

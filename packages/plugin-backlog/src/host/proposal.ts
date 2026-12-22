@@ -11,6 +11,7 @@ import {
   type IssueSessionApi,
 } from './issue-delivery.js'
 import { transitionIssueLabels } from './publisher.js'
+import { markdownProseLines } from './release-markdown.js'
 import type { ScheduleApi } from './schedule.js'
 import {
   type IdentityRecord,
@@ -272,7 +273,7 @@ export interface TargetChanges {
 
 function fixesOf(text: string): number[] {
   const issues: number[] = []
-  for (const line of text.split(/\r?\n/u)) {
+  for (const line of markdownProseLines(text)) {
     const issue = FIXES_LINE.exec(line)?.[1]
     if (issue !== undefined) issues.push(Number(issue))
   }
