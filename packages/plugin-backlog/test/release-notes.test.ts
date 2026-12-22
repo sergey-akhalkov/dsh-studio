@@ -394,7 +394,12 @@ describe('release notes', () => {
   it('rejects a single common English word beside product names', () => {
     const evidence = evidenceFixture()
     const notes = renderReleaseNotes(evidence, 'A patch release.')
-    for (const summary of ['Windows Server', 'Updated Microsoft Excel.']) {
+    for (const summary of [
+      'Windows Server',
+      'Windows Server support.',
+      'Advanced Installer update.',
+      'Updated Microsoft Excel.',
+    ]) {
       expect(validateReleaseNotes(notes.replace('A patch release.', summary), evidence)).toContain(
         'the notes omit a meaningful English summary',
       )
