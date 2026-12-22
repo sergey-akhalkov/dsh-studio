@@ -521,50 +521,15 @@ function commonEnglishWord(word: string): boolean {
 }
 
 /**
- * Sentence-leading determiners and common summary verbs are prose, never the
- * start of an adjacent product name (`The Windows Server`, `Our Windows
- * Server`, `Added Windows Server`).
+ * A sentence-leading participle introduces a product name (`Installing
+ * Windows Defender`, `Added Windows Server`): only a common English verb with
+ * a grammatical `-ing`/`-ed` ending is prose, never a leading noun or
+ * possessive such as `My Files` or `Build Tools`, and never `-s` (`Windows`).
  */
-const SUMMARY_LEAD_WORDS = new Set(
-  `
-  a an the this that these those our my your his her its their we you they i
-  add adds added update updates updated fix fixes fixed improve improves improved
-  change changes changed introduce introduces introduced remove removes removed
-  enable enables enabled disable disables disabled upgrade upgrades upgraded
-  restore restores restored revert reverts reverted replace replaces replaced
-  support supports supported handle handles handled prevent prevents prevented
-  allow allows allowed require requires required preserve preserves preserved
-  retain retains retained keep keeps kept make makes made build builds built
-  set sets create creates created delete deletes deleted rename renames renamed
-  move moves moved switch switches switched migrate migrates migrated
-  resolve resolves resolved reduce reduces reduced extend extends extended
-  restrict restricts restricted simplify simplifies simplified
-  modernize modernizes modernized refactor refactors refactored
-  document documents documented test tests tested verify verifies verified
-  validate validates validated publish publishes published release releases released
-  ship ships shipped bump bumps bumped drop drops dropped defer defers deferred
-  guard guards guarded harden hardens hardened align aligns aligned
-  expose exposes exposed hide hides hid hidden show shows showed shown
-  detect detects detected report reports reported record records recorded mark marks marked
-  render renders rendered parse parses parsed format formats formatted
-  normalize normalizes normalized sanitize sanitizes sanitized
-  serialize serializes serialized load loads loaded save saves saved
-  store stores stored send sends sent return returns returned throw throws threw
-  catch catches caught stop stops stopped start starts started
-  restart restarts restarted reload reloads reloaded cancel cancels canceled cancelled
-  retry retries retried check checks checked reject rejects rejected
-  accept accepts accepted avoid avoids avoided correct corrects corrected
-  tighten tightens tightened clarify clarifies clarified clean cleans cleaned
-  clear clears cleared close closes closed open opens opened split splits
-  merge merges merged rewrite rewrites rewrote rewritten trim trims trimmed
-  toggle toggles toggled expand expands expanded collapse collapses collapsed
-  apply applies applied use uses used run runs ran automate automates automated
-  sync syncs synced refresh refreshes refreshed reorder reorders reordered
-  deduplicate deduplicates deduplicated export exports exported import imports imported
-  `
-    .split(/\s+/u)
-    .filter((word) => word !== ''),
-)
+function sentenceLeadingParticiple(word: string): boolean {
+  const lower = word.toLowerCase().replace(/’/gu, "'")
+  return commonEnglishWord(lower) && /(?:ing|ed)$/u.test(lower)
+}
 
 function meaningfulEnglishSummary(summary: readonly string[]): boolean {
   const text = visibleText(summary.join(' '))
@@ -589,11 +554,10 @@ function meaningfulEnglishSummary(summary: readonly string[]): boolean {
     }
     if (end - start >= 2) {
       let productStart = start
-      while (productStart < end) {
-        const lead = (words[productStart]?.[0] ?? '').toLowerCase().replace(/’/gu, "'")
-        if (!SUMMARY_LEAD_WORDS.has(lead)) break
-        productStart += 1
-      }
+      const lead = words[productStart]?.[0] ?? ''
+      const leadStart = words[productStart]?.index ?? 0
+      const sentenceStart = start === 0 || /[.!?;:]\s*$/u.test(text.slice(0, leadStart))
+      if (sentenceStart && sentenceLeadingParticiple(lead)) productStart += 1
       for (let index = productStart; index < end; index += 1) productWords.add(index)
     }
     start = end
