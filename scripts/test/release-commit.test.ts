@@ -350,6 +350,8 @@ describe('release commit message parsing', () => {
       'Windows Server',
       'Windows Server and Microsoft Excel.',
       'Windows Server. Windows Server.',
+      'Windows Defender and Microsoft Excel.',
+      'Windows Defender. Windows Defender.',
       '**Fixed export** with _Excel_.',
       '+\nFixed CSV export.',
       '1.\nFixed CSV export.',
@@ -374,7 +376,13 @@ describe('release commit message parsing', () => {
       expect(result.code).toBe(1)
       expect(result.outputs).toEqual({})
     }
-    for (const summary of ['Fixed export.', 'Windows Server update fixes export.']) {
+    for (const summary of [
+      'Fixed export.',
+      'Windows Server update fixes export.',
+      'The Windows Server installer works.',
+      'Our Windows Server tests succeeded.',
+      'Added Windows Server support.',
+    ]) {
       const safe = check({
         command: fixture({
           message: messageFor(),
