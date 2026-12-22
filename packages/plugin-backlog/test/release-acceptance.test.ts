@@ -4,8 +4,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
-import { parseBacklogConfig, readBacklogConfig } from '../src/host/config.ts'
-import { releaseStateFile } from '../src/host/release-state.ts'
+import {
+  copyRegistryToCheckout,
+  parseBacklogConfig,
+  readBacklogConfig,
+} from '../src/host/config.ts'
+import {
+  initialReleaseState,
+  readReleaseState,
+  releaseStateFile,
+  updateReleaseState,
+} from '../src/host/release-state.ts'
 import { buildReleaseTool } from '../src/host/release-tool.ts'
 import {
   applyBacklogTasks,
@@ -16,10 +25,13 @@ import {
   type ScheduleApi,
   type ScheduleTask,
 } from '../src/host/schedule.ts'
+import { readTaskBinding } from '../src/host/state.ts'
 
 const NOW = Date.parse('2026-12-14T06:15:00.000Z')
 const HEAD = 'a1'.repeat(20)
 const BASE = 'b0'.repeat(20)
+const COMMIT = 'c3'.repeat(20)
+const TREE = 'd4'.repeat(20)
 const cleanups: Array<() => Promise<void>> = []
 
 afterEach(async () => {
@@ -169,6 +181,60 @@ function planStub(): CommandRunner {
       return ok('')
     },
   }
+}
+
+function publishStub(): { readonly runner: CommandRunner; readonly pushes: () => number } {
+  let remote = HEAD
+  let pushes = 0
+  const ok = (stdout = ''): CommandResult => ({ exitCode: 0, stdout, stderr: '' })
+  const runner: CommandRunner = {
+    run(command, args): Promise<CommandResult> {
+      if (command === 'gh') {
+        if (args[0] === 'release' && args[1] === 'view') {
+          return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'not found' })
+        }
+        return Promise.resolve({
+          exitCode: 1,
+          stdout: '',
+          stderr: `unexpected gh ${args.join(' ')}`,
+        })
+      }
+      if (command !== 'git') {
+        return Promise.resolve({ exitCode: 1, stdout: '', stderr: `unexpected ${command}` })
+      }
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref')
+        return Promise.resolve(ok('HEAD\n'))
+      if (args[0] === 'rev-parse' && args[1] === '--verify' && args[2]?.startsWith(COMMIT)) {
+        return Promise.resolve(ok(`${COMMIT}\n`))
+      }
+      if (args[0] === 'rev-list' && args[1] === '--parents') {
+        return Promise.resolve(ok(`${COMMIT} ${HEAD}\n`))
+      }
+      if (args[0] === 'rev-parse' && args[1] === `${COMMIT}^{tree}`) {
+        return Promise.resolve(ok(`${TREE}\n`))
+      }
+      if (args[0] === 'remote' && args[1] === 'get-url') {
+        return Promise.resolve(ok('https://github.com/owner/repo.git\n'))
+      }
+      if (args[0] === 'ls-remote') {
+        const ref = args[2] ?? ''
+        if (ref === 'refs/heads/main') {
+          return Promise.resolve(ok(remote === '' ? '' : `${remote}\t${ref}\n`))
+        }
+        return Promise.resolve(ok(''))
+      }
+      if (args[0] === '-c' && args[2] === 'push') {
+        pushes += 1
+        remote = COMMIT
+        return Promise.resolve(ok())
+      }
+      if (args[0] === 'merge-base') {
+        return Promise.resolve({ exitCode: remote === COMMIT ? 0 : 1, stdout: '', stderr: '' })
+      }
+      return Promise.resolve(ok())
+    },
+  }
+  return { runner, pushes: () => pushes }
 }
 
 describe('isolated daily release acceptance', () => {
@@ -411,5 +477,125 @@ describe('isolated daily release acceptance', () => {
     })
     expect(existsSync(releaseStateFile(root))).toBe(false)
     expect(existsSync(join(root, '.dsh', 'backlog', 'release'))).toBe(false)
+  })
+
+  it('blocks prepare and publish from the old session after the job moves and is disabled', async () => {
+    for (const move of [false, true]) {
+      const main = await tempDir('backlog-release-move-main-')
+      const checkoutA = await tempDir('backlog-release-move-a-')
+      const checkoutB = await tempDir('backlog-release-move-b-')
+      const writeRegistry = async (enabled: boolean): Promise<void> => {
+        await mkdir(join(main, '.dsh'), { recursive: true })
+        await writeFile(
+          join(main, '.dsh', 'backlog.json'),
+          JSON.stringify({
+            repository: 'owner/repo',
+            jobs: [{ id: 'release', enabled }],
+          }),
+          'utf8',
+        )
+      }
+      await writeRegistry(true)
+      const enabled = readBacklogConfig(main)
+      const schedule = new FakeSchedule()
+      await applyBacklogTasks({
+        config: enabled,
+        checkoutPath: checkoutA,
+        registryRoot: main,
+        schedule,
+      })
+      await copyRegistryToCheckout(main, checkoutA)
+      await updateReleaseState(checkoutA, () => ({
+        ...initialReleaseState({
+          repository: 'owner/repo',
+          occurrence: '2026-12-14',
+          runId: 'run-old',
+          baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+          head: HEAD,
+          version: '1.2.4',
+          expectedIssues: [7],
+          phase: 'prepared',
+          now: NOW,
+        }),
+        preparedCommit: COMMIT,
+        preparedTree: TREE,
+      }))
+      if (move) {
+        await applyBacklogTasks({
+          config: enabled,
+          checkoutPath: checkoutB,
+          registryRoot: main,
+          schedule,
+        })
+        await copyRegistryToCheckout(main, checkoutB)
+      }
+      await writeRegistry(false)
+      const disabled = readBacklogConfig(main)
+      const synced = await applyBacklogTasks({
+        config: disabled,
+        checkoutPath: move ? checkoutB : checkoutA,
+        registryRoot: main,
+        schedule,
+      })
+      expect(synced.removed).toEqual(['release'])
+      expect(schedule.tasks.some((task) => task.title === backlogTaskTitle('release'))).toBe(false)
+      await copyRegistryToCheckout(main, move ? checkoutB : checkoutA)
+      if (move) {
+        expect(readBacklogConfig(checkoutA).jobs.find((job) => job.id === 'release')?.enabled).toBe(
+          true,
+        )
+        expect((await readTaskBinding(checkoutA))?.jobs.release).toBeDefined()
+      }
+      const stub = publishStub()
+      let tokenCalls = 0
+      const tool = buildReleaseTool({
+        resolveRoot: () => checkoutA,
+        gh: stub.runner,
+        git: stub.runner,
+        runner: stub.runner,
+        token: () => {
+          tokenCalls += 1
+          return Promise.resolve('app-token')
+        },
+        reviews: () => ({ live: () => Promise.resolve([]) }),
+        now: () => NOW,
+      })
+      const oldSession = {
+        signal: undefined,
+        agent: {
+          session: {
+            snapshotEvents: () => [
+              {
+                type: 'user/message',
+                data: {
+                  source: { kind: 'schedule' },
+                  content: [
+                    {
+                      type: 'text',
+                      text: `Task marker: ${backlogTaskMarker('release', checkoutA, registryIdOf(main))}`,
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      } as never
+      const prepared = (await tool.execute({ action: 'prepare', runId: 'run-1' }, oldSession)) as {
+        ok: boolean
+        reason: string
+      }
+      expect(prepared.ok).toBe(false)
+      expect(prepared.reason).toContain('disabled')
+      const published = (await tool.execute({ action: 'publish', runId: 'run-1' }, oldSession)) as {
+        ok: boolean
+        reason: string
+      }
+      expect(published.ok).toBe(false)
+      expect(published.reason).toContain('disabled')
+      expect(stub.pushes()).toBe(0)
+      expect(tokenCalls).toBe(0)
+      expect((await readReleaseState(checkoutA))?.phase).toBe('prepared')
+    }
   })
 })

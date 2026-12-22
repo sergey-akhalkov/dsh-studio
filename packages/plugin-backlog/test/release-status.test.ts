@@ -14,6 +14,7 @@ import {
   writeReleaseReport,
 } from '../src/host/release-state.ts'
 import { observeRelease, statusRelease } from '../src/host/release-status.ts'
+import { writeTaskBinding } from '../src/host/state.ts'
 
 const NOW = Date.parse('2026-12-14T06:15:00.000Z')
 const HEAD = 'a1'.repeat(20)
@@ -514,6 +515,7 @@ describe('release reconciliation', () => {
 
   it('retries reconciliation instead of overwriting a concurrent publish with stale state', async () => {
     const root = await tempRoot()
+    await writeTaskBinding(root, { checkout: root, jobs: { release: 'task-1' } })
     await updateReleaseState(root, () => stateFixture({ phase: 'prepared' }))
     const stub = fixture({ remoteMain: HEAD, presentOnMain: false })
     const baseGh = stub.gh

@@ -16,6 +16,7 @@ import {
   updateReleaseState,
 } from '../src/host/release-state.ts'
 import { statusRelease } from '../src/host/release-status.ts'
+import { writeTaskBinding } from '../src/host/state.ts'
 
 const NOW = Date.parse('2026-12-14T06:15:00.000Z')
 const cleanups: Array<() => Promise<void>> = []
@@ -109,6 +110,10 @@ async function writePreparedState(
   fixture: RepoFixture,
   phase: 'prepared' | 'ci_pending' = 'prepared',
 ): Promise<void> {
+  await writeTaskBinding(fixture.automation, {
+    checkout: fixture.automation,
+    jobs: { release: 'task-release' },
+  })
   await updateReleaseState(fixture.automation, () => ({
     ...initialReleaseState({
       repository: 'owner/repo',
