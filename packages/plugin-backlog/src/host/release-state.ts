@@ -136,7 +136,7 @@ export function redactReleaseSecrets(text: string): string {
       '$1$2[REDACTED]',
     )
     .replace(
-      /\b(authorization|proxy-authorization)(\\*["']?\s*[:=]\s*\\*["']?)(?:(?:bearer|basic|token)\s+)?[^\s,;'"`\\}]+/giu,
+      /\b(authorization|proxy-authorization)(\\*["']?\s*[:=]\s*\\*["']?)\s*(?:(?:bearer|basic|token)\s+)?[^\s,;'"`\\}]+/giu,
       '$1$2[REDACTED]',
     )
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gu, 'Bearer [REDACTED]')

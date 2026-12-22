@@ -9,6 +9,7 @@ import { publishPreparedRelease } from './release-publish.js'
 import {
   initialReleaseState,
   occurrenceOf,
+  redactReleaseSecrets,
   releaseRunIdProblem,
   updateReleaseState,
 } from './release-state.js'
@@ -37,12 +38,26 @@ export interface ReleaseToolDeps {
 const OUTPUT = {
   schema: { type: 'object', additionalProperties: true },
   render: (_args: unknown, value: unknown) => [
-    { type: 'text' as const, text: JSON.stringify(value, null, 2) },
+    { type: 'text' as const, text: JSON.stringify(redactDiagnostics(value), null, 2) },
   ],
 } satisfies ToolDefinition['output']
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+const SECRET_KEY = /token|authorization|private.?key|secret|password|credential/iu
+
+function redactDiagnostics(value: unknown): unknown {
+  if (typeof value === 'string') return redactReleaseSecrets(value)
+  if (Array.isArray(value)) return value.map(redactDiagnostics)
+  if (!isRecord(value)) return value
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [
+      key,
+      SECRET_KEY.test(key) ? '[REDACTED]' : redactDiagnostics(entry),
+    ]),
+  )
 }
 
 function fail(message: string): never {
