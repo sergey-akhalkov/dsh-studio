@@ -382,6 +382,109 @@ describe('release commit message parsing', () => {
     expect(safe.outputs.publish).toBe('true')
   })
 
+  it('accepts canonical sanitized inventory entries and rejects raw www, email, or links in both sections', () => {
+    const trailers = { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT }
+    const base = {
+      trailers,
+      message: messageFor(),
+      version: '1.2.4',
+      parentVersion: '1.2.3',
+      baselineTagExists: true,
+      soleParent: true,
+      parentCommit: PARENT,
+      repository: 'owner/repo',
+      completedIssues: [],
+    }
+    const changesLine = '- #19 Fix export via'
+    const bareChangesLine = '- #20'
+    const directLine = `- \`${PARENT.slice(0, 12)}\` docs: describe release via`
+    const bareDirectLine = `- \`${BASE.slice(0, 12)}\``
+    const inventoryNotes = (changes: string, direct: string): string =>
+      '# dsh-studio 1.2.4\n\nA patch release.\n\n' +
+      `## Changes\n\n${changes}\n\n## Direct commits\n\n${direct}\n\n` +
+      `## Comparison\n\n[v1.2.3...${PARENT.slice(0, 12)}](https://github.com/owner/repo/compare/v1.2.3...${PARENT})\n`
+    const canonical = inventoryNotes(
+      [changesLine, bareChangesLine].join('\n'),
+      [directLine, bareDirectLine].join('\n'),
+    )
+    expect(validateAutomatedReleaseCommit({ ...base, notesContent: canonical })).toEqual([])
+    const accepted = check({
+      command: fixture({
+        message: messageFor(),
+        tags: { 'v1.2.3': BASE },
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+          'docs/release-notes/v1.2.4.md': canonical,
+        },
+      }),
+    })
+    expect(accepted.code).toBe(0)
+    expect(accepted.outputs.publish).toBe('true')
+    for (const [injectedChanges, injectedDirect, problem] of [
+      [
+        `${changesLine} www.example.com`,
+        directLine,
+        'the changes section carries an unexpected line',
+      ],
+      [
+        `${changesLine} user@example.com`,
+        directLine,
+        'the changes section carries an unexpected line',
+      ],
+      [
+        `${changesLine} https://example.com`,
+        directLine,
+        'the changes section carries an unexpected line',
+      ],
+      [
+        `${changesLine} [docs](https://example.com)`,
+        directLine,
+        'the changes section carries an unexpected line',
+      ],
+      [
+        changesLine,
+        `${directLine} www.example.com`,
+        'the direct-commits section carries an unexpected line',
+      ],
+      [
+        changesLine,
+        `${directLine} user@example.com`,
+        'the direct-commits section carries an unexpected line',
+      ],
+      [
+        changesLine,
+        `${directLine} https://example.com`,
+        'the direct-commits section carries an unexpected line',
+      ],
+      [
+        changesLine,
+        `${directLine} [docs](https://example.com)`,
+        'the direct-commits section carries an unexpected line',
+      ],
+    ] as const) {
+      const notes = inventoryNotes(
+        [injectedChanges, bareChangesLine].join('\n'),
+        [injectedDirect, bareDirectLine].join('\n'),
+      )
+      expect(validateAutomatedReleaseCommit({ ...base, notesContent: notes })).toContain(problem)
+      const rejected = check({
+        command: fixture({
+          message: messageFor(),
+          tags: { 'v1.2.3': BASE },
+          files: {
+            'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+            'package.json': JSON.stringify({ version: '1.2.4' }),
+            'docs/release-notes/v1.2.4.md': notes,
+          },
+        }),
+      })
+      expect(rejected.code).toBe(1)
+      expect(rejected.outputs).toEqual({})
+      expect(rejected.errors.join(' ')).toContain(problem)
+    }
+  })
+
   it('accepts canonical notes and rejects prefix HTML or a duplicate Changes section with a foreign issue link', () => {
     const trailers = { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT }
     const base = {

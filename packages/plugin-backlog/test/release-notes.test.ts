@@ -184,6 +184,90 @@ describe('release notes', () => {
     ).toEqual([])
   })
 
+  it('sanitizes www addresses and email in inventory entries and rejects raw addresses in both sections', () => {
+    const evidence = evidenceFixture({
+      pullRequests: [
+        { number: 45, title: 'Fix export via www.example.com', automation: false },
+        { number: 46, title: 'Fix export via user@example.com', automation: false },
+        { number: 47, title: 'www.example.com', automation: false },
+        { number: 48, title: 'user@example.com', automation: false },
+      ],
+      commits: [
+        { sha: DIRECT, subject: 'docs: describe release via www.example.com', path: 'direct' },
+        { sha: ORDINARY, subject: 'docs: describe release via user@example.com', path: 'direct' },
+        { sha: AUTOMATION, subject: 'https://example.com/bug', path: 'direct' },
+      ],
+    })
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    expect(notes).toContain('- #45 Fix export via\n')
+    expect(notes).toContain('- #46 Fix export via\n')
+    expect(notes).toContain('- #47\n')
+    expect(notes).toContain('- #48\n')
+    expect(notes).toContain(`- \`${DIRECT.slice(0, 12)}\` docs: describe release via\n`)
+    expect(notes).toContain(`- \`${ORDINARY.slice(0, 12)}\` docs: describe release via\n`)
+    expect(notes).toContain(`- \`${AUTOMATION.slice(0, 12)}\`\n`)
+    expect(notes).not.toContain('www.example.com')
+    expect(notes).not.toContain('user@example.com')
+    expect(notes).not.toContain('https://example.com')
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+    const expectations = {
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      head: HEAD,
+      repository: REPOSITORY,
+    }
+    expect(validateReleaseNotesDocument(notes, expectations)).toEqual([])
+    const changesLine = '- #45 Fix export via'
+    const directLine = `- \`${DIRECT.slice(0, 12)}\` docs: describe release via`
+    for (const [canonical, injected, problem] of [
+      [
+        changesLine,
+        `${changesLine} www.example.com`,
+        'the changes section carries an unexpected line',
+      ],
+      [
+        changesLine,
+        `${changesLine} user@example.com`,
+        'the changes section carries an unexpected line',
+      ],
+      [
+        changesLine,
+        `${changesLine} https://example.com`,
+        'the changes section carries an unexpected line',
+      ],
+      [
+        changesLine,
+        `${changesLine} [docs](https://example.com)`,
+        'the changes section carries an unexpected line',
+      ],
+      [
+        directLine,
+        `${directLine} www.example.com`,
+        'the direct-commits section carries an unexpected line',
+      ],
+      [
+        directLine,
+        `${directLine} user@example.com`,
+        'the direct-commits section carries an unexpected line',
+      ],
+      [
+        directLine,
+        `${directLine} https://example.com`,
+        'the direct-commits section carries an unexpected line',
+      ],
+      [
+        directLine,
+        `${directLine} [docs](https://example.com)`,
+        'the direct-commits section carries an unexpected line',
+      ],
+    ] as const) {
+      const mutated = notes.replace(`${canonical}\n`, `${injected}\n`)
+      expect(mutated).not.toBe(notes)
+      expect(validateReleaseNotesDocument(mutated, expectations)).toContain(problem)
+      expect(validateReleaseNotes(mutated, evidence)).toContain(problem)
+    }
+  })
+
   it('rejects a notes file that drifts from the planned evidence', () => {
     const evidence = evidenceFixture()
     const notes = renderReleaseNotes(evidence, 'A patch release.')
