@@ -2,14 +2,17 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { valid } from 'semver'
-import { isMap, isScalar, parseDocument } from 'yaml'
+import {
+  transformLockfileText,
+  transformManifestText,
+} from '../packages/plugin-backlog/src/host/release-version.ts'
 import {
   archivedChanges,
   describePlan,
   planFromChanges,
   previousTag,
 } from './lib/release-window.ts'
-import { listPackages, type PackageManifest, rootDir, setupDir } from './lib/workspace.ts'
+import { listPackages, rootDir, setupDir } from './lib/workspace.ts'
 
 /**
  * Move every package to one release version.
@@ -19,64 +22,15 @@ import { listPackages, type PackageManifest, rootDir, setupDir } from './lib/wor
  * manifest is generated, so its version is written before regeneration.
  */
 
-const DEPENDENCY_SECTIONS = [
-  'dependencies',
-  'devDependencies',
-  'optionalDependencies',
-  'peerDependencies',
-] as const
-
-const LOCKFILE_SECTIONS = ['dependencies', 'devDependencies', 'optionalDependencies'] as const
-
-type VersionedManifest = PackageManifest & {
-  optionalDependencies?: Record<string, string>
-}
-
 function setVersion(file: string, version: string, workspaceNames: ReadonlySet<string>): void {
-  const manifest = JSON.parse(readFileSync(file, 'utf8')) as VersionedManifest
-  manifest.version = version
-  for (const section of DEPENDENCY_SECTIONS) {
-    const dependencies = manifest[section]
-    if (dependencies === undefined) continue
-    for (const [name, specifier] of Object.entries(dependencies)) {
-      if (workspaceNames.has(name) && valid(specifier) !== null) dependencies[name] = version
-    }
-  }
-  writeFileSync(file, JSON.stringify(manifest, null, 2) + '\n')
+  writeFileSync(file, transformManifestText(readFileSync(file, 'utf8'), version, workspaceNames))
 }
 
 function setLockfileVersions(version: string, workspaceNames: ReadonlySet<string>): void {
   const file = join(rootDir, 'pnpm-lock.yaml')
   if (!existsSync(file)) return
-  const document = parseDocument(readFileSync(file, 'utf8'))
-  if (document.errors.length > 0) {
-    throw new Error(
-      `pnpm-lock.yaml is not valid YAML: ${document.errors[0]?.message ?? 'parse error'}`,
-    )
-  }
-  const importers = document.get('importers', true)
-  if (!isMap(importers)) throw new Error('pnpm-lock.yaml has no importers map')
-  for (const importerPair of importers.items) {
-    const importer = importerPair.value
-    if (!isMap(importer)) continue
-    for (const section of LOCKFILE_SECTIONS) {
-      const dependencies = importer.get(section, true)
-      if (!isMap(dependencies)) continue
-      for (const dependencyPair of dependencies.items) {
-        const name = isScalar(dependencyPair.key) ? String(dependencyPair.key.value) : ''
-        if (!workspaceNames.has(name)) continue
-        const entry = dependencyPair.value
-        if (!isMap(entry)) continue
-        const specifier = entry.get('specifier', true)
-        if (!isScalar(specifier) || typeof specifier.value !== 'string') continue
-        if (valid(specifier.value) === null) continue
-        specifier.value = version
-      }
-    }
-  }
-  writeFileSync(file, document.toString({ lineWidth: 0, flowCollectionPadding: false }))
+  writeFileSync(file, transformLockfileText(readFileSync(file, 'utf8'), version, workspaceNames))
 }
-
 function main(): number {
   const index = process.argv.indexOf('--version')
   const version = index === -1 ? undefined : process.argv[index + 1]

@@ -206,7 +206,7 @@ Each automated release SHALL include a tracked `docs/release-notes/v<V>.md` file
 
 ### Requirement: Isolated release preparation
 
-Release preparation SHALL use the dedicated automation checkout and existing checkout lock for HEAD and index mutations. It SHALL start from the pinned remote head, require a clean checkout, preserve the owner's working copy, and defer builds that would interrupt an active review. Failed cleanup SHALL restore only content confirmed as its own preparation in both the index and worktree and SHALL preserve detected foreign edits for reconciliation.
+Release preparation SHALL use the dedicated automation checkout and existing checkout lock for HEAD and index mutations. It SHALL start from the pinned remote head, require a clean checkout, preserve the owner's working copy, and defer builds that would interrupt an active review. Ownership SHALL be proven from the pinned head and selected version: version manifests and the lockfile by their exact version transforms, and release notes by exact Host-written content. A modified generated output without an independently proven expectation from the planned head SHALL be refused and preserved rather than restored or deleted. Failed cleanup SHALL restore only content confirmed as its own preparation in both the index and worktree and SHALL preserve detected foreign edits for reconciliation.
 
 #### Scenario: The automation checkout is occupied
 
@@ -223,6 +223,12 @@ Release preparation SHALL use the dedicated automation checkout and existing che
 - **WHEN** preparation detects a change in an approved path that is not its own confirmed content
 - **THEN** the Host refuses the prepared tree
 - **AND** cleanup preserves that foreign edit in the working tree
+
+#### Scenario: A generated output differs from its expected content
+
+- **WHEN** preparation detects a modified generated output that does not match the deterministic expectation derived from the planned head and selected version
+- **THEN** the Host refuses the prepared tree
+- **AND** cleanup preserves the file in the working tree without restoring or deleting it
 
 #### Scenario: A release commit is refused after notes are staged
 

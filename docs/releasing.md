@@ -72,6 +72,10 @@ issue set, and no competing release pull request or unfinished release.
   `pnpm release:prepare --version X.Y.Z`, accepts only the approved release outputs (root/package/
   setup manifests, the lockfile, generated plugin and setup outputs, and the intended notes file),
   rejects unexpected, missing, or deleted outputs, and cleans only its own failed preparation.
+  Ownership is proven from the planned head and selected version: manifests and the lockfile must
+  match their exact version transforms, notes must match Host-written text, and modified generated
+  patches or build outputs without an independent expectation from the head are refused and
+  preserved for reconciliation rather than restored or deleted.
 - **Gate and guarded commit.** The Host then runs in order `pnpm build`, `pnpm validate`,
   `pnpm reviews:check --all`, `pnpm validate:composition`, `pnpm validate:installer`,
   `pnpm dogfood`, `pnpm gen:check`, and the dry-run `pnpm issues:close` against the planned baseline
