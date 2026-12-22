@@ -1,19 +1,19 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-20T23:46:16.224Z",
-  "repositoryRevision": "fb30f0ef4b91ebd41304e51dc70c5e1fe4f7b3d1",
+  "generatedAt": "2026-12-22T01:19:55.705Z",
+  "repositoryRevision": "bc62551910e44981d0cef32a35478bea53e9ddb5",
   "packageVersion": "7.10.0",
   "workflowsBundle": {
     "package": "@dsh-studio/plugin-workflows",
     "version": "7.10.0",
-    "libSha256": "4371faafcb7823426dea97b7efe00ce969d2be4cf7b30308700884a69a57aebe"
+    "libSha256": "9e20e60fcb68047fb53df1622c7f8fceb515d7ebf47f986e6d023cae9e50585b"
   },
   "dsh": {
     "version": "unknown",
     "compatible": false,
     "source": "unavailable"
   },
-  "procedure": "pnpm build && node scripts/manual/bench-session-responsiveness.mjs --out docs/bench-session-responsiveness.json; each sample deletes the signed snapshot, times cold verification, then times a warm reuse and metadata revision proof in throwaway temp workspaces only",
+  "procedure": "pnpm build && node scripts/manual/bench-session-responsiveness.mjs --out docs/bench-session-responsiveness.json; each sample deletes the signed snapshot, times cold verification, then times a warm reuse and metadata revision proof in throwaway temp workspaces only. On a compatible DSH build, capture Open/Stop click-to-frame, Open-to-ready, turn/start-to-first-step/request-to-first-chunk samples separately at each history size and pass them with --dsh-measurements; p95 thresholds are checked independently per history size and any exceeding group fails acceptance.",
   "workflowsExecutionSlo": {
     "gate": "pnpm exec vitest run packages/plugin-workflows/test/runtime/performance.test.ts packages/plugin-workflows/test/runtime/run-acceleration.test.ts packages/plugin-workflows/test/runtime/snapshot-performance.test.ts",
     "metricsSource": "packages/plugin-workflows/src/host/runtime/execution-metrics.ts",
@@ -37,28 +37,48 @@
       "history-verification-cold": {
         "unit": "ms",
         "count": 15,
-        "median": 50.798,
-        "p90": 94.546,
-        "p95": 106.1,
-        "max": 106.1,
+        "median": 5.92,
+        "p90": 7.054,
+        "p95": 21.347,
+        "max": 21.347,
         "fullVerifications": 1
       },
       "history-verification-warm": {
         "unit": "ms",
         "count": 15,
-        "median": 19.924,
-        "p90": 38.305,
-        "p95": 46.865,
-        "max": 46.865,
+        "median": 1.516,
+        "p90": 1.912,
+        "p95": 9.996,
+        "max": 9.996,
         "fullVerifications": 0
       },
       "store-revision-proof": {
         "unit": "ms",
         "count": 15,
-        "median": 11.848,
-        "p90": 35.248,
-        "p95": 41.256,
-        "max": 41.256
+        "median": 0.998,
+        "p90": 1.672,
+        "p95": 2.226,
+        "max": 2.226
+      },
+      "open-click-to-frame": {
+        "status": "unavailable",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      "stop-click-to-frame": {
+        "status": "unavailable",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      "open-to-ready": {
+        "status": "unavailable",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      "turn-start-to-first-step": {
+        "status": "unavailable",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      "request-to-first-chunk": {
+        "status": "unavailable",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
       }
     },
     "large": {
@@ -66,49 +86,122 @@
       "history-verification-cold": {
         "unit": "ms",
         "count": 15,
-        "median": 4540.817,
-        "p90": 5776.233,
-        "p95": 5799.826,
-        "max": 5799.826,
+        "median": 320.269,
+        "p90": 371.209,
+        "p95": 384.342,
+        "max": 384.342,
         "fullVerifications": 1
       },
       "history-verification-warm": {
         "unit": "ms",
         "count": 15,
-        "median": 449.64,
-        "p90": 777.57,
-        "p95": 795.227,
-        "max": 795.227,
+        "median": 44.587,
+        "p90": 48.851,
+        "p95": 49.467,
+        "max": 49.467,
         "fullVerifications": 0
       },
       "store-revision-proof": {
         "unit": "ms",
         "count": 15,
-        "median": 314.892,
-        "p90": 704.26,
-        "p95": 727.443,
-        "max": 727.443
+        "median": 24.988,
+        "p90": 31.467,
+        "p95": 38.474,
+        "max": 38.474
+      },
+      "open-click-to-frame": {
+        "status": "unavailable",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      "stop-click-to-frame": {
+        "status": "unavailable",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      "open-to-ready": {
+        "status": "unavailable",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      "turn-start-to-first-step": {
+        "status": "unavailable",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      "request-to-first-chunk": {
+        "status": "unavailable",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
       }
+    }
+  },
+  "acceptance": {
+    "status": "incomplete",
+    "thresholdsMs": {
+      "open-click-to-frame": 100,
+      "stop-click-to-frame": 100,
+      "open-to-ready": 1000,
+      "turn-start-to-first-step": 5000
     },
-    "open-click-to-frame": {
-      "status": "unavailable",
-      "reason": "no compatible DSH 0.2.x CLI/host is available (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
-    },
-    "stop-click-to-frame": {
-      "status": "unavailable",
-      "reason": "no compatible DSH 0.2.x CLI/host is available (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
-    },
-    "open-to-ready": {
-      "status": "unavailable",
-      "reason": "no compatible DSH 0.2.x CLI/host is available (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
-    },
-    "turn-start-to-first-step": {
-      "status": "unavailable",
-      "reason": "no compatible DSH 0.2.x CLI/host is available (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
-    },
-    "request-to-first-chunk": {
-      "status": "unavailable",
-      "reason": "external model latency has no provider probe in this repository; measured separately by the compatible DSH host"
+    "checked": [],
+    "violations": [],
+    "unavailable": [
+      {
+        "size": "small",
+        "interval": "open-click-to-frame",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      {
+        "size": "small",
+        "interval": "stop-click-to-frame",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      {
+        "size": "small",
+        "interval": "open-to-ready",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      {
+        "size": "small",
+        "interval": "turn-start-to-first-step",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      {
+        "size": "small",
+        "interval": "request-to-first-chunk",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      {
+        "size": "large",
+        "interval": "open-click-to-frame",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      {
+        "size": "large",
+        "interval": "stop-click-to-frame",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      {
+        "size": "large",
+        "interval": "open-to-ready",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      {
+        "size": "large",
+        "interval": "turn-start-to-first-step",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      {
+        "size": "large",
+        "interval": "request-to-first-chunk",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      }
+    ],
+    "externalModelLatency": {
+      "small": {
+        "status": "unavailable",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      },
+      "large": {
+        "status": "unavailable",
+        "reason": "no compatible DSH 0.2.x CLI/host supplied measurements (installed: unknown); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0"
+      }
     }
   }
 }
