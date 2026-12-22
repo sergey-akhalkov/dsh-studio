@@ -10,6 +10,7 @@ import {
   parseFixes,
   planFromChanges,
 } from '../lib/release-window.ts'
+import { createReleaseBoundaryFixture } from './release-boundary-fixture.ts'
 
 const SHA = 'd4'.repeat(20)
 
@@ -160,6 +161,45 @@ describe('close-issues planner', () => {
     })
     expect(code).toBe(0)
     expect(verified).toEqual(['#7 fix-7'])
+  })
+
+  it('uses the verified Release-Base and Release-Head across an intermediate tag without a published Release', async () => {
+    const fixture = await createReleaseBoundaryFixture()
+    try {
+      const fallback: string[] = []
+      expect(
+        main(['--version', fixture.releaseTag], {
+          root: fixture.root,
+          out: (line) => fallback.push(line),
+        }),
+      ).toBe(0)
+      expect(fallback).toEqual(['no issues to close'])
+      const verified: string[] = []
+      expect(
+        main(
+          ['--version', fixture.releaseTag, '--from', fixture.baselineTag, '--to', fixture.head],
+          { root: fixture.root, out: (line) => verified.push(line) },
+        ),
+      ).toBe(0)
+      expect(verified).toEqual(['#' + fixture.issue + ' ' + fixture.change])
+      const scoped: string[] = []
+      expect(
+        main(
+          [
+            '--version',
+            fixture.releaseTag,
+            '--from',
+            fixture.baselineTag,
+            '--to',
+            fixture.baselineTag,
+          ],
+          { root: fixture.root, out: (line) => scoped.push(line) },
+        ),
+      ).toBe(0)
+      expect(scoped).toEqual(['no issues to close'])
+    } finally {
+      await fixture.cleanup()
+    }
   })
 
   it('plans the fixture window with the earliest change winning and a Refs-only change ignored', () => {

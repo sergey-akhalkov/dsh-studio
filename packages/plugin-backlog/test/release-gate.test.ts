@@ -1479,6 +1479,9 @@ describe('isolated release preparation preflight', () => {
       call.args.some((arg) => arg.endsWith('release-prepare.ts')),
     )
     expect(prepareCall?.timeoutMs).toBe(RELEASE_TIMEOUT_MS)
+    expect(prepareCall?.args).toEqual(
+      expect.arrayContaining(['--version', '1.2.4', '--from', 'v1.2.3']),
+    )
     const validateCall = calls.find((call) => isValidateStep(call.args))
     expect(validateCall?.timeoutMs).toBe(RELEASE_TIMEOUT_MS)
     expect(gitOutput(root, ['status', '--porcelain'])).toBe('')

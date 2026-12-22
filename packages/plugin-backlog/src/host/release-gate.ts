@@ -883,6 +883,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
       runner: input.runner,
       head: plan.head,
       version,
+      baselineTag: plan.baseline.tag,
       notes,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })

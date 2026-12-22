@@ -35,7 +35,13 @@ function main(): number {
   const index = process.argv.indexOf('--version')
   const version = index === -1 ? undefined : process.argv[index + 1]
   if (version === undefined || valid(version) === null) {
-    console.error('release-prepare: usage: pnpm release:prepare --version <semver>')
+    console.error('release-prepare: usage: pnpm release:prepare --version <semver> [--from <tag>]')
+    return 1
+  }
+  const fromIndex = process.argv.indexOf('--from')
+  const from = fromIndex === -1 ? undefined : process.argv[fromIndex + 1]
+  if (fromIndex !== -1 && (from === undefined || from.trim() === '' || from.startsWith('--'))) {
+    console.error('release-prepare: --from needs a release tag')
     return 1
   }
 
@@ -66,8 +72,9 @@ function main(): number {
 
   console.log(`release-prepare: all packages now at ${version}`)
   try {
-    const plan = planFromChanges(archivedChanges(rootDir, previousTag(rootDir, 'HEAD'), 'HEAD'))
-    console.log('release closeout plan (previous tag .. HEAD):')
+    const baseline = from ?? previousTag(rootDir, 'HEAD')
+    const plan = planFromChanges(archivedChanges(rootDir, baseline, 'HEAD'))
+    console.log(`release closeout plan (${baseline} .. HEAD):`)
     for (const line of describePlan(plan)) console.log(line)
   } catch (error) {
     console.warn(

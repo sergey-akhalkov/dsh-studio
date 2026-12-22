@@ -172,6 +172,7 @@ describe('verified release recovery', () => {
     expect(result.outputs).toMatchObject({
       automated: 'true',
       baseline_tag: 'v1.2.3',
+      release_head: PARENT,
       version: '1.2.4',
       release_sha: SHA,
       resume_stage: 'release',
@@ -226,6 +227,7 @@ describe('verified release recovery', () => {
     expect(result.code).toBe(0)
     expect(result.outputs).toMatchObject({
       baseline_tag: 'v1.2.3',
+      release_head: PARENT,
       version: '1.2.4',
       resume_stage: 'close-issues',
       closeout_issues: '7',
@@ -395,6 +397,7 @@ describe('verified release recovery', () => {
     expect(publish.code).toBe(0)
     expect(publish.outputs).toMatchObject({
       baseline_tag: 'v1.2.3',
+      release_head: PARENT,
       publish: 'true',
       resume_stage: 'publish',
     })
@@ -452,6 +455,7 @@ describe('verified release recovery', () => {
     })
     expect(result.code).toBe(0)
     expect(result.outputs).not.toHaveProperty('baseline_tag')
+    expect(result.outputs).not.toHaveProperty('release_head')
     expect(result.outputs).toMatchObject({ automated: 'false', version: '1.2.4' })
     const historical = check({
       sha: SHA,
@@ -466,6 +470,7 @@ describe('verified release recovery', () => {
     })
     expect(historical.code).toBe(0)
     expect(historical.outputs).not.toHaveProperty('baseline_tag')
+    expect(historical.outputs).not.toHaveProperty('release_head')
     expect(historical.outputs).toMatchObject({ automated: 'false', version: '1.2.4' })
   })
 

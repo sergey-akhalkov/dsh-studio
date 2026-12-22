@@ -6557,7 +6557,12 @@ export async function openReleasePullRequest(
   // release preparation, then commit only its prepared files on this branch.
   const prepared = await input.git.run(
     process.execPath,
-    [join(input.root, 'scripts', 'release-prepare.ts'), '--version', input.version],
+    [
+      join(input.root, 'scripts', 'release-prepare.ts'),
+      '--version',
+      input.version,
+      ...(plan.baseline === undefined ? [] : ['--from', plan.baseline.tag]),
+    ],
     { cwd: input.root, ...signal },
   )
   if (prepared.exitCode !== 0) {

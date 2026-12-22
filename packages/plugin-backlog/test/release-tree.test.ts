@@ -302,6 +302,45 @@ describe('prepared release tree', () => {
     ])
   })
 
+  it('passes the planner-confirmed baseline to release:prepare', async () => {
+    const root = await workspace()
+    const fixture = treeFixture()
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(true)
+    expect(fixture.runner.calls[0]?.args).toEqual([
+      join(root, 'scripts', 'release-prepare.ts'),
+      '--version',
+      '6.1.1',
+      '--from',
+      'v6.1.0',
+    ])
+  })
+
+  it('refuses a non-stable baseline tag before running release:prepare', async () => {
+    const root = await workspace()
+    const fixture = treeFixture()
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      baselineTag: '6.1.0',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('stable release tag')
+    expect(fixture.runner.calls).toEqual([])
+  })
+
   it('refuses a checkout that is not at the planned head', async () => {
     const root = await workspace()
     const fixture = treeFixture({ head: OTHER })

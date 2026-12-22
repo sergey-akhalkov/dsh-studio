@@ -586,6 +586,7 @@ describe('release workflow commit gate', () => {
     expect(result.outputs).toEqual({
       automated: 'true',
       baseline_tag: 'v1.2.3',
+      release_head: PARENT,
       version: '1.2.4',
       previous_version: '1.2.3',
       release_sha: SHA,
@@ -644,6 +645,7 @@ describe('release workflow commit gate', () => {
     expect(same.code).toBe(0)
     expect(same.outputs['publish']).toBe('false')
     expect(same.outputs['baseline_tag']).toBe('v1.2.3')
+    expect(same.outputs['release_head']).toBe(PARENT)
   })
 
   it('publishes a manual version-changing commit once and not a later ordinary push', () => {
@@ -654,6 +656,8 @@ describe('release workflow commit gate', () => {
       }),
     })
     expect(manual.code).toBe(0)
+    expect(manual.outputs).not.toHaveProperty('baseline_tag')
+    expect(manual.outputs).not.toHaveProperty('release_head')
     expect(manual.outputs).toMatchObject({
       automated: 'false',
       version: '1.2.4',

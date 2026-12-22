@@ -72,6 +72,7 @@ describe('release workflow', () => {
       publish: '${{ steps.check.outputs.publish }}',
       automated: '${{ steps.check.outputs.automated }}',
       baseline_tag: '${{ steps.check.outputs.baseline_tag }}',
+      release_head: '${{ steps.check.outputs.release_head }}',
       release_sha: '${{ steps.check.outputs.release_sha }}',
       resume_stage: '${{ steps.check.outputs.resume_stage }}',
       closeout_completed: '${{ steps.check.outputs.closeout_completed }}',
@@ -242,6 +243,7 @@ describe('release workflow', () => {
     )
     expect(close?.env?.AUTOMATED).toBe('${{ needs.gate.outputs.automated }}')
     expect(close?.env?.BASELINE_TAG).toBe('${{ needs.gate.outputs.baseline_tag }}')
+    expect(close?.env?.RELEASE_HEAD).toBe('${{ needs.gate.outputs.release_head }}')
     const run = runOf('close-issues', 'close-issues.ts')
     expect(run).toContain(
       // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression syntax, not a template.
@@ -252,11 +254,13 @@ describe('release workflow', () => {
       run.indexOf('else'),
     )
     expect(automatedBranch).toContain('-z "$BASELINE_TAG"')
+    expect(automatedBranch).toContain('-z "$RELEASE_HEAD"')
     expect(automatedBranch).toContain('exit 1')
-    expect(automatedBranch).toContain('--from "$BASELINE_TAG"')
+    expect(automatedBranch).toContain('--from "$BASELINE_TAG" --to "$RELEASE_HEAD"')
     const manualBranch = run.slice(run.indexOf('else'))
     expect(manualBranch).toContain('--apply --version "v${{ needs.gate.outputs.version }}"')
     expect(manualBranch).not.toContain('--from')
+    expect(manualBranch).not.toContain('--to')
   })
 
   it('keeps the workflow default read-only', () => {

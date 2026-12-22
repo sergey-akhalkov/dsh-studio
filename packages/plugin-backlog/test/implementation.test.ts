@@ -5984,6 +5984,14 @@ describe('release planning', () => {
       clock: CLOCK,
     })
     expect(opened).toMatchObject({ ok: true, number: 88 })
+    const prepareCall = stub.calls.find(
+      (call) =>
+        call.command === process.execPath &&
+        (call.args[0] ?? '').replaceAll('\\', '/').endsWith('scripts/release-prepare.ts'),
+    )
+    expect(prepareCall?.args).toEqual(
+      expect.arrayContaining(['--version', '1.2.4', '--from', 'v1.2.3']),
+    )
     expect(
       stub.calls.some(
         (call) =>
