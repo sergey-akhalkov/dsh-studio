@@ -3,7 +3,14 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createWorkflowRoutes, DEFINITIONS_ROUTE, TEMPLATES_ROUTE } from '../src/host/api.ts'
+import {
+  createWorkflowRoutes,
+  DEFINITIONS_ROUTE,
+  EVENTS_ROUTE,
+  HEALTH_ROUTE,
+  TEMPLATES_ROUTE,
+  TRIGGERS_ROUTE,
+} from '../src/host/api.ts'
 import { installDefinition, loadApprovedDefinitions } from '../src/host/approval-store.ts'
 import { loadShippedDefinitions, validateDefinition } from '../src/host/definitions.ts'
 import {
@@ -335,6 +342,84 @@ describe('literal read routes', () => {
     expect((one.body.definition as { description?: string }).description).toBe(
       'A definition edited in the design page.',
     )
+  })
+
+  it('keeps additive diagnostics and session-scoped close warnings on the literal read routes', async () => {
+    const workspace = await tempWorkspace()
+    const compacted = {
+      v: 1,
+      at: 10,
+      session: 'session-1',
+      kind: 'fs.change',
+      subject: 'openspec/x',
+      summary: 'x',
+      bytes: 1,
+      truncated: true,
+      omittedCount: 3,
+      omittedMatched: 1,
+      triggers: [
+        { id: 'definition:editor-demo', matched: false, reason: 'event-mismatch', count: 2 },
+      ],
+    }
+    const warning = {
+      session: 'other-session',
+      turn: 2,
+      phase: 'review-preparation',
+      elapsedMs: 30_000,
+      processedChanges: 1,
+      totalChanges: 3,
+      queueWaitMs: 20,
+      reason: 'preparation deadline reached',
+    }
+    const readRoutes = createWorkflowRoutes({
+      agents: {
+        get: (id) =>
+          id === 'session-1' || id === 'other-session' ? { session: { id } } : undefined,
+      },
+      workingDirectory: { get: () => workspace },
+      journal: { read: async () => ({ records: [compacted] }) } as never,
+      healthFor: () =>
+        ({
+          snapshot: () => ({
+            listenerCount: 5,
+            journalWritable: true,
+            triggerCount: 9,
+            closeWarning: warning,
+          }),
+          stateFor: () => 'healthy',
+        }) as never,
+      triggers: [],
+    })
+    const fetchRoute = async (
+      path: string,
+      session = 'session-1',
+    ): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const route = readRoutes.find((entry) => entry.path === path)
+      if (route === undefined) throw new Error(`no route ${path}`)
+      const response = await route.fetch(new Request(`http://localhost${path}?session=${session}`))
+      return { status: response.status, body: (await response.json()) as Record<string, unknown> }
+    }
+    const events = await fetchRoute(EVENTS_ROUTE)
+    expect(events.status).toBe(200)
+    expect((events.body.events as Array<Record<string, unknown>>)[0]).toMatchObject({
+      truncated: true,
+      omittedCount: 3,
+      omittedMatched: 1,
+      triggers: [{ id: 'definition:editor-demo', count: 2 }],
+    })
+    const triggers = await fetchRoute(TRIGGERS_ROUTE)
+    expect(triggers.body).toMatchObject({
+      omittedCount: 3,
+      omittedMatched: 1,
+      triggers: [],
+    })
+    const ownHealth = await fetchRoute(HEALTH_ROUTE)
+    expect(ownHealth.body).not.toHaveProperty('closeWarning')
+    const otherHealth = await fetchRoute(HEALTH_ROUTE, 'other-session')
+    expect(otherHealth.body).toMatchObject({
+      session: 'other-session',
+      closeWarning: warning,
+    })
   })
 })
 

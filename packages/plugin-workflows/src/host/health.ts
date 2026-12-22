@@ -17,6 +17,18 @@ export const HEALTH_STALE_MS = 10 * 60_000
 /** The main event observers plus the per-workspace change source. */
 export const REQUIRED_LISTENERS = 5
 
+/** The bounded close-preparation warning for one session's unresolved close. */
+export interface ClosePreparationWarning {
+  readonly session: string
+  readonly turn: number
+  readonly phase: string
+  readonly elapsedMs: number
+  readonly processedChanges: number
+  readonly totalChanges: number
+  readonly queueWaitMs: number
+  readonly reason: string
+}
+
 /** The bounded health file shape. */
 export interface HealthFile {
   readonly listenerCount: number
@@ -26,6 +38,7 @@ export interface HealthFile {
   readonly triggerCount: number
   readonly lastErrorAt?: number
   readonly lastError?: string
+  readonly closeWarning?: ClosePreparationWarning
 }
 
 export type HealthState = 'listener-down' | 'journal-readonly' | 'waiting' | 'healthy'
@@ -73,6 +86,30 @@ async function writeAtomic(file: string, text: string): Promise<void> {
 function boundedError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)
   return redactText(message).slice(0, 300)
+}
+
+function boundedWarningText(value: unknown): string {
+  return redactText(String(value)).slice(0, 300)
+}
+
+function boundedWarningNumber(value: number, integer = false): number {
+  if (!Number.isFinite(value)) return 0
+  const nonNegative = Math.max(0, value)
+  return integer ? Math.trunc(nonNegative) : nonNegative
+}
+
+/** Bound and redact the warning fields before they reach disk or the API. */
+export function sanitizeCloseWarning(warning: ClosePreparationWarning): ClosePreparationWarning {
+  return {
+    session: boundedWarningText(warning.session),
+    turn: boundedWarningNumber(warning.turn, true),
+    phase: boundedWarningText(warning.phase),
+    elapsedMs: boundedWarningNumber(warning.elapsedMs),
+    processedChanges: boundedWarningNumber(warning.processedChanges, true),
+    totalChanges: boundedWarningNumber(warning.totalChanges, true),
+    queueWaitMs: boundedWarningNumber(warning.queueWaitMs),
+    reason: boundedWarningText(warning.reason),
+  }
 }
 
 /**
@@ -144,6 +181,20 @@ export class WorkflowHealth {
     void this.persist()
   }
 
+  /** Publish the current bounded close-preparation warning. */
+  setCloseWarning(warning: ClosePreparationWarning): void {
+    this.state = { ...this.state, closeWarning: sanitizeCloseWarning(warning) }
+    void this.persist()
+  }
+
+  /** Clear the current close-preparation warning after recovery. */
+  clearCloseWarning(): void {
+    if (this.state.closeWarning === undefined) return
+    const { closeWarning: _closeWarning, ...rest } = this.state
+    this.state = rest
+    void this.persist()
+  }
+
   /** Flip journal writability without throwing. */
   setJournalWritable(writable: boolean): void {
     this.state = { ...this.state, journalWritable: writable }
@@ -178,7 +229,12 @@ export class WorkflowHealth {
 
   /** A copy of the published fields. */
   snapshot(): HealthFile {
-    return { ...this.state }
+    return {
+      ...this.state,
+      ...(this.state.closeWarning === undefined
+        ? {}
+        : { closeWarning: { ...this.state.closeWarning } }),
+    }
   }
 
   /** Await every queued write; tests use this before reading the file. */

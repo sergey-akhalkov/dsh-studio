@@ -25,7 +25,7 @@ import {
 import { validateDefinition } from '../src/host/definitions.ts'
 import { WorkflowHealth } from '../src/host/health.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
-import { Journal, type JournalInput } from '../src/host/journal.ts'
+import { Journal, type JournalInput, type JournalRecord } from '../src/host/journal.ts'
 import { hashSession } from '../src/host/projection.ts'
 import type { InstalledDefinition } from '../src/host/registry.ts'
 import type {
@@ -551,6 +551,7 @@ describe('workflows read API', () => {
     const health = await request(value, HEALTH_ROUTE, { session: 's1' })
     expect(health.status).toBe(200)
     expect(health.body).toMatchObject({ state: 'waiting', session: 's1', listenerCount: 5 })
+    expect(health.body).not.toHaveProperty('closeWarning')
     expect((await request(value, TRIGGERS_ROUTE, {})).status).toBe(400)
     expect((await request(value, HEALTH_ROUTE, {})).status).toBe(400)
   })
@@ -1112,6 +1113,189 @@ describe('workflow statistics', () => {
       ).triggers.every((entry) => entry.counts.matched === 0 && entry.counts.total === 0),
     ).toBe(true)
     expect((await request(value, TRIGGERS_ROUTE, { session: 'nope' })).status).toBe(400)
+  })
+
+  it('weights retained evaluation multiplicity and treats absent counts as one', async () => {
+    const value = await setup()
+    const records = [
+      [{ id: 'agent-turn-stop', matched: true, reason: 'run-created', count: 5 }],
+      [{ id: 'agent-turn-stop', matched: false, reason: 'filter-mismatch' }],
+      [{ id: 'agent-turn-stop', matched: false, reason: 'filter-mismatch' }],
+    ]
+    for (const [index, triggers] of records.entries()) {
+      const { record } = value.journal.record(input({ at: 2500 + index, triggers }))
+      await value.journal.append(value.workspaceOne, record)
+    }
+    const response = await request(value, TRIGGERS_ROUTE, { session: 's1' })
+    const body = response.body as {
+      omittedCount: number
+      omittedMatched: number
+      triggers: Array<{
+        id: string
+        counts: { matched: number; total: number }
+        incomplete?: boolean
+        last?: { matched: boolean; reason: string }
+      }>
+    }
+    const fired = body.triggers.find((entry) => entry.id === 'agent-turn-stop')
+    expect(fired?.counts).toEqual({ matched: 5, total: 7 })
+    expect(fired).not.toHaveProperty('incomplete')
+    expect(fired?.last).toMatchObject({ matched: false, reason: 'filter-mismatch' })
+    expect(body.omittedCount).toBe(0)
+    expect(body.omittedMatched).toBe(0)
+    const health = await request(value, HEALTH_ROUTE, { session: 's1' })
+    expect(health.body).toMatchObject({ state: 'healthy', journalWritable: true })
+  })
+
+  it('exposes omitted outcomes separately, marks totals incomplete, and keeps summary-only matches in health', async () => {
+    const definitions = [
+      {
+        id: 'flow-a',
+        name: 'Flow A',
+        version: 1,
+        trigger: { kind: 'fs.change', mode: 'shadow', dedupe: 'session' },
+        settings: {},
+        steps: [],
+      },
+      {
+        id: 'flow-b',
+        name: 'Flow B',
+        version: 1,
+        trigger: { kind: 'fs.change', mode: 'active', dedupe: 'session' },
+        settings: {},
+        steps: [],
+      },
+    ]
+    const value = await setup({ definitions })
+    const base = value.journal.record(input({ at: 2600 })).record
+    const compacted: JournalRecord = {
+      ...base,
+      truncated: true,
+      omittedCount: 4,
+      omittedMatched: 2,
+      triggers: [{ id: 'definition:flow-a', matched: false, reason: 'event-mismatch', count: 2 }],
+    }
+    await value.journal.append(value.workspaceOne, compacted)
+    const response = await request(value, TRIGGERS_ROUTE, { session: 's1' })
+    const body = response.body as {
+      omittedCount: number
+      omittedMatched: number
+      triggers: Array<{
+        id: string
+        source?: string
+        counts: { matched: number; total: number }
+        incomplete?: boolean
+      }>
+    }
+    expect(body.omittedCount).toBe(4)
+    expect(body.omittedMatched).toBe(2)
+    const flowA = body.triggers.find((entry) => entry.id === 'definition:flow-a')
+    expect(flowA?.counts).toEqual({ matched: 0, total: 2 })
+    expect(flowA?.incomplete).toBe(true)
+    const definitionEntries = body.triggers.filter(
+      (entry) => entry.source === 'workflow-definition',
+    )
+    expect(definitionEntries.map((entry) => entry.id)).toEqual([
+      'definition:flow-a',
+      'definition:flow-b',
+    ])
+    expect(definitionEntries.every((entry) => entry.incomplete === true)).toBe(true)
+    expect(definitionEntries.find((entry) => entry.id === 'definition:flow-b')?.counts).toEqual({
+      matched: 0,
+      total: 0,
+    })
+    expect(body.triggers.some((entry) => entry.id.includes('omitted'))).toBe(false)
+    expect(body.triggers.every((entry) => entry.counts.matched === 0)).toBe(true)
+
+    const health = await request(value, HEALTH_ROUTE, { session: 's1' })
+    expect(health.body).toMatchObject({
+      state: 'healthy',
+      session: 's1',
+      journalWritable: true,
+    })
+    expect(health.body).not.toHaveProperty('closeWarning')
+
+    const events = await request(value, EVENTS_ROUTE, { session: 's1' })
+    const event = (events.body as { events: JournalRecord[] }).events.find(
+      (entry) => entry.at === 2600,
+    )
+    expect(event).toMatchObject({
+      truncated: true,
+      omittedCount: 4,
+      omittedMatched: 2,
+      triggers: [{ id: 'definition:flow-a', matched: false, reason: 'event-mismatch', count: 2 }],
+    })
+    expect(event?.triggers?.some((entry) => entry.runId !== undefined)).toBe(false)
+  })
+
+  it('serves the close warning only to its requesting session and keeps it visible during storage failure', async () => {
+    const value = await setup()
+    value.health.setCloseWarning({
+      session: 's1',
+      turn: 3,
+      phase: 'review-preparation',
+      elapsedMs: 30_000,
+      processedChanges: 7,
+      totalChanges: 18,
+      queueWaitMs: 1_250,
+      reason: `preparation deadline reached token=synthetic-close-secret ${'r'.repeat(800)}`,
+    })
+    value.health.setJournalWritable(false)
+    value.health.recordError(new Error(`storage failed ${'e'.repeat(800)}`))
+    const one = await request(value, HEALTH_ROUTE, { session: 's1' })
+    const oneBody = one.body as {
+      session: string
+      journalWritable: boolean
+      lastError?: string
+      closeWarning?: Record<string, unknown>
+    }
+    expect(oneBody).toMatchObject({
+      session: 's1',
+      journalWritable: false,
+      closeWarning: {
+        session: 's1',
+        turn: 3,
+        phase: 'review-preparation',
+        elapsedMs: 30_000,
+        processedChanges: 7,
+        totalChanges: 18,
+        queueWaitMs: 1_250,
+      },
+    })
+    expect(typeof oneBody.closeWarning?.reason).toBe('string')
+    expect(String(oneBody.closeWarning?.reason).length).toBeLessThanOrEqual(300)
+    expect(String(oneBody.closeWarning?.reason)).not.toContain('synthetic-close-secret')
+    expect(oneBody.lastError?.length).toBeLessThanOrEqual(300)
+    expect((one.body as { state: string }).state).toBe('journal-readonly')
+
+    const two = await request(value, HEALTH_ROUTE, { session: 's2' })
+    expect(two.body).not.toHaveProperty('closeWarning')
+    expect((two.body as { journalWritable: boolean }).journalWritable).toBe(false)
+
+    value.services.healthFor(value.workspaceTwo).setCloseWarning({
+      session: 's3',
+      turn: 9,
+      phase: 'condition-evaluation',
+      elapsedMs: 31_000,
+      processedChanges: 2,
+      totalChanges: 5,
+      queueWaitMs: 40,
+      reason: 'second workspace timeout',
+    })
+    const three = await request(value, HEALTH_ROUTE, { session: 's3' })
+    expect(three.body).toMatchObject({
+      session: 's3',
+      closeWarning: { session: 's3', turn: 9, totalChanges: 5 },
+    })
+    const oneAgain = await request(value, HEALTH_ROUTE, { session: 's1' })
+    expect(oneAgain.body).toMatchObject({
+      closeWarning: { session: 's1', turn: 3 },
+    })
+    value.health.setJournalWritable(true)
+    value.health.clearCloseWarning()
+    const cleared = await request(value, HEALTH_ROUTE, { session: 's1' })
+    expect(cleared.body).not.toHaveProperty('closeWarning')
+    expect((cleared.body as { journalWritable: boolean }).journalWritable).toBe(true)
   })
 
   it('derives the lifecycle for checkpoint rows', async () => {

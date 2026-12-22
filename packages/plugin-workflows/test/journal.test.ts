@@ -15,7 +15,14 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { acquireFileLock } from '../src/host/admission-lock.ts'
 import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
-import { eventsDirectory, Journal } from '../src/host/journal.ts'
+import {
+  capRecord,
+  eventsDirectory,
+  Journal,
+  type JournalRecord,
+  MAX_RECORD_BYTES,
+  type TriggerEvaluationRecord,
+} from '../src/host/journal.ts'
 import { PhaseTrace } from '../src/host/phases.ts'
 import { definitionsRegistry } from '../src/host/registry.ts'
 import { openspecWorkflowAssets } from './intake-definition.ts'
@@ -1396,11 +1403,302 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
       const current = JSON.parse(text) as Record<string, unknown>
       return (
         current.journalWritable === false &&
+        typeof current.lastError === 'string' &&
         typeof current.lastEventAt === 'number' &&
         typeof current.lastCheckAt === 'number'
       )
     })
     expect((await readHealth())?.journalWritable).toBe(false)
+    const lastError = (await readHealth())?.lastError
+    expect(typeof lastError).toBe('string')
+    expect(String(lastError).length).toBeLessThanOrEqual(300)
+  })
+})
+
+describe('bounded diagnostic records', () => {
+  const recordBytes = (record: JournalRecord): number =>
+    Buffer.byteLength(JSON.stringify(record), 'utf8')
+  const weightedTotal = (record: JournalRecord): number =>
+    (record.triggers ?? []).reduce((sum, evaluation) => sum + (evaluation.count ?? 1), 0)
+  const weightedMatched = (record: JournalRecord): number =>
+    (record.triggers ?? []).reduce(
+      (sum, evaluation) => sum + (evaluation.matched ? (evaluation.count ?? 1) : 0),
+      0,
+    )
+  const recordInput = (
+    triggers: readonly TriggerEvaluationRecord[],
+    overrides: Partial<Parameters<Journal['record']>[0]> = {},
+  ): Parameters<Journal['record']>[0] => ({
+    at: 1_762_500_000_000,
+    session: 'session-1',
+    kind: 'fs.change',
+    subject: 'openspec/changes/add-x/tasks.md',
+    summary: 'x',
+    bytes: 1,
+    truncated: false,
+    triggers,
+    ...overrides,
+  })
+
+  it('leaves a fitting version-one record byte-identical without additive fields', () => {
+    const fixture: JournalRecord = {
+      v: 1,
+      at: 1_762_500_000_000,
+      session: 'session-1',
+      turn: 2,
+      step: 1,
+      kind: 'tools/result',
+      subject: 'read',
+      callId: 'call-1',
+      ok: true,
+      summary: 'read ok',
+      bytes: 7,
+      truncated: false,
+      triggers: [
+        { id: 'agent-turn-start', matched: true, reason: 'would-fire', path: 'openspec/x' },
+      ],
+      phases: [{ phase: 'queue-wait', start: 1, end: 2 }],
+    }
+    const original = JSON.stringify(fixture)
+    const capped = capRecord(fixture)
+    expect(capped.truncated).toBe(false)
+    expect(capped.record).toEqual(fixture)
+    expect(JSON.stringify(capped.record)).toBe(original)
+    expect(capped.record.triggers?.[0]).not.toHaveProperty('count')
+    expect(capped.record).not.toHaveProperty('omittedCount')
+    expect(capped.record).not.toHaveProperty('omittedMatched')
+  })
+
+  it('aggregates 42 equivalent evaluations with a positive count instead of dropping them', () => {
+    const long = 'x'.repeat(200)
+    const triggers = Array.from(
+      { length: 42 },
+      (): TriggerEvaluationRecord => ({
+        id: 'definition:retro',
+        matched: true,
+        reason: 'run-created',
+        path: long,
+        filter: long,
+        detail: long,
+      }),
+    )
+    const journal = new Journal()
+    const { record, truncated } = journal.record(recordInput(triggers))
+    expect(truncated).toBe(true)
+    expect(record.truncated).toBe(true)
+    expect(recordBytes(record)).toBeLessThanOrEqual(MAX_RECORD_BYTES)
+    expect(record.triggers).toHaveLength(1)
+    expect(record.triggers?.[0]).toMatchObject({
+      id: 'definition:retro',
+      matched: true,
+      reason: 'run-created',
+      count: 42,
+    })
+    expect(weightedTotal(record)).toBe(42)
+    expect(record.omittedCount).toBeUndefined()
+    expect(record.omittedMatched).toBeUndefined()
+  })
+
+  it('aggregates repeated evaluations before summary and subject shrinking alone can fit the record', () => {
+    const triggers = Array.from({ length: 42 }, () => ({
+      id: 'definition:retro',
+      matched: true,
+      reason: 'run-created',
+      detail: 'x'.repeat(100),
+    }))
+    const { record } = new Journal().record(
+      recordInput(triggers, {
+        summary: '长'.repeat(2_000),
+        subject: '主题'.repeat(500),
+      }),
+    )
+    expect(recordBytes(record)).toBeLessThanOrEqual(MAX_RECORD_BYTES)
+    expect(record.triggers).toEqual([
+      { id: 'definition:retro', matched: true, reason: 'run-created', count: 42 },
+    ])
+    expect(record.summary.length).toBeLessThan(2_000)
+    expect(record.truncated).toBe(true)
+  })
+
+  it('prioritizes run links and errors when 42 evaluations exceed the cap', () => {
+    const runRows = Array.from({ length: 3 }, (_, index) => ({
+      id: `definition:spec-review-${'r'.repeat(30)}-${String(index)}`,
+      matched: true,
+      reason: 'run-created',
+      runId: `run-spec-${'x'.repeat(22)}-${String(index)}`,
+    }))
+    const errorRows = Array.from({ length: 5 }, (_, index) => ({
+      id: `definition:task-review-${'e'.repeat(30)}-${String(index)}`,
+      matched: false,
+      reason: 'error',
+    }))
+    const ordinaryRows = Array.from({ length: 34 }, (_, index) => ({
+      id: `definition:ordinary-${'o'.repeat(30)}-${String(index)}`,
+      matched: false,
+      reason: 'event-mismatch',
+    }))
+    const triggers = [
+      ...ordinaryRows.slice(0, 17),
+      ...runRows,
+      ...errorRows,
+      ...ordinaryRows.slice(17),
+    ]
+    const journal = new Journal()
+    const { record } = journal.record(recordInput(triggers))
+    expect(recordBytes(record)).toBeLessThanOrEqual(MAX_RECORD_BYTES)
+    expect(record.triggers?.filter((row) => row.runId !== undefined)).toHaveLength(3)
+    expect(
+      record.triggers?.filter((row) => row.runId !== undefined).map((row) => row.runId),
+    ).toEqual(runRows.map((row) => row.runId))
+    expect(
+      new Set(record.triggers?.filter((row) => row.reason === 'error').map((row) => row.id)),
+    ).toEqual(new Set(errorRows.map((row) => row.id)))
+    expect(record.omittedCount).toBe(42 - weightedTotal(record))
+    expect(record.omittedCount).toBeGreaterThan(0)
+    expect(record.omittedMatched).toBe(3 - weightedMatched(record))
+    expect(journal.record(recordInput(triggers)).record).toEqual(record)
+  })
+
+  it('compacts 76 mixed evaluations deterministically with exact omitted counts', () => {
+    const runRows = Array.from({ length: 12 }, (_, index) => ({
+      id: `definition:spec-review-${'r'.repeat(24)}-${String(index)}`,
+      matched: true,
+      reason: 'run-created',
+      runId: `run-spec-${'x'.repeat(20)}-${String(index)}`,
+    }))
+    const errorRows = Array.from({ length: 8 }, (_, index) => ({
+      id: `definition:task-review-${'e'.repeat(24)}-${String(index)}`,
+      matched: false,
+      reason: 'error',
+    }))
+    const ordinaryRows = Array.from({ length: 26 }, (_, index) => ({
+      id: `definition:ordinary-${'o'.repeat(24)}-${String(index)}`,
+      matched: false,
+      reason: 'event-mismatch',
+    }))
+    const matchedOrdinaryRows = Array.from({ length: 30 }, () => ({
+      id: `definition:retro-ordinary-${'m'.repeat(80)}`,
+      matched: true,
+      reason: 'would-fire',
+      detail: 'would '.repeat(50),
+    }))
+    const triggers: TriggerEvaluationRecord[] = [
+      ...runRows,
+      ...errorRows,
+      ...ordinaryRows,
+      ...matchedOrdinaryRows,
+    ]
+    expect(triggers).toHaveLength(76)
+    const journal = new Journal()
+    const first = journal.record(recordInput(triggers)).record
+    const second = journal.record(recordInput(triggers)).record
+    expect(second).toEqual(first)
+    expect(first.truncated).toBe(true)
+    expect(recordBytes(first)).toBeLessThanOrEqual(MAX_RECORD_BYTES)
+    expect(first.triggers?.filter((row) => row.runId !== undefined)).toHaveLength(12)
+    expect(first.triggers?.filter((row) => row.reason === 'error')).toHaveLength(8)
+    const retainedRunIds = first.triggers
+      ?.filter((row) => row.runId !== undefined)
+      .map((row) => row.runId)
+    expect(retainedRunIds).toEqual(runRows.map((row) => row.runId))
+    expect(first.omittedCount).toBe(76 - weightedTotal(first))
+    expect(first.omittedCount).toBeGreaterThan(0)
+    expect(first.omittedMatched).toBe(12 + 30 - weightedMatched(first))
+    expect(first.omittedMatched).toBeGreaterThan(0)
+    expect(weightedTotal(first) + (first.omittedCount ?? 0)).toBe(76)
+    expect(weightedMatched(first) + (first.omittedMatched ?? 0)).toBe(42)
+  })
+
+  it('keeps distinct run links exact and omits whole rows for 76 run-linked evaluations', () => {
+    const triggers: TriggerEvaluationRecord[] = Array.from({ length: 76 }, (_, index) => ({
+      id: `definition:run-${'r'.repeat(22)}-${String(index)}`,
+      matched: true,
+      reason: 'run-created',
+      runId: `run-${'x'.repeat(24)}-${String(index)}`,
+    }))
+    const journal = new Journal()
+    const { record } = journal.record(recordInput(triggers))
+    expect(recordBytes(record)).toBeLessThanOrEqual(MAX_RECORD_BYTES)
+    const retained = record.triggers ?? []
+    expect(retained.length).toBeGreaterThan(0)
+    const runIds = retained.map((row) => row.runId)
+    expect(new Set(runIds).size).toBe(retained.length)
+    for (const row of retained) {
+      const original = triggers.find((entry) => entry.runId === row.runId)
+      expect(original?.id).toBe(row.id)
+      expect(row.count).toBeUndefined()
+      expect(row.id.endsWith('…')).toBe(false)
+    }
+    expect(record.omittedCount).toBe(76 - retained.length)
+    expect(record.omittedMatched).toBe(76 - retained.length)
+    expect(journal.record(recordInput(triggers)).record).toEqual(record)
+  })
+
+  it('bounds oversized multibyte metadata, redacts secrets, and preserves callId/ok where they fit', () => {
+    const callId = `call-"\n\t\r${'🔐'.repeat(900)}`
+    const journal = new Journal()
+    const { record, truncated } = journal.record(
+      recordInput(
+        Array.from({ length: 42 }, (_, index) => ({
+          id: `definition:heavy-${'x'.repeat(100)}-${String(index)}`,
+          matched: index % 7 === 0,
+          reason: index % 7 === 0 ? 'would-fire' : 'event-mismatch',
+          path: `openspec/changes/${'变更'.repeat(100)}-${String(index)}`,
+        })),
+        {
+          session: `session-${'セッション🔐'.repeat(600)}`,
+          kind: `fs.change-${'k'.repeat(5000)}`,
+          subject: `subject-"\\-\n-${'主题'.repeat(400)}`,
+          summary: `Authorization: Bearer synthetic-close-secret ${'summary'.repeat(800)}`,
+          callId,
+          ok: false,
+          bytes: Number.MAX_SAFE_INTEGER,
+        },
+      ),
+    )
+    expect(truncated).toBe(true)
+    expect(record.truncated).toBe(true)
+    expect(recordBytes(record)).toBeLessThanOrEqual(MAX_RECORD_BYTES)
+    expect(record.v).toBe(1)
+    expect(record.at).toBe(1_762_500_000_000)
+    expect(record.session.startsWith('session-')).toBe(true)
+    expect(record.kind.startsWith('fs.change-')).toBe(true)
+    expect(record.callId?.startsWith('call-')).toBe(true)
+    expect(record.ok).toBe(false)
+    expect(record.bytes).toBe(Number.MAX_SAFE_INTEGER)
+    expect(JSON.stringify(record)).not.toContain('synthetic-close-secret')
+    expect(JSON.stringify(record)).not.toContain('\uFFFD')
+    expect(JSON.parse(JSON.stringify(record))).toEqual(record)
+  })
+
+  it('trims phases before omitting evaluations and keeps the line valid', () => {
+    const phases = Array.from({ length: 120 }, (_, index) => ({
+      phase: `phase-${String(index)}-${'p'.repeat(40)}`,
+      start: index,
+      end: index + 1,
+    }))
+    const triggers = Array.from({ length: 9 }, (_, index) => ({
+      id: `trigger-${String(index)}-${'t'.repeat(40)}`,
+      matched: index === 0,
+      reason: index === 0 ? 'run-created' : 'event-mismatch',
+      runId: index === 0 ? `run-${'r'.repeat(30)}` : undefined,
+    }))
+    const journal = new Journal()
+    const { record } = journal.record(
+      recordInput(triggers, {
+        summary: 's'.repeat(3000),
+        subject: 'subject-'.repeat(500),
+        phases,
+      }),
+    )
+    expect(recordBytes(record)).toBeLessThanOrEqual(MAX_RECORD_BYTES)
+    expect(record.truncated).toBe(true)
+    expect(record.phases?.length ?? 0).toBeLessThan(phases.length)
+    expect(record.triggers?.length).toBeLessThanOrEqual(9)
+    expect(
+      (record.triggers ?? []).reduce((sum, evaluation) => sum + (evaluation.count ?? 1), 0) +
+        (record.omittedCount ?? 0),
+    ).toBe(9)
   })
 })
 

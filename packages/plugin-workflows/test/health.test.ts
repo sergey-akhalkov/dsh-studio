@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  type ClosePreparationWarning,
   HEALTH_STALE_MS,
   type HealthFile,
   REQUIRED_LISTENERS,
@@ -191,6 +192,77 @@ describe('workflow health', () => {
       },
     })
     await expect(throwing.selfCheck()).resolves.toBeUndefined()
+  })
+
+  it('publishes a bounded redacted close warning and clears it on recovery', async () => {
+    const test = harness()
+    await test.health.start()
+    test.health.setListenerCount(REQUIRED_LISTENERS)
+    const warning: ClosePreparationWarning = {
+      session: 'session-1',
+      turn: 4,
+      phase: `review-preparation Authorization: Bearer synthetic-secret ${'p'.repeat(800)}`,
+      elapsedMs: 30_000,
+      processedChanges: 7,
+      totalChanges: 18,
+      queueWaitMs: 1_250,
+      reason: `deadline reached token=synthetic-secret ${'r'.repeat(800)}`,
+    }
+    test.health.setCloseWarning(warning)
+    await test.health.flush()
+    const saved = test.writes.at(-1)?.value.closeWarning
+    expect(saved).toMatchObject({
+      session: 'session-1',
+      turn: 4,
+      elapsedMs: 30_000,
+      processedChanges: 7,
+      totalChanges: 18,
+      queueWaitMs: 1_250,
+    })
+    expect(saved?.phase.length).toBeLessThanOrEqual(300)
+    expect(saved?.reason.length).toBeLessThanOrEqual(300)
+    expect(saved?.phase).not.toContain('synthetic-secret')
+    expect(saved?.reason).not.toContain('synthetic-secret')
+    expect(test.health.snapshot().closeWarning).toEqual(saved)
+    expect(test.health.snapshot().closeWarning).not.toBe(saved)
+    expect(test.health.snapshot().journalWritable).toBe(true)
+    expect(test.health.stateFor(false, true)).toBe('waiting')
+
+    test.health.setJournalWritable(false)
+    test.health.recordError(new Error(`storage failed ${'e'.repeat(800)}`))
+    await test.health.flush()
+    expect(test.health.snapshot().journalWritable).toBe(false)
+    expect(test.health.snapshot().lastError?.length).toBeLessThanOrEqual(300)
+    expect(test.health.snapshot().closeWarning?.reason).toBe(saved?.reason)
+    expect(test.health.stateFor(false, true)).toBe('journal-readonly')
+
+    test.health.setCloseWarning({ ...warning, reason: 'second timeout reason' })
+    await test.health.flush()
+    expect(test.health.snapshot().closeWarning?.reason).toBe('second timeout reason')
+    test.setProbe(true)
+    await test.health.selfCheck()
+    expect(test.health.snapshot().journalWritable).toBe(true)
+    expect(test.health.snapshot().closeWarning?.reason).toBe('second timeout reason')
+
+    test.health.clearCloseWarning()
+    await test.health.flush()
+    expect(test.health.snapshot()).not.toHaveProperty('closeWarning')
+    expect(test.writes.at(-1)?.value).not.toHaveProperty('closeWarning')
+    expect(test.health.stateFor(false, true)).toBe('waiting')
+  })
+
+  it('restores writability after a successful probe or explicit append outcome', async () => {
+    const test = harness()
+    await test.health.start()
+    test.setProbe(false)
+    await test.health.selfCheck()
+    expect(test.health.snapshot().journalWritable).toBe(false)
+    test.health.setJournalWritable(true)
+    await test.health.flush()
+    expect(test.health.snapshot().journalWritable).toBe(true)
+    test.setProbe(true)
+    await test.health.selfCheck()
+    expect(test.health.snapshot().journalWritable).toBe(true)
   })
 
   it('disposes the self-check timer', async () => {
