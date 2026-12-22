@@ -3,9 +3,9 @@ import { pathToFileURL } from 'node:url'
 import {
   isAutomatedSender,
   parseReleaseCommitMessage,
+  readCanonicalCompletedIssues,
   validateAutomatedReleaseCommit,
 } from './lib/release-commit.ts'
-import { parseFixes } from './lib/release-window.ts'
 
 /**
  * Verified recovery entry for a partially published release.
@@ -233,6 +233,16 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
         '--quiet',
         `refs/tags/${trailers.baselineTag}^{commit}`,
       ])
+      const completed = readCanonicalCompletedIssues({
+        command,
+        baselineTag: trailers.baselineTag,
+        head: trailers.head,
+      })
+      if (!completed.ok) {
+        return fail(
+          `the completed issues of Release-Base..Release-Head could not be read: ${completed.reason}`,
+        )
+      }
       const notes = command('git', ['show', `${sha}:docs/release-notes/v${version}.md`])
       const problems = validateAutomatedReleaseCommit({
         trailers,
@@ -244,6 +254,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
         ...(parent === undefined ? {} : { parentCommit: parent }),
         notesContent: notes.status === 0 ? notes.stdout : undefined,
         ...(repository === '' ? {} : { repository }),
+        completedIssues: completed.issues,
       })
       if (problems.length > 0) {
         return fail(`the resume commit is not a valid automated release: ${problems.join('; ')}`)
@@ -341,37 +352,17 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
       }
       const issues = new Set<number>()
       if (baselineTag !== '') {
-        const log = command('git', [
-          'log',
-          '--diff-filter=A',
-          '--name-only',
-          '--format=',
-          `${baselineTag}..${sha}`,
-          '--',
-          'openspec/changes/archive/',
-        ])
-        if (log.status !== 0) {
+        const completed = readCanonicalCompletedIssues({
+          command,
+          baselineTag,
+          head: sha,
+        })
+        if (!completed.ok) {
           return fail(
-            `the archived proposals of the release window could not be read: ${detailOf(log)}`,
+            `the archived proposals of the release window could not be read: ${completed.reason}`,
           )
         }
-        const directories = new Set<string>()
-        for (const line of log.stdout.split(/\r?\n/u)) {
-          const match = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u.exec(line.trim())
-          if (match?.[1] !== undefined) directories.add(match[1])
-        }
-        for (const directory of [...directories].sort()) {
-          const proposal = command('git', [
-            'show',
-            `${sha}:openspec/changes/archive/${directory}/proposal.md`,
-          ])
-          if (proposal.status !== 0) {
-            return fail(
-              `the archived proposal ${directory} could not be read: ${detailOf(proposal)}`,
-            )
-          }
-          for (const issue of parseFixes(proposal.stdout)) issues.add(issue)
-        }
+        for (const issue of completed.issues) issues.add(issue)
       }
       const outstanding: number[] = []
       for (const issue of [...issues].sort((left, right) => left - right)) {

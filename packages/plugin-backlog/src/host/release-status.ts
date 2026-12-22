@@ -152,10 +152,30 @@ function runLaterThan(
   return false
 }
 
-/** Parse the trailers of one release commit message; all three must be present. */
-function releaseTrailers(
-  body: string,
-): { version: string; baselineTag: string; head: string; occurrence?: string } | undefined {
+function parseIssueNumberList(raw: string): number[] | undefined {
+  const tokens = raw === '' ? [] : raw.split(',').map((token) => token.trim())
+  const issues: number[] = []
+  let previous = 0
+  for (const token of tokens) {
+    if (!/^[1-9]\d*$/u.test(token)) return undefined
+    const issue = Number(token)
+    if (!Number.isSafeInteger(issue) || issue <= previous) return undefined
+    previous = issue
+    issues.push(issue)
+  }
+  return issues.length === 0 ? undefined : issues
+}
+
+/** Parse the trailers of one release commit message; the three release identity trailers must be present. */
+function releaseTrailers(body: string):
+  | {
+      version: string
+      baselineTag: string
+      head: string
+      occurrence?: string
+      excludedIssues?: readonly number[]
+    }
+  | undefined {
   const field = (name: string): string | undefined => {
     for (const line of body.split(/\r?\n/u)) {
       const match = new RegExp(`^${name}:[ \\t]*(.+)$`, 'u').exec(line.trim())
@@ -167,6 +187,7 @@ function releaseTrailers(
   const baselineTag = field('Release-Base')
   const head = field('Release-Head')
   const occurrence = field('Backlog-Occurrence')
+  const excludedRaw = field('Release-Excluded-Issues')
   if (version === undefined || baselineTag === undefined || head === undefined) return undefined
   if (!VERSION.test(version) || !STABLE_TAG.test(baselineTag) || !SHA.test(head)) return undefined
   if (occurrence !== undefined) {
@@ -181,7 +202,19 @@ function releaseTrailers(
       return undefined
     }
   }
-  return { version, baselineTag, head, ...(occurrence === undefined ? {} : { occurrence }) }
+  let excludedIssues: readonly number[] | undefined
+  if (excludedRaw !== undefined) {
+    const parsed = parseIssueNumberList(excludedRaw)
+    if (parsed === undefined) return undefined
+    excludedIssues = parsed
+  }
+  return {
+    version,
+    baselineTag,
+    head,
+    ...(occurrence === undefined ? {} : { occurrence }),
+    ...(excludedIssues === undefined ? {} : { excludedIssues }),
+  }
 }
 
 interface LogRecord {
@@ -310,13 +343,15 @@ async function reconstructState(input: {
       options,
     )
     if (base.exitCode !== 0) continue
-    const expectedIssues = await canonicalIssuesOf({
+    const canonicalIssues = await canonicalIssuesOf({
       git: input.git,
       options,
       baselineTag: trailers.baselineTag,
-      sha: record.sha,
+      sha: trailers.head,
     })
-    if (expectedIssues === undefined) continue
+    if (canonicalIssues === undefined) continue
+    const excluded = new Set(trailers.excludedIssues ?? [])
+    const expectedIssues = canonicalIssues.filter((issue) => !excluded.has(issue))
     const at = new Date(input.now).toISOString()
     return {
       schemaVersion: 1,

@@ -4,6 +4,7 @@ import { valid as validSemver } from 'semver'
 import {
   isAutomatedSender,
   parseReleaseCommitMessage,
+  readCanonicalCompletedIssues,
   validateAutomatedReleaseCommit,
 } from './lib/release-commit.ts'
 
@@ -154,6 +155,16 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         baseline.status === 0
           ? command('git', ['merge-base', '--is-ancestor', baseline.stdout.trim(), parent ?? sha])
           : undefined
+      const completed = readCanonicalCompletedIssues({
+        command,
+        baselineTag: trailers.baselineTag,
+        head: trailers.head,
+      })
+      if (!completed.ok) {
+        return fail(
+          `the completed issues of Release-Base..Release-Head could not be read: ${completed.reason}`,
+        )
+      }
       const notes = command('git', ['show', `${sha}:docs/release-notes/v${trailers.version}.md`])
       const problems = validateAutomatedReleaseCommit({
         trailers,
@@ -166,6 +177,7 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         ...(parent === undefined ? {} : { parentCommit: parent }),
         notesContent: notes.status === 0 ? notes.stdout : undefined,
         ...(repository === '' ? {} : { repository }),
+        completedIssues: completed.issues,
       })
       if (problems.length > 0) {
         return fail(`the automated release commit is invalid: ${problems.join('; ')}`)

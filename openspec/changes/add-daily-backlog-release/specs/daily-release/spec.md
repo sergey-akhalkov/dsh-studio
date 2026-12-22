@@ -149,7 +149,7 @@ The Host SHALL select the next version using the strongest applicable classifica
 
 ### Requirement: Completed issue attribution
 
-Release planning, preparation, notes, and CI closeout SHALL share the archived-proposal issue collector. It SHALL deduplicate standalone `Fixes` directives in the release window, ignore `Refs` and incidental mentions, and exclude `wontfix` and `invalid` issues from eligible completion. Known completed implementations missing canonical attribution SHALL block preparation.
+Release planning, preparation, notes, and CI closeout SHALL share the archived-proposal issue collector. It SHALL deduplicate standalone `Fixes` directives in the release window, ignore `Refs` and incidental mentions, and exclude `wontfix` and `invalid` issues from eligible completion. Preparation SHALL pin excluded issue numbers in the automated release commit metadata as `Release-Excluded-Issues` so CI can reconstruct the exact eligible set from the shared `T..H` range. Known completed implementations missing canonical attribution SHALL block preparation.
 
 #### Scenario: Extracting completed issues
 
@@ -168,9 +168,15 @@ Release planning, preparation, notes, and CI closeout SHALL share the archived-p
 - **THEN** the changes remain eligible for release
 - **AND** the completed issue set may be empty
 
+#### Scenario: Preparation pins excluded issues
+
+- **WHEN** an archived proposal completes an issue carrying `wontfix` or `invalid` during planning
+- **THEN** the issue is excluded from the eligible completed links
+- **AND** its number is recorded in the `Release-Excluded-Issues` release commit metadata
+
 ### Requirement: Prepared release notes
 
-Each automated release SHALL include a tracked `docs/release-notes/v<V>.md` file with a human-readable English summary, links to the eligible completed issues, and a comparison link. The skill SHALL supply only summary text; the Host SHALL be the sole generator of document structure and links, validate the entire document against the canonical rendering for the planned evidence, and CI SHALL enforce the same structure and allowed links before publication.
+Each automated release SHALL include a tracked `docs/release-notes/v<V>.md` file with a human-readable English summary, links to the eligible completed issues, and a comparison link. The skill SHALL supply only summary text; the Host SHALL be the sole generator of document structure and links, validate the entire document against the canonical rendering for the planned evidence, and CI SHALL enforce the same structure and allowed links before publication and recovery. CI SHALL derive the canonical archived-proposal issues from the shared `Release-Base..Release-Head` range and subtract the pinned `Release-Excluded-Issues` recorded at preparation.
 
 #### Scenario: Preparing notes from mixed changes
 
@@ -204,6 +210,12 @@ Each automated release SHALL include a tracked `docs/release-notes/v<V>.md` file
 
 - **WHEN** the Host renders the planned evidence and English summary into the canonical notes document
 - **THEN** the Host and CI accept the exact document with only the Host-generated issue and comparison links
+
+#### Scenario: CI enforces the exact canonical issue links
+
+- **WHEN** an automated release commit's tracked notes omit an eligible completed issue link or replace it with another same-repository or foreign issue link
+- **THEN** CI refuses normal publication and recovery of that commit
+- **AND** CI accepts notes linking exactly the archived-proposal issues of `Release-Base..Release-Head` minus the pinned exclusions
 
 ### Requirement: Isolated release preparation
 

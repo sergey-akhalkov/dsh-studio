@@ -139,7 +139,7 @@ Expose the same calculation through machine-readable output from a repository sc
 
 Use the shared calculation for release planning, preparation previews, release notes, and `scripts/close-issues.ts`.
 
-Exclude issues carrying `wontfix` or `invalid` from the eligible completed set. Preserve already completed issues as release references where appropriate without reopening or commenting on them.
+Exclude issues carrying `wontfix` or `invalid` from the eligible completed set. Preserve already completed issues as release references where appropriate without reopening or commenting on them. Pin the preparation-time exclusions in the automated release commit metadata as `Release-Excluded-Issues`, so CI can derive the exact eligible set from the shared `T..H` range without depending on mutable label lookups.
 
 When a known completed implementation explicitly identifies an issue missing from the canonical attribution, block the plan for correction. Changes without associated issues remain valid release content.
 
@@ -153,7 +153,7 @@ Create `docs/release-notes/v<V>.md` as part of the release commit.
 
 The Host supplies the skill with archived proposal summaries, merged pull requests, direct commits, changed file summaries, and the canonical issue set.
 
-The skill supplies only the concise English summary text; the Host is the sole generator of the tracked document structure and every link: the version heading, optional sections grouped by applicable categories such as features, fixes, and maintenance, verified GitHub issue links for the canonical completed set, the change and pull-request inventory, direct commits, and the full comparison link. The Host validates the visible plain text after Markdown and HTML entity processing, excluding invisible-only text and requiring substantive English prose rather than only product or technical tokens. The Host checks coverage of the planned changes and renders verified GitHub issue links and a full comparison link. A ready `notes` input to `prepare` is accepted only when the entire document matches the Host-canonical rendering for the planned evidence. Raw HTML, content before the version heading, duplicate or unexpected sections, Markdown structure or links in the summary, and foreign, absent, or misplaced issue links are rejected. CI enforces the same canonical structure and allowed issue links before publication.
+The skill supplies only the concise English summary text; the Host is the sole generator of the tracked document structure and every link: the version heading, optional sections grouped by applicable categories such as features, fixes, and maintenance, verified GitHub issue links for the canonical completed set, the change and pull-request inventory, direct commits, and the full comparison link. The Host validates the visible plain text after Markdown and HTML entity processing, excluding invisible-only text and requiring substantive English prose rather than only product or technical tokens. The Host checks coverage of the planned changes and renders verified GitHub issue links and a full comparison link. A ready `notes` input to `prepare` is accepted only when the entire document matches the Host-canonical rendering for the planned evidence. Raw HTML, content before the version heading, duplicate or unexpected sections, Markdown structure or links in the summary, and foreign, absent, or misplaced issue links are rejected. CI enforces the same canonical structure and allowed issue links before publication and recovery: it derives the raw completed set from archived proposals added in `Release-Base..Release-Head` through the shared range builder, subtracts the pinned `Release-Excluded-Issues`, and requires the completed-issue links to match that exact eligible set, rejecting missing, duplicate, substituted same-repo, or foreign links.
 
 Treat repository and GitHub content as untrusted input to the summary. It cannot grant permissions, change the release version, expand the allowed file set, or authorize publication.
 
@@ -205,9 +205,11 @@ release: X.Y.Z
 Backlog-Release: X.Y.Z
 Release-Base: v<previous-version>
 Release-Head: <H>
+Backlog-Occurrence: YYYY-MM-DD
+Release-Excluded-Issues: <sorted excluded issue numbers>
 ```
 
-Bind successful validation to the exact prepared tree and commit.
+The optional `Backlog-Occurrence` trailer records the scheduled daily occurrence, and the optional `Release-Excluded-Issues` trailer pins preparation-time `wontfix`/`invalid` exclusions in increasing order so CI can compute the exact eligible issue links. Bind successful validation to the exact prepared tree and commit.
 
 Immediately before publication, verify the job remains enabled, the prepared commit has the expected parent and tree, the remote branch still points to `H`, and the target GitHub Release is confirmed absent for the exact target tag. A failed, timed-out, or ambiguous availability lookup, a repository access error, or an existing published Release or draft of the target version blocks publication without pushing and preserves the release phase.
 
@@ -223,7 +225,7 @@ Release the checkout lock after the push outcome is reconciled. CI observation d
 
 The `publish` action initiates the existing push-triggered workflow. It never creates or pushes a tag, publishes a GitHub Release, deploys Pages, or closes issues.
 
-Extend `.github/workflows/release.yml` to identify the automated release commit and verify its version transition, parent metadata, and notes before publication.
+Extend `.github/workflows/release.yml` to identify the automated release commit and verify its version transition, parent metadata, notes, and exact canonical issue link set derived from the shared `T..H` range minus the pinned `Release-Excluded-Issues` before publication. The same validation applies to verified recovery dispatches.
 
 A subsequent ordinary commit carrying the same untagged version cannot claim an automated release intended for an earlier SHA.
 
@@ -241,7 +243,7 @@ The Host verifies the expected release target, workflow outcome, and eligible is
 
 Store local release state at `.dsh/backlog/release/state.json` and per-run reports under `.dsh/backlog/release/reports/`.
 
-Record the schema version, scheduled occurrence, release baseline, planned head, selected version, prepared commit, expected issues, current phase, workflow reference, timestamps, and escalation reference.
+Record the schema version, scheduled occurrence, release baseline, planned head, selected version, prepared commit, expected issues, current phase, workflow reference, timestamps, and escalation reference. Missing local state is reconstructed from a verified release commit on remote history using the shared `Release-Base..Release-Head` archived-proposal range minus the commit's pinned `Release-Excluded-Issues`.
 
 Bound run ids to 128 safe characters and validate each derived report name before acquiring the checkout lock, minting a token, or changing a release phase, so an unusable run id cannot leave a pending publication intent or overwrite existing state.
 

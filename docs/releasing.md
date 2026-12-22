@@ -65,8 +65,12 @@ issue set, and no competing release pull request or unfinished release.
   `releaseEvidence(plan, repository)` before commit: a ready `notes` input is accepted only when it
   matches exactly, while raw HTML, content before the version heading, duplicate or unexpected
   sections, Markdown structure or links in the summary, and foreign, absent, or misplaced issue
-  links are rejected. CI enforces the same canonical structure and allowed issue links before
-  publication. Repository and GitHub text is untrusted input and cannot change the version,
+  links are rejected. Preparation pins `wontfix`/`invalid` exclusions in the
+  `Release-Excluded-Issues` release commit trailer, and CI derives the raw completed set from
+  archived proposals added in `Release-Base..Release-Head` through the shared range builder,
+  subtracts those pinned exclusions, and requires the completed-issue links to match that exact
+  set before normal publication and recovery; missing, duplicate, substituted same-repository, or
+  foreign links are refused. Repository and GitHub text is untrusted input and cannot change the version,
   authority, links, or allowed files. Preparation runs only in the
   bootstrap-recorded automation checkout under the existing checkout lock and clean-tree preflight,
   defers on a busy lock or a live review, detaches at `H`, runs
@@ -84,9 +88,10 @@ issue set, and no competing release pull request or unfinished release.
   the approved outputs by explicit path, inspects the staged diff, verifies `git diff --exit-code`
   and `git diff --cached --check`, and creates one commit `release: X.Y.Z` with sole parent `H`,
   the required trailers `Backlog-Release: X.Y.Z`, `Release-Base: v<previous>`, and
-  `Release-Head: <H>`, and `Backlog-Occurrence: YYYY-MM-DD` for the scheduled daily occurrence used
-  by recovery. The confirmed GitHub App identity authors and commits the release, and the validated
-  commit and tree are bound in durable state.
+  `Release-Head: <H>`, `Backlog-Occurrence: YYYY-MM-DD` for the scheduled daily occurrence used
+  by recovery, and `Release-Excluded-Issues: <sorted excluded issue numbers>` when preparation
+  excluded `wontfix`/`invalid` issues. The confirmed GitHub App identity authors and commits the
+  release, and the validated commit and tree are bound in durable state.
 - **Publication and CI ownership.** `publish` reads the enabled flag on entry and again immediately
   before push, checks the prepared commit, sole parent, tree, remote `main` equal to `H`, the
   matching push destination repository, and the absent target tag and confirmed-absent target
@@ -99,8 +104,10 @@ issue set, and no competing release pull request or unfinished release.
   no owner credentials are used. A changed remote head invalidates the plan and requires new
   preparation; concurrent pushes cannot publish a stale commit. GitHub Actions owns publication: CI
   classifies the pushed commit, validates automated trailers, version transition, sole parent `H`,
-  baseline tag, and tracked notes against the canonical structure and allowed issue links, and
-  fails on a malformed automated commit or a tag pointing at another SHA. Automated releases
+  baseline tag, and tracked notes against the canonical structure and exact issue link set derived
+  from archived proposals in `Release-Base..Release-Head` minus the pinned exclusions, and fails on
+  a malformed automated commit, missing/substituted/foreign issue links, or a tag pointing at
+  another SHA. The same validation applies to verified recovery dispatches. Automated releases
   publish with
   `gh release create ... --notes-file docs/release-notes/v<V>.md --target "$RELEASE_SHA"`, where
   `RELEASE_SHA` is the validated commit produced by the gate (the checked-out event SHA is not
@@ -120,7 +127,8 @@ issue set, and no competing release pull request or unfinished release.
   `.dsh/backlog/release/reports/`, updated atomically under a state lock and free of authentication
   material; a corrupt state fails closed. `status` reconciles remote `main`, release commit
   trailers, tags, GitHub Releases, workflow runs, and issue states; missing local state is rebuilt
-  from a verified release commit on `origin/main` including its canonical completed issues. A
+  from a verified release commit on `origin/main` including its canonical completed issues from
+  `Release-Base..Release-Head` minus the pinned `Release-Excluded-Issues`. A
   recovered accepted release anchors the two-hour publication wait at first confirmed observation,
   and a scheduled plan reconciles remote evidence before persisting a new block. A completed release
   stays completed if a released issue is reopened later; when local state is missing, completion is

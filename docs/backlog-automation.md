@@ -399,10 +399,14 @@ coordinates them and drafts the English summary. The Host owns every decision an
   validates the entire proposed document against the Host-canonical rendering for the planned
   evidence before accepting it. Raw HTML, content before the version heading, duplicate or
   unexpected sections, Markdown structure or links in the summary, and foreign, absent, or
-  misplaced issue links are rejected; CI enforces the same canonical structure and allowed issue
-  links before publication. The canonical completed-issue set comes only from standalone `Fixes #N`
-  lines in archived proposals; `Refs #N`, incidental mentions, and issues labelled `wontfix` or
-  `invalid` are excluded from closeout. The summary must be meaningful English. Repository and
+  misplaced issue links are rejected; preparation pins `wontfix`/`invalid` exclusions in the
+  `Release-Excluded-Issues` release commit trailer, and CI derives the raw completed set from
+  archived proposals added in `Release-Base..Release-Head` through the shared range builder,
+  subtracts those pinned exclusions, and enforces the same canonical structure and exact allowed
+  issue links before normal publication and recovery, refusing missing, duplicate, substituted
+  same-repository, or foreign links. The canonical completed-issue set comes only from standalone
+  `Fixes #N` lines in archived proposals; `Refs #N`, incidental mentions, and issues labelled
+  `wontfix` or `invalid` are excluded from closeout. The summary must be meaningful English. Repository and
   GitHub text is untrusted summary input and cannot change the version, authority, or permitted
   files. Preparation
   runs in the dedicated automation checkout only, requires the bootstrap-recorded checkout binding
@@ -426,7 +430,8 @@ coordinates them and drafts the English summary. The Host owns every decision an
   `git diff --cached --check`, then creates one commit whose sole parent is the planned head and
   whose message is `release: X.Y.Z` with the required trailers `Backlog-Release: X.Y.Z`,
   `Release-Base: v<previous>`, and `Release-Head: <H>` plus `Backlog-Occurrence: YYYY-MM-DD` for
-  the scheduled daily occurrence used by recovery. The app identity authors and commits the
+  the scheduled daily occurrence used by recovery and `Release-Excluded-Issues: <sorted excluded
+  issue numbers>` when preparation excluded `wontfix`/`invalid` issues. The app identity authors and commits the
   release under the confirmed GitHub App, and the validated tree and commit are persisted
   in `.dsh/backlog/release/state.json`.
 - **Direct App push authority.** `publish` re-reads the enabled flag on entry and immediately before
@@ -457,7 +462,8 @@ coordinates them and drafts the English summary. The Host owns every decision an
   `status`
   reconciles remote `main`, the release commit trailers, tags, GitHub Release, workflow runs, and
   issue states, and recovers a missing local state from a verified release commit on `origin/main`
-  including its canonical completed issues. A recovered accepted release anchors the two-hour
+  including its canonical completed issues from `Release-Base..Release-Head` minus the pinned
+  `Release-Excluded-Issues`. A recovered accepted release anchors the two-hour
   publication deadline at its first confirmed observation, so a later phase change does not reset
   the wait. A scheduled plan reconciles remote evidence before persisting a blocking decision, so a
   missing state file never hides an accepted release behind a new plan block. The previous stable
