@@ -70,6 +70,7 @@ interface Scenario {
   readonly run?: Readonly<Record<string, unknown>> | null | undefined
   readonly runs?: readonly Readonly<Record<string, unknown>>[]
   readonly recoveryRuns?: readonly Readonly<Record<string, unknown>>[]
+  readonly jobs?: Readonly<Record<string, readonly Readonly<Record<string, unknown>>[]>>
   readonly issues?: Readonly<Record<number, unknown>>
   readonly log?: string
   readonly diffLog?: string
@@ -161,6 +162,14 @@ function fixture(input: Scenario = {}) {
       if (input.run === null) return failed('api outage')
       if (event !== undefined && input.run.event !== event) return ok('[]')
       return ok(JSON.stringify([input.run]))
+    }
+    if (args[0] === 'run' && args[1] === 'view') {
+      const runId = args[2] ?? ''
+      const attemptAt = args.indexOf('--attempt')
+      const attempt = attemptAt === -1 ? '1' : (args[attemptAt + 1] ?? '1')
+      const jobs = input.jobs?.[`${runId}:${attempt}`]
+      if (jobs === undefined) return failed('run jobs not found')
+      return ok(JSON.stringify({ jobs }))
     }
     if (args[0] === 'issue' && args[1] === 'view') {
       const number = Number(args[2])
@@ -1238,6 +1247,9 @@ describe('release reconciliation', () => {
         event: 'push',
         displayTitle: 'release',
       },
+      jobs: {
+        '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+      },
       issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
     })
     const result = await statusRelease({
@@ -1507,6 +1519,192 @@ describe('release reconciliation', () => {
     expect(stub.counts().createCalls).toBe(1)
     expect(await readReleaseState(root)).toMatchObject({
       escalation: { issue: 99, pending: false },
+    })
+  })
+
+  it('keeps closeout recovery when a rerun skips the failed close-issues job after local state is lost', async () => {
+    const root = await tempRoot()
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      presentOnMain: true,
+      log: `${COMMIT}\u001f${message}\u001e\n`,
+      diffLog: `${proposal}\n`,
+      files: { [`${HEAD}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
+      release: {},
+      runs: [
+        {
+          databaseId: 5,
+          attempt: 2,
+          status: 'completed',
+          conclusion: 'success',
+          url: 'https://github.com/owner/repo/actions/runs/5',
+          name: 'release',
+          headSha: COMMIT,
+          event: 'push',
+          displayTitle: 'release',
+        },
+      ],
+      jobs: {
+        '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+        '5:2': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+      },
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.found).toBe(true)
+    expect(result.phase).toBe('closing_issues')
+    expect(result.decision?.decision).toBe('observe')
+    expect(result.incident).toBeUndefined()
+    expect(result.observation.recoveryStage).toBe('close-issues')
+    expect(result.observation.issues).toMatchObject({ total: 1, open: [7], closed: 0 })
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'closing_issues',
+      workflowRun: { id: 5, conclusion: 'success' },
+    })
+    expect(
+      stub.gh.calls
+        .filter((call) => call.args[0] === 'run' && call.args[1] === 'view')
+        .map((call) => call.args[call.args.indexOf('--attempt') + 1]),
+    ).toEqual(['2', '1'])
+  })
+
+  it('preserves a confirmed CI failure when a later observation returns no runs', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))
+    const runs: Array<Record<string, unknown>> = [
+      {
+        databaseId: 5,
+        status: 'completed',
+        conclusion: 'failure',
+        url: 'https://github.com/owner/repo/actions/runs/5',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+    ]
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      release: {},
+      runs,
+      issues: { 7: { number: 7, state: 'CLOSED', labels: [] } },
+    })
+    const first = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(first.phase).toBe('failed')
+    expect(first.decision?.decision).toBe('escalate')
+    expect(first.incident?.status).toBe('created')
+    expect(stub.counts().createCalls).toBe(1)
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      workflowRun: { id: 5, conclusion: 'failure' },
+      lastErrorStage: 'ci',
+    })
+    runs.length = 0
+    const second = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW + 60_000,
+    })
+    expect(second.phase).toBe('failed')
+    expect(second.decision?.decision).toBe('escalate')
+    expect(second.incident?.status).toBe('unchanged')
+    expect(second.observation.workflowRun).toMatchObject({ id: 5, conclusion: 'failure' })
+    expect(second.observation.recoveryStage).toBe('close-issues')
+    expect(stub.counts().createCalls).toBe(1)
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      workflowRun: { id: 5, conclusion: 'failure' },
+      lastErrorStage: 'ci',
+    })
+  })
+
+  it('persists and escalates a confirmed CI failure while the Release view is uncertain', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () =>
+      stateFixture({
+        phase: 'ci_pending',
+        timestamps: {
+          createdAt: new Date(NOW - 60_000).toISOString(),
+          updatedAt: new Date(NOW - 60_000).toISOString(),
+          phaseChangedAt: new Date(NOW - 60_000).toISOString(),
+          pushedAt: new Date(NOW - 60_000).toISOString(),
+        },
+      }),
+    )
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      releaseError: 'HTTP 503',
+      run: {
+        databaseId: 5,
+        status: 'completed',
+        conclusion: 'failure',
+        url: 'https://github.com/owner/repo/actions/runs/5',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+    })
+    const first = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(first.phase).toBe('failed')
+    expect(first.decision?.decision).toBe('escalate')
+    expect(first.incident?.status).toBe('created')
+    expect(first.observation.uncertain).toContain('release')
+    expect(first.observation.recoveryStage).toBeUndefined()
+    expect(first.observation.workflowRun).toMatchObject({ id: 5, conclusion: 'failure' })
+    expect(stub.counts().createCalls).toBe(1)
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      workflowRun: { id: 5, conclusion: 'failure' },
+      lastErrorStage: 'ci',
+    })
+    const second = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW + 60_000,
+    })
+    expect(second.phase).toBe('failed')
+    expect(second.decision?.decision).toBe('escalate')
+    expect(second.incident?.status).toBe('unchanged')
+    expect(second.observation.uncertain).toContain('release')
+    expect(second.observation.recoveryStage).toBeUndefined()
+    expect(stub.counts().createCalls).toBe(1)
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      workflowRun: { id: 5, conclusion: 'failure' },
+      lastErrorStage: 'ci',
     })
   })
 })
