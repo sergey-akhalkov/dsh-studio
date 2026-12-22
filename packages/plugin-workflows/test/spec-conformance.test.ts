@@ -16,6 +16,7 @@ import {
   conformanceRowsError,
   deriveExpectedConformance,
   deriveExpectedConformanceFromSpec,
+  integrationConformanceLedgerDetail,
   isSafeConformanceId,
   normalizeConformanceKey,
   readExpectedConformance,
@@ -129,6 +130,43 @@ describe('expected conformance ID derivation', () => {
       'workflows::modified one',
       'workflows::modified one::modified scenario',
     ])
+  })
+
+  it('normalizes a leading UTF-8 BOM before delta section recognition and fails closed on a missing row', () => {
+    const plain = deriveExpectedConformanceFromSpec('workflows', DELTA_SPEC)
+    const withBom = deriveExpectedConformanceFromSpec('workflows', `\uFEFF${DELTA_SPEC}`)
+    expect(plain.ok).toBe(true)
+    expect(withBom).toEqual(plain)
+    if (!plain.ok || !withBom.ok) return
+    expect(new Set(withBom.expected.ids)).toEqual(new Set(plain.expected.ids))
+    expect(withBom.expected.ids).toContain('workflows::added one')
+    expect(withBom.expected.ids).toContain('workflows::modified one')
+
+    const missingAddedRequirement = withBom.expected.ids.slice(1).map((id) => ({
+      id,
+      status: 'met' as const,
+      evidence: 'implementation and test evidence',
+    }))
+    const verdict = parseReviewVerdict(
+      fenced({
+        digest: DIGEST,
+        verdict: 'PASS',
+        findings: [],
+        conformance: missingAddedRequirement,
+      }),
+      DIGEST,
+      undefined,
+      withBom.expected.ids,
+    )
+    expect(verdict.ok).toBe(false)
+    if (!verdict.ok) expect(verdict.error).toContain('omits expected conformance ID')
+
+    const detail = integrationConformanceLedgerDetail(
+      baseLedgerRecord({ conformance: missingAddedRequirement }),
+      withBom.expected,
+    )
+    expect(detail).toContain('missing workflows::added one')
+    expect(detail).toContain('does not match the current expected IDs')
   })
 
   it('keeps identical scenario names under different requirements distinct', () => {
