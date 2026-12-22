@@ -1854,36 +1854,6 @@ describe('release window planning', () => {
       },
       /returned a malformed release entry/u,
     ],
-    ...[
-      'v1.2.4 ',
-      ' v1.2.4',
-      'v1.2.4\u0000',
-      'v1.2.4..next',
-      'v1.2.4.lock',
-      'v1.2.4.',
-      '.v1.2.4',
-      'v1.2.4//next',
-      'v1.2.4~1',
-      'v1.2.4^1',
-      'v1.2.4:x',
-      'v1.2.4?x',
-      'v1.2.4*x',
-      'v1.2.4[x',
-      'v1.2.4\\x',
-      'v1.2.4@{0}',
-      'v1.2.4/',
-    ].map(
-      (tag) =>
-        [
-          `invalid release tag name ${JSON.stringify(tag)}`,
-          {
-            releasesRaw: JSON.stringify([
-              [{ tag_name: tag, draft: false, prerelease: false, published_at: null }],
-            ]),
-          },
-          /returned a malformed release entry/u,
-        ] as const,
-    ),
     [
       'release entry missing draft',
       {
@@ -1928,6 +1898,54 @@ describe('release window planning', () => {
         token: 'token',
       }),
     ).rejects.toThrow(expected)
+  })
+
+  it('rejects invalid Git tag names in a Releases list', async () => {
+    for (const tag of [
+      'v1.2.4 ',
+      ' v1.2.4',
+      'v1.2.4\u0000',
+      'v1.2.4..next',
+      'v1.2.4.lock',
+      'v1.2.4.',
+      '.v1.2.4',
+      'v1.2.4//next',
+      'v1.2.4~1',
+      'v1.2.4^1',
+      'v1.2.4:x',
+      'v1.2.4?x',
+      'v1.2.4*x',
+      'v1.2.4[x',
+      'v1.2.4\\x',
+      'v1.2.4@{0}',
+      'v1.2.4/',
+    ]) {
+      const fixture = scenarioFixture({
+        commits: DIRECT_COMMIT,
+        archived: [
+          {
+            directory: 'openspec/changes/archive/2026-11-24-alpha',
+            proposal: '# Proposal\n\nFixes #7\n',
+            fixes: [7],
+          },
+        ],
+        releasesRaw: JSON.stringify([
+          [{ tag_name: tag, draft: false, prerelease: false, published_at: null }],
+        ]),
+      })
+      await expect(
+        planReleaseWindow({
+          appLogin: 'app/dsh-agent',
+          appAccountId: 4242,
+          root: ROOT,
+          git: fixture.git,
+          gh: fixture.gh,
+          runner: fixture.runner,
+          token: 'token',
+        }),
+        `invalid release tag name ${JSON.stringify(tag)}`,
+      ).rejects.toThrow(/returned a malformed release entry/u)
+    }
   })
 
   it('accepts valid Git tag names in a Releases list', async () => {

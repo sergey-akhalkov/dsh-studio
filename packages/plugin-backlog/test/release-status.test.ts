@@ -1547,12 +1547,12 @@ describe('release reconciliation', () => {
     })
     let delayed = false
     const gh: CommandRunner = {
-      async run(command, args, options) {
+      async run(command, args) {
         if (command === 'gh' && !delayed && args[0] === 'api') {
           delayed = true
           await new Promise((resolve) => setTimeout(resolve, 11_000))
         }
-        return stub.gh.run(command, args, options)
+        return stub.gh.run(command, args)
       },
     }
     const [first, second] = await Promise.all([
