@@ -287,14 +287,66 @@ function hasContent(text: string): boolean {
 
 export interface ChangeClassification {
   readonly addsCapability: boolean
+  /** An explicit substantive breaking declaration, when the text carries one. */
+  readonly breaking?: boolean
   /** The removed capability or requirement, when the change removes one. */
   readonly removal?: string
 }
 
+function negatedBreaking(text: string): boolean {
+  const normalized = text.replace(/^[\s:;,.—–-]+/u, '').trim()
+  if (normalized === '') return true
+  return (
+    /^(?:none|n\/a|nothing)\b/iu.test(normalized) ||
+    /^no\s+(?:breaking|changes?\b|incompatib)/iu.test(normalized) ||
+    /^not\s+(?:a\s+)?breaking\b/iu.test(normalized) ||
+    /^non[- ]?breaking\b/iu.test(normalized)
+  )
+}
+
+/** Whether text carries an explicit non-negated BREAKING declaration. */
+function hasBreakingDeclaration(text: string): boolean {
+  const lines = withoutComments(text).split(/\r?\n/u)
+  const continuation = (index: number, initial: string): string => {
+    let combined = initial
+    if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '') return combined
+    for (const next of lines.slice(index + 1)) {
+      const trimmed = next.trim()
+      if (trimmed === '' || /^(?:[-*]|\d+\.|#)/u.test(trimmed)) break
+      combined += ` ${trimmed}`
+      if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '') break
+    }
+    return combined
+  }
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? ''
+    for (const match of line.matchAll(/\*\*([^*]+?)\*\*/gu)) {
+      const label = (match[1] ?? '').trim()
+      if (!/\bbreaking\b/iu.test(label)) continue
+      const start = match.index ?? 0
+      const prefix = line.slice(0, start).trimEnd()
+      if (/\b(?:no|not(?:\s+a)?|non[- ]?)$/iu.test(prefix)) continue
+      const trailing = continuation(index, line.slice(start + match[0].length))
+      if (negatedBreaking(label) || negatedBreaking(trailing)) continue
+      return true
+    }
+    const plain =
+      /^\s*(?:[-*]\s+)?BREAKING(?:\s+CHANGE|[ -]CHANGE)?\s*(?:\([^)]*\))?\s*[:—–-]\s*(.*)$/iu.exec(
+        line,
+      )
+    if (plain !== null) {
+      const remainder = continuation(index, plain[1] ?? '')
+      if (!negatedBreaking(remainder)) return true
+    }
+  }
+  return false
+}
+
 /**
  * Classify one completed change from its proposal and delta specs. An empty
- * template section is not evidence; a removed capability or requirement is a
- * major decision the owner makes.
+ * template section or negated declaration is not evidence; a removed
+ * capability, removed requirement, or explicit BREAKING declaration is a major
+ * decision the owner makes.
  */
 export function classifyChangeText(text: string): ChangeClassification {
   const newCapabilities = withoutComments(headingSection(text, '### New Capabilities'))
@@ -302,6 +354,7 @@ export function classifyChangeText(text: string): ChangeClassification {
   const added = headingSection(text, '## ADDED Requirements')
   const removedRequirements = headingSection(text, '## REMOVED Requirements')
   const addsCapability = hasContent(newCapabilities) || hasContent(added)
+  const breaking = hasBreakingDeclaration(text)
   const removal = hasContent(removed)
     ? 'a removed capability'
     : hasContent(removedRequirements)
@@ -309,6 +362,7 @@ export function classifyChangeText(text: string): ChangeClassification {
       : undefined
   return {
     addsCapability,
+    ...(breaking ? { breaking: true } : {}),
     ...(removal === undefined ? {} : { removal }),
   }
 }
@@ -991,16 +1045,23 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     // Each delta is classified on its own, and removal wins unconditionally
     // over an addition in another delta: no joined text can hide a removal.
     let addsCapability = false
+    let breaking = false
     let removal: string | undefined
     for (const text of [proposal, ...deltaTexts.values()]) {
       const classified = classifyChangeText(text)
       if (classified.addsCapability) addsCapability = true
+      if (classified.breaking === true) breaking = true
       if (classified.removal !== undefined && removal === undefined) removal = classified.removal
     }
     classifications.set(name, {
       addsCapability,
+      ...(breaking ? { breaking: true } : {}),
       ...(removal === undefined ? {} : { removal }),
     })
+    if (breaking) {
+      archivedBreaking = true
+      archivedBlockers.push(`the archived change ${name} declares a breaking change`)
+    }
     if (removal !== undefined) {
       archivedBreaking = true
       archivedBlockers.push(`the archived change ${name} removes ${removal}`)

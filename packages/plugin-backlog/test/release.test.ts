@@ -786,6 +786,34 @@ describe('release window planning', () => {
     expect(plan.blockers.length).toBeGreaterThan(0)
   })
 
+  it('blocks an explicit breaking proposal declaration even when it also adds a requirement', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-alpha',
+          proposal:
+            '# Proposal\n\n## What Changes\n\n- **BREAKING**: replace the legacy API\n\n## ADDED Requirements\n\n- the new API\n',
+          specs: {},
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
+    expect(plan.version).toBeUndefined()
+    expect(plan.bump).toBeUndefined()
+    expect(plan.blockers.join(' ')).toContain('alpha declares a breaking change')
+  })
+
   it.each([
     [
       'removal in the first delta',
@@ -1491,6 +1519,34 @@ describe('release version classification', () => {
       addsCapability: false,
     })
     expect(classifyChangeText('## REMOVED Requirements\n\n<!-- none -->\n')).toEqual({
+      addsCapability: false,
+    })
+  })
+
+  it('recognizes substantive breaking declarations and ignores negated or empty ones', () => {
+    expect(classifyChangeText('- **BREAKING**: replace the legacy API\n')).toEqual({
+      addsCapability: false,
+      breaking: true,
+    })
+    expect(
+      classifyChangeText(
+        '## ADDED Requirements\n\n- the new API\n\n**BREAKING**: replace the legacy API\n',
+      ),
+    ).toEqual({ addsCapability: true, breaking: true })
+    expect(classifyChangeText('**BREAKING (behavior):** callers must update\n')).toEqual({
+      addsCapability: false,
+      breaking: true,
+    })
+    expect(classifyChangeText('**BREAKING**: no longer supports the legacy API\n')).toEqual({
+      addsCapability: false,
+      breaking: true,
+    })
+    expect(classifyChangeText('**BREAKING**: none; this is a new repository.\n')).toEqual({
+      addsCapability: false,
+    })
+    expect(classifyChangeText('No BREAKING changes.\n')).toEqual({ addsCapability: false })
+    expect(classifyChangeText('This change is non-breaking.\n')).toEqual({ addsCapability: false })
+    expect(classifyChangeText('- **No breaking change**: existing behavior remains.\n')).toEqual({
       addsCapability: false,
     })
   })
