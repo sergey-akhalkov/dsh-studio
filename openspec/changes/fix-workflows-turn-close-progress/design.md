@@ -1,0 +1,190 @@
+# Design
+
+## Context
+
+Issue #75 reports a root turn repeatedly receiving `workflows state is being prepared; retry close` across 15 involved changes. Cancelling review runs and releasing locks did not restore progress until the plugin reloaded. Repeated attempts created duplicate `retro` runs. Trigger-heavy observations could also exceed the session journal's 4,096-byte record limit.
+
+The baseline is `origin/main` at `9a602748f`, version 7.10.4. In `packages/plugin-workflows/src/host/index.ts`, the observation listener queues `agent.turn-stop` through `record()`. The engine listener captures the session's `recordQueues` tail, starts background evaluation and waits up to five seconds for readiness. Its wait includes a synchronous admission-lock probe. The 30-second watchdog releases preparation ownership without retaining a terminal close decision. A subsequent stop can therefore begin another expensive attempt.
+
+DSH awaits `agent/turn-stopping` listeners sequentially. A steer starts another model step. DSH provides no separate operation to suspend close until background readiness. The handler needs an immediate decision, and unresolved preparation needs a finite outcome that survives the retry it causes.
+
+The released `fix-workflows-prepared-guards` change remains unarchived. Its delta already modifies `Zero-latency event handlers` and `Handler latency budgets` and adds close preparation, admission and tool-result continuity requirements. This change preserves those budgets, cancellation guarantees and ordering constraints. It replaces the five-second handler wait and watchdog-only timeout behavior with immediate decision delivery and a terminal preparation warning. Its delta uses distinct requirement names for these additions. When synchronizing the stacked changes, retain the earlier lane-guard exceptions and reconcile the earlier reference to a five-second wait with this design. Leave the earlier change's artifacts untouched.
+
+## Goals / Non-Goals
+
+### Goals
+
+- Return a current decision or immediate pending diagnostic within the documented handler budget of p95 ≤ 5 ms and maximum ≤ 15 ms.
+- Bound background close preparation to 30 seconds, preserve meaningful event order and keep ordinary tool results moving across sessions.
+- Prevent synthetic retries from duplicating active triggers, review work or checkpoint obligations.
+- Allow a turn to finish with a visible preparation timeout warning while preserving outstanding obligations and protected-operation authority.
+- Bound every session journal record to 4,096 UTF-8 bytes and expose diagnostic aggregation and loss accurately.
+- Keep expensive review preparation outside workspace admission for explicit and automatic starts.
+
+### Non-Goals
+
+- Change review eligibility, verdicts, checkpoint evidence, verification rules, review autostart defaults or protected-operation authorization.
+- Rework Change Lead, patch or lane guards, replace the background runtime, or change DSH APIs.
+- Increase timeouts, alter lock reclamation policy, introduce dependencies or configuration, or migrate persisted runs.
+- Backport the change to 7.10.0.
+
+## Decisions
+
+### D1. Give each close preparation one owner and one deadline
+
+Manage one record in `src/host/index.ts` per normalized workspace, session, turn and session generation. Keep the revision and decision checks in `handlers/close-state.ts` and reuse `handlers/prepared-decisions.ts` for bounded in-memory lookup.
+
+The record tracks `idle`, `preparing`, `ready`, `failed`, `cancelled` and `superseded` states, external revision, processed-event boundary, attempt ID, phase, start time, deadline, queue wait, processed and total changes, abort signal, result and termination reason. A timeout is a `failed` preparation with an explicit timeout reason and a retained terminal close result.
+
+Start the 30-second deadline when close preparation is requested, including queue and admission waits. Repeated requests for unchanged inputs join the current attempt or consume its result. A synthetic retry never extends its deadline. Genuine invalidation supersedes obsolete work. Re-preparation within the same logical close retains the original deadline.
+
+Check the attempt ID, revision, generation and cancellation state before publishing, committing or releasing ownership. Replace unqualified cache cleanup by key with ownership-checked cleanup. A late `finally` or watchdog cannot remove a successor. Release waiters and timers on every terminal path while retaining the current decision or termination reason for consumption.
+
+Propagate cancellation through admission waits, worker and Git operations, `recordNow()` and `evaluateTurnCloseRules()`. Recheck after asynchronous boundaries and immediately before side effects. Stop, disposal and session replacement revoke preparation and outstanding gate messages immediately. A stopped turn cannot receive a timeout warning.
+
+On expiry, retain the originating turn's observed applicability facts independently of the abandoned attempt and its cleanup. Turn-end persistence of unfulfilled obligations belongs to the terminal outcome described in D4. Consuming the close decision or replacing the preparation must not discard a queued historical write.
+
+A timer that only clears a pending entry permits an indefinite succession of fresh attempts and loses the reason preparation ended.
+
+### D2. Separate observation, preparation, application and delivery
+
+Register each stop attempt once through the existing observation path. Give significant tool, file and session observations an ordered processing boundary. Capture the required boundary for the logical close and advance it as prior observations are applied. A gap requires reconciliation.
+
+Move expensive condition, settlement and review preparation outside the session's serialized recording work. Wait in the background only for the captured boundary. Do not await the entire `recordQueues` tail or put a second heavy evaluation behind each stop observation.
+
+Apply current results in a short, cancellation-aware operation. Preserve the ordering in which an actual stop can create a run that its gate must then evaluate. Publish a ready decision for the handler. Synthetic observations retain their diagnostic record without repeating active evaluation.
+
+Use the live Host recording and background preparation paths. The current `submitRuntimeEvent()` is a placeholder, so the change cannot rely on it to establish processing order or durability.
+
+This separation retains causal ordering for significant events while allowing ordinary `tools/result` records to reach the journal during slow review preparation.
+
+### D3. Prepare facts early and consume decisions immediately
+
+Schedule reusable facts after significant `agent/pre-step`, `tools/result`, workspace changes and run transitions using the existing background preparation and caches. Bind facts to the applicable store, definition, change, session and turn revisions. Predictive preparation grants no authority and creates no close-triggered run.
+
+Keep both `agent/turn-stopping` listeners limited to bounded in-memory registration, invalidation, lookup and submission. Remove `waitForTurnClosePreparation()`, its five-second wait, the intermediate `existsSync` lock probe and readiness waiting from the handler path.
+
+At an actual close, validate the current projection and processed boundary. Deliver a ready allow, waiting close or refusal immediately. Otherwise request the single background preparation and return the bounded pending diagnostic immediately while shared delivery capacity remains. Preserve the existing subagent exemption and Stop precedence.
+
+Shortening the synchronous wait would still violate the handler budget. Moving expensive work into an unawaited function with a heavy synchronous prefix would have the same effect.
+
+### D4. Limit fail-open to unresolved turn-close preparation
+
+At the 30-second deadline, terminate unresolved preparation and retain its outcome independently of the abandoned operation. Capture the phase, elapsed duration, processed and total changes, queue wait and termination reason. Publish a bounded warning to the session journal and health surface.
+
+For a live root turn, deliver the warning once as a terminal diagnostic steer. The next unchanged synthetic close consumes the terminal outcome without another pending refusal or another preparation. The warning explains that the turn may finish, outstanding reviews remain due and unresolved turn-bound work will remain visible. A timer must never start a new turn after Stop or after the turn has ended.
+
+Use `reviewDeliveryFor()` in `gates.ts` for the shared per-turn refusal budget, including pending preparation refusals. Before the applicable refusal reason is known, use the turn's existing shared cap. If none has been fixed, use the current in-memory `task-review` setting for shared delivery, falling back to 3 when unavailable. A first submission with a known reason uses that reason's configured `maxBlocks`.
+
+Collect proposed deliveries during preparation and charge the budget only when a still-current message is actually submitted. A read, an unrelated definition or a stale proposal neither fixes nor tightens the cap. When a current shared-budget obligation requiring refusal becomes known, tighten the effective cap to the smaller of the existing cap and its configured `maxBlocks` before checking delivery capacity. Count every pending and other shared refusal already submitted in the turn. A later larger limit cannot expand a fixed cap. Recheck remaining capacity at delivery and submit nothing further against that budget when usage reaches or exceeds the effective cap.
+
+For example, one cold pending submission using the default of 3 exhausts a subsequently discovered `maxBlocks` of 1. Neither replacement preparation nor another refusal site restores capacity. A new turn starts a fresh budget. The terminal warning is diagnostic, delivered at most once per turn, and creates no further refusal cycle.
+
+A timeout resolves only the preparation hold. A current independent checkpoint, verification or run-step decision still applies its own evidence rules and budget, including its existing violation accounting. Keep unresolved obligations due while the originating turn remains open. Record no review `PASS`, `VIOLATION`, cancellation or settlement because preparation expired. Preserve existing silent waiting closes when all due reviews have live coverage.
+
+Distinguish cross-turn obligations from evidence belonging to a single turn. Mandatory reviews remain open and due across turns until their existing rules establish a current settlement. Re-evaluate them after recovery using current coverage, digests and approval evidence.
+
+`recordNow()` acquires workspace admission before evaluating active definitions and calling their run starters. Admission can remain unavailable throughout the first close preparation, so the absence of a run record cannot establish that a turn has no applicable obligations.
+
+At expiry, capture the originating turn's applicability facts in memory from already-observed `agent/pre-step`, `tools/result` and workspace evidence, including observations awaiting admission. Apply the same existing root-session, definition, `checkpoint-required` and `code-write` applicability rules to identify `retro` and `verify` obligations even when no run exists. Use the existing checkpoint metrics and settings, observed code writes, checkpoint freshness and verification evidence. This capture requires no admission, store access, new trigger evaluation or run starter.
+
+Retain each applicable obligation's originating workspace, session, turn, deterministic obligation identity, applicability context and evidence independently of any run record. Use the existing effective `obligationDedupeKey()` for the definition, session and turn within the workspace, preserving any applicable scope. The identity remains stable across preparation attempts, synthetic retries and delayed persistence. `work_checkpoint` writes only the open turn's record, and verification requires the originating turn's applicable write and check evidence. While that turn is open, genuine activity can still satisfy or invalidate its evidence under the existing rules.
+
+When the timed-out turn actually ends, finalize each still-applicable, unfulfilled turn-bound obligation exactly once as a visible historical failure with the explicit reason `unfulfilled (close preparation timeout)`. Preserve its originating session, turn, identity, applicability context, evidence and prior violation history. Transition an existing run and step to their authenticated failure states. If no run was created, persist the historical record directly in those same terminal states using the existing authenticated format and bounded reason fields, without passing through an active run or invoking its starter. This produces no `PASS`, `VIOLATION`, cancellation, `completed` or `not-applicable` outcome. A synthetic retry alone does not end the turn or trigger this transition.
+
+If admission or the store is unavailable at turn end, queue the terminal outcome idempotently by deterministic obligation identity. Retain the finalized evidence independently of the expired preparation and subsequent turn metrics. Retry the historical write in the background when the store becomes writable without blocking turn close, requiring another event or evaluating the trigger again. Keep the queued outcome until the authenticated write succeeds or the matching persisted terminal outcome is confirmed.
+
+Check queued and persisted terminal outcomes by the same identity before processing delayed observations, retrying a write or starting or resuming a run. Recheck under admission before committing the historical record so competing recovery paths converge on one outcome. Releasing admission, finishing abandoned work or processing the next queue event must never create, resume, reactivate or duplicate the expired preparation's `retro` or `verify` runs or invoke their run starters. A matching persisted outcome makes a repeated write a no-op. Keep this protection separate from ordinary trigger-key release for legitimate retries.
+
+During recovery, resolve applicability from the obligation's recorded originating turn context and evidence before ordinary stale-run processing. Prevent `recordNow()` and `advanceRun()` from applying `completeNotApplicable()` to a preserved obligation using a later turn's metrics. Exclude these outcomes from the ordinary prior-turn `retro` cancellation path. Preserve normal completion and pruning for genuinely non-applicable runs and ordinary supersession for unrelated stale runs.
+
+A later turn with no tools or writes neither reopens nor duplicates the historical obligations, supplies evidence for them, silently approves them or inherits their close hold. Fresh genuine work creates its own obligations under the existing checkpoint and verification rules. Retained outcomes remain inspectable through run history after the current timeout warning clears.
+
+Archive, managed merge, goal completion and other protected operations continue requiring exact current authority. Meaningful new activity or a subsequent turn can prepare fresh state without reloading the plugin.
+
+An unconditional close on a cold projection would bypass obligations. Repeated pending steers without a retained outcome would reproduce the incident.
+
+### D5. Distinguish synthetic retries from genuine activity
+
+Associate each pending or timeout steer with its `workflows-gate` message source, message ID and stored preparation identity. Recognize its continuation in `agent/pre-step` only for the matching workspace, session, turn and generation. Consume that association once. Replace the text-only and absent-text shortcuts and remove unused retry epoch bookkeeping.
+
+A synthetic step preserves the external revision and the logical close's active-trigger identities. Record `dedupe` for repeated active `turn.stopping` evaluations without invoking their run starters. Preserve the `retro` obligation identity through cancellation within that logical close. Genuine work can invalidate checkpoint freshness and cause a new evaluation.
+
+Keep `forgetSettledTriggerKey()` in `triggers.ts` effective for cancelled and failed runs, including explicit review retries. The synthetic close guard is scoped separately from general trigger-key retention. Keep failed `task-review` runs eligible for completion coverage in `evaluateTurnCloseRules()`.
+
+Retaining every cancelled trigger key globally would prevent legitimate explicit retries. Comparing steer text alone would suppress genuine user activity.
+
+### D6. Evaluate applicable conditions and bound diagnostic records
+
+Produce `definitionEventsOf()` once per observation, retaining distinct derived events such as `review.record`. In `recordNow()`, evaluate all definitions on the first pass of each definition event. Use `triggerEventMatches()` to select conditional definitions for subsequent involved changes. Record each event-kind or filter mismatch once per definition and event.
+
+Build condition context in `condition.ts` only for applicable conditional definitions. Determine worktree and integration needs from that subset before starting expensive reads. Reuse `reviewFeedFacts`, digest, readiness and settlement results within the current preparation, keyed by change, scope and relevant revision. Preserve context validation, error reporting, involvement attribution and unconditional evaluation.
+
+The incident-shaped ordinary `fs.change` case should fall from 42 evaluations to approximately 14. The exact count follows the installed definitions and applicable filters.
+
+In `journal.ts`, retain the existing redaction, summary and subject shrinking, optional evidence removal and phase trimming. Leave fitting records unchanged. For oversized records, aggregate equivalent evaluations by definition or trigger ID, matched state, reason and run identity, retaining a positive `count`. Preserve distinct run links and the latest evaluation ordering.
+
+If the compact representation still exceeds the limit, reserve space for event identity, `truncated: true` and an exact `omittedCount`. Prefer evaluations carrying `runId`, then errors, then other evaluations in deterministic order. Retain a bounded summary of omitted outcomes, including matched and total counts, and preserve `callId` and `ok` wherever they fit. Bound oversized metadata as a final fallback. Verify the serialized UTF-8 size of every candidate, including the final fallback. `capRecord()` must always return a valid bounded record for valid input.
+
+Only diagnostic detail is compacted. Required workflow observations, trigger application, durable acceptance semantics and evidence remain complete.
+
+Update `src/host/api.ts`, the client shapes in `src/client/panel.tsx` and `src/client/overview.tsx`. Interpret absent counts as one, weight matched and total counters by multiplicity, and expose omitted counts separately. Preserve attribution when available and label incomplete per-definition totals when omission prevents exact attribution. Never manufacture a trigger ID or run link from a summary.
+
+Keep timeout warnings session-scoped and visible in health details and the view. Report journal writability from append and probe outcomes. A successful append restores writability after a failure. Truncation and preparation timeout do not imply a storage failure.
+
+Raising the record cap would leave the failure unbounded. Dropping every evaluation would remove the most useful diagnostic links.
+
+### D7. Prepare review starts outside workspace admission
+
+Apply the same two-phase admission contract to explicit starts, trigger-driven starts, close dispatch and their resume paths through `startOrResumeReview()`.
+
+1. Outside admission, prepare complete authenticated history and revision proof, eligibility, integration readiness, selection and covered IDs, input digest, conflict identity, settlement and candidate coverage. Carry these facts through repeated start and resume decisions. In `liveReviewCoverage()`, return empty coverage immediately when no eligible live candidates exist, preserving applicable scheduler and cross-shape overlap checks.
+2. Under admission, check cancellation, ownership, history proof, current selection, reviewed inputs, conflict identity and live coverage. Reuse complete live coverage, refuse partial overlap with the covering run ID, or reserve and persist the eligible run. Preserve per-run lifecycle fencing and publish the starting reservation before release.
+
+Release admission before snapshot creation, `advanceRun()` preparation or reviewer activation. Recheck cancellation, ownership and current authorization immediately before passing work to the configured reviewer provider.
+
+If the prepared inputs move or freshness cannot be established cheaply, release and prepare again within the remaining deadline. Remove repeated expensive `integrationReadinessOf()` calls and the full `listAuthenticatedRunsReporting()` fallback under admission. An unprovable history cannot authorize a start.
+
+Measure queue wait and actual lock hold separately for every acquisition, including reacquisitions and failure paths. End each hold measurement at its own release. Preserve `admission-lock.ts` timeout and `staleMs` settings, token-specific cleanup and live-holder ownership.
+
+The operation responsible for the reported multi-minute hold remains unconfirmed. Separate measurements and injected delays must identify whether contention or work inside admission accounts for the time.
+
+## Risk posture
+
+Deployment is a local single-user desktop Host with concurrent sessions and workspace operations. This change introduces no external services or credentials. Existing reviewer providers remain the external trust boundary. Activation requires current authorization, ownership and cancellation checks under the existing provider contract, including after admission is released.
+
+Diagnostics remain bounded and redacted under `.dsh/workflows/`. The Host API exposes only bounded diagnostic metadata within the requesting session's existing access scope. Credentials, file contents and the Host key must never appear in these diagnostics or responses.
+
+In-memory preparation and unclaimed pending messages are ephemeral and may be discarded on invalidation or shutdown. Durable run records, evidence and approvals remain authoritative under their existing authenticated transitions and format. Losing or corrupting durable state, concealing an unfulfilled obligation, exposing protected data or granting authority from stale state is unacceptable.
+
+Any reproduced in-envelope freeze, hang, unauthorized side effect, durable data loss or protected-data exposure is P0. P1 is limited to visible, diagnosable defects that grant no authority, hide no loss and violate no safety requirement.
+
+## Risks / Trade-offs
+
+- Immediate pending delivery can cause an additional model step on cold state. Early preparation, shared delivery accounting and a retained terminal outcome bound this cost.
+- Cancellation can race with a late worker result. Attempt ownership checks and commit-time freshness checks prevent stale publication and replacement cleanup.
+- Shorter lock holds introduce more opportunities for inputs to move. Re-prepare outside the lock and refuse unproven starts when the deadline expires.
+- Diagnostic compaction can lose individual reasons in extreme records. Preserve actionable links first, report exact omitted multiplicity and expose incomplete attribution.
+- A turn can finish while work remains due. Visible warnings, retained unfulfilled turn-bound outcomes and unchanged protected-operation checks prevent that outcome from being interpreted as approval.
+
+## Migration Plan
+
+Target the next patch release on 7.10.4. No persisted run, configuration or journal migration is required. Journal count, omission and warning fields are additive. Existing version-one records remain readable. Rollback uses the prior package version without deleting workspace or session state.
+
+Update `docs/workflows.md` with immediate close delivery, timeout behavior, admission measurements and the diagnostic record contract. Preserve the existing handler budgets.
+
+### Verification and reproduction
+
+Use an isolated Host with live Workflows disabled. Reproduce the incident on the baseline and repeat the same scenario after implementation.
+
+- Seed at least 2,149 signed runs, a large journal and separate 15-change and 18-change involvement cases. Run concurrent sessions with held admission and run locks and delayed Git, digest and review settlement operations.
+- Exercise `agent/pre-step` → `tools/pre-execute` → `tools/execute` → `tools/result` → next `agent/pre-step` → `agent/turn-stopping` → pending close retries. Measure actual sequential listener return time and handler own work. Verify ordinary handlers meet p95 ≤ 2 ms and maximum ≤ 10 ms and close meets p95 ≤ 5 ms and maximum ≤ 15 ms.
+- Verify ordinary tool results retain their call IDs during slow preparation, significant prior events remain ordered, and unchanged retries start one heavy evaluation and no duplicate `retro` or other active run.
+- Cancel review runs, release locks and retry close without reload. Exercise expiry, Stop, disposal, stale completion and session replacement. Check warning delivery, budget accounting, continued protected-operation refusal and recovery on meaningful activity.
+- Time out a substantial code-writing turn with outstanding `retro`, `verify` and review work. End the turn, then close a turn with no tools or writes. Verify the two original turn-bound outcomes remain visibly unfulfilled, the review remains due, and later genuine work creates fresh obligations without changing the historical outcomes.
+- Hold admission through the first close deadline and actual turn end after four tool calls including a code write, with no checkpoint or verification. Confirm neither run exists at expiry, one warning is delivered and close finishes while admission remains held. Release admission without submitting another event and verify one authenticated historical failure per applicable obligation with its original identity, context, evidence and timeout reason. Process the next queue event and retry persistence. Verify no duplicate, reactivation, run-starter invocation, `PASS`, `VIOLATION`, cancellation, `completed` or `not-applicable` outcome for the expired work. Confirm later genuine work creates fresh obligations.
+- Submit one cold pending refusal at the default cap of 3, then discover a current shared-budget obligation with `maxBlocks` of 1. Verify no second refusal, no expansion by a later larger limit, independent obligation budgets and a fresh budget on the next turn.
+- Exercise explicit and automatic review starts with delayed readiness, changing selection, history and conflict heads, competing coverage and cancelled starts. Verify an unrelated eligible operation can acquire admission during preparation. Record each acquisition's wait and hold separately.
+- Exercise 42 and 76 trigger evaluations, distinct run IDs, errors, repeated rows, multibyte metadata and real append failures. Verify serialized record size, deterministic omission counts, correct API and overview counters, retained links and writability recovery.
+
+Extend the existing Host lifecycle, handler budget, admission, trigger, condition, journal, health, API and client overview suites. These are acceptance criteria for implementation. No implementation or benchmark results are part of this planning change.
