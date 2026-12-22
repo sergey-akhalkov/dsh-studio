@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -317,6 +317,113 @@ describe('handler zero-latency cutover', () => {
       expect(result).toMatchObject({ kind: 'deny' })
       expect(nextCalls).toBe(0)
     } finally {
+      host.dispose()
+    }
+  })
+
+  it('delivers one timeout warning and persists unfulfilled retro and verify after admission release', async () => {
+    const realSetTimeout = globalThis.setTimeout
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const stop = new AbortController()
+    try {
+      await host.emit('agent/created', { agent: host.agent, source: 'fresh' })
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'do work' }] }],
+          signal: stop.signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      for (let index = 0; index < 4; index += 1) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${String(index)}`,
+            name: index === 0 ? 'write' : 'read',
+            arguments:
+              index === 0 ? { file_path: 'src/app.ts', content: 'x' } : { file_path: 'notes.md' },
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      await new Promise((resolve) => realSetTimeout(resolve, 100))
+      const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      try {
+        const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
+        turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
+        await vi.advanceTimersByTimeAsync(30_500)
+        await new Promise((resolve) => realSetTimeout(resolve, 100))
+        expect(
+          steerTexts(host.steers).some((text) => text.includes('close preparation timeout')),
+        ).toBe(true)
+        const lines = (
+          await readFile(join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl'), 'utf8')
+        )
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as { kind?: string; summary?: string })
+        const warning = lines.find((line) => line.kind === 'agent/turn-close-timeout')
+        expect(warning?.summary).toContain('turn 1')
+        expect(lines.filter((line) => line.kind === 'agent/turn-close-timeout')).toHaveLength(1)
+        // The next turn ends the timed-out turn while admission is still held.
+        await host.emit(
+          'agent/pre-step',
+          {
+            agent: host.agent,
+            turn: 2,
+            step: 1,
+            messages: [{ role: 'user', content: [{ type: 'text', text: 'next' }] }],
+            signal: new AbortController().signal,
+          },
+          async () => ({ kind: 'continue' }),
+        )
+        await vi.advanceTimersByTimeAsync(100)
+      } finally {
+        await release().catch(() => undefined)
+        vi.useRealTimers()
+      }
+      await new Promise((resolve) => realSetTimeout(resolve, 800))
+      const runsDirectory = join(workspace, '.dsh', 'workflows', 'runs')
+      const files = await readdir(runsDirectory).catch(() => [] as string[])
+      const runs = await Promise.all(
+        files
+          .filter((file) => file.endsWith('.json'))
+          .map(
+            async (file) =>
+              JSON.parse(await readFile(join(runsDirectory, file), 'utf8')) as {
+                definition: { id: string }
+                status: string
+                reason?: string
+                session: string
+                dedupeKey?: string
+                steps: Array<{ state: string; reason?: string }>
+              },
+          ),
+      )
+      const failed = runs.filter(
+        (run) =>
+          run.status === 'failed' && run.reason === 'unfulfilled (close preparation timeout)',
+      )
+      expect(failed.map((run) => run.definition.id).sort()).toEqual(['retro', 'verify'])
+      for (const run of failed) {
+        expect(run.session).toBe('session-1')
+        expect(run.dedupeKey).toContain(`\u0000turn\u0000session-1\u00001`)
+        expect(
+          run.steps.every((step) => step.state === 'failed' && step.reason === run.reason),
+        ).toBe(true)
+      }
+    } finally {
+      vi.useRealTimers()
       host.dispose()
     }
   })

@@ -248,6 +248,9 @@ function reviewObligationReached(run: WorkflowRun, definition: Definition): bool
  */
 function reviewRefusal(input: TurnCloseInput, stepId: string, text: string): TurnCloseOutcome {
   const delivery = input.delivery
+  // A current shared-budget refusal fixes or lowers the turn's effective cap
+  // before its own delivery capacity is checked.
+  delivery?.tighten(input.maxBlocks)
   if (delivery !== undefined && delivery.remaining() <= 0) {
     return { kind: 'refuse', hold: false, run: input.run, stepId, text }
   }

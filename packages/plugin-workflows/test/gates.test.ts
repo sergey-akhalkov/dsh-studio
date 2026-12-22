@@ -574,6 +574,35 @@ describe('uncapped review turn close', () => {
     expect(reviewDeliveryFor(states, 'session-1', 2, 1).remaining()).toBe(1)
   })
 
+  it('tightens a pending refusal budget for a current smaller limit and never expands it again', () => {
+    const states = new Map<string, ReviewDeliveryState>()
+    const pending = reviewDeliveryFor(states, 'session-1', 1, 3)
+    pending.spend()
+    const definition = reviewDefinition()
+    const run = setRunStatus(reviewRunFor(definition), 'failed', 2_000)
+    const agent = new FakeAgent()
+    for (const limit of [1, 5]) {
+      const outcome = evaluateTurnClose({
+        run,
+        definition,
+        agent,
+        evidenceContext,
+        turn: 1,
+        maxBlocks: limit,
+        installedLegacy: new Set(),
+        completion: {
+          ok: false,
+          text: 'the completion coverage is incomplete: task 1.1 has no portable PASS',
+        },
+        delivery: reviewDeliveryFor(states, 'session-1', 1, 3),
+      })
+      expect(outcome).toMatchObject({ kind: 'refuse', hold: false })
+    }
+    expect(agent.messages).toEqual([])
+    // The next turn starts fresh and is not bound by the old turn's tightened cap.
+    expect(reviewDeliveryFor(states, 'session-1', 2, 1).remaining()).toBe(1)
+  })
+
   it('bounds an unresolved completion refusal on a terminal review run', () => {
     const definition = reviewDefinition()
     const agent = new FakeAgent()

@@ -384,11 +384,21 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
         return result
       }
       let outcome: unknown
+      let sawPending = false
+      let quietAfterPending = 0
       for (let attempt = 0; attempt < 6000; attempt += 1) {
         const steerStart = steers.length
         outcome = await dispatch()
         const addedPending = steers.slice(steerStart).some(isPendingSteer)
-        if (!addedPending && !transientText(outcome)) return outcome
+        const transient = transientText(outcome)
+        if (!addedPending && !transient) {
+          if (!sawPending || steers.length > steerStart) return outcome
+          quietAfterPending += 1
+          if (quietAfterPending > 2200) return outcome
+        } else if (addedPending) {
+          sawPending = true
+          quietAfterPending = 0
+        }
         for (let index = steers.length - 1; index >= steerStart; index -= 1) {
           const message = steers[index]
           if (!isPendingSteer(message)) continue
