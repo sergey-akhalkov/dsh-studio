@@ -169,7 +169,7 @@ Release planning, preparation, notes, and CI closeout SHALL share the archived-p
 
 ### Requirement: Prepared release notes
 
-Each automated release SHALL include a tracked `docs/release-notes/v<V>.md` file containing a human-readable English summary of the release window, links to the eligible completed issues, and a comparison link. The Host SHALL be the sole generator of the notes structure and links; the skill SHALL supply only the summary text. The Host SHALL validate the entire document against the canonical rendering for the planned evidence before accepting the prepared notes, rejecting raw HTML, content before the version heading, duplicate or unexpected sections, Markdown structure or links in the summary, and foreign, absent, or misplaced issue links. CI SHALL validate the same canonical structure and allowed issue links before publication.
+Each automated release SHALL include a tracked `docs/release-notes/v<V>.md` file with a human-readable English summary, links to the eligible completed issues, and a comparison link. The skill SHALL supply only summary text; the Host SHALL be the sole generator of document structure and links, validate the entire document against the canonical rendering for the planned evidence, and CI SHALL enforce the same structure and allowed links before publication.
 
 #### Scenario: Preparing notes from mixed changes
 
@@ -190,6 +190,12 @@ Each automated release SHALL include a tracked `docs/release-notes/v<V>.md` file
 #### Scenario: Notes hide or add issue links
 
 - **WHEN** proposed notes prefix raw HTML before the version heading or add a duplicate section carrying a foreign issue link
+- **THEN** the Host rejects the notes before preparation
+- **AND** CI refuses publication of a commit carrying such notes
+
+#### Scenario: Notes deviate from the canonical layout
+
+- **WHEN** proposed notes add Markdown structure or links in the summary, an unexpected section, or a foreign, absent, or misplaced issue link
 - **THEN** the Host rejects the notes before preparation
 - **AND** CI refuses publication of a commit carrying such notes
 
