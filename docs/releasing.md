@@ -138,9 +138,13 @@ issue set, and no competing release pull request or unfinished release.
   `close-issues`) issue states and never moves a tag. A tag on another SHA blocks and escalates. If
   the Release exists and closeout is incomplete, status records `closing_issues` and only the
   idempotent closeout stage resumes — no new bump, release, or duplicate comment. If closeout was
-  interrupted after its marked comment, the rerun closes the issue without posting again. A later
-  successful `workflow_dispatch` recovery whose run name confirms the original release SHA and
-  stage supersedes the original failed run; an unconfirmed failure still escalates immediately.
+  interrupted after its marked comment, the rerun closes the issue without posting again. Status
+  separates the original push run from recovery runs by event, SHA, run title/stage, and order: only
+  a later successful `workflow_dispatch` recovery whose run name confirms the original release SHA
+  and verified stage (`release recovery <sha> <stage>`) supersedes the original failed push run. An
+  ordinary validation-only `workflow_dispatch` without `resume_sha`, an earlier recovery run, or
+  any unconfirmed failure does not clear the failure and still escalates immediately; a later failed
+  original push run never rolls back an already completed release.
 - **Monitoring, escalation, and rollback.** The monitor observes releases read-only and calls
   `backlog_release status` for unfinished ones; it never builds, pushes, merges, or initiates a
   release. Explicit failures, compatibility blocks, inconsistent remote state, or a publication
