@@ -428,7 +428,7 @@ function normalizePullRequest(entry: unknown): unknown {
   }
 }
 
-async function competingReleasePullRequest(input: {
+export async function competingReleasePullRequest(input: {
   readonly gh: CommandRunner
   readonly root: string
   readonly tokenOptions: {

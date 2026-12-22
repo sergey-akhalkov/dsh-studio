@@ -214,6 +214,7 @@ function ghStub(input: GhScenario) {
             ),
           )
         }
+        if (endpoint.includes('/pulls?')) return ok('[]')
         return fail(`unexpected gh api ${endpoint}`)
       }
       if (args[0] === 'release' && args[1] === 'view') {

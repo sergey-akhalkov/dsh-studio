@@ -3,7 +3,7 @@ import type { CommandRunner } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
 import { appTokenEnv } from './github.js'
 import { appPushUrl, pushEnvironment } from './implementation.js'
-import { paginatedGhApi } from './release.js'
+import { competingReleasePullRequest, paginatedGhApi } from './release.js'
 import { releaseJobEnabled } from './release-gate.js'
 import {
   type ReleasePhase,
@@ -753,6 +753,48 @@ export async function publishPreparedRelease(
         phase: state.phase,
         commit,
         reason: `the GitHub Release v${version} already exists${release.draft === true ? ' as a draft' : ''}; reconcile it with status instead of publishing again`,
+        state,
+      }
+    }
+    if (input.gh === undefined) {
+      return {
+        ok: false,
+        pending: state.phase === 'push_pending',
+        phase: state.phase,
+        commit,
+        reason:
+          'the open release pull requests could not be confirmed (the GitHub CLI seam is unavailable); nothing was pushed',
+        state,
+      }
+    }
+    let competing: number | undefined
+    try {
+      competing = await competingReleasePullRequest({
+        gh: input.gh,
+        root: input.root,
+        tokenOptions: {
+          cwd: input.root,
+          env: appTokenEnv(input.token),
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        },
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        pending: state.phase === 'push_pending',
+        phase: state.phase,
+        commit,
+        reason: `the open release pull requests could not be confirmed (${error instanceof Error ? error.message : String(error)}); nothing was pushed`,
+        state,
+      }
+    }
+    if (competing !== undefined) {
+      return {
+        ok: false,
+        deferred: true,
+        phase: state.phase,
+        commit,
+        reason: `the open competing release pull request #${String(competing)} defers publication until the competing release is resolved; nothing was pushed`,
         state,
       }
     }

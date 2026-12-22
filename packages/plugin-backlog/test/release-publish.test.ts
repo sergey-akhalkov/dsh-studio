@@ -184,7 +184,8 @@ function pushCalls(calls: readonly Call[]): readonly Call[] {
 function missingReleaseGh(): CommandRunner {
   return {
     run(_command, args) {
-      if (args[0] === 'api' && (args.at(-1) ?? '').includes('/releases')) {
+      const endpoint = args.at(-1) ?? ''
+      if (args[0] === 'api' && endpoint.includes('/releases')) {
         return Promise.resolve(
           ok(
             JSON.stringify([
@@ -197,6 +198,9 @@ function missingReleaseGh(): CommandRunner {
             ]),
           ),
         )
+      }
+      if (args[0] === 'api' && endpoint.includes('/pulls?')) {
+        return Promise.resolve(ok(JSON.stringify([[]])))
       }
       return Promise.resolve(failed(`unexpected gh ${args.join(' ')}`))
     },
@@ -551,7 +555,8 @@ describe('guarded release publication', () => {
     const gh: CommandRunner = {
       run(_command, args) {
         ghCalls.push([...args])
-        if (args[0] === 'api' && (args.at(-1) ?? '').includes('/releases')) {
+        const endpoint = args.at(-1) ?? ''
+        if (args[0] === 'api' && endpoint.includes('/releases')) {
           return Promise.resolve(
             ok(
               JSON.stringify([
@@ -571,6 +576,9 @@ describe('guarded release publication', () => {
             ),
           )
         }
+        if (args[0] === 'api' && endpoint.includes('/pulls?')) {
+          return Promise.resolve(ok(JSON.stringify([[]])))
+        }
         return Promise.resolve(failed(`unexpected gh ${args.join(' ')}`))
       },
     }
@@ -586,8 +594,193 @@ describe('guarded release publication', () => {
     expect(result).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending', commit: COMMIT })
     expect(ghCalls).toEqual([
       ['api', '--paginate', '--slurp', 'repos/owner/repo/releases?per_page=100'],
+      ['api', '--paginate', '--slurp', 'repos/{owner}/{repo}/pulls?state=open&per_page=100'],
     ])
     expect(pushCalls(calls)).toHaveLength(1)
+  })
+
+  it('defers publication without pushing when a competing release pull request is open', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const { git, calls } = gitStub({ push: ok() })
+    const ghCalls: Array<{
+      readonly args: readonly string[]
+      readonly cwd?: string
+      readonly env?: NodeJS.ProcessEnv
+    }> = []
+    const gh: CommandRunner = {
+      run(_command, args, options) {
+        ghCalls.push({
+          args: [...args],
+          ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+          ...(options?.env === undefined ? {} : { env: options.env }),
+        })
+        const endpoint = args.at(-1) ?? ''
+        if (args[0] === 'api' && endpoint.includes('/releases')) {
+          return Promise.resolve(
+            ok(
+              JSON.stringify([
+                [
+                  {
+                    tag_name: 'v1.2.3',
+                    draft: false,
+                    prerelease: false,
+                    published_at: '2026-12-01T00:00:00Z',
+                  },
+                ],
+              ]),
+            ),
+          )
+        }
+        if (args[0] === 'api' && endpoint.includes('/pulls?')) {
+          return Promise.resolve(
+            ok(
+              JSON.stringify([
+                [
+                  {
+                    number: 51,
+                    title: 'implementation',
+                    head: { ref: 'automation/impl/other' },
+                    base: { ref: 'main' },
+                  },
+                  {
+                    number: 52,
+                    title: 'release 1.2.4',
+                    head: { ref: 'automation/release/1.2.4' },
+                    base: { ref: 'main' },
+                  },
+                ],
+              ]),
+            ),
+          )
+        }
+        return Promise.resolve(failed(`unexpected gh ${args.join(' ')}`))
+      },
+    }
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      gh,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result).toMatchObject({ ok: false, deferred: true, phase: 'prepared', commit: COMMIT })
+    expect(result.reason).toContain('#52')
+    expect(result.reason).toContain('defers publication')
+    expect(pushCalls(calls)).toEqual([])
+    const state = await readReleaseState(root)
+    expect(state?.phase).toBe('prepared')
+    expect(state?.timestamps.pushedAt).toBeUndefined()
+    expect(await readCheckoutLock(root)).toBeUndefined()
+    const pullsCall = ghCalls.find((call) => (call.args.at(-1) ?? '').includes('/pulls?'))
+    expect(pullsCall?.args).toEqual([
+      'api',
+      '--paginate',
+      '--slurp',
+      'repos/{owner}/{repo}/pulls?state=open&per_page=100',
+    ])
+    expect(pullsCall?.cwd).toBe(root)
+    expect(pullsCall?.env?.GH_TOKEN).toBe('app-token')
+    expect(pullsCall?.env?.GITHUB_TOKEN).toBe('app-token')
+  })
+
+  it('defers a push_pending retry when a competing release pull request is open', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    await updateReleaseState(root, (current) =>
+      current === undefined ? undefined : { ...current, phase: 'push_pending' },
+    )
+    const { git, calls } = gitStub({ push: ok() })
+    const gh: CommandRunner = {
+      run(_command, args) {
+        const endpoint = args.at(-1) ?? ''
+        if (args[0] === 'api' && endpoint.includes('/releases')) {
+          return Promise.resolve(ok(JSON.stringify([[]])))
+        }
+        if (args[0] === 'api' && endpoint.includes('/pulls?')) {
+          return Promise.resolve(
+            ok(
+              JSON.stringify([
+                [
+                  {
+                    number: 52,
+                    title: 'release 1.2.4',
+                    head: { ref: 'automation/release/1.2.4' },
+                    base: { ref: 'main' },
+                  },
+                ],
+              ]),
+            ),
+          )
+        }
+        return Promise.resolve(failed(`unexpected gh ${args.join(' ')}`))
+      },
+    }
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      gh,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result).toMatchObject({
+      ok: false,
+      deferred: true,
+      phase: 'push_pending',
+      commit: COMMIT,
+    })
+    expect(result.reason).toContain('#52')
+    expect(pushCalls(calls)).toEqual([])
+    expect((await readReleaseState(root))?.phase).toBe('push_pending')
+  })
+
+  it('fails closed without pushing when open release pull requests cannot be confirmed', async () => {
+    const cases: readonly CommandResult[] = [
+      failed('HTTP 503 service unavailable'),
+      { exitCode: 1, stdout: '', stderr: 'host not found', timedOut: true },
+      ok('not json'),
+      ok(JSON.stringify({ message: 'unexpected object' })),
+      ok(JSON.stringify([[{ number: 52 }]])),
+    ]
+    for (const response of cases) {
+      const root = await tempRoot()
+      await preparedRoot(root)
+      const { git, calls } = gitStub({ push: ok() })
+      const gh: CommandRunner = {
+        run(_command, args) {
+          const endpoint = args.at(-1) ?? ''
+          if (args[0] === 'api' && endpoint.includes('/releases')) {
+            return Promise.resolve(ok(JSON.stringify([[]])))
+          }
+          if (args[0] === 'api' && endpoint.includes('/pulls?')) {
+            return Promise.resolve(response)
+          }
+          return Promise.resolve(failed(`unexpected gh ${args.join(' ')}`))
+        },
+      }
+      const result = await publishPreparedRelease({
+        root,
+        git,
+        gh,
+        token: 'app-token',
+        config: configAt(root, true),
+        runId: 'run-1',
+        now: NOW,
+      })
+      expect(result.ok).toBe(false)
+      expect(result.deferred).toBeUndefined()
+      expect(result.phase).toBe('prepared')
+      expect(result.reason).toContain('open release pull requests could not be confirmed')
+      expect(pushCalls(calls)).toEqual([])
+      const state = await readReleaseState(root)
+      expect(state?.phase).toBe('prepared')
+      expect(state?.timestamps.pushedAt).toBeUndefined()
+      expect(await readCheckoutLock(root)).toBeUndefined()
+    }
   })
 
   it('blocks an existing draft of the target GitHub Release without pushing', async () => {
