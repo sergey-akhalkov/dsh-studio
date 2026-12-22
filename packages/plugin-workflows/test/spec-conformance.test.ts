@@ -986,6 +986,63 @@ describe('integration conformance verdict validation', () => {
     )
     expect(classChanged.ok).toBe(false)
   })
+
+  it('normalizes an unknown or missing class while a linked conformance gap stays open', () => {
+    const gapRow = { id: 'workflows::alpha::one', status: 'gap', evidence: 'the scenario fails' }
+    const rows = [allMet()[0], gapRow]
+    const gapFinding = (findingClass: string | undefined, extra: Record<string, unknown>) => ({
+      severity: 'P1',
+      ...(findingClass === undefined ? {} : { class: findingClass }),
+      title: 'Scenario gap',
+      evidence: 'the scenario fails',
+      fix: 'repair it',
+      conformanceId: 'workflows::alpha::one',
+      ...extra,
+    })
+    for (const findingClass of ['unrecognized', undefined]) {
+      const full = parseReviewVerdict(
+        fenced({
+          digest: DIGEST,
+          verdict: 'FINDINGS',
+          findings: [gapFinding(findingClass, {})],
+          conformance: rows,
+        }),
+        DIGEST,
+        undefined,
+        EXPECTED,
+      )
+      expect(full.ok).toBe(true)
+      if (full.ok) expect(full.findings[0]?.class).toBe('other')
+      const focused = parseReviewVerdict(
+        fenced({
+          digest: DIGEST,
+          verdict: 'FINDINGS',
+          previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+          findings: [gapFinding(findingClass, { previousId: 'f1' })],
+          conformance: rows,
+        }),
+        DIGEST,
+        [
+          {
+            id: 'f1',
+            severity: 'P1',
+            class: 'spec-conformance',
+            conformanceId: 'workflows::alpha::one',
+          },
+        ],
+        EXPECTED,
+      )
+      expect(focused.ok).toBe(true)
+      if (focused.ok) {
+        expect(focused.verdict).toBe('FINDINGS')
+        expect(focused.findings[0]).toMatchObject({
+          class: 'other',
+          previousId: 'f1',
+          conformanceId: 'workflows::alpha::one',
+        })
+      }
+    }
+  })
 })
 
 function testFinding(overrides: Record<string, unknown> = {}): Record<string, unknown> {
