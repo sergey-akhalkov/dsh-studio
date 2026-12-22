@@ -69,6 +69,105 @@ interface FakeIssue {
   url: string
 }
 
+interface RecoveryCloseoutInput {
+  readonly stage: 'publish' | 'release'
+  readonly issue: FakeIssue
+  readonly recoveryConclusion?: string
+  readonly recoveryRun?: boolean
+  readonly pushAttempt?: number
+  readonly pushConclusion?: string
+  readonly jobErrors?: Readonly<Record<string, CommandResult>>
+}
+
+function recoveryCloseoutCommand(input: RecoveryCloseoutInput): {
+  command: Command
+  calls: string[][]
+} {
+  const calls: string[][] = []
+  const command: Command = (name, args) => {
+    calls.push([name, ...args])
+    if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+    if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
+      return ok(
+        JSON.stringify({
+          tagName: args[2],
+          isDraft: false,
+          url: `https://github.com/o/r/releases/tag/${String(args[2])}`,
+        }),
+      )
+    }
+    if (name === 'gh' && args[0] === 'run' && args[1] === 'list') {
+      const event = args[args.indexOf('--event') + 1]
+      if (event === 'push') {
+        return ok(
+          JSON.stringify([
+            {
+              databaseId: 5,
+              attempt: input.pushAttempt ?? 1,
+              status: 'completed',
+              conclusion: input.pushConclusion ?? 'failure',
+              headSha: SHA,
+              event: 'push',
+              displayTitle: 'release',
+              name: 'release',
+            },
+          ]),
+        )
+      }
+      return ok(
+        JSON.stringify(
+          input.recoveryRun === false
+            ? []
+            : [
+                {
+                  databaseId: 8,
+                  status: 'completed',
+                  conclusion: 'success',
+                  displayTitle: `release recovery ${SHA} ${input.stage}`,
+                  event: 'workflow_dispatch',
+                  headSha: SHA,
+                  name: 'release',
+                },
+              ],
+        ),
+      )
+    }
+    if (name === 'gh' && args[0] === 'run' && args[1] === 'view') {
+      const attemptAt = args.indexOf('--attempt')
+      const attempt = attemptAt === -1 ? '1' : (args[attemptAt + 1] ?? '1')
+      const key = `${args[2] ?? ''}:${attempt}`
+      const jobError = input.jobErrors?.[key]
+      if (jobError !== undefined) return jobError
+      const jobs =
+        key === '5:1'
+          ? [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }]
+          : key === '5:2'
+            ? [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }]
+            : [
+                {
+                  name: 'close-issues',
+                  status: 'completed',
+                  conclusion: input.recoveryConclusion ?? 'success',
+                },
+              ]
+      return ok(JSON.stringify({ jobs }))
+    }
+    if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+      return ok(JSON.stringify(input.issue))
+    }
+    if (name === 'gh' && args[0] === 'issue' && args[1] === 'comment') {
+      input.issue.comments.push({ body: String(args[4]) })
+      return ok('')
+    }
+    if (name === 'gh' && args[0] === 'issue' && args[1] === 'close') {
+      input.issue.state = 'CLOSED'
+      return ok('')
+    }
+    return ok('')
+  }
+  return { command, calls }
+}
+
 describe('close-issues planner', () => {
   it('parses only a standalone Fixes line, never a Refs line, a bullet, an indent or prose', () => {
     const text = [
@@ -408,6 +507,13 @@ describe('close-issues apply', () => {
             }),
           )
         }
+        if (name === 'gh' && args[0] === 'run' && args[1] === 'view') {
+          return ok(
+            JSON.stringify({
+              jobs: [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+            }),
+          )
+        }
         if (args[1] === 'view') return ok(JSON.stringify(issue))
         if (args[1] === 'comment') {
           issue.comments.push({ body: String(args[4]) })
@@ -678,4 +784,135 @@ describe('close-issues apply', () => {
       expect(calls.some((call) => call[1] === 'release' && call[2] === 'view')).toBe(true)
     },
   )
+
+  it.each(['publish', 'release'] as const)(
+    'skips a reopened issue when a successful %s recovery dispatch ran the close-issues job',
+    (stage) => {
+      const plan = planFromChanges([
+        {
+          name: 'demo',
+          date: '2026-11-24',
+          changePath: 'openspec/changes/archive/2026-11-24-demo',
+          fixes: [7],
+        },
+      ])
+      const issue: FakeIssue = {
+        state: 'OPEN',
+        labels: [],
+        comments: [{ body: '<!-- dsh-studio:closed-by=v2.0.0 -->' }],
+        url: 'https://github.com/o/r/issues/7',
+      }
+      const { command, calls } = recoveryCloseoutCommand({ stage, issue })
+      const lines: string[] = []
+      applyPlan(plan, 'v2.0.0', command, (line) => lines.push(line))
+      expect(issue.state).toBe('OPEN')
+      expect(calls.some((call) => call[1] === 'issue')).toBe(false)
+      expect(lines).toEqual(['v2.0.0: skipped, closeout already completed'])
+    },
+  )
+
+  it.each([
+    ['publish', 'skipped'],
+    ['publish', 'failure'],
+    ['release', 'skipped'],
+    ['release', 'failure'],
+  ] as const)(
+    'applies closeout when a %s recovery dispatch has a %s close-issues job',
+    (stage, recoveryConclusion) => {
+      const plan = planFromChanges([
+        {
+          name: 'demo',
+          date: '2026-11-24',
+          changePath: 'openspec/changes/archive/2026-11-24-demo',
+          fixes: [7],
+        },
+      ])
+      const issue: FakeIssue = {
+        state: 'OPEN',
+        labels: [],
+        comments: [{ body: '<!-- dsh-studio:closed-by=v2.0.0 -->' }],
+        url: 'https://github.com/o/r/issues/7',
+      }
+      const { command, calls } = recoveryCloseoutCommand({
+        stage,
+        issue,
+        recoveryConclusion,
+      })
+      const lines: string[] = []
+      applyPlan(plan, 'v2.0.0', command, (line) => lines.push(line))
+      expect(issue.state).toBe('CLOSED')
+      expect(calls.filter((call) => call[2] === 'comment')).toHaveLength(0)
+      expect(calls.filter((call) => call[2] === 'close')).toHaveLength(1)
+      expect(lines.some((line) => line.includes('skipped, closeout already completed'))).toBe(false)
+    },
+  )
+
+  it.each([
+    ['publish', 'timeout', { status: null, stdout: '', stderr: 'gh run view timed out' }],
+    ['release', 'error', { status: 1, stdout: '', stderr: 'HTTP 503' }],
+  ] as const)(
+    'fails closed without issue mutations when a %s closeout hits a gh run view %s',
+    (stage, _label, failure) => {
+      const plan = planFromChanges([
+        {
+          name: 'demo',
+          date: '2026-11-24',
+          changePath: 'openspec/changes/archive/2026-11-24-demo',
+          fixes: [7],
+        },
+      ])
+      const issue: FakeIssue = {
+        state: 'OPEN',
+        labels: [],
+        comments: [],
+        url: 'https://github.com/o/r/issues/7',
+      }
+      const { command, calls } = recoveryCloseoutCommand({
+        stage,
+        issue,
+        recoveryRun: false,
+        jobErrors: { '5:1': failure },
+      })
+      expect(() => applyPlan(plan, 'v2.0.0', command, () => undefined)).toThrow(
+        /closeout completion .* could not be confirmed/u,
+      )
+      expect(issue.state).toBe('OPEN')
+      expect(calls.some((call) => call[1] === 'issue')).toBe(false)
+    },
+  )
+
+  it('fails closed when the latest attempt skipped closeout and the earlier job history is unreadable', () => {
+    const plan = planFromChanges([
+      {
+        name: 'demo',
+        date: '2026-11-24',
+        changePath: 'openspec/changes/archive/2026-11-24-demo',
+        fixes: [7],
+      },
+    ])
+    const issue: FakeIssue = {
+      state: 'OPEN',
+      labels: [],
+      comments: [],
+      url: 'https://github.com/o/r/issues/7',
+    }
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'publish',
+      issue,
+      recoveryRun: false,
+      pushAttempt: 2,
+      pushConclusion: 'success',
+      jobErrors: { '5:1': { status: 1, stdout: '', stderr: 'HTTP 503' } },
+    })
+    expect(() => applyPlan(plan, 'v2.0.0', command, () => undefined)).toThrow(
+      /closeout completion .* could not be confirmed/u,
+    )
+    expect(issue.state).toBe('OPEN')
+    expect(calls.some((call) => call[1] === 'issue')).toBe(false)
+    expect(
+      calls
+        .filter((call) => call[1] === 'run' && call[2] === 'view')
+        .map((call) => call[call.indexOf('--attempt') + 1]),
+    ).toEqual(['2', '1'])
+  })
 })

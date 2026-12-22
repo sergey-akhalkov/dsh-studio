@@ -30,6 +30,12 @@ interface FixtureInput {
   readonly runs?: readonly unknown[]
   readonly recoveryRuns?: readonly unknown[]
   readonly jobs?: Readonly<Record<string, readonly unknown[]>>
+  readonly jobErrors?: Readonly<
+    Record<
+      string,
+      { readonly status: number | null; readonly stdout: string; readonly stderr: string }
+    >
+  >
   readonly issues?: Readonly<Record<number, unknown>>
   readonly log?: string
   readonly pushActors?: readonly string[]
@@ -114,7 +120,10 @@ function fixture(input: FixtureInput = {}): Command {
     if (command === 'gh' && args[0] === 'run' && args[1] === 'view') {
       const attemptAt = args.indexOf('--attempt')
       const attempt = attemptAt === -1 ? '1' : (args[attemptAt + 1] ?? '1')
-      const jobs = input.jobs?.[`${args[2] ?? ''}:${attempt}`]
+      const key = `${args[2] ?? ''}:${attempt}`
+      const jobError = input.jobErrors?.[key]
+      if (jobError !== undefined) return jobError
+      const jobs = input.jobs?.[key]
       return jobs === undefined
         ? { status: 1, stdout: '', stderr: 'run jobs not found' }
         : { status: 0, stdout: JSON.stringify({ jobs }), stderr: '' }
@@ -660,6 +669,10 @@ describe('verified release recovery', () => {
             name: 'release',
           },
         ],
+        jobs: {
+          '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+          '8:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+        },
       }),
     })
     expect(recovered.code).toBe(0)
@@ -750,6 +763,10 @@ describe('verified release recovery', () => {
             name: 'release',
           },
         ],
+        jobs: {
+          '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+          '8:1': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+        },
       }),
     })
     expect(result.code).toBe(0)
@@ -791,9 +808,169 @@ describe('verified release recovery', () => {
             name: 'release',
           },
         ],
+        jobs: {
+          '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+        },
       }),
     })
     expect(result.code).toBe(0)
     expect(result.outputs).toMatchObject({ closeout_issues: '7', closeout_completed: 'false' })
+  })
+
+  it.each(['publish', 'release'] as const)(
+    'confirms closeout from a later %s recovery dispatch whose close-issues job succeeded',
+    (stage) => {
+      const result = check({
+        sha: SHA,
+        stage: 'close-issues',
+        command: fixture({
+          release: true,
+          issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+          runs: [
+            {
+              databaseId: 5,
+              status: 'completed',
+              conclusion: 'failure',
+              headSha: SHA,
+              event: 'push',
+              displayTitle: 'release',
+              name: 'release',
+            },
+          ],
+          recoveryRuns: [
+            {
+              databaseId: 8,
+              status: 'completed',
+              conclusion: 'success',
+              displayTitle: `release recovery ${SHA} ${stage}`,
+              event: 'workflow_dispatch',
+              name: 'release',
+            },
+          ],
+          jobs: {
+            '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+            '8:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+          },
+        }),
+      })
+      expect(result.code).toBe(0)
+      expect(result.outputs).toMatchObject({ closeout_issues: '', closeout_completed: 'true' })
+      expect(result.reason).toMatch(/already completed/u)
+    },
+  )
+
+  it.each(['publish', 'release'] as const)(
+    'does not confirm closeout from a %s recovery dispatch whose close-issues job was skipped or failed',
+    (stage) => {
+      const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+      const proposalText = '# Proposal\n\nFixes #7\n'
+      const files = {
+        'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+        'package.json': JSON.stringify({ version: '1.2.4' }),
+        'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+        [`parent:${proposal}`]: proposalText,
+        [proposal]: proposalText,
+      }
+      for (const conclusion of ['skipped', 'failure']) {
+        const result = check({
+          sha: SHA,
+          stage: 'close-issues',
+          command: fixture({
+            release: true,
+            log: `${proposal}\n`,
+            files,
+            issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+            runs: [
+              {
+                databaseId: 5,
+                status: 'completed',
+                conclusion: 'failure',
+                headSha: SHA,
+                event: 'push',
+                displayTitle: 'release',
+                name: 'release',
+              },
+            ],
+            recoveryRuns: [
+              {
+                databaseId: 8,
+                status: 'completed',
+                conclusion: 'success',
+                displayTitle: `release recovery ${SHA} ${stage}`,
+                event: 'workflow_dispatch',
+                name: 'release',
+              },
+            ],
+            jobs: {
+              '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+              '8:1': [{ name: 'close-issues', status: 'completed', conclusion }],
+            },
+          }),
+        })
+        expect(result.code).toBe(0)
+        expect(result.outputs).toMatchObject({ closeout_issues: '7', closeout_completed: 'false' })
+      }
+    },
+  )
+
+  it('fails closed when the close-issues job history is unreadable and no other proof exists', () => {
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: fixture({
+        release: true,
+        runs: [
+          {
+            databaseId: 5,
+            attempt: 2,
+            status: 'completed',
+            conclusion: 'success',
+            headSha: SHA,
+            event: 'push',
+            displayTitle: 'release',
+            name: 'release',
+          },
+        ],
+        jobs: {
+          '5:2': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+        },
+        jobErrors: {
+          '5:1': { status: 1, stdout: '', stderr: 'HTTP 503: job list unavailable' },
+        },
+      }),
+    })
+    expect(result.code).toBe(1)
+    expect(result.outputs).toEqual({})
+    expect(result.errors.join(' ')).toMatch(/closeout completion .* could not be confirmed/u)
+    expect(result.errors.join(' ')).toMatch(/could not be read/u)
+  })
+
+  it.each([
+    ['timeout', { status: null, stdout: '', stderr: 'gh run view timed out' }],
+    ['error', { status: 1, stdout: '', stderr: 'HTTP 503: job list unavailable' }],
+  ] as const)('fails closed when gh run view reports a %s', (_label, failure) => {
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: fixture({
+        release: true,
+        runs: [
+          {
+            databaseId: 5,
+            status: 'completed',
+            conclusion: 'success',
+            headSha: SHA,
+            event: 'push',
+            displayTitle: 'release',
+            name: 'release',
+          },
+        ],
+        jobErrors: { '5:1': failure },
+      }),
+    })
+    expect(result.code).toBe(1)
+    expect(result.outputs).toEqual({})
+    expect(result.errors.join(' ')).toMatch(/closeout completion .* could not be confirmed/u)
+    expect(result.errors.join(' ')).toMatch(/could not be read/u)
   })
 })

@@ -812,7 +812,33 @@ describe('isolated release preparation preflight', () => {
           }),
         )
       }
-      if (args[0] === 'run' && args[1] === 'list') return ok('[]')
+      if (args[0] === 'run' && args[1] === 'list') {
+        const event = args[args.indexOf('--event') + 1]
+        return ok(
+          JSON.stringify(
+            !scenario.openIssue && event === 'push'
+              ? [
+                  {
+                    databaseId: 5,
+                    status: 'completed',
+                    conclusion: 'success',
+                    headSha: releaseCommit,
+                    event: 'push',
+                    displayTitle: 'release',
+                    name: 'release',
+                  },
+                ]
+              : [],
+          ),
+        )
+      }
+      if (args[0] === 'run' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            jobs: [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+          }),
+        )
+      }
       if (args[0] === 'issue' && args[1] === 'view') {
         return ok(
           JSON.stringify({

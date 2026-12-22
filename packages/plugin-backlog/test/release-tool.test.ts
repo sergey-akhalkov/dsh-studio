@@ -61,6 +61,7 @@ class Stub implements CommandRunner {
 function planStub(extra?: {
   readonly releaseView?: () => CommandResult
   readonly runList?: () => CommandResult
+  readonly runView?: () => CommandResult
   readonly issueView?: (issue: number) => CommandResult
   readonly repoView?: () => CommandResult
   readonly logSubject?: string
@@ -142,6 +143,9 @@ function planStub(extra?: {
       }
       if (args[0] === 'run' && args[1] === 'list') {
         return extra?.runList?.() ?? ok('[]')
+      }
+      if (args[0] === 'run' && args[1] === 'view') {
+        return extra?.runView?.() ?? failed('run jobs not found')
       }
       if (args[0] === 'repo' && args[1] === 'view') {
         return extra?.repoView?.() ?? ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
@@ -770,6 +774,28 @@ describe('backlog_release Host tool', () => {
             )
           : failed('not found'),
       tagTarget: () => (releasePublished ? COMMIT : undefined),
+      runList: () =>
+        releasePublished
+          ? ok(
+              JSON.stringify([
+                {
+                  databaseId: 5,
+                  status: 'completed',
+                  conclusion: 'success',
+                  headSha: COMMIT,
+                  event: 'push',
+                  displayTitle: 'release',
+                  name: 'release',
+                },
+              ]),
+            )
+          : ok('[]'),
+      runView: () =>
+        ok(
+          JSON.stringify({
+            jobs: [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+          }),
+        ),
       issueView: () =>
         ok(
           JSON.stringify({
