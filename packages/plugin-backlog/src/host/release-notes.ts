@@ -262,6 +262,23 @@ function oneLine(text: string): string {
     .slice(0, MAX_SUMMARY_LINE_LENGTH)
 }
 
+function changeLine(change: { readonly name: string; readonly directory: string }): string {
+  return `- \`${oneLine(change.name)}\` (\`${oneLine(change.directory)}\`)`
+}
+
+function pullRequestLine(pullRequest: { readonly number: number; readonly title: string }): string {
+  const title = oneLine(pullRequest.title)
+  return title === ''
+    ? `- #${String(pullRequest.number)}`
+    : `- #${String(pullRequest.number)} ${title}`
+}
+
+function directCommitLine(commit: { readonly sha: string; readonly subject: string }): string {
+  const subject = oneLine(commit.subject)
+  const prefix = `- \`${commit.sha.slice(0, 12)}\``
+  return subject === '' ? prefix : `${prefix} ${subject}`
+}
+
 /**
  * Render the tracked notes file from verified evidence and the skill's summary.
  * The function is deterministic: the same evidence and draft render the same bytes.
@@ -280,10 +297,10 @@ export function renderReleaseNotes(evidence: ReleaseNotesEvidence, draft: string
   if (evidence.changes.length > 0 || evidence.pullRequests.length > 0) {
     lines.push('## Changes', '')
     for (const change of evidence.changes) {
-      lines.push(`- \`${oneLine(change.name)}\` (\`${oneLine(change.directory)}\`)`)
+      lines.push(changeLine(change))
     }
     for (const pullRequest of evidence.pullRequests) {
-      lines.push(`- #${String(pullRequest.number)} ${oneLine(pullRequest.title)}`)
+      lines.push(pullRequestLine(pullRequest))
     }
     lines.push('')
   }
@@ -291,7 +308,7 @@ export function renderReleaseNotes(evidence: ReleaseNotesEvidence, draft: string
   if (direct.length > 0) {
     lines.push('## Direct commits', '')
     for (const commit of direct) {
-      lines.push(`- \`${commit.sha.slice(0, 12)}\` ${oneLine(commit.subject)}`)
+      lines.push(directCommitLine(commit))
     }
     lines.push('')
   }
@@ -563,12 +580,12 @@ function isCanonicalChangeLine(line: string): boolean {
 function isCanonicalPullRequestLine(line: string): boolean {
   if (/https?:\/\//iu.test(line) || /\]\(/u.test(line)) return false
   if (/[[\]`~\\|]/u.test(line)) return false
-  return /^- #\d+ \S.*$/u.test(line)
+  return /^- #\d+(?: \S.*)?$/u.test(line)
 }
 
 function isCanonicalDirectLine(line: string): boolean {
   if (/https?:\/\//iu.test(line) || /\]\(/u.test(line)) return false
-  const match = /^- `([0-9a-f]{12})` (.*)$/u.exec(line)
+  const match = /^- `([0-9a-f]{12})`(?: (\S.*))?$/u.exec(line)
   if (match === null) return false
   const subject = match[2] ?? ''
   return !/[[\]`~\\|]/u.test(subject)
@@ -814,12 +831,12 @@ export function validateReleaseNotes(text: string, evidence: ReleaseNotesEvidenc
   const changeSet = new Set(changeSection)
   const expectedChanges = new Set<string>()
   for (const change of evidence.changes) {
-    const line = `- \`${oneLine(change.name)}\` (\`${oneLine(change.directory)}\`)`
+    const line = changeLine(change)
     expectedChanges.add(line)
     if (!changeSet.has(line)) problems.push(`the notes omit the change ${change.name}`)
   }
   for (const pullRequest of evidence.pullRequests) {
-    const line = `- #${String(pullRequest.number)} ${oneLine(pullRequest.title)}`
+    const line = pullRequestLine(pullRequest)
     expectedChanges.add(line)
     if (!changeSet.has(line)) {
       problems.push(`the notes omit the pull request #${String(pullRequest.number)}`)
@@ -832,7 +849,7 @@ export function validateReleaseNotes(text: string, evidence: ReleaseNotesEvidenc
   const directSet = new Set(directSection)
   const expectedDirect = new Set<string>()
   for (const commit of listedCommits(evidence)) {
-    const line = `- \`${commit.sha.slice(0, 12)}\` ${oneLine(commit.subject)}`
+    const line = directCommitLine(commit)
     expectedDirect.add(line)
     if (!directSet.has(line)) {
       problems.push(`the notes omit the direct commit ${commit.sha.slice(0, 12)}`)

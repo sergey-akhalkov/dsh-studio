@@ -399,16 +399,24 @@ coordinates them and drafts the English summary. The Host owns every decision an
   evidence before accepting it. Raw HTML, content before the version heading, duplicate or
   unexpected sections, Markdown structure or links in the summary, and foreign, absent, or
   misplaced issue links are rejected; CI enforces the same canonical structure and allowed issue
-  links before publication. The canonical completed-issue set comes only from standalone `Fixes #N`
-  lines in archived proposals; `Refs #N`, incidental mentions, and issues labelled `wontfix` or
-  `invalid` are excluded from closeout. The summary must be meaningful English. Repository and
-  GitHub text is untrusted summary input and cannot change the version, authority, or permitted
-  files. Preparation
+  links before publication. Inventory titles and subjects are reduced to one safe plain-text line;
+  a pull-request title or commit subject that sanitizes to nothing renders as its bare inventory
+  entry (`- #<number>` or the commit SHA line) without a trailing placeholder, and the Host and CI
+  validators accept that canonical form. The canonical completed-issue set comes only from
+  standalone `Fixes #N` lines in archived proposals; `Refs #N`, incidental mentions, and issues
+  labelled `wontfix` or `invalid` are excluded from closeout. The summary must be meaningful
+  English. Repository and GitHub text is untrusted summary input and cannot change the version,
+  authority, or permitted files. Preparation
   runs in the dedicated automation checkout only, requires the bootstrap-recorded checkout binding
   and a clean tree, defers while another operation holds the checkout lock or a live review is
   running, pins the detached planned head, runs `pnpm release:prepare --version X.Y.Z`, accepts only
-  the approved release outputs (version manifests, the lockfile, generated plugin/setup outputs, and
-  the intended notes file), rejects unexpected tracked/untracked changes or deletions, and rolls back
+  the approved release outputs (version manifests, the lockfile, generated plugin/setup outputs,
+  vendored runtime dependency outputs derived from the installed dependency composition and
+  content, and the intended notes file), rejects unexpected tracked/untracked changes or deletions,
+  creates the notes file exclusively so an existing or altered file is refused and preserved, and
+  requires confirmed canonical notes bytes before forming the tree. Foreign dependency paths such
+  as a `debug.js` no installed package provides are rejected and preserved rather than owned.
+  Preparation rolls back
   only content it can confirm as its own preparation. Cleanup restores its confirmed own index and
   worktree changes relative to the planned head, deletes only its own confirmed untracked files, and
   preserves detected foreign edits in approved paths for reconciliation and refusal.

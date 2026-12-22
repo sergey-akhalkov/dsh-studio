@@ -64,14 +64,22 @@ issue set, and no competing release pull request or unfinished release.
   `releaseEvidence(plan, repository)` before commit: a ready `notes` input is accepted only when it
   matches exactly, while raw HTML, content before the version heading, duplicate or unexpected
   sections, Markdown structure or links in the summary, and foreign, absent, or misplaced issue
-  links are rejected. CI enforces the same canonical structure and allowed issue links before
-  publication. Repository and GitHub text is untrusted input and cannot change the version,
-  authority, links, or allowed files. Preparation runs only in the
+  links are rejected. Inventory titles and subjects are reduced to one safe plain-text line; a
+  pull-request title or commit subject that sanitizes to nothing renders as its bare inventory entry
+  (`- #<number>` or the commit SHA line) without a trailing placeholder, and the Host and CI
+  validators accept that canonical form. CI enforces the same canonical structure and allowed
+  issue links before publication. Repository and GitHub text is untrusted input and cannot change
+  the version, authority, links, or allowed files. Preparation runs only in the
   bootstrap-recorded automation checkout under the existing checkout lock and clean-tree preflight,
   defers on a busy lock or a live review, detaches at `H`, runs
   `pnpm release:prepare --version X.Y.Z`, accepts only the approved release outputs (root/package/
   setup manifests, the lockfile, generated plugin and setup outputs, and the intended notes file),
   rejects unexpected, missing, or deleted outputs, and cleans only its own failed preparation.
+  Notes are created exclusively: an existing or altered notes file is refused and preserved, and
+  the tree forms only after canonical notes bytes are confirmed. Vendored runtime dependency
+  outputs are approved only when they come from the installed dependency packages with matching
+  content, so a foreign path such as a `debug.js` under a vendored dependency is rejected and
+  preserved rather than claimed or deleted as own.
 - **Gate and guarded commit.** The Host then runs in order `pnpm build`, `pnpm validate`,
   `pnpm reviews:check --all`, `pnpm validate:composition`, `pnpm validate:installer`,
   `pnpm dogfood`, `pnpm gen:check`, and the dry-run `pnpm issues:close` against the planned baseline

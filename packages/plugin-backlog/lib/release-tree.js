@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -17,11 +17,7 @@ import { releaseNotesPath } from './release-notes.js';
 const VERSION = /^\d+\.\d+\.\d+$/u;
 const SHA = /^[0-9a-f]{40}$/u;
 const VENDOR_PREFIX = 'packages/setup/node_modules/';
-/** Third-party runtime dependencies vendored beside the setup plugins. */
-const VENDOR_RUNTIME_OUTPUTS = [
-    /^packages\/setup\/node_modules\/(?!@dsh-studio\/plugin-)(?:@[^/]+\/)?[^/]+\/.+\.(?:js|cjs|mjs|cts|mts|ts|tsx|json|map|md|svg|txt|yaml|yml)$/u,
-    /^packages\/setup\/node_modules\/(?!@dsh-studio\/plugin-)(?:@[^/]+\/)?[^/]+\/(?:.*\/)?(?:LICENSE|NOTICE)$/u,
-];
+const HINDSIGHT_PACKAGE = '@vectorize-io/hindsight-coding-agents';
 const DEPENDENCY_SECTIONS = [
     'dependencies',
     'devDependencies',
@@ -97,6 +93,131 @@ function walkFiles(directory, prefix = '') {
             found.push(relative);
     }
     return found;
+}
+/** Files of one installed dependency package, without descending into nested node_modules. */
+function packageFiles(directory, prefix = '') {
+    const found = [];
+    let entries;
+    try {
+        entries = readdirSync(directory, { withFileTypes: true });
+    }
+    catch {
+        return found;
+    }
+    for (const entry of entries) {
+        if (entry.name === 'node_modules')
+            continue;
+        const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+        if (entry.isDirectory())
+            found.push(...packageFiles(join(directory, entry.name), relative));
+        else if (entry.isFile())
+            found.push(relative);
+    }
+    return found;
+}
+function registryInstalled(name) {
+    return (name.startsWith('@openai/') ||
+        name.startsWith('@modelcontextprotocol/') ||
+        name === HINDSIGHT_PACKAGE);
+}
+/**
+ * Derive the vendored runtime dependency outputs from the same installed
+ * packages and dependency traversal that `scripts/lib/generate.ts` composes.
+ * A path that no installed dependency package provides is never approved.
+ */
+function runtimeDependencyOutputs(root) {
+    const resolved = new Map();
+    const store = join(root, 'node_modules', '.pnpm');
+    const storeCandidates = (name) => {
+        try {
+            if (!statSync(store).isDirectory())
+                return [];
+            const prefix = `${name.replace('/', '+')}@`;
+            return readdirSync(store)
+                .filter((entry) => entry.startsWith(prefix))
+                .map((entry) => join(store, entry, 'node_modules', name));
+        }
+        catch {
+            return [];
+        }
+    };
+    const add = (name, candidates) => {
+        if (resolved.has(name) || registryInstalled(name))
+            return;
+        let directory;
+        for (const candidate of [...candidates, ...storeCandidates(name)]) {
+            try {
+                if (statSync(candidate).isDirectory()) {
+                    directory = realpathSync(candidate);
+                    break;
+                }
+            }
+            catch {
+                // A missing candidate falls through to the next install location.
+            }
+        }
+        if (directory === undefined)
+            return;
+        resolved.set(name, directory);
+        const manifest = manifestOf(directory);
+        if (!isRecord(manifest?.dependencies))
+            return;
+        for (const child of Object.keys(manifest.dependencies)) {
+            if (registryInstalled(child))
+                continue;
+            add(child, [
+                join(dirname(directory), child),
+                join(directory, 'node_modules', child),
+                join(root, 'node_modules', child),
+            ]);
+        }
+    };
+    const packagesRoot = join(root, 'packages');
+    let packageEntries = [];
+    try {
+        packageEntries = readdirSync(packagesRoot, { withFileTypes: true });
+    }
+    catch {
+        packageEntries = [];
+    }
+    const packageDirs = packageEntries
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => ({ name: entry.name, dir: join(packagesRoot, entry.name) }))
+        .sort((left, right) => left.name.localeCompare(right.name));
+    for (const pkg of packageDirs) {
+        if (pkg.name === 'setup')
+            continue;
+        const manifest = manifestOf(pkg.dir);
+        if (!isRecord(manifest?.dependencies))
+            continue;
+        for (const name of Object.keys(manifest.dependencies)) {
+            add(name, [join(pkg.dir, 'node_modules', name), join(root, 'node_modules', name)]);
+        }
+    }
+    const setupManifest = manifestOf(join(packagesRoot, 'setup'));
+    if (isRecord(setupManifest?.dependencies)) {
+        for (const name of Object.keys(setupManifest.dependencies)) {
+            if (name.startsWith('@dsh-studio/'))
+                continue;
+            add(name, [join(root, 'node_modules', name)]);
+        }
+    }
+    const paths = new Set();
+    const digests = new Map();
+    for (const [name, directory] of [...resolved].sort(([left], [right]) => left.localeCompare(right))) {
+        for (const relative of packageFiles(directory)) {
+            const path = `${VENDOR_PREFIX}${name}/${relative}`;
+            try {
+                const digest = releaseContentDigest(readFileSync(join(directory, ...relative.split('/'))));
+                paths.add(path);
+                digests.set(path, digest);
+            }
+            catch {
+                // An unreadable dependency file is not approved for generation.
+            }
+        }
+    }
+    return { paths, digests };
 }
 function manifestLibEntries(manifest) {
     const entries = new Set();
@@ -226,9 +347,10 @@ function approvedReleasePaths(root, version) {
 /** Whether one changed path belongs to the approved release output set. */
 export function approvedReleaseOutputs(version, root = process.cwd()) {
     const allowed = approvedReleasePaths(root, version);
+    const runtime = runtimeDependencyOutputs(root);
     return (path) => allowed.has(path) ||
         /^packages\/[^/]+\/(?:package\.json|cordis\.patch\.yml)$/u.test(path) ||
-        VENDOR_RUNTIME_OUTPUTS.some((pattern) => pattern.test(path));
+        runtime.paths.has(path);
 }
 /** Every path the prepared tree may not contain, with the change it would carry. */
 export function releaseOutputProblems(entries, version, root = process.cwd()) {
@@ -350,6 +472,7 @@ async function manifestChangeProblem(input, entries, options, version) {
  */
 async function captureOwnedContent(input) {
     const approved = approvedReleaseOutputs(input.version, input.root);
+    const runtime = runtimeDependencyOutputs(input.root);
     const workspaceNames = await workspacePackageNames(input.root);
     const owned = {};
     for (const entry of input.entries) {
@@ -374,6 +497,13 @@ async function captureOwnedContent(input) {
         if (MANIFEST_PATH.test(path)) {
             const expected = await expectedManifestText(input, path, workspaceNames, input.options, input.version);
             if (expected.ok && content.toString('utf8') === expected.text) {
+                owned[path] = releaseContentDigest(content);
+            }
+            continue;
+        }
+        if (runtime.digests.has(path)) {
+            const expected = runtime.digests.get(path);
+            if (expected !== undefined && releaseContentDigest(content) === expected) {
                 owned[path] = releaseContentDigest(content);
             }
             continue;
@@ -490,10 +620,14 @@ export async function prepareReleaseTree(input) {
     const notesText = input.notes.endsWith('\n') ? input.notes : `${input.notes}\n`;
     try {
         await mkdir(dirname(notesFile), { recursive: true });
-        await writeFile(notesFile, notesText, 'utf8');
+        await writeFile(notesFile, notesText, { encoding: 'utf8', flag: 'wx' });
     }
     catch (error) {
-        return failed(input, notesPath, `the release notes could not be written: ${error instanceof Error ? error.message : String(error)}`, [], await ownedAfterFailure(notesText));
+        const code = error.code;
+        if (code === 'EEXIST') {
+            return failed(input, notesPath, `the release notes file ${notesPath} already exists; refusing to overwrite existing content`, [], await ownedAfterFailure(undefined));
+        }
+        return failed(input, notesPath, `the release notes could not be written: ${error instanceof Error ? error.message : String(error)}`, [], await ownedAfterFailure(undefined));
     }
     const status = await input.git.run('git', ['status', '--porcelain', '-z'], options);
     if (status.exitCode !== 0) {
@@ -510,6 +644,20 @@ export async function prepareReleaseTree(input) {
         entries,
         options,
     });
+    if (!entries.some((entry) => entry.path === notesPath)) {
+        return failed(input, notesPath, 'the prepared tree does not carry its release notes file', [], owned);
+    }
+    if (owned[notesPath] === undefined) {
+        return failed(input, notesPath, `the release notes file ${notesPath} does not match the canonical Host content`, [], owned);
+    }
+    const runtime = runtimeDependencyOutputs(input.root);
+    for (const entry of entries) {
+        if (entry.status.includes('D') || entry.status.includes('R'))
+            continue;
+        if (runtime.paths.has(entry.path) && owned[entry.path] === undefined) {
+            return failed(input, notesPath, `the generated dependency output ${entry.path} does not match the installed dependency content`, [], owned);
+        }
+    }
     const mismatched = (await packageVersions(input.root)).filter((entry) => entry.version !== version);
     if (mismatched.length > 0) {
         return failed(input, notesPath, `the release version is not consistent: ${mismatched
@@ -523,9 +671,6 @@ export async function prepareReleaseTree(input) {
     }
     if (!entries.some((entry) => entry.path === 'package.json')) {
         return failed(input, notesPath, 'release:prepare changed no package version', [], owned);
-    }
-    if (!entries.some((entry) => entry.path === notesPath)) {
-        return failed(input, notesPath, 'the prepared tree does not carry its release notes file', [], owned);
     }
     const manifestProblem = await manifestChangeProblem(input, entries, options, version);
     if (manifestProblem !== undefined) {

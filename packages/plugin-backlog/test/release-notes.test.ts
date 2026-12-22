@@ -8,6 +8,7 @@ import {
   releaseNotesPath,
   renderReleaseNotes,
   validateReleaseNotes,
+  validateReleaseNotesDocument,
 } from '../src/host/release-notes.ts'
 
 const TAG_COMMIT = 'a1'.repeat(20)
@@ -157,6 +158,30 @@ describe('release notes', () => {
     expect(notes).toContain('- #43 Fix ## Changes - #9')
     expect(notes).toContain(`- \`${DIRECT.slice(0, 12)}\` docs: note`)
     expect(validateReleaseNotes(notes, evidence)).toEqual([])
+  })
+
+  it('renders URL-only pull-request titles and commit subjects as canonical entries', () => {
+    const evidence = evidenceFixture({
+      pullRequests: [
+        { number: 42, title: 'https://example.com/bug', automation: false },
+        { number: 44, title: 'Fix https://example.com/bug', automation: false },
+      ],
+      commits: [{ sha: DIRECT, subject: 'https://example.com/bug', path: 'direct' }],
+    })
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    expect(notes).toContain('- #42\n- #44 Fix\n')
+    expect(notes).toContain(`- \`${DIRECT.slice(0, 12)}\`\n`)
+    expect(notes).not.toContain('- #42 \n')
+    expect(notes).not.toContain('https://example.com/bug')
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+    expect(
+      validateReleaseNotesDocument(notes, {
+        version: '6.1.1',
+        baselineTag: 'v6.1.0',
+        head: HEAD,
+        repository: REPOSITORY,
+      }),
+    ).toEqual([])
   })
 
   it('rejects a notes file that drifts from the planned evidence', () => {
