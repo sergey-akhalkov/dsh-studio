@@ -1,8 +1,16 @@
 /** The review text trust boundary shared by review records and conformance IDs. */
+import { redactText } from './redact.js';
 export const MAX_FIELD_CHARS = 2_000;
+// `::` is a structural ID/scope separator, not a `key: value` boundary.
+const SENTINEL = '\uE000';
+const DOUBLE_COLON = `${SENTINEL}S`;
+const RESTORE_COLONS = /\uE000(\uE000|S)/gu;
 /** Redact machine paths and credentials without bounding the result. */
 export function redactReviewText(text) {
-    return text
+    const protectedText = text
+        .replaceAll(SENTINEL, SENTINEL + SENTINEL)
+        .replaceAll('::', DOUBLE_COLON);
+    const redacted = protectedText
         .replace(/\bauthorization(?:\\?["'])?\s*(?:=|:(?!:))[\s\S]*?(?=\r?\n|$)/gi, '[secret]')
         .replace(/\b(?:cookie|set-cookie)(?:\\?["'])?\s*(?:=|:(?!:))[\s\S]*?(?=\r?\n|$)/gi, '[secret]')
         .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[secret]@')
@@ -15,6 +23,7 @@ export function redactReviewText(text) {
         .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[secret]')
         .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{12,}|ghp_[A-Za-z0-9]{20,}|xox[bap]-[A-Za-z0-9-]{10,})\b/g, '[secret]')
         .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[secret]');
+    return redactText(redacted).replace(RESTORE_COLONS, (_match, token) => token === 'S' ? '::' : SENTINEL);
 }
 /** Redact machine paths and credentials, then bound the result. */
 export function sanitizeReviewText(text, maximum = MAX_FIELD_CHARS) {

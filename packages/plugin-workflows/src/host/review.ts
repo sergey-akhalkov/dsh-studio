@@ -1293,11 +1293,13 @@ function previousFindingsBlock(previous: readonly FocusedFinding[]): string {
   for (const entry of previous) {
     const finding = entry.finding
     const gap =
-      finding.conformanceId === undefined ? '' : ` [conformance gap: ${finding.conformanceId}]`
+      finding.conformanceId === undefined
+        ? ''
+        : ` [conformance gap: ${sanitizeReviewText(finding.conformanceId)}]`
     lines.push(
-      `- ${entry.id} [${finding.severity}] (${finding.class}) ${finding.title}${gap}`,
-      `  - Evidence: ${finding.evidence}`,
-      `  - Fix: ${finding.fix}`,
+      `- ${entry.id} [${finding.severity}] (${finding.class}) ${sanitizeReviewText(finding.title)}${gap}`,
+      `  - Evidence: ${sanitizeReviewText(finding.evidence)}`,
+      `  - Fix: ${sanitizeReviewText(finding.fix)}`,
     )
   }
   return lines.join('\n')

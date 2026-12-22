@@ -1,10 +1,20 @@
 /** The review text trust boundary shared by review records and conformance IDs. */
 
+import { redactText } from './redact.js'
+
 export const MAX_FIELD_CHARS = 2_000
+
+// `::` is a structural ID/scope separator, not a `key: value` boundary.
+const SENTINEL = '\uE000'
+const DOUBLE_COLON = `${SENTINEL}S`
+const RESTORE_COLONS = /\uE000(\uE000|S)/gu
 
 /** Redact machine paths and credentials without bounding the result. */
 export function redactReviewText(text: string): string {
-  return text
+  const protectedText = text
+    .replaceAll(SENTINEL, SENTINEL + SENTINEL)
+    .replaceAll('::', DOUBLE_COLON)
+  const redacted = protectedText
     .replace(/\bauthorization(?:\\?["'])?\s*(?:=|:(?!:))[\s\S]*?(?=\r?\n|$)/gi, '[secret]')
     .replace(/\b(?:cookie|set-cookie)(?:\\?["'])?\s*(?:=|:(?!:))[\s\S]*?(?=\r?\n|$)/gi, '[secret]')
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[secret]@')
@@ -26,6 +36,9 @@ export function redactReviewText(text: string): string {
       /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
       '[secret]',
     )
+  return redactText(redacted).replace(RESTORE_COLONS, (_match, token: string) =>
+    token === 'S' ? '::' : SENTINEL,
+  )
 }
 
 /** Redact machine paths and credentials, then bound the result. */
