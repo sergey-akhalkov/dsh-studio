@@ -348,6 +348,13 @@ describe('release commit message parsing', () => {
       'Fixed export at www.example.com today.',
       '&and; &or;',
       'Windows Server',
+      'Windows Server and Microsoft Excel.',
+      'Windows Server. Windows Server.',
+      '**Fixed export** with _Excel_.',
+      '+\nFixed CSV export.',
+      '1.\nFixed CSV export.',
+      'Fixed CSV export.\r## Unexpected',
+      ' \tFixed CSV export.',
     ]) {
       const notes = NOTES.replace('A patch release.', summary)
       expect(
@@ -367,19 +374,21 @@ describe('release commit message parsing', () => {
       expect(result.code).toBe(1)
       expect(result.outputs).toEqual({})
     }
-    const safe = check({
-      command: fixture({
-        message: messageFor(),
-        tags: { 'v1.2.3': BASE },
-        files: {
-          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
-          'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': NOTES.replace('A patch release.', 'Fixed export.'),
-        },
-      }),
-    })
-    expect(safe.code).toBe(0)
-    expect(safe.outputs.publish).toBe('true')
+    for (const summary of ['Fixed export.', 'Windows Server update fixes export.']) {
+      const safe = check({
+        command: fixture({
+          message: messageFor(),
+          tags: { 'v1.2.3': BASE },
+          files: {
+            'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+            'package.json': JSON.stringify({ version: '1.2.4' }),
+            'docs/release-notes/v1.2.4.md': NOTES.replace('A patch release.', summary),
+          },
+        }),
+      })
+      expect(safe.code).toBe(0)
+      expect(safe.outputs.publish).toBe('true')
+    }
   })
 
   it('accepts canonical notes and rejects prefix HTML or a duplicate Changes section with a foreign issue link', () => {
@@ -417,6 +426,41 @@ describe('release commit message parsing', () => {
           },
         }),
       })
+      expect(result.code).toBe(1)
+      expect(result.outputs).toEqual({})
+    }
+  })
+
+  it('rejects noncanonical release inventory text and accepts canonical bare entries', () => {
+    const canonical =
+      '# dsh-studio 1.2.4\n\nFixed export.\n\n## Changes\n\n- #42\n\n## Direct commits\n\n- `' +
+      SHA.slice(0, 12) +
+      '`\n\n## Comparison\n\n[v1.2.3...' +
+      PARENT.slice(0, 12) +
+      '](https://github.com/owner/repo/compare/v1.2.3...' +
+      PARENT +
+      ')\n'
+    const run = (notes: string) =>
+      check({
+        command: fixture({
+          message: messageFor(),
+          tags: { 'v1.2.3': BASE },
+          files: {
+            'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+            'package.json': JSON.stringify({ version: '1.2.4' }),
+            'docs/release-notes/v1.2.4.md': notes,
+          },
+        }),
+      })
+    const valid = run(canonical)
+    expect(valid.code).toBe(0)
+    expect(valid.outputs.publish).toBe('true')
+    for (const notes of [
+      canonical.replace('- #42', '- #42 www.example.com'),
+      canonical.replace('- #42', '- #42 name@example.com'),
+      canonical.replace(`- \`${SHA.slice(0, 12)}\``, `- \`${SHA.slice(0, 12)}\` www.example.com`),
+    ]) {
+      const result = run(notes)
       expect(result.code).toBe(1)
       expect(result.outputs).toEqual({})
     }
