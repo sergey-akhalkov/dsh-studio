@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { parseDocument } from 'yaml';
 import { defaultCommandRunner } from './command.js';
 import { appTokenEnv, isAppAccount } from './github.js';
 import { IMPLEMENTATION_PREFIX, RELEASE_PREFIX, TARGET_BRANCH } from './implementation.js';
@@ -57,10 +58,27 @@ function pageArrays(parsed, what) {
 function flattenedPages(parsed, what) {
     return pageArrays(parsed, what).flat();
 }
+/** A tag name `git check-ref-format refs/tags/<name>` accepts. */
+function validGitTagName(tagName) {
+    if (tagName === '' || /\s/u.test(tagName))
+        return false;
+    for (const character of tagName) {
+        const code = character.codePointAt(0) ?? 0;
+        if (code < 0x20 || code === 0x7f || '~^:?*[\\'.includes(character))
+            return false;
+    }
+    if (tagName.startsWith('/') || tagName.endsWith('/') || tagName.endsWith('.'))
+        return false;
+    if (tagName.includes('//') || tagName.includes('..') || tagName.includes('@{'))
+        return false;
+    return tagName
+        .split('/')
+        .every((component) => !component.startsWith('.') && !component.endsWith('.lock'));
+}
 function isGitHubReleaseEntry(entry) {
     if (!isRecord(entry) ||
         typeof entry.tag_name !== 'string' ||
-        entry.tag_name.trim() === '' ||
+        !validGitTagName(entry.tag_name) ||
         typeof entry.draft !== 'boolean' ||
         typeof entry.prerelease !== 'boolean' ||
         (typeof entry.published_at !== 'string' && entry.published_at !== null) ||
@@ -171,7 +189,7 @@ function negatedBreaking(text) {
     const normalized = text.replace(/^[\s:;,.—–-]+/u, '').trim();
     if (normalized === '')
         return true;
-    return (/^(?:none|n\/a|nothing)\b/iu.test(normalized) ||
+    return (/^(?:none|n\/a|nothing)(?:\s*$|\s*[.;:,!—–-])/iu.test(normalized) ||
         /^no\s+(?:breaking|changes?\b|incompatib)/iu.test(normalized) ||
         /^not\s+(?:a\s+)?breaking\b/iu.test(normalized) ||
         /^non[- ]?breaking\b/iu.test(normalized));
@@ -256,6 +274,19 @@ function declaredCapabilities(proposal) {
         }
     }
     return [...names];
+}
+/** Whether `.openspec.yaml` explicitly declares the boolean `skip_specs: true`. */
+function declaresSkipSpecs(text) {
+    try {
+        const document = parseDocument(text);
+        if (document.errors.length > 0)
+            return false;
+        const value = document.toJS();
+        return isRecord(value) && value.skip_specs === true;
+    }
+    catch {
+        return false;
+    }
 }
 /**
  * An explicit classification a commit message declares outside OpenSpec:
@@ -733,11 +764,14 @@ export async function planReleaseWindow(input) {
                     .filter((line) => line.endsWith('/spec.md'))
                 : [];
             if (deltaPaths.length === 0) {
-                return finishPlan(state, {
-                    decision: 'blocked',
-                    classification: 'maintenance',
-                    reason: `the archived change ${directory} of implementation pull request #${String(number)} has no readable delta spec in ${head.slice(0, 12)}; the release class cannot be decided`,
-                });
+                const metadata = await input.git.run('git', ['show', `${head}:${directory}/.openspec.yaml`], options);
+                if (metadata.exitCode !== 0 || !declaresSkipSpecs(metadata.stdout)) {
+                    return finishPlan(state, {
+                        decision: 'blocked',
+                        classification: 'maintenance',
+                        reason: `the archived change ${directory} of implementation pull request #${String(number)} has no readable delta spec and no explicit skip_specs: true marker in ${head.slice(0, 12)}; the release class cannot be decided`,
+                    });
+                }
             }
             archived.add(directory);
         }

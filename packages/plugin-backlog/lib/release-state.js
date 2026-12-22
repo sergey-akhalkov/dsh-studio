@@ -186,6 +186,71 @@ function collectHeaderSecrets(text, add) {
             addValue(value);
     }
 }
+function balancedJsonSpans(text) {
+    const opens = [];
+    const spans = [];
+    let inString = false;
+    let escaped = false;
+    for (let index = 0; index < text.length; index += 1) {
+        const char = text.charAt(index);
+        if (inString) {
+            if (escaped)
+                escaped = false;
+            else if (char === '\\')
+                escaped = true;
+            else if (char === '"')
+                inString = false;
+            continue;
+        }
+        if (char === '"') {
+            inString = true;
+            continue;
+        }
+        if (char === '{' || char === '[') {
+            opens.push(index);
+            continue;
+        }
+        if (char !== '}' && char !== ']')
+            continue;
+        const open = opens.pop();
+        if (open === undefined)
+            continue;
+        const expected = text.charAt(open) === '{' ? '}' : ']';
+        if (char !== expected) {
+            opens.length = 0;
+            continue;
+        }
+        spans.push({ start: open, end: index + 1 });
+    }
+    return spans;
+}
+/** Serialized JSON diagnostics follow the same header rules as structured objects. */
+function collectSerializedSecrets(text, secrets) {
+    const collect = (candidate) => {
+        try {
+            collectStructuredSecrets(JSON.parse(candidate), secrets);
+            return true;
+        }
+        catch {
+            return false;
+        }
+    };
+    const trimmed = text.trim();
+    if (trimmed !== '' && collect(trimmed))
+        return;
+    const spans = balancedJsonSpans(text).sort((left, right) => right.end - right.start - (left.end - left.start));
+    const covered = [];
+    for (const span of spans) {
+        if (covered.some((range) => span.start >= range.start && span.end <= range.end))
+            continue;
+        if (collect(text.slice(span.start, span.end)))
+            covered.push(span);
+    }
+    // Quoted JSON strings can carry re-escaped objects inside diagnostic prose.
+    for (const match of text.matchAll(/"(?:\\.|[^"\\])*"/gu)) {
+        collect(match[0]);
+    }
+}
 function collectSecretsFromText(text, secrets) {
     const add = (secret) => {
         secrets.add(secret);
@@ -193,6 +258,7 @@ function collectSecretsFromText(text, secrets) {
     let variant = text;
     for (let depth = 0; depth < 4; depth += 1) {
         collectHeaderSecrets(variant, add);
+        collectSerializedSecrets(variant, secrets);
         const decoded = decodeJsonEscapes(variant);
         if (decoded === variant)
             break;

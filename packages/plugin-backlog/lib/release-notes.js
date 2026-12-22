@@ -344,7 +344,7 @@ const ENGLISH_WORDS = new Set(`
   ignore ignored ignores ignoring implement implementation implemented implementing implements
   import imported importing imports improve improved improves improving in include included
   includes including increase increased increases increasing increment independent index indicate
-  info information initial initially input insert inserted inside install installed installing
+  info information initial initially input insert inserted inside install installed installing installer installers
   instance instead integration integrations interface internal internally into introduce
   introduced introduces introducing invalid is isn't issue issued issues it it's item items its
   itself job jobs join joined just keep kept keeping key keys kind known label labels language
@@ -390,7 +390,7 @@ const ENGLISH_WORDS = new Set(`
   sometimes soon sort sorted sorting source sources special specific split stable stack stage
   stages standalone standard start started starting starts state states status stay step steps still
   stop stopped stopping stops storage store stored stores storing straightforward strategy strict
-  string strong structure structured structures style subject submit submitted subscribe success
+  string strong structure structured structures style subject submit submitted subscribe succeed succeeds succeeded success
   successful successfully such summary summaries support supported supporting supports sure switch
   switched switching symbol syntax system systems table tags take taken takes taking task tasks
   tell temporary terminal test tested testing tests text than thank that that's the their theirs
@@ -442,10 +442,53 @@ const ENGLISH_WORDS = new Set(`
 function commonEnglishWord(word) {
     return ENGLISH_WORDS.has(word.toLowerCase().replace(/’/gu, "'"));
 }
+/**
+ * Sentence-leading determiners and common summary verbs are prose, never the
+ * start of an adjacent product name (`The Windows Server`, `Our Windows
+ * Server`, `Added Windows Server`).
+ */
+const SUMMARY_LEAD_WORDS = new Set(`
+  a an the this that these those our my your his her its their we you they i
+  add adds added update updates updated fix fixes fixed improve improves improved
+  change changes changed introduce introduces introduced remove removes removed
+  enable enables enabled disable disables disabled upgrade upgrades upgraded
+  restore restores restored revert reverts reverted replace replaces replaced
+  support supports supported handle handles handled prevent prevents prevented
+  allow allows allowed require requires required preserve preserves preserved
+  retain retains retained keep keeps kept make makes made build builds built
+  set sets create creates created delete deletes deleted rename renames renamed
+  move moves moved switch switches switched migrate migrates migrated
+  resolve resolves resolved reduce reduces reduced extend extends extended
+  restrict restricts restricted simplify simplifies simplified
+  modernize modernizes modernized refactor refactors refactored
+  document documents documented test tests tested verify verifies verified
+  validate validates validated publish publishes published release releases released
+  ship ships shipped bump bumps bumped drop drops dropped defer defers deferred
+  guard guards guarded harden hardens hardened align aligns aligned
+  expose exposes exposed hide hides hid hidden show shows showed shown
+  detect detects detected report reports reported record records recorded mark marks marked
+  render renders rendered parse parses parsed format formats formatted
+  normalize normalizes normalized sanitize sanitizes sanitized
+  serialize serializes serialized load loads loaded save saves saved
+  store stores stored send sends sent return returns returned throw throws threw
+  catch catches caught stop stops stopped start starts started
+  restart restarts restarted reload reloads reloaded cancel cancels canceled cancelled
+  retry retries retried check checks checked reject rejects rejected
+  accept accepts accepted avoid avoids avoided correct corrects corrected
+  tighten tightens tightened clarify clarifies clarified clean cleans cleaned
+  clear clears cleared close closes closed open opens opened split splits
+  merge merges merged rewrite rewrites rewrote rewritten trim trims trimmed
+  toggle toggles toggled expand expands expanded collapse collapses collapsed
+  apply applies applied use uses used run runs ran automate automates automated
+  sync syncs synced refresh refreshes refreshed reorder reorders reordered
+  deduplicate deduplicates deduplicated export exports exported import imports imported
+  `
+    .split(/\s+/u)
+    .filter((word) => word !== ''));
 function meaningfulEnglishSummary(summary) {
     const text = visibleText(summary.join(' '));
     const words = [...text.matchAll(/[\p{L}]+(?:['’][\p{L}]+)*/gu)];
-    const compound = new Set();
+    const productWords = new Set();
     const capitalizedLatin = (word) => /^\p{Lu}\p{Script=Latin}*(?:['’]\p{Script=Latin}+)*$/u.test(word);
     for (let start = 0; start < words.length;) {
         let end = start + 1;
@@ -456,13 +499,15 @@ function meaningfulEnglishSummary(summary) {
             end += 1;
         }
         if (end - start >= 2) {
-            const first = words[start]?.[0] ?? '';
-            const restAreCommon = words
-                .slice(start + 1, end)
-                .every((match) => commonEnglishWord(match[0]));
-            const skipFrom = commonEnglishWord(first) && !restAreCommon ? start + 1 : start;
-            for (let index = skipFrom; index < end; index += 1)
-                compound.add(index);
+            let productStart = start;
+            while (productStart < end) {
+                const lead = (words[productStart]?.[0] ?? '').toLowerCase().replace(/’/gu, "'");
+                if (!SUMMARY_LEAD_WORDS.has(lead))
+                    break;
+                productStart += 1;
+            }
+            for (let index = productStart; index < end; index += 1)
+                productWords.add(index);
         }
         start = end;
     }
@@ -476,7 +521,7 @@ function meaningfulEnglishSummary(summary) {
         const before = text.slice(previousEnd, start);
         const sentenceStart = previousEnd === 0 || /[.!?;:]\s*$/u.test(before);
         previousEnd = start + word.length;
-        if (compound.has(index))
+        if (productWords.has(index))
             continue;
         if (!/^\p{Script=Latin}+(?:['’]\p{Script=Latin}+)*$/u.test(word)) {
             foreignLetters += word.replace(/[^\p{L}]/gu, '').length;
