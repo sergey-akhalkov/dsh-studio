@@ -1,10 +1,9 @@
 import { createHash } from 'node:crypto'
-import { join } from 'node:path'
 import type { CommandRunner } from './command.js'
 import { appTokenEnv } from './github.js'
 import { sanitizePublicContent } from './publisher.js'
 import { type ReleaseState, readReleaseState, redactReleaseSecrets } from './release-state.js'
-import { withStateLock } from './state.js'
+import { withPublicationLock } from './state.js'
 
 /**
  * One GitHub App escalation issue per unresolved release incident.
@@ -120,15 +119,12 @@ export async function ensureReleaseIncident(
 ): Promise<ReleaseIncidentResult> {
   const identity = releaseIdentityOf(input.state)
   const marker = incidentMarker(input.repository, identity)
-  const lock = join(
-    input.root,
-    '.dsh',
-    'backlog',
-    'release',
-    'incidents',
-    `${createHash('sha256').update(`${input.repository}\n${identity}`).digest('hex').slice(0, 32)}.json`,
-  )
-  return withStateLock(lock, async () => {
+  const incident = createHash('sha256')
+    .update(`${input.repository}\n${identity}`)
+    .digest('hex')
+    .slice(0, 32)
+  // Public issue publication outlives slow GitHub calls under the same bound.
+  return withPublicationLock(input.root, `release-incident-${incident}`, async () => {
     const latest = await readReleaseState(input.root).catch(() => undefined)
     const state =
       latest !== undefined &&

@@ -212,6 +212,7 @@ async function persistState(root, state, allowBackward = false) {
         }
         if (current === undefined)
             return state;
+        const { pushedAt: storedPushedAt, ...storedTimestamps } = current.timestamps;
         const currentRank = phaseRank(current.phase);
         const incomingRank = phaseRank(state.phase);
         const ahead = !allowBackward &&
@@ -245,12 +246,10 @@ async function persistState(root, state, allowBackward = false) {
                 }
                 : {}),
             timestamps: {
-                ...current.timestamps,
+                ...(allowBackward ? storedTimestamps : current.timestamps),
                 ...state.timestamps,
                 ...(phase === current.phase ? { phaseChangedAt: current.timestamps.phaseChangedAt } : {}),
-                ...(current.timestamps.pushedAt === undefined
-                    ? {}
-                    : { pushedAt: current.timestamps.pushedAt }),
+                ...(allowBackward || storedPushedAt === undefined ? {} : { pushedAt: storedPushedAt }),
             },
         };
     });
@@ -604,7 +603,7 @@ export async function publishPreparedRelease(input) {
             const reverted = withPhase({
                 ...saved,
                 phase: 'prepared',
-                timestamps: { ...saved.timestamps, phaseChangedAt: nowIso },
+                timestamps: { ...state.timestamps, phaseChangedAt: nowIso },
             }, 'prepared', new Date(nowMs + 1).toISOString());
             saved = await persistState(input.root, reverted, true);
             await writeReleaseReport(input.root, `${runId}-publish`, {

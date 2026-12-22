@@ -40,10 +40,10 @@ const REPORT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,135}$/u;
 export function redactReleaseSecrets(text) {
     return text
         .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gu, '[REDACTED PRIVATE KEY]')
-        .replace(/\b(authorization|proxy-authorization)\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?[^\s,;'"`]+/giu, '$1: [REDACTED]')
+        .replace(/\b(authorization|proxy-authorization)(\\*["']?\s*[:=]\s*\\*["']?)(?:(?:bearer|basic|token)\s+)?[^\s,;'"`\\}]+/giu, '$1$2[REDACTED]')
         .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gu, 'Bearer [REDACTED]')
         .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)/gu, '[REDACTED]')
-        .replace(/\b(access_token|installation_token|token|api[_-]?key|password|secret)\s*[:=]\s*[^\s,;'"`]+/giu, '$1=[REDACTED]')
+        .replace(/\b(access_token|installation_token|token|api[_-]?key|password|secret)(\\*["']?\s*[:=]\s*\\*["']?)[^\s,;'"`\\}]+/giu, '$1$2[REDACTED]')
         .replace(/(https?:\/\/)[^/\s:@]+:[^@\s]+@/giu, '$1[REDACTED]@')
         .replace(/\bx-access-token:[^@\s]+@/giu, 'x-access-token:[REDACTED]@');
 }

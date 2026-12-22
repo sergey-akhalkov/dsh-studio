@@ -343,6 +343,7 @@ async function persistState(
       )
     }
     if (current === undefined) return state
+    const { pushedAt: storedPushedAt, ...storedTimestamps } = current.timestamps
     const currentRank = phaseRank(current.phase)
     const incomingRank = phaseRank(state.phase)
     const ahead =
@@ -377,12 +378,10 @@ async function persistState(
           }
         : {}),
       timestamps: {
-        ...current.timestamps,
+        ...(allowBackward ? storedTimestamps : current.timestamps),
         ...state.timestamps,
         ...(phase === current.phase ? { phaseChangedAt: current.timestamps.phaseChangedAt } : {}),
-        ...(current.timestamps.pushedAt === undefined
-          ? {}
-          : { pushedAt: current.timestamps.pushedAt }),
+        ...(allowBackward || storedPushedAt === undefined ? {} : { pushedAt: storedPushedAt }),
       },
     }
   })
@@ -775,7 +774,7 @@ export async function publishPreparedRelease(
         {
           ...saved,
           phase: 'prepared',
-          timestamps: { ...saved.timestamps, phaseChangedAt: nowIso },
+          timestamps: { ...state.timestamps, phaseChangedAt: nowIso },
         },
         'prepared',
         new Date(nowMs + 1).toISOString(),

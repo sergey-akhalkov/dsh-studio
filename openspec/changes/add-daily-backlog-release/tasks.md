@@ -62,14 +62,14 @@
 
 ## 6. Recovery, monitoring, and escalation
 
-- [x] 6.1 Implement durable release state at `.dsh/backlog/release/state.json` and per-run reports under `.dsh/backlog/release/reports/`. Verify atomic replacement, concurrent state access, and exclusion of authentication material.
+- [x] 6.1 Implement durable release state at `.dsh/backlog/release/state.json` and per-run reports under `.dsh/backlog/release/reports/`. Verify atomic replacement, concurrent state access, and exclusion of authentication material including structured JSON diagnostics.
 - [x] 6.2 Persist release identity, scheduled occurrence, intended mutations, prepared commit, workflow reference, issue set, and current phase. Verify repeated execution cannot initiate a second release for the same occurrence.
 - [x] 6.3 Implement `backlog_release status` reconciliation against remote branch history, release commit metadata, tags, GitHub Releases, workflow runs, and issue states. Verify recovery after a lost push response or missing local state.
 - [x] 6.4 Extend CI recovery to resume missing publication work when the expected tag already points to the verified release SHA. Verify conflicting tag targets block recovery without tag modification.
 - [x] 6.5 Support recovery of incomplete CI issue closeout without another version bump, release publication, or duplicate comment. Verify already completed stages remain unchanged.
 - [x] 6.6 Integrate unfinished release observation into the existing monitor and `packages/plugin-backlog/assets/backlog-monitor/SKILL.md`. Verify monitor checks do not build, push, initiate releases, or merge release pull requests.
-- [x] 6.7 Detect explicit failures, compatibility blocks, inconsistent remote state, and publication pending for two hours. Verify transient in-progress runs remain under observation without premature escalation.
-- [x] 6.8 Create one GitHub App escalation per unresolved incident using a stable hidden marker. Verify repeated checks, uncertain API responses, restarts, and temporary GitHub outages do not create duplicate incidents.
+- [x] 6.7 Detect explicit failures, compatibility blocks, inconsistent remote state, and publication pending for two hours. Verify transient in-progress runs remain under observation without premature escalation, including after a pre-push cancellation.
+- [x] 6.8 Create one GitHub App escalation per unresolved incident using a stable hidden marker. Verify repeated checks, uncertain API responses, restarts, temporary GitHub outages, and concurrent observations behind a slow response do not create duplicate incidents.
 - [x] 6.9 Verify disabling the release job prevents new initiation while preserving reconciliation of previously accepted release commits.
 - [x] 6.10 Add release-state, failure-injection, monitor, and escalation tests under `packages/plugin-backlog/test/` and `scripts/test/`. Run the affected suites across each interrupted release phase.
 - [x] 6.11 Document recovery procedures, incident escalation, the two-hour threshold, single-machine activation, and rollback in `docs/backlog-automation.md` and `docs/releasing.md`. Format the documentation and verify each recovery path has an actionable procedure.

@@ -438,7 +438,7 @@ coordinates them and drafts the English summary. The Host owns every decision an
   observation never holds it.
 - **Recovery and escalation.** Durable state lives at `.dsh/backlog/release/state.json` and bounded
   per-run reports under `.dsh/backlog/release/reports/`; the state is atomically replaced under its
-  own state lock, excludes authentication material, and fails closed when corrupted. `status`
+  own state lock, excludes authentication material including structured or quoted JSON header values, and fails closed when corrupted. `status`
   reconciles remote `main`, the release commit trailers, tags, GitHub Release, workflow runs, and
   issue states, and recovers a missing local state from a verified release commit on `origin/main`
   including its canonical completed issues. The previous stable release tag, not a prerelease tag,
@@ -468,7 +468,9 @@ coordinates them and drafts the English summary. The Host owns every decision an
   the repository and release identity. Repeated observations and restarts update only when the
   substantive state changes and never post duplicate incidents or repetitive comments; an uncertain
   or unavailable API leaves the escalation pending locally and the next attempt checks the marker
-  before creating again.
+  before creating again. Concurrent incident checks serialize under the long publication lock so a
+  slow GitHub response cannot create a duplicate. A publication attempt cancelled before push
+  restores the previous attempt timestamp, so a later accepted push starts a fresh pending window.
 - **Activation and rollback.** Keep the plugin row and `release` job disabled until issue #55 is
   resolved, the prerequisite backlog automation is verified and archived, the GitHub App
   permissions and branch protection allow the guarded fast-forward, and the owner confirms the

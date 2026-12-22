@@ -8,6 +8,7 @@ import {
   RELEASE_REPORTS_DIR,
   RELEASE_STATE_PATH,
   readReleaseState,
+  redactReleaseSecrets,
   releaseReportFile,
   releaseStateFile,
   updateReleaseState,
@@ -152,6 +153,34 @@ describe('durable release state', () => {
     const longRun = 'a'.repeat(121)
     expect(releaseReportFile(root, longRun)).toContain(`${longRun}.json`)
     expect(releaseReportFile(root, `${longRun}-publish`)).toContain(`${longRun}-publish.json`)
+  })
+
+  it('redacts quoted and escaped authorization headers in structured diagnostics', async () => {
+    const root = await tempRoot()
+    const secret = 'synthetic-basic-secret'
+    const stderr = JSON.stringify({
+      message: 'push refused',
+      headers: { Authorization: `Basic ${secret}` },
+    })
+    const escaped = JSON.stringify({ stderr })
+    expect(redactReleaseSecrets(stderr)).not.toContain(secret)
+    expect(redactReleaseSecrets(escaped)).not.toContain(secret)
+    await writeReleaseReport(root, 'run-1', {
+      raw: stderr,
+      escaped,
+      headers: {
+        Authorization: `Basic ${secret}`,
+        nested: { ProxyAuthorization: `Basic ${secret}` },
+      },
+      token: secret,
+    })
+    const report = await readFile(releaseReportFile(root, 'run-1'), 'utf8')
+    expect(report).not.toContain(secret)
+    expect(report).toContain('[REDACTED]')
+    await updateReleaseState(root, () => stateFixture({ lastError: `remote rejected ${stderr}` }))
+    const state = await readFile(releaseStateFile(root), 'utf8')
+    expect(state).not.toContain(secret)
+    expect(state).toContain('[REDACTED]')
   })
 
   it('derives the UTC occurrence from the scheduled instant', () => {

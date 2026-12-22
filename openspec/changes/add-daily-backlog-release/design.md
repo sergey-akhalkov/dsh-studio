@@ -239,7 +239,7 @@ Store local release state at `.dsh/backlog/release/state.json` and per-run repor
 
 Record the schema version, scheduled occurrence, release baseline, planned head, selected version, prepared commit, expected issues, current phase, workflow reference, timestamps, and escalation reference.
 
-Use atomic state replacement and serialize state updates between the release task and monitor. Never persist authentication material.
+Use atomic state replacement and serialize state updates between the release task and monitor. Never persist authentication material: redact authentication header values from diagnostics whether they are plain text, structured objects, or quoted or escaped JSON. A publication cancelled before the push executes restores the previous attempt timestamps, so a later successful push starts a fresh pending threshold.
 
 The normal progression is:
 
@@ -286,7 +286,7 @@ Use the existing GitHub App issue publication mechanism to create one escalation
 
 Identify the incident using a stable hidden marker derived from the repository and release identity. Reconcile existing escalation issues before creating another one, including after an uncertain API response.
 
-Repeated observations update the existing incident only when its substantive state changes. A temporary GitHub outage leaves the escalation pending locally.
+Repeated observations update the existing incident only when its substantive state changes. A temporary GitHub outage leaves the escalation pending locally. Concurrent observations serialize escalation publication under the long publication lock, so a slow GitHub search or create response is never mistaken for a stale lock and cannot create a second issue.
 
 **Alternative considered:** Creating a fresh alert on every scheduled check. Repeated alerts would obscure the original incident and make recovery harder to track.
 
