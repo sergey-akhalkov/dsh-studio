@@ -3,6 +3,7 @@ import { parseDocument } from 'yaml';
 import { defaultCommandRunner } from './command.js';
 import { appTokenEnv, isAppAccount } from './github.js';
 import { IMPLEMENTATION_PREFIX, RELEASE_PREFIX, TARGET_BRANCH } from './implementation.js';
+import { markdownProseLines } from './release-markdown.js';
 import { readIdentity } from './state.js';
 /**
  * The daily release window and version decision.
@@ -130,7 +131,7 @@ export function nextVersion(current, bump) {
 }
 /** Every section body of one heading, up to the next heading of the same or a higher level. */
 function headingSection(text, heading) {
-    const lines = text.split(/\r?\n/u);
+    const lines = withoutComments(text).split(/\r?\n/u);
     const level = /^#+/u.exec(heading)?.[0].length ?? 3;
     const bodies = [];
     for (let index = 0; index < lines.length; index += 1) {
@@ -170,7 +171,7 @@ export function proposalSummary(text) {
 function compatibilityConcerns(text) {
     const concerns = [];
     for (const line of withoutComments(text).split(/\r?\n/u)) {
-        const match = /^\s*(?:unresolved\s+)?compatibility concern:\s*(.+)$/iu.exec(line);
+        const match = /^\s*(?:[-*+]\s+)?(?:unresolved\s+)?compatibility concern:\s*(.+)$/iu.exec(line);
         if (match?.[1] !== undefined && match[1].trim() !== '')
             concerns.push(match[1].trim());
     }
@@ -242,7 +243,7 @@ function hasBreakingDeclaration(text) {
  * decision the owner makes.
  */
 export function classifyChangeText(text) {
-    const newCapabilities = withoutComments(headingSection(text, '### New Capabilities'));
+    const newCapabilities = headingSection(text, '### New Capabilities');
     const removed = headingSection(text, '### Removed Capabilities');
     const added = headingSection(text, '## ADDED Requirements');
     const removedRequirements = headingSection(text, '## REMOVED Requirements');
@@ -290,13 +291,12 @@ function declaresSkipSpecs(text) {
 }
 /**
  * An explicit classification a commit message declares outside OpenSpec:
- * conventional `feat:` describes a feature, and any `!` or `BREAKING CHANGE:`
- * marker describes a breaking change.
+ * conventional `feat:` describes a feature, and any `!` or substantive
+ * BREAKING declaration describes a breaking change.
  */
 export function declaredClassification(subject, body) {
     const title = subject.trim();
-    const breaking = /^[a-z]+(?:\([^)]*\))?!:?/iu.test(title) ||
-        /^(?:BREAKING[ -]CHANGE):/imu.test(`${title}\n${body}`);
+    const breaking = /^[a-z]+(?:\([^)]*\))?!:?/iu.test(title) || hasBreakingDeclaration(`${title}\n${body}`);
     if (breaking)
         return 'breaking';
     return /^(?:feat|feature)(?:\([^)]*\))?:/iu.test(title) ? 'feature' : undefined;
@@ -417,10 +417,10 @@ export async function competingReleasePullRequest(input) {
     }
     return undefined;
 }
-/** The issues one pull request body names with a standalone `Refs` line. */
+/** The issues one pull request body names with a standalone `Refs` line in Markdown prose. */
 export function attributedIssues(body) {
     const found = new Set();
-    for (const line of body.split(/\r?\n/u)) {
+    for (const line of markdownProseLines(body)) {
         const match = /^Refs #(\d+)$/u.exec(line.trim());
         if (match?.[1] !== undefined)
             found.add(Number(match[1]));
@@ -793,6 +793,7 @@ export async function planReleaseWindow(input) {
                     reason: `the archived change ${directory} is incomplete: ${artifact} is missing from ${head}`,
                 });
             }
+            recordedConcerns.push(...compatibilityConcerns(shownArtifact.stdout));
         }
         const listed = await input.git.run('git', ['ls-tree', '-r', '--name-only', head, '--', `${directory}/specs`], options);
         if (listed.exitCode !== 0) {
@@ -815,6 +816,7 @@ export async function planReleaseWindow(input) {
                 });
             }
             deltaTexts.set(capability, shown.stdout);
+            recordedConcerns.push(...compatibilityConcerns(shown.stdout));
         }
         const declared = declaredCapabilities(proposal);
         const missing = declared.filter((capability) => !deltaTexts.has(capability));

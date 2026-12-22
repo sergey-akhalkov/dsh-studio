@@ -3,7 +3,7 @@ import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promise
 import { basename, dirname, join } from 'node:path';
 import { samePath } from './checkout.js';
 import { DEFAULT_CLAIM_TTL_MS, renewClaim } from './claim.js';
-import { commandInvocation } from './command.js';
+import { commandInvocation, RELEASE_TIMEOUT_MS, withTimeout, } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv, isAppAccount, isAppLogin } from './github.js';
 import { deliverPublishedChange } from './issue-delivery.js';
@@ -5076,7 +5076,8 @@ export async function openReleasePullRequest(input) {
         return { ok: false, reason: beforePrepare };
     // Recompute and write the shared version through the repository's own
     // release preparation, then commit only its prepared files on this branch.
-    const prepared = await input.git.run(process.execPath, [
+    const releaseRunner = withTimeout(input.git, RELEASE_TIMEOUT_MS);
+    const prepared = await releaseRunner.run(process.execPath, [
         join(input.root, 'scripts', 'release-prepare.ts'),
         '--version',
         input.version,
@@ -5114,7 +5115,7 @@ export async function openReleasePullRequest(input) {
         };
     }
     const validationInvocation = commandInvocation('pnpm', ['validate']);
-    const validated = await input.git.run(validationInvocation.command, validationInvocation.args, {
+    const validated = await releaseRunner.run(validationInvocation.command, validationInvocation.args, {
         cwd: input.root,
         ...signal,
     });

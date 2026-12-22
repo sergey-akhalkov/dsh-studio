@@ -106,8 +106,8 @@ export interface ChangeClassification {
 export declare function classifyChangeText(text: string): ChangeClassification;
 /**
  * An explicit classification a commit message declares outside OpenSpec:
- * conventional `feat:` describes a feature, and any `!` or `BREAKING CHANGE:`
- * marker describes a breaking change.
+ * conventional `feat:` describes a feature, and any `!` or substantive
+ * BREAKING declaration describes a breaking change.
  */
 export declare function declaredClassification(subject: string, body: string): 'breaking' | 'feature' | undefined;
 export declare function competingReleasePullRequest(input: {
@@ -119,7 +119,7 @@ export declare function competingReleasePullRequest(input: {
         readonly signal?: AbortSignal;
     };
 }): Promise<number | undefined>;
-/** The issues one pull request body names with a standalone `Refs` line. */
+/** The issues one pull request body names with a standalone `Refs` line in Markdown prose. */
 export declare function attributedIssues(body: string): number[];
 /**
  * The release plan for the pinned `origin/main` head.
