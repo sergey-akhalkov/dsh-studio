@@ -1,12 +1,13 @@
 /**
  * Shared GitHub Actions evidence for confirmed release closeout completion.
  *
- * The close-issues job succeeding in the original push run (any attempt), or a
- * later successful `release recovery <sha> close-issues` dispatch, proves the
- * closeout stage completed. Run-level success alone is insufficient: a rerun
- * can skip close-issues when the Release already exists. Current issue state
- * alone cannot distinguish an interrupted closeout from an owner reopening a
- * released issue.
+ * The close-issues job succeeding in the original push run (any attempt), or in
+ * a verified later successful recovery dispatch for any recovery stage, proves
+ * the closeout stage completed. Run-level success alone is insufficient: a
+ * rerun can skip close-issues when the Release already exists. Unreadable job
+ * evidence is unavailable evidence, never confirmed non-completion. Current
+ * issue state alone cannot distinguish an interrupted closeout from an owner
+ * reopening a released issue.
  */
 
 export interface CloseoutCommandResult {
@@ -57,13 +58,13 @@ function runAttempt(entry: Record<string, unknown>): number {
   return Number.isSafeInteger(value) && value >= 1 ? value : 1
 }
 
-function closeoutJobSucceeded(payload: unknown): boolean {
+function closeoutJobOutcome(payload: unknown): 'success' | 'none' | undefined {
   const jobs = Array.isArray(payload)
     ? payload
     : isRecord(payload) && Array.isArray(payload.jobs)
       ? payload.jobs
       : undefined
-  if (jobs === undefined) return false
+  if (jobs === undefined) return undefined
   return jobs.some(
     (job) =>
       isRecord(job) &&
@@ -71,30 +72,52 @@ function closeoutJobSucceeded(payload: unknown): boolean {
       job.conclusion === 'success' &&
       (job.status === undefined || job.status === 'completed'),
   )
+    ? 'success'
+    : 'none'
 }
 
-/** Confirm the original push run's close-issues job succeeded in any attempt. */
-function pushRunCloseoutConfirmed(
+type JobProof =
+  | { readonly status: 'confirmed' }
+  | { readonly status: 'not_completed' }
+  | { readonly status: 'unavailable'; readonly reason: string }
+
+/** Read one run's closeout job outcome across every attempt, newest first. */
+function runCloseoutProof(
   command: CloseoutCommand,
   run: Record<string, unknown> | undefined,
-): boolean {
-  if (run === undefined) return false
+): JobProof {
+  if (run === undefined) return { status: 'not_completed' }
   const id = runNumericId(run)
-  if (id === undefined) return false
+  if (id === undefined) {
+    return { status: 'unavailable', reason: 'a release workflow run has no readable run id' }
+  }
   const latestAttempt = runAttempt(run)
+  let unavailable: string | undefined
   for (let attempt = latestAttempt; attempt >= 1; attempt -= 1) {
     const args = ['run', 'view', String(id)]
     if (latestAttempt > 1) args.push('--attempt', String(attempt))
     args.push('--json', 'jobs')
     const viewed = command('gh', args)
-    if (viewed.status !== 0) continue
+    if (viewed.status !== 0) {
+      unavailable ??= `the close-issues job evidence for run ${String(id)} attempt ${String(attempt)} could not be read: ${detailOf(viewed) || `exit ${String(viewed.status ?? 'none')}`}`
+      continue
+    }
+    let parsed: unknown
     try {
-      if (closeoutJobSucceeded(JSON.parse(viewed.stdout))) return true
+      parsed = JSON.parse(viewed.stdout)
     } catch {
-      // An unreadable job list cannot confirm the closeout job succeeded.
+      unavailable ??= `the close-issues job evidence for run ${String(id)} attempt ${String(attempt)} returned unreadable JSON`
+      continue
+    }
+    const outcome = closeoutJobOutcome(parsed)
+    if (outcome === 'success') return { status: 'confirmed' }
+    if (outcome === undefined) {
+      unavailable ??= `the close-issues job evidence for run ${String(id)} attempt ${String(attempt)} returned no job list`
     }
   }
-  return false
+  return unavailable === undefined
+    ? { status: 'not_completed' }
+    : { status: 'unavailable', reason: unavailable }
 }
 
 function runLaterThan(
@@ -172,9 +195,8 @@ export function confirmedCloseoutCompletion(input: {
       originalPushRun = entry
     }
   }
-  if (pushRunCloseoutConfirmed(input.command, originalPushRun)) {
-    return { ok: true, completed: true }
-  }
+  let evidence = runCloseoutProof(input.command, originalPushRun)
+  if (evidence.status === 'confirmed') return { ok: true, completed: true }
   const recovery = readRuns({
     command: input.command,
     repository: input.repository,
@@ -195,10 +217,11 @@ export function confirmedCloseoutCompletion(input: {
     }
     const match = RECOVERY_TITLE.exec(entry.displayTitle.trim())
     if (match === null || match[1] !== input.sha) continue
-    if (match[2] !== 'close-issues') continue
-    if (originalPushRun === undefined || runLaterThan(entry, originalPushRun)) {
-      return { ok: true, completed: true }
-    }
+    if (originalPushRun !== undefined && !runLaterThan(entry, originalPushRun)) continue
+    const proof = runCloseoutProof(input.command, entry)
+    if (proof.status === 'confirmed') return { ok: true, completed: true }
+    if (evidence.status !== 'unavailable' && proof.status === 'unavailable') evidence = proof
   }
+  if (evidence.status === 'unavailable') return { ok: false, reason: evidence.reason }
   return { ok: true, completed: false }
 }
