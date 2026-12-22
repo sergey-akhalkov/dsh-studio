@@ -75,6 +75,9 @@ export function listedCommits(evidence) {
 /** Markdown characters that could change links, code, HTML, or table structure. */
 const MARKDOWN_SYNTAX = /[`~[\]<>\\|]/u;
 const MARKDOWN_CONTROL = /[`~[\]<>\\|]/gu;
+/** Automatic links that GitHub Markdown turns into anchors without explicit link syntax. */
+const SUMMARY_LINK = /(?:\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\bmailto:|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/iu;
+const SUMMARY_LINKS = /(?:\b[a-z][a-z0-9+.-]*:\/\/[^\s<>]+|\bwww\.[^\s<>]+|\bmailto:[^\s<>]+|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/giu;
 const INVISIBLE = /\p{Cc}|\p{Cf}|\u034F|\u115F|\u1160|\u17B4|\u17B5|[\u180B-\u180F]|\u3164|[\uFE00-\uFE0F]|\uFEFF|\uFFA0/gu;
 /** Common HTML entities whose rendered characters matter to visible prose. */
 const NAMED_ENTITIES = {
@@ -157,6 +160,7 @@ function decodeEntities(text) {
 /** The visible prose a Markdown renderer shows after HTML entities and invisible characters are resolved. */
 function visibleText(text) {
     return decodeEntities(text)
+        .replace(/&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);/gu, ' ')
         .replace(/<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu, ' ')
         .replace(INVISIBLE, '')
         .replace(/\s+/gu, ' ')
@@ -167,9 +171,26 @@ function plainText(text) {
     return text
         .replace(/<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu, ' ')
         .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
-        .replace(/https?:\/\/\S+/gu, ' ')
+        .replace(SUMMARY_LINKS, ' ')
         .replace(INVISIBLE, '')
         .replace(MARKDOWN_CONTROL, ' ');
+}
+/** Markdown setext, thematic-break, and table rules that can turn or split prose into structure. */
+function isMarkdownRule(line) {
+    const compact = line.replace(/[ \t]/gu, '');
+    return compact !== '' && (/^[-=]+$/u.test(compact) || /^(?:-{3,}|\*{3,}|_{3,})$/u.test(compact));
+}
+function stripSummaryPrefixes(text) {
+    let current = text.trim();
+    for (;;) {
+        const next = current
+            .replace(/^(?:>\s*)+/u, '')
+            .replace(/^(?:[-+*]|\d+[.)])\s+/u, '')
+            .trim();
+        if (next === current)
+            return current;
+        current = next;
+    }
 }
 /**
  * Reduce the skill's draft to plain summary lines. Headings, comments, reference
@@ -181,13 +202,17 @@ function summaryLines(draft) {
         .split(/\r?\n/u)
         .map((line) => line.trim())
         .filter((line) => line !== '' &&
-        !line.startsWith('#') &&
+        !/^#{1,6}(?:\s|$)/u.test(line) &&
         !line.includes('<!--') &&
-        !/^\s{0,3}\[[^\]]+\]:/u.test(line))
-        .map((line) => plainText(line)
-        .replace(/^\s*(?:[-+*]|\d+[.)])\s+/u, ' ')
-        .replace(/\s+/gu, ' ')
-        .trim())
+        !/^\s{0,3}\[[^\]]+\]:/u.test(line) &&
+        !isMarkdownRule(line))
+        .map((line) => stripSummaryPrefixes(plainText(line)))
+        .map((line) => {
+        if (line === '' || /^#{1,6}(?:\s|$)/u.test(line) || isMarkdownRule(line)) {
+            return '';
+        }
+        return line.replace(/\s+/gu, ' ').trim();
+    })
         .filter((line) => visibleText(line) !== '')
         .map((line) => line.slice(0, MAX_SUMMARY_LINE_LENGTH))
         .slice(0, MAX_SUMMARY_LINES);
@@ -201,11 +226,25 @@ function oneLine(text) {
         .replace(/<!--[\s\S]*?-->/gu, '')
         .replace(/<!--|-->/gu, '')
         .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
-        .replace(/https?:\/\/\S+/giu, ' ')
+        .replace(SUMMARY_LINKS, ' ')
         .replace(MARKDOWN_CONTROL, ' ')
         .replace(/\s+/gu, ' ')
         .trim()
         .slice(0, MAX_SUMMARY_LINE_LENGTH);
+}
+function changeLine(change) {
+    return `- \`${oneLine(change.name)}\` (\`${oneLine(change.directory)}\`)`;
+}
+function pullRequestLine(pullRequest) {
+    const title = oneLine(pullRequest.title);
+    return title === ''
+        ? `- #${String(pullRequest.number)}`
+        : `- #${String(pullRequest.number)} ${title}`;
+}
+function directCommitLine(commit) {
+    const subject = oneLine(commit.subject);
+    const prefix = `- \`${commit.sha.slice(0, 12)}\``;
+    return subject === '' ? prefix : `${prefix} ${subject}`;
 }
 /**
  * Render the tracked notes file from verified evidence and the skill's summary.
@@ -226,10 +265,10 @@ export function renderReleaseNotes(evidence, draft) {
     if (evidence.changes.length > 0 || evidence.pullRequests.length > 0) {
         lines.push('## Changes', '');
         for (const change of evidence.changes) {
-            lines.push(`- \`${oneLine(change.name)}\` (\`${oneLine(change.directory)}\`)`);
+            lines.push(changeLine(change));
         }
         for (const pullRequest of evidence.pullRequests) {
-            lines.push(`- #${String(pullRequest.number)} ${oneLine(pullRequest.title)}`);
+            lines.push(pullRequestLine(pullRequest));
         }
         lines.push('');
     }
@@ -237,7 +276,7 @@ export function renderReleaseNotes(evidence, draft) {
     if (direct.length > 0) {
         lines.push('## Direct commits', '');
         for (const commit of direct) {
-            lines.push(`- \`${commit.sha.slice(0, 12)}\` ${oneLine(commit.subject)}`);
+            lines.push(directCommitLine(commit));
         }
         lines.push('');
     }
@@ -253,7 +292,10 @@ function summaryOf(text) {
 }
 function isPlainSummaryLine(line) {
     const text = line.trim();
-    return !MARKDOWN_SYNTAX.test(text) && !/^(?:#{1,6}\s|>|[-+*]\s|\d+[.)]\s)/u.test(text);
+    return (!/^(?: {4}|\t)/u.test(line) &&
+        !MARKDOWN_SYNTAX.test(text) &&
+        !/^(?:#{1,6}(?:\s|$)|>|[-+*]\s|\d+[.)]\s)/u.test(text) &&
+        !isMarkdownRule(text));
 }
 /** Frequent English prose words; product names and technical tokens are not evidence of English. */
 const ENGLISH_WORDS = new Set(`
@@ -393,9 +435,7 @@ function meaningfulEnglishSummary(summary) {
     const text = visibleText(summary.join(' '));
     let foreignLetters = 0;
     let proseLetters = 0;
-    let proseWords = 0;
     let commonWords = 0;
-    let properTokens = 0;
     let previousEnd = 0;
     for (const match of text.matchAll(/[\p{L}]+(?:['’][\p{L}]+)*/gu)) {
         const word = match[0];
@@ -411,19 +451,17 @@ function meaningfulEnglishSummary(summary) {
         const startsUpper = /^\p{Lu}/u.test(word);
         const allUpper = word.length >= 2 && letters === letters.toUpperCase() && /[A-Z]/u.test(letters);
         if (allUpper || (startsUpper && !sentenceStart && word.length > 1)) {
-            properTokens += 1;
             continue;
         }
-        proseWords += 1;
         proseLetters += letters.length;
         if (ENGLISH_WORDS.has(word.toLowerCase().replace(/’/gu, "'")))
             commonWords += 1;
     }
-    if (proseWords === 0 || commonWords === 0)
+    if (commonWords < 2)
         return false;
     if (foreignLetters > 0)
-        return commonWords >= 2 && proseLetters > foreignLetters;
-    return commonWords >= 2 || (properTokens > 0 && commonWords * 2 >= proseWords);
+        return proseLetters > foreignLetters;
+    return true;
 }
 function sectionLines(lines, heading) {
     const start = lines.findIndex((line) => line.trim() === heading);
@@ -444,6 +482,80 @@ const KNOWN_HEADINGS = [
     '## Direct commits',
     '## Comparison',
 ];
+/**
+ * Require the document's issue links to match the eligible completed set
+ * exactly. Both the Host and CI use this rule so a substituted, omitted,
+ * duplicated, foreign, or misplaced link is refused before publication.
+ */
+function validateExpectedIssueLinks(normalized, lines, expected, problems) {
+    if (expected.issues === undefined)
+        return;
+    const repository = expected.repository?.trim();
+    const wanted = new Set(expected.issues);
+    const canonicalLines = new Set();
+    if (repository !== undefined && repository !== '') {
+        for (const issue of wanted) {
+            canonicalLines.add(`- [#${String(issue)}](${issueUrl(repository, issue)})`);
+        }
+    }
+    const isCanonicalWanted = (line) => {
+        if (canonicalLines.size > 0)
+            return canonicalLines.has(line);
+        const issue = canonicalIssueNumber(line, repository);
+        return issue !== undefined && wanted.has(issue);
+    };
+    const issueSection = sectionLines(lines, '## Completed issues') ?? [];
+    const linked = new Map();
+    for (const line of issueSection) {
+        const issue = canonicalIssueNumber(line, repository);
+        if (issue !== undefined) {
+            if (!wanted.has(issue)) {
+                problems.push(`the notes link an unexpected issue #${String(issue)}`);
+            }
+            else {
+                linked.set(issue, (linked.get(issue) ?? 0) + 1);
+            }
+            continue;
+        }
+        const referenced = /\/issues\/(\d+)/iu.exec(line)?.[1];
+        if (referenced !== undefined && !wanted.has(Number(referenced))) {
+            problems.push(`the notes link an unexpected issue #${referenced}`);
+        }
+        else {
+            problems.push('the completed-issues section carries an unexpected line');
+        }
+    }
+    const totalIssueLines = lines.filter(isCanonicalWanted).length;
+    const sectionIssueLines = issueSection.filter(isCanonicalWanted).length;
+    if (totalIssueLines !== sectionIssueLines) {
+        problems.push('the notes link a completed issue outside the completed-issues list');
+    }
+    for (const line of lines) {
+        if (isCanonicalWanted(line))
+            continue;
+        for (const match of line.matchAll(/https?:\/\/github\.com\/([^/\s)>`]+)\/([^/\s)>`]+)\/issues\/(\d+)/giu)) {
+            const linkRepository = `${match[1] ?? ''}/${match[2] ?? ''}`;
+            const issue = Number(match[3]);
+            if ((repository !== undefined && repository !== '' && linkRepository !== repository) ||
+                !wanted.has(issue)) {
+                problems.push(`the notes link an unexpected issue #${match[3] ?? ''}`);
+            }
+            else {
+                problems.push(`the notes link issue #${match[3] ?? ''} outside the completed-issues list`);
+            }
+        }
+    }
+    for (const issue of wanted) {
+        const count = linked.get(issue) ?? 0;
+        if (count === 0)
+            problems.push(`the notes omit the eligible issue #${String(issue)}`);
+        else if (count > 1)
+            problems.push(`the notes link issue #${String(issue)} more than once`);
+    }
+    if (wanted.size === 0 && /github\.com\/[^)\s]+\/issues\/\d+/iu.test(normalized)) {
+        problems.push('the notes link an issue although the release completed none');
+    }
+}
 function escapeRegExp(text) {
     return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
@@ -481,12 +593,12 @@ function isCanonicalPullRequestLine(line) {
         return false;
     if (/[[\]`~\\|]/u.test(line))
         return false;
-    return /^- #\d+ \S.*$/u.test(line);
+    return /^- #\d+(?: \S.*)?$/u.test(line);
 }
 function isCanonicalDirectLine(line) {
     if (/https?:\/\//iu.test(line) || /\]\(/u.test(line))
         return false;
-    const match = /^- `([0-9a-f]{12})` (.*)$/u.exec(line);
+    const match = /^- `([0-9a-f]{12})`(?: (\S.*))?$/u.exec(line);
     if (match === null)
         return false;
     const subject = match[2] ?? '';
@@ -589,7 +701,7 @@ export function validateReleaseNotesDocument(text, expected) {
     if (rawSummary.some((line) => line.trim() !== '' && !isPlainSummaryLine(line))) {
         problems.push('the notes carry Markdown structure in the summary');
     }
-    if (rawSummary.some((line) => /https?:\/\//iu.test(line))) {
+    if (rawSummary.some((line) => SUMMARY_LINK.test(line))) {
         problems.push('the notes carry a link in the summary');
     }
     if (!meaningfulEnglishSummary(summaryLines(rawSummary.join('\n')))) {
@@ -666,6 +778,7 @@ export function validateReleaseNotesDocument(text, expected) {
     if (!seenHeadings.includes('## Comparison')) {
         problems.push('the tracked release notes omit the comparison section');
     }
+    validateExpectedIssueLinks(normalized, lines, expected, problems);
     return problems;
 }
 /**
@@ -678,75 +791,21 @@ export function validateReleaseNotes(text, evidence) {
         baselineTag: evidence.baseline.tag,
         head: evidence.head,
         repository: evidence.repository,
+        issues: evidence.issues,
     });
     const normalized = text.replace(/\r\n/gu, '\n');
     const lines = normalized.split('\n');
-    const canonicalIssueLines = new Map();
-    for (const issue of evidence.issues) {
-        canonicalIssueLines.set(issue, `- [#${String(issue)}](${issueUrl(evidence.repository, issue)})`);
-    }
-    const linked = new Map();
-    const canonicalSet = new Set(canonicalIssueLines.values());
-    const issueSection = sectionLines(lines, '## Completed issues') ?? [];
-    for (const line of issueSection) {
-        const canonical = [...canonicalIssueLines.entries()].find(([, expected]) => expected === line);
-        if (canonical !== undefined)
-            continue;
-        const match = /\/issues\/(\d+)/iu.exec(line);
-        if (match?.[1] !== undefined && !evidence.issues.includes(Number(match[1]))) {
-            problems.push(`the notes link an unexpected issue #${match[1]}`);
-        }
-        else {
-            problems.push('the completed-issues section carries an unexpected line');
-        }
-    }
-    for (const line of issueSection) {
-        if (!canonicalSet.has(line))
-            continue;
-        const issue = [...canonicalIssueLines.entries()].find(([, expected]) => expected === line)?.[0];
-        if (issue !== undefined)
-            linked.set(issue, (linked.get(issue) ?? 0) + 1);
-    }
-    const totalIssueLines = lines.filter((line) => canonicalSet.has(line)).length;
-    const sectionIssueLines = issueSection.filter((line) => canonicalSet.has(line)).length;
-    if (totalIssueLines !== sectionIssueLines) {
-        problems.push('the notes link a completed issue outside the completed-issues list');
-    }
-    for (const line of lines) {
-        if (canonicalSet.has(line))
-            continue;
-        for (const match of line.matchAll(/https?:\/\/github\.com\/([^/\s)>`]+)\/([^/\s)>`]+)\/issues\/(\d+)/giu)) {
-            const repository = `${match[1] ?? ''}/${match[2] ?? ''}`;
-            const issue = Number(match[3]);
-            if (repository !== evidence.repository || !evidence.issues.includes(issue)) {
-                problems.push(`the notes link an unexpected issue #${String(issue)}`);
-            }
-            else {
-                problems.push(`the notes link issue #${String(issue)} outside the completed-issues list`);
-            }
-        }
-    }
-    for (const issue of evidence.issues) {
-        const count = linked.get(issue) ?? 0;
-        if (count === 0)
-            problems.push(`the notes omit the eligible issue #${String(issue)}`);
-        else if (count > 1)
-            problems.push(`the notes link issue #${String(issue)} more than once`);
-    }
-    if (evidence.issues.length === 0 && /github\.com\/[^)\s]+\/issues\/\d+/iu.test(normalized)) {
-        problems.push('the notes link an issue although the release completed none');
-    }
     const changeSection = sectionLines(lines, '## Changes') ?? [];
     const changeSet = new Set(changeSection);
     const expectedChanges = new Set();
     for (const change of evidence.changes) {
-        const line = `- \`${oneLine(change.name)}\` (\`${oneLine(change.directory)}\`)`;
+        const line = changeLine(change);
         expectedChanges.add(line);
         if (!changeSet.has(line))
             problems.push(`the notes omit the change ${change.name}`);
     }
     for (const pullRequest of evidence.pullRequests) {
-        const line = `- #${String(pullRequest.number)} ${oneLine(pullRequest.title)}`;
+        const line = pullRequestLine(pullRequest);
         expectedChanges.add(line);
         if (!changeSet.has(line)) {
             problems.push(`the notes omit the pull request #${String(pullRequest.number)}`);
@@ -760,7 +819,7 @@ export function validateReleaseNotes(text, evidence) {
     const directSet = new Set(directSection);
     const expectedDirect = new Set();
     for (const commit of listedCommits(evidence)) {
-        const line = `- \`${commit.sha.slice(0, 12)}\` ${oneLine(commit.subject)}`;
+        const line = directCommitLine(commit);
         expectedDirect.add(line);
         if (!directSet.has(line)) {
             problems.push(`the notes omit the direct commit ${commit.sha.slice(0, 12)}`);

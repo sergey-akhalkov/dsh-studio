@@ -66,6 +66,17 @@ export interface ReleasePlannerInput {
     readonly concerns?: readonly string[];
     readonly signal?: AbortSignal;
 }
+export declare function paginatedGhApi(input: {
+    readonly gh: CommandRunner;
+    readonly root: string;
+    readonly tokenOptions: {
+        readonly cwd: string;
+        readonly env?: NodeJS.ProcessEnv;
+        readonly signal?: AbortSignal;
+    };
+    readonly endpoint: string;
+    readonly what: string;
+}): Promise<unknown[]>;
 /** The next version for a bump; a prerelease releases its own core version on a patch batch. */
 export declare function nextVersion(current: string, bump: ReleaseBump): string;
 /** A bounded plain-text summary of one archived proposal for release notes. */

@@ -224,11 +224,12 @@ async function removeStaleGuard(guard, observed, staleMs = STATE_LOCK_STALE_MS) 
  */
 export async function withStateLock(file, action, options = {}) {
     const staleMs = options.staleMs ?? STATE_LOCK_STALE_MS;
+    const waitMs = options.waitMs ?? STATE_LOCK_TIMEOUT_MS;
     const guard = `${file}.guard`;
     const recovery = `${guard}.recovery`;
     const token = `${process.pid}-${randomUUID()}`;
     await mkdir(dirname(guard), { recursive: true });
-    const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS;
+    const deadline = Date.now() + waitMs;
     for (;;) {
         if (await createGuard(guard, token))
             break;
@@ -848,6 +849,9 @@ export function withPublicationLock(root, job, action) {
     // guard heartbeat if a run can legitimately outlive it.
     return withStateLock(publicationFile(root, job), action, {
         staleMs: PUBLICATION_LOCK_STALE_MS,
+        // A concurrent observer waits through the same slow-search/create bound
+        // before re-reading the marker, so deduplication stays serialized.
+        waitMs: PUBLICATION_LOCK_STALE_MS,
     });
 }
 /** Update one job's publication record atomically. */

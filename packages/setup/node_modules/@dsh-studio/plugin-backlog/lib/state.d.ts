@@ -33,6 +33,7 @@ export declare function writeJsonFile(file: string, value: unknown): Promise<voi
  */
 export declare function withStateLock<T>(file: string, action: () => Promise<T>, options?: {
     readonly staleMs?: number;
+    readonly waitMs?: number;
 }): Promise<T>;
 /** The ownership pair one fact or record belongs to. */
 export interface Owner {

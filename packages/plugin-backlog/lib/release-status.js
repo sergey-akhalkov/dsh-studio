@@ -56,7 +56,45 @@ function workflowRunFrom(value) {
         ...(conclusion === undefined ? {} : { conclusion }),
     };
 }
-/** Parse the trailers of one release commit message; all three must be present. */
+function runNumericId(entry) {
+    const id = entry.databaseId;
+    const value = typeof id === 'number' ? id : typeof id === 'string' && /^\d+$/u.test(id) ? Number(id) : NaN;
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+function runCreatedAt(entry) {
+    if (typeof entry.createdAt !== 'string')
+        return undefined;
+    const at = Date.parse(entry.createdAt);
+    return Number.isNaN(at) ? undefined : at;
+}
+/** Whether one workflow run is ordered after another; unreadable order never confirms a recovery. */
+function runLaterThan(candidate, original) {
+    const candidateId = runNumericId(candidate);
+    const originalId = runNumericId(original);
+    if (candidateId !== undefined && originalId !== undefined)
+        return candidateId > originalId;
+    const candidateAt = runCreatedAt(candidate);
+    const originalAt = runCreatedAt(original);
+    if (candidateAt !== undefined && originalAt !== undefined)
+        return candidateAt > originalAt;
+    return false;
+}
+function parseIssueNumberList(raw) {
+    const tokens = raw === '' ? [] : raw.split(',').map((token) => token.trim());
+    const issues = [];
+    let previous = 0;
+    for (const token of tokens) {
+        if (!/^[1-9]\d*$/u.test(token))
+            return undefined;
+        const issue = Number(token);
+        if (!Number.isSafeInteger(issue) || issue <= previous)
+            return undefined;
+        previous = issue;
+        issues.push(issue);
+    }
+    return issues.length === 0 ? undefined : issues;
+}
+/** Parse the trailers of one release commit message; the three release identity trailers must be present. */
 function releaseTrailers(body) {
     const field = (name) => {
         for (const line of body.split(/\r?\n/u)) {
@@ -70,6 +108,7 @@ function releaseTrailers(body) {
     const baselineTag = field('Release-Base');
     const head = field('Release-Head');
     const occurrence = field('Backlog-Occurrence');
+    const excludedRaw = field('Release-Excluded-Issues');
     if (version === undefined || baselineTag === undefined || head === undefined)
         return undefined;
     if (!VERSION.test(version) || !STABLE_TAG.test(baselineTag) || !SHA.test(head))
@@ -84,7 +123,20 @@ function releaseTrailers(body) {
             return undefined;
         }
     }
-    return { version, baselineTag, head, ...(occurrence === undefined ? {} : { occurrence }) };
+    let excludedIssues;
+    if (excludedRaw !== undefined) {
+        const parsed = parseIssueNumberList(excludedRaw);
+        if (parsed === undefined)
+            return undefined;
+        excludedIssues = parsed;
+    }
+    return {
+        version,
+        baselineTag,
+        head,
+        ...(occurrence === undefined ? {} : { occurrence }),
+        ...(excludedIssues === undefined ? {} : { excludedIssues }),
+    };
 }
 function logRecords(text) {
     const records = [];
@@ -113,8 +165,9 @@ async function canonicalIssuesOf(input) {
         '--',
         'openspec/changes/archive/',
     ], input.options);
-    if (log.exitCode !== 0)
-        return undefined;
+    if (log.exitCode !== 0) {
+        fail(`the archived proposals of the release window could not be read${log.timedOut === true ? ' (timed out)' : ''}: ${firstLine(log.stderr)}`);
+    }
     const directories = new Set();
     for (const line of log.stdout.split(/\r?\n/u)) {
         const match = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u.exec(line.trim());
@@ -124,8 +177,9 @@ async function canonicalIssuesOf(input) {
     const issues = new Set();
     for (const directory of [...directories].sort()) {
         const shown = await input.git.run('git', ['show', `${input.sha}:openspec/changes/archive/${directory}/proposal.md`], input.options);
-        if (shown.exitCode !== 0)
-            return undefined;
+        if (shown.exitCode !== 0) {
+            fail(`the archived proposal ${directory} could not be read: ${firstLine(shown.stderr)}`);
+        }
         for (const line of shown.stdout.split(/\r?\n/u)) {
             const issue = /^Fixes #(\d+)$/u.exec(line)?.[1];
             if (issue !== undefined)
@@ -154,8 +208,9 @@ async function reconstructState(input) {
         if (trailers === undefined)
             continue;
         const shown = await input.git.run('git', ['show', `${record.sha}:package.json`], options);
-        if (shown.exitCode !== 0)
-            continue;
+        if (shown.exitCode !== 0) {
+            fail(`the manifest of detected release commit ${record.sha} could not be read${shown.timedOut === true ? ' (timed out)' : ''}: ${firstLine(shown.stderr)}`);
+        }
         let version = '';
         try {
             const parsed = JSON.parse(shown.stdout);
@@ -167,31 +222,35 @@ async function reconstructState(input) {
         if (version !== trailers.version)
             continue;
         const parents = await input.git.run('git', ['rev-list', '--parents', '-n', '1', record.sha], options);
+        if (parents.exitCode !== 0) {
+            fail(`the parents of detected release commit ${record.sha} could not be read: ${firstLine(parents.stderr)}`);
+        }
         const ids = parents.stdout
             .trim()
             .split(/\s+/u)
             .filter((value) => value !== '');
-        if (parents.exitCode !== 0 ||
-            ids.length !== 2 ||
-            ids[0] !== record.sha ||
-            ids[1] !== trailers.head) {
+        if (ids.length !== 2 || ids[0] !== record.sha || ids[1] !== trailers.head) {
             continue;
         }
         const tree = await input.git.run('git', ['rev-parse', `${record.sha}^{tree}`], options);
+        if (tree.exitCode !== 0) {
+            fail(`the tree of detected release commit ${record.sha} could not be read: ${firstLine(tree.stderr)}`);
+        }
         const treeSha = tree.stdout.trim();
-        if (tree.exitCode !== 0 || !SHA.test(treeSha))
+        if (!SHA.test(treeSha))
             continue;
         const base = await input.git.run('git', ['rev-parse', '--verify', `refs/tags/${trailers.baselineTag}^{commit}`], options);
-        if (base.exitCode !== 0)
-            continue;
-        const expectedIssues = await canonicalIssuesOf({
+        if (base.exitCode !== 0) {
+            fail(`the baseline tag ${trailers.baselineTag} of detected release commit ${record.sha} could not be read: ${firstLine(base.stderr)}`);
+        }
+        const canonicalIssues = await canonicalIssuesOf({
             git: input.git,
             options,
             baselineTag: trailers.baselineTag,
-            sha: record.sha,
+            sha: trailers.head,
         });
-        if (expectedIssues === undefined)
-            continue;
+        const excluded = new Set(trailers.excludedIssues ?? []);
+        const expectedIssues = canonicalIssues.filter((issue) => !excluded.has(issue));
         const at = new Date(input.now).toISOString();
         return {
             schemaVersion: 1,
@@ -263,16 +322,20 @@ export async function observeRelease(input) {
     const nowMs = input.now ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const stored = input.state ?? (await readReleaseState(input.root));
-    const repository = input.repository ?? stored?.repository ?? '';
-    const state = stored ??
-        (await reconstructState({
+    const savedRepository = stored?.repository.trim() ?? '';
+    const repository = savedRepository !== '' ? savedRepository : (input.repository?.trim() ?? '');
+    const state = stored === undefined
+        ? await reconstructState({
             root: input.root,
             git: input.git,
             repository,
             head: remoteMain,
             now: nowMs,
             ...(input.signal === undefined ? {} : { signal: input.signal }),
-        }));
+        })
+        : stored.repository === repository
+            ? stored
+            : { ...stored, repository };
     if (state === undefined) {
         return {
             found: false,
@@ -360,16 +423,21 @@ export async function observeRelease(input) {
         uncertain.push('release');
     }
     let workflowRun;
+    let originalPushRun;
     if (commit !== undefined) {
         const runs = await input.gh.run('gh', [
             'run',
             'list',
+            '--workflow',
+            'release.yml',
+            '--event',
+            'push',
             '--commit',
             commit,
             '--limit',
             '10',
             '--json',
-            'databaseId,status,conclusion,url,name,headSha',
+            'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt',
         ], ghOptions);
         if (runs.exitCode !== 0) {
             uncertain.push('workflow');
@@ -378,10 +446,17 @@ export async function observeRelease(input) {
             try {
                 const parsed = JSON.parse(runs.stdout);
                 if (Array.isArray(parsed)) {
-                    const entries = parsed.filter(isRecord);
-                    const matching = entries.find((entry) => entry.headSha === commit) ?? entries[0];
-                    if (matching !== undefined)
-                        workflowRun = workflowRunFrom(matching);
+                    for (const entry of parsed.filter(isRecord)) {
+                        if (entry.event !== 'push' || entry.headSha !== commit)
+                            continue;
+                        const candidate = workflowRunFrom(entry);
+                        if (candidate === undefined)
+                            continue;
+                        if (originalPushRun === undefined || runLaterThan(entry, originalPushRun)) {
+                            originalPushRun = entry;
+                            workflowRun = candidate;
+                        }
+                    }
                 }
                 else {
                     uncertain.push('workflow');
@@ -403,7 +478,7 @@ export async function observeRelease(input) {
             '--limit',
             '50',
             '--json',
-            'databaseId,status,conclusion,url,name,headSha,displayTitle,event',
+            'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt',
         ], ghOptions);
         if (recovery.exitCode === 0) {
             try {
@@ -420,7 +495,8 @@ export async function observeRelease(input) {
                         if (match === null || match[1] !== commit)
                             continue;
                         const recovered = workflowRunFrom(entry);
-                        if (recovered !== undefined) {
+                        if (recovered !== undefined &&
+                            (originalPushRun === undefined || runLaterThan(entry, originalPushRun))) {
                             workflowRun = recovered;
                             break;
                         }
@@ -518,7 +594,7 @@ export async function observeRelease(input) {
                 tag,
                 release,
                 ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
-                ...(release.exists ? { recoveryStage: 'close-issues' } : {}),
+                recoveryStage: release.exists ? 'close-issues' : tagAtCommit ? 'release' : 'publish',
                 incident: 'ci-failed',
                 uncertain,
                 state: next,
@@ -569,12 +645,21 @@ export async function observeRelease(input) {
         };
         const complete = issueUncertain.length === 0 && open.length === 0;
         const alreadyCompleted = state.phase === 'completed' || closeoutConfirmed;
-        const phase = alreadyCompleted || complete ? 'completed' : 'closing_issues';
+        const ciConfirmed = workflowRun === undefined ||
+            (workflowRun.conclusion === 'success' &&
+                (workflowRun.status === undefined || workflowRun.status === 'completed'));
+        const phase = alreadyCompleted || (complete && ciConfirmed)
+            ? 'completed'
+            : complete
+                ? 'published'
+                : 'closing_issues';
         const reason = alreadyCompleted && !complete
             ? `the release ${tagName} is already completed; later issue changes do not reopen it`
-            : complete
+            : complete && ciConfirmed
                 ? `the release ${tagName} is published and every eligible issue is closed`
-                : `the release ${tagName} is published; ${String(open.length + issueUncertain.length)} issue(s) still need completion`;
+                : complete
+                    ? `the release ${tagName} is published; the release workflow is not confirmed successful yet`
+                    : `the release ${tagName} is published; ${String(open.length + issueUncertain.length)} issue(s) still need completion`;
         const next = withObservedPhase(state, phase, nowIso, { workflowRun: workflowForState });
         return {
             found: true,
@@ -585,13 +670,33 @@ export async function observeRelease(input) {
             release,
             ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
             issues,
-            ...(phase === 'completed' ? {} : { recoveryStage: 'close-issues' }),
+            ...(phase === 'closing_issues' ? { recoveryStage: 'close-issues' } : {}),
             uncertain,
             state: next,
         };
     }
     const accepted = tagAtCommit || contains;
     if (!accepted) {
+        if ((state.phase === 'push_pending' || state.phase === 'prepared') &&
+            state.head !== remoteMain) {
+            const reason = `remote main advanced to ${remoteMain.slice(0, 12)} without the prepared release commit ${commit?.slice(0, 12) ?? 'unknown'}; the stale release attempt is retired and a new plan is required`;
+            const next = withObservedPhase(state, 'failed', nowIso, {
+                workflowRun: workflowForState,
+                lastErrorStage: 'push',
+                lastError: reason,
+            });
+            return {
+                found: true,
+                phase: 'failed',
+                reason,
+                head: remoteMain,
+                tag,
+                release,
+                ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
+                uncertain,
+                state: next,
+            };
+        }
         if (state.phase === 'push_pending' || state.phase === 'prepared' || state.phase === 'planned') {
             const phase = state.phase;
             const reason = phase === 'prepared'
@@ -698,7 +803,7 @@ export async function statusRelease(input) {
     let incident;
     let finalState = current;
     if (decision.decision === 'escalate') {
-        const repository = input.repository ?? current.repository ?? '';
+        const repository = current.repository.trim() !== '' ? current.repository : (input.repository?.trim() ?? '');
         const marker = incidentMarker(repository, releaseIdentityOf(current));
         const intended = await updateReleaseState(input.root, (latest) => {
             if (latest === undefined || latest.runId !== current.runId)

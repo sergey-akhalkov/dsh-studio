@@ -13,8 +13,9 @@ export interface ReleaseCommitMessageInput {
     readonly baselineTag: string;
     readonly head: string;
     readonly occurrence?: string;
+    readonly excludedIssues?: readonly number[];
 }
-/** The exact commit message of an automated release, with its three trailers. */
+/** The exact commit message of an automated release, with its required and optional trailers. */
 export declare function releaseCommitMessage(input: ReleaseCommitMessageInput): string;
 export type CloseoutPreview = {
     readonly ok: true;
@@ -39,6 +40,7 @@ export interface StageAndCommitInput {
     readonly version: string;
     readonly baselineTag: string;
     readonly occurrence?: string;
+    readonly excludedIssues?: readonly number[];
     /** The tree SHA bound by preparation and validation. */
     readonly expectedTree?: string;
     /** The installed app identity; read from the checkout when omitted. */
