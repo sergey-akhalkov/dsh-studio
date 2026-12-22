@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -60,6 +60,7 @@ const BASE_LOCKFILE =
   "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      '@dsh-studio/plugin-x':\n        specifier: 6.1.0\n        version: link:packages/plugin-x\n"
 
 const cleanups: Array<() => Promise<void>> = []
+let fixtureRoot = ''
 
 afterEach(async () => {
   while (cleanups.length > 0) {
@@ -70,6 +71,7 @@ afterEach(async () => {
 
 async function tempRoot(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'dsh-release-tree-'))
+  fixtureRoot = root
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true })
   })
@@ -201,6 +203,14 @@ function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
       return args.includes('-z')
         ? ok(input.status ?? statusOf(DEFAULT_STATUS))
         : ok(input.clean ?? '')
+    }
+    if (args[0] === 'show' && (args[1] ?? '').startsWith(`${TREE}:`)) {
+      const path = (args[1] ?? '').slice(TREE.length + 1)
+      try {
+        return ok(readFileSync(join(fixtureRoot, ...path.split('/')), 'utf8'))
+      } catch {
+        return failed('missing')
+      }
     }
     if (args[0] === 'show') {
       const spec = args[1] ?? ''
@@ -644,6 +654,39 @@ describe('prepared release tree', () => {
     expect(tree.owned[notesPath]).toBeUndefined()
     expect(await readFile(notesFile, 'utf8')).toBe(altered)
     expect(fixture.git.calls.some((call) => call.args[0] === 'write-tree')).toBe(false)
+  })
+
+  it('refuses notes replaced during index and tree formation and preserves the foreign text', async () => {
+    const root = await workspace()
+    const fixture = treeFixture()
+    const notesPath = 'docs/release-notes/v6.1.1.md'
+    const notesFile = join(root, ...notesPath.split('/'))
+    const foreign = '# Foreign replacement\n\nKeep this text.\n'
+    let replaced = false
+    const git: CommandRunner = {
+      async run(command, args) {
+        if (command === 'git' && args[0] === 'read-tree' && !replaced) {
+          replaced = true
+          await writeFile(notesFile, foreign, 'utf8')
+        }
+        return fixture.git.run(command, args)
+      },
+    }
+    const tree = await prepareReleaseTree({
+      root,
+      git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(replaced).toBe(true)
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('differs from the confirmed release content')
+    expect(tree.reason).toContain(notesPath)
+    expect(tree.tree).toBeUndefined()
+    expect(await readFile(notesFile, 'utf8')).toBe(foreign)
+    expect(fixture.git.calls.some((call) => call.args[0] === 'write-tree')).toBe(true)
   })
 
   it('rejects and preserves a foreign dependency file no installed package provides', async () => {

@@ -919,6 +919,27 @@ export async function prepareReleaseTree(
       owned,
     )
   }
+  for (const [path, digest] of Object.entries(owned)) {
+    const staged = await input.git.run('git', ['show', `${tree}:${path}`], options)
+    if (staged.exitCode !== 0) {
+      return failed(
+        input,
+        notesPath,
+        `the prepared tree does not carry the confirmed content for ${path}`,
+        [],
+        owned,
+      )
+    }
+    if (releaseContentDigest(staged.stdout) !== digest) {
+      return failed(
+        input,
+        notesPath,
+        `the prepared tree content for ${path} differs from the confirmed release content`,
+        [],
+        owned,
+      )
+    }
+  }
   return {
     ok: true,
     version,
