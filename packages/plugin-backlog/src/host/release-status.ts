@@ -138,6 +138,58 @@ function runCreatedAt(entry: Record<string, unknown>): number | undefined {
   return Number.isNaN(at) ? undefined : at
 }
 
+function runAttempt(entry: Record<string, unknown>): number {
+  const raw = entry.attempt
+  const value =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && /^[1-9]\d*$/u.test(raw)
+        ? Number(raw)
+        : NaN
+  return Number.isSafeInteger(value) && value >= 1 ? value : 1
+}
+
+function closeoutJobSucceeded(payload: unknown): boolean {
+  const jobs = Array.isArray(payload)
+    ? payload
+    : isRecord(payload) && Array.isArray(payload.jobs)
+      ? payload.jobs
+      : undefined
+  if (jobs === undefined) return false
+  return jobs.some(
+    (job) =>
+      isRecord(job) &&
+      job.name === 'close-issues' &&
+      job.conclusion === 'success' &&
+      (job.status === undefined || job.status === 'completed'),
+  )
+}
+
+/** Confirm the original push run's close-issues job succeeded in any attempt. */
+async function pushRunCloseoutConfirmed(input: {
+  readonly gh: CommandRunner
+  readonly options: Parameters<CommandRunner['run']>[2]
+  readonly run: Record<string, unknown> | undefined
+}): Promise<boolean> {
+  if (input.run === undefined) return false
+  const id = runNumericId(input.run)
+  if (id === undefined) return false
+  const latestAttempt = runAttempt(input.run)
+  for (let attempt = latestAttempt; attempt >= 1; attempt -= 1) {
+    const args = ['run', 'view', String(id)]
+    if (latestAttempt > 1) args.push('--attempt', String(attempt))
+    args.push('--json', 'jobs')
+    const viewed = await input.gh.run('gh', args, input.options)
+    if (viewed.exitCode !== 0) continue
+    try {
+      if (closeoutJobSucceeded(JSON.parse(viewed.stdout) as unknown)) return true
+    } catch {
+      // An unreadable job list cannot confirm the closeout job succeeded.
+    }
+  }
+  return false
+}
+
 /** Whether one workflow run is ordered after another; unreadable order never confirms a recovery. */
 function runLaterThan(
   candidate: Record<string, unknown>,
@@ -585,7 +637,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
         '--limit',
         '10',
         '--json',
-        'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt',
+        'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt,attempt',
       ],
       ghOptions,
     )
@@ -612,7 +664,14 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       }
     }
   }
-  if (commit !== undefined && workflowRun?.conclusion !== 'success') {
+  const pushCloseoutConfirmed = await pushRunCloseoutConfirmed({
+    gh: input.gh,
+    options: ghOptions,
+    run: originalPushRun,
+  })
+  let recoveryCloseoutConfirmed = false
+  let chosenRecovery: Record<string, unknown> | undefined
+  if (commit !== undefined && (workflowRun?.conclusion !== 'success' || !pushCloseoutConfirmed)) {
     const recovery = await input.gh.run(
       'gh',
       [
@@ -625,7 +684,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
         '--limit',
         '50',
         '--json',
-        'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt',
+        'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt,attempt',
       ],
       ghOptions,
     )
@@ -645,12 +704,12 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
             const match = RECOVERY_TITLE.exec(entry.displayTitle.trim())
             if (match === null || match[1] !== commit) continue
             const recovered = workflowRunFrom(entry)
-            if (
-              recovered !== undefined &&
-              (originalPushRun === undefined || runLaterThan(entry, originalPushRun))
-            ) {
+            if (recovered === undefined) continue
+            if (originalPushRun !== undefined && !runLaterThan(entry, originalPushRun)) continue
+            if (match[2] === 'close-issues') recoveryCloseoutConfirmed = true
+            if (chosenRecovery === undefined || runLaterThan(entry, chosenRecovery)) {
+              chosenRecovery = entry
               workflowRun = recovered
-              break
             }
           }
         }
@@ -659,13 +718,28 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       }
     }
   }
-  const workflowForState = workflowRun ?? state.workflowRun
-  // A confirmed successful release workflow or recovery dispatch for the
-  // original SHA proves closeout completed; a later reopened issue is not
-  // unfinished closeout even when local state is missing.
-  const closeoutConfirmed = workflowRun?.conclusion === 'success'
+  // Closeout is proved only by the close-issues job of the original push run
+  // or a verified close-issues recovery dispatch for the original SHA.
+  const closeoutConfirmed = pushCloseoutConfirmed || recoveryCloseoutConfirmed
+  const persistedFailureRun =
+    state.workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(state.workflowRun.conclusion)
+      ? state.workflowRun
+      : undefined
+  const freshSuccess =
+    workflowRun?.conclusion === 'success' &&
+    (workflowRun.status === undefined || workflowRun.status === 'completed')
+  const failureRun =
+    state.phase === 'completed' || closeoutConfirmed
+      ? undefined
+      : workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(workflowRun.conclusion)
+        ? workflowRun
+        : !freshSuccess && persistedFailureRun !== undefined
+          ? persistedFailureRun
+          : undefined
+  const workflowForState = failureRun ?? workflowRun ?? state.workflowRun
+  const tagAtCommit = tag.exists && tag.conflict === undefined && tag.target === commit
 
-  if (uncertain.length > 0) {
+  if (uncertain.length > 0 && failureRun === undefined) {
     return {
       found: true,
       phase: state.phase,
@@ -679,7 +753,6 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     }
   }
 
-  const tagAtCommit = tag.exists && tag.conflict === undefined && tag.target === commit
   let contains = remoteMain === commit
   if (!contains && commit !== undefined) {
     const ancestor = await input.git.run(
@@ -735,31 +808,33 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     }
   }
 
-  if (
-    state.phase !== 'completed' &&
-    workflowRun?.conclusion !== undefined &&
-    workflowRun.conclusion !== null
-  ) {
-    if (FAILED_CONCLUSIONS.has(workflowRun.conclusion)) {
-      const reason = `the release workflow concluded ${workflowRun.conclusion}${workflowRun.url === undefined ? '' : ` (${workflowRun.url})`}`
-      const next = withObservedPhase(state, 'failed', nowIso, {
-        workflowRun: workflowForState,
-        lastErrorStage: 'ci',
-        lastError: reason,
-      })
-      return {
-        found: true,
-        phase: 'failed',
-        reason,
-        head: remoteMain,
-        tag,
-        release,
-        ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
-        recoveryStage: release.exists ? 'close-issues' : tagAtCommit ? 'release' : 'publish',
-        incident: 'ci-failed',
-        uncertain,
-        state: next,
-      }
+  if (failureRun !== undefined) {
+    const reason = `the release workflow concluded ${failureRun.conclusion}${failureRun.url === undefined ? '' : ` (${failureRun.url})`}`
+    const failureRecoveryStage: 'release' | 'close-issues' | 'publish' | undefined =
+      release.uncertain === true
+        ? undefined
+        : release.exists
+          ? 'close-issues'
+          : tagAtCommit
+            ? 'release'
+            : 'publish'
+    const next = withObservedPhase(state, 'failed', nowIso, {
+      workflowRun: failureRun,
+      lastErrorStage: 'ci',
+      lastError: reason,
+    })
+    return {
+      found: true,
+      phase: 'failed',
+      reason,
+      head: remoteMain,
+      tag,
+      release,
+      workflowRun: failureRun,
+      ...(failureRecoveryStage === undefined ? {} : { recoveryStage: failureRecoveryStage }),
+      incident: 'ci-failed',
+      uncertain,
+      state: next,
     }
   }
 
@@ -809,19 +884,26 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     }
     const complete = issueUncertain.length === 0 && open.length === 0
     const alreadyCompleted = state.phase === 'completed' || closeoutConfirmed
-    const ciConfirmed =
-      workflowRun === undefined ||
-      (workflowRun.conclusion === 'success' &&
-        (workflowRun.status === undefined || workflowRun.status === 'completed'))
-    const phase: ReleasePhase =
-      alreadyCompleted || (complete && ciConfirmed)
-        ? 'completed'
-        : complete
-          ? 'published'
-          : 'closing_issues'
-    const reason =
-      alreadyCompleted && !complete
-        ? `the release ${tagName} is already completed; later issue changes do not reopen it`
+    const workflowSuccessConfirmed =
+      workflowForState?.conclusion === 'success' &&
+      (workflowForState.status === undefined || workflowForState.status === 'completed')
+    const ciConfirmed = workflowForState === undefined || workflowSuccessConfirmed
+    const closeoutUnconfirmed = workflowSuccessConfirmed && !closeoutConfirmed
+    const phase: ReleasePhase = alreadyCompleted
+      ? 'completed'
+      : closeoutUnconfirmed
+        ? 'closing_issues'
+        : complete && ciConfirmed
+          ? 'completed'
+          : complete
+            ? 'published'
+            : 'closing_issues'
+    const reason = alreadyCompleted
+      ? complete
+        ? `the release ${tagName} is already completed`
+        : `the release ${tagName} is already completed; later issue changes do not reopen it`
+      : closeoutUnconfirmed
+        ? `the release ${tagName} is published; the close-issues job is not confirmed successful`
         : complete && ciConfirmed
           ? `the release ${tagName} is published and every eligible issue is closed`
           : complete
