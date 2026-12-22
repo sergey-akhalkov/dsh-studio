@@ -3,8 +3,8 @@
  *
  * The plan is offline by default: it reads, at the selected revision, the proposal of every
  * change the window adds to the archive, and prints the issues those proposals fix. The
- * window is the previous tag .. `--version` (HEAD when no tag is given), so a run for an
- * older tag neither reads nor closes anything from a later release. `--apply --version <tag>`
+ * window is `--from` .. `--to`/`--version` (the previous tag and HEAD when omitted), so a run
+ * for an older tag neither reads nor closes anything from a later release. `--apply --version <tag>`
  * posts one comment naming the tag, the Release URL and the archived change, then closes the
  * issue as completed; a closed issue, `wontfix` and `invalid` are skipped, and a rerun posts
  * nothing.
@@ -25,10 +25,15 @@ import {
 } from './lib/release-window.ts'
 
 const USAGE =
-  'usage: close-issues [--change <name>] [--from <tag>] [--version <tag>] [--apply] [--json]'
+  'usage: close-issues [--change <name>] [--from <tag>] [--to <rev>] [--version <tag>] [--apply] [--json]'
 
 const ISSUE_URL = /\/issues\/\d+$/u
-const VALUE_FLAGS = { '--change': 'change', '--from': 'from', '--version': 'version' } as const
+const VALUE_FLAGS = {
+  '--change': 'change',
+  '--from': 'from',
+  '--to': 'to',
+  '--version': 'version',
+} as const
 
 export interface CommandResult {
   status: number | null
@@ -47,6 +52,7 @@ export interface MainOptions {
 interface Options {
   change?: string
   from?: string
+  to?: string
   version?: string
   apply: boolean
   json: boolean
@@ -297,7 +303,7 @@ export function main(argv: readonly string[], options: MainOptions = {}): number
   try {
     // The plan is read at the release tag, never at the worktree: replaying an older release
     // from a newer checkout must not close an issue that release did not fix.
-    const revision = parsed.version ?? 'HEAD'
+    const revision = parsed.to ?? parsed.version ?? 'HEAD'
     plan =
       parsed.change === undefined
         ? planFromChanges(

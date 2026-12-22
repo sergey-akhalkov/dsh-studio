@@ -11,6 +11,7 @@ import {
   releaseWindow,
 } from '../lib/release-window.ts'
 import { main } from '../release-window.ts'
+import { createReleaseBoundaryFixture } from './release-boundary-fixture.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -143,6 +144,28 @@ describe('release window', () => {
     }
     expect(parsed.from).toBe('v1.0.0')
     expect(parsed.issues.map((entry) => entry.issue)).toEqual([9])
+  })
+
+  it('reads the published baseline across an intermediate tag without a published Release', async () => {
+    const fixture = await createReleaseBoundaryFixture()
+    cleanups.push(fixture.cleanup)
+    expect(previousTag(fixture.root, 'HEAD')).toBe(fixture.intermediateTag)
+    expect(releaseWindow(fixture.root, previousTag(fixture.root, 'HEAD'), 'HEAD').issues).toEqual(
+      [],
+    )
+    expect(
+      releaseWindow(fixture.root, fixture.baselineTag, 'HEAD').issues.map((entry) => entry.issue),
+    ).toEqual([fixture.issue])
+    const json: string[] = []
+    expect(
+      main(['--from', fixture.baselineTag, '--to', 'HEAD', '--json'], {
+        root: fixture.root,
+        out: (line) => json.push(line),
+      }),
+    ).toBe(0)
+    const parsed = JSON.parse(json.join('\n')) as { from: string; issues: Array<{ issue: number }> }
+    expect(parsed.from).toBe(fixture.baselineTag)
+    expect(parsed.issues.map((entry) => entry.issue)).toEqual([fixture.issue])
   })
 
   it('exits 1 on a usage error, an unknown revision, and a missing lower bound', () => {

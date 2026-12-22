@@ -151,11 +151,7 @@ async function dependencyWorkspace(): Promise<string> {
     'utf8',
   )
   await writeManifest(root, 'packages/setup/package.json', '6.1.1')
-  await writeFile(
-    join(root, 'pnpm-lock.yaml'),
-    BASE_LOCKFILE.replace('6.1.0', '6.1.1'),
-    'utf8',
-  )
+  await writeFile(join(root, 'pnpm-lock.yaml'), BASE_LOCKFILE.replace('6.1.0', '6.1.1'), 'utf8')
   const sourceDir = join(root, 'node_modules', 'yaml')
   await mkdir(join(sourceDir, 'dist'), { recursive: true })
   const sourceManifest = `${JSON.stringify({ name: 'yaml', version: '2.9.1' }, null, 2)}\n`
@@ -263,6 +259,45 @@ describe('prepared release tree', () => {
       '--version',
       '6.1.1',
     ])
+  })
+
+  it('passes the planner-confirmed baseline to release:prepare', async () => {
+    const root = await workspace()
+    const fixture = treeFixture()
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(true)
+    expect(fixture.runner.calls[0]?.args).toEqual([
+      join(root, 'scripts', 'release-prepare.ts'),
+      '--version',
+      '6.1.1',
+      '--from',
+      'v6.1.0',
+    ])
+  })
+
+  it('refuses a non-stable baseline tag before running release:prepare', async () => {
+    const root = await workspace()
+    const fixture = treeFixture()
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      baselineTag: '6.1.0',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('stable release tag')
+    expect(fixture.runner.calls).toEqual([])
   })
 
   it('refuses a checkout that is not at the planned head', async () => {

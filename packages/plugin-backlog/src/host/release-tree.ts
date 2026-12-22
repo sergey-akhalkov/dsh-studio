@@ -46,6 +46,8 @@ export interface ReleasePreparationInput {
   /** The planned remote head; preparation refuses any other checkout state. */
   readonly head: string
   readonly version: string
+  /** The planner-confirmed lower boundary; omitted only by standalone callers. */
+  readonly baselineTag?: string
   /** The notes text the Host rendered from verified evidence. */
   readonly notes: string
   readonly signal?: AbortSignal
@@ -680,6 +682,9 @@ export async function prepareReleaseTree(
   if (!SHA.test(input.head)) {
     return failed(input, notesPath, `"${input.head}" is not a commit`)
   }
+  if (input.baselineTag !== undefined && !/^v\d+\.\d+\.\d+$/u.test(input.baselineTag)) {
+    return failed(input, notesPath, `"${input.baselineTag}" is not a stable release tag`)
+  }
   const head = await input.git.run('git', ['rev-parse', 'HEAD'], options)
   if (head.exitCode !== 0) {
     return failed(
@@ -724,7 +729,12 @@ export async function prepareReleaseTree(
   }
   const prepared = await runner.run(
     process.execPath,
-    [join(input.root, 'scripts', 'release-prepare.ts'), '--version', version],
+    [
+      join(input.root, 'scripts', 'release-prepare.ts'),
+      '--version',
+      version,
+      ...(input.baselineTag === undefined ? [] : ['--from', input.baselineTag]),
+    ],
     options,
   )
   const ownedAfterFailure = async (

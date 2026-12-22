@@ -219,6 +219,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
     }
     let automated = false
     let baselineTag = ''
+    let releaseHead = ''
     if (classified.kind === 'automated') {
       automated = true
       const { trailers } = classified
@@ -260,6 +261,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
         return fail(`the resume commit is not a valid automated release: ${problems.join('; ')}`)
       }
       baselineTag = trailers.baselineTag
+      releaseHead = trailers.head
     } else if (previousVersion === version) {
       return fail('the resume commit does not change the shared version')
     } else {
@@ -309,6 +311,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
     }
     const outputs: Record<string, string> = {
       automated: automated ? 'true' : 'false',
+      ...(automated ? { baseline_tag: baselineTag, release_head: releaseHead } : {}),
       version,
       previous_version: previousVersion,
       release_sha: sha,
@@ -355,7 +358,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
         const completed = readCanonicalCompletedIssues({
           command,
           baselineTag,
-          head: sha,
+          head: automated && releaseHead !== '' ? releaseHead : sha,
         })
         if (!completed.ok) {
           return fail(

@@ -1,7 +1,9 @@
+import { spawnSync } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { createReleaseBoundaryFixture } from '../../../scripts/test/release-boundary-fixture.ts'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import {
   classifyChangeText,
@@ -1379,6 +1381,75 @@ describe('release window planning', () => {
         token: 'token',
       }),
     ).rejects.toThrow(expected)
+  })
+
+  it('selects the published stable baseline and issues across an intermediate tag without a Release', async () => {
+    const fixture = await createReleaseBoundaryFixture()
+    cleanups.push(fixture.cleanup)
+    const realScript = join(import.meta.dirname, '..', '..', '..', 'scripts', 'release-window.ts')
+    const git: CommandRunner = {
+      async run(command, args) {
+        if (command !== 'git') return failed(`unexpected command ${command}`)
+        if (args[0] === 'fetch') return ok()
+        if (args[0] === 'rev-parse' && args[1] === 'origin/main') return ok(`${fixture.head}\n`)
+        const result = spawnSync('git', [...args], { cwd: fixture.root, encoding: 'utf8' })
+        return {
+          exitCode: result.status ?? 1,
+          stdout: result.stdout ?? '',
+          stderr: result.stderr ?? '',
+        }
+      },
+    }
+    const gh: CommandRunner = {
+      async run(command, args) {
+        if (command !== 'gh') return failed(`unexpected command ${command}`)
+        if (args[0] === 'repo' && args[1] === 'view')
+          return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
+        if (args[0] === 'api') {
+          const endpoint = args.at(-1) ?? ''
+          if (endpoint.includes('/releases')) return ok(JSON.stringify(fixture.releases))
+          if (endpoint.includes('/pulls?')) return ok('[]')
+          const issue = /\/issues\/(\d+)$/u.exec(endpoint)?.[1]
+          if (issue !== undefined) return ok(JSON.stringify({ number: Number(issue), labels: [] }))
+          return failed(`unexpected gh api ${endpoint}`)
+        }
+        return failed(`unexpected gh ${args.join(' ')}`)
+      },
+    }
+    const runner: CommandRunner = {
+      async run(command, args) {
+        if (
+          command === process.execPath &&
+          args[0] === join(fixture.root, 'scripts', 'release-window.ts')
+        ) {
+          const result = spawnSync(command, [realScript, ...args.slice(1)], {
+            cwd: fixture.root,
+            encoding: 'utf8',
+          })
+          return {
+            exitCode: result.status ?? 1,
+            stdout: result.stdout ?? '',
+            stderr: result.stderr ?? '',
+          }
+        }
+        return failed(`unexpected runner ${command} ${args.join(' ')}`)
+      },
+    }
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: fixture.root,
+      git,
+      gh,
+      runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('planned')
+    expect(plan.baseline?.tag).toBe(fixture.baselineTag)
+    expect(plan.bump).toBe('minor')
+    expect(plan.version).toBe('6.2.0')
+    expect(plan.issues).toEqual([fixture.issue])
+    expect(plan.changes.map((change) => change.name)).toEqual([fixture.change])
   })
 
   it('reads the slurped second release page to find the baseline', async () => {

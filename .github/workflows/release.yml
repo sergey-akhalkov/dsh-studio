@@ -166,6 +166,8 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       publish: ${{ steps.check.outputs.publish }}
       automated: ${{ steps.check.outputs.automated }}
+      baseline_tag: ${{ steps.check.outputs.baseline_tag }}
+      release_head: ${{ steps.check.outputs.release_head }}
       previous_version: ${{ steps.check.outputs.previous_version }}
       release_sha: ${{ steps.check.outputs.release_sha }}
       resume_stage: ${{ steps.check.outputs.resume_stage }}
@@ -349,4 +351,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: node scripts/close-issues.ts --apply --version "v${{ needs.gate.outputs.version }}"
+          AUTOMATED: ${{ needs.gate.outputs.automated }}
+          BASELINE_TAG: ${{ needs.gate.outputs.baseline_tag }}
+          RELEASE_HEAD: ${{ needs.gate.outputs.release_head }}
+        run: |
+          if [ "$AUTOMATED" = "true" ]; then
+            if [ -z "$BASELINE_TAG" ] || [ -z "$RELEASE_HEAD" ]; then
+              echo "automated release gate returned no verified baseline tag or release head" >&2
+              exit 1
+            fi
+            node scripts/close-issues.ts --apply --version "v${{ needs.gate.outputs.version }}" --from "$BASELINE_TAG" --to "$RELEASE_HEAD"
+          else
+            node scripts/close-issues.ts --apply --version "v${{ needs.gate.outputs.version }}"
+          fi

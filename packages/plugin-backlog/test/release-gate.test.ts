@@ -1296,6 +1296,9 @@ describe('isolated release preparation preflight', () => {
       call.args.some((arg) => arg.endsWith('release-prepare.ts')),
     )
     expect(prepareCall?.timeoutMs).toBe(RELEASE_TIMEOUT_MS)
+    expect(prepareCall?.args).toEqual(
+      expect.arrayContaining(['--version', '1.2.4', '--from', 'v1.2.3']),
+    )
     const validateCall = calls.find((call) => isValidateStep(call.args))
     expect(validateCall?.timeoutMs).toBe(RELEASE_TIMEOUT_MS)
     expect(gitOutput(root, ['status', '--porcelain'])).toBe('')
@@ -1418,11 +1421,7 @@ describe('isolated release preparation preflight', () => {
     await writeTaskBinding(root, { checkout: root, jobs: { release: 'task-1' } })
     let remote = state?.head ?? ''
     const gh = new Stub((command, args) => {
-      if (
-        command === 'gh' &&
-        args[0] === 'api' &&
-        (args.at(-1) ?? '').includes('/releases')
-      ) {
+      if (command === 'gh' && args[0] === 'api' && (args.at(-1) ?? '').includes('/releases')) {
         return ok('[]')
       }
       if (command === 'gh' && args[0] === 'release' && args[1] === 'view') {
