@@ -202,6 +202,8 @@ interface TreeScenario {
   readonly status?: string
   readonly baseDescription?: string
   readonly headManifests?: Readonly<Record<string, Record<string, unknown>>>
+  readonly baseLockfile?: string
+  readonly missingHeadPaths?: readonly string[]
 }
 
 function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
@@ -224,6 +226,7 @@ function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
     if (args[0] === 'show') {
       const spec = args[1] ?? ''
       const path = spec.slice(spec.indexOf(':') + 1)
+      if (input.missingHeadPaths?.includes(path) === true) return failed('missing')
       if (input.headManifests?.[path] !== undefined) {
         return ok(`${JSON.stringify(input.headManifests[path], null, 2)}\n`)
       }
@@ -232,7 +235,7 @@ function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
           `${JSON.stringify({ name: '@dsh-studio/plugin-x', version: '6.1.0' }, null, 2)}\n`,
         )
       }
-      if (path === 'pnpm-lock.yaml') return ok(BASE_LOCKFILE)
+      if (path === 'pnpm-lock.yaml') return ok(input.baseLockfile ?? BASE_LOCKFILE)
       if (/^(?:package\.json|packages\/[^/]+\/package\.json)$/u.test(path)) {
         const name = path === 'packages/plugin-x/package.json' ? '@dsh-studio/plugin-x' : path
         const manifest: Record<string, unknown> = { name, version: '6.1.0' }
@@ -661,6 +664,78 @@ describe('prepared release tree', () => {
     expect(tree.reason).toContain(path)
     expect(tree.reason).toContain("not confirmed as this preparation's own")
     expect(tree.owned[path]).toBeUndefined()
+  })
+
+  it('does not own a foreign workspace manifest or external dependency bumps after failed preparation', async () => {
+    const version = '7.10.1'
+    const baseRoot = {
+      name: 'dsh-studio',
+      version: '7.8.5',
+      devDependencies: { semver: '7.8.5' },
+    }
+    const baseLockfile = [
+      "lockfileVersion: '9.0'",
+      '',
+      'importers:',
+      '',
+      '  .:',
+      '    devDependencies:',
+      '      semver:',
+      '        specifier: 7.8.5',
+      '        version: 7.8.5',
+      "      '@dsh-studio/plugin-x':",
+      '        specifier: 7.8.5',
+      '        version: link:packages/plugin-x',
+      '',
+    ].join('\n')
+    const root = await workspace()
+    const rootManifestFile = join(root, 'package.json')
+    const lockfileFile = join(root, 'pnpm-lock.yaml')
+    await writeFile(rootManifestFile, `${JSON.stringify(baseRoot, null, 2)}\n`, 'utf8')
+    await writeFile(lockfileFile, baseLockfile, 'utf8')
+    const foreignPath = 'packages/semver/package.json'
+    const foreignFile = join(root, ...foreignPath.split('/'))
+    const foreign = `${JSON.stringify({ name: 'semver', version }, null, 2)}\n`
+    const partialRoot = { ...baseRoot, version, devDependencies: { semver: version } }
+    const partialLockfile = baseLockfile.replaceAll('specifier: 7.8.5', `specifier: ${version}`)
+    const fixture = treeFixture({
+      headManifests: { 'package.json': baseRoot },
+      baseLockfile,
+      missingHeadPaths: [foreignPath],
+      status: statusOf([
+        [' M', 'package.json'],
+        [' M', 'pnpm-lock.yaml'],
+        ['??', foreignPath],
+      ]),
+      prepare: failed('prepare refused after foreign edits'),
+    })
+    const runner: CommandRunner = {
+      async run(command, args) {
+        await writeFile(rootManifestFile, `${JSON.stringify(partialRoot, null, 2)}\n`, 'utf8')
+        await writeFile(lockfileFile, partialLockfile, 'utf8')
+        await mkdir(dirname(foreignFile), { recursive: true })
+        await writeFile(foreignFile, foreign, 'utf8')
+        return fixture.runner.run(command, args)
+      },
+    }
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner,
+      head: HEAD,
+      version,
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('release:prepare failed')
+    expect(tree.owned['package.json']).toBeUndefined()
+    expect(tree.owned['pnpm-lock.yaml']).toBeUndefined()
+    expect(tree.owned[foreignPath]).toBeUndefined()
+    expect(await readFile(rootManifestFile, 'utf8')).toBe(
+      `${JSON.stringify(partialRoot, null, 2)}\n`,
+    )
+    expect(await readFile(lockfileFile, 'utf8')).toBe(partialLockfile)
+    expect(await readFile(foreignFile, 'utf8')).toBe(foreign)
   })
 
   it('refuses plugin-hindsight declaration-source output before tree formation', async () => {
