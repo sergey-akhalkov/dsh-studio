@@ -199,7 +199,7 @@ export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
       notes: {
         type: 'string',
         description:
-          'A complete proposed release notes file (prepare); the Host rejects it when it drifts from the planned evidence.',
+          'A complete proposed release notes file (prepare); the Host accepts it only when the entire document matches the canonical rendering for the planned evidence, with only the generated issue and comparison links.',
       },
     },
     output: OUTPUT,

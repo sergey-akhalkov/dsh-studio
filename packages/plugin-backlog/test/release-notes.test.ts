@@ -209,6 +209,23 @@ describe('release notes', () => {
     )
   })
 
+  it('rejects prefix HTML, duplicate sections, and foreign issue links while accepting canonical notes', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+    const prefixed = validateReleaseNotes(`<pre>\n${notes}`, evidence)
+    expect(prefixed).toContain('the notes carry content before the release version heading')
+    expect(prefixed).toContain('the notes carry raw HTML')
+    expect(prefixed).toContain('the notes do not match the canonical release-notes document')
+    const duplicate = validateReleaseNotes(
+      `${notes}\n## Changes\n\n- [#8](/owner/repo/issues/8)\n`,
+      evidence,
+    )
+    expect(duplicate).toContain('the notes repeat the section "## Changes"')
+    expect(duplicate).toContain('the changes section carries an unexpected line')
+    expect(duplicate).toContain('the notes do not match the canonical release-notes document')
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+  })
   it('rejects invisible Markdown and non-English summaries with isolated Latin tokens', () => {
     const evidence = evidenceFixture()
     const notes = renderReleaseNotes(evidence, 'A patch release.')

@@ -159,6 +159,7 @@ function oneLine(text: string): string {
     .replace(/<!--[\s\S]*?-->/gu, '')
     .replace(/<!--|-->/gu, '')
     .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
+    .replace(/https?:\/\/\S+/giu, ' ')
     .replace(MARKDOWN_CONTROL, ' ')
     .replace(/\s+/gu, ' ')
     .trim()
@@ -247,42 +248,263 @@ function sectionLines(lines: readonly string[], heading: string): string[] | und
   return body
 }
 
+const KNOWN_HEADINGS = [
+  '## Completed issues',
+  '## Changes',
+  '## Direct commits',
+  '## Comparison',
+] as const
+
+/** The planned release facts a canonical notes document is bound to. */
+export interface ReleaseNotesDocumentExpectations {
+  readonly version: string
+  readonly baselineTag: string
+  readonly head: string
+  readonly repository?: string
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
+function canonicalIssueNumber(line: string, repository: string | undefined): number | undefined {
+  const match =
+    /^- \[#(\d+)\]\(https:\/\/github\.com\/([^/\s)]+)\/([^/\s)]+)\/issues\/(\d+)\)$/u.exec(line)
+  if (match === null) return undefined
+  const number = match[1] ?? ''
+  const owner = match[2] ?? ''
+  const name = match[3] ?? ''
+  const urlNumber = match[4] ?? ''
+  if (number !== urlNumber || String(Number(number)) !== number || Number(number) <= 0) {
+    return undefined
+  }
+  if (repository !== undefined && repository !== '' && `${owner}/${name}` !== repository) {
+    return undefined
+  }
+  return Number(number)
+}
+
+function isCanonicalComparisonLine(
+  line: string,
+  expected: ReleaseNotesDocumentExpectations,
+): boolean {
+  const label = `${expected.baselineTag}...${expected.head.slice(0, 12)}`
+  const repository =
+    expected.repository === undefined || expected.repository === ''
+      ? '[^/\\s)]+/[^/\\s)]+'
+      : escapeRegExp(expected.repository)
+  const pattern = new RegExp(
+    `^\\[${escapeRegExp(label)}\\]\\(https://github\\.com/${repository}/compare/${escapeRegExp(expected.baselineTag)}\\.\\.\\.${escapeRegExp(expected.head)}\\)$`,
+    'u',
+  )
+  return pattern.test(line)
+}
+
+function isCanonicalChangeLine(line: string): boolean {
+  if (/https?:\/\//iu.test(line) || /\]\(/u.test(line) || /[[\]|~\\]/u.test(line)) return false
+  return /^- `[^`]+` \(`[^`]+`\)$/u.test(line)
+}
+
+function isCanonicalPullRequestLine(line: string): boolean {
+  if (/https?:\/\//iu.test(line) || /\]\(/u.test(line)) return false
+  if (/[[\]`~\\|]/u.test(line)) return false
+  return /^- #\d+ \S.*$/u.test(line)
+}
+
+function isCanonicalDirectLine(line: string): boolean {
+  if (/https?:\/\//iu.test(line) || /\]\(/u.test(line)) return false
+  const match = /^- `([0-9a-f]{12})` (.*)$/u.exec(line)
+  if (match === null) return false
+  const subject = match[2] ?? ''
+  return !/[[\]`~\\|]/u.test(subject)
+}
+
+function validateSectionBody(
+  heading: (typeof KNOWN_HEADINGS)[number],
+  body: readonly string[],
+  expected: ReleaseNotesDocumentExpectations,
+  problems: string[],
+): void {
+  if (heading === '## Completed issues') {
+    const seen = new Set<number>()
+    for (const line of body) {
+      const issue = canonicalIssueNumber(line, expected.repository)
+      if (issue === undefined) {
+        problems.push('the completed-issues section carries an unexpected line')
+        continue
+      }
+      if (seen.has(issue)) problems.push(`the notes link issue #${String(issue)} more than once`)
+      seen.add(issue)
+    }
+    return
+  }
+  if (heading === '## Changes') {
+    for (const line of body) {
+      if (!isCanonicalChangeLine(line) && !isCanonicalPullRequestLine(line)) {
+        problems.push('the changes section carries an unexpected line')
+      }
+    }
+    return
+  }
+  if (heading === '## Direct commits') {
+    for (const line of body) {
+      if (!isCanonicalDirectLine(line)) {
+        problems.push('the direct-commits section carries an unexpected line')
+      }
+    }
+    return
+  }
+  if (body.length === 0) {
+    problems.push('the notes omit the full comparison link')
+    return
+  }
+  if (body.some((line) => !isCanonicalComparisonLine(line, expected))) {
+    problems.push('the notes omit the full comparison link')
+  }
+  if (body.length > 1) problems.push('the comparison section carries an unexpected line')
+}
+
 /**
- * Check one notes file against the planned release. It returns the problems, so
- * the caller refuses a tree it cannot bind to the plan; an empty list accepts it.
+ * Validate the entire notes document against the canonical Host layout for the
+ * release facts. No content may precede the version heading, and every section
+ * and issue link must have its canonical shape.
  */
-export function validateReleaseNotes(text: string, evidence: ReleaseNotesEvidence): string[] {
+export function validateReleaseNotesDocument(
+  text: string,
+  expected: ReleaseNotesDocumentExpectations,
+): string[] {
   const problems: string[] = []
   const normalized = text.replace(/\r\n/gu, '\n')
   const lines = normalized.split('\n')
-  if (!lines.includes(`# dsh-studio ${evidence.version}`)) {
-    problems.push(`the notes do not name the release version ${evidence.version}`)
+  const title = `# dsh-studio ${expected.version}`
+  if (lines[0] !== title) {
+    if (lines.includes(title)) {
+      problems.push('the notes carry content before the release version heading')
+    } else {
+      problems.push(`the notes do not name the release version ${expected.version}`)
+    }
   }
-  if (text.includes('<!--')) problems.push('the notes carry an HTML comment')
+  if (lines.filter((line) => line === title).length > 1) {
+    problems.push('the notes repeat the release version heading')
+  }
+  if (normalized.includes('<!--')) problems.push('the notes carry an HTML comment')
+  if (/[<>]/u.test(normalized)) problems.push('the notes carry raw HTML')
   if (lines.some((line) => /^\s{0,3}(?:`{3,}|~{3,})/u.test(line))) {
     problems.push('the notes carry a Markdown code fence')
   }
   if (lines.some((line) => /^\s{0,3}\[[^\]]+\]:/u.test(line))) {
     problems.push('the notes carry a Markdown reference definition')
   }
-  const knownHeadings = new Set([
-    '## Completed issues',
-    '## Changes',
-    '## Direct commits',
-    '## Comparison',
-  ])
   for (const line of lines) {
-    if (/^##\s+/u.test(line) && !knownHeadings.has(line.trim())) {
+    if (
+      /^#{1,6}\s/u.test(line) &&
+      line !== title &&
+      !(KNOWN_HEADINGS as readonly string[]).includes(line)
+    ) {
       problems.push(`the notes carry an unexpected section "${line.trim()}"`)
+    }
+  }
+  for (const heading of KNOWN_HEADINGS) {
+    if (lines.filter((line) => line === heading).length > 1) {
+      problems.push(`the notes repeat the section "${heading}"`)
+    }
+  }
+  for (const line of lines) {
+    if (KNOWN_HEADINGS.includes(line as (typeof KNOWN_HEADINGS)[number])) continue
+    if (canonicalIssueNumber(line, expected.repository) !== undefined) continue
+    if (/\/issues\/\d+/iu.test(line) || /github\.com\/[^)\s]+\/issues\/\d+/iu.test(line)) {
+      problems.push('the notes link an issue outside the completed-issues list')
     }
   }
   const rawSummary = summaryOf(normalized)
   if (rawSummary.some((line) => line.trim() !== '' && !isPlainSummaryLine(line))) {
     problems.push('the notes carry Markdown structure in the summary')
   }
+  if (rawSummary.some((line) => /https?:\/\//iu.test(line))) {
+    problems.push('the notes carry a link in the summary')
+  }
   if (!meaningfulEnglishSummary(summaryLines(rawSummary.join('\n')))) {
     problems.push('the notes omit a meaningful English summary')
   }
+  const titleIndex = lines.indexOf(title)
+  if (titleIndex === -1) return problems
+  let index = titleIndex + 1
+  const layoutProblem = 'the notes do not follow the canonical release-notes structure'
+  if (lines[index] === '') index += 1
+  else problems.push(layoutProblem)
+  const summary: string[] = []
+  while (index < lines.length) {
+    const line = lines[index] ?? ''
+    if (line === '' || /^#{1,6}\s/u.test(line)) break
+    summary.push(line)
+    index += 1
+  }
+  if (summary.length > 0) {
+    if (lines[index] === '') index += 1
+    else problems.push(layoutProblem)
+  }
+  if (summary.some((line) => line.trim() === '')) problems.push(layoutProblem)
+  const seenHeadings: string[] = []
+  while (index < lines.length) {
+    const line = lines[index] ?? ''
+    if (line === '') {
+      problems.push(layoutProblem)
+      index += 1
+      continue
+    }
+    if (!/^#{1,6}\s/u.test(line)) {
+      problems.push(layoutProblem)
+      index += 1
+      continue
+    }
+    const known = (KNOWN_HEADINGS as readonly string[]).includes(line)
+      ? (line as (typeof KNOWN_HEADINGS)[number])
+      : undefined
+    if (known !== undefined) {
+      if (!seenHeadings.includes(known)) {
+        const order = KNOWN_HEADINGS.indexOf(known)
+        if (
+          seenHeadings.some(
+            (previous) =>
+              KNOWN_HEADINGS.indexOf(previous as (typeof KNOWN_HEADINGS)[number]) > order,
+          )
+        ) {
+          problems.push('the notes list the sections out of canonical order')
+        }
+        seenHeadings.push(known)
+      }
+    }
+    index += 1
+    if (lines[index] === '') index += 1
+    else problems.push(layoutProblem)
+    const body: string[] = []
+    while (index < lines.length) {
+      const bodyLine = lines[index] ?? ''
+      if (bodyLine === '' || /^#{1,6}\s/u.test(bodyLine)) break
+      body.push(bodyLine)
+      index += 1
+    }
+    if (known !== undefined) validateSectionBody(known, body, expected, problems)
+    if (lines[index] === '') index += 1
+  }
+  if (!seenHeadings.includes('## Comparison')) {
+    problems.push('the tracked release notes omit the comparison section')
+  }
+  return problems
+}
+/**
+ * Check one notes file against the planned release. It returns the problems, so
+ * the caller refuses a tree it cannot bind to the plan; an empty list accepts it.
+ */
+export function validateReleaseNotes(text: string, evidence: ReleaseNotesEvidence): string[] {
+  const problems = validateReleaseNotesDocument(text, {
+    version: evidence.version,
+    baselineTag: evidence.baseline.tag,
+    head: evidence.head,
+    repository: evidence.repository,
+  })
+  const normalized = text.replace(/\r\n/gu, '\n')
+  const lines = normalized.split('\n')
   const canonicalIssueLines = new Map<number, string>()
   for (const issue of evidence.issues) {
     canonicalIssueLines.set(issue, `- [#${String(issue)}](${issueUrl(evidence.repository, issue)})`)
@@ -332,18 +554,7 @@ export function validateReleaseNotes(text: string, evidence: ReleaseNotesEvidenc
   if (evidence.issues.length === 0 && /github\.com\/[^)\s]+\/issues\/\d+/iu.test(normalized)) {
     problems.push('the notes link an issue although the release completed none')
   }
-  const comparisonLine = `[${evidence.baseline.tag}...${evidence.head.slice(0, 12)}](${compareUrl(
-    evidence.repository,
-    evidence.baseline.tag,
-    evidence.head,
-  )})`
-  const comparisonSection = sectionLines(lines, '## Comparison') ?? []
-  if (!comparisonSection.includes(comparisonLine)) {
-    problems.push('the notes omit the full comparison link')
-  }
-  for (const line of comparisonSection) {
-    if (line !== comparisonLine) problems.push('the comparison section carries an unexpected line')
-  }
+
   const changeSection = sectionLines(lines, '## Changes') ?? []
   const changeSet = new Set(changeSection)
   const expectedChanges = new Set<string>()
@@ -375,6 +586,18 @@ export function validateReleaseNotes(text: string, evidence: ReleaseNotesEvidenc
   for (const line of directSection) {
     if (!expectedDirect.has(line)) {
       problems.push('the direct-commits section carries an unexpected line')
+    }
+  }
+  const title = `# dsh-studio ${evidence.version}`
+  const titleIndex = lines.indexOf(title)
+  if (titleIndex !== -1) {
+    const firstHeading = lines.findIndex(
+      (line, index) => index > titleIndex && /^#{1,6}\s/u.test(line),
+    )
+    const summary = lines.slice(titleIndex + 1, firstHeading === -1 ? lines.length : firstHeading)
+    const canonical = renderReleaseNotes(evidence, summary.join('\n'))
+    if (normalized !== canonical) {
+      problems.push('the notes do not match the canonical release-notes document')
     }
   }
   return problems

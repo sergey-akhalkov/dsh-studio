@@ -1,3 +1,5 @@
+import { validateReleaseNotesDocument } from '../../packages/plugin-backlog/src/host/release-notes.ts'
+
 /**
  * Automated release commit message and trailer metadata.
  *
@@ -167,19 +169,6 @@ export interface AutomatedCommitValidationInput {
   readonly repository?: string
 }
 
-function comparisonSection(text: string): string | undefined {
-  const lines = text.split(/\r?\n/u)
-  const start = lines.findIndex((line) => line.trim() === '## Comparison')
-  if (start === -1) return undefined
-  const body: string[] = []
-  for (const line of lines.slice(start + 1)) {
-    const level = /^(#{1,6})\s+/u.exec(line)?.[1]?.length ?? 0
-    if (level !== 0 && level <= 2) break
-    body.push(line)
-  }
-  return body.join('\n')
-}
-
 /**
  * Validate an automated release commit against the repository facts. Returns
  * every problem; an empty list accepts the commit.
@@ -237,40 +226,14 @@ export function validateAutomatedReleaseCommit(input: AutomatedCommitValidationI
   } else if (notes.trim() === '') {
     problems.push('the tracked release notes file is empty')
   } else {
-    if (!notes.split(/\r?\n/u).includes(`# dsh-studio ${trailers.version}`)) {
-      problems.push('the tracked release notes do not name the release version')
-    }
-    const comparison = comparisonSection(notes)
-    if (comparison === undefined) {
-      problems.push('the tracked release notes omit the comparison section')
-    } else {
-      const label = `${trailers.baselineTag}...${trailers.head.slice(0, 12)}`
-      const repository = input.repository?.trim()
-      const full = [...comparison.matchAll(/\[([^\]\r\n]+)\]\((https:\/\/[^)\s]+)\)/gu)].some(
-        (match) => {
-          if (match[1] !== label) return false
-          const url = match[2] ?? ''
-          const prefix = 'https://github.com/'
-          if (!url.startsWith(prefix)) return false
-          const parts = url.slice(prefix.length).split('/')
-          if (parts.length !== 4 || parts[2] !== 'compare') return false
-          const owner = parts[0] ?? ''
-          const name = parts[1] ?? ''
-          if (owner === '' || name === '') return false
-          if (repository !== undefined && repository !== '' && `${owner}/${name}` !== repository) {
-            return false
-          }
-          return parts[3] === `${trailers.baselineTag}...${trailers.head}`
-        },
-      )
-      if (!full) {
-        problems.push(
-          `the tracked release notes do not carry the full comparison link for ${trailers.baselineTag}...${trailers.head}`,
-        )
-      }
-    }
-    if (notes.includes('<!--')) {
-      problems.push('the tracked release notes carry an HTML comment')
+    const repository = input.repository?.trim()
+    for (const problem of validateReleaseNotesDocument(notes, {
+      version: trailers.version,
+      baselineTag: trailers.baselineTag,
+      head: trailers.head,
+      ...(repository === undefined || repository === '' ? {} : { repository }),
+    })) {
+      problems.push(problem)
     }
   }
   return problems

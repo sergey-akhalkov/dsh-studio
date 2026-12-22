@@ -236,6 +236,44 @@ describe('release commit message parsing', () => {
       }).join(' '),
     ).toMatch(/not the next patch or minor/u)
   })
+  it('accepts canonical notes and rejects prefix HTML or a duplicate Changes section with a foreign issue link', () => {
+    const trailers = { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT }
+    const base = {
+      trailers,
+      message: messageFor(),
+      version: '1.2.4',
+      parentVersion: '1.2.3',
+      baselineTagExists: true,
+      soleParent: true,
+      parentCommit: PARENT,
+      repository: 'owner/repo',
+    }
+    const withChanges =
+      '# dsh-studio 1.2.4\n\nA patch release.\n\n## Changes\n\n- `alpha` (`openspec/changes/archive/2026-11-24-alpha`)\n\n## Comparison\n\n' +
+      `[v1.2.3...${PARENT.slice(0, 12)}](https://github.com/owner/repo/compare/v1.2.3...${PARENT})\n`
+    expect(validateAutomatedReleaseCommit({ ...base, notesContent: withChanges })).toEqual([])
+    for (const notes of [
+      `<pre>\n${withChanges}`,
+      `${withChanges}\n## Changes\n\n- [#8](/owner/repo/issues/8)\n`,
+    ]) {
+      expect(
+        validateAutomatedReleaseCommit({ ...base, notesContent: notes }).length,
+      ).toBeGreaterThan(0)
+      const result = check({
+        command: fixture({
+          message: messageFor(),
+          tags: { 'v1.2.3': BASE },
+          files: {
+            'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+            'package.json': JSON.stringify({ version: '1.2.4' }),
+            'docs/release-notes/v1.2.4.md': notes,
+          },
+        }),
+      })
+      expect(result.code).toBe(1)
+      expect(result.outputs).toEqual({})
+    }
+  })
 })
 
 function check(options: Parameters<typeof checkAutomatedRelease>[0] = {}) {

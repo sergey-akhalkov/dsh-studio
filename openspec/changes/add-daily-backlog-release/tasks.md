@@ -26,8 +26,8 @@
 ## 3. Release notes and prepared repository tree
 
 - [x] 3.1 Build the structured release evidence supplied to the release skill from archived proposals, merged pull requests, direct commits, changed files, and eligible completed issues. Verify each contribution path is represented.
-- [x] 3.2 Implement preparation of `docs/release-notes/v<V>.md` with an English change summary, verified issue links, and the full comparison link. Verify deterministic link generation and canonical issue coverage.
-- [x] 3.3 Validate proposed summaries against the planned release evidence and enforce the Host-controlled issue set. Verify missing coverage and unexpected issue links are rejected or corrected.
+- [x] 3.2 Implement preparation of `docs/release-notes/v<V>.md` with an English change summary, verified issue links, and the full comparison link, with the Host as the sole generator of the notes structure and links and the skill supplying only summary text. Verify deterministic link generation and canonical issue coverage.
+- [x] 3.3 Validate the entire proposed notes document against the Host-canonical rendering for the planned release evidence and enforce the Host-controlled issue set; reject raw HTML, pre-heading content, duplicate sections, Markdown structure or links in the summary, and foreign or absent issue links. Verify missing coverage and unexpected issue links are rejected or corrected, and CI enforces the same canonical structure and allowed issue links.
 - [x] 3.4 Treat repository and GitHub content as summary input only. Verify supplied content cannot modify version decisions, publication authority, or the permitted release file set.
 - [x] 3.5 Integrate `pnpm release:prepare --version X.Y.Z` with the pinned automation checkout and notes preparation. Verify one consistent version across the root, packages, and setup.
 - [x] 3.6 Define and validate the approved release output set covering package versions, generated artifacts, and the intended notes file. Verify unexpected tracked and untracked changes prevent acceptance.

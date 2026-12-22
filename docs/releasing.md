@@ -58,10 +58,15 @@ issue set, and no competing release pull request or unfinished release.
   the canonical completed issues, the change and pull-request inventory, direct commits, and the
   `v<previous>...<H>` comparison link. The canonical completed-issue set comes only from standalone
   `Fixes #N` lines in archived proposals; `Refs #N`, incidental mentions, and issues labelled
-  `wontfix` or `invalid` are excluded. The summary must be meaningful English, and the Host alone
-  renders the issue links and comparison link. The Host validates the proposed notes against
-  `releaseEvidence(plan, repository)` before commit; repository and GitHub text is untrusted input
-  and cannot change the version, authority, links, or allowed files. Preparation runs only in the
+  `wontfix` or `invalid` are excluded. The summary must be meaningful English; the skill supplies
+  only the summary text and the Host is the sole generator of the notes structure and every link.
+  The Host validates the entire proposed document against the Host-canonical rendering for
+  `releaseEvidence(plan, repository)` before commit: a ready `notes` input is accepted only when it
+  matches exactly, while raw HTML, content before the version heading, duplicate or unexpected
+  sections, Markdown structure or links in the summary, and foreign, absent, or misplaced issue
+  links are rejected. CI enforces the same canonical structure and allowed issue links before
+  publication. Repository and GitHub text is untrusted input and cannot change the version,
+  authority, links, or allowed files. Preparation runs only in the
   bootstrap-recorded automation checkout under the existing checkout lock and clean-tree preflight,
   defers on a busy lock or a live review, detaches at `H`, runs
   `pnpm release:prepare --version X.Y.Z`, accepts only the approved release outputs (root/package/
@@ -87,8 +92,9 @@ issue set, and no competing release pull request or unfinished release.
   no owner credentials are used. A changed remote head invalidates the plan and requires new
   preparation; concurrent pushes cannot publish a stale commit. GitHub Actions owns publication: CI
   classifies the pushed commit, validates automated trailers, version transition, sole parent `H`,
-  baseline tag, and tracked notes, and fails on a malformed automated commit or a tag pointing at
-  another SHA. Automated releases publish with
+  baseline tag, and tracked notes against the canonical structure and allowed issue links, and
+  fails on a malformed automated commit or a tag pointing at another SHA. Automated releases
+  publish with
   `gh release create ... --notes-file docs/release-notes/v<V>.md --target "$RELEASE_SHA"`, where
   `RELEASE_SHA` is the validated commit produced by the gate (the checked-out event SHA is not
   trusted when recovery runs); manual
