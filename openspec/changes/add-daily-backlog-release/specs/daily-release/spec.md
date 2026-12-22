@@ -381,6 +381,15 @@ The automation SHALL persist recoverable release state under `.dsh/backlog/relea
 - **THEN** reconciliation keeps the release completed
 - **AND** the reopened issue does not block the next daily release
 
+#### Scenario: A completed release has a reopened issue while local state is missing
+
+- **WHEN** local release state is unavailable
+- **AND** remote evidence confirms a successful release workflow or a successful `close-issues` recovery dispatch for the original release commit
+- **AND** a released issue is open again
+- **THEN** reconciliation records the release as completed
+- **AND** it reports no `close-issues` recovery stage for that release
+- **AND** the reopened issue does not block the next daily release
+
 #### Scenario: A confirmed recovery dispatch supersedes an original failed run
 
 - **WHEN** the original release workflow run failed
