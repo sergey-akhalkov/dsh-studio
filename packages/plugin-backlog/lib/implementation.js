@@ -5076,7 +5076,12 @@ export async function openReleasePullRequest(input) {
         return { ok: false, reason: beforePrepare };
     // Recompute and write the shared version through the repository's own
     // release preparation, then commit only its prepared files on this branch.
-    const prepared = await input.git.run(process.execPath, [join(input.root, 'scripts', 'release-prepare.ts'), '--version', input.version], { cwd: input.root, ...signal });
+    const prepared = await input.git.run(process.execPath, [
+        join(input.root, 'scripts', 'release-prepare.ts'),
+        '--version',
+        input.version,
+        ...(plan.baseline === undefined ? [] : ['--from', plan.baseline.tag]),
+    ], { cwd: input.root, ...signal });
     if (prepared.exitCode !== 0) {
         return {
             ok: false,

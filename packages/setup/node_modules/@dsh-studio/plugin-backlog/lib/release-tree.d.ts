@@ -10,6 +10,8 @@ export interface ReleasePreparationInput {
     /** The planned remote head; preparation refuses any other checkout state. */
     readonly head: string;
     readonly version: string;
+    /** The planner-confirmed lower boundary; omitted only by standalone callers. */
+    readonly baselineTag?: string;
     /** The notes text the Host rendered from verified evidence. */
     readonly notes: string;
     readonly signal?: AbortSignal;

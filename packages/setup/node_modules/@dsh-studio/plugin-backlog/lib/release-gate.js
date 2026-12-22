@@ -713,6 +713,7 @@ export async function prepareRelease(input) {
             runner: input.runner,
             head: plan.head,
             version,
+            baselineTag: plan.baseline.tag,
             notes,
             ...(input.signal === undefined ? {} : { signal: input.signal }),
         });

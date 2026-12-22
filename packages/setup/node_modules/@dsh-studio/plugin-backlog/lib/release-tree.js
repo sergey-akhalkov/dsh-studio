@@ -617,6 +617,9 @@ export async function prepareReleaseTree(input) {
     if (!SHA.test(input.head)) {
         return failed(input, notesPath, `"${input.head}" is not a commit`);
     }
+    if (input.baselineTag !== undefined && !/^v\d+\.\d+\.\d+$/u.test(input.baselineTag)) {
+        return failed(input, notesPath, `"${input.baselineTag}" is not a stable release tag`);
+    }
     const head = await input.git.run('git', ['rev-parse', 'HEAD'], options);
     if (head.exitCode !== 0) {
         return failed(input, notesPath, `the checkout head could not be read: ${firstLine(head.stderr)}`);
@@ -662,7 +665,12 @@ export async function prepareReleaseTree(input) {
     };
     let prepared;
     try {
-        prepared = await runner.run(process.execPath, [join(input.root, 'scripts', 'release-prepare.ts'), '--version', version], options);
+        prepared = await runner.run(process.execPath, [
+            join(input.root, 'scripts', 'release-prepare.ts'),
+            '--version',
+            version,
+            ...(input.baselineTag === undefined ? [] : ['--from', input.baselineTag]),
+        ], options);
     }
     catch (error) {
         return failed(input, notesPath, `release:prepare failed: ${error instanceof Error ? error.message : String(error)}`, [], await ownedAfterFailure(undefined));
