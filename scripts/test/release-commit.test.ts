@@ -438,6 +438,7 @@ describe('release workflow commit gate', () => {
     expect(result.code).toBe(0)
     expect(result.outputs).toEqual({
       automated: 'true',
+      baseline_tag: 'v1.2.3',
       version: '1.2.4',
       previous_version: '1.2.3',
       release_sha: SHA,
@@ -495,6 +496,7 @@ describe('release workflow commit gate', () => {
     })
     expect(same.code).toBe(0)
     expect(same.outputs['publish']).toBe('false')
+    expect(same.outputs['baseline_tag']).toBe('v1.2.3')
   })
 
   it('publishes a manual version-changing commit once and not a later ordinary push', () => {
@@ -512,6 +514,7 @@ describe('release workflow commit gate', () => {
       release_sha: SHA,
       publish: 'true',
     })
+    expect(manual.outputs).not.toHaveProperty('baseline_tag')
     const ordinary = check({
       command: fixture({
         message: 'docs: follow-up\n',
