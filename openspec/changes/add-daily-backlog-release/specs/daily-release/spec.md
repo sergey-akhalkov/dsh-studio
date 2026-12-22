@@ -394,6 +394,12 @@ The automation SHALL persist recoverable release state under `.dsh/backlog/relea
 - **THEN** recovery resumes the missing publication stage through the verified CI path
 - **AND** it preserves the existing tag
 
+#### Scenario: Publication fails before the tag
+
+- **WHEN** an accepted release commit's workflow fails before the expected tag and GitHub Release exist
+- **THEN** status records the failure with the `publish` recovery stage
+- **AND** a verified `workflow_dispatch` with the original release commit and `resume_stage=publish` resumes publication without another version bump, replacement commit, or moved tag
+
 #### Scenario: An existing tag conflicts with the release plan
 
 - **WHEN** the target tag points to a different commit

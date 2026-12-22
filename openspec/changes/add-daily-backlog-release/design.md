@@ -275,6 +275,7 @@ Recover missing local state from the available remote evidence. A contradictory 
 | Release and closeout are complete | Record completion without further mutation |
 
 The workflow recovery path verifies the original release SHA and existing artifacts before resuming missing work. It never relocates or deletes an existing tag. A recovered accepted release starts the two-hour publication wait at its first confirmed observation, and a scheduled plan reconciles remote evidence before persisting a new plan block. A later successful recovery dispatch whose run name confirms the original release SHA and stage supersedes the original failed run; an unconfirmed failure still blocks immediately. A completed release stays completed when a released issue is reopened later.
+A publication that failed before the target tag and GitHub Release exist records the `publish` recovery stage and resumes through a verified `workflow_dispatch` for the original release SHA, without a new version bump or replacement commit.
 
 **Alternative considered:** Calculating every run from package versions alone. That cannot distinguish successful publication from an interrupted push, a failed workflow, or partial issue closure.
 

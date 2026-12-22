@@ -118,11 +118,21 @@ export async function ensureReleaseIncident(
   input: EnsureReleaseIncidentInput,
 ): Promise<ReleaseIncidentResult> {
   const identity = releaseIdentityOf(input.state)
-  const marker = incidentMarker(input.repository, identity)
+  const repository = input.repository.trim()
+  const marker = incidentMarker(repository, identity)
   const incident = createHash('sha256')
-    .update(`${input.repository}\n${identity}`)
+    .update(`${repository}\n${identity}`)
     .digest('hex')
     .slice(0, 32)
+  if (repository === '') {
+    return {
+      status: 'pending',
+      marker,
+      substantive: releaseIncidentSignature(input.state),
+      reason:
+        'the target repository identity could not be confirmed; the escalation stays pending until a later reconciliation resolves it',
+    }
+  }
   // Public issue publication outlives slow GitHub calls under the same bound.
   return withPublicationLock(input.root, `release-incident-${incident}`, async () => {
     const latest = await readReleaseState(input.root).catch(() => undefined)
@@ -144,17 +154,13 @@ export async function ensureReleaseIncident(
       env: appTokenEnv(input.token),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     }
-    const fullBody = incidentBody(input.repository, state, marker)
+    const fullBody = incidentBody(repository, state, marker)
     let body = fullBody
     const fullCheck = sanitizePublicContent(fullBody)
     if (!fullCheck.ok) {
       // The last error may carry a private path; keep the deterministic incident
       // payload without it rather than publishing the raw text.
-      const withoutError = incidentBody(
-        input.repository,
-        { ...state, lastError: undefined },
-        marker,
-      )
+      const withoutError = incidentBody(repository, { ...state, lastError: undefined }, marker)
       const retry = sanitizePublicContent(withoutError)
       if (!retry.ok) {
         return {
@@ -197,7 +203,7 @@ export async function ensureReleaseIncident(
       }
     }
     if (existing === undefined) {
-      const apiPath = `repos/${input.repository}/issues?state=all&per_page=100`
+      const apiPath = `repos/${repository}/issues?state=all&per_page=100`
       const listed = await input.gh.run('gh', ['api', '--paginate', '--slurp', apiPath], options)
       if (listed.exitCode === 0) {
         const parsed = parseJson(listed.stdout)

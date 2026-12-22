@@ -183,7 +183,7 @@ async function canonicalIssuesOf(input: {
   readonly options: { readonly cwd: string; readonly signal?: AbortSignal }
   readonly baselineTag: string
   readonly sha: string
-}): Promise<number[] | undefined> {
+}): Promise<number[]> {
   const log = await input.git.run(
     'git',
     [
@@ -197,7 +197,11 @@ async function canonicalIssuesOf(input: {
     ],
     input.options,
   )
-  if (log.exitCode !== 0) return undefined
+  if (log.exitCode !== 0) {
+    fail(
+      `the archived proposals of the release window could not be read${log.timedOut === true ? ' (timed out)' : ''}: ${firstLine(log.stderr)}`,
+    )
+  }
   const directories = new Set<string>()
   for (const line of log.stdout.split(/\r?\n/u)) {
     const match = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u.exec(line.trim())
@@ -210,7 +214,9 @@ async function canonicalIssuesOf(input: {
       ['show', `${input.sha}:openspec/changes/archive/${directory}/proposal.md`],
       input.options,
     )
-    if (shown.exitCode !== 0) return undefined
+    if (shown.exitCode !== 0) {
+      fail(`the archived proposal ${directory} could not be read: ${firstLine(shown.stderr)}`)
+    }
     for (const line of shown.stdout.split(/\r?\n/u)) {
       const issue = /^Fixes #(\d+)$/u.exec(line)?.[1]
       if (issue !== undefined) issues.add(Number(issue))
@@ -248,7 +254,11 @@ async function reconstructState(input: {
     const trailers = releaseTrailers(record.body)
     if (trailers === undefined) continue
     const shown = await input.git.run('git', ['show', `${record.sha}:package.json`], options)
-    if (shown.exitCode !== 0) continue
+    if (shown.exitCode !== 0) {
+      fail(
+        `the manifest of detected release commit ${record.sha} could not be read${shown.timedOut === true ? ' (timed out)' : ''}: ${firstLine(shown.stderr)}`,
+      )
+    }
     let version = ''
     try {
       const parsed = JSON.parse(shown.stdout) as unknown
@@ -262,34 +272,42 @@ async function reconstructState(input: {
       ['rev-list', '--parents', '-n', '1', record.sha],
       options,
     )
+    if (parents.exitCode !== 0) {
+      fail(
+        `the parents of detected release commit ${record.sha} could not be read: ${firstLine(parents.stderr)}`,
+      )
+    }
     const ids = parents.stdout
       .trim()
       .split(/\s+/u)
       .filter((value) => value !== '')
-    if (
-      parents.exitCode !== 0 ||
-      ids.length !== 2 ||
-      ids[0] !== record.sha ||
-      ids[1] !== trailers.head
-    ) {
+    if (ids.length !== 2 || ids[0] !== record.sha || ids[1] !== trailers.head) {
       continue
     }
     const tree = await input.git.run('git', ['rev-parse', `${record.sha}^{tree}`], options)
+    if (tree.exitCode !== 0) {
+      fail(
+        `the tree of detected release commit ${record.sha} could not be read: ${firstLine(tree.stderr)}`,
+      )
+    }
     const treeSha = tree.stdout.trim()
-    if (tree.exitCode !== 0 || !SHA.test(treeSha)) continue
+    if (!SHA.test(treeSha)) continue
     const base = await input.git.run(
       'git',
       ['rev-parse', '--verify', `refs/tags/${trailers.baselineTag}^{commit}`],
       options,
     )
-    if (base.exitCode !== 0) continue
+    if (base.exitCode !== 0) {
+      fail(
+        `the baseline tag ${trailers.baselineTag} of detected release commit ${record.sha} could not be read: ${firstLine(base.stderr)}`,
+      )
+    }
     const expectedIssues = await canonicalIssuesOf({
       git: input.git,
       options,
       baselineTag: trailers.baselineTag,
       sha: record.sha,
     })
-    if (expectedIssues === undefined) continue
     const at = new Date(input.now).toISOString()
     return {
       schemaVersion: 1,
@@ -376,17 +394,21 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
   const nowMs = input.now ?? Date.now()
   const nowIso = new Date(nowMs).toISOString()
   const stored = input.state ?? (await readReleaseState(input.root))
-  const repository = input.repository ?? stored?.repository ?? ''
+  const savedRepository = stored?.repository.trim() ?? ''
+  const repository = savedRepository !== '' ? savedRepository : (input.repository?.trim() ?? '')
   const state =
-    stored ??
-    (await reconstructState({
-      root: input.root,
-      git: input.git,
-      repository,
-      head: remoteMain,
-      now: nowMs,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    }))
+    stored === undefined
+      ? await reconstructState({
+          root: input.root,
+          git: input.git,
+          repository,
+          head: remoteMain,
+          now: nowMs,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+      : stored.repository === repository
+        ? stored
+        : { ...stored, repository }
   if (state === undefined) {
     return {
       found: false,
@@ -638,11 +660,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     }
   }
 
-  if (
-    state.phase !== 'completed' &&
-    workflowRun?.conclusion !== undefined &&
-    workflowRun.conclusion !== null
-  ) {
+  if (workflowRun?.conclusion !== undefined && workflowRun.conclusion !== null) {
     if (FAILED_CONCLUSIONS.has(workflowRun.conclusion)) {
       const reason = `the release workflow concluded ${workflowRun.conclusion}${workflowRun.url === undefined ? '' : ` (${workflowRun.url})`}`
       const next = withObservedPhase(state, 'failed', nowIso, {
@@ -658,7 +676,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
         tag,
         release,
         ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
-        ...(release.exists ? { recoveryStage: 'close-issues' as const } : {}),
+        recoveryStage: release.exists ? 'close-issues' : tagAtCommit ? 'release' : 'publish',
         incident: 'ci-failed',
         uncertain,
         state: next,
@@ -712,13 +730,24 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     }
     const complete = issueUncertain.length === 0 && open.length === 0
     const alreadyCompleted = state.phase === 'completed'
-    const phase: ReleasePhase = alreadyCompleted || complete ? 'completed' : 'closing_issues'
+    const ciConfirmed =
+      workflowRun === undefined ||
+      (workflowRun.conclusion === 'success' &&
+        (workflowRun.status === undefined || workflowRun.status === 'completed'))
+    const phase: ReleasePhase =
+      alreadyCompleted || (complete && ciConfirmed)
+        ? 'completed'
+        : complete
+          ? 'published'
+          : 'closing_issues'
     const reason =
       alreadyCompleted && !complete
         ? `the release ${tagName} is already completed; later issue changes do not reopen it`
-        : complete
+        : complete && ciConfirmed
           ? `the release ${tagName} is published and every eligible issue is closed`
-          : `the release ${tagName} is published; ${String(open.length + issueUncertain.length)} issue(s) still need completion`
+          : complete
+            ? `the release ${tagName} is published; the release workflow is not confirmed successful yet`
+            : `the release ${tagName} is published; ${String(open.length + issueUncertain.length)} issue(s) still need completion`
     const next = withObservedPhase(state, phase, nowIso, { workflowRun: workflowForState })
     return {
       found: true,
@@ -729,7 +758,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       release,
       ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
       issues,
-      ...(phase === 'completed' ? {} : { recoveryStage: 'close-issues' as const }),
+      ...(phase === 'closing_issues' ? { recoveryStage: 'close-issues' as const } : {}),
       uncertain,
       state: next,
     }
@@ -738,6 +767,28 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
   const accepted = tagAtCommit || contains
 
   if (!accepted) {
+    if (
+      (state.phase === 'push_pending' || state.phase === 'prepared') &&
+      state.head !== remoteMain
+    ) {
+      const reason = `remote main advanced to ${remoteMain.slice(0, 12)} without the prepared release commit ${commit?.slice(0, 12) ?? 'unknown'}; the stale release attempt is retired and a new plan is required`
+      const next = withObservedPhase(state, 'failed', nowIso, {
+        workflowRun: workflowForState,
+        lastErrorStage: 'push',
+        lastError: reason,
+      })
+      return {
+        found: true,
+        phase: 'failed',
+        reason,
+        head: remoteMain,
+        tag,
+        release,
+        ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
+        uncertain,
+        state: next,
+      }
+    }
     if (state.phase === 'push_pending' || state.phase === 'prepared' || state.phase === 'planned') {
       const phase = state.phase
       const reason =
@@ -871,7 +922,8 @@ export async function statusRelease(input: StatusReleaseInput): Promise<StatusRe
   let incident: ReleaseIncidentResult | undefined
   let finalState = current
   if (decision.decision === 'escalate') {
-    const repository = input.repository ?? current.repository ?? ''
+    const repository =
+      current.repository.trim() !== '' ? current.repository : (input.repository?.trim() ?? '')
     const marker = incidentMarker(repository, releaseIdentityOf(current))
     const intended = await updateReleaseState(input.root, (latest) => {
       if (latest === undefined || latest.runId !== current.runId) return latest

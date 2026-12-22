@@ -230,14 +230,15 @@ async function removeStaleGuard(
 export async function withStateLock<T>(
   file: string,
   action: () => Promise<T>,
-  options: { readonly staleMs?: number } = {},
+  options: { readonly staleMs?: number; readonly waitMs?: number } = {},
 ): Promise<T> {
   const staleMs = options.staleMs ?? STATE_LOCK_STALE_MS
+  const waitMs = options.waitMs ?? STATE_LOCK_TIMEOUT_MS
   const guard = `${file}.guard`
   const recovery = `${guard}.recovery`
   const token = `${process.pid}-${randomUUID()}`
   await mkdir(dirname(guard), { recursive: true })
-  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS
+  const deadline = Date.now() + waitMs
   for (;;) {
     if (await createGuard(guard, token)) break
     const observed = await readGuard(guard)
@@ -1331,6 +1332,9 @@ export function withPublicationLock<T>(
   // guard heartbeat if a run can legitimately outlive it.
   return withStateLock(publicationFile(root, job), action, {
     staleMs: PUBLICATION_LOCK_STALE_MS,
+    // A concurrent observer waits through the same slow-search/create bound
+    // before re-reading the marker, so deduplication stays serialized.
+    waitMs: PUBLICATION_LOCK_STALE_MS,
   })
 }
 

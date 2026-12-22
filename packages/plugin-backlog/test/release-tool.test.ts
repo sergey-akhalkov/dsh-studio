@@ -62,6 +62,7 @@ function planStub(extra?: {
   readonly releaseView?: () => CommandResult
   readonly runList?: () => CommandResult
   readonly issueView?: (issue: number) => CommandResult
+  readonly repoView?: () => CommandResult
   readonly logSubject?: string
   readonly logBody?: string
   readonly incidentIssues?: Array<Record<string, unknown>>
@@ -141,7 +142,7 @@ function planStub(extra?: {
         return extra?.runList?.() ?? ok('[]')
       }
       if (args[0] === 'repo' && args[1] === 'view') {
-        return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
+        return extra?.repoView?.() ?? ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
       }
       return failed(`unexpected gh ${args.join(' ')}`)
     }
@@ -534,6 +535,74 @@ describe('backlog_release Host tool', () => {
             call.args[1] !== 'list'),
       ),
     ).toBe(false)
+  })
+
+  it('keeps escalation pending until repository identity recovers and reuses the saved identity', async () => {
+    const root = await tempRoot()
+    const incidentIssues: Array<Record<string, unknown>> = []
+    let repoViewFails = true
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+    const stub = planStub({
+      incidentIssues,
+      repoView: () =>
+        repoViewFails
+          ? failed('transient repository lookup failure')
+          : ok(JSON.stringify({ nameWithOwner: 'owner/repo' })),
+      runList: () =>
+        ok(
+          JSON.stringify([
+            {
+              databaseId: 5,
+              status: 'completed',
+              conclusion: 'failure',
+              url: 'https://github.com/owner/repo/actions/runs/5',
+              name: 'release',
+              headSha: COMMIT,
+            },
+          ]),
+        ),
+      accepted: {
+        sha: COMMIT,
+        version: '1.2.4',
+        message,
+      },
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const tool = toolFor(root, stub, config)
+    const first = (await tool.execute({ action: 'status' }, EXEC)) as {
+      phase: string
+      incident?: { status: string }
+    }
+    expect(first.phase).toBe('failed')
+    expect(first.incident?.status).toBe('pending')
+    expect(incidentIssues).toHaveLength(0)
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      escalation: { pending: true },
+    })
+    repoViewFails = false
+    const second = (await tool.execute({ action: 'status' }, EXEC)) as {
+      phase: string
+      incident?: { status: string; issue?: number }
+    }
+    expect(second.phase).toBe('failed')
+    expect(second.incident).toMatchObject({ status: 'created', issue: 55 })
+    expect(incidentIssues).toHaveLength(1)
+    const saved = await readReleaseState(root)
+    expect(saved).toMatchObject({
+      repository: 'owner/repo',
+      escalation: { issue: 55, pending: false },
+    })
+    repoViewFails = true
+    const third = (await tool.execute({ action: 'status' }, EXEC)) as {
+      incident?: { status: string; issue?: number }
+    }
+    expect(third.incident).toMatchObject({ status: 'unchanged', issue: 55 })
+    expect(incidentIssues).toHaveLength(1)
+    expect((await readReleaseState(root))?.escalation?.marker).toBe(saved?.escalation?.marker)
   })
 
   it('persists a scheduled blocked planning decision and creates one escalation', async () => {

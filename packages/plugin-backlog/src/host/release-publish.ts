@@ -400,7 +400,9 @@ async function persistState(
         ...(allowBackward ? storedTimestamps : current.timestamps),
         ...state.timestamps,
         ...(phase === current.phase ? { phaseChangedAt: current.timestamps.phaseChangedAt } : {}),
-        ...(allowBackward || storedPushedAt === undefined ? {} : { pushedAt: storedPushedAt }),
+        ...(allowBackward || storedPushedAt === undefined || state.timestamps.pushedAt !== undefined
+          ? {}
+          : { pushedAt: storedPushedAt }),
       },
     }
   })

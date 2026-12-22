@@ -463,7 +463,14 @@ coordinates them and drafts the English summary. The Host owns every decision an
   A lost push response is confirmed from remote history and resumes observation without a second
   push. If remote `main` still equals `H` and the commit was not accepted, status keeps
   `push_pending`: recheck `H` and retry an explicit `publish` only through the same guards; if
-  remote `main` moved, stop and require a new plan. When the expected tag already points to the
+  remote `main` moved without the prepared commit, status retires the stale attempt as failed and
+  requires a new plan. After a release commit is accepted but publication fails before the target
+  tag or GitHub Release exists, status records `failed` at the `ci` stage with the `publish`
+  recovery stage and no new version is bumped. Recover by dispatching the `release` workflow on
+  `main` with the original release commit as `resume_sha` and `resume_stage=publish`; the verified
+  recovery validates that commit, its tracked notes and version transition, the tag state, and the
+  absent Release, then reruns publication, tag/Release creation, and closeout for the same SHA
+  without another version bump or moved tag. When the expected tag already points to the
   verified release SHA without a GitHub Release,
   CI recovery resumes only the release stage via a verified `workflow_dispatch` with `resume_sha`
   and `resume_stage` (`release`, `close-issues`, or `publish`); a tag pointing to another commit

@@ -726,11 +726,12 @@ describe('guarded release publication', () => {
     const root = await tempRoot()
     await preparedRoot(root)
     const secret = 'synthetic-basic-secret'
-    const stderr = JSON.stringify({
+    const structured = JSON.stringify({
       error: 'push refused',
-      headers: { Authorization: `Basic ${secret}` },
+      headers: { Authorization: [`Basic ${secret}`] },
     })
-    const { git } = gitStub({ push: failed(stderr) })
+    const stderr = JSON.stringify({ stderr: structured })
+    const { git } = gitStub({ push: failed(structured) })
     const result = await publishPreparedRelease({
       root,
       git,
@@ -746,6 +747,24 @@ describe('guarded release publication', () => {
     expect(report).not.toContain(secret)
     expect(state).toContain('[REDACTED]')
     expect(report).toContain('[REDACTED]')
+    const secondRoot = await tempRoot()
+    await preparedRoot(secondRoot)
+    const escapedGit = gitStub({ push: failed(stderr) })
+    const escapedResult = await publishPreparedRelease({
+      root: secondRoot,
+      git: escapedGit.git,
+      token: 'app-token',
+      config: configAt(secondRoot, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(escapedResult).toMatchObject({ ok: false, phase: 'failed' })
+    const escapedState = await readFile(releaseStateFile(secondRoot), 'utf8')
+    const escapedReport = await readFile(releaseReportFile(secondRoot, 'run-1-publish'), 'utf8')
+    expect(escapedState).not.toContain(secret)
+    expect(escapedReport).not.toContain(secret)
+    expect(escapedState).toContain('[REDACTED]')
+    expect(escapedReport).toContain('[REDACTED]')
   })
 
   it('does not carry a cancelled pre-push timestamp into the next CI observation', async () => {
@@ -814,6 +833,62 @@ describe('guarded release publication', () => {
     const state = await readReleaseState(root)
     expect(state?.phase).toBe('prepared')
     expect(state?.timestamps.pushedAt).toBe(earlier)
+  })
+
+  it('starts a fresh pending clock after a proven unaccepted push and a cancelled retry', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const firstAt = NOW
+    const retryAt = NOW + 2 * 60 * 60 * 1000
+    const thirdAt = NOW + 3 * 60 * 60 * 1000
+    const timedOut = gitStub({
+      push: { exitCode: 1, stdout: '', stderr: 'timed out', timedOut: true },
+    })
+    const first = await publishPreparedRelease({
+      root,
+      git: timedOut.git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: firstAt,
+    })
+    expect(first).toMatchObject({ ok: false, pending: true, phase: 'push_pending' })
+    expect((await readReleaseState(root))?.timestamps.pushedAt).toBe(
+      new Date(firstAt).toISOString(),
+    )
+    expect(pushCalls(timedOut.calls)).toHaveLength(1)
+    let reads = 0
+    const readConfig = () => {
+      reads += 1
+      return configAt(root, reads < 4)
+    }
+    const cancelled = gitStub()
+    const retry = await publishPreparedRelease({
+      root,
+      git: cancelled.git,
+      token: 'app-token',
+      readConfig,
+      runId: 'run-1',
+      now: retryAt,
+    })
+    expect(retry).toMatchObject({ ok: false, phase: 'prepared' })
+    expect(pushCalls(cancelled.calls)).toEqual([])
+    expect((await readReleaseState(root))?.timestamps.pushedAt).toBe(
+      new Date(firstAt).toISOString(),
+    )
+    const third = await publishPreparedRelease({
+      root,
+      git: gitStub({ push: ok() }).git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: thirdAt,
+    })
+    expect(third).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending' })
+    const state = await readReleaseState(root)
+    expect(state?.timestamps.pushedAt).toBe(new Date(thirdAt).toISOString())
+    const decision = state === undefined ? undefined : releaseMonitorDecision(state, thirdAt + 1)
+    expect(decision?.decision).toBe('observe')
   })
 
   it('rejects a run id over 128 characters before changing prepared state and accepts 128', async () => {

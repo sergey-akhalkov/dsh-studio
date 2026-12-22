@@ -166,11 +166,20 @@ describe('durable release state', () => {
     const escaped = JSON.stringify({ stderr })
     expect(redactReleaseSecrets(stderr)).not.toContain(secret)
     expect(redactReleaseSecrets(escaped)).not.toContain(secret)
+    const arrayStderr = JSON.stringify({
+      message: 'push refused',
+      headers: { Authorization: [`Basic ${secret}`] },
+    })
+    const escapedArray = JSON.stringify({ stderr: arrayStderr })
+    expect(redactReleaseSecrets(arrayStderr)).not.toContain(secret)
+    expect(redactReleaseSecrets(escapedArray)).not.toContain(secret)
     await writeReleaseReport(root, 'run-1', {
       raw: stderr,
       escaped,
+      array: arrayStderr,
+      escapedArray,
       headers: {
-        Authorization: `Basic ${secret}`,
+        Authorization: [`Basic ${secret}`],
         nested: { ProxyAuthorization: `Basic ${secret}` },
       },
       token: secret,
@@ -178,10 +187,18 @@ describe('durable release state', () => {
     const report = await readFile(releaseReportFile(root, 'run-1'), 'utf8')
     expect(report).not.toContain(secret)
     expect(report).toContain('[REDACTED]')
-    await updateReleaseState(root, () => stateFixture({ lastError: `remote rejected ${stderr}` }))
+    await updateReleaseState(root, () =>
+      stateFixture({ lastError: `remote rejected ${arrayStderr}` }),
+    )
     const state = await readFile(releaseStateFile(root), 'utf8')
     expect(state).not.toContain(secret)
     expect(state).toContain('[REDACTED]')
+    await updateReleaseState(root, () =>
+      stateFixture({ lastError: `remote rejected ${escapedArray}` }),
+    )
+    const escapedState = await readFile(releaseStateFile(root), 'utf8')
+    expect(escapedState).not.toContain(secret)
+    expect(escapedState).toContain('[REDACTED]')
   })
 
   it('bounds run ids at 128 characters and validates their derived report names', async () => {

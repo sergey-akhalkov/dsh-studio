@@ -463,4 +463,23 @@ describe('release incident escalation', () => {
     expect(stub.counts().creates).toBe(1)
     expect(new Set(results.map((entry) => entry.issue)).size).toBe(1)
   })
+
+  it('keeps an escalation pending without publishing when the repository identity is empty', async () => {
+    const root = await tempRoot()
+    const release = failedState({ repository: '' })
+    const state = { issues: [] as Issue[] }
+    const stub = ghStub(state)
+    const result = await ensureReleaseIncident({
+      root,
+      repository: '',
+      state: release,
+      now: NOW,
+      token: 'app-token',
+      gh: stub.gh,
+    })
+    expect(result.status).toBe('pending')
+    expect(result.reason).toContain('repository identity')
+    expect(stub.calls).toEqual([])
+    expect(stub.counts()).toEqual({ creates: 0, edits: 0 })
+  })
 })
