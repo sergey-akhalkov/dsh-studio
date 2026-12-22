@@ -302,9 +302,13 @@ safe from an agent session or the in-app terminal. It exits non-zero on a failed
 snapshot for recovery, and keeps the throwaway home with `DSH_KEEP=1` for inspection. The owner home
 and profile default to the running ones; `DSH_HOME`, `DSH_PROFILE`, and `DSH_CLI` override them.
 
-To install on this machine for real, run the one-command installer from an external PowerShell window:
-it closes and restarts DeepSeek Harness itself, after the dogfood run has shown the checkout installs
-cleanly against the current profile.
+After every release, the mandatory agent rollout in [releasing.md](releasing.md#procedure) step 8
+dogfoods the released checkout, backs up the live profile files, then applies the released setup to
+the running `desktop` profile in-process with `plugin_manager` `install_bundle` and verifies the
+installed version and active bundle; this does not restart or reload the app. For a manual install
+or recovery, run the one-command installer from an external PowerShell window: it closes and
+restarts DeepSeek Harness itself, after the dogfood run has shown the checkout installs cleanly
+against the current profile.
 
 ## Update
 
@@ -312,6 +316,9 @@ Rerun the same one command. It resolves the newest released setup version, insta
 current one, and fails the verification when the installed version is not the resolved one. When the
 resolved version is already current, the run changes nothing and reports that version. The Hindsight
 phase is skipped when the runtime is configured and healthy; `-RepairHindsight` forces it.
+
+An agent session applies the same released update with the post-release `plugin_manager` rollout in
+[releasing.md](releasing.md#procedure) step 8 instead of running the installer from a hosted shell.
 
 A profile that still depends on or selects `@dsh-setup/setup` or a standalone `@dsh-setup/plugin-*`
 bundle is not updated: the installer refuses it as a legacy identity. Use

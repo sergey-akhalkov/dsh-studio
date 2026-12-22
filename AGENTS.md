@@ -135,7 +135,7 @@ Detail: [docs/contributing.md](docs/contributing.md#change-dsh-support).
 ## 8. Release
 
 **A push without a new version is not a release request.** The pushed tip must bump the shared version from its parent; never add fixes under an already-bumped version. After a green affected-module gate: `pnpm release:prepare --version X.Y.Z` (bumps, `gen` + `verify:changed`), stage, `git diff --exit-code`, commit, push; CI tags `v<version>` and publishes. Run `validate:composition`/`validate:installer` only when setup inputs change.
-Detail: [docs/releasing.md](docs/releasing.md).
+**After every release:** after green CI/release/index, run `pnpm dogfood`, back up profile files, apply released setup in-process via `plugin_manager` (`install_bundle`, released commit spec), and verify version/bundle; never restart/reload or run `install.ps1` from a hosted shell ([procedure](docs/releasing.md#procedure)).
 
 ## 9. Tests
 
@@ -157,20 +157,18 @@ Matrix, step list, and local reproduction:
 
 ## 11. Hard rules and gotchas
 
-- **Never clear the Harness home**: no delete, move, or recursive reset of `~/.dsh`, `~/.pg0`,
-  `~/.hindsight`, or the `desktop` profile; no recursive delete, `git clean -fdx`, or `/MIR`
-  outside the workspace; rename instead. Clean-state tests use a throwaway `DSH_HOME`; live data
-  needs owner approval plus backup. History: [docs/session-safety.md](docs/session-safety.md).
+- **Never clear the Harness home**: never delete, move, or reset `~/.dsh`, `~/.pg0`, `~/.hindsight`,
+  or `desktop`; no recursive delete/`git clean -fdx`/`/MIR` outside the workspace; rename instead.
+  Clean tests use throwaway `DSH_HOME`; live writes need approval + backup
+  ([docs/session-safety.md](docs/session-safety.md)).
 - **Capture what you are not fixing now**: file a bug/improvement issue before continuing
-  (`gh issue create`, no paths/credentials/session dumps); template:
+  (`gh issue create`, no secrets/session dumps); template:
   [docs/contributing.md](docs/contributing.md#capture-out-of-scope-bugs-and-ideas).
 - **Never hand-edit generated files** (`packages/*/cordis.patch.yml`, `packages/*/lib/**`,
   `packages/setup/{package.json,cordis.patch.yml,node_modules/**}`): run `pnpm gen`/`pnpm build` and
-  commit the result (`pnpm check` skips `gen:check`). Exception: `packages/plugin-codex-subagent/lib/**`
-  changes only through its fork README patch/rebase procedure, never `pnpm gen`/`pnpm build`.
+  commit; exception: `plugin-codex-subagent/lib/**` follows its fork patch/rebase.
 - **Vendored Ponytail/OpenSpec assets are generated** (`packages/plugin-{ponytail,openspec}/assets/**`,
-  their `*.lock.json`): refresh with `pnpm ponytail:update` / `pnpm openspec:update --version X.Y.Z`;
-  offline provenance tests pin sizes and SHA-256.
+  `*.lock.json`): refresh with `pnpm ponytail:update` / `pnpm openspec:update --version X.Y.Z`.
 - **`packages/setup` is outside the pnpm workspace on purpose**: never add it or run installs inside
   (pnpm would prune the tracked vendored `node_modules`).
 - **No install-time scripts** in any published manifest; prebuilt `lib/` ships.
@@ -181,8 +179,8 @@ Matrix, step list, and local reproduction:
   its server from `dsh-studio-mcp-lazy`.
 - **A configuration patch replaces the entire `config` object** (including `defaults.yml`); a
   setup-row disable is folded into the row's insert entry.
-- **The setup bundle stays pure**: no shipped-bundle selections or duplicated rows;
-  `install.ps1` selects (setup last) and never edits the profile `cordis.patch.yml`.
+- **The setup bundle stays pure**: no shipped-bundle selections or duplicate rows;
+  `install.ps1` selects setup last and never edits `cordis.patch.yml`.
 - **Never put absolute machine paths, credentials, sessions, or private keys in tracked files**
   (including docs); `validate:repo` rejects them and scans vendored `packages/setup/node_modules`.
 - **Owner-open files stay out of `.tmp/`** (except answer pages under `.tmp/answers/`); other
@@ -190,15 +188,15 @@ Matrix, step list, and local reproduction:
 - **LF everywhere.** `.gitattributes` forces `eol=lf` because `gen:check` compares bytes.
 - **Markdown is Biome-checked**: run `pnpm exec biome check --write <touched-files>` after editing docs.
 - **NodeNext + strict TypeScript**: scripts import `.ts`; emitted packages omit `allowImportingTsExtensions`.
-- **`install.ps1` runs through `Invoke-Expression`**: no bare `exit` (the documented `irm | iex` form
-  would terminate the user's shell); `validate:repo` rejects it.
+- **`install.ps1` runs through `Invoke-Expression`**: no bare `exit` (`irm | iex` would terminate
+  the user's shell); `validate:repo` rejects it.
 - **`pnpm verify:changed`/`pnpm validate` miss stale committed build output**: also run
   `pnpm build && git diff --exit-code` and `pnpm gen:check` before committing.
 - **`market/` is generated and gitignored**; never commit it; the artifact is exactly `index.json` +
   `icons/` with `.svg` files only.
-- **Desktop profile is Electron-owned**: never install into or restart/reload it from an agent
-  session (kills the session); use `pnpm dogfood`, and the owner installs externally with the app closed.
-- **Develop in the Web dev host** (`pnpm dev`): plugin edits apply live in a profile mirroring Desktop;
+- **Desktop profile is Electron-owned**: never restart/reload it or run `install.ps1` from a hosted
+  shell (kills the session); use `pnpm dogfood` and the §8 in-process `plugin_manager` rollout.
+- **Develop in the Web dev host** (`pnpm dev`): edits apply live in a Desktop-mirroring profile;
   never restart/reload that host from a session.
 - **UI follows the house palette**: copy the nearest shipped control's tokens, sizes, and fonts; invent none.
 - **Do not combine** the setup bundle with an individual plugin bundle for the same plugin.

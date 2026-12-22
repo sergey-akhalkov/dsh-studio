@@ -33,10 +33,16 @@ machine that runs experiments against live data.
    `%TEMP%` or `<repo>\.tmp`, and assert it. `pnpm dogfood` and `pnpm validate:installer` already copy
    the real profile into a temporary home; new scripts do the same.
 4. **Do not exercise the real home.** To test against the owner's profile, copy it first and run the
-   check against the copy. The `desktop` profile is Electron-owned; a hosted-shell install or reload
-   kills the session that runs it.
+   check against the copy. The `desktop` profile is Electron-owned; a hosted-shell `install.ps1` or
+   reload kills the session that runs it. The one allowed in-place live-profile write is the standing
+   post-release setup rollout ([AGENTS.md](../AGENTS.md) §8, [releasing.md](releasing.md#procedure)
+   step 8): after `pnpm dogfood` and a manifest/lock/workspace/patch backup, apply the released setup
+   with the in-process `plugin_manager` `install_bundle` and verify the installed version.
 5. **Live data needs the owner's explicit confirmation in the same turn, plus a completed backup or
-   Hindsight export first.** An owner's "go" for an unrelated task is not confirmation.
+   Hindsight export first.** An owner's "go" for an unrelated task is not confirmation. The owner's
+   standing instruction in [AGENTS.md](../AGENTS.md) §8 is explicit authorization for the
+   just-released setup rollout after its dogfood and profile backup; every other live-data write
+   still needs same-turn confirmation.
 6. **Agents never run elevated destructive commands** (`Start-Process -Verb RunAs`, UAC-approved
    scripts). If a destructive operation needs elevation, stop and hand the exact command to the owner.
 7. **The deleting command's own log dies with the home.** Prefer logging the command to a scratch path

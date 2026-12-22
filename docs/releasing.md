@@ -11,6 +11,12 @@ that the Discover tab reads. GitHub Pages serves it from the tagged commit, and 
 is pinned to that commit. The release also publishes the one-command installer at
 `https://raw.githubusercontent.com/sergey-akhalkov/dsh-studio/main/install.ps1`.
 
+Every release ends with the mandatory post-release rollout in step 8: dogfood the released checkout
+against a copy of the live `desktop` profile, then apply the released setup to the running desktop
+profile in-process through `plugin_manager` without restarting or reloading the app. The owner's
+standing instruction authorizes this rollout after each release; `pnpm dogfood` and the profile
+backup still come first.
+
 ## Prerequisites
 
 - The repository's **Settings → Pages** source is **GitHub Actions**.
@@ -95,7 +101,8 @@ issue set, and no competing release pull request or unfinished release.
   refuses publication of a previously prepared local commit. An accepted release commit continues
   through CI and `backlog_release status` remains available while disabled for reconciliation. The
   checkout lock is released after the push outcome is reconciled; CI observation does not hold it.
-  The owner's working copy and the live Desktop profile are never written by this flow.
+  The owner's working copy and the live Desktop profile are never written by the release automation
+  itself; the explicit post-release rollout in Procedure step 8 is the separate agent-owned path.
 - **Recovery.** State is `.dsh/backlog/release/state.json` with bounded reports under
   `.dsh/backlog/release/reports/`, updated atomically under a state lock and free of authentication
   material; a corrupt state fails closed. `status` reconciles remote `main`, release commit
@@ -217,7 +224,31 @@ same procedure as any release.
 
    Then add the URL in Discover and confirm the entries and their source commits.
 
-8. Confirm the released installer still installs the new version: run a downloaded copy of
+8. **Dogfood and roll out the released update to the live desktop profile — mandatory after every
+   release.** Once the release workflow, tag, GitHub Release and published index are green:
+
+   a. Run `pnpm dogfood` from the release checkout. It verifies `install.ps1` against a throwaway
+   copy of the live `desktop` profile and proves the live profile is unchanged.
+   b. Back up the live profile's `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, and
+   `cordis.patch.yml` under `~/.dsh/.dsh-studio-backups/release-v<version>-<timestamp>/` before
+   writing the live profile.
+   c. Resolve the full commit SHA of tag `v<version>` (`git ls-remote --tags origin v<version>` or
+   `gh release view v<version>`), then call `plugin_manager` with `action: "install_bundle"` and
+   `target: "github:sergey-akhalkov/dsh-studio#<release-commit>&path:/packages/setup"`. This
+   updates the profile dependency and activates `@dsh-studio/setup` in-process through the
+   running Host; do not run `install.ps1` from a hosted shell and do not restart or reload the
+   app.
+   d. Verify the live profile: its `dependencies."@dsh-studio/setup"` spells the released commit,
+   `@dsh-studio/setup` is last in `dsh.profile.bundles`, the installed
+   `node_modules/@dsh-studio/setup/package.json` version equals `<version>`, and
+   `plugin_manager` `list_bundles` reports it enabled at `<version>`. Report the applied version
+   and verification in the release reply.
+   e. If pnpm reports `ERR_PNPM_UNEXPECTED_STORE` because the global `store-dir` changed after the
+   profile was installed, keep the backup, run `pnpm install --force --frozen-lockfile` inside
+   the live profile to relink `node_modules` to the current store, then retry step c. Never edit
+   `.modules.yaml` by hand.
+
+9. Confirm the released installer still installs the new version: run a downloaded copy of
    `install.ps1` (no checkout beside it) against a throwaway profile once fresh and once over the
    previous release, then check the installed setup version and the new plugin rows. For `v2.0.0` the
    previous release is a legacy profile, which the installer refuses by design: verify a fresh install
