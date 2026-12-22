@@ -12,6 +12,7 @@ interface FakePrompt {
 function fakeContext(
   defaultOnPending: boolean | undefined,
   assumptionPolicy?: 'operational' | 'reversible',
+  controller = false,
 ): {
   ctx: Context
   prompt: FakePrompt
@@ -30,13 +31,15 @@ function fakeContext(
       },
     },
     get: (name: string) =>
-      name === 'goalContinuityStatus' && defaultOnPending !== undefined
-        ? {
-            automation: true,
-            defaultOnPending,
-            ...(assumptionPolicy === undefined ? {} : { assumptionPolicy }),
-          }
-        : undefined,
+      name === 'goalController' && controller
+        ? { status: () => ({ state: 'absent', phase: 'absent' }) }
+        : name === 'goalContinuityStatus' && defaultOnPending !== undefined
+          ? {
+              automation: true,
+              defaultOnPending,
+              ...(assumptionPolicy === undefined ? {} : { assumptionPolicy }),
+            }
+          : undefined,
   } as unknown as Context
   return { ctx, prompt }
 }
@@ -61,34 +64,50 @@ function assemble(prompt: FakePrompt, value: string): string {
 
 describe('effective defaultOnPending in the working contract', () => {
   it('registers the policy variable for compatibility and keeps the goal-controller policy', () => {
-    const { ctx, prompt } = fakeContext(true)
+    const { ctx, prompt } = fakeContext(false, undefined, true)
     apply(ctx)
     const section = prompt.sections[0] as PromptSection
     expect(section.interpolate).not.toBe(false)
     expect(prompt.variables.has(DEFAULT_ON_PENDING_VARIABLE)).toBe(true)
+    expect(prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)?.({})).toContain(
+      'controller: authorized reversible defaults proceed',
+    )
     expect(section.text).toContain('Goal Controller sets `waiting-user`')
     expect(section.text).toContain('goal_controller_propose_completion')
   })
 
-  it('renders every policy configuration without legacy assumption rules', () => {
+  it('renders controller and standalone legacy policy configurations distinctly', () => {
+    const controller = fakeContext(false, undefined, true)
+    apply(controller.ctx)
+    const controllerPrompt = assemble(controller.prompt, 'controller').replace(/\s+/gu, ' ')
+    expect(controllerPrompt).toContain('controller: authorized reversible defaults proceed')
+    expect(controllerPrompt).toContain('no timeout or assumed answer')
+    expect(controllerPrompt).toContain('controller: forbidden')
+    expect(controllerPrompt).not.toContain('disabled: timeout')
+
     const operational = fakeContext(true, 'operational')
     apply(operational.ctx)
     const operationalPrompt = assemble(operational.prompt, 'enabled').replace(/\s+/gu, ' ')
+    expect(operationalPrompt).toContain('enabled/operational')
     expect(operationalPrompt).toContain('Goal Controller sets `waiting-user`')
 
     const reversible = fakeContext(true, 'reversible')
     apply(reversible.ctx)
     const reversiblePrompt = assemble(reversible.prompt, 'enabled').replace(/\s+/gu, ' ')
+    expect(reversiblePrompt).toContain('enabled/reversible')
     expect(reversiblePrompt).toContain('Goal Controller sets `waiting-user`')
 
     const disabled = fakeContext(false)
     apply(disabled.ctx)
     const disabledPrompt = assemble(disabled.prompt, 'disabled').replace(/\s+/gu, ' ')
+    expect(disabledPrompt).toContain('disabled: timeout: -1')
+    expect(disabledPrompt).toContain('withhold dependent work')
     expect(disabledPrompt).toContain('Goal Controller sets `waiting-user`')
 
     const absent = fakeContext(undefined)
     apply(absent.ctx)
     const absentPrompt = assemble(absent.prompt, 'disabled').replace(/\s+/gu, ' ')
+    expect(absentPrompt).toContain('disabled: timeout: -1')
     expect(absentPrompt).toContain('Goal Controller sets `waiting-user`')
   })
 

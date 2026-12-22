@@ -5,7 +5,7 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm';
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { PreToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import z from '@deepseek-ai/schemastery';
-import { type AdmissionEvidence, type BlockerCheck, type CompletionEvidence, type ControllerEvent, type ExecutionRecord, type GoalLike, type GoalStatusProjection, type VerificationResult } from './core.js';
+import { type AdmissionEvidence, type BlockerCheck, type CompletionEvidence, type ControllerEvent, type DependencyReference, type ExecutionRecord, type GoalLike, type GoalStatusProjection, type VerificationResult } from './core.js';
 export * from './core.js';
 export declare const name = "@dsh-studio/plugin-goal-controller";
 export declare const inject: string[];
@@ -175,6 +175,9 @@ export interface GoalControllerService {
         readonly evidence?: readonly string[];
         readonly blockerResolved?: boolean;
         readonly technicalWaitUntil?: number;
+        readonly goalId?: string;
+        readonly revision?: number;
+        readonly dependency?: DependencyReference;
     }): Promise<void>;
     status(sessionId: string): GoalStatusProjection;
     record(sessionId: string): ExecutionRecord | undefined;
@@ -254,6 +257,9 @@ export declare class GoalControllerRuntime {
         readonly evidence?: readonly string[];
         readonly blockerResolved?: boolean;
         readonly technicalWaitUntil?: number;
+        readonly goalId?: string;
+        readonly revision?: number;
+        readonly dependency?: DependencyReference;
     }): Promise<void>;
     status(sessionId: string): GoalStatusProjection;
     record(sessionId: string): ExecutionRecord | undefined;

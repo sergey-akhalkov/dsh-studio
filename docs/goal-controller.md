@@ -9,20 +9,25 @@ ordered continuation policy in DSH Host.
 The setup bundle ships `dsh-studio-goal-controller` disabled and preserves the
 previous verified goal execution stack: the stock `goal-round-driver` stays
 enabled and `dsh-studio-goal-continuity` runs its legacy supervisor
-(`supervise: true`). The controller remains available to standalone installs
-and isolated probes; production activation in the setup remains gated on the
-recorded feasibility evidence, including the `/goal` command-dispatcher probe
-and independent blocker verification deployment.
+(`supervise: true`). The installed setup also keeps Workflows and its checkpoint
+gates mounted. The controller package is exercised only by isolated probes and
+package tests; activation is forbidden until the mandatory prerequisites in
+[feasibility.md](../openspec/changes/replace-goal-continuity-with-goal-controller/feasibility.md)
+have recorded evidence: native `/goal` next-attempt status, deployed independent
+owner-dependency confirmation and resolution observation, deployed bounded
+independent assessment for non-mechanical criteria, and the single target
+composition switch.
 
-An opt-in composition inserts `dsh-studio-goal-controller` enabled with its
-retry schedule, lease, reconciliation interval, verification timeout, and
-round-ceiling increment, sets `goal-round-driver` `disabled: true`, and sets
+The prepared target composition inserts `dsh-studio-goal-controller` enabled
+with its retry schedule, lease, reconciliation interval, verification timeout,
+and round-ceiling increment, sets `goal-round-driver` `disabled: true`, and sets
 `dsh-studio-goal-continuity` `supervise: false`, keeping the `work_checkpoint`
 tool and checkpoint close gates mounted for Workflows while retiring supervisor
-holds, question assumptions, and mandatory blocker review. A mounted controller
-also yields the legacy supervisor automatically even if an older saved profile
-config leaves `supervise` at its default. Rollback restores the prior driver
-and supervisor; session history and owner data are retained.
+holds, question assumptions, and mandatory blocker review. The validator keeps
+baseline and target proofs separate; the shipped defaults, generated artifacts,
+and expected validator mode remain baseline until the switch task is executed.
+Rollback restores the prior driver and supervisor; session history and owner
+data are retained.
 
 ## States and phases
 
@@ -62,6 +67,9 @@ decision function in `lib/index.js` with table-driven tests.
   `action`, `ownerOnlyReason`, non-empty `alternativesChecked`,
   `dependentWork`, `evidence`, and `independentWorkRemaining: false`. Otherwise
   the controller rejects it with a concrete corrective action and continues.
+  Production acceptance also requires a deployed independent
+  `goalControllerBlockerVerifier` and `goalControllerBlockerResolver`; without
+  them unconfirmed proposals are rejected and activation is forbidden.
 - Completion is a verification proposal. Current evidence must cover every
   accepted criterion for the current revision; missing evidence becomes
   corrective work and unavailable/malformed verification schedules a retry.
@@ -72,21 +80,32 @@ decision function in `lib/index.js` with table-driven tests.
   Non-mechanical assessment is supplied through the optional
   `goalControllerVerifier` service; verification is bounded by
   `verificationTimeoutMs` and a timeout, unavailable, quota-exhausted, or
-  malformed result is retried automatically without accepting completion.
+  malformed result is retried automatically without accepting completion. No
+  production assessment backend is bundled; without one, non-mechanical criteria
+  cannot be accepted and activation is forbidden.
 - UI Stop (`turn/end` aborted by user) and `/goal pause` persist `PAUSED`;
   ordinary messages, restarts, and edits do not silently lift it. Objective
   edits advance the revision and invalidate prior attempts, blockers, and
   verification while preserving an explicit pause.
 - `goalController.notify(sessionId, event)` exposes structured worker,
   checkpoint, guard-reset, owner-input, and dependency-cleared notifications.
+  An unbound `dependency-cleared` notification only triggers an authoritative
+  resolver re-check. A resolution proof in the notification requires the
+  current `goalId`, `revision`, and `dependency` category/action with
+  `blockerResolved: true` and evidence; stale proofs are ignored and cannot
+  clear another goal's dependency.
   `goalController.status(sessionId)` returns the read-only state projection
   (execution state, next due time, next action, required owner action).
 
-Existing `/goal` output shows phase, blocker message, rounds, and activation;
-required owner action is projected through `blockedReason.message`. Next-attempt
-time is available through `goalController.status()`. Extending the stock `/goal`
-text itself would require a DSH command-status extension because duplicate
-command names are refused.
+Existing `/goal` output in DSH 0.2.2-rc.2 shows phase, blocker message, rounds,
+and activation; required owner action is projected through
+`blockedReason.message`. During `RETRY_WAIT` the native summary shows only
+`Status: active` and omits the next automatic retry time, as reproduced by the
+real-dispatcher `goal_status_retry_wait_gap` probe. Next-attempt time is
+available through `goalController.status()`, but that side service does not
+satisfy the native `/goal` requirement. Task 2.5 remains open and blocked
+upstream on a DSH command-status extension because duplicate command names are
+refused.
 
 ## Feasibility and limits
 
@@ -105,6 +124,7 @@ verified end-to-end completion. Reproduction:
 $env:DSH_CLI = '<path to dsh 0.2.2-rc.2 CLI>'
 node scripts/goal-controller-acceptance.ts
 node scripts/goal-controller-acceptance.ts --only=goal_command_dispatcher
+node scripts/goal-controller-acceptance.ts --only=goal_status_retry_wait_gap
 ```
 
 The suite always creates throwaway `DSH_HOME` profiles and workspaces under the
@@ -113,14 +133,16 @@ OS temp directory and never touches the live Desktop or dev-host profile.
 Known limits:
 
 - Stock `/goal` status shows phase, blocker message, rounds, and activation;
-  next-attempt time is exposed by `goalController.status()` rather than the
-  `/goal` text, which needs a DSH command-status extension.
+  `goal_status_retry_wait_gap` confirms it omits next-attempt time during
+  `RETRY_WAIT`. A DSH command-status extension is a mandatory activation
+  prerequisite; `goalController.status()` is not a substitute.
 - Only mechanical evidence has a built-in verifier. A deployment needing
   semantic assessment must provide the optional `goalControllerVerifier`
-  service; without it, `check`/`assessment`/`checkpoint` claims cannot complete.
-- The owner-only login/MFA acceptance is synthetic/local per the 2026-12-18
-  owner decision: a structured blocker is validated, a local owner approval
-  marker resolves the dependency, and the controller resumes automatically
-  without an external credential or MFA service.
+  service; without it, `check`/`assessment`/`checkpoint` claims cannot complete
+  and activation is forbidden for non-mechanical criteria.
+- Independent blocker confirmation and dependency resolution observation are
+  missing from the shipped target. The acceptance driver's verifier, resolver,
+  and local owner approval marker are test-only; activation is forbidden until
+  production sources are deployed and tested through the installed setup.
 - The installed Desktop runtime observed on this machine is 0.3.0-rc.3, outside
   the repository's supported `enginesDsh` range, and was not used for the probes.

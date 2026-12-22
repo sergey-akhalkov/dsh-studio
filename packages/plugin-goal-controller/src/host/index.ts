@@ -18,6 +18,7 @@ import {
   createRecord,
   type Decision,
   type DecisionOptions,
+  type DependencyReference,
   decide,
   type ExecutionRecord,
   type GoalAction,
@@ -1068,6 +1069,32 @@ function notificationKind(
   )
 }
 
+/** Whether explicit binding fields still target the current goal and its validated dependency. */
+function eventBoundToCurrentDependency(
+  event: {
+    readonly goalId?: string
+    readonly revision?: number
+    readonly dependency?: DependencyReference
+  },
+  goal: GoalView | undefined,
+  record: ExecutionRecord | undefined,
+): boolean {
+  if (goal === undefined) return false
+  if (event.goalId !== undefined && event.goalId !== goal.id) return false
+  if (event.revision !== undefined && event.revision !== goal.revision) return false
+  if (event.dependency !== undefined) {
+    const blocker = record?.blocker
+    if (blocker === undefined || blocker.revision !== goal.revision) return false
+    if (typeof event.dependency.action !== 'string') return false
+    if (
+      event.dependency.category !== blocker.category ||
+      event.dependency.action.trim() !== blocker.action
+    )
+      return false
+  }
+  return true
+}
+
 export interface GoalControllerService {
   notify(
     sessionId: string,
@@ -1077,6 +1104,9 @@ export interface GoalControllerService {
       readonly evidence?: readonly string[]
       readonly blockerResolved?: boolean
       readonly technicalWaitUntil?: number
+      readonly goalId?: string
+      readonly revision?: number
+      readonly dependency?: DependencyReference
     },
   ): Promise<void>
   status(sessionId: string): GoalStatusProjection
@@ -1596,7 +1626,8 @@ export class GoalControllerRuntime {
         event.kind === 'reconcile' ||
         event.kind === 'startup') &&
       previousRecord?.blocker !== undefined &&
-      this.deps.resolveBlocker !== undefined
+      this.deps.resolveBlocker !== undefined &&
+      eventBoundToCurrentDependency(event, goal, previousRecord)
     ) {
       try {
         const resolution = await this.deps.resolveBlocker({
@@ -1660,9 +1691,6 @@ export class GoalControllerRuntime {
       agentRunning: agent.status === 'running',
       ...(blockerResolved === undefined ? {} : { blockerResolved }),
       ...(blockerCheck === undefined ? {} : { blockerCheck }),
-      ...(trigger.options?.blockerResolved === undefined
-        ? {}
-        : { blockerResolved: blockerResolved ?? trigger.options.blockerResolved }),
       ...(trigger.options?.technicalWaitUntil === undefined
         ? {}
         : { technicalWaitUntil: trigger.options.technicalWaitUntil }),
@@ -2680,35 +2708,38 @@ export class GoalControllerRuntime {
       readonly evidence?: readonly string[]
       readonly blockerResolved?: boolean
       readonly technicalWaitUntil?: number
+      readonly goalId?: string
+      readonly revision?: number
+      readonly dependency?: DependencyReference
     },
   ): Promise<void> {
     const state = this.states.get(sessionId)
     if (state === undefined) return Promise.resolve()
     if (!notificationKind(event.kind)) return Promise.resolve()
+    const binding = {
+      ...(event.goalId === undefined ? {} : { goalId: event.goalId }),
+      ...(event.revision === undefined ? {} : { revision: event.revision }),
+      ...(event.dependency === undefined ? {} : { dependency: event.dependency }),
+    }
     if (event.kind === 'dependency-cleared') {
       return this.enqueueWait(state, {
         kind: 'dependency-cleared',
+        ...binding,
         ...(event.evidence === undefined ? {} : { evidence: event.evidence }),
         ...(event.blockerResolved === undefined ? {} : { blockerResolved: event.blockerResolved }),
       })
     }
     if (event.kind === 'owner-input' || event.kind === 'owner-message') {
-      return this.enqueueWait(
-        state,
-        {
-          kind: event.kind,
-          ...(event.evidence === undefined ? {} : { evidence: event.evidence }),
-          ...(event.blockerResolved === undefined
-            ? {}
-            : { blockerResolved: event.blockerResolved }),
-        },
-        event.blockerResolved === undefined
-          ? undefined
-          : { blockerResolved: event.blockerResolved },
-      )
+      return this.enqueueWait(state, {
+        kind: event.kind,
+        ...binding,
+        ...(event.evidence === undefined ? {} : { evidence: event.evidence }),
+        ...(event.blockerResolved === undefined ? {} : { blockerResolved: event.blockerResolved }),
+      })
     }
     return this.enqueueWait(state, {
       kind: event.kind,
+      ...binding,
       ...(event.detail === undefined ? {} : { detail: event.detail }),
       ...(event.evidence === undefined ? {} : { evidence: event.evidence }),
       ...(event.technicalWaitUntil === undefined

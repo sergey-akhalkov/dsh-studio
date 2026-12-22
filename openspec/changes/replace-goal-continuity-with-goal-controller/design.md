@@ -33,10 +33,21 @@ Before enabling the replacement, demonstrate the following in an isolated suppor
 5. The Host can discover and restore unloaded unfinished sessions without an owner message.
 6. Technical DSH round ceilings can be managed without overriding explicit owner limits,
    invalidating the objective, or introducing a terminal extension budget.
+7. Native `/goal` status exposes the execution state and next automatic attempt time for
+   `RETRY_WAIT`, plus the required owner action for `WAITING_USER`, through a supported DSH
+   status extension. A separate controller status service or duplicate command registration does
+   not satisfy this item.
+8. The target composition mounts an independent source that confirms owner-only blockers and an
+   independent observer that resolves the specific dependency. Test-only providers and local
+   approval markers are not production authority.
+9. The target composition mounts a bounded independent evaluator for non-mechanical acceptance
+   criteria, with concrete refusal and automatic retry on unavailability or malformed output.
+   Mechanical file and Workflows evidence alone does not satisfy non-mechanical criteria.
 
 Record the tested versions, integration points, effective rows, and failure traces. These are
 required capabilities, not assumed DSH APIs. If any is unavailable, keep the previous composition
-enabled and document the minimum required DSH extension for a design decision.
+enabled, document the minimum required DSH extension and activation prerequisites, and leave the
+activation task open.
 
 ## Execution states
 
@@ -94,7 +105,10 @@ cost and permission boundaries. A quota with an automatic reset is a technical w
 
 Continue independent work and use reversible in-scope defaults for ordinary technical questions.
 A model assertion, reviewer verdict, or unavailable reviewer cannot independently establish a
-blocker. Rejected proposals return a concrete alternative or diagnostic step.
+blocker. Rejected proposals return a concrete alternative or diagnostic step. Independent
+confirmation and resolution observation must come from deployed sources. A resolution proof binds
+the current goal, revision, and specific dependency; an unbound notification may only trigger an
+authoritative re-check and cannot clear another goal or blocker.
 
 Expose the required action through the existing goal surface. Re-evaluate on relevant owner input
 or observable resolution. Resume automatically once the dependency clears, unless explicitly paused.
@@ -103,7 +117,9 @@ or observable resolution. Resume automatically once the dependency clears, unles
 
 Bind acceptance criteria to the owner-approved objective and revision. Use current artifacts,
 test results, and applicable Workflows evidence, including required approvals. For non-mechanical
-outcomes, use a bounded independent assessment against the original request.
+outcomes, use a bounded independent assessment against the original request. If no independent
+evaluator is deployed for the target composition, activation remains forbidden and non-mechanical
+criteria stay open rather than falling back to a self-assessment.
 
 Model `done`, checkpoint `done`, and proposed goal completion request verification. Missing or
 failed criteria become concrete follow-up work. An unavailable or malformed verification result

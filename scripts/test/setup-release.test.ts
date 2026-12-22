@@ -77,6 +77,25 @@ describe('setup release composition', () => {
     expect(rows.find((row) => row.id === 'dsh-studio-verification-gate')).toBeUndefined()
   })
 
+  it('preserves Workflows and checkpoint while keeping the controller baseline-disabled', async () => {
+    const parsed = parse(await loadPatch()) as Array<{ insert?: PatchRow[] } | PatchRow>
+    const rows = parsed.flatMap((entry) => ('insert' in entry ? (entry.insert ?? []) : []))
+    expect(rows.find((row) => row.id === 'dsh-studio-goal-controller')).toMatchObject({
+      disabled: true,
+      config: { enabled: true },
+    })
+    const continuity = await configFor('dsh-studio-goal-continuity')
+    expect(continuity).toMatchObject({
+      enabled: true,
+      supervise: true,
+      checkpoint: { enabled: true, automation: false },
+    })
+    const workflows = await configFor('dsh-studio-workflows')
+    expect(workflows.checkpointApplicability).toMatchObject({ minToolCalls: 4, requireWrite: true })
+    expect(workflows.reviewers).toMatchObject({ codex: { model: 'gpt-6.3-astra' } })
+    expect(rows.find((row) => row.id === 'dsh-studio-workflows')?.disabled).not.toBe(true)
+  })
+
   it('loads the built setup tree in a fresh profile', async () => {
     const file = join(
       repo,

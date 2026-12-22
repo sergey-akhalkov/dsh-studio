@@ -1103,11 +1103,26 @@ describe('owner-only blockers', () => {
     }).record as ExecutionRecord
     expect(rebound.state).toBe('WAITING_USER')
     expect(rebound.blocker?.revision).toBe(2)
+    const unbound = decide({
+      goal: blockedGoal,
+      previous: rebound,
+      event: {
+        kind: 'dependency-cleared',
+        blockerResolved: true,
+        evidence: ['payment cleared'],
+      },
+      options: options(T0 + 150),
+    })
+    expect(unbound.record?.state).toBe('WAITING_USER')
+    expect(unbound.changed).toBe(false)
     const cleared = decide({
       goal: blockedGoal,
       previous: rebound,
       event: {
         kind: 'dependency-cleared',
+        goalId: blockedGoal.id,
+        revision: blockedGoal.revision,
+        dependency: { category: 'payment', action: validProposal.action },
         blockerResolved: true,
         evidence: ['payment cleared'],
       },
@@ -1144,6 +1159,98 @@ describe('owner-only blockers', () => {
     expect(result.record?.state).toBe('WAITING_USER')
     expect(result.startAttempt).toBe(false)
     expect(result.goalAction?.kind).toBe('block')
+  })
+
+  it('does not let a late resolution proof for cleared goal A clear goal B in the same session', () => {
+    const activeA = goal()
+    const waitingA = decide({
+      goal: activeA,
+      previous: createRecord('session-1', activeA, T0),
+      event: { kind: 'blocker-proposal', raw: validProposal },
+      options: options(T0 + 1, { blockerCheck: { ok: true } }),
+    }).record as ExecutionRecord
+    const goalA = goal({
+      revision: 2,
+      phase: 'blocked',
+      blockedReason: { code: 'owner-action-required', message: 'owner action required' },
+    })
+    const record = decide({
+      goal: goalA,
+      previous: waitingA,
+      event: { kind: 'reconcile' },
+      options: options(T0 + 2),
+    }).record as ExecutionRecord
+    expect(record.state).toBe('WAITING_USER')
+    const clearedA = decide({
+      goal: goalA,
+      previous: record,
+      event: {
+        kind: 'dependency-cleared',
+        goalId: goalA.id,
+        revision: goalA.revision,
+        dependency: { category: 'payment', action: validProposal.action },
+        blockerResolved: true,
+        evidence: ['owner cleared goal A payment'],
+      },
+      options: options(T0 + 2),
+    })
+    expect(clearedA.record?.state).toBe('READY')
+    expect(clearedA.goalAction).toEqual({ kind: 'resume' })
+
+    const goalB = goal({
+      id: 'goal-2',
+      objective: 'Second goal with another owner action',
+      revision: 1,
+    })
+    const secondProposal = {
+      ...validProposal,
+      category: 'mfa',
+      action: 'Approve the second goal MFA prompt',
+      ownerOnlyReason: 'Only the owner holds the MFA device for this account',
+    }
+    const waitingB = decide({
+      goal: goalB,
+      previous: createRecord('session-1', goalB, T0 + 4),
+      event: { kind: 'blocker-proposal', raw: secondProposal },
+      options: options(T0 + 4, { blockerCheck: { ok: true } }),
+    }).record as ExecutionRecord
+    expect(waitingB.state).toBe('WAITING_USER')
+    expect(waitingB.blocker?.action).toBe(secondProposal.action)
+
+    for (const event of [
+      {
+        kind: 'dependency-cleared' as const,
+        goalId: goalA.id,
+        revision: goalA.revision,
+        dependency: { category: 'payment' as const, action: validProposal.action },
+        blockerResolved: true,
+        evidence: ['late proof for goal A'],
+      },
+      {
+        kind: 'dependency-cleared' as const,
+        blockerResolved: true,
+        evidence: ['unbound late proof for goal A'],
+      },
+      {
+        kind: 'dependency-cleared' as const,
+        goalId: goalB.id,
+        revision: goalB.revision,
+        dependency: { category: 'payment' as const, action: validProposal.action },
+        blockerResolved: true,
+        evidence: ['wrong dependency for goal B'],
+      },
+    ]) {
+      const stale = decide({
+        goal: goalB,
+        previous: waitingB,
+        event,
+        options: options(T0 + 5),
+      })
+      expect(stale.record?.state).toBe('WAITING_USER')
+      expect(stale.record?.blocker?.action).toBe(secondProposal.action)
+      expect(stale.startAttempt).toBe(false)
+      expect(stale.changed).toBe(false)
+    }
   })
 })
 
