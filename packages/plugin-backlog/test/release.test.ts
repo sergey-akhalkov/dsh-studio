@@ -13,6 +13,7 @@ import {
   classifyChangeText,
   declaredClassification,
   nextVersion,
+  paginatedReleases,
   planReleaseWindow,
 } from '../src/host/release.ts'
 import { writeIdentity } from '../src/host/state.ts'
@@ -1611,6 +1612,36 @@ describe('release window planning', () => {
       },
       /returned a malformed release entry/u,
     ],
+    ...[
+      'v1.2.4 ',
+      ' v1.2.4',
+      'v1.2.4\u0000',
+      'v1.2.4..next',
+      'v1.2.4.lock',
+      'v1.2.4.',
+      '.v1.2.4',
+      'v1.2.4//next',
+      'v1.2.4~1',
+      'v1.2.4^1',
+      'v1.2.4:x',
+      'v1.2.4?x',
+      'v1.2.4*x',
+      'v1.2.4[x',
+      'v1.2.4\\x',
+      'v1.2.4@{0}',
+      'v1.2.4/',
+    ].map(
+      (tag) =>
+        [
+          `invalid release tag name ${JSON.stringify(tag)}`,
+          {
+            releasesRaw: JSON.stringify([
+              [{ tag_name: tag, draft: false, prerelease: false, published_at: null }],
+            ]),
+          },
+          /returned a malformed release entry/u,
+        ] as const,
+    ),
     [
       'release entry missing draft',
       {
@@ -1655,6 +1686,25 @@ describe('release window planning', () => {
         token: 'token',
       }),
     ).rejects.toThrow(expected)
+  })
+
+  it('accepts valid Git tag names in a Releases list', async () => {
+    const entries = ['v1.2.4', 'v1.2.4-rc.1', 'v1.2.3+build', 'release/v1.2.4'].map((tag_name) => ({
+      tag_name,
+      draft: false,
+      prerelease: false,
+      published_at: null,
+    }))
+    const gh: CommandRunner = { run: () => Promise.resolve(ok(JSON.stringify([entries]))) }
+    await expect(
+      paginatedReleases({
+        gh,
+        root: ROOT,
+        tokenOptions: { cwd: ROOT },
+        endpoint: 'repos/owner/repo/releases?per_page=100',
+        what: 'the repository releases',
+      }),
+    ).resolves.toEqual(entries)
   })
 
   it('selects the published stable baseline and issues across an intermediate tag without a Release', async () => {
