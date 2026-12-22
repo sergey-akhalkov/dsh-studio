@@ -4,7 +4,12 @@ import { basename, dirname, join } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { samePath } from './checkout.js'
 import { DEFAULT_CLAIM_TTL_MS, renewClaim } from './claim.js'
-import { type CommandRunner, commandInvocation } from './command.js'
+import {
+  type CommandRunner,
+  commandInvocation,
+  RELEASE_TIMEOUT_MS,
+  withTimeout,
+} from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
 import { appTokenEnv, type GithubAccount, isAppAccount, isAppLogin } from './github.js'
 import { deliverPublishedChange, type IssueSessionApi } from './issue-delivery.js'
@@ -6555,7 +6560,8 @@ export async function openReleasePullRequest(
   if (beforePrepare !== undefined) return { ok: false, reason: beforePrepare }
   // Recompute and write the shared version through the repository's own
   // release preparation, then commit only its prepared files on this branch.
-  const prepared = await input.git.run(
+  const releaseRunner = withTimeout(input.git, RELEASE_TIMEOUT_MS)
+  const prepared = await releaseRunner.run(
     process.execPath,
     [
       join(input.root, 'scripts', 'release-prepare.ts'),
@@ -6598,10 +6604,14 @@ export async function openReleasePullRequest(
     }
   }
   const validationInvocation = commandInvocation('pnpm', ['validate'])
-  const validated = await input.git.run(validationInvocation.command, validationInvocation.args, {
-    cwd: input.root,
-    ...signal,
-  })
+  const validated = await releaseRunner.run(
+    validationInvocation.command,
+    validationInvocation.args,
+    {
+      cwd: input.root,
+      ...signal,
+    },
+  )
   if (validated.exitCode !== 0) {
     return {
       ok: false,
