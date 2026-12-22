@@ -193,7 +193,7 @@ function ghStub(input: GhScenario) {
         const endpoint = args.at(-1) ?? ''
         if (endpoint.includes('/releases')) {
           return ok(
-            JSON.stringify(
+            JSON.stringify([
               input.release === 'present'
                 ? [
                     {
@@ -211,7 +211,7 @@ function ghStub(input: GhScenario) {
                       published_at: '2026-12-01T00:00:00Z',
                     },
                   ],
-            ),
+            ]),
           )
         }
         if (endpoint.includes('/pulls?')) return ok('[]')

@@ -5498,7 +5498,7 @@ function releaseSharedStub(input: {
             published_at: record['publishedAt'],
           }
         })
-        return ok(JSON.stringify(releases))
+        return ok(JSON.stringify([releases]))
       }
       if (endpoint.includes('/pulls?')) {
         const merged = endpoint.includes('state=closed')
@@ -5514,7 +5514,7 @@ function releaseSharedStub(input: {
               }
             : {}
         return ok(
-          JSON.stringify(
+          JSON.stringify([
             (merged ? (input.merged ?? []) : (input.open ?? [])).map(normalize).map((record) => {
               const author = (record['author'] ?? {}) as Record<string, unknown>
               const owner = (record['headRepositoryOwner'] ?? {}) as Record<string, unknown>
@@ -5533,7 +5533,7 @@ function releaseSharedStub(input: {
                 user: { login: author['login'], id: author['id'] },
               }
             }),
-          ),
+          ]),
         )
       }
       const issueMatch = /\/issues\/(\d+)$/u.exec(endpoint)
@@ -7176,32 +7176,36 @@ describe('publication intent', () => {
         if (endpoint.includes('/releases')) {
           return ok(
             JSON.stringify([
-              {
-                tag_name: 'v1.2.3',
-                draft: false,
-                prerelease: false,
-                published_at: '2026-12-01T00:00:00Z',
-              },
+              [
+                {
+                  tag_name: 'v1.2.3',
+                  draft: false,
+                  prerelease: false,
+                  published_at: '2026-12-01T00:00:00Z',
+                },
+              ],
             ]),
           )
         }
         if (endpoint.includes('/pulls?')) {
-          if (!endpoint.includes('state=closed')) return ok('[]')
+          if (!endpoint.includes('state=closed')) return ok('[[]]')
           return ok(
             JSON.stringify([
-              {
-                number: CONFIRMED_RELEASE_MERGE.number,
-                title: CONFIRMED_RELEASE_MERGE.title,
-                body: CONFIRMED_RELEASE_MERGE.body,
-                merged_at: '2026-12-01T00:00:00Z',
-                merge_commit_sha: CONFIRMED_RELEASE_MERGE.mergeCommit.oid,
-                head: {
-                  ref: CONFIRMED_RELEASE_MERGE.headRefName,
-                  repo: { owner: { login: 'owner' } },
+              [
+                {
+                  number: CONFIRMED_RELEASE_MERGE.number,
+                  title: CONFIRMED_RELEASE_MERGE.title,
+                  body: CONFIRMED_RELEASE_MERGE.body,
+                  merged_at: '2026-12-01T00:00:00Z',
+                  merge_commit_sha: CONFIRMED_RELEASE_MERGE.mergeCommit.oid,
+                  head: {
+                    ref: CONFIRMED_RELEASE_MERGE.headRefName,
+                    repo: { owner: { login: 'owner' } },
+                  },
+                  base: { ref: 'main' },
+                  user: { login: 'app/dsh-agent', id: 4242 },
                 },
-                base: { ref: 'main' },
-                user: { login: 'app/dsh-agent', id: 4242 },
-              },
+              ],
             ]),
           )
         }

@@ -3,7 +3,7 @@ import type { CommandRunner } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
 import { appTokenEnv } from './github.js'
 import { appPushUrl, pushEnvironment } from './implementation.js'
-import { competingReleasePullRequest, paginatedGhApi } from './release.js'
+import { competingReleasePullRequest, paginatedReleases } from './release.js'
 import { releaseJobEnabled } from './release-gate.js'
 import {
   type ReleasePhase,
@@ -168,9 +168,8 @@ async function githubReleaseExists(input: {
     }
   }
   const tagName = `v${input.version}`
-  let entries: unknown[]
   try {
-    entries = await paginatedGhApi({
+    const entries = await paginatedReleases({
       gh: input.gh,
       root: input.root,
       tokenOptions: {
@@ -181,6 +180,15 @@ async function githubReleaseExists(input: {
       endpoint: `repos/${input.repository}/releases?per_page=100`,
       what: 'the repository releases',
     })
+    let exists = false
+    let draft = false
+    for (const release of entries) {
+      if (release.tag_name !== tagName) continue
+      exists = true
+      if (release.draft) draft = true
+    }
+    if (!exists) return { ok: true, exists: false }
+    return draft ? { ok: true, exists: true, draft: true } : { ok: true, exists: true }
   } catch (error) {
     return {
       ok: false,
@@ -188,29 +196,6 @@ async function githubReleaseExists(input: {
       reason: redactReleaseSecrets(error instanceof Error ? error.message : String(error)),
     }
   }
-  let exists = false
-  let draft = false
-  for (const entry of entries) {
-    if (
-      typeof entry !== 'object' ||
-      entry === null ||
-      Array.isArray(entry) ||
-      typeof (entry as { tag_name?: unknown }).tag_name !== 'string' ||
-      typeof (entry as { draft?: unknown }).draft !== 'boolean'
-    ) {
-      return {
-        ok: false,
-        exists: false,
-        reason: `the repository releases for ${input.repository} returned a malformed release entry`,
-      }
-    }
-    const release = entry as { tag_name: string; draft: boolean }
-    if (release.tag_name !== tagName) continue
-    exists = true
-    if (release.draft) draft = true
-  }
-  if (!exists) return { ok: true, exists: false }
-  return draft ? { ok: true, exists: true, draft: true } : { ok: true, exists: true }
 }
 
 /** Reconcile an attempted fast-forward push against remote `main`. */

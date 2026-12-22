@@ -124,12 +124,14 @@ function fixture(input: Scenario = {}) {
     if (args[0] === 'api' && (args.at(-1) ?? '').includes('/releases')) {
       return ok(
         JSON.stringify([
-          {
-            tag_name: 'v1.2.3',
-            draft: false,
-            prerelease: false,
-            published_at: '2026-12-01T00:00:00Z',
-          },
+          [
+            {
+              tag_name: 'v1.2.3',
+              draft: false,
+              prerelease: false,
+              published_at: '2026-12-01T00:00:00Z',
+            },
+          ],
         ]),
       )
     }

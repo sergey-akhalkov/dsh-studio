@@ -189,12 +189,14 @@ function missingReleaseGh(): CommandRunner {
         return Promise.resolve(
           ok(
             JSON.stringify([
-              {
-                tag_name: 'v1.2.3',
-                draft: false,
-                prerelease: false,
-                published_at: '2026-12-01T00:00:00Z',
-              },
+              [
+                {
+                  tag_name: 'v1.2.3',
+                  draft: false,
+                  prerelease: false,
+                  published_at: '2026-12-01T00:00:00Z',
+                },
+              ],
             ]),
           ),
         )
@@ -527,7 +529,18 @@ describe('guarded release publication', () => {
 
   it('blocks an existing GitHub Release and an uncertain Release lookup before push', async () => {
     for (const response of [
-      ok(JSON.stringify([[{ tag_name: 'v1.2.4', draft: false }]])),
+      ok(
+        JSON.stringify([
+          [
+            {
+              tag_name: 'v1.2.4',
+              draft: false,
+              prerelease: false,
+              published_at: '2026-12-13T00:00:00Z',
+            },
+          ],
+        ]),
+      ),
       failed('HTTP 503 service unavailable'),
     ]) {
       const root = await tempRoot()
@@ -560,18 +573,20 @@ describe('guarded release publication', () => {
           return Promise.resolve(
             ok(
               JSON.stringify([
-                {
-                  tag_name: 'v1.2.3',
-                  draft: false,
-                  prerelease: false,
-                  published_at: '2026-12-01T00:00:00Z',
-                },
-                {
-                  tag_name: 'v1.3.0',
-                  draft: true,
-                  prerelease: false,
-                  published_at: '2026-12-13T00:00:00Z',
-                },
+                [
+                  {
+                    tag_name: 'v1.2.3',
+                    draft: false,
+                    prerelease: false,
+                    published_at: '2026-12-01T00:00:00Z',
+                  },
+                  {
+                    tag_name: 'v1.3.0',
+                    draft: true,
+                    prerelease: false,
+                    published_at: '2026-12-13T00:00:00Z',
+                  },
+                ],
               ]),
             ),
           )
@@ -795,8 +810,22 @@ describe('guarded release publication', () => {
           Promise.resolve(
             ok(
               JSON.stringify([
-                [{ tag_name: 'v1.2.3', draft: false }],
-                [{ tag_name: 'v1.2.4', draft: true }],
+                [
+                  {
+                    tag_name: 'v1.2.3',
+                    draft: false,
+                    prerelease: false,
+                    published_at: '2026-12-01T00:00:00Z',
+                  },
+                ],
+                [
+                  {
+                    tag_name: 'v1.2.4',
+                    draft: true,
+                    prerelease: false,
+                    published_at: null,
+                  },
+                ],
               ]),
             ),
           ),
@@ -873,11 +902,58 @@ describe('guarded release publication', () => {
       },
       {
         label: 'malformed release entry without a draft flag',
-        response: ok(JSON.stringify([{ tag_name: 'v1.2.4' }])),
+        response: ok(JSON.stringify([[{ tag_name: 'v1.2.4' }]])),
+      },
+      {
+        label: 'empty paginated response with no pages',
+        response: ok('[]'),
+      },
+      {
+        label: 'release entry with an empty tag name',
+        response: ok(
+          JSON.stringify([[{ tag_name: '', draft: true, prerelease: false, published_at: null }]]),
+        ),
+      },
+      {
+        label: 'release page mixing array pages and a standalone object',
+        response: ok(
+          JSON.stringify([
+            [
+              {
+                tag_name: 'v1.2.3',
+                draft: false,
+                prerelease: false,
+                published_at: '2026-12-01T00:00:00Z',
+              },
+            ],
+            { tag_name: 'v1.2.3', draft: false, prerelease: false, published_at: null },
+          ]),
+        ),
+      },
+      {
+        label: 'non-array page among release pages',
+        response: ok(JSON.stringify([[], null])),
+      },
+      {
+        label: 'malformed release entry with a non-string tag name',
+        response: ok(
+          JSON.stringify([[{ tag_name: 42, draft: true, prerelease: false, published_at: null }]]),
+        ),
       },
       {
         label: 'existing published target Release',
-        response: ok(JSON.stringify([[{ tag_name: 'v1.2.4', draft: false }]])),
+        response: ok(
+          JSON.stringify([
+            [
+              {
+                tag_name: 'v1.2.4',
+                draft: false,
+                prerelease: false,
+                published_at: '2026-12-13T00:00:00Z',
+              },
+            ],
+          ]),
+        ),
       },
     ]
     for (const { label, response } of cases) {
