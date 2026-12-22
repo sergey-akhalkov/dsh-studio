@@ -20,7 +20,7 @@ import {
   type ReviewSettledEntry,
 } from '../../plugin-workflows/src/host/review-status.ts'
 import { sectionRecordId, taskIdOf } from '../../plugin-workflows/src/host/tasks.ts'
-import type { CommandResult, CommandRunner } from '../src/host/command.ts'
+import { type CommandResult, type CommandRunner, RELEASE_TIMEOUT_MS } from '../src/host/command.ts'
 import { parseBacklogConfig, readBacklogConfig } from '../src/host/config.ts'
 import type { GithubApi } from '../src/host/github.ts'
 import {
@@ -120,6 +120,8 @@ interface RecordedCall {
   readonly command: string
   readonly args: readonly string[]
   readonly env?: NodeJS.ProcessEnv
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
 }
 
 class Stub implements CommandRunner {
@@ -132,7 +134,11 @@ class Stub implements CommandRunner {
   run(
     command: string,
     args: readonly string[],
-    options?: { readonly env?: NodeJS.ProcessEnv },
+    options?: {
+      readonly env?: NodeJS.ProcessEnv
+      readonly timeoutMs?: number
+      readonly signal?: AbortSignal
+    },
   ): Promise<CommandResult> {
     let result = this.handle(command, args)
     if (
@@ -157,6 +163,8 @@ class Stub implements CommandRunner {
       command,
       args: [...args],
       ...(options?.env === undefined ? {} : { env: options.env }),
+      ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...(options?.signal === undefined ? {} : { signal: options.signal }),
     })
     return Promise.resolve(result)
   }
@@ -5992,6 +6000,12 @@ describe('release planning', () => {
     expect(prepareCall?.args).toEqual(
       expect.arrayContaining(['--version', '1.2.4', '--from', 'v1.2.3']),
     )
+    expect(prepareCall?.timeoutMs).toBe(RELEASE_TIMEOUT_MS)
+    expect(RELEASE_TIMEOUT_MS).toBeGreaterThanOrEqual(800_000)
+    const validateCall = stub.calls.find(
+      (call) => call.command !== process.execPath && call.args.join(' ').includes('validate'),
+    )
+    expect(validateCall?.timeoutMs).toBe(RELEASE_TIMEOUT_MS)
     expect(
       stub.calls.some(
         (call) =>
@@ -6010,6 +6024,71 @@ describe('release planning', () => {
     expect(
       stub.calls.filter((call) => call.command === 'git' && call.args[0] === 'push'),
     ).toHaveLength(1)
+  })
+
+  it('propagates the release timeout and cancellation signal through the owner release path', async () => {
+    const root = await tempRoot()
+    await bindReleaseIdentity(root)
+    await acquireRunLock(root, 'run-1')
+    const base = releaseSharedStub({
+      commits: [RELEASE_DIRECT],
+      merged: [CONFIRMED_RELEASE_MERGE],
+      archived: [AUTH_RELEASE_ARCHIVE],
+    })
+    const controller = new AbortController()
+    const longCalls: Array<{
+      readonly args: readonly string[]
+      readonly timeoutMs?: number
+      readonly signal?: AbortSignal
+    }> = []
+    const isValidate = (command: string, args: readonly string[]): boolean =>
+      command !== process.execPath && args.join(' ').includes('validate')
+    const isPrepare = (command: string, args: readonly string[]): boolean =>
+      command === process.execPath &&
+      args.some((arg) => arg.replaceAll('\\', '/').endsWith('scripts/release-prepare.ts'))
+    const git: CommandRunner = {
+      run(command, args, options) {
+        if (isPrepare(command, args) || isValidate(command, args)) {
+          longCalls.push({
+            args: [...args],
+            ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+            ...(options?.signal === undefined ? {} : { signal: options.signal }),
+          })
+        }
+        if (isValidate(command, args)) {
+          controller.abort()
+          return Promise.resolve(failed('validation cancelled'))
+        }
+        return base.run(command, args, options)
+      },
+    }
+    const opened = await openReleasePullRequest({
+      root,
+      config: configAt(root),
+      version: '1.2.4',
+      body: 'Release batch',
+      git,
+      gh: base,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+      signal: controller.signal,
+    })
+    expect(opened.ok).toBe(false)
+    expect(opened.reason).toContain('validation cancelled')
+    expect(longCalls).toHaveLength(2)
+    expect(longCalls.every((call) => call.timeoutMs === RELEASE_TIMEOUT_MS)).toBe(true)
+    expect(longCalls.every((call) => call.signal === controller.signal)).toBe(true)
+    expect(longCalls.some((call) => call.args.join(' ').includes('validate'))).toBe(true)
+    expect(
+      base.calls.some(
+        (call) =>
+          (call.command === 'git' && ['add', 'commit', 'push'].includes(call.args[0] ?? '')) ||
+          (call.command === 'gh' && call.args[0] === 'pr' && call.args[1] === 'create'),
+      ),
+    ).toBe(false)
+    expect(await readCheckoutLock(root)).toMatchObject({ runId: 'run-1', job: 'implementation' })
   })
 
   it('refuses owner release preparation when scripts/release-prepare.ts fails', async () => {
