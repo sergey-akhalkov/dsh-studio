@@ -475,7 +475,10 @@ coordinates them and drafts the English summary. The Host owns every decision an
   confirmed by its run title for the original release SHA and stage supersedes the original failed
   run and reconciles issue completion; an unconfirmed failure still escalates immediately. A
   completed release remains completed when a released issue is reopened later, leaving the reopened
-  issue to ordinary quiet-window accounting. Disabling the job does not discard state or closeout
+  issue to ordinary quiet-window accounting. When local state is missing, reconciliation confirms
+  completion from a successful release workflow or a confirmed successful `close-issues` recovery
+  dispatch for the original release SHA; an open eligible issue after that confirmed closeout is a
+  later reopen, while unconfirmed or failed closeout keeps its recovery phase. Disabling the job does not discard state or closeout
   progress.
 - **Monitoring and the two-hour threshold.** The existing monitor's `scan` includes read-only
   reconciliation of persisted or missing release state and never builds, pushes, merges, or

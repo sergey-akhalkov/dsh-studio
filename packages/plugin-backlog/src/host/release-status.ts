@@ -517,12 +517,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       }
     }
   }
-  if (
-    commit !== undefined &&
-    workflowRun?.conclusion !== undefined &&
-    workflowRun.conclusion !== null &&
-    FAILED_CONCLUSIONS.has(workflowRun.conclusion)
-  ) {
+  if (commit !== undefined && workflowRun?.conclusion !== 'success') {
     const recovery = await input.gh.run(
       'gh',
       [
@@ -567,6 +562,10 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     }
   }
   const workflowForState = workflowRun ?? state.workflowRun
+  // A confirmed successful release workflow or recovery dispatch for the
+  // original SHA proves closeout completed; a later reopened issue is not
+  // unfinished closeout even when local state is missing.
+  const closeoutConfirmed = workflowRun?.conclusion === 'success'
 
   if (uncertain.length > 0) {
     return {
@@ -711,7 +710,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       uncertain: issueUncertain,
     }
     const complete = issueUncertain.length === 0 && open.length === 0
-    const alreadyCompleted = state.phase === 'completed'
+    const alreadyCompleted = state.phase === 'completed' || closeoutConfirmed
     const phase: ReleasePhase = alreadyCompleted || complete ? 'completed' : 'closing_issues'
     const reason =
       alreadyCompleted && !complete

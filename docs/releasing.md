@@ -118,7 +118,10 @@ issue set, and no competing release pull request or unfinished release.
   from a verified release commit on `origin/main` including its canonical completed issues. A
   recovered accepted release anchors the two-hour publication wait at first confirmed observation,
   and a scheduled plan reconciles remote evidence before persisting a new block. A completed release
-  stays completed if a released issue is reopened later. A lost
+  stays completed if a released issue is reopened later; when local state is missing, completion is
+  confirmed from a successful release workflow or a confirmed recovery dispatch for the original
+  release SHA, while an unconfirmed or failed closeout still records `closing_issues` and resumes
+  only closeout. A lost
   push response leaves `push_pending` until remote history proves acceptance, then records
   `ci_pending` without a second push. If remote `main` still equals `H` and the commit was not
   accepted, status keeps `push_pending`: recheck `H` and the destination, then an explicit retry of

@@ -979,6 +979,130 @@ describe('release reconciliation', () => {
     })
   })
 
+  it('keeps a completed release completed when local state is missing and a released issue is reopened', async () => {
+    const root = await tempRoot()
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      presentOnMain: true,
+      log: `${COMMIT}\u001f${message}\u001e\n`,
+      diffLog: `${proposal}\n`,
+      files: { [`${COMMIT}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
+      release: {},
+      run: {
+        databaseId: 5,
+        status: 'completed',
+        conclusion: 'success',
+        url: 'https://github.com/owner/repo/actions/runs/5',
+        name: 'release',
+        headSha: COMMIT,
+      },
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.found).toBe(true)
+    expect(result.phase).toBe('completed')
+    expect(result.decision?.decision).toBe('none')
+    expect(result.observation.recoveryStage).toBeUndefined()
+    expect(result.observation.issues).toMatchObject({ total: 1, open: [7], closed: 0 })
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'completed',
+      timestamps: {
+        pushedAt: new Date(NOW).toISOString(),
+        phaseChangedAt: new Date(NOW).toISOString(),
+      },
+    })
+  })
+
+  it('keeps a completed release completed after a confirmed close-issues recovery when local state is missing', async () => {
+    const root = await tempRoot()
+    const advanced = 'f6'.repeat(20)
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const stub = fixture({
+      remoteMain: advanced,
+      tag: COMMIT,
+      presentOnMain: true,
+      log: `${COMMIT}\u001f${message}\u001e\n`,
+      diffLog: `${proposal}\n`,
+      files: { [`${COMMIT}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
+      release: {},
+      recoveryRuns: [
+        {
+          databaseId: 8,
+          status: 'completed',
+          conclusion: 'success',
+          url: 'https://github.com/owner/repo/actions/runs/8',
+          name: 'release',
+          headSha: advanced,
+          displayTitle: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+        },
+      ],
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.found).toBe(true)
+    expect(result.phase).toBe('completed')
+    expect(result.decision?.decision).toBe('none')
+    expect(result.observation.recoveryStage).toBeUndefined()
+    expect(result.observation.workflowRun).toMatchObject({ id: 8, conclusion: 'success' })
+    expect(await readReleaseState(root)).toMatchObject({ phase: 'completed' })
+  })
+
+  it('keeps an unfinished closeout in closing_issues when local state is missing and the workflow is still running', async () => {
+    const root = await tempRoot()
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      presentOnMain: true,
+      log: `${COMMIT}\u001f${message}\u001e\n`,
+      diffLog: `${proposal}\n`,
+      files: { [`${COMMIT}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
+      release: {},
+      run: {
+        databaseId: 5,
+        status: 'in_progress',
+        conclusion: null,
+        url: 'https://github.com/owner/repo/actions/runs/5',
+        name: 'release',
+        headSha: COMMIT,
+      },
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.found).toBe(true)
+    expect(result.phase).toBe('closing_issues')
+    expect(result.decision?.decision).toBe('observe')
+    expect(result.observation.recoveryStage).toBe('close-issues')
+    expect(await readReleaseState(root)).toMatchObject({ phase: 'closing_issues' })
+  })
+
   it('blocks completed closeout when the Release exists without its tag on the release commit', async () => {
     const root = await tempRoot()
     await updateReleaseState(root, () => stateFixture({ phase: 'completed' }))
