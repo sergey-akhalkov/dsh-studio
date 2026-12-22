@@ -10,6 +10,7 @@ import {
   withTimeout,
 } from './command.js'
 import { releaseNotesPath } from './release-notes.js'
+import { transformLockfileText, transformManifestText } from './release-version.js'
 
 /**
  * The prepared release tree: one checkout at the planned head, one shared
@@ -31,15 +32,8 @@ const VENDOR_RUNTIME_OUTPUTS = [
   /^packages\/setup\/node_modules\/(?!@dsh-studio\/plugin-)(?:@[^/]+\/)?[^/]+\/(?:.*\/)?(?:LICENSE|NOTICE)$/u,
 ]
 
-const DEPENDENCY_SECTIONS = [
-  'dependencies',
-  'devDependencies',
-  'optionalDependencies',
-  'peerDependencies',
-] as const
-
-const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u
-const MANIFEST_PATH = /^(?:package\.json|packages\/[^/]+\/package\.json)$/u
+const MANIFEST_PATH =
+  /^(?:package\.json|packages\/[^/]+\/package\.json|packages\/setup\/node_modules\/@dsh-studio\/plugin-[^/]+\/package\.json)$/u
 
 /** Hash one prepared content version; cleanup restores only content still matching its hash. */
 export function releaseContentDigest(content: string | Uint8Array): string {
@@ -345,7 +339,7 @@ async function workspacePackageNames(root: string): Promise<Set<string>> {
   return names
 }
 
-type ExpectedManifest =
+type ExpectedText =
   | { readonly ok: true; readonly text: string }
   | { readonly ok: false; readonly problem: string }
 
@@ -355,7 +349,7 @@ async function expectedManifestText(
   workspaceNames: ReadonlySet<string>,
   options: { readonly cwd: string; readonly signal?: AbortSignal },
   version: string,
-): Promise<ExpectedManifest> {
+): Promise<ExpectedText> {
   const base = await input.git.run('git', ['show', `${input.head}:${path}`], options)
   if (base.exitCode !== 0) {
     return {
@@ -372,22 +366,30 @@ async function expectedManifestText(
   if (!isRecord(parsed)) {
     return { ok: false, problem: `the manifest ${path} at ${input.head} is not an object` }
   }
-  const expected: Record<string, unknown> = structuredClone(parsed)
-  expected['version'] = version
-  for (const section of DEPENDENCY_SECTIONS) {
-    if (!isRecord(expected[section])) continue
-    const dependencies = expected[section] as Record<string, unknown>
-    for (const [name, specifier] of Object.entries(dependencies)) {
-      if (
-        workspaceNames.has(name) &&
-        typeof specifier === 'string' &&
-        EXACT_VERSION.test(specifier)
-      ) {
-        dependencies[name] = version
-      }
+  return { ok: true, text: transformManifestText(base.stdout, version, workspaceNames) }
+}
+
+async function expectedLockfileText(
+  input: { readonly git: CommandRunner; readonly head: string },
+  workspaceNames: ReadonlySet<string>,
+  options: { readonly cwd: string; readonly signal?: AbortSignal },
+  version: string,
+): Promise<ExpectedText> {
+  const base = await input.git.run('git', ['show', `${input.head}:pnpm-lock.yaml`], options)
+  if (base.exitCode !== 0) {
+    return {
+      ok: false,
+      problem: `the lockfile pnpm-lock.yaml at ${input.head} could not be read: ${firstLine(base.stderr)}`,
     }
   }
-  return { ok: true, text: `${JSON.stringify(expected, null, 2)}\n` }
+  try {
+    return { ok: true, text: transformLockfileText(base.stdout, version, workspaceNames) }
+  } catch (error) {
+    return {
+      ok: false,
+      problem: `the lockfile pnpm-lock.yaml at ${input.head} could not be transformed: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
 }
 
 /** Check every changed handwritten manifest differs from H only by version and exact workspace refs. */
@@ -412,9 +414,10 @@ async function manifestChangeProblem(
 }
 
 /**
- * Capture the content this preparation can claim as its own. Manifests must
- * match the exact version transform of H, notes must match what the Host wrote,
- * and generated outputs are bound to the bytes present after release:prepare.
+ * Capture content this preparation can prove as its own from H and the selected
+ * version: notes must match what the Host wrote, and manifests and the lockfile
+ * must match their exact version transforms of H. Generated outputs without an
+ * independent expectation from H are never claimed from post-prepare bytes.
  */
 async function captureOwnedContent(input: {
   readonly root: string
@@ -458,7 +461,18 @@ async function captureOwnedContent(input: {
       }
       continue
     }
-    owned[path] = releaseContentDigest(content)
+    if (path === 'pnpm-lock.yaml') {
+      const expected = await expectedLockfileText(
+        input,
+        workspaceNames,
+        input.options,
+        input.version,
+      )
+      if (expected.ok && content.toString('utf8') === expected.text) {
+        owned[path] = releaseContentDigest(content)
+      }
+    }
+    // Generated patches and build outputs have no independent version expectation from H.
   }
   return owned
 }
@@ -686,6 +700,25 @@ export async function prepareReleaseTree(
   const manifestProblem = await manifestChangeProblem(input, entries, options, version)
   if (manifestProblem !== undefined) {
     return failed(input, notesPath, manifestProblem, [], owned)
+  }
+  const approved = approvedReleaseOutputs(version, input.root)
+  const unproven = entries.filter(
+    (entry) =>
+      !entry.status.includes('D') &&
+      !entry.status.includes('R') &&
+      (entry.path === notesPath || approved(entry.path)) &&
+      owned[entry.path] === undefined,
+  )
+  if (unproven.length > 0) {
+    return failed(
+      input,
+      notesPath,
+      `the prepared tree carries content not confirmed as this preparation's own: ${unproven
+        .map((entry) => entry.path)
+        .join(', ')}`,
+      [],
+      owned,
+    )
   }
   for (const [path, digest] of Object.entries(owned)) {
     let current: Buffer

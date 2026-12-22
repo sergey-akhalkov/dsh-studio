@@ -56,6 +56,9 @@ const DEFAULT_STATUS: ReadonlyArray<readonly [string, string]> = [
   ['??', 'docs/release-notes/v6.1.1.md'],
 ]
 
+const BASE_LOCKFILE =
+  "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      '@dsh-studio/plugin-x':\n        specifier: 6.1.0\n        version: link:packages/plugin-x\n"
+
 const cleanups: Array<() => Promise<void>> = []
 
 afterEach(async () => {
@@ -112,6 +115,14 @@ async function workspace(
     'utf8',
   )
   await writeManifest(root, 'packages/setup/package.json', '6.1.1')
+  await writeManifest(
+    root,
+    'packages/setup/node_modules/@dsh-studio/plugin-x/package.json',
+    input.pluginVersion ?? '6.1.1',
+    undefined,
+    '@dsh-studio/plugin-x',
+  )
+  await writeFile(join(root, 'pnpm-lock.yaml'), BASE_LOCKFILE.replace('6.1.0', '6.1.1'), 'utf8')
   if (input.nodeModules !== false) await mkdir(join(root, 'node_modules'), { recursive: true })
   return root
 }
@@ -153,11 +164,17 @@ function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
     if (args[0] === 'show') {
       const spec = args[1] ?? ''
       const path = spec.slice(spec.indexOf(':') + 1)
+      if (path === 'packages/setup/node_modules/@dsh-studio/plugin-x/package.json') {
+        return ok(
+          `${JSON.stringify({ name: '@dsh-studio/plugin-x', version: '6.1.0' }, null, 2)}\n`,
+        )
+      }
+      if (path === 'pnpm-lock.yaml') return ok(BASE_LOCKFILE)
       if (/^(?:package\.json|packages\/[^/]+\/package\.json)$/u.test(path)) {
         const name = path === 'packages/plugin-x/package.json' ? '@dsh-studio/plugin-x' : path
         const manifest: Record<string, unknown> = { name, version: '6.1.0' }
         if (path === 'package.json' && input.baseDescription !== undefined) {
-          manifest['description'] = input.baseDescription
+          manifest.description = input.baseDescription
         }
         return ok(`${JSON.stringify(manifest, null, 2)}\n`)
       }
@@ -195,6 +212,10 @@ describe('prepared release tree', () => {
     expect(tree.ok).toBe(true)
     expect(tree.notesPath).toBe('docs/release-notes/v6.1.1.md')
     expect(tree.unexpected).toEqual([])
+    expect(tree.owned['pnpm-lock.yaml']).toBeDefined()
+    expect(
+      tree.owned['packages/setup/node_modules/@dsh-studio/plugin-x/package.json'],
+    ).toBeDefined()
     expect(await readFile(tree.notesFile, 'utf8')).toBe(NOTES)
     expect(fixture.runner.calls[0]?.args).toEqual([
       join(root, 'scripts', 'release-prepare.ts'),
@@ -434,6 +455,62 @@ describe('prepared release tree', () => {
     })
     expect(tree.ok).toBe(false)
     expect(tree.reason).toContain('beyond its version and workspace dependency references')
+  })
+
+  it('does not claim foreign lockfile or generated setup patch edits on failed preparation', async () => {
+    const root = await workspace()
+    const foreignLockfile = `${BASE_LOCKFILE.replace('6.1.0', '6.1.1')}# foreign lockfile edit\n`
+    const foreignPatch = '# generated setup patch\n# foreign edit\n'
+    await writeFile(join(root, 'pnpm-lock.yaml'), foreignLockfile, 'utf8')
+    await mkdir(join(root, 'packages', 'setup'), { recursive: true })
+    await writeFile(join(root, 'packages', 'setup', 'cordis.patch.yml'), foreignPatch, 'utf8')
+    const fixture = treeFixture({
+      prepare: failed('prepare refused after foreign edits'),
+      status: statusOf([
+        [' M', 'package.json'],
+        [' M', 'packages/setup/package.json'],
+        [' M', 'pnpm-lock.yaml'],
+        [' M', 'packages/setup/cordis.patch.yml'],
+      ]),
+    })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('release:prepare failed')
+    expect(tree.owned['package.json']).toBeDefined()
+    expect(tree.owned['packages/setup/package.json']).toBeDefined()
+    expect(tree.owned['pnpm-lock.yaml']).toBeUndefined()
+    expect(tree.owned['packages/setup/cordis.patch.yml']).toBeUndefined()
+  })
+
+  it.each([
+    ['pnpm-lock.yaml', `${BASE_LOCKFILE.replace('6.1.0', '6.1.1')}# foreign edit\n`],
+    ['packages/setup/cordis.patch.yml', '# generated setup patch\n# foreign edit\n'],
+  ])('refuses unproven generated output %s and keeps it out of owned', async (path, content) => {
+    const root = await workspace()
+    await mkdir(dirname(join(root, path)), { recursive: true })
+    await writeFile(join(root, path), content, 'utf8')
+    const fixture = treeFixture({
+      status: statusOf([...DEFAULT_STATUS, [' M', path]]),
+    })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain(path)
+    expect(tree.reason).toContain("not confirmed as this preparation's own")
+    expect(tree.owned[path]).toBeUndefined()
   })
 
   it('refuses plugin-hindsight declaration-source output before tree formation', async () => {

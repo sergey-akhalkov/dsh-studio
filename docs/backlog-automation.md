@@ -414,9 +414,13 @@ coordinates them and drafts the English summary. The Host owns every decision an
   running, pins the detached planned head, runs `pnpm release:prepare --version X.Y.Z`, accepts only
   the approved release outputs (version manifests, the lockfile, generated plugin/setup outputs, and
   the intended notes file), rejects unexpected tracked/untracked changes or deletions, and rolls back
-  only content it can confirm as its own preparation. Cleanup restores its confirmed own index and
-  worktree changes relative to the planned head, deletes only its own confirmed untracked files, and
-  preserves detected foreign edits in approved paths for reconciliation and refusal.
+  only content it can prove as its own preparation from the planned head and selected version:
+  manifests and vendored manifests must match the exact version transform of the head, the lockfile
+  must match its exact workspace-dependency version transform, and notes must match Host-written
+  text. Modified generated patches or build outputs without an independent expectation from the head
+  are refused for reconciliation rather than restored or deleted. Cleanup restores its confirmed own
+  index and worktree changes relative to the planned head, deletes only its own confirmed untracked
+  files, and preserves detected foreign edits in approved paths for reconciliation and refusal.
 - **Complete local gate and guarded commit.** After preparation the Host runs, in order:
   `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
   `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and `pnpm issues:close`. The last

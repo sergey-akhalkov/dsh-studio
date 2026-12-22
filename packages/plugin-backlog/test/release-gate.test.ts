@@ -121,6 +121,9 @@ function gitOutput(cwd: string, args: readonly string[]): string {
   return result.stdout.trim()
 }
 
+const FIXTURE_LOCKFILE =
+  "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      '@dsh-studio/plugin-x':\n        specifier: 1.2.3\n        version: link:packages/plugin-x\n"
+
 async function isolatedAutomationRepo(): Promise<{ root: string; head: string }> {
   const base = await mkdtemp(join(tmpdir(), 'backlog-release-cleanup-'))
   cleanups.push(async () => {
@@ -135,12 +138,37 @@ async function isolatedAutomationRepo(): Promise<{ root: string; head: string }>
   gitOutput(seed, ['init', '-q', '-b', 'main'])
   gitOutput(seed, ['config', 'user.email', 'fixture@example.com'])
   gitOutput(seed, ['config', 'user.name', 'fixture'])
-  const manifest = (version: string, description?: string): string =>
-    `${JSON.stringify({ name: 'fixture', version, ...(description === undefined ? {} : { description }) }, null, 2)}\n`
-  await writeFile(join(seed, '.gitignore'), 'node_modules/\n.dsh/\n', 'utf8')
+  const manifest = (version: string, description?: string, name = 'fixture'): string =>
+    `${JSON.stringify({ name, version, ...(description === undefined ? {} : { description }) }, null, 2)}\n`
+  await writeFile(
+    join(seed, '.gitignore'),
+    'node_modules/\n!packages/setup/node_modules/\n!packages/setup/node_modules/**\n.dsh/\n',
+    'utf8',
+  )
+  await writeFile(join(seed, '.gitattributes'), '* text=auto eol=lf\n', 'utf8')
   await writeFile(join(seed, 'package.json'), manifest('1.2.3', 'original description'), 'utf8')
   await mkdir(join(seed, 'packages', 'setup'), { recursive: true })
   await writeFile(join(seed, 'packages', 'setup', 'package.json'), manifest('1.2.3'), 'utf8')
+  await writeFile(
+    join(seed, 'packages', 'setup', 'cordis.patch.yml'),
+    '# generated setup patch\n',
+    'utf8',
+  )
+  await mkdir(join(seed, 'packages', 'plugin-x'), { recursive: true })
+  await writeFile(
+    join(seed, 'packages', 'plugin-x', 'package.json'),
+    manifest('1.2.3', undefined, '@dsh-studio/plugin-x'),
+    'utf8',
+  )
+  await mkdir(join(seed, 'packages', 'setup', 'node_modules', '@dsh-studio', 'plugin-x'), {
+    recursive: true,
+  })
+  await writeFile(
+    join(seed, 'packages', 'setup', 'node_modules', '@dsh-studio', 'plugin-x', 'package.json'),
+    manifest('1.2.3', undefined, '@dsh-studio/plugin-x'),
+    'utf8',
+  )
+  await writeFile(join(seed, 'pnpm-lock.yaml'), FIXTURE_LOCKFILE, 'utf8')
   await mkdir(join(seed, 'docs', 'release-notes'), { recursive: true })
   await writeFile(join(seed, 'docs', 'release-notes', 'README.md'), '# Notes\n', 'utf8')
   await writeFile(join(seed, 'README.md'), '# Fixture\n', 'utf8')
@@ -161,7 +189,7 @@ async function isolatedAutomationRepo(): Promise<{ root: string; head: string }>
 }
 
 function isolatedRunner(
-  onPrepare: (root: string, version: string) => Promise<void>,
+  onPrepare: (root: string, version: string) => Promise<CommandResult | undefined>,
 ): CommandRunner {
   return {
     async run(command, args, options): Promise<CommandResult> {
@@ -174,8 +202,7 @@ function isolatedRunner(
         }
         if (script.endsWith('release-prepare.ts')) {
           const version = args[args.indexOf('--version') + 1] ?? ''
-          await onPrepare(options?.cwd ?? '', version)
-          return ok()
+          return (await onPrepare(options?.cwd ?? '', version)) ?? ok()
         }
       }
       if (args.join(' ').includes('issues:close')) return ok('[]')
@@ -1005,13 +1032,14 @@ describe('isolated release preparation preflight', () => {
         `${JSON.stringify({ ...rootManifest, version, description: 'foreign edit retained' }, null, 2)}\n`,
         'utf8',
       )
-      const setupFile = join(cwd, 'packages', 'setup', 'package.json')
-      const setupManifest = JSON.parse(await readFile(setupFile, 'utf8')) as Record<string, unknown>
-      await writeFile(
-        setupFile,
-        `${JSON.stringify({ ...setupManifest, version }, null, 2)}\n`,
-        'utf8',
-      )
+      for (const file of [
+        join(cwd, 'packages', 'plugin-x', 'package.json'),
+        join(cwd, 'packages', 'setup', 'package.json'),
+      ]) {
+        const manifest = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
+        await writeFile(file, `${JSON.stringify({ ...manifest, version }, null, 2)}\n`, 'utf8')
+      }
+      return undefined
     })
     const result = await prepareRelease({
       root,
@@ -1043,6 +1071,112 @@ describe('isolated release preparation preflight', () => {
     })
   })
 
+  it('preserves foreign lockfile and generated setup patch edits when release preparation fails', async () => {
+    const { root } = await isolatedAutomationRepo()
+    const foreignLockfile = `${FIXTURE_LOCKFILE}# foreign lockfile edit\n`
+    const foreignPatch = '# generated setup patch\n# foreign edit\n'
+    const runner = isolatedRunner(async (cwd, version) => {
+      for (const file of [
+        join(cwd, 'package.json'),
+        join(cwd, 'packages', 'setup', 'package.json'),
+      ]) {
+        const record = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
+        await writeFile(file, `${JSON.stringify({ ...record, version }, null, 2)}\n`, 'utf8')
+      }
+      await writeFile(join(cwd, 'pnpm-lock.yaml'), foreignLockfile, 'utf8')
+      await writeFile(join(cwd, 'packages', 'setup', 'cordis.patch.yml'), foreignPatch, 'utf8')
+      return failed('prepare failed after foreign edits')
+    })
+    const result = await prepareRelease({
+      root,
+      git: defaultCommandRunner,
+      runner,
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'foreign-generated-edit',
+      summary: 'A compatible patch release.',
+      now: Date.parse('2026-12-14T06:15:00.000Z'),
+      lockWaitMs: 0,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.phase).toBe('failed')
+    expect(result.reason).toContain('release:prepare failed: prepare failed after foreign edits')
+    expect(await readFile(join(root, 'pnpm-lock.yaml'), 'utf8')).toBe(foreignLockfile)
+    expect(await readFile(join(root, 'packages', 'setup', 'cordis.patch.yml'), 'utf8')).toBe(
+      foreignPatch,
+    )
+    expect(
+      JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as Record<string, unknown>,
+    ).toMatchObject({ version: '1.2.3' })
+    expect(
+      JSON.parse(await readFile(join(root, 'packages', 'setup', 'package.json'), 'utf8')) as Record<
+        string,
+        unknown
+      >,
+    ).toMatchObject({ version: '1.2.3' })
+  })
+
+  it('cleans confirmed own generated outputs and preserves a foreign generated patch edit', async () => {
+    const { root, head } = await isolatedAutomationRepo()
+    const foreignPatch = '# generated setup patch\n# foreign edit retained\n'
+    const manifestPaths = [
+      ['package.json'],
+      ['packages', 'plugin-x', 'package.json'],
+      ['packages', 'setup', 'package.json'],
+      ['packages', 'setup', 'node_modules', '@dsh-studio', 'plugin-x', 'package.json'],
+    ] as const
+    const runner = isolatedRunner(async (cwd, version) => {
+      for (const path of manifestPaths) {
+        const file = join(cwd, ...path)
+        const record = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
+        await writeFile(file, `${JSON.stringify({ ...record, version }, null, 2)}\n`, 'utf8')
+      }
+      const lockfile = await readFile(join(cwd, 'pnpm-lock.yaml'), 'utf8')
+      await writeFile(
+        join(cwd, 'pnpm-lock.yaml'),
+        lockfile.replace('specifier: 1.2.3', `specifier: ${version}`),
+        'utf8',
+      )
+      await writeFile(join(cwd, 'packages', 'setup', 'cordis.patch.yml'), foreignPatch, 'utf8')
+      return ok()
+    })
+    const result = await prepareRelease({
+      root,
+      git: defaultCommandRunner,
+      runner,
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'own-generated-outputs',
+      summary: 'A compatible patch release.',
+      now: Date.parse('2026-12-14T06:15:00.000Z'),
+      lockWaitMs: 0,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.phase).toBe('failed')
+    expect(result.reason).toContain("not confirmed as this preparation's own")
+    expect(result.reason).toContain('packages/setup/cordis.patch.yml')
+    expect(await readFile(join(root, 'packages', 'setup', 'cordis.patch.yml'), 'utf8')).toBe(
+      foreignPatch,
+    )
+    expect(await readFile(join(root, 'pnpm-lock.yaml'), 'utf8')).toBe(FIXTURE_LOCKFILE)
+    for (const path of manifestPaths) {
+      const record = JSON.parse(await readFile(join(root, ...path), 'utf8')) as Record<
+        string,
+        unknown
+      >
+      expect(record.version).toBe('1.2.3')
+    }
+    expect(existsSync(join(root, 'docs', 'release-notes', 'v1.2.4.md'))).toBe(false)
+    expect(gitOutput(root, ['status', '--porcelain'])).toBe('M packages/setup/cordis.patch.yml')
+    expect(gitOutput(root, ['rev-parse', 'HEAD'])).toBe(head)
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      lastErrorStage: 'prepare',
+    })
+  })
+
   it('restores confirmed indexed notes and leaves a clean checkout when the commit is refused', async () => {
     const { root, head } = await isolatedAutomationRepo()
     await writeIdentity(root, {
@@ -1054,11 +1188,13 @@ describe('isolated release preparation preflight', () => {
     const runner = isolatedRunner(async (cwd, version) => {
       for (const file of [
         join(cwd, 'package.json'),
+        join(cwd, 'packages', 'plugin-x', 'package.json'),
         join(cwd, 'packages', 'setup', 'package.json'),
       ]) {
         const manifest = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
         await writeFile(file, `${JSON.stringify({ ...manifest, version }, null, 2)}\n`, 'utf8')
       }
+      return undefined
     })
     const git: CommandRunner = {
       run(command, args, options) {
@@ -1105,11 +1241,13 @@ describe('isolated release preparation preflight', () => {
     const prepare = isolatedRunner(async (cwd, version) => {
       for (const file of [
         join(cwd, 'package.json'),
+        join(cwd, 'packages', 'plugin-x', 'package.json'),
         join(cwd, 'packages', 'setup', 'package.json'),
       ]) {
         const manifest = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
         await writeFile(file, `${JSON.stringify({ ...manifest, version }, null, 2)}\n`, 'utf8')
       }
+      return undefined
     })
     const calls: Array<{ readonly args: readonly string[]; readonly timeoutMs?: number }> = []
     const runner: CommandRunner = {
