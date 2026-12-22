@@ -70,7 +70,9 @@ function firstLine(text) {
 /**
  * Stage exactly the approved release outputs, verify the staged and remaining
  * tree, create the one release commit on the planned parent, and bind its
- * commit and tree SHAs. A failure at any pre-commit step creates no commit.
+ * commit and tree SHAs. A failure at any pre-commit step creates no commit; a
+ * post-commit verification failure reports the created commit state so the
+ * caller can roll it back only under confirmed lock ownership.
  */
 export async function stageAndCommitRelease(input) {
     const options = {
@@ -218,46 +220,47 @@ export async function stageAndCommitRelease(input) {
             reason: `the release commit could not be created: ${firstLine(committed.stderr)}`,
         };
     }
-    const created = await input.git.run('git', ['rev-parse', 'HEAD'], options);
-    const commit = created.stdout.trim();
-    if (created.exitCode !== 0 || commit === '') {
-        return { ok: false, reason: 'the created release commit could not be read back' };
+    const postCommitFailure = (reason, commit) => ({
+        ok: false,
+        reason,
+        postCommit: commit === undefined || commit === '' ? {} : { commit },
+    });
+    let commit = '';
+    try {
+        const created = await input.git.run('git', ['rev-parse', 'HEAD'], options);
+        commit = created.stdout.trim();
+        if (created.exitCode !== 0 || commit === '') {
+            return postCommitFailure('the created release commit could not be read back');
+        }
+        const commitIdentity = await input.git.run('git', ['show', '-s', '--format=%an%x1f%ae%x1f%cn%x1f%ce', commit], options);
+        const identityFields = commitIdentity.stdout.trim().split('\u001f');
+        if (commitIdentity.exitCode !== 0 ||
+            identityFields.length !== 4 ||
+            identityFields[0] !== authorName ||
+            identityFields[1] !== authorEmail ||
+            identityFields[2] !== authorName ||
+            identityFields[3] !== authorEmail) {
+            return postCommitFailure(`the release commit identity could not be confirmed as the GitHub App ${authorName}`, commit);
+        }
+        const parents = await input.git.run('git', ['rev-list', '--parents', '-n', '1', commit], options);
+        const ids = parents.stdout
+            .trim()
+            .split(/\s+/u)
+            .filter((value) => value !== '');
+        if (parents.exitCode !== 0 || ids.length !== 2 || ids[0] !== commit || ids[1] !== input.head) {
+            return postCommitFailure(`the release commit ${commit} is not the sole child of the planned head ${input.head}`, commit);
+        }
+        const tree = await input.git.run('git', ['rev-parse', `${commit}^{tree}`], options);
+        const treeSha = tree.stdout.trim();
+        if (tree.exitCode !== 0 || treeSha === '') {
+            return postCommitFailure('the release commit tree could not be read back', commit);
+        }
+        if (treeSha !== validatedTree) {
+            return postCommitFailure(`the created release commit tree ${treeSha} differs from the validated tree ${validatedTree}`, commit);
+        }
+        return { ok: true, commit, tree: treeSha };
     }
-    const commitIdentity = await input.git.run('git', ['show', '-s', '--format=%an%x1f%ae%x1f%cn%x1f%ce', commit], options);
-    const identityFields = commitIdentity.stdout.trim().split('\u001f');
-    if (commitIdentity.exitCode !== 0 ||
-        identityFields.length !== 4 ||
-        identityFields[0] !== authorName ||
-        identityFields[1] !== authorEmail ||
-        identityFields[2] !== authorName ||
-        identityFields[3] !== authorEmail) {
-        await input.git.run('git', ['reset', '--soft', input.head], options);
-        return {
-            ok: false,
-            reason: `the release commit identity could not be confirmed as the GitHub App ${authorName}; nothing was committed`,
-        };
+    catch (error) {
+        return postCommitFailure(`the created release commit could not be verified: ${error instanceof Error ? error.message : String(error)}`, commit);
     }
-    const parents = await input.git.run('git', ['rev-list', '--parents', '-n', '1', commit], options);
-    const ids = parents.stdout
-        .trim()
-        .split(/\s+/u)
-        .filter((value) => value !== '');
-    if (parents.exitCode !== 0 || ids.length !== 2 || ids[0] !== commit || ids[1] !== input.head) {
-        return {
-            ok: false,
-            reason: `the release commit ${commit} is not the sole child of the planned head ${input.head}`,
-        };
-    }
-    const tree = await input.git.run('git', ['rev-parse', `${commit}^{tree}`], options);
-    const treeSha = tree.stdout.trim();
-    if (tree.exitCode !== 0 || treeSha === '') {
-        return { ok: false, reason: 'the release commit tree could not be read back' };
-    }
-    if (treeSha !== validatedTree) {
-        return {
-            ok: false,
-            reason: `the created release commit tree ${treeSha} differs from the validated tree ${validatedTree}`,
-        };
-    }
-    return { ok: true, commit, tree: treeSha };
 }

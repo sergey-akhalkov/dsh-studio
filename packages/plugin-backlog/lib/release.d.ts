@@ -66,7 +66,7 @@ export interface ReleasePlannerInput {
     readonly concerns?: readonly string[];
     readonly signal?: AbortSignal;
 }
-export declare function paginatedGhApi(input: {
+interface PaginatedGhInput {
     readonly gh: CommandRunner;
     readonly root: string;
     readonly tokenOptions: {
@@ -76,20 +76,32 @@ export declare function paginatedGhApi(input: {
     };
     readonly endpoint: string;
     readonly what: string;
-}): Promise<unknown[]>;
+}
+/** A complete GitHub Release record as the Releases list prints it. */
+export interface GitHubReleaseEntry {
+    readonly tag_name: string;
+    readonly draft: boolean;
+    readonly prerelease: boolean;
+    readonly published_at: string | null;
+}
+export declare function paginatedGhApi(input: PaginatedGhInput): Promise<unknown[]>;
+export declare function paginatedReleases(input: PaginatedGhInput): Promise<GitHubReleaseEntry[]>;
 /** The next version for a bump; a prerelease releases its own core version on a patch batch. */
 export declare function nextVersion(current: string, bump: ReleaseBump): string;
 /** A bounded plain-text summary of one archived proposal for release notes. */
 export declare function proposalSummary(text: string): string;
 export interface ChangeClassification {
     readonly addsCapability: boolean;
+    /** An explicit substantive breaking declaration, when the text carries one. */
+    readonly breaking?: boolean;
     /** The removed capability or requirement, when the change removes one. */
     readonly removal?: string;
 }
 /**
  * Classify one completed change from its proposal and delta specs. An empty
- * template section is not evidence; a removed capability or requirement is a
- * major decision the owner makes.
+ * template section or negated declaration is not evidence; a removed
+ * capability, removed requirement, or explicit BREAKING declaration is a major
+ * decision the owner makes.
  */
 export declare function classifyChangeText(text: string): ChangeClassification;
 /**
@@ -117,3 +129,4 @@ export declare function attributedIssues(body: string): number[];
  * return a blocked plan, which preparation refuses.
  */
 export declare function planReleaseWindow(input: ReleasePlannerInput): Promise<ReleaseWindowPlan>;
+export {};

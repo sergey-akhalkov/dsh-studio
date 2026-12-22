@@ -2,7 +2,7 @@ import { samePath } from './checkout.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv } from './github.js';
 import { appPushUrl, pushEnvironment } from './implementation.js';
-import { competingReleasePullRequest, paginatedGhApi } from './release.js';
+import { competingReleasePullRequest, paginatedReleases } from './release.js';
 import { releaseJobEnabled } from './release-gate.js';
 import { readReleaseState, redactReleaseSecrets, releaseRunIdProblem, updateReleaseState, writeReleaseReport, } from './release-state.js';
 import { acquireCheckoutLock, holdCheckoutLock, readTaskBinding, releaseCheckoutLock, verifyCheckoutLock, } from './state.js';
@@ -97,9 +97,8 @@ async function githubReleaseExists(input) {
         };
     }
     const tagName = `v${input.version}`;
-    let entries;
     try {
-        entries = await paginatedGhApi({
+        const entries = await paginatedReleases({
             gh: input.gh,
             root: input.root,
             tokenOptions: {
@@ -110,6 +109,18 @@ async function githubReleaseExists(input) {
             endpoint: `repos/${input.repository}/releases?per_page=100`,
             what: 'the repository releases',
         });
+        let exists = false;
+        let draft = false;
+        for (const release of entries) {
+            if (release.tag_name !== tagName)
+                continue;
+            exists = true;
+            if (release.draft)
+                draft = true;
+        }
+        if (!exists)
+            return { ok: true, exists: false };
+        return draft ? { ok: true, exists: true, draft: true } : { ok: true, exists: true };
     }
     catch (error) {
         return {
@@ -118,30 +129,6 @@ async function githubReleaseExists(input) {
             reason: redactReleaseSecrets(error instanceof Error ? error.message : String(error)),
         };
     }
-    let exists = false;
-    let draft = false;
-    for (const entry of entries) {
-        if (typeof entry !== 'object' ||
-            entry === null ||
-            Array.isArray(entry) ||
-            typeof entry.tag_name !== 'string' ||
-            typeof entry.draft !== 'boolean') {
-            return {
-                ok: false,
-                exists: false,
-                reason: `the repository releases for ${input.repository} returned a malformed release entry`,
-            };
-        }
-        const release = entry;
-        if (release.tag_name !== tagName)
-            continue;
-        exists = true;
-        if (release.draft)
-            draft = true;
-    }
-    if (!exists)
-        return { ok: true, exists: false };
-    return draft ? { ok: true, exists: true, draft: true } : { ok: true, exists: true };
 }
 /** Reconcile an attempted fast-forward push against remote `main`. */
 export async function reconcilePushOutcome(input) {

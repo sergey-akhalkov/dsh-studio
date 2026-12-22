@@ -5,8 +5,9 @@ import { type IdentityRecord } from './state.js';
  *
  * Only the approved release outputs are staged, the staged diff is inspected,
  * the remaining worktree must be clean, and the created commit is read back to
- * bind its parent and tree to the validated plan. Any failed step leaves no
- * new commit behind.
+ * bind its parent and tree to the validated plan. A post-commit verification
+ * failure reports the created commit so the caller can reconcile it under the
+ * checkout lock.
  */
 export interface ReleaseCommitMessageInput {
     readonly version: string;
@@ -47,6 +48,10 @@ export interface StageAndCommitInput {
     readonly appIdentity?: Pick<IdentityRecord, 'appLogin' | 'appAccountId'>;
     readonly signal?: AbortSignal;
 }
+export interface CreatedCommitState {
+    /** The commit SHA read back immediately after `git commit` succeeded, when readable. */
+    readonly commit?: string;
+}
 export type StageAndCommitResult = {
     readonly ok: true;
     readonly commit: string;
@@ -54,10 +59,14 @@ export type StageAndCommitResult = {
 } | {
     readonly ok: false;
     readonly reason: string;
+    /** Present after `git commit` succeeded: the checkout may still be on the new commit. */
+    readonly postCommit?: CreatedCommitState;
 };
 /**
  * Stage exactly the approved release outputs, verify the staged and remaining
  * tree, create the one release commit on the planned parent, and bind its
- * commit and tree SHAs. A failure at any pre-commit step creates no commit.
+ * commit and tree SHAs. A failure at any pre-commit step creates no commit; a
+ * post-commit verification failure reports the created commit state so the
+ * caller can roll it back only under confirmed lock ownership.
  */
 export declare function stageAndCommitRelease(input: StageAndCommitInput): Promise<StageAndCommitResult>;

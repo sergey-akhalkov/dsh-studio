@@ -1,4 +1,6 @@
 import { type CommandRunner } from './command.js';
+/** Cleanup Git reads and restores stay bounded without inheriting a cancelled signal. */
+export declare const RELEASE_CLEANUP_TIMEOUT_MS = 30000;
 /** Hash one prepared content version; cleanup restores only content still matching its hash. */
 export declare function releaseContentDigest(content: string | Uint8Array): string;
 export interface ReleasePreparationInput {

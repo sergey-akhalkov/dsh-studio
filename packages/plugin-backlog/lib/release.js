@@ -39,27 +39,61 @@ function parseJson(text, what) {
         return fail(`${what} returned unreadable JSON`);
     }
 }
-/** Flatten the page arrays `gh api --paginate --slurp` prints into one list. */
-function flattenedPages(parsed, what) {
+/** Every page `gh api --paginate --slurp` prints must be an array; no page means no proof. */
+function pageArrays(parsed, what) {
     if (!Array.isArray(parsed))
         fail(`${what} did not return a list`);
-    const entries = [];
+    if (parsed.length === 0)
+        fail(`${what} did not return a list of pages`);
+    const pages = [];
     for (const page of parsed) {
-        if (Array.isArray(page))
-            entries.push(...page);
-        else
-            entries.push(page);
+        if (!Array.isArray(page))
+            fail(`${what} returned a malformed page`);
+        pages.push(page);
     }
-    return entries;
+    return pages;
 }
-export async function paginatedGhApi(input) {
+/** Flatten the page arrays `gh api --paginate --slurp` prints into one list. */
+function flattenedPages(parsed, what) {
+    return pageArrays(parsed, what).flat();
+}
+function isGitHubReleaseEntry(entry) {
+    if (!isRecord(entry) ||
+        typeof entry.tag_name !== 'string' ||
+        entry.tag_name.trim() === '' ||
+        typeof entry.draft !== 'boolean' ||
+        typeof entry.prerelease !== 'boolean' ||
+        (typeof entry.published_at !== 'string' && entry.published_at !== null) ||
+        (entry.name !== undefined && entry.name !== null && typeof entry.name !== 'string')) {
+        return false;
+    }
+    return true;
+}
+function parseReleasePages(parsed, what) {
+    const releases = [];
+    for (const page of pageArrays(parsed, what)) {
+        for (const entry of page) {
+            if (!isGitHubReleaseEntry(entry))
+                fail(`${what} returned a malformed release entry`);
+            releases.push(entry);
+        }
+    }
+    return releases;
+}
+async function paginatedGh(input, parse) {
     const result = await input.gh.run('gh', ['api', '--paginate', '--slurp', input.endpoint], input.tokenOptions);
     if (result.timedOut === true)
         fail(`${input.what} timed out`);
     if (result.exitCode !== 0) {
         fail(`${input.what} could not be read: ${firstLine(result.stderr)}`);
     }
-    return flattenedPages(parseJson(result.stdout, input.what), input.what);
+    return parse(parseJson(result.stdout, input.what), input.what);
+}
+export function paginatedGhApi(input) {
+    return paginatedGh(input, flattenedPages);
+}
+export function paginatedReleases(input) {
+    return paginatedGh(input, parseReleasePages);
 }
 /** The next version for a bump; a prerelease releases its own core version on a patch batch. */
 export function nextVersion(current, bump) {
@@ -133,10 +167,61 @@ function hasContent(text) {
         return trimmed !== '' && !/^(?:none|n\/a)\.?$/iu.test(trimmed);
     });
 }
+function negatedBreaking(text) {
+    const normalized = text.replace(/^[\s:;,.—–-]+/u, '').trim();
+    if (normalized === '')
+        return true;
+    return (/^(?:none|n\/a|nothing)\b/iu.test(normalized) ||
+        /^no\s+(?:breaking|changes?\b|incompatib)/iu.test(normalized) ||
+        /^not\s+(?:a\s+)?breaking\b/iu.test(normalized) ||
+        /^non[- ]?breaking\b/iu.test(normalized));
+}
+/** Whether text carries an explicit non-negated BREAKING declaration. */
+function hasBreakingDeclaration(text) {
+    const lines = withoutComments(text).split(/\r?\n/u);
+    const continuation = (index, initial) => {
+        let combined = initial;
+        if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '')
+            return combined;
+        for (const next of lines.slice(index + 1)) {
+            const trimmed = next.trim();
+            if (trimmed === '' || /^(?:[-*]|\d+\.|#)/u.test(trimmed))
+                break;
+            combined += ` ${trimmed}`;
+            if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '')
+                break;
+        }
+        return combined;
+    };
+    for (let index = 0; index < lines.length; index += 1) {
+        const line = lines[index] ?? '';
+        for (const match of line.matchAll(/\*\*([^*]+?)\*\*/gu)) {
+            const label = (match[1] ?? '').trim();
+            if (!/\bbreaking\b/iu.test(label))
+                continue;
+            const start = match.index ?? 0;
+            const prefix = line.slice(0, start).trimEnd();
+            if (/\b(?:no|not(?:\s+a)?|non[- ]?)$/iu.test(prefix))
+                continue;
+            const trailing = continuation(index, line.slice(start + match[0].length));
+            if (negatedBreaking(label) || negatedBreaking(trailing))
+                continue;
+            return true;
+        }
+        const plain = /^\s*(?:[-*]\s+)?BREAKING(?:\s+CHANGE|[ -]CHANGE)?\s*(?:\([^)]*\))?\s*[:—–-]\s*(.*)$/iu.exec(line);
+        if (plain !== null) {
+            const remainder = continuation(index, plain[1] ?? '');
+            if (!negatedBreaking(remainder))
+                return true;
+        }
+    }
+    return false;
+}
 /**
  * Classify one completed change from its proposal and delta specs. An empty
- * template section is not evidence; a removed capability or requirement is a
- * major decision the owner makes.
+ * template section or negated declaration is not evidence; a removed
+ * capability, removed requirement, or explicit BREAKING declaration is a major
+ * decision the owner makes.
  */
 export function classifyChangeText(text) {
     const newCapabilities = withoutComments(headingSection(text, '### New Capabilities'));
@@ -144,6 +229,7 @@ export function classifyChangeText(text) {
     const added = headingSection(text, '## ADDED Requirements');
     const removedRequirements = headingSection(text, '## REMOVED Requirements');
     const addsCapability = hasContent(newCapabilities) || hasContent(added);
+    const breaking = hasBreakingDeclaration(text);
     const removal = hasContent(removed)
         ? 'a removed capability'
         : hasContent(removedRequirements)
@@ -151,6 +237,7 @@ export function classifyChangeText(text) {
             : undefined;
     return {
         addsCapability,
+        ...(breaking ? { breaking: true } : {}),
         ...(removal === undefined ? {} : { removal }),
     };
 }
@@ -417,7 +504,7 @@ export async function planReleaseWindow(input) {
         }
     }
     else {
-        const parsed = await paginatedGhApi({
+        const parsed = await paginatedReleases({
             gh: input.gh,
             root: input.root,
             tokenOptions,
@@ -426,10 +513,7 @@ export async function planReleaseWindow(input) {
         });
         const published = [];
         for (const entry of parsed) {
-            if (!isRecord(entry) || typeof entry.tag_name !== 'string') {
-                fail('the published releases returned a malformed release entry');
-            }
-            if (entry.draft === true || entry.prerelease === true)
+            if (entry.draft || entry.prerelease)
                 continue;
             const version = STABLE_TAG.exec(entry.tag_name)?.[1];
             if (version === undefined)
@@ -437,7 +521,7 @@ export async function planReleaseWindow(input) {
             published.push({
                 tag: entry.tag_name,
                 version,
-                publishedAt: typeof entry.published_at === 'string' ? entry.published_at : '',
+                publishedAt: entry.published_at ?? '',
             });
         }
         published.sort((left, right) => right.publishedAt.localeCompare(left.publishedAt));
@@ -711,18 +795,26 @@ export async function planReleaseWindow(input) {
         // Each delta is classified on its own, and removal wins unconditionally
         // over an addition in another delta: no joined text can hide a removal.
         let addsCapability = false;
+        let breaking = false;
         let removal;
         for (const text of [proposal, ...deltaTexts.values()]) {
             const classified = classifyChangeText(text);
             if (classified.addsCapability)
                 addsCapability = true;
+            if (classified.breaking === true)
+                breaking = true;
             if (classified.removal !== undefined && removal === undefined)
                 removal = classified.removal;
         }
         classifications.set(name, {
             addsCapability,
+            ...(breaking ? { breaking: true } : {}),
             ...(removal === undefined ? {} : { removal }),
         });
+        if (breaking) {
+            archivedBreaking = true;
+            archivedBlockers.push(`the archived change ${name} declares a breaking change`);
+        }
         if (removal !== undefined) {
             archivedBreaking = true;
             archivedBlockers.push(`the archived change ${name} removes ${removal}`);
@@ -745,9 +837,25 @@ export async function planReleaseWindow(input) {
         const merge = entry.mergeCommit;
         dependencyShas.add(merge);
         dependencyCommitOwners.set(merge, entry);
-        // A dependency PR merged with --merge brings its own branch commits into
-        // the unreleased window; record the merge and its branch commits as
-        // compatible maintenance contributions of that pull request.
+        // A two-parent dependency merge brings its own branch commits into the
+        // unreleased window; a single-parent squash merge carries its change in
+        // the commit itself. Record the merge and its branch commits, when any,
+        // as compatible maintenance contributions of that pull request.
+        const inspected = await input.git.run('git', ['rev-list', '--parents', '-n', '1', merge], options);
+        if (inspected.exitCode !== 0) {
+            return finishPlan(state, {
+                decision: 'blocked',
+                classification: 'maintenance',
+                reason: `the dependency merge ${merge} could not be resolved to its parents; the release window cannot be classified`,
+            });
+        }
+        const parents = inspected.stdout
+            .trim()
+            .split(/\s+/u)
+            .slice(1)
+            .filter((sha) => sha !== '');
+        if (parents.length < 2)
+            continue;
         const branch = await input.git.run('git', ['rev-list', `${merge}^2`, '--not', `${merge}^1`], options);
         if (branch.exitCode !== 0) {
             return finishPlan(state, {
