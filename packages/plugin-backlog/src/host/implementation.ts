@@ -26,6 +26,7 @@ import {
   type ReleaseBump,
   type ReleaseClassification,
 } from './release.js'
+import { markdownProseLines } from './release-markdown.js'
 import type { ScheduleApi } from './schedule.js'
 import {
   type ArchiveRecord,
@@ -1320,7 +1321,7 @@ export function laneGroups(lanes: readonly string[], cap: number = LANE_CAP): st
 /** The issue numbers named by standalone `Fixes #<n>` lines of a plan. */
 function issuesOf(proposal: string): number[] {
   const issues: number[] = []
-  for (const line of proposal.split(/\r?\n/u)) {
+  for (const line of markdownProseLines(proposal)) {
     const match = /^Fixes #(\d+)$/u.exec(line.trim())
     if (match?.[1] !== undefined) issues.push(Number(match[1]))
   }
@@ -3197,7 +3198,7 @@ async function reconcileExpiredPublications(
 
 function fixesOf(text: string): number[] {
   const issues: number[] = []
-  for (const line of text.split(/\r?\n/u)) {
+  for (const line of markdownProseLines(text)) {
     const match = /^Fixes #(\d+)$/u.exec(line)
     if (match?.[1] !== undefined) issues.push(Number(match[1]))
   }

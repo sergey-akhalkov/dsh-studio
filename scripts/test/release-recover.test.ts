@@ -345,6 +345,34 @@ describe('verified release recovery', () => {
     expect(substituted.errors.join(' ')).toMatch(/unexpected issue #8/u)
   })
 
+  it('requires the canonical issue link when an archived proposal carries an inline-code HTML comment marker', () => {
+    const proposalText = '# Proposal\n\nPreserve the literal `<!--` marker.\n\nFixes #7\n'
+    const run = (notes: string) => {
+      const proposalPath = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+      return check({
+        sha: SHA,
+        stage: 'publish',
+        command: fixture({
+          log: `${proposalPath}\n`,
+          tags: { 'v1.2.3': BASE },
+          files: {
+            'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+            'package.json': JSON.stringify({ version: '1.2.4' }),
+            [`parent:${proposalPath}`]: proposalText,
+            [proposalPath]: proposalText,
+            'docs/release-notes/v1.2.4.md': notes,
+          },
+        }),
+      })
+    }
+    const valid = run(notesWithIssues([7]))
+    expect(valid.code).toBe(0)
+    expect(valid.outputs.publish).toBe('true')
+    const removed = run(NOTES)
+    expect(removed.code).toBe(1)
+    expect(removed.errors.join(' ')).toMatch(/omit the eligible issue #7/u)
+  })
+
   it('rejects invalid prose, noncanonical notes, and inventory text while accepting canonical recovery', () => {
     const baseFiles = {
       'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),

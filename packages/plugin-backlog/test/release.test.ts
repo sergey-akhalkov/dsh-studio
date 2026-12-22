@@ -1779,6 +1779,19 @@ describe('release window planning', () => {
     expect(attributedIssues(body)).toEqual([17])
   })
 
+  it('reads Refs directives after inline-code HTML comment markers in pull request bodies', () => {
+    const body = [
+      'The closing literal `-->` is code.',
+      '',
+      'Preserve the literal `<!--` marker.',
+      '',
+      '``nested `<!--` marker``',
+      '',
+      'Refs #17',
+    ].join('\n')
+    expect(attributedIssues(body)).toEqual([17])
+  })
+
   it('blocks a reference-only implementation whose Fixes attribution is only in Markdown examples', async () => {
     const fixture = scenarioFixture({
       commits: [
@@ -1830,6 +1843,45 @@ describe('release window planning', () => {
     expect(plan.decision).toBe('blocked')
     expect(plan.issues).toEqual([])
     expect(plan.changes[0]?.issues).toEqual([])
+    expect(plan.blockers.join(' ')).toContain('#17')
+    expect(plan.blockers.join(' ')).toContain('no completion directive')
+  })
+
+  it('blocks a confirmed implementation whose Refs line follows an inline-code HTML comment marker', async () => {
+    const fixture = scenarioFixture({
+      commits: [
+        { sha: AUTOMATION, subject: 'Implement alpha' },
+        { sha: DIRECT, subject: 'docs: describe the release' },
+      ],
+      merged: [
+        {
+          number: 42,
+          headRefName: 'automation/impl/alpha',
+          mergeCommit: { oid: AUTOMATION },
+          title: 'Implement alpha',
+          body: 'Preserve the literal `<!--` marker.\n\nRefs #17\n',
+        },
+      ],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nPreserve the literal `<!--` marker.\n\nFixes #7\n',
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n' },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.issues).toEqual([7])
+    expect(plan.changes[0]?.issues).toEqual([7])
     expect(plan.blockers.join(' ')).toContain('#17')
     expect(plan.blockers.join(' ')).toContain('no completion directive')
   })

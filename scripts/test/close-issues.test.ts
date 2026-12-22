@@ -210,6 +210,21 @@ describe('close-issues planner', () => {
     expect(parseFixes(text)).toEqual([9])
   })
 
+  it('reads Fixes lines after inline-code HTML comment markers', () => {
+    const text = [
+      '# Proposal',
+      '',
+      'Preserve the literal `<!--` marker.',
+      '',
+      '``nested `<!--` marker``',
+      '',
+      '```<!--```',
+      '',
+      'Fixes #7',
+    ].join('\n')
+    expect(parseFixes(text)).toEqual([7])
+  })
+
   it('reads its window and proposal text at the tag, not at HEAD or the worktree', async () => {
     const root = await gitRepo()
     await commitArchive(root, '2026-11-01-old', '# Proposal\n\nFixes #9\n')

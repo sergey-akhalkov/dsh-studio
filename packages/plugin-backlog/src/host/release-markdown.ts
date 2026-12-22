@@ -5,6 +5,27 @@ function blank(segment: string): string {
   return ' '.repeat(segment.length)
 }
 
+/** The length of the maximal backtick run starting at `start`. */
+function backtickRun(line: string, start: number): number {
+  let end = start
+  while (line[end] === '`') end += 1
+  return end - start
+}
+
+// shortcut: a closing backtick run must be on the opening line, upgrade if code spans wrap lines
+function codeSpanEnd(line: string, start: number): number | undefined {
+  const length = backtickRun(line, start)
+  let index = start + length
+  while (index < line.length) {
+    const tick = line.indexOf('`', index)
+    if (tick === -1) return undefined
+    const run = backtickRun(line, tick)
+    if (run === length) return tick + run
+    index = tick + run
+  }
+  return undefined
+}
+
 /**
  * Markdown prose lines with fenced code blocks and HTML comments masked out.
  * Line structure is preserved so standalone directives are read only outside them.
@@ -30,9 +51,13 @@ export function markdownProseLines(text: string): string[] {
       const opening = FENCE_OPEN.exec(line)
       if (opening !== null) {
         const marker = opening[1] ?? ''
-        fence = { char: marker[0] ?? '`', length: marker.length }
-        lines.push('')
-        continue
+        const markerStart = opening[0].length - marker.length
+        const rest = line.slice(markerStart + marker.length)
+        if (marker[0] !== '`' || !rest.includes('`')) {
+          fence = { char: marker[0] ?? '`', length: marker.length }
+          lines.push('')
+          continue
+        }
       }
     }
     let visible = ''
@@ -49,15 +74,21 @@ export function markdownProseLines(text: string): string[] {
           inComment = false
         }
       } else {
+        const tick = line.indexOf('`', index)
         const open = line.indexOf('<!--', index)
-        if (open === -1) {
-          visible += line.slice(index)
-          index = line.length
-        } else {
+        if (open !== -1 && (tick === -1 || open < tick)) {
           visible += line.slice(index, open)
           visible += blank(line.slice(open, open + 4))
           index = open + 4
           inComment = true
+        } else if (tick !== -1) {
+          const end = codeSpanEnd(line, tick)
+          const next = end ?? tick + backtickRun(line, tick)
+          visible += line.slice(index, next)
+          index = next
+        } else {
+          visible += line.slice(index)
+          index = line.length
         }
       }
     }
