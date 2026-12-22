@@ -191,7 +191,7 @@ The final issue command is a dry run. Its result must agree with the release pla
 
 The complete gate runs against the prepared release tree using the configured test worker pool. `pnpm validate` includes the full repository check. Dogfood uses the existing isolated procedure.
 
-Allow only expected package version changes, approved generated outputs, and the release notes file. Inspect the staged changes, verify that `git diff --exit-code` reports no remaining tracked drift, and reject unexpected untracked files.
+Allow only expected package version changes, approved generated outputs, and the release notes file. Derive each package's approved TypeScript outputs from its actual compile sources, excluding declaration source files (`.d.ts`) that emit no JavaScript or declaration outputs, and from its declared publishable files for setup copies. Inspect the staged changes, verify that `git diff --exit-code` reports no remaining tracked drift, and reject unexpected untracked files.
 
 Create a release commit with the following metadata:
 

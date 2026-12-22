@@ -108,7 +108,8 @@ function packageLibOutputs(packageDir, packageRelative, manifest) {
     const sourceRoot = join(packageDir, 'src', 'host');
     if (existsSync(sourceRoot) && statSync(sourceRoot).isDirectory()) {
         for (const relative of walkFiles(sourceRoot)) {
-            if (!relative.endsWith('.ts'))
+            // tsconfig compiles src/host/**/*.ts; declaration sources emit no JavaScript or declarations.
+            if (!relative.endsWith('.ts') || relative.endsWith('.d.ts'))
                 continue;
             const base = relative.slice(0, -'.ts'.length);
             outputs.add(`${packageRelative}/lib/${base}.js`);

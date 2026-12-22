@@ -1,3 +1,5 @@
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import {
@@ -11,6 +13,7 @@ const HEAD = 'a1'.repeat(20)
 const COMMIT = 'b2'.repeat(20)
 const TREE = 'c3'.repeat(20)
 const NOTES = 'docs/release-notes/v1.2.4.md'
+const PROJECT_ROOT = join(fileURLToPath(new URL('..', import.meta.url)), '..', '..')
 const IDENTITY = { appLogin: 'dsh-agent[bot]', appAccountId: 4242 } as const
 const IDENTITY_LINE =
   'dsh-agent[bot]\u001f4242+dsh-agent[bot]@users.noreply.github.com\u001fdsh-agent[bot]\u001f4242+dsh-agent[bot]@users.noreply.github.com\n'
@@ -237,6 +240,24 @@ describe('guarded release commit', () => {
     expect(bad.ok).toBe(false)
     expect(bad.ok ? '' : bad.reason).toMatch(/whitespace/u)
     expect(check.calls.some((call) => call.args[0] === 'commit')).toBe(false)
+  })
+
+  it('rejects a plugin-hindsight declaration-source derivative before staging', async () => {
+    const bogus = 'packages/plugin-hindsight/lib/hindsight.d.js'
+    const { git, calls } = await stageFixture({
+      prepared: statusOf([...PREPARED, ['??', bogus]]),
+    })
+    const result = await stageAndCommitRelease({
+      root: PROJECT_ROOT,
+      git,
+      appIdentity: IDENTITY,
+      head: HEAD,
+      version: '7.10.1',
+      baselineTag: 'v7.10.0',
+    })
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.reason).toContain(bogus)
+    expect(calls.some((call) => call.args[0] === 'add' || call.args[0] === 'commit')).toBe(false)
   })
 
   it('rejects an output outside the approved set, a checkout at another head, and a bad parent/tree', async () => {
