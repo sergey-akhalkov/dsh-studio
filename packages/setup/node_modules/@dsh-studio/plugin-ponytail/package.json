@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-ponytail",
-  "version": "7.10.4",
+  "version": "7.11.0",
   "description": "Ponytail lazy-senior-dev skill and default-on ruleset delivered from a pinned upstream prompt (MIT, by Dietrich Gebert)",
   "license": "MIT",
   "icon": "./icon.svg",
