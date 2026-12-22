@@ -100,7 +100,7 @@ Verify that the current root and setup package versions agree and that the previ
 
 An existing version bump without a completed publication enters reconciliation. Missing or contradictory release history blocks preparation until the baseline can be established safely.
 
-When `H` equals `B`, return `no_changes`. Local unpublished commits never enter the plan.
+When `H` equals `B`, return `no_changes`. Local unpublished commits never enter the plan. The open competing release pull request check still runs on an empty window, so a preliminary plan reports it and marks publication deferred without changing the `no_changes` decision.
 
 Open implementation pull requests remain eligible for a later release once their changes reach `main`. An open competing release pull request defers daily release initiation.
 
@@ -190,6 +190,8 @@ pnpm issues:close
 The final issue command is a dry run. Its result must agree with the release plan.
 
 The complete gate runs against the prepared release tree using the configured test worker pool. `pnpm validate` includes the full repository check. Dogfood uses the existing isolated procedure.
+
+Release preparation and every gate command use the shared long release command bound of 30 minutes instead of the two-minute default. Full validation measured a 794 s test phase (1026.5 s for the whole pass) on a loaded host, so a shorter bound interrupts valid releases. The bound is applied through `withTimeout` while preserving the caller abort signal, fails a genuinely timed-out process as a failed stage, and runs under the checkout lock heartbeat so ownership survives the longer gate.
 
 Allow only expected package version changes, approved generated outputs, and the release notes file. Derive each package's approved TypeScript outputs from its actual compile sources, excluding declaration source files (`.d.ts`) that emit no JavaScript or declaration outputs, and from its declared publishable files for setup copies. Inspect the staged changes, verify that `git diff --exit-code` reports no remaining tracked drift, and reject unexpected untracked files.
 

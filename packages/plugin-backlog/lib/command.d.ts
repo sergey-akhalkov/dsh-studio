@@ -31,6 +31,13 @@ export declare const DEFAULT_TIMEOUT_MS = 120000;
 /** Publication gates such as `pnpm check` legitimately run longer than two minutes. */
 export declare const DEPENDENCY_TIMEOUT_MS: number;
 /**
+ * Release preparation and the complete validation gate exceed the two-minute
+ * default: full validation measured a 794 s test phase (1026.5 s for the whole
+ * pass) at the configured pool. Thirty minutes covers the whole gate on a
+ * loaded host while a genuinely hung command still fails.
+ */
+export declare const RELEASE_TIMEOUT_MS: number;
+/**
  * Resolve one external CLI for `execFile`. A Windows CLI installed as a
  * `.cmd`/`.ps1` shim (`openspec`) cannot be spawned directly, so it runs
  * through `cmd.exe /c`; elsewhere the command is spawned as-is.
@@ -45,3 +52,5 @@ export declare const defaultCommandRunner: CommandRunner;
 export declare function withTimeout(runner: CommandRunner, timeoutMs: number): CommandRunner;
 /** The dependency job's runner: long gates while preserving cancellation and ownership. */
 export declare const dependencyCommandRunner: CommandRunner;
+/** The release tool's runner: long preparation and full validation with abort and lock control. */
+export declare const releaseCommandRunner: CommandRunner;

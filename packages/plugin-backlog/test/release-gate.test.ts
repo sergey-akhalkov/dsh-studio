@@ -3,9 +3,9 @@ import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
-import { commandInvocation, defaultCommandRunner } from '../src/host/command.ts'
+import { commandInvocation, defaultCommandRunner, RELEASE_TIMEOUT_MS } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import { prepareRelease, RELEASE_GATE_STEPS, runReleaseGate } from '../src/host/release-gate.ts'
 import { releaseEvidence, renderReleaseNotes } from '../src/host/release-notes.ts'
@@ -57,6 +57,8 @@ interface Call {
   readonly command: string
   readonly args: readonly string[]
   readonly cwd?: string
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
 }
 
 class Stub implements CommandRunner {
@@ -71,16 +73,26 @@ class Stub implements CommandRunner {
   run(
     command: string,
     args: readonly string[],
-    options?: { readonly cwd?: string },
+    options?: {
+      readonly cwd?: string
+      readonly timeoutMs?: number
+      readonly signal?: AbortSignal
+    },
   ): Promise<CommandResult> {
     const index = this.calls.length
     this.calls.push({
       command,
       args: [...args],
       ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+      ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...(options?.signal === undefined ? {} : { signal: options.signal }),
     })
     return Promise.resolve(this.handle(command, args, index))
   }
+}
+
+function isValidateStep(args: readonly string[]): boolean {
+  return /(?:^|[\s"])validate(?:[\s"]|$)/u.test(args.join(' '))
 }
 
 function gateRunner(options: { readonly failAt?: number; readonly closeout?: string } = {}): Stub {
@@ -199,6 +211,79 @@ describe('complete local release gate', () => {
     const first = commandInvocation('pnpm', ['run', 'build'])
     expect(runner.calls[0]?.command).toBe(first.command)
     expect(runner.calls[0]?.args).toEqual(first.args)
+  })
+
+  it('passes the long release bound to each launched gate process and lets a full validation finish', async () => {
+    vi.useFakeTimers()
+    try {
+      const controller = new AbortController()
+      const observed: Array<{ text: string; timeoutMs?: number; signal?: AbortSignal }> = []
+      const runner: CommandRunner = {
+        run(_command, args, options) {
+          observed.push({
+            text: args.join(' '),
+            ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+            ...(options?.signal === undefined ? {} : { signal: options.signal }),
+          })
+          return new Promise((resolve) => {
+            const finish = setTimeout(
+              () =>
+                resolve({
+                  exitCode: 0,
+                  stdout: args.join(' ').includes('issues:close') ? '[]' : '',
+                  stderr: '',
+                }),
+              isValidateStep(args) ? 794_050 : 10,
+            )
+            if (options?.timeoutMs !== undefined) {
+              setTimeout(() => {
+                clearTimeout(finish)
+                resolve({ exitCode: 1, stdout: '', stderr: '', timedOut: true })
+              }, options.timeoutMs)
+            }
+          })
+        },
+      }
+      const pending = runReleaseGate({
+        root: '/automation',
+        runner,
+        expectedIssues: [],
+        signal: controller.signal,
+      })
+      await vi.advanceTimersByTimeAsync(795_000)
+      const result = await pending
+      expect(result.ok).toBe(true)
+      expect(observed).toHaveLength(RELEASE_GATE_STEPS.length)
+      const validate = observed.find((call) => isValidateStep([call.text]))
+      expect(validate?.timeoutMs).toBe(RELEASE_TIMEOUT_MS)
+      expect(RELEASE_TIMEOUT_MS).toBeGreaterThanOrEqual(800_000)
+      expect(observed.every((call) => call.timeoutMs === RELEASE_TIMEOUT_MS)).toBe(true)
+      expect(observed.every((call) => call.signal === controller.signal)).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('fails the gate when a launched process is killed at its time bound', async () => {
+    const base = gateRunner({ closeout: '[{"issue":7}]' })
+    const runner: CommandRunner = {
+      run(command, args, options) {
+        if (isValidateStep(args)) {
+          return Promise.resolve({ exitCode: 1, stdout: '', stderr: '', timedOut: true })
+        }
+        return base.run(command, args, options)
+      },
+    }
+    const result = await runReleaseGate({ root: '/automation', runner, expectedIssues: [7] })
+    expect(result.ok).toBe(false)
+    expect(result.failedStage).toBe('pnpm validate')
+    expect(result.stages.at(-1)).toMatchObject({
+      name: 'pnpm validate',
+      ok: false,
+      exitCode: 1,
+      detail: 'timed out at the command time bound',
+    })
+    expect(result.reason).toContain('timed out')
   })
 
   it('stops at each failed stage without running later gates', async () => {
@@ -1007,5 +1092,67 @@ describe('isolated release preparation preflight', () => {
     expect(
       JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as Record<string, unknown>,
     ).toMatchObject({ version: '1.2.3' })
+  })
+
+  it('cleans its prepared tree and creates no commit when full validation times out', async () => {
+    const { root, head } = await isolatedAutomationRepo()
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      appAccountId: 4242,
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const prepare = isolatedRunner(async (cwd, version) => {
+      for (const file of [
+        join(cwd, 'package.json'),
+        join(cwd, 'packages', 'setup', 'package.json'),
+      ]) {
+        const manifest = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
+        await writeFile(file, `${JSON.stringify({ ...manifest, version }, null, 2)}\n`, 'utf8')
+      }
+    })
+    const calls: Array<{ readonly args: readonly string[]; readonly timeoutMs?: number }> = []
+    const runner: CommandRunner = {
+      run(command, args, options) {
+        calls.push({
+          args: [...args],
+          ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        })
+        if (isValidateStep(args)) {
+          return Promise.resolve({ exitCode: 1, stdout: '', stderr: '', timedOut: true })
+        }
+        return prepare.run(command, args, options)
+      },
+    }
+    const result = await prepareRelease({
+      root,
+      git: defaultCommandRunner,
+      runner,
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'timeout-run',
+      summary: 'A compatible patch release.',
+      now: Date.parse('2026-12-14T06:15:00.000Z'),
+      lockWaitMs: 0,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.phase).toBe('failed')
+    expect(result.gate?.failedStage).toBe('pnpm validate')
+    expect(result.reason).toContain('timed out')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      lastErrorStage: 'pnpm validate',
+    })
+    const prepareCall = calls.find((call) =>
+      call.args.some((arg) => arg.endsWith('release-prepare.ts')),
+    )
+    expect(prepareCall?.timeoutMs).toBe(RELEASE_TIMEOUT_MS)
+    const validateCall = calls.find((call) => isValidateStep(call.args))
+    expect(validateCall?.timeoutMs).toBe(RELEASE_TIMEOUT_MS)
+    expect(gitOutput(root, ['status', '--porcelain'])).toBe('')
+    expect(gitOutput(root, ['rev-parse', 'HEAD'])).toBe(head)
+    expect(existsSync(join(root, 'docs', 'release-notes', 'v1.2.4.md'))).toBe(false)
+    expect(await readCheckoutLock(root)).toBeUndefined()
   })
 })

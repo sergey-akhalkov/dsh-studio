@@ -3,7 +3,12 @@ import { type Dirent, existsSync, readdirSync, readFileSync, statSync } from 'no
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { type CommandRunner, commandInvocation } from './command.js'
+import {
+  type CommandRunner,
+  commandInvocation,
+  RELEASE_TIMEOUT_MS,
+  withTimeout,
+} from './command.js'
 import { releaseNotesPath } from './release-notes.js'
 
 /**
@@ -518,6 +523,7 @@ export async function prepareReleaseTree(
   input: ReleasePreparationInput,
 ): Promise<PreparedReleaseTree> {
   const version = input.version.trim()
+  const runner = withTimeout(input.runner, RELEASE_TIMEOUT_MS)
   const options = {
     cwd: input.root,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -565,7 +571,7 @@ export async function prepareReleaseTree(
 
   if (!existsSync(join(input.root, 'node_modules'))) {
     const install = commandInvocation('pnpm', ['install', '--frozen-lockfile'])
-    const installed = await input.runner.run(install.command, install.args, options)
+    const installed = await runner.run(install.command, install.args, options)
     if (installed.exitCode !== 0) {
       return failed(
         input,
@@ -574,7 +580,7 @@ export async function prepareReleaseTree(
       )
     }
   }
-  const prepared = await input.runner.run(
+  const prepared = await runner.run(
     process.execPath,
     [join(input.root, 'scripts', 'release-prepare.ts'), '--version', version],
     options,

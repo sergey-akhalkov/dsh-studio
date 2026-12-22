@@ -3,6 +3,8 @@ import {
   DEPENDENCY_TIMEOUT_MS,
   defaultCommandRunner,
   dependencyCommandRunner,
+  RELEASE_TIMEOUT_MS,
+  releaseCommandRunner,
   withTimeout,
 } from '../src/host/command.ts'
 
@@ -90,5 +92,30 @@ describe('default command runner dispatch proof', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('gives release preparation and full validation a long bound while still failing a hung process', async () => {
+    const calls: Array<Parameters<typeof defaultCommandRunner.run>[2]> = []
+    const wrapped = withTimeout(
+      {
+        run(_command, _args, options) {
+          calls.push(options)
+          return Promise.resolve({ exitCode: 0, stdout: '', stderr: '' })
+        },
+      },
+      RELEASE_TIMEOUT_MS,
+    )
+    const signal = new AbortController().signal
+    await wrapped.run('pnpm', ['run', 'validate'], { cwd: '.', signal })
+    expect(RELEASE_TIMEOUT_MS).toBeGreaterThan(800_000)
+    expect(calls[0]?.timeoutMs).toBe(RELEASE_TIMEOUT_MS)
+    expect(calls[0]?.signal).toBe(signal)
+    expect(releaseCommandRunner).toBeDefined()
+    const hung = await withTimeout(defaultCommandRunner, 100).run(process.execPath, [
+      '-e',
+      'setTimeout(() => {}, 5000)',
+    ])
+    expect(hung.timedOut).toBe(true)
+    expect(hung.exitCode).not.toBe(0)
   })
 })

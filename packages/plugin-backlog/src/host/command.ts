@@ -40,6 +40,13 @@ const MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 export const DEFAULT_TIMEOUT_MS = 120_000
 /** Publication gates such as `pnpm check` legitimately run longer than two minutes. */
 export const DEPENDENCY_TIMEOUT_MS = 30 * 60_000
+/**
+ * Release preparation and the complete validation gate exceed the two-minute
+ * default: full validation measured a 794 s test phase (1026.5 s for the whole
+ * pass) at the configured pool. Thirty minutes covers the whole gate on a
+ * loaded host while a genuinely hung command still fails.
+ */
+export const RELEASE_TIMEOUT_MS = 30 * 60_000
 
 /**
  * Quote one argument for a Windows `cmd.exe /c` line. cmd re-parses the line,
@@ -127,4 +134,10 @@ export function withTimeout(runner: CommandRunner, timeoutMs: number): CommandRu
 export const dependencyCommandRunner: CommandRunner = withTimeout(
   defaultCommandRunner,
   DEPENDENCY_TIMEOUT_MS,
+)
+
+/** The release tool's runner: long preparation and full validation with abort and lock control. */
+export const releaseCommandRunner: CommandRunner = withTimeout(
+  defaultCommandRunner,
+  RELEASE_TIMEOUT_MS,
 )

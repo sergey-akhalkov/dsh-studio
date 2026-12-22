@@ -1,6 +1,6 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { samePath } from './checkout.js'
-import { type CommandRunner, defaultCommandRunner } from './command.js'
+import { type CommandRunner, releaseCommandRunner } from './command.js'
 import { type BacklogConfig, type JobConfig, readBacklogConfig } from './config.js'
 import { appTokenEnv } from './github.js'
 import { planReleaseWindow } from './release.js'
@@ -179,7 +179,7 @@ async function resolveRepository(input: {
 
 export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
   const readConfig = deps.readConfig ?? readBacklogConfig
-  const runner = deps.runner ?? defaultCommandRunner
+  const runner = deps.runner ?? releaseCommandRunner
   const now = deps.now ?? Date.now
   return {
     name: 'backlog_release',

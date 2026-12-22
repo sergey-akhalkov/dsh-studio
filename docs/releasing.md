@@ -51,8 +51,9 @@ issue set, and no competing release pull request or unfinished release.
   declarations, unresolved compatibility concerns, or missing canonical attribution block and ask
   the owner to review a major version. While the daily job is enabled, `backlog_implementation
   open-release` is rejected without creating a branch, commit, lock, or pull request; an existing
-  competing release pull request defers daily preparation. Only with daily releases disabled does
-  the owner-controlled release pull request path remain available.
+  competing release pull request defers daily preparation and is reported even on an empty window,
+  where the decision remains `no_changes`. Only with daily releases disabled does the
+  owner-controlled release pull request path remain available.
 - **Notes and prepared tree.** Automated releases carry `docs/release-notes/v<V>.md`: the version
   heading, the English summary drafted by the skill from Host-supplied evidence, generated links to
   the canonical completed issues, the change and pull-request inventory, direct commits, and the
@@ -72,10 +73,14 @@ issue set, and no competing release pull request or unfinished release.
   `pnpm release:prepare --version X.Y.Z`, accepts only the approved release outputs (root/package/
   setup manifests, the lockfile, generated plugin and setup outputs, and the intended notes file),
   rejects unexpected, missing, or deleted outputs, and cleans only its own failed preparation.
-- **Gate and guarded commit.** The Host then runs in order `pnpm build`, `pnpm validate`,
-  `pnpm reviews:check --all`, `pnpm validate:composition`, `pnpm validate:installer`,
-  `pnpm dogfood`, `pnpm gen:check`, and the dry-run `pnpm issues:close` against the planned baseline
-  tag, whose issue set must match the plan. A failed stage creates no commit. The Host stages only
+- **Gate and guarded commit.** Preparation and every gate command use the 30-minute release
+  command timeout bound (`RELEASE_TIMEOUT_MS`) instead of the two-minute default, covering a full
+  `pnpm validate` pass at the configured pool (measured test phase 794 s, whole pass 1026.5 s)
+  while preserving caller cancellation and the checkout lock heartbeat. The Host then runs in order
+  `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
+  `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and the dry-run `pnpm issues:close`
+  against the planned baseline tag, whose issue set must match the plan. A failed or timed-out stage
+  creates no commit. The Host stages only
   the approved outputs by explicit path, inspects the staged diff, verifies `git diff --exit-code`
   and `git diff --cached --check`, and creates one commit `release: X.Y.Z` with sole parent `H`,
   the required trailers `Backlog-Release: X.Y.Z`, `Release-Base: v<previous>`, and
