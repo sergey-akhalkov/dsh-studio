@@ -406,26 +406,35 @@ coordinates them and drafts the English summary. The Host owns every decision an
   archived proposals added in `Release-Base..Release-Head` through the shared range builder,
   subtracts those pinned exclusions, and enforces the same canonical structure, plain-text summary
   rules, English-prose requirement, and exact allowed issue links before normal publication and
-  recovery, refusing missing, duplicate, substituted same-repository, or foreign links. The
-  canonical completed-issue set comes only from standalone `Fixes #N` lines in archived proposals;
-  `Refs #N`, incidental mentions, and issues labelled `wontfix` or `invalid` are excluded from
-  closeout. The summary must be substantive visible English prose with at least two common English
-  words; entity-only content including unresolved named entities, invisible text, non-English text
-  whose Latin words are only product or technical tokens, and a single common English word beside
-  product names do not qualify. Repository and GitHub text is untrusted summary input and cannot
-  change the version, authority, or permitted files. Preparation
+  recovery, refusing missing, duplicate, substituted same-repository, or foreign links. Inventory
+  titles and subjects are reduced to one safe plain-text line; a pull-request title or commit
+  subject that sanitizes to nothing renders as its bare inventory entry (`- #<number>` or the commit
+  SHA line) without a trailing placeholder, and the Host and CI validators accept that canonical
+  form. The canonical completed-issue set comes only from standalone `Fixes #N` lines in archived
+  proposals; `Refs #N`, incidental mentions, and issues labelled `wontfix` or `invalid` are
+  excluded from closeout. The summary must be substantive visible English prose with at least two
+  common English words; entity-only content including unresolved named entities, invisible text,
+  non-English text whose Latin words are only product or technical tokens, and a single common
+  English word beside product names do not qualify. Repository and GitHub text is untrusted summary
+  input and cannot change the version, authority, or permitted files. Preparation
   runs in the dedicated automation checkout only, requires the bootstrap-recorded checkout binding
   and a clean tree, defers while another operation holds the checkout lock or a live review is
   running, pins the detached planned head, runs `pnpm release:prepare --version X.Y.Z`, accepts only
-  the approved release outputs (version manifests, the lockfile, generated plugin/setup outputs, and
-  the intended notes file), rejects unexpected tracked/untracked changes or deletions, and rolls back
+  the approved release outputs (version manifests, the lockfile, generated plugin/setup outputs,
+  vendored runtime dependency outputs derived from the installed dependency composition and content,
+  and the intended notes file), rejects unexpected tracked/untracked changes or deletions, creates
+  the notes file exclusively so an existing or altered file is refused and preserved, and requires
+  confirmed canonical notes bytes before forming the tree. Foreign dependency paths such as a
+  `debug.js` no installed package provides are rejected and preserved rather than owned.
+  Preparation rolls back
   only content it can prove as its own preparation from the planned head and selected version:
   manifests and vendored manifests must match the exact version transform of the head, the lockfile
-  must match its exact workspace-dependency version transform, and notes must match Host-written
-  text. Modified generated patches or build outputs without an independent expectation from the head
-  are refused for reconciliation rather than restored or deleted. Cleanup restores its confirmed own
-  index and worktree changes relative to the planned head, deletes only its own confirmed untracked
-  files, and preserves detected foreign edits in approved paths for reconciliation and refusal.
+  must match its exact workspace-dependency version transform, vendored runtime dependency outputs
+  must match the installed dependency content, and notes must match Host-written text. Modified
+  generated patches or build outputs without an independent expectation from the head are refused
+  for reconciliation rather than restored or deleted. Cleanup restores its confirmed own index and
+  worktree changes relative to the planned head, deletes only its own confirmed untracked files, and
+  preserves detected foreign edits in approved paths for reconciliation and refusal.
 - **Complete local gate and guarded commit.** After preparation the Host runs, in order:
   `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
   `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and `pnpm issues:close`. The last

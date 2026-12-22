@@ -127,6 +127,47 @@ async function workspace(
   return root
 }
 
+async function dependencyWorkspace(): Promise<string> {
+  const root = await tempRoot()
+  await writeManifest(root, 'package.json', '6.1.1')
+  await mkdir(join(root, 'packages', 'plugin-x', 'src', 'host'), { recursive: true })
+  await writeFile(
+    join(root, 'packages', 'plugin-x', 'package.json'),
+    `${JSON.stringify(
+      {
+        name: '@dsh-studio/plugin-x',
+        version: '6.1.1',
+        dependencies: { yaml: '2.9.1' },
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  )
+  await writeFile(
+    join(root, 'packages', 'plugin-x', 'src', 'host', 'index.ts'),
+    'export {}\n',
+    'utf8',
+  )
+  await writeManifest(root, 'packages/setup/package.json', '6.1.1')
+  await writeFile(
+    join(root, 'pnpm-lock.yaml'),
+    BASE_LOCKFILE.replace('6.1.0', '6.1.1'),
+    'utf8',
+  )
+  const sourceDir = join(root, 'node_modules', 'yaml')
+  await mkdir(join(sourceDir, 'dist'), { recursive: true })
+  const sourceManifest = `${JSON.stringify({ name: 'yaml', version: '2.9.1' }, null, 2)}\n`
+  await writeFile(join(sourceDir, 'package.json'), sourceManifest, 'utf8')
+  await writeFile(join(sourceDir, 'dist', 'index.js'), 'export const yaml = true\n', 'utf8')
+  const vendorDir = join(root, 'packages', 'setup', 'node_modules', 'yaml')
+  await mkdir(join(vendorDir, 'dist'), { recursive: true })
+  await writeFile(join(vendorDir, 'package.json'), sourceManifest, 'utf8')
+  await writeFile(join(vendorDir, 'dist', 'index.js'), 'export const yaml = true\n', 'utf8')
+  return root
+}
+
 async function hindsightWorkspace(): Promise<{ readonly root: string; readonly version: string }> {
   const root = await tempRoot()
   const source = join(PROJECT_ROOT, 'packages', 'plugin-hindsight')
@@ -544,6 +585,156 @@ describe('prepared release tree', () => {
       ),
     ).toBe(false)
   })
+
+  it('refuses and preserves a foreign notes draft created at the target path', async () => {
+    const root = await workspace()
+    const fixture = treeFixture()
+    const notesPath = 'docs/release-notes/v6.1.1.md'
+    const notesFile = join(root, ...notesPath.split('/'))
+    const foreign = '# Foreign draft\n\nKeep this text.\n'
+    const runner: CommandRunner = {
+      async run(command, args) {
+        await mkdir(dirname(notesFile), { recursive: true })
+        await writeFile(notesFile, foreign, 'utf8')
+        return fixture.runner.run(command, args)
+      },
+    }
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('already exists')
+    expect(tree.owned[notesPath]).toBeUndefined()
+    expect(await readFile(notesFile, 'utf8')).toBe(foreign)
+    expect(fixture.git.calls.some((call) => call.args[0] === 'write-tree')).toBe(false)
+  })
+
+  it('refuses release notes whose bytes change before ownership is confirmed', async () => {
+    const root = await workspace()
+    const fixture = treeFixture()
+    const notesPath = 'docs/release-notes/v6.1.1.md'
+    const notesFile = join(root, ...notesPath.split('/'))
+    const altered = '# Altered notes\n\nForeign content.\n'
+    let alteredOnce = false
+    const git: CommandRunner = {
+      async run(command, args) {
+        if (command === 'git' && args[0] === 'status' && args.includes('-z') && !alteredOnce) {
+          alteredOnce = true
+          await writeFile(notesFile, altered, 'utf8')
+        }
+        return fixture.git.run(command, args)
+      },
+    }
+    const tree = await prepareReleaseTree({
+      root,
+      git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('does not match the canonical Host content')
+    expect(tree.tree).toBeUndefined()
+    expect(tree.owned[notesPath]).toBeUndefined()
+    expect(await readFile(notesFile, 'utf8')).toBe(altered)
+    expect(fixture.git.calls.some((call) => call.args[0] === 'write-tree')).toBe(false)
+  })
+
+  it('rejects and preserves a foreign dependency file no installed package provides', async () => {
+    const root = await dependencyWorkspace()
+    const foreignPath = 'packages/setup/node_modules/yaml/debug.js'
+    const foreignFile = join(root, ...foreignPath.split('/'))
+    const foreign = 'throw new Error("foreign")\n'
+    await writeFile(foreignFile, foreign, 'utf8')
+    const fixture = treeFixture({
+      status: statusOf([
+        [' M', 'package.json'],
+        [' M', 'pnpm-lock.yaml'],
+        [' M', 'packages/setup/package.json'],
+        ['??', 'docs/release-notes/v6.1.1.md'],
+        ['??', foreignPath],
+      ]),
+    })
+    expect(approvedReleaseOutputs('6.1.1', root)(foreignPath)).toBe(false)
+    expect(releaseOutputProblems([{ status: '??', path: foreignPath }], '6.1.1', root)).toEqual([
+      `${foreignPath} (??) is outside the approved release output set`,
+    ])
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.unexpected).toContain(foreignPath)
+    expect(tree.owned[foreignPath]).toBeUndefined()
+    expect(tree.tree).toBeUndefined()
+    expect(await readFile(foreignFile, 'utf8')).toBe(foreign)
+    expect(fixture.git.calls.some((call) => call.args[0] === 'write-tree')).toBe(false)
+  })
+
+  it('rejects and preserves a dependency output that differs from the installed package', async () => {
+    const root = await dependencyWorkspace()
+    const path = 'packages/setup/node_modules/yaml/dist/index.js'
+    const file = join(root, ...path.split('/'))
+    const foreign = 'export const foreign = true\n'
+    await writeFile(file, foreign, 'utf8')
+    const fixture = treeFixture({
+      status: statusOf([
+        [' M', 'package.json'],
+        [' M', 'packages/setup/package.json'],
+        [' M', path],
+        ['??', 'docs/release-notes/v6.1.1.md'],
+      ]),
+    })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('does not match the installed dependency content')
+    expect(tree.owned[path]).toBeUndefined()
+    expect(await readFile(file, 'utf8')).toBe(foreign)
+  })
+
+  it('accepts and owns generated dependency outputs matching the installed package', async () => {
+    const root = await dependencyWorkspace()
+    const path = 'packages/setup/node_modules/yaml/dist/index.js'
+    const fixture = treeFixture({
+      status: statusOf([
+        [' M', 'package.json'],
+        [' M', 'pnpm-lock.yaml'],
+        [' M', 'packages/setup/package.json'],
+        [' M', path],
+        ['??', 'docs/release-notes/v6.1.1.md'],
+      ]),
+    })
+    expect(approvedReleaseOutputs('6.1.1', root)(path)).toBe(true)
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(true)
+    expect(tree.unexpected).toEqual([])
+    expect(tree.tree).toBe(TREE)
+    expect(tree.owned[path]).toBeDefined()
+  })
 })
 
 describe('approved release outputs', () => {
@@ -566,6 +757,14 @@ describe('approved release outputs', () => {
     expect(approved('packages/setup/defaults.yml')).toBe(false)
     expect(approved('pnpm-lock.yaml')).toBe(true)
     expect(approved('scripts/release-window.ts')).toBe(false)
+  })
+
+  it('derives runtime dependency outputs from the installed dependency packages', () => {
+    const approved = approvedReleaseOutputs('7.10.1', PROJECT_ROOT)
+    expect(approved('packages/setup/node_modules/yaml/dist/index.js')).toBe(true)
+    expect(approved('packages/setup/node_modules/yaml/package.json')).toBe(true)
+    expect(approved('packages/setup/node_modules/yaml/debug.js')).toBe(false)
+    expect(approved('packages/setup/node_modules/@deepseek-ai/schemastery/package.json')).toBe(true)
   })
 
   it('rejects declaration-source derivatives for existing plugin-hindsight and its setup copy', () => {

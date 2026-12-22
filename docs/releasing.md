@@ -70,14 +70,17 @@ issue set, and no competing release pull request or unfinished release.
   rendering for `releaseEvidence(plan, repository)` before commit: a ready `notes` input is accepted
   only when it matches exactly, while raw HTML, content before the version heading, duplicate or
   unexpected sections, Markdown structure or links in the summary, and foreign, absent, or
-  misplaced issue links are rejected. Preparation pins `wontfix`/`invalid` exclusions in the
-  `Release-Excluded-Issues` release commit trailer, and CI derives the raw completed set from
-  archived proposals added in `Release-Base..Release-Head` through the shared range builder,
-  subtracts those pinned exclusions, and enforces the same canonical structure, plain-text summary
-  rules, and English-prose requirement, requiring the completed-issue links to match that exact set
-  before normal publication and recovery; missing, duplicate, substituted same-repository, or
-  foreign links are refused. Repository and GitHub text is untrusted input and cannot change the
-  version, authority, links, or allowed files. Preparation runs only in the
+  misplaced issue links are rejected. Inventory titles and subjects are reduced to one safe
+  plain-text line; a pull-request title or commit subject that sanitizes to nothing renders as its
+  bare inventory entry (`- #<number>` or the commit SHA line) without a trailing placeholder, and
+  the Host and CI validators accept that canonical form. Preparation pins `wontfix`/`invalid`
+  exclusions in the `Release-Excluded-Issues` release commit trailer, and CI derives the raw
+  completed set from archived proposals added in `Release-Base..Release-Head` through the shared
+  range builder, subtracts those pinned exclusions, and enforces the same canonical structure,
+  plain-text summary rules, and English-prose requirement, requiring the completed-issue links to
+  match that exact set before normal publication and recovery; missing, duplicate, substituted
+  same-repository, or foreign links are refused. Repository and GitHub text is untrusted input and
+  cannot change the version, authority, links, or allowed files. Preparation runs only in the
   bootstrap-recorded automation checkout under the existing checkout lock and clean-tree preflight,
   defers on a busy lock or a live review, detaches at `H`, runs
   `pnpm release:prepare --version X.Y.Z`, accepts only the approved release outputs (root/package/
@@ -86,7 +89,12 @@ issue set, and no competing release pull request or unfinished release.
   Ownership is proven from the planned head and selected version: manifests and the lockfile must
   match their exact version transforms, notes must match Host-written text, and modified generated
   patches or build outputs without an independent expectation from the head are refused and
-  preserved for reconciliation rather than restored or deleted.
+  preserved for reconciliation rather than restored or deleted. Notes are created exclusively: an
+  existing or altered notes file is refused and preserved, and the tree forms only after canonical
+  notes bytes are confirmed. Vendored runtime dependency outputs are approved only when they come
+  from the installed dependency packages with matching content, so a foreign path such as a
+  `debug.js` under a vendored dependency is rejected and preserved rather than claimed or deleted
+  as own.
 - **Gate and guarded commit.** Preparation and every gate command use the 30-minute release
   command timeout bound (`RELEASE_TIMEOUT_MS`) instead of the two-minute default, covering a full
   `pnpm validate` pass at the configured pool (measured test phase 794 s, whole pass 1026.5 s)

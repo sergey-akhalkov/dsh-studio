@@ -178,6 +178,8 @@ Release planning, preparation, notes, and CI closeout SHALL share the archived-p
 
 Each automated release SHALL include tracked `docs/release-notes/v<V>.md` with a substantive English summary, eligible completed-issue links, and a comparison link. The skill SHALL supply only plain-text summary text; the Host SHALL be the sole generator of document structure and links, strip or reject summary Markdown, HTML, links, and autolinks, validate the entire document against the canonical rendering for the planned evidence, and CI SHALL enforce the same structure, summary, and link rules before publication and recovery. CI SHALL derive the canonical archived-proposal issues from the shared `Release-Base..Release-Head` range and subtract the pinned `Release-Excluded-Issues` recorded at preparation.
 
+Inventory titles and subjects SHALL be reduced to one safe plain-text line; when sanitization leaves nothing, the entry SHALL render deterministically as a bare pull-request number line or bare commit SHA line without a trailing placeholder, and the Host and CI validators SHALL accept that canonical form.
+
 #### Scenario: Preparing notes from mixed changes
 
 - **WHEN** the release window includes archived changes, merged pull requests, and direct commits
@@ -213,6 +215,12 @@ Each automated release SHALL include tracked `docs/release-notes/v<V>.md` with a
 - **THEN** the Host strips the markup and URLs and renders only plain-text English prose
 - **AND** CI accepts the canonical plain-text notes while refusing a tracked document carrying the markup or links
 
+#### Scenario: Pull-request title is only a URL
+
+- **WHEN** a merged pull request title consists only of a URL or other content that sanitizes to nothing
+- **THEN** the Host renders its deterministic bare `- #<number>` inventory entry without a trailing placeholder
+- **AND** the Host and CI accept the canonical notes document
+
 #### Scenario: Canonical notes are accepted
 
 - **WHEN** the Host renders the planned evidence and English summary into the canonical notes document
@@ -226,7 +234,7 @@ Each automated release SHALL include tracked `docs/release-notes/v<V>.md` with a
 
 ### Requirement: Isolated release preparation
 
-Release preparation SHALL use the dedicated automation checkout and existing checkout lock for HEAD and index mutations. It SHALL start from the pinned remote head, require a clean checkout, preserve the owner's working copy, and defer builds that would interrupt an active review. Ownership SHALL be proven from the pinned head and selected version: version manifests and the lockfile by their exact version transforms, and release notes by exact Host-written content. A modified generated output without an independently proven expectation from the planned head SHALL be refused and preserved rather than restored or deleted. Failed cleanup SHALL restore only content confirmed as its own preparation in both the index and worktree and SHALL preserve detected foreign edits for reconciliation.
+Release preparation SHALL use the dedicated automation checkout and existing checkout lock for HEAD and index mutations. It SHALL start from the pinned remote head, require a clean checkout, preserve the owner's working copy, and defer builds that would interrupt an active review. It SHALL create the notes file exclusively, refuse an existing or altered notes file without overwriting it, and form the tree only from notes bytes matching the Host-canonical content. Approved vendored runtime dependency outputs SHALL be derived from the installed dependency composition and content, not a generic extension allowlist; unconfirmed dependency paths SHALL never enter owned content. Ownership SHALL be proven from the pinned head and selected version: version manifests and the lockfile by their exact version transforms, release notes by exact Host-written content, and vendored runtime dependency outputs by matching the installed dependency content. A modified generated output without an independently proven expectation from the planned head SHALL be refused and preserved rather than restored or deleted. Failed cleanup SHALL restore only content confirmed as its own preparation in both the index and worktree and SHALL preserve detected foreign edits for reconciliation.
 
 #### Scenario: The automation checkout is occupied
 
@@ -237,6 +245,29 @@ Release preparation SHALL use the dedicated automation checkout and existing che
 
 - **WHEN** preparing a release would rebuild code used by an active review
 - **THEN** preparation defers until the build can run safely
+
+#### Scenario: A foreign notes draft appears at the target path
+
+- **WHEN** a foreign draft appears at the release notes path after the clean preflight
+- **THEN** preparation refuses without overwriting or claiming that file
+- **AND** the foreign text is preserved
+
+#### Scenario: Notes bytes change during preparation
+
+- **WHEN** the notes content differs from the Host-canonical bytes when ownership is captured
+- **THEN** preparation aborts before tree formation
+- **AND** the altered file is not claimed as own and is preserved
+
+#### Scenario: A foreign dependency file appears under the vendored tree
+
+- **WHEN** an untracked file such as `packages/setup/node_modules/yaml/debug.js` appears that no installed dependency package provides
+- **THEN** preparation refuses the tree as unexpected
+- **AND** the foreign file is preserved and never recorded as owned
+
+#### Scenario: A generated dependency output matches its installed package
+
+- **WHEN** release preparation regenerates a vendored dependency file whose bytes match the installed dependency content
+- **THEN** the output is approved and confirmed as own
 
 #### Scenario: A foreign edit appears during preparation
 
