@@ -245,6 +245,19 @@ function ghStub(input: GhScenario) {
           ]),
         )
       }
+      if (args[0] === 'run' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            jobs: [
+              {
+                name: 'close-issues',
+                status: 'completed',
+                conclusion: input.runConclusion ?? 'success',
+              },
+            ],
+          }),
+        )
+      }
       if (args[0] === 'issue' && args[1] === 'view') {
         const number = Number(args[2])
         if (created?.issue === number) {
@@ -442,7 +455,14 @@ describe('isolated release pipeline end to end', () => {
     await updateReleaseState(fixture.automation, (current) =>
       current === undefined
         ? undefined
-        : { ...current, phase: 'ci_pending', escalation: undefined },
+        : {
+            ...current,
+            phase: 'ci_pending',
+            escalation: undefined,
+            workflowRun: undefined,
+            lastErrorStage: undefined,
+            lastError: undefined,
+          },
     )
     const partialGh = ghStub({ release: 'missing' })
     const partial = await statusRelease({
@@ -459,7 +479,14 @@ describe('isolated release pipeline end to end', () => {
     await updateReleaseState(fixture.automation, (current) =>
       current === undefined
         ? undefined
-        : { ...current, phase: 'ci_pending', escalation: undefined },
+        : {
+            ...current,
+            phase: 'ci_pending',
+            escalation: undefined,
+            workflowRun: undefined,
+            lastErrorStage: undefined,
+            lastError: undefined,
+          },
     )
     const openGh = ghStub({
       release: 'present',
