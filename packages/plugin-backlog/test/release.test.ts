@@ -1126,6 +1126,61 @@ describe('release window planning', () => {
     expect(plan.version).toBe('6.1.1')
   })
 
+  it('ignores a commented capability template when checking declared delta specs', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-docs',
+          proposal:
+            '# Proposal\n\n### New Capabilities\n\n<!--\n- `example`: new capability\n-->\n',
+          specs: {},
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision, plan.reason).toBe('planned')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.version).toBe('6.1.1')
+  })
+
+  it('ignores a capability heading inside an HTML comment when planning a patch release', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-docs',
+          proposal:
+            '# Proposal\n\n<!--\n### New Capabilities\n\n- `example`: new capability\n-->\n',
+          specs: {
+            'specs/example/spec.md': '## MODIFIED Requirements\n\n- requirement changed\n',
+          },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision, plan.reason).toBe('planned')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.bump).toBe('patch')
+    expect(plan.version).toBe('6.1.1')
+  })
+
   it('raises an explicit conventional feature to a minor release', async () => {
     const fixture = scenarioFixture({
       commits: [{ sha: DIRECT, subject: 'feat(release): prepare the notes automatically' }],
@@ -1329,6 +1384,25 @@ describe('release window planning', () => {
     expect(plan.blockers.join(' ')).toContain(DIRECT.slice(0, 12))
   })
 
+  it.each([
+    ['BREAKING: remove the old API', ''],
+    ['feat: add new API', 'BREAKING: remove the old API'],
+  ])('blocks a substantive breaking declaration in a commit: %s', async (subject, body) => {
+    const fixture = scenarioFixture({ commits: [{ sha: DIRECT, subject, body }] })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
+    expect(plan.blockers.join(' ')).toContain(DIRECT.slice(0, 12))
+  })
+
   it('blocks while a compatibility concern is unresolved', async () => {
     const fixture = scenarioFixture({ commits: DIRECT_COMMIT })
     const plan = await planReleaseWindow({
@@ -1390,6 +1464,47 @@ describe('release window planning', () => {
     expect(plan.decision).toBe('blocked')
     expect(plan.classification).toBe('breaking')
     expect(plan.reason).toContain('the plugin API change is undecided')
+  })
+
+  it.each([
+    [
+      'an archived proposal list item',
+      '# Proposal\n\n## What Changes\n\n- feat: extend CLI\n- Unresolved compatibility concern: old clients would fail\n',
+      { 'specs/core/spec.md': '## MODIFIED Requirements\n\n- requirement changed\n' },
+    ],
+    [
+      'an unmarked line in an archived delta spec',
+      '# Proposal\n\n## What Changes\n\n- feat: extend CLI\n',
+      {
+        'specs/core/spec.md':
+          '## MODIFIED Requirements\n\nUnresolved compatibility concern: old clients would fail\n',
+      },
+    ],
+  ])('blocks a compatibility concern recorded in %s', async (_label, proposal, specs) => {
+    const fixture = scenarioFixture({
+      commits: [{ sha: DIRECT, subject: 'feat: extend CLI' }],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-alpha',
+          proposal,
+          specs,
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
+    expect(plan.bump).toBeUndefined()
+    expect(plan.version).toBeUndefined()
+    expect(plan.reason).toContain('old clients would fail')
   })
 
   it('ignores an empty None capability template when classifying a maintenance window', async () => {
@@ -2103,6 +2218,9 @@ describe('release version classification', () => {
     expect(classifyChangeText('### New Capabilities\n\n<!-- - commented example -->\n')).toEqual({
       addsCapability: false,
     })
+    expect(classifyChangeText('<!--\n### New Capabilities\n\n- one\n-->\n')).toEqual({
+      addsCapability: false,
+    })
     expect(classifyChangeText('### Removed Capabilities\n\n<!-- none -->\n')).toEqual({
       addsCapability: false,
     })
@@ -2165,5 +2283,9 @@ describe('release version classification', () => {
       'breaking',
     )
     expect(declaredClassification('chore: bump', 'BREAKING-CHANGE: the flag name')).toBe('breaking')
+    expect(declaredClassification('BREAKING: remove the old API', '')).toBe('breaking')
+    expect(declaredClassification('feat: add new API', 'BREAKING: remove the old API')).toBe(
+      'breaking',
+    )
   })
 })
