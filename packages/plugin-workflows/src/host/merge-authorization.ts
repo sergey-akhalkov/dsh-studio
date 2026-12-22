@@ -36,7 +36,12 @@ import { pendingRollbackBlocks } from './publication-journal.js'
 import { concentratedClassSuffix, isTerminalReviewRecord } from './review.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import type { ReviewLiveEntry, ReviewSettledEntry } from './review-status.js'
-import { normalizeBlock, parseDelta, parseSpec } from './spec-conformance.js'
+import {
+  integrationConformanceRecordError,
+  normalizeBlock,
+  parseDelta,
+  parseSpec,
+} from './spec-conformance.js'
 
 /**
  * The durable merge state and the managed change-merge decision. The state is a
@@ -1228,6 +1233,8 @@ export async function verifyCleanIntegrationCoverage(input: {
   if (record.verdict !== 'PASS') {
     return { ok: false, detail: `the current integration verdict is ${String(record.verdict)}` }
   }
+  const conformance = await integrationConformanceRecordError({ workspace, change, record })
+  if (conformance !== undefined) return { ok: false, detail: conformance }
   const binding = integrationBindingError(record, workspace)
   if (binding !== undefined) return { ok: false, detail: binding }
   const reviewedHead =
