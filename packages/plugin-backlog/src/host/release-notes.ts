@@ -286,6 +286,12 @@ function oneLine(text: string): string {
     .replace(/\s+/gu, ' ')
     .trim()
     .slice(0, MAX_SUMMARY_LINE_LENGTH)
+    .trimEnd()
+}
+
+/** Inventory text is canonical only when oneLine leaves it unchanged. */
+function isCanonicalInventoryText(text: string): boolean {
+  return oneLine(text) === text
 }
 
 function changeLine(change: { readonly name: string; readonly directory: string }): string {
@@ -678,22 +684,19 @@ function isCanonicalComparisonLine(
 }
 
 function isCanonicalChangeLine(line: string): boolean {
-  if (/https?:\/\//iu.test(line) || /\]\(/u.test(line) || /[[\]|~\\]/u.test(line)) return false
-  return /^- `[^`]+` \(`[^`]+`\)$/u.test(line)
+  const match = /^- `([^`]+)` \(`([^`]+)`\)$/u.exec(line)
+  if (match === null) return false
+  return isCanonicalInventoryText(match[1] ?? '') && isCanonicalInventoryText(match[2] ?? '')
 }
 
 function isCanonicalPullRequestLine(line: string): boolean {
-  if (/https?:\/\//iu.test(line) || /\]\(/u.test(line)) return false
-  if (/[[\]`~\\|]/u.test(line)) return false
-  return /^- #\d+(?: \S.*)?$/u.test(line)
+  const match = /^- #\d+(?: (\S.*))?$/u.exec(line)
+  return match !== null && (match[1] === undefined || isCanonicalInventoryText(match[1]))
 }
 
 function isCanonicalDirectLine(line: string): boolean {
-  if (/https?:\/\//iu.test(line) || /\]\(/u.test(line)) return false
-  const match = /^- `([0-9a-f]{12})`(?: (\S.*))?$/u.exec(line)
-  if (match === null) return false
-  const subject = match[2] ?? ''
-  return !/[[\]`~\\|]/u.test(subject)
+  const match = /^- `[0-9a-f]{12}`(?: (\S.*))?$/u.exec(line)
+  return match !== null && (match[1] === undefined || isCanonicalInventoryText(match[1]))
 }
 
 function validateSectionBody(
