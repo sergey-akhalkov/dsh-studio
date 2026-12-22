@@ -191,7 +191,7 @@ function publishStub(): { readonly runner: CommandRunner; readonly pushes: () =>
     run(command, args): Promise<CommandResult> {
       if (command === 'gh') {
         if (args[0] === 'release' && args[1] === 'view') {
-          return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'not found' })
+          return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'release not found' })
         }
         return Promise.resolve({
           exitCode: 1,

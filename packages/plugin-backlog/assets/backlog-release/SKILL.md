@@ -67,8 +67,9 @@ notes file.
    failed gate creates no commit and leaves no prepared drift behind.
 6. **Publish.** Call `backlog_release(action: "publish", runId)` with the run id holding the lock. The
    Host rechecks the enabled flag, the prepared commit, its sole parent and tree, remote `main`,
-   the matching push repository, and the absent target tag and GitHub Release immediately before
-   pushing only that commit to `refs/heads/main` through
+   the matching push repository, and the confirmed absence of the target tag and GitHub Release
+   (including drafts); uncertain availability checks refuse without pushing. It pushes only that
+   commit to `refs/heads/main` through
    the GitHub App HTTPS push environment. It never pushes tags, never forces an update, and never
    uses owner credentials. When the job is disabled after preparation, publication is refused and
    the prepared commit is not pushed. After GitHub accepts the commit the checkout lock is released;

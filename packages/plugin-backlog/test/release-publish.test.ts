@@ -529,6 +529,116 @@ describe('guarded release publication', () => {
     }
   })
 
+  it('publishes when another version is released and the target Release is confirmed missing', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const { git, calls } = gitStub({ push: ok() })
+    const ghCalls: string[][] = []
+    const gh: CommandRunner = {
+      run(_command, args) {
+        ghCalls.push([...args])
+        if (args[0] === 'release' && args[1] === 'view') {
+          return Promise.resolve(
+            args[2] === 'v1.2.4'
+              ? failed('release not found')
+              : ok(JSON.stringify({ tagName: args[2], isDraft: false })),
+          )
+        }
+        return Promise.resolve(failed(`unexpected gh ${args.join(' ')}`))
+      },
+    }
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      gh,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending', commit: COMMIT })
+    expect(ghCalls).toEqual([['release', 'view', 'v1.2.4', '--json', 'tagName,url,isDraft']])
+    expect(pushCalls(calls)).toHaveLength(1)
+  })
+
+  it('blocks an existing draft of the target GitHub Release without pushing', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const { git, calls } = gitStub({ push: ok() })
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      gh: {
+        run: () =>
+          Promise.resolve(
+            ok(JSON.stringify({ tagName: 'v1.2.4', isDraft: true, url: 'https://example.test/r' })),
+          ),
+      },
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result).toMatchObject({ ok: false, phase: 'prepared' })
+    expect(result.reason).toContain('draft')
+    expect(pushCalls(calls)).toEqual([])
+    const state = await readReleaseState(root)
+    expect(state?.phase).toBe('prepared')
+    expect(state?.timestamps.pushedAt).toBeUndefined()
+  })
+
+  it('blocks uncertain, timed-out, ambiguous, and mismatched Release responses without pushing', async () => {
+    const cases: ReadonlyArray<{ readonly label: string; readonly response: CommandResult }> = [
+      {
+        label: 'repository access error',
+        response: failed('HTTP 404: Not Found (https://api.github.com/repos/owner/repo)'),
+      },
+      {
+        label: 'timeout',
+        response: { exitCode: 1, stdout: '', stderr: 'host not found', timedOut: true },
+      },
+      {
+        label: 'timeout with missing wording',
+        response: { exitCode: 1, stdout: '', stderr: 'release not found', timedOut: true },
+      },
+      { label: 'DNS error', response: failed('host not found') },
+      { label: 'ambiguous missing wording', response: failed('not found') },
+      { label: 'service unavailable', response: failed('HTTP 503 service unavailable') },
+      { label: 'unreadable success', response: ok('not json') },
+      {
+        label: 'different tag',
+        response: ok(
+          JSON.stringify({
+            tagName: 'v1.2.3',
+            isDraft: false,
+            url: 'https://example.test/r',
+          }),
+        ),
+      },
+    ]
+    for (const { label, response } of cases) {
+      const root = await tempRoot()
+      await preparedRoot(root)
+      const { git, calls } = gitStub({ push: ok() })
+      const result = await publishPreparedRelease({
+        root,
+        git,
+        gh: { run: () => Promise.resolve(response) },
+        token: 'app-token',
+        config: configAt(root, true),
+        runId: 'run-1',
+        now: NOW,
+      })
+      expect(result.ok, label).toBe(false)
+      expect(result.phase, label).toBe('prepared')
+      expect(pushCalls(calls), label).toEqual([])
+      const state = await readReleaseState(root)
+      expect(state?.phase, label).toBe('prepared')
+      expect(state?.timestamps.pushedAt, label).toBeUndefined()
+      expect(await readCheckoutLock(root), label).toBeUndefined()
+    }
+  })
+
   it('fetches remote ancestry before confirming a push to a descendant commit', async () => {
     const root = await tempRoot()
     await preparedRoot(root)

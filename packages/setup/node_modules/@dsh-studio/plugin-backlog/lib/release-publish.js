@@ -101,6 +101,13 @@ async function githubReleaseExists(input) {
         env: appTokenEnv(input.token),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
+    if (viewed.timedOut === true) {
+        return {
+            ok: false,
+            exists: false,
+            reason: `the GitHub Release ${tagName} lookup timed out`,
+        };
+    }
     if (viewed.exitCode === 0) {
         try {
             const parsed = JSON.parse(viewed.stdout);
@@ -109,7 +116,9 @@ async function githubReleaseExists(input) {
                 !Array.isArray(parsed) &&
                 parsed.tagName === tagName &&
                 typeof parsed.isDraft === 'boolean') {
-                return { ok: true, exists: parsed.isDraft !== true };
+                return parsed.isDraft
+                    ? { ok: true, exists: true, draft: true }
+                    : { ok: true, exists: true };
             }
         }
         catch {
@@ -121,7 +130,11 @@ async function githubReleaseExists(input) {
             reason: `the GitHub Release ${tagName} returned an unreadable response`,
         };
     }
-    if (/not found|no release|404/iu.test(`${viewed.stderr}\n${viewed.stdout}`)) {
+    const output = `${viewed.stderr}\n${viewed.stdout}`
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter((line) => line !== '');
+    if (viewed.exitCode === 1 && output.length === 1 && output[0] === 'release not found') {
         return { ok: true, exists: false };
     }
     return {
@@ -568,7 +581,7 @@ export async function publishPreparedRelease(input) {
                 pending: state.phase === 'push_pending',
                 phase: state.phase,
                 commit,
-                reason: `the GitHub Release v${version} already exists; reconcile it with status instead of publishing again`,
+                reason: `the GitHub Release v${version} already exists${release.draft === true ? ' as a draft' : ''}; reconcile it with status instead of publishing again`,
                 state,
             };
         }

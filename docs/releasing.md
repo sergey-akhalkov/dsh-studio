@@ -84,7 +84,9 @@ issue set, and no competing release pull request or unfinished release.
   commit and tree are bound in durable state.
 - **Publication and CI ownership.** `publish` reads the enabled flag on entry and again immediately
   before push, checks the prepared commit, sole parent, tree, remote `main` equal to `H`, the
-  matching push destination repository, and the absent target tag and GitHub Release, records
+  matching push destination repository, and the absent target tag and confirmed-absent target
+  GitHub Release (a failed, timed-out, ambiguous, or repository-access-error lookup, or an existing
+  draft, refuses publication without pushing or changing the recorded phase), records
   `push_pending` before the external action, and pushes only
   `C:refs/heads/main` over the GitHub App HTTPS URL with the installation token in the environment
   and `push.followTags=false`, with `--force-with-lease=refs/heads/main:<H>` so a different remote

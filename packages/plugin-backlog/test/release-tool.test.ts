@@ -174,7 +174,7 @@ function publishStub(): Stub {
   let remote = HEAD
   return new Stub((command, args) => {
     if (command === 'gh') {
-      if (args[0] === 'release' && args[1] === 'view') return failed('not found')
+      if (args[0] === 'release' && args[1] === 'view') return failed('release not found')
       return failed(`unexpected gh ${args.join(' ')}`)
     }
     if (command !== 'git') return failed(`unexpected ${command}`)
