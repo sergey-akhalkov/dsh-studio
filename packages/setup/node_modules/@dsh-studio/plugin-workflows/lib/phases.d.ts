@@ -14,8 +14,14 @@ export interface PhaseSpan {
 export declare const MAX_PHASE_SPANS = 32;
 /** Phase names the Workflows plugin journals and the surface documents. */
 export declare const PHASE_NAMES: readonly ["queue-wait", "history-seeding", "history-verification", "shared-wait", "shared-hold", "intent", "fingerprint", "recorder"];
+/**
+ * DSH-owned step boundaries the reader accepts from the compatible host's
+ * session journal. Their names are part of the shared timing vocabulary; a
+ * host that does not emit them simply leaves the phases unmeasured.
+ */
+export declare const DSH_PHASE_NAMES: readonly ["turn-start-to-first-step", "tool-permission", "tools-resolve", "prompt-assembly", "after-recorder", "request-to-first-chunk"];
 /** The plugin-owned phases shown even when an older step recorded none. */
-export declare const MANDATORY_PHASES: readonly ["queue-wait", "history-seeding", "history-verification", "shared-wait", "shared-hold", "intent", "fingerprint", "recorder", "listener:agent/pre-step:before", "listener:agent/pre-step:after"];
+export declare const MANDATORY_PHASES: readonly ["queue-wait", "history-seeding", "history-verification", "shared-wait", "shared-hold", "intent", "fingerprint", "recorder", "turn-start-to-first-step", "tool-permission", "tools-resolve", "prompt-assembly", "after-recorder", "request-to-first-chunk", "listener:agent/pre-step:workflows:before", "listener:agent/pre-step:workflows:after"];
 /** Whether a phase name is one this surface documents or a bounded listener pair. */
 export declare function isKnownPhase(phase: string): boolean;
 /**
@@ -24,9 +30,23 @@ export declare function isKnownPhase(phase: string): boolean;
  */
 export declare function sanitizePhaseSpans(input: unknown): PhaseSpan[];
 /** The phase a listener's own work before its delegation is recorded under. */
-export declare function listenerBeforePhase(event: string): string;
+export declare function listenerBeforePhase(event: string, listener: string): string;
 /** The phase a listener's own work after its delegation is recorded under. */
-export declare function listenerAfterPhase(event: string): string;
+export declare function listenerAfterPhase(event: string, listener: string): string;
+/** One measured step reconstructed from DSH-owned session marks. */
+export interface DshMeasuredStep {
+    readonly turn: number;
+    readonly step: number;
+    readonly at: number;
+    readonly phases: readonly PhaseSpan[];
+}
+/**
+ * Pair DSH-owned session marks by execution id inside one turn and step. Start
+ * and end marks from separate events or already-paired span records are both
+ * accepted; stray fields, unknown phases, and unmatched ends are dropped at
+ * this read boundary. A start without its own end stays an unfinished span.
+ */
+export declare function measureDshPhases(input: unknown): DshMeasuredStep[];
 /**
  * The mutable pairs of one step. A trace is started by the step's own listener
  * and closed by the flush that journals it; work recorded after the flush is

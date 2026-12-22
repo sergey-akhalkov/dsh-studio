@@ -5,7 +5,7 @@ import { MAX_REVIEW_RECORD_BYTES } from './evidence.js';
 import { scopeExecutionProjectionToSession, unavailableExecutionProjection, } from './execution/projection.js';
 import { isInside } from './fs-change.js';
 import { parseMutationReceipt } from './mutation-status.js';
-import { sanitizePhaseSpans } from './phases.js';
+import { measureDshPhases, sanitizePhaseSpans, } from './phases.js';
 import { sessionRuns } from './projection.js';
 import { redactPayload, redactValue } from './redact.js';
 import { sanitizeReviewTextForWorkspace, validReviewIdentity, } from './review-status.js';
@@ -65,15 +65,25 @@ function parsePaging(url) {
     return { cursor, limit: Math.min(limit, MAX_LIMIT) };
 }
 /**
- * The newest measured steps of one session. The journal is the only source, so
- * the read starts no work and creates no second timing log; a record without
- * pairs is a legacy or interrupted sample the surface renders as unmeasured.
+ * The newest measured steps of one session, merged from the Workflows journal
+ * and the compatible DSH host's session marks. Both sources are read-only; a
+ * step present in both keeps the pairs of each and a missing mark stays
+ * unmeasured instead of inventing a duration.
  */
 async function measuredSteps(services, workspace, session) {
     // One pass over the session's existing journal: the route never re-reads the
     // whole file per page and never writes a timing record of its own.
     const page = await services.journal.read(workspace, session, 0, Number.MAX_SAFE_INTEGER);
     const steps = [];
+    let dshSteps = [];
+    if (services.readDshSessionEvents !== undefined) {
+        try {
+            dshSteps = measureDshPhases(await services.readDshSessionEvents(session));
+        }
+        catch {
+            dshSteps = [];
+        }
+    }
     const measured = new Set();
     let order = 0;
     for (const record of page.records) {
@@ -135,7 +145,45 @@ async function measuredSteps(services, workspace, session) {
         seen.add(key);
         return true;
     });
-    return deduped
+    const merged = [...deduped];
+    const byStep = new Map();
+    for (const entry of merged) {
+        if (entry.turn !== undefined && entry.step !== undefined) {
+            byStep.set(`${String(entry.turn)}:${String(entry.step)}`, entry);
+        }
+    }
+    for (const dshStep of dshSteps) {
+        const key = `${String(dshStep.turn)}:${String(dshStep.step)}`;
+        const existing = byStep.get(key);
+        if (existing === undefined) {
+            order += 1;
+            const added = {
+                turn: dshStep.turn,
+                step: dshStep.step,
+                at: dshStep.at,
+                interrupted: false,
+                legacy: dshStep.phases.length === 0,
+                phases: sanitizePhaseSpans(dshStep.phases),
+                order,
+            };
+            merged.push(added);
+            byStep.set(key, added);
+            continue;
+        }
+        const phases = sanitizePhaseSpans([...existing.phases, ...dshStep.phases]);
+        const updated = {
+            ...existing,
+            at: Math.max(existing.at, dshStep.at),
+            phases,
+            legacy: phases.length === 0,
+        };
+        const index = merged.indexOf(existing);
+        if (index !== -1)
+            merged[index] = updated;
+        byStep.set(key, updated);
+    }
+    return merged
+        .sort((left, right) => right.at - left.at || right.order - left.order)
         .slice(0, MAX_PHASE_STEPS)
         .map(({ order: _order, placeholder: _placeholder, ...entry }) => entry);
 }

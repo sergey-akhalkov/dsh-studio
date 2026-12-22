@@ -35,6 +35,41 @@ Group measurements by session, turn, step, and operation. Use paired marks on th
 
 A nested interval can explain part of its parent. Do not add a whole listener duration to the durations of its downstream listeners. Reproduce a long queue with a deliberately held predecessor to check attribution, then use an unforced slow run to select the optimization.
 
+### Record each boundary in its owner's journal
+
+The Workflows journal owns the plugin phases. Workflows records its own pre-step listener pair under a
+distinct identity, `listener:agent/pre-step:workflows:before` and `listener:agent/pre-step:workflows:after`,
+and measures its background intent handling on the originating step's trace. Starting the intent task
+never waits in `agent/pre-step`; if the step closes first, the still-running intent phase remains an
+unfinished start and renders as "Not measured" rather than delaying the step.
+
+The DSH session journal owns the DSH phases and every other listener's chain. A compatible host records
+DSH boundaries as session events whose event time is the mark time: `step/phase` (or
+`agent/step-phase`) with `turn`, `step`, `phase`, `executionId`, and `boundary` (`start` or `end`), or an
+already-paired `step/phases` (`agent/step-phases`) record carrying bounded `{phase, start, end?}` spans.
+The accepted DSH phase names are `turn-start-to-first-step`, `tool-permission`, `tools-resolve`,
+`prompt-assembly`, `after-recorder`, and `request-to-first-chunk`; listener phases use
+`listener:<event>:<listenerId>:before|after`. DSH pairs start and end marks by `executionId` inside the
+same turn, step, and phase. A start without its own end, an end without its start, and a mark from
+another step never form a duration. The Workflows reader merges both journals read-only, keeps only the
+allow-listed timing fields, drops stray fields, unknown phases, and prompt text, and leaves an older
+host without DSH marks readable with the plugin phases it does have. `dsh-agent-loop` owns emitting the
+DSH marks and wrapping every registered `agent/pre-step` listener with its own identity; Workflows can
+observe only its own listener until DSH emits the other pairs.
+
+### Validate latency targets per history size on the controlled bench
+
+The bench harness keeps each history size as its own measurement group. A compatible DSH build supplies
+client/server samples through `--dsh-measurements` for `open-click-to-frame`, `stop-click-to-frame`,
+`open-to-ready`, `turn-start-to-first-step`, and `request-to-first-chunk` at both `small` and `large`
+fixtures. Old or incompatible builds leave those intervals explicitly `unavailable`, never measured from
+proxy timings. Acceptance checks p95 independently for both groups against 100 ms for each button, 1 s
+for empty-chat readiness, and 5 s for the first step; any exceeding interval in either group makes
+acceptance `failed` and excludes successful acceptance, while missing intervals make it `incomplete`.
+`request-to-first-chunk` is reported separately as external model latency and is not mixed into local
+preparation thresholds. The harness self-check exercises passing, exceeding, and incomplete synthetic
+groups even when no compatible DSH build is installed.
+
 ### Let the client acknowledge intent and the host establish completion
 
 `dsh-client-ui-workspace` currently awaits `connectBlank()` before `replaceMain()`. Display the local composer on Open and bind that same draft to the session when connection succeeds. “Ready” means the chat can send. On failure, keep the draft editable and offer retry. A late connection result must still match the active opening before it can bind the editor.
@@ -55,7 +90,11 @@ Prepare candidates outside shared access. Inside, recheck freshness, cancellatio
 
 ### Deliver each change through its owner
 
-This repository ships Workflows queue, history, admission, and phase presentation changes. `packages/plugin-observability` can derive DSH-side boundaries from session events it already reads. The existing Workflows surface owns the workflow phase breakdown. Missing evidence on an older host remains readable as “Not measured”.
+This repository ships Workflows queue, history, admission, and phase presentation changes. The existing
+Workflows surface owns the workflow phase breakdown and reads both the Workflows journal and compatible
+DSH session marks. `dsh-agent-loop` owns emitting the DSH step and per-listener boundaries, and
+`dsh-client-ui-workspace`/`dsh-client-ui-chat` own the client interaction marks. Missing evidence on an
+older host remains readable as “Not measured”.
 
 The workspace editor, chat status, agent-loop phase boundaries, and session-controller cancellation contract belong to DSH. Deliver their changes in a compatible DSH release and verify that version with the setup. A plugin-only change cannot paint a workspace editor before the client creates it.
 

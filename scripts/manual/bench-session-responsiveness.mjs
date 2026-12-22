@@ -9,12 +9,13 @@
  * reported as unavailable until a compatible DSH build supplies their marks.
  *
  * Run: node scripts/manual/bench-session-responsiveness.mjs [--out report.json]
- * Options: --self-check, --samples N, --small N, --large N
+ * Options: --self-check, --samples N, --small N, --large N,
+ *          --dsh-measurements compatible-samples.json
  */
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -31,6 +32,15 @@ const samples = Number(option('--samples', '15'))
 const smallCount = Number(option('--small', '12'))
 const largeCount = Number(option('--large', '1553'))
 const outPath = option('--out', undefined)
+const measurementsPath = option('--dsh-measurements', undefined)
+
+const DSH_INTERVALS = [
+  { key: 'open-click-to-frame', thresholdMs: 100 },
+  { key: 'stop-click-to-frame', thresholdMs: 100 },
+  { key: 'open-to-ready', thresholdMs: 1000 },
+  { key: 'turn-start-to-first-step', thresholdMs: 5000 },
+  { key: 'request-to-first-chunk', thresholdMs: null },
+]
 
 const libUrl = (relative) =>
   pathToFileURL(join(repository, 'packages/plugin-workflows/lib', relative)).href
@@ -90,6 +100,91 @@ function percentiles(values) {
     p90: rounded(at(0.9) ?? 0),
     p95: rounded(at(0.95) ?? 0),
     max: rounded(sorted.at(-1) ?? 0),
+  }
+}
+
+function isRecord(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+const unavailable = (reason) => ({ status: 'unavailable', reason })
+
+function dshIntervalEntries(size, measurements, build, reasonFor) {
+  const entries = {}
+  for (const spec of DSH_INTERVALS) {
+    const samples =
+      measurements !== undefined && build.compatible === true && isRecord(measurements[size])
+        ? measurements[size][spec.key]
+        : undefined
+    if (samples === undefined) {
+      entries[spec.key] = unavailable(reasonFor(spec.key))
+      continue
+    }
+    if (
+      !Array.isArray(samples) ||
+      samples.length === 0 ||
+      samples.some((value) => typeof value !== 'number' || !Number.isFinite(value) || value < 0)
+    ) {
+      throw new Error(`${size}/${spec.key} measurements must be a non-empty array of finite ms`)
+    }
+    entries[spec.key] = { unit: 'ms', ...percentiles(samples) }
+  }
+  return entries
+}
+
+function acceptanceFor(groups) {
+  const checked = []
+  const violations = []
+  const unavailableIntervals = []
+  const externalModelLatency = {}
+  for (const size of ['small', 'large']) {
+    for (const spec of DSH_INTERVALS) {
+      const entry = groups[size]?.[spec.key]
+      if (entry === undefined || entry.status === 'unavailable' || typeof entry.p95 !== 'number') {
+        const reason = entry?.reason ?? 'the interval was not measured'
+        unavailableIntervals.push({ size, interval: spec.key, reason })
+        if (spec.thresholdMs === null) {
+          externalModelLatency[size] = { status: 'unavailable', reason }
+        }
+        continue
+      }
+      const measured = {
+        status: 'measured',
+        unit: 'ms',
+        count: entry.count,
+        median: entry.median,
+        p90: entry.p90,
+        p95: entry.p95,
+        max: entry.max,
+      }
+      if (spec.thresholdMs === null) {
+        externalModelLatency[size] = measured
+        continue
+      }
+      const row = {
+        size,
+        interval: spec.key,
+        p95: entry.p95,
+        thresholdMs: spec.thresholdMs,
+        pass: entry.p95 <= spec.thresholdMs,
+      }
+      checked.push(row)
+      if (!row.pass) violations.push(row)
+    }
+  }
+  return {
+    status:
+      violations.length > 0 ? 'failed' : unavailableIntervals.length > 0 ? 'incomplete' : 'passed',
+    thresholdsMs: Object.fromEntries(
+      DSH_INTERVALS.filter((spec) => spec.thresholdMs !== null).map((spec) => [
+        spec.key,
+        spec.thresholdMs,
+      ]),
+    ),
+    checked,
+    violations,
+    unavailable: unavailableIntervals,
+    externalModelLatency,
   }
 }
 
@@ -183,20 +278,64 @@ try {
       'store-revision-proof': { unit: 'ms', ...percentiles(proofs) },
     }
   }
-  const unavailable = (reason) => ({ status: 'unavailable', reason })
-  const interactionReason =
-    dsh.compatible && dsh.source === 'cli'
-      ? 'the compatible DSH build does not yet expose click-to-frame or model-request marks to this harness'
-      : `no compatible DSH 0.2.x CLI/host is available (installed: ${dsh.version}); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0`
+  let suppliedMeasurements
+  let suppliedDsh
+  if (measurementsPath !== undefined) {
+    const parsed = JSON.parse(await readFile(resolve(process.cwd(), measurementsPath), 'utf8'))
+    if (!isRecord(parsed)) throw new Error('the DSH measurements fixture must be a JSON object')
+    if (parsed.dsh !== undefined) {
+      if (
+        !isRecord(parsed.dsh) ||
+        typeof parsed.dsh.version !== 'string' ||
+        typeof parsed.dsh.compatible !== 'boolean'
+      ) {
+        throw new Error('the DSH measurements fixture needs dsh.version and dsh.compatible')
+      }
+      suppliedDsh = {
+        version: parsed.dsh.version,
+        compatible: parsed.dsh.compatible,
+        source: typeof parsed.dsh.source === 'string' ? parsed.dsh.source : 'measurements-fixture',
+      }
+    } else {
+      suppliedDsh = {
+        version: dsh.version,
+        compatible: dsh.compatible,
+        source: 'measurements-fixture',
+      }
+    }
+    suppliedMeasurements = parsed
+  }
+  const reportedDsh = suppliedDsh ?? dsh
+  const dshReason = (key) => {
+    if (suppliedMeasurements !== undefined && suppliedDsh?.compatible !== true) {
+      return `the supplied measurements are from an incompatible DSH build (${suppliedDsh?.version ?? 'unknown'}); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0`
+    }
+    if (suppliedMeasurements !== undefined) {
+      return `the compatible DSH build did not supply ${key} samples to the bench`
+    }
+    if (dsh.compatible && dsh.source === 'cli') {
+      return `the compatible DSH build did not supply ${key} samples to the bench; capture them and pass --dsh-measurements`
+    }
+    return `no compatible DSH 0.2.x CLI/host supplied measurements (installed: ${dsh.version}); DSH 0.3.0 is outside the supported range >=0.2.2-rc.2 <0.3.0`
+  }
+  const dshEntries = {
+    small: dshIntervalEntries('small', suppliedMeasurements, reportedDsh, dshReason),
+    large: dshIntervalEntries('large', suppliedMeasurements, reportedDsh, dshReason),
+  }
+  const intervals = {
+    small: { ...measured.small, ...dshEntries.small },
+    large: { ...measured.large, ...dshEntries.large },
+  }
+  const acceptance = acceptanceFor(intervals)
   const report = {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
     repositoryRevision: gitRevision,
     packageVersion: packageJson.version,
     workflowsBundle: bundleIdentity,
-    dsh,
+    dsh: reportedDsh,
     procedure:
-      'pnpm build && node scripts/manual/bench-session-responsiveness.mjs --out docs/bench-session-responsiveness.json; each sample deletes the signed snapshot, times cold verification, then times a warm reuse and metadata revision proof in throwaway temp workspaces only',
+      'pnpm build && node scripts/manual/bench-session-responsiveness.mjs --out docs/bench-session-responsiveness.json; each sample deletes the signed snapshot, times cold verification, then times a warm reuse and metadata revision proof in throwaway temp workspaces only. On a compatible DSH build, capture Open/Stop click-to-frame, Open-to-ready, turn/start-to-first-step/request-to-first-chunk samples separately at each history size and pass them with --dsh-measurements; p95 thresholds are checked independently per history size and any exceeding group fails acceptance.',
     workflowsExecutionSlo: {
       gate: 'pnpm exec vitest run packages/plugin-workflows/test/runtime/performance.test.ts packages/plugin-workflows/test/runtime/run-acceleration.test.ts packages/plugin-workflows/test/runtime/snapshot-performance.test.ts',
       metricsSource: 'packages/plugin-workflows/src/host/runtime/execution-metrics.ts',
@@ -210,17 +349,8 @@ try {
       small: { runs: fixtures.small.runs },
       large: { runs: fixtures.large.runs },
     },
-    intervals: {
-      small: measured.small,
-      large: measured.large,
-      'open-click-to-frame': unavailable(interactionReason),
-      'stop-click-to-frame': unavailable(interactionReason),
-      'open-to-ready': unavailable(interactionReason),
-      'turn-start-to-first-step': unavailable(interactionReason),
-      'request-to-first-chunk': unavailable(
-        'external model latency has no provider probe in this repository; measured separately by the compatible DSH host',
-      ),
-    },
+    intervals,
+    acceptance,
   }
   if (selfCheck) {
     if (report.fixtures.large.runs !== largeCount || measured.large.runs !== largeCount) {
@@ -243,16 +373,83 @@ try {
         throw new Error('warm verification unexpectedly verified the full history')
       }
     }
-    for (const key of [
-      'open-click-to-frame',
-      'stop-click-to-frame',
-      'open-to-ready',
-      'turn-start-to-first-step',
-      'request-to-first-chunk',
-    ]) {
-      if (report.intervals[key].status !== 'unavailable') {
-        throw new Error(`DSH interval ${key} must be explicitly unavailable`)
+    for (const label of ['small', 'large']) {
+      for (const spec of DSH_INTERVALS) {
+        const entry = report.intervals[label][spec.key]
+        if (entry.status === 'unavailable') {
+          if (typeof entry.reason !== 'string' || entry.reason === '') {
+            throw new Error(`${label}/${spec.key} lacks an unavailable reason`)
+          }
+          continue
+        }
+        for (const field of ['count', 'median', 'p90', 'p95', 'max']) {
+          if (typeof entry[field] !== 'number' || !Number.isFinite(entry[field])) {
+            throw new Error(`${label}/${spec.key}/${field} is not a finite number`)
+          }
+        }
       }
+    }
+    if (report.acceptance.status === 'failed' && report.acceptance.violations.length === 0) {
+      throw new Error('a failed acceptance must name its threshold violation')
+    }
+    if (report.acceptance.status === 'passed') {
+      if (report.acceptance.violations.length > 0 || report.acceptance.unavailable.length > 0) {
+        throw new Error('a passed acceptance cannot carry violations or missing measurements')
+      }
+      for (const row of report.acceptance.checked) {
+        if (row.p95 > row.thresholdMs) throw new Error('a passed acceptance exceeds a threshold')
+      }
+    }
+    if (report.acceptance.status === 'incomplete' && report.acceptance.unavailable.length === 0) {
+      throw new Error('an incomplete acceptance must name its missing measurements')
+    }
+    const measuredAt = (value) => ({
+      unit: 'ms',
+      count: 1,
+      median: value,
+      p90: value,
+      p95: value,
+      max: value,
+    })
+    const syntheticGroup = (clickFrame) => ({
+      'open-click-to-frame': measuredAt(clickFrame),
+      'stop-click-to-frame': measuredAt(50),
+      'open-to-ready': measuredAt(500),
+      'turn-start-to-first-step': measuredAt(1_000),
+      'request-to-first-chunk': measuredAt(20_000),
+    })
+    const passing = acceptanceFor({
+      small: syntheticGroup(40),
+      large: syntheticGroup(80),
+    })
+    if (
+      passing.status !== 'passed' ||
+      passing.violations.length !== 0 ||
+      passing.checked.length !== 8
+    ) {
+      throw new Error('synthetic passing groups were not accepted')
+    }
+    const failing = acceptanceFor({
+      small: syntheticGroup(40),
+      large: syntheticGroup(101),
+    })
+    if (
+      failing.status !== 'failed' ||
+      !failing.violations.some(
+        (row) => row.size === 'large' && row.interval === 'open-click-to-frame',
+      )
+    ) {
+      throw new Error('a group exceeding a p95 threshold was not rejected')
+    }
+    const incomplete = acceptanceFor({
+      small: syntheticGroup(40),
+      large: {
+        ...syntheticGroup(80),
+        'turn-start-to-first-step': unavailable('compatible host did not record it'),
+      },
+    })
+    if (incomplete.status !== 'incomplete' || incomplete.unavailable.length === 0) {
+      throw new Error('an unmeasured target interval was treated as accepted')
     }
   }
   const text = `${JSON.stringify(report, null, 2)}\n`

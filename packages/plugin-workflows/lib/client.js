@@ -11562,6 +11562,12 @@ window.__ModuleLoader__.load({
       "phases.boundary.intent": "classifying the step\u2019s intent and preparing its runs",
       "phases.boundary.recorder": "work inside the recorder, from its entry to its return",
       "phases.boundary.fingerprint": "the implementation fingerprint taken before the recorder, from entry to return",
+      "phases.boundary.turn-start-to-first-step": "from turn/start until the turn\u2019s first step/start, showing overall local preparation",
+      "phases.boundary.tool-permission": "DSH resolving tool permissions for the step",
+      "phases.boundary.tools-resolve": "DSH resolving the step\u2019s tools with tools.resolve()",
+      "phases.boundary.prompt-assembly": "DSH assembling the step\u2019s system prompt with systemPrompt.assemble()",
+      "phases.boundary.after-recorder": "from the Workflows recorder returning until DSH starts the step (step/start)",
+      "phases.boundary.request-to-first-chunk": "from the model request until the first response chunk arrives; external model and transport time stays separate from local preparation",
       "phases.boundary.before": "the listener\u2019s own work before it delegates with next()",
       "phases.boundary.after": "the listener\u2019s own work after next() returned, until it exits",
       "phases.boundary.unknown": "no documented boundary for this phase name",
@@ -17293,9 +17299,10 @@ window.__ModuleLoader__.load({
     function phaseBoundary(phase, t) {
       const known = t(`phases.boundary.${phase}`);
       if (known !== `phases.boundary.${phase}`) return known;
-      const listener = /^listener:(.+):(before|after)$/u.exec(phase);
+      const listener = /^listener:([^:]+)(?::([^:]+))?:(before|after)$/u.exec(phase);
       if (listener === null) return t("phases.boundary.unknown");
-      return `${t(`phases.boundary.${listener[2]}`)} (${listener[1]})`;
+      const listenerId = listener[2];
+      return `${t(`phases.boundary.${listener[3]}`)} (${listener[1]}${listenerId === void 0 ? "" : ` \xB7 ${listenerId}`})`;
     }
     function phaseDuration(span) {
       return span.end === void 0 ? void 0 : Math.max(0, span.end - span.start);
@@ -17312,8 +17319,14 @@ window.__ModuleLoader__.load({
       "intent",
       "fingerprint",
       "recorder",
-      "listener:agent/pre-step:before",
-      "listener:agent/pre-step:after"
+      "listener:agent/pre-step:workflows:before",
+      "listener:agent/pre-step:workflows:after",
+      "turn-start-to-first-step",
+      "tool-permission",
+      "tools-resolve",
+      "prompt-assembly",
+      "after-recorder",
+      "request-to-first-chunk"
     ];
     function StepPreparation(props) {
       const { steps, t } = props;

@@ -27,19 +27,40 @@ export const PHASE_NAMES = [
   'recorder',
 ] as const
 
+/**
+ * DSH-owned step boundaries the reader accepts from the compatible host's
+ * session journal. Their names are part of the shared timing vocabulary; a
+ * host that does not emit them simply leaves the phases unmeasured.
+ */
+export const DSH_PHASE_NAMES = [
+  'turn-start-to-first-step',
+  'tool-permission',
+  'tools-resolve',
+  'prompt-assembly',
+  'after-recorder',
+  'request-to-first-chunk',
+] as const
+
 /** The plugin-owned phases shown even when an older step recorded none. */
 export const MANDATORY_PHASES = [
   ...PHASE_NAMES,
-  'listener:agent/pre-step:before',
-  'listener:agent/pre-step:after',
+  ...DSH_PHASE_NAMES,
+  'listener:agent/pre-step:workflows:before',
+  'listener:agent/pre-step:workflows:after',
 ] as const
 
-const LISTENER_PHASE = /^listener:[a-z0-9][a-z0-9./-]{0,79}:(?:before|after)$/u
+const LISTENER_PHASE =
+  /^listener:[a-z0-9][a-z0-9./-]{0,79}(?::[a-z0-9][a-z0-9._/-]{0,63})?:(?:before|after)$/u
 const PHASE_NAME = /^[a-z0-9][a-z0-9./:_-]{0,79}$/u
+const EXECUTION_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/u
 
 /** Whether a phase name is one this surface documents or a bounded listener pair. */
 export function isKnownPhase(phase: string): boolean {
-  return (PHASE_NAMES as readonly string[]).includes(phase) || LISTENER_PHASE.test(phase)
+  return (
+    (PHASE_NAMES as readonly string[]).includes(phase) ||
+    (DSH_PHASE_NAMES as readonly string[]).includes(phase) ||
+    LISTENER_PHASE.test(phase)
+  )
 }
 
 /**
@@ -71,13 +92,131 @@ export function sanitizePhaseSpans(input: unknown): PhaseSpan[] {
 }
 
 /** The phase a listener's own work before its delegation is recorded under. */
-export function listenerBeforePhase(event: string): string {
-  return `listener:${event}:before`
+export function listenerBeforePhase(event: string, listener: string): string {
+  return `listener:${event}:${listener}:before`
 }
 
 /** The phase a listener's own work after its delegation is recorded under. */
-export function listenerAfterPhase(event: string): string {
-  return `listener:${event}:after`
+export function listenerAfterPhase(event: string, listener: string): string {
+  return `listener:${event}:${listener}:after`
+}
+
+/** One measured step reconstructed from DSH-owned session marks. */
+export interface DshMeasuredStep {
+  readonly turn: number
+  readonly step: number
+  readonly at: number
+  readonly phases: readonly PhaseSpan[]
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function nonNegativeInteger(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+function timestamp(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+/**
+ * Pair DSH-owned session marks by execution id inside one turn and step. Start
+ * and end marks from separate events or already-paired span records are both
+ * accepted; stray fields, unknown phases, and unmatched ends are dropped at
+ * this read boundary. A start without its own end stays an unfinished span.
+ */
+export function measureDshPhases(input: unknown): DshMeasuredStep[] {
+  if (!Array.isArray(input)) return []
+  interface Bucket {
+    readonly turn: number
+    readonly step: number
+    at: number
+    readonly phases: PhaseSpan[]
+    readonly open: Map<string, number>
+    readonly order: number
+  }
+  const buckets = new Map<string, Bucket>()
+  let order = 0
+  let currentTurn: number | undefined
+  let currentStep: number | undefined
+  const bucketFor = (turn: number, step: number, at: number): Bucket => {
+    const key = `${String(turn)}:${String(step)}`
+    const existing = buckets.get(key)
+    if (existing !== undefined) {
+      existing.at = Math.max(existing.at, at)
+      return existing
+    }
+    order += 1
+    const created: Bucket = { turn, step, at, phases: [], open: new Map(), order }
+    buckets.set(key, created)
+    return created
+  }
+  for (const raw of input) {
+    if (!isObject(raw)) continue
+    const data = isObject(raw.data) ? raw.data : undefined
+    const type = raw.type
+    if (data !== undefined && type === 'turn/start') {
+      const turn = nonNegativeInteger(data.turn)
+      if (turn !== undefined) {
+        currentTurn = turn
+        currentStep = undefined
+      }
+      continue
+    }
+    if (data !== undefined && type === 'step/start') {
+      const turn = nonNegativeInteger(data.turn)
+      const step = nonNegativeInteger(data.step)
+      if (turn !== undefined) currentTurn = turn
+      if (step !== undefined) currentStep = step
+      continue
+    }
+    const time = timestamp(raw.time)
+    if (time === undefined || data === undefined) continue
+    if (type === 'step/phase' || type === 'agent/step-phase') {
+      const phase = data.phase
+      if (typeof phase !== 'string' || !isKnownPhase(phase)) continue
+      const executionId = data.executionId
+      if (typeof executionId !== 'string' || !EXECUTION_ID.test(executionId)) continue
+      const boundary = data.boundary
+      if (boundary !== 'start' && boundary !== 'end') continue
+      const turn = nonNegativeInteger(data.turn) ?? currentTurn
+      const step = nonNegativeInteger(data.step) ?? currentStep
+      if (turn === undefined || step === undefined) continue
+      const key = `${phase}\u0000${executionId}`
+      if (boundary === 'start') {
+        const target = bucketFor(turn, step, time)
+        if (target.open.has(key) || target.phases.length >= MAX_PHASE_SPANS) continue
+        target.open.set(key, target.phases.length)
+        target.phases.push({ phase, start: time })
+      } else {
+        const target = buckets.get(`${String(turn)}:${String(step)}`)
+        if (target === undefined) continue
+        const index = target.open.get(key)
+        if (index === undefined) continue
+        target.at = Math.max(target.at, time)
+        target.open.delete(key)
+        const span = target.phases[index]
+        if (span === undefined || time < span.start) continue
+        target.phases[index] = { phase, start: span.start, end: time }
+      }
+      continue
+    }
+    if (type === 'step/phases' || type === 'agent/step-phases') {
+      const turn = nonNegativeInteger(data.turn) ?? currentTurn
+      const step = nonNegativeInteger(data.step) ?? currentStep
+      if (turn === undefined || step === undefined) continue
+      const target = bucketFor(turn, step, time)
+      for (const span of sanitizePhaseSpans(data.phases)) {
+        if (target.phases.length >= MAX_PHASE_SPANS) break
+        target.phases.push(span)
+      }
+    }
+  }
+  return [...buckets.values()]
+    .sort((left, right) => left.order - right.order)
+    .map(({ turn, step, at, phases }) => ({ turn, step, at, phases }))
 }
 
 /**
