@@ -471,12 +471,15 @@ coordinates them and drafts the English summary. The Host owns every decision an
   closeout is incomplete, status records `closing_issues` and only the idempotent `close-issues`
   stage resumes, without another bump, release publication, or duplicate comment; publishing an
   interrupted marked comment then closing the issue completes without a second comment, and closed,
-  `wontfix`, and `invalid` issues stay excluded. A later successful `workflow_dispatch` recovery
-  confirmed by its run title for the original release SHA and stage supersedes the original failed
-  run and reconciles issue completion; an unconfirmed failure still escalates immediately. A
-  completed release remains completed when a released issue is reopened later, leaving the reopened
-  issue to ordinary quiet-window accounting. Disabling the job does not discard state or closeout
-  progress.
+  `wontfix`, and `invalid` issues stay excluded. Status distinguishes the original `push` run from
+  recovery runs by event, SHA, run title/stage, and order: only a later successful
+  `workflow_dispatch` titled `release recovery <sha> <stage>` for the original release SHA and
+  verified stage supersedes the original failed push run and reconciles issue completion. An ordinary
+  validation-only `workflow_dispatch` without `resume_sha`, an earlier recovery run, or any
+  unconfirmed failure does not clear the failure and still escalates immediately; a later failed
+  original push run never rolls back an already completed release. A completed release remains
+  completed when a released issue is reopened later, leaving the reopened issue to ordinary
+  quiet-window accounting. Disabling the job does not discard state or closeout progress.
 - **Monitoring and the two-hour threshold.** The existing monitor's `scan` includes read-only
   reconciliation of persisted or missing release state and never builds, pushes, merges, or
   initiates a release. The monitor calls `backlog_release status` to persist the reconciled phase

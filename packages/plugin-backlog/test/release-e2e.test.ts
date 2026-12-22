@@ -211,6 +211,8 @@ function ghStub(input: GhScenario) {
               url: 'https://github.com/owner/repo/actions/runs/1',
               name: 'release',
               headSha: args[args.indexOf('--commit') + 1] ?? '',
+              event: 'push',
+              displayTitle: 'release',
             },
           ]),
         )

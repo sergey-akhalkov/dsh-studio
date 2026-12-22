@@ -56,6 +56,29 @@ function workflowRunFrom(value) {
         ...(conclusion === undefined ? {} : { conclusion }),
     };
 }
+function runNumericId(entry) {
+    const id = entry.databaseId;
+    const value = typeof id === 'number' ? id : typeof id === 'string' && /^\d+$/u.test(id) ? Number(id) : NaN;
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+function runCreatedAt(entry) {
+    if (typeof entry.createdAt !== 'string')
+        return undefined;
+    const at = Date.parse(entry.createdAt);
+    return Number.isNaN(at) ? undefined : at;
+}
+/** Whether one workflow run is ordered after another; unreadable order never confirms a recovery. */
+function runLaterThan(candidate, original) {
+    const candidateId = runNumericId(candidate);
+    const originalId = runNumericId(original);
+    if (candidateId !== undefined && originalId !== undefined)
+        return candidateId > originalId;
+    const candidateAt = runCreatedAt(candidate);
+    const originalAt = runCreatedAt(original);
+    if (candidateAt !== undefined && originalAt !== undefined)
+        return candidateAt > originalAt;
+    return false;
+}
 /** Parse the trailers of one release commit message; all three must be present. */
 function releaseTrailers(body) {
     const field = (name) => {
@@ -360,16 +383,21 @@ export async function observeRelease(input) {
         uncertain.push('release');
     }
     let workflowRun;
+    let originalPushRun;
     if (commit !== undefined) {
         const runs = await input.gh.run('gh', [
             'run',
             'list',
+            '--workflow',
+            'release.yml',
+            '--event',
+            'push',
             '--commit',
             commit,
             '--limit',
             '10',
             '--json',
-            'databaseId,status,conclusion,url,name,headSha',
+            'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt',
         ], ghOptions);
         if (runs.exitCode !== 0) {
             uncertain.push('workflow');
@@ -378,10 +406,17 @@ export async function observeRelease(input) {
             try {
                 const parsed = JSON.parse(runs.stdout);
                 if (Array.isArray(parsed)) {
-                    const entries = parsed.filter(isRecord);
-                    const matching = entries.find((entry) => entry.headSha === commit) ?? entries[0];
-                    if (matching !== undefined)
-                        workflowRun = workflowRunFrom(matching);
+                    for (const entry of parsed.filter(isRecord)) {
+                        if (entry.event !== 'push' || entry.headSha !== commit)
+                            continue;
+                        const candidate = workflowRunFrom(entry);
+                        if (candidate === undefined)
+                            continue;
+                        if (originalPushRun === undefined || runLaterThan(entry, originalPushRun)) {
+                            originalPushRun = entry;
+                            workflowRun = candidate;
+                        }
+                    }
                 }
                 else {
                     uncertain.push('workflow');
@@ -393,6 +428,7 @@ export async function observeRelease(input) {
         }
     }
     if (commit !== undefined &&
+        originalPushRun !== undefined &&
         workflowRun?.conclusion !== undefined &&
         workflowRun.conclusion !== null &&
         FAILED_CONCLUSIONS.has(workflowRun.conclusion)) {
@@ -406,7 +442,7 @@ export async function observeRelease(input) {
             '--limit',
             '50',
             '--json',
-            'databaseId,status,conclusion,url,name,headSha,displayTitle,event',
+            'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt',
         ], ghOptions);
         if (recovery.exitCode === 0) {
             try {
@@ -423,7 +459,7 @@ export async function observeRelease(input) {
                         if (match === null || match[1] !== commit)
                             continue;
                         const recovered = workflowRunFrom(entry);
-                        if (recovered !== undefined) {
+                        if (recovered !== undefined && runLaterThan(entry, originalPushRun)) {
                             workflowRun = recovered;
                             break;
                         }

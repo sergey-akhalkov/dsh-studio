@@ -383,10 +383,17 @@ The automation SHALL persist recoverable release state under `.dsh/backlog/relea
 
 #### Scenario: A confirmed recovery dispatch supersedes an original failed run
 
-- **WHEN** the original release workflow run failed
+- **WHEN** the original release workflow push run failed
 - **AND** a later successful `workflow_dispatch` is confirmed by its run name for the original release SHA and a verified stage
 - **THEN** status reconciles issue completion instead of keeping the failure
-- **AND** an unconfirmed failure still escalates immediately
+- **AND** an ordinary validation-only dispatch, an earlier recovery run, or any unconfirmed failure still escalates immediately
+
+#### Scenario: An ordinary validation-only dispatch does not clear an original failure
+
+- **WHEN** the original release workflow push run failed
+- **AND** a later successful manual `workflow_dispatch` validates the same SHA without `resume_sha` or a recovery run name
+- **THEN** status keeps the failed phase and escalates
+- **AND** it does not reconcile or complete the release as if recovery succeeded
 
 #### Scenario: A tag exists without its release
 

@@ -68,6 +68,7 @@ interface Scenario {
   readonly release?: { readonly url?: string; readonly draft?: boolean } | undefined
   readonly releaseError?: string
   readonly run?: Readonly<Record<string, unknown>> | null | undefined
+  readonly runs?: readonly Readonly<Record<string, unknown>>[]
   readonly recoveryRuns?: readonly Readonly<Record<string, unknown>>[]
   readonly issues?: Readonly<Record<number, unknown>>
   readonly log?: string
@@ -130,9 +131,23 @@ function fixture(input: Scenario = {}) {
       )
     }
     if (args[0] === 'run' && args[1] === 'list') {
-      if (!args.includes('--commit')) return ok(JSON.stringify(input.recoveryRuns ?? []))
+      const event = args.includes('--event') ? args[args.indexOf('--event') + 1] : undefined
+      const commit = args.includes('--commit') ? args[args.indexOf('--commit') + 1] : undefined
+      if (input.runs !== undefined) {
+        return ok(
+          JSON.stringify(
+            input.runs.filter(
+              (entry) =>
+                (commit === undefined || entry.headSha === commit) &&
+                (event === undefined || entry.event === event),
+            ),
+          ),
+        )
+      }
+      if (commit === undefined) return ok(JSON.stringify(input.recoveryRuns ?? []))
       if (input.run === undefined) return ok('[]')
       if (input.run === null) return failed('api outage')
+      if (event !== undefined && input.run.event !== event) return ok('[]')
       return ok(JSON.stringify([input.run]))
     }
     if (args[0] === 'issue' && args[1] === 'view') {
@@ -391,6 +406,8 @@ describe('release reconciliation', () => {
         url: 'https://github.com/owner/repo/actions/runs/5',
         name: 'release',
         headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
       },
     })
     const observation = await observeRelease({
@@ -422,6 +439,8 @@ describe('release reconciliation', () => {
         url: 'https://github.com/owner/repo/actions/runs/5',
         name: 'release',
         headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
       },
     })
     const first = await statusRelease({
@@ -614,6 +633,8 @@ describe('release reconciliation', () => {
         url: 'https://github.com/owner/repo/actions/runs/1',
         name: 'release',
         headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
       },
       issues: { 7: { number: 7, state: 'CLOSED', labels: [] } },
     })
@@ -857,6 +878,8 @@ describe('release reconciliation', () => {
         url: 'https://github.com/owner/repo/actions/runs/5',
         name: 'release',
         headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
       },
       recoveryRuns: [
         {
@@ -911,6 +934,8 @@ describe('release reconciliation', () => {
         url: 'https://github.com/owner/repo/actions/runs/5',
         name: 'release',
         headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
       },
       recoveryRuns: [
         {
@@ -938,6 +963,180 @@ describe('release reconciliation', () => {
     expect(result.decision?.decision).toBe('escalate')
     expect(result.incident?.status).toBe('created')
     expect(await readReleaseState(root)).toMatchObject({ phase: 'failed', lastErrorStage: 'ci' })
+  })
+
+  it('keeps an original failed push run when a newer same-SHA validation-only dispatch succeeds', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))
+    const runs: Array<Record<string, unknown>> = [
+      {
+        databaseId: 10,
+        status: 'completed',
+        conclusion: 'failure',
+        url: 'https://github.com/owner/repo/actions/runs/10',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+    ]
+    const validationOnlySuccess = {
+      databaseId: 11,
+      status: 'completed',
+      conclusion: 'success',
+      url: 'https://github.com/owner/repo/actions/runs/11',
+      name: 'release',
+      headSha: COMMIT,
+      event: 'workflow_dispatch',
+      displayTitle: 'release',
+    }
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      release: {},
+      runs,
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const first = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(first.phase).toBe('failed')
+    expect(first.decision?.decision).toBe('escalate')
+    expect(first.incident?.status).toBe('created')
+    expect(stub.counts().createCalls).toBe(1)
+    runs.unshift(validationOnlySuccess)
+    const second = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW + 60 * 60 * 1000,
+    })
+    expect(second.phase).toBe('failed')
+    expect(second.decision?.decision).toBe('escalate')
+    expect(second.incident?.status).toBe('unchanged')
+    expect(second.observation.workflowRun).toMatchObject({ id: 10, conclusion: 'failure' })
+    expect(second.observation.recoveryStage).toBe('close-issues')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      workflowRun: { id: 10, conclusion: 'failure' },
+      lastErrorStage: 'ci',
+    })
+    expect(stub.counts().createCalls).toBe(1)
+    expect(
+      stub.gh.calls.some(
+        (call) => call.args[0] === 'issue' && call.args[1] === 'view' && call.args[2] === '7',
+      ),
+    ).toBe(false)
+    const originalQuery = stub.gh.calls.find(
+      (call) => call.args[0] === 'run' && call.args.includes('--commit'),
+    )
+    expect(originalQuery?.args).toEqual(
+      expect.arrayContaining(['--workflow', 'release.yml', '--event', 'push']),
+    )
+  })
+
+  it('ignores a confirmed recovery run ordered before the original failure', async () => {
+    const root = await tempRoot()
+    const advanced = 'f6'.repeat(20)
+    await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))
+    const stub = fixture({
+      remoteMain: advanced,
+      tag: COMMIT,
+      release: {},
+      run: {
+        databaseId: 10,
+        status: 'completed',
+        conclusion: 'failure',
+        url: 'https://github.com/owner/repo/actions/runs/10',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+      recoveryRuns: [
+        {
+          databaseId: 8,
+          status: 'completed',
+          conclusion: 'success',
+          url: 'https://github.com/owner/repo/actions/runs/8',
+          name: 'release',
+          headSha: advanced,
+          displayTitle: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+        },
+      ],
+      issues: { 7: { number: 7, state: 'CLOSED', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.phase).toBe('failed')
+    expect(result.decision?.decision).toBe('escalate')
+    expect(result.incident?.status).toBe('created')
+    expect(result.observation.workflowRun).toMatchObject({ id: 10, conclusion: 'failure' })
+  })
+
+  it('keeps an already completed release completed when a later original push run failed', async () => {
+    const root = await tempRoot()
+    const completedAt = NOW - 60 * 60 * 1000
+    await updateReleaseState(root, () =>
+      stateFixture({
+        phase: 'completed',
+        workflowRun: {
+          id: 8,
+          status: 'completed',
+          conclusion: 'success',
+          url: 'https://github.com/owner/repo/actions/runs/8',
+        },
+        timestamps: {
+          createdAt: new Date(completedAt).toISOString(),
+          updatedAt: new Date(completedAt).toISOString(),
+          phaseChangedAt: new Date(completedAt).toISOString(),
+          pushedAt: new Date(completedAt).toISOString(),
+        },
+      }),
+    )
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      release: {},
+      run: {
+        databaseId: 10,
+        status: 'completed',
+        conclusion: 'failure',
+        url: 'https://github.com/owner/repo/actions/runs/10',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+      issues: { 7: { number: 7, state: 'CLOSED', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.phase).toBe('completed')
+    expect(result.decision?.decision).toBe('none')
+    expect(result.incident).toBeUndefined()
+    expect(stub.counts().createCalls).toBe(0)
+    expect(await readReleaseState(root)).toMatchObject({ phase: 'completed' })
   })
 
   it('keeps a completed release completed when a released issue is reopened later', async () => {
