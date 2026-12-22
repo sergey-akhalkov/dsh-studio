@@ -221,7 +221,7 @@ function planStub(extra?: {
   })
 }
 
-function publishStub(): Stub {
+function publishStub(push?: CommandResult): Stub {
   let remote = HEAD
   return new Stub((command, args) => {
     if (command === 'gh') {
@@ -256,6 +256,7 @@ function publishStub(): Stub {
       return ok('')
     }
     if (args[0] === '-c' && args[2] === 'push') {
+      if (push !== undefined) return push
       remote = COMMIT
       return ok()
     }
@@ -995,5 +996,54 @@ describe('backlog_release Host tool', () => {
     expect(published).toMatchObject({ ok: true, phase: 'ci_pending' })
     expect(await readReleaseState(root)).toMatchObject({ phase: 'ci_pending' })
     expect(existsSync(releaseReportFile(root, `${max}-publish`))).toBe(true)
+  })
+
+  it('redacts authorization values from publish diagnostics in the tool result and rendered output', async () => {
+    const secret = 'synthetic-basic-secret'
+    const structured = JSON.stringify({
+      error: 'push refused',
+      headers: { Authorization: ` Basic ${secret}` },
+    })
+    for (const stderr of [structured, JSON.stringify({ stderr: structured })]) {
+      const root = await tempRoot()
+      await updateReleaseState(root, () => ({
+        ...initialReleaseState({
+          repository: 'owner/repo',
+          occurrence: '2026-12-14',
+          runId: 'run-1',
+          baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+          head: HEAD,
+          version: '1.2.4',
+          expectedIssues: [7],
+          phase: 'prepared',
+          now: NOW,
+        }),
+        preparedCommit: COMMIT,
+        preparedTree: TREE,
+      }))
+      const config = parseBacklogConfig(
+        JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+        root,
+      )
+      const tool = toolFor(root, publishStub(failed(stderr)), config)
+      const result = (await tool.execute({ action: 'publish', runId: 'run-1' }, EXEC)) as {
+        ok: boolean
+        phase?: string
+        reason?: string
+      }
+      expect(result).toMatchObject({ ok: false, phase: 'failed' })
+      expect(result.reason).not.toContain(secret)
+      expect(result.reason).toContain('push refused')
+      expect(result.reason).toContain('[REDACTED]')
+      expect(JSON.stringify(result)).not.toContain(secret)
+      const rendered = tool.output.render({ action: 'publish' }, result)
+      const block = rendered[0]
+      expect(block?.type).toBe('text')
+      const renderedText = block?.type === 'text' ? block.text : ''
+      expect(renderedText).not.toContain(secret)
+      expect(renderedText).toContain('push refused')
+      expect(renderedText).toContain('[REDACTED]')
+      expect(JSON.parse(renderedText)).toMatchObject({ ok: false, phase: 'failed' })
+    }
   })
 })

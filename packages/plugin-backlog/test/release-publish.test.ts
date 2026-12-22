@@ -983,49 +983,108 @@ describe('guarded release publication', () => {
     })
   })
 
-  it('redacts authorization values from structured push stderr in state and report', async () => {
-    const root = await tempRoot()
-    await preparedRoot(root)
+  it('redacts authorization values from push failures in state, report, and returned reason', async () => {
     const secret = 'synthetic-basic-secret'
     const structured = JSON.stringify({
       error: 'push refused',
+      headers: { Authorization: ` Basic ${secret}` },
+    })
+    const arrayStructured = JSON.stringify({
+      error: 'push refused',
       headers: { Authorization: [`Basic ${secret}`] },
     })
-    const stderr = JSON.stringify({ stderr: structured })
-    const { git } = gitStub({ push: failed(structured) })
+    for (const stderr of [
+      structured,
+      JSON.stringify({ stderr: structured }),
+      arrayStructured,
+      JSON.stringify({ stderr: arrayStructured }),
+    ]) {
+      const root = await tempRoot()
+      await preparedRoot(root)
+      const { git } = gitStub({ push: failed(stderr) })
+      const result = await publishPreparedRelease({
+        root,
+        git,
+        token: 'app-token',
+        config: configAt(root, true),
+        runId: 'run-1',
+        now: NOW,
+      })
+      expect(result).toMatchObject({ ok: false, phase: 'failed' })
+      expect(result.reason).not.toContain(secret)
+      expect(result.reason).toContain('push refused')
+      expect(result.reason).toContain('[REDACTED]')
+      const state = await readFile(releaseStateFile(root), 'utf8')
+      const report = await readFile(releaseReportFile(root, 'run-1-publish'), 'utf8')
+      expect(state).not.toContain(secret)
+      expect(report).not.toContain(secret)
+      expect(state).toContain('push refused')
+      expect(report).toContain('push refused')
+      expect(state).toContain('[REDACTED]')
+      expect(report).toContain('[REDACTED]')
+    }
+  })
+
+  it('redacts authorization values from remote check errors returned to the publisher', async () => {
+    const secret = 'synthetic-basic-secret'
+    const structured = JSON.stringify({
+      error: 'remote unreachable',
+      headers: { Authorization: ` Basic ${secret}` },
+    })
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const base = gitStub()
+    const remoteFails: CommandRunner = {
+      async run(command, args, options) {
+        if (args[0] === 'ls-remote') return failed(structured)
+        return base.git.run(command, args, options)
+      },
+    }
     const result = await publishPreparedRelease({
       root,
-      git,
+      git: remoteFails,
       token: 'app-token',
       config: configAt(root, true),
       runId: 'run-1',
       now: NOW,
     })
-    expect(result).toMatchObject({ ok: false, phase: 'failed' })
-    const state = await readFile(releaseStateFile(root), 'utf8')
-    const report = await readFile(releaseReportFile(root, 'run-1-publish'), 'utf8')
-    expect(state).not.toContain(secret)
-    expect(report).not.toContain(secret)
-    expect(state).toContain('[REDACTED]')
-    expect(report).toContain('[REDACTED]')
-    const secondRoot = await tempRoot()
-    await preparedRoot(secondRoot)
-    const escapedGit = gitStub({ push: failed(stderr) })
-    const escapedResult = await publishPreparedRelease({
-      root: secondRoot,
-      git: escapedGit.git,
-      token: 'app-token',
-      config: configAt(secondRoot, true),
-      runId: 'run-1',
-      now: NOW,
-    })
-    expect(escapedResult).toMatchObject({ ok: false, phase: 'failed' })
-    const escapedState = await readFile(releaseStateFile(secondRoot), 'utf8')
-    const escapedReport = await readFile(releaseReportFile(secondRoot, 'run-1-publish'), 'utf8')
-    expect(escapedState).not.toContain(secret)
-    expect(escapedReport).not.toContain(secret)
-    expect(escapedState).toContain('[REDACTED]')
-    expect(escapedReport).toContain('[REDACTED]')
+    expect(result).toMatchObject({ ok: false, phase: 'prepared' })
+    expect(result.reason).not.toContain(secret)
+    expect(result.reason).toContain('remote main could not be read')
+    expect(result.reason).toContain('remote unreachable')
+    expect(result.reason).toContain('[REDACTED]')
+
+    for (const mode of ['fetch', 'ancestor'] as const) {
+      const reconcileRoot = await tempRoot()
+      await preparedRoot(reconcileRoot)
+      const descendant = 'f9'.repeat(20)
+      const stub = gitStub({
+        push: ok(),
+        remoteAfterPush: descendant,
+        ...(mode === 'fetch'
+          ? {}
+          : { ancestorResult: { exitCode: 128, stdout: '', stderr: structured } }),
+      })
+      const git: CommandRunner = {
+        async run(command, args, options) {
+          if (mode === 'fetch' && args[0] === 'fetch') return failed(structured)
+          return stub.git.run(command, args, options)
+        },
+      }
+      const unresolved = await publishPreparedRelease({
+        root: reconcileRoot,
+        git,
+        token: 'app-token',
+        config: configAt(reconcileRoot, true),
+        runId: 'run-1',
+        now: NOW,
+      })
+      expect(unresolved).toMatchObject({ ok: false, pending: true, phase: 'push_pending' })
+      expect(unresolved.reason).not.toContain(secret)
+      expect(unresolved.reason).toContain('could not be confirmed')
+      expect(unresolved.reason).toContain('remote unreachable')
+      expect(unresolved.reason).toContain('[REDACTED]')
+    }
   })
 
   it('does not carry a cancelled pre-push timestamp into the next CI observation', async () => {

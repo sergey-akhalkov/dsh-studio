@@ -10,6 +10,7 @@ import {
   type ReleaseState,
   type ReleaseWorkflowRun,
   readReleaseState,
+  redactReleaseSecrets,
   releaseRunIdProblem,
   updateReleaseState,
   writeReleaseReport,
@@ -58,7 +59,7 @@ export async function remoteRef(input: {
   if (listed.exitCode !== 0) {
     return {
       ok: false,
-      reason: `the remote ref ${input.ref} could not be read: ${firstLine(listed.stderr)}`,
+      reason: `the remote ref ${input.ref} could not be read: ${firstLine(redactReleaseSecrets(listed.stderr))}`,
     }
   }
   const line = listed.stdout
@@ -184,7 +185,7 @@ async function githubReleaseExists(input: {
     return {
       ok: false,
       exists: false,
-      reason: error instanceof Error ? error.message : String(error),
+      reason: redactReleaseSecrets(error instanceof Error ? error.message : String(error)),
     }
   }
   let exists = false
@@ -246,7 +247,7 @@ export async function reconcilePushOutcome(input: {
   if (fetched.exitCode !== 0) {
     return {
       outcome: 'unresolved',
-      reason: `the remote history at ${head.sha.slice(0, 12)} could not be fetched: ${firstLine(fetched.stderr)}`,
+      reason: `the remote history at ${head.sha.slice(0, 12)} could not be fetched: ${firstLine(redactReleaseSecrets(fetched.stderr))}`,
     }
   }
   const ancestor = await input.git.run(
@@ -261,7 +262,7 @@ export async function reconcilePushOutcome(input: {
   if (ancestor.exitCode === 1) return { outcome: 'advanced', head: head.sha }
   return {
     outcome: 'unresolved',
-    reason: `the ancestry of ${input.commit.slice(0, 12)} in remote main could not be checked: ${firstLine(ancestor.stderr)}`,
+    reason: `the ancestry of ${input.commit.slice(0, 12)} in remote main could not be checked: ${firstLine(redactReleaseSecrets(ancestor.stderr))}`,
   }
 }
 
@@ -298,7 +299,7 @@ function pushFailureReason(result: {
 }): string {
   if (result.timedOut === true)
     return 'the push timed out before its remote outcome could be confirmed'
-  return `the release commit could not be pushed: ${firstLine(result.stderr) || `exit ${String(result.exitCode)}`}`
+  return `the release commit could not be pushed: ${firstLine(redactReleaseSecrets(result.stderr)) || `exit ${String(result.exitCode)}`}`
 }
 
 function withPhase(
@@ -599,7 +600,7 @@ export async function publishPreparedRelease(
     } catch (error) {
       return {
         ok: false,
-        reason: error instanceof Error ? error.message : String(error),
+        reason: redactReleaseSecrets(error instanceof Error ? error.message : String(error)),
       }
     }
     const remote = { root: input.root, git: input.git, url, token: input.token }
@@ -995,7 +996,7 @@ export async function publishPreparedRelease(
     })
     return { ok: false, phase: 'failed', commit, reason, state: saved }
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error)
+    const reason = redactReleaseSecrets(error instanceof Error ? error.message : String(error))
     await writeReleaseReport(input.root, `${runId}-publish`, {
       action: 'publish',
       phase: 'failed',

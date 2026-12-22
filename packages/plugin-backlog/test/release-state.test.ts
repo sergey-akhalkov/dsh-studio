@@ -166,6 +166,16 @@ describe('durable release state', () => {
     const escaped = JSON.stringify({ stderr })
     expect(redactReleaseSecrets(stderr)).not.toContain(secret)
     expect(redactReleaseSecrets(escaped)).not.toContain(secret)
+    const spaced = JSON.stringify({
+      message: 'push refused',
+      headers: { Authorization: ` Basic ${secret}` },
+    })
+    const spacedEscaped = JSON.stringify({ stderr: spaced })
+    expect(redactReleaseSecrets(spaced)).not.toContain(secret)
+    expect(redactReleaseSecrets(spacedEscaped)).not.toContain(secret)
+    expect(redactReleaseSecrets(`{headers:{Authorization:' Basic ${secret}'}}`)).not.toContain(
+      secret,
+    )
     const arrayStderr = JSON.stringify({
       message: 'push refused',
       headers: { Authorization: [`Basic ${secret}`] },
