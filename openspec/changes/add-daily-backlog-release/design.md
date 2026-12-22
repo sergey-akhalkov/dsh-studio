@@ -205,7 +205,7 @@ Release-Head: <H>
 
 Bind successful validation to the exact prepared tree and commit.
 
-Immediately before publication, verify the job remains enabled, the prepared commit has the expected parent and tree, the remote branch still points to `H`, and the target release has not already been created.
+Immediately before publication, verify the job remains enabled, the prepared commit has the expected parent and tree, the remote branch still points to `H`, and the target GitHub Release is confirmed absent for the exact target tag. A failed, timed-out, or ambiguous availability lookup, a repository access error, or an existing published Release or draft of the target version blocks publication without pushing and preserves the release phase.
 
 Push through the existing GitHub App installation-token mechanism using HTTPS and a temporary authentication header. Permit only a fast-forward update of `refs/heads/main` to `C`. Reject a remote old object ID different from `H` during the push negotiation.
 

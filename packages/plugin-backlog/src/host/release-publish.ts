@@ -150,7 +150,12 @@ async function githubReleaseExists(input: {
   readonly token: string
   readonly version: string
   readonly signal?: AbortSignal
-}): Promise<{ readonly ok: boolean; readonly exists: boolean; readonly reason?: string }> {
+}): Promise<{
+  readonly ok: boolean
+  readonly exists: boolean
+  readonly draft?: boolean
+  readonly reason?: string
+}> {
   if (input.gh === undefined) {
     return {
       ok: false,
@@ -168,6 +173,13 @@ async function githubReleaseExists(input: {
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     },
   )
+  if (viewed.timedOut === true) {
+    return {
+      ok: false,
+      exists: false,
+      reason: `the GitHub Release ${tagName} lookup timed out`,
+    }
+  }
   if (viewed.exitCode === 0) {
     try {
       const parsed: unknown = JSON.parse(viewed.stdout)
@@ -178,7 +190,9 @@ async function githubReleaseExists(input: {
         (parsed as { tagName?: unknown }).tagName === tagName &&
         typeof (parsed as { isDraft?: unknown }).isDraft === 'boolean'
       ) {
-        return { ok: true, exists: (parsed as { isDraft: boolean }).isDraft !== true }
+        return (parsed as { isDraft: boolean }).isDraft
+          ? { ok: true, exists: true, draft: true }
+          : { ok: true, exists: true }
       }
     } catch {
       // An unreadable response is uncertain and blocks publication below.
@@ -189,7 +203,11 @@ async function githubReleaseExists(input: {
       reason: `the GitHub Release ${tagName} returned an unreadable response`,
     }
   }
-  if (/not found|no release|404/iu.test(`${viewed.stderr}\n${viewed.stdout}`)) {
+  const output = `${viewed.stderr}\n${viewed.stdout}`
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+  if (viewed.exitCode === 1 && output.length === 1 && output[0] === 'release not found') {
     return { ok: true, exists: false }
   }
   return {
@@ -735,7 +753,7 @@ export async function publishPreparedRelease(
         pending: state.phase === 'push_pending',
         phase: state.phase,
         commit,
-        reason: `the GitHub Release v${version} already exists; reconcile it with status instead of publishing again`,
+        reason: `the GitHub Release v${version} already exists${release.draft === true ? ' as a draft' : ''}; reconcile it with status instead of publishing again`,
         state,
       }
     }

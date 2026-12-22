@@ -213,7 +213,7 @@ The Host SHALL prepare one version across all packages using the repository rele
 
 ### Requirement: Guarded GitHub App publication
 
-The Host SHALL publish only the validated release commit through an authenticated GitHub App fast-forward push to `refs/heads/main`. It SHALL verify the enabled state, expected remote parent, prepared tree, and target release availability immediately before publication. Owner credentials and forced updates SHALL be prohibited.
+The Host SHALL publish only the validated release commit through an authenticated GitHub App fast-forward push to `refs/heads/main`. It SHALL verify the enabled state, expected remote parent, prepared tree, and confirmed absence of the target GitHub Release (including drafts) immediately before publication. Uncertain availability checks SHALL block publication without pushing and preserve state. Owner credentials and forced updates SHALL be prohibited.
 
 #### Scenario: Publishing a validated release
 
@@ -231,6 +231,12 @@ The Host SHALL publish only the validated release commit through an authenticate
 
 - **WHEN** the proposed publication commit differs from the validated commit or tree
 - **THEN** publication is rejected
+
+#### Scenario: Target GitHub Release availability is uncertain or already drafted
+
+- **WHEN** the lookup of the target GitHub Release fails (including repository access errors), times out, returns an ambiguous or mismatched response, or finds an existing published Release or draft for the target version
+- **THEN** publication is rejected without pushing
+- **AND** the recorded release phase and state remain unchanged
 
 ### Requirement: Release kill switch
 

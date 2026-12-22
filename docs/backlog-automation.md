@@ -421,7 +421,9 @@ coordinates them and drafts the English summary. The Host owns every decision an
 - **Direct App push authority.** `publish` re-reads the enabled flag on entry and immediately before
   push, revalidates the prepared commit, sole parent, tree, and remote `main` equal to the planned
   parent, verifies the push destination matches the prepared repository, refuses when the target
-  tag or GitHub Release already exists, records `push_pending` before the external
+  tag exists or the target GitHub Release is not confirmed absent (including an existing published
+  Release or draft, or a failed, timed-out, ambiguous, or repository-access-error lookup) without
+  pushing or changing the recorded phase, records `push_pending` before the external
   action, and pushes only `C:refs/heads/main` through the GitHub App HTTPS URL with the temporary
   installation-token header in the environment (never in argv), `push.followTags=false`, and
   `--force-with-lease=refs/heads/main:<H>` so a remote old object ID other than the planned parent is
