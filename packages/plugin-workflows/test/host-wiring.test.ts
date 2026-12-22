@@ -1507,8 +1507,6 @@ function fakeHost(
       // test asks for the decision; wait for preparation and ask again, dropping
       // only the synthetic pending steer from this probe.
       let outcome: unknown
-      let sawPending = false
-      let quietAfterPending = 0
       for (let attempt = 0; attempt < 6000; attempt += 1) {
         const steerStart = steers.length
         outcome = await dispatch()
@@ -1527,19 +1525,7 @@ function fakeHost(
             steers.splice(index, 1)
           }
         }
-        if (addedPendingSteer) {
-          sawPending = true
-          quietAfterPending = 0
-        } else if (transient) {
-          quietAfterPending = 0
-        } else if (!sawPending) {
-          return outcome
-        } else if (steers.length > steerStart) {
-          return outcome
-        } else {
-          quietAfterPending += 1
-          if (quietAfterPending > 300) return outcome
-        }
+        if (!addedPendingSteer && !transient) return outcome
         await new Promise((resolve) => setTimeout(resolve, addedPendingSteer ? 500 : 10))
       }
       return outcome
