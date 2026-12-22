@@ -15,6 +15,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { confirmedCloseoutCompletion } from './lib/release-closeout.ts'
+import { inspectBaselineTag, parseReleaseCommitMessage } from './lib/release-commit.ts'
 import {
   archivedChanges,
   decisionLabel,
@@ -80,6 +81,110 @@ function detailOf(result: CommandResult): string {
   return detail === ''
     ? `exit ${result.status ?? 'none'}`
     : detail.replace(/\s+/gu, ' ').slice(0, 300)
+}
+
+function gitAt(root: string, args: readonly string[]): CommandResult {
+  const result = spawnSync('git', [...args], { cwd: root, encoding: 'utf8' })
+  return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
+}
+
+function resolveCommit(root: string, revision: string): string | undefined {
+  const result = gitAt(root, ['rev-parse', '--verify', '--quiet', `${revision}^{commit}`])
+  const sha = result.stdout.trim()
+  return result.status === 0 && /^[0-9a-f]{40}$/u.test(sha) ? sha : undefined
+}
+
+function isAncestor(root: string, ancestor: string, descendant: string): boolean {
+  return gitAt(root, ['merge-base', '--is-ancestor', ancestor, descendant]).status === 0
+}
+
+/**
+ * Return the closeout window for an apply run after confirming it stays inside the release:
+ * manual releases are bounded by their tag, automated releases by their verified trailers.
+ */
+function applyWindow(
+  root: string,
+  options: Options,
+): { readonly revision: string; readonly from: string | undefined } {
+  const tag = options.version
+  if (tag === undefined) throw new Error('--apply needs --version <tag>')
+  const tagCommit = resolveCommit(root, `refs/tags/${tag}`)
+  if (tagCommit === undefined) {
+    throw new Error(`the release tag ${tag} does not resolve to a commit; no issue was changed`)
+  }
+  const message = gitAt(root, ['show', '-s', '--format=%B', tagCommit])
+  if (message.status !== 0) {
+    throw new Error(`the release commit for ${tag} could not be read; no issue was changed`)
+  }
+  const release = parseReleaseCommitMessage(message.stdout)
+  if (release.kind === 'malformed') {
+    throw new Error(
+      `the release commit for ${tag} is malformed: ${release.reason}; no issue was changed`,
+    )
+  }
+  if (release.kind === 'manual') {
+    if (options.to === undefined) return { revision: tag, from: options.from }
+    const toCommit = resolveCommit(root, options.to)
+    if (toCommit === undefined || !isAncestor(root, toCommit, tagCommit)) {
+      throw new Error(
+        `--to ${options.to} is outside or after the release tag ${tag}; no issue was changed`,
+      )
+    }
+    return { revision: options.to, from: options.from }
+  }
+  const { trailers } = release
+  if (tag !== `v${trailers.version}`) {
+    throw new Error(
+      `the release tag ${tag} conflicts with the automated release version ${trailers.version}; no issue was changed`,
+    )
+  }
+  const headCommit = resolveCommit(root, trailers.head)
+  if (headCommit === undefined || headCommit !== trailers.head) {
+    throw new Error(
+      `the Release-Head ${trailers.head} for ${tag} does not resolve to a commit; no issue was changed`,
+    )
+  }
+  const parents = gitAt(root, ['rev-list', '--parents', '-n', '1', tagCommit])
+  const ids = parents.status === 0 ? parents.stdout.trim().split(/\s+/u).filter(Boolean) : []
+  if (ids.length !== 2 || ids[0] !== tagCommit || ids[1] !== headCommit) {
+    throw new Error(
+      `the release commit for ${tag} does not have Release-Head ${trailers.head} as its sole parent; no issue was changed`,
+    )
+  }
+  const baseline = inspectBaselineTag({
+    command: (command, args) =>
+      command === 'git' ? gitAt(root, args) : { status: 1, stdout: '', stderr: '' },
+    baselineTag: trailers.baselineTag,
+    descendant: headCommit,
+  })
+  if (!baseline.exists) {
+    throw new Error(
+      `the Release-Base ${trailers.baselineTag} for ${tag} does not exist; no issue was changed`,
+    )
+  }
+  if (baseline.ancestor !== true) {
+    throw new Error(
+      `the Release-Base ${trailers.baselineTag} for ${tag} is not in the history of Release-Head ${trailers.head}; no issue was changed`,
+    )
+  }
+  if (options.from !== undefined) {
+    const fromCommit = resolveCommit(root, options.from)
+    const baselineCommit = resolveCommit(root, `refs/tags/${trailers.baselineTag}`)
+    if (fromCommit === undefined || baselineCommit === undefined || fromCommit !== baselineCommit) {
+      throw new Error(
+        `--from ${options.from} conflicts with verified Release-Base ${trailers.baselineTag} for ${tag}; no issue was changed`,
+      )
+    }
+  }
+  if (options.to !== undefined) {
+    const toCommit = resolveCommit(root, options.to)
+    if (toCommit === undefined || toCommit !== headCommit) {
+      throw new Error(
+        `--to ${options.to} conflicts with verified Release-Head ${trailers.head} for ${tag}; no issue was changed`,
+      )
+    }
+  }
+  return { revision: headCommit, from: options.from ?? trailers.baselineTag }
 }
 
 /** The plan for one active change, read from its proposal before the archive. */
@@ -321,12 +426,13 @@ export function main(argv: readonly string[], options: MainOptions = {}): number
   try {
     // The plan is read at the release tag, never at the worktree: replaying an older release
     // from a newer checkout must not close an issue that release did not fix.
-    const revision = parsed.to ?? parsed.version ?? 'HEAD'
+    const window =
+      parsed.apply && parsed.version !== undefined ? applyWindow(root, parsed) : undefined
+    const revision = window?.revision ?? parsed.to ?? parsed.version ?? 'HEAD'
+    const from = window?.from ?? parsed.from
     plan =
       parsed.change === undefined
-        ? planFromChanges(
-            archivedChanges(root, parsed.from ?? previousTag(root, revision), revision),
-          )
+        ? planFromChanges(archivedChanges(root, from ?? previousTag(root, revision), revision))
         : previewActiveChange(root, parsed.change)
   } catch (error) {
     console.error(message(error))

@@ -62,6 +62,24 @@ async function commitArchive(root: string, directory: string, proposal: string):
   git(root, ['commit', '-q', '-m', directory])
 }
 
+async function automatedReleaseRepo(): Promise<{ root: string; head: string; later: string }> {
+  const root = await gitRepo()
+  await commitArchive(root, '2026-11-01-old', '# Proposal\n')
+  git(root, ['tag', 'v1.0.0'])
+  await commitArchive(root, '2026-11-20-fix-7', '# Proposal\n\nFixes #7\n')
+  const head = git(root, ['rev-parse', 'HEAD']).trim()
+  git(root, [
+    'commit',
+    '--allow-empty',
+    '-q',
+    '-m',
+    `release: 2.0.0\n\nBacklog-Release: 2.0.0\nRelease-Base: v1.0.0\nRelease-Head: ${head}\n`,
+  ])
+  git(root, ['tag', 'v2.0.0'])
+  await commitArchive(root, '2026-11-24-later', '# Proposal\n\nFixes #1\n')
+  const later = git(root, ['rev-parse', 'HEAD']).trim()
+  return { root, head, later }
+}
 interface FakeIssue {
   state: string
   labels: Array<{ name: string }>
@@ -914,5 +932,107 @@ describe('close-issues apply', () => {
         .filter((call) => call[1] === 'run' && call[2] === 'view')
         .map((call) => call[call.indexOf('--attempt') + 1]),
     ).toEqual(['2', '1'])
+  })
+
+  it('refuses a --to after the release tag without commenting or closing issues', async () => {
+    const root = await gitRepo()
+    await commitArchive(root, '2026-11-01-old', '# Proposal\n')
+    git(root, ['tag', 'v1.0.0'])
+    await commitArchive(root, '2026-11-20-shipped', '# Proposal\n\nFixes #1\n')
+    git(root, ['tag', 'v2.0.0'])
+    await commitArchive(root, '2026-11-24-later', '# Proposal\n\nFixes #2\n')
+    const calls: string[][] = []
+    const command: Command = (name, args) => {
+      calls.push([name, ...args])
+      if (name === 'gh' && args[0] === '--version') return ok('gh version 2.0.0')
+      return ok('')
+    }
+    const lines: string[] = []
+    const code = main(['--apply', '--version', 'v2.0.0', '--from', 'v1.0.0', '--to', 'HEAD'], {
+      root,
+      command,
+      out: (line) => lines.push(line),
+    })
+    expect(code).toBe(1)
+    expect(lines).toEqual([])
+    expect(
+      calls.some(
+        (call) =>
+          call[0] === 'gh' && call[1] === 'issue' && (call[2] === 'comment' || call[2] === 'close'),
+      ),
+    ).toBe(false)
+    expect(calls.some((call) => call[0] === 'gh' && call[1] === 'issue')).toBe(false)
+  })
+
+  it('applies the verified Release-Head window and refuses a conflicting --to', async () => {
+    const { root, head, later } = await automatedReleaseRepo()
+    let state = 'OPEN'
+    const comments: string[] = []
+    const calls: string[][] = []
+    const command: Command = (name, args) => {
+      calls.push([name, ...args])
+      if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && args[0] === '--version') return ok('gh version 2.0.0')
+      if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            tagName: args[2],
+            isDraft: false,
+            url: `https://github.com/o/r/releases/tag/${String(args[2])}`,
+          }),
+        )
+      }
+      if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
+      if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            state,
+            labels: [],
+            comments: comments.map((body) => ({ body })),
+            url: 'https://github.com/o/r/issues/7',
+          }),
+        )
+      }
+      if (name === 'gh' && args[0] === 'issue' && args[1] === 'comment') {
+        comments.push(String(args[4]))
+        return ok('')
+      }
+      if (name === 'gh' && args[0] === 'issue' && args[1] === 'close') {
+        state = 'CLOSED'
+        return ok('')
+      }
+      return ok('')
+    }
+    const lines: string[] = []
+    const code = main(['--apply', '--version', 'v2.0.0', '--from', 'v1.0.0', '--to', head], {
+      root,
+      command,
+      out: (line) => lines.push(line),
+    })
+    expect(code).toBe(0)
+    expect(state).toBe('CLOSED')
+    expect(comments).toHaveLength(1)
+    expect(comments[0]).toContain('Shipped in v2.0.0.')
+    expect(calls.some((call) => call[0] === 'gh' && call[1] === 'issue' && call[3] === '1')).toBe(
+      false,
+    )
+
+    const conflictCalls: string[][] = []
+    const conflictCommand: Command = (name, args) => {
+      conflictCalls.push([name, ...args])
+      if (name === 'gh' && args[0] === '--version') return ok('gh version 2.0.0')
+      return ok('')
+    }
+    const conflictCode = main(
+      ['--apply', '--version', 'v2.0.0', '--from', 'v1.0.0', '--to', later],
+      { root, command: conflictCommand, out: () => undefined },
+    )
+    expect(conflictCode).toBe(1)
+    expect(
+      conflictCalls.some(
+        (call) =>
+          call[0] === 'gh' && call[1] === 'issue' && (call[2] === 'comment' || call[2] === 'close'),
+      ),
+    ).toBe(false)
   })
 })
