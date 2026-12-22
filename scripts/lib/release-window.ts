@@ -1,12 +1,13 @@
 import { spawnSync } from 'node:child_process'
+import { markdownProseLines } from '../../packages/plugin-backlog/src/host/release-markdown.ts'
 
 /**
  * The one completed-issue collector and release-window read.
  *
  * Release planning, preparation, release notes, and CI closeout must agree on what a release
  * completed, so this module is the single calculation: standalone `Fixes` directives in the
- * proposals the window archives. A `Refs` directive, an indented example, and prose never close
- * an issue.
+ * proposals the window archives. A `Refs` directive, an indented example, a fenced code block,
+ * an HTML comment, and prose never close an issue.
  */
 
 /** A standalone `Fixes` line closes its issue; a `Refs` line is deliberately not parsed. */
@@ -80,10 +81,10 @@ export function previousTag(root: string, revision: string): string {
   throw new Error(`no tag precedes ${revision}; pass --from <tag>`)
 }
 
-/** Every issue a proposal fixes, in file order; `Refs` and an indented example never close. */
+/** Every issue a proposal fixes, in file order, outside fenced code and HTML comments. */
 export function parseFixes(text: string): number[] {
   const issues = new Set<number>()
-  for (const line of text.split(/\r?\n/u)) {
+  for (const line of markdownProseLines(text)) {
     const issue = FIXES.exec(line)?.[1]
     if (issue !== undefined) issues.add(Number(issue))
   }

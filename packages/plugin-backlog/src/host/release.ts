@@ -3,6 +3,7 @@ import { parseDocument } from 'yaml'
 import { type CommandRunner, defaultCommandRunner } from './command.js'
 import { appTokenEnv, isAppAccount } from './github.js'
 import { IMPLEMENTATION_PREFIX, RELEASE_PREFIX, TARGET_BRANCH } from './implementation.js'
+import { markdownProseLines } from './release-markdown.js'
 import { readIdentity } from './state.js'
 
 /**
@@ -594,10 +595,10 @@ export async function competingReleasePullRequest(input: {
   return undefined
 }
 
-/** The issues one pull request body names with a standalone `Refs` line. */
+/** The issues one pull request body names with a standalone `Refs` line in Markdown prose. */
 export function attributedIssues(body: string): number[] {
   const found = new Set<number>()
-  for (const line of body.split(/\r?\n/u)) {
+  for (const line of markdownProseLines(body)) {
     const match = /^Refs #(\d+)$/u.exec(line.trim())
     if (match?.[1] !== undefined) found.add(Number(match[1]))
   }

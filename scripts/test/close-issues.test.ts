@@ -177,6 +177,15 @@ describe('close-issues planner', () => {
       '- Fixes #12',
       '    Fixes #34',
       'Refs #11',
+      '```text',
+      'Fixes #17',
+      '```',
+      '~~~text',
+      'Fixes #18',
+      '~~~',
+      '<!--',
+      'Fixes #19',
+      '-->',
       'This Fixes #4 in prose, and Fixes #9 again.',
       'Fixes #9',
     ].join('\n')
@@ -368,6 +377,65 @@ describe('close-issues planner', () => {
 })
 
 describe('close-issues apply', () => {
+  it('does not close issues whose only Fixes lines are Markdown examples or comments', async () => {
+    const root = await gitRepo()
+    git(root, ['tag', 'v1.0.0'])
+    await commitArchive(
+      root,
+      '2026-11-20-reference-only',
+      [
+        '# Proposal',
+        '',
+        'Refs #17',
+        '',
+        '~~~text',
+        'Fixes #17',
+        '~~~',
+        '',
+        '```text',
+        'Fixes #18',
+        '```',
+        '',
+        '<!--',
+        'Fixes #19',
+        '-->',
+      ].join('\n'),
+    )
+    git(root, ['tag', 'v1.1.0'])
+    const plan = planFromChanges(archivedChanges(root, 'v1.0.0', 'v1.1.0'))
+    const calls: string[][] = []
+    const command: Command = (name, args) => {
+      calls.push([name, ...args])
+      if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
+      if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            tagName: args[2],
+            isDraft: false,
+            url: `https://github.com/o/r/releases/tag/${String(args[2])}`,
+          }),
+        )
+      }
+      if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            state: 'OPEN',
+            labels: [],
+            comments: [],
+            url: `https://github.com/o/r/issues/${String(args[2])}`,
+          }),
+        )
+      }
+      return ok('')
+    }
+    applyPlan(plan, 'v1.1.0', command, () => undefined)
+    expect(plan).toEqual([])
+    expect(
+      calls.filter((call) => call[1] === 'issue' && (call[2] === 'comment' || call[2] === 'close')),
+    ).toEqual([])
+  })
+
   it('comments once then closes, and a rerun posts nothing; a labelled or closed issue stays', () => {
     const plan = planFromChanges([
       {
