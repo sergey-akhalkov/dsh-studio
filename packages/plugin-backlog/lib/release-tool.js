@@ -59,21 +59,50 @@ async function requireTaskBinding(root) {
     }
     return binding;
 }
-function enabledReleaseJob(config, binding, exec, root) {
+/** The original registry root saved with the task binding. */
+function savedMainRoot(binding, root) {
+    const mainRoot = binding.mainRoot?.trim();
+    return mainRoot === undefined || mainRoot === '' ? root : mainRoot;
+}
+/**
+ * The authoritative registry saved at binding.mainRoot, not the stale copy in
+ * the current checkout. When the binding belongs to the main checkout itself,
+ * both registries are the same document already read by the caller.
+ */
+function authoritativeConfigOf(binding, root, localConfig, readConfig) {
+    const mainRoot = savedMainRoot(binding, root);
+    return samePath(mainRoot, root) ? localConfig : readConfig(mainRoot);
+}
+function enabledReleaseJobIn(config, jobId) {
+    const job = config.jobs.find((entry) => entry.id === jobId);
+    return job?.kind === 'release' && job.enabled ? job : undefined;
+}
+function enabledReleaseJob(config, savedConfig, binding, exec, root) {
+    const authorized = (jobId) => {
+        if (binding.jobs[jobId] === undefined)
+            return undefined;
+        const local = enabledReleaseJobIn(config, jobId);
+        return local !== undefined && enabledReleaseJobIn(savedConfig, jobId) !== undefined
+            ? local
+            : undefined;
+    };
     const caller = scheduledCallerOf(exec);
     if (caller.scheduled) {
         const marker = caller.marker;
         if (marker === undefined || !samePath(marker.checkout, root))
             return undefined;
-        if (marker.registry !== registryIdOf(binding.mainRoot ?? root))
+        if (marker.registry !== registryIdOf(savedMainRoot(binding, root)))
             return undefined;
-        const job = config.jobs.find((entry) => entry.id === marker.job);
-        if (job?.kind !== 'release' || !job.enabled || binding.jobs[job.id] === undefined) {
-            return undefined;
-        }
-        return job;
+        return authorized(marker.job);
     }
-    return config.jobs.find((entry) => entry.kind === 'release' && entry.enabled && binding.jobs[entry.id] !== undefined);
+    for (const entry of config.jobs) {
+        if (entry.kind !== 'release' || !entry.enabled)
+            continue;
+        const job = authorized(entry.id);
+        if (job !== undefined)
+            return job;
+    }
+    return undefined;
 }
 async function resolveRepository(input) {
     if (input.config.repository !== undefined)
@@ -134,7 +163,14 @@ export function buildReleaseTool(deps) {
             const root = deps.resolveRoot(exec);
             const config = readConfig(root);
             const signal = exec.signal;
-            const enabled = releaseJobEnabled(config);
+            const bindingAtRoot = await readTaskBinding(root).catch(() => undefined);
+            const validBinding = bindingAtRoot !== undefined && samePath(bindingAtRoot.checkout, root)
+                ? bindingAtRoot
+                : undefined;
+            const savedConfig = validBinding === undefined
+                ? config
+                : authoritativeConfigOf(validBinding, root, config, readConfig);
+            const enabled = releaseJobEnabled(config) && releaseJobEnabled(savedConfig);
             if (action === 'plan') {
                 const token = await deps.token(root, signal);
                 const plan = await planReleaseWindow({
@@ -150,7 +186,7 @@ export function buildReleaseTool(deps) {
                     const binding = await readTaskBinding(root).catch(() => undefined);
                     if (binding !== undefined &&
                         samePath(binding.checkout, root) &&
-                        enabledReleaseJob(config, binding, exec, root) !== undefined) {
+                        enabledReleaseJob(config, authoritativeConfigOf(binding, root, config, readConfig), binding, exec, root) !== undefined) {
                         const nowMs = now();
                         const repository = await resolveRepository({
                             root,
@@ -204,7 +240,8 @@ export function buildReleaseTool(deps) {
             }
             if (action === 'prepare') {
                 const binding = await requireTaskBinding(root);
-                if (enabledReleaseJob(config, binding, exec, root) === undefined) {
+                const saved = authoritativeConfigOf(binding, root, config, readConfig);
+                if (enabledReleaseJob(config, saved, binding, exec, root) === undefined) {
                     return {
                         ok: false,
                         reason: 'the release job is disabled in .dsh/backlog.json; no release was initiated (planning stays read-only and available)',
@@ -217,7 +254,7 @@ export function buildReleaseTool(deps) {
                 const repository = await resolveRepository({
                     root,
                     gh: deps.gh,
-                    config,
+                    config: saved,
                     token,
                     ...(signal === undefined ? {} : { signal }),
                 });
@@ -227,7 +264,7 @@ export function buildReleaseTool(deps) {
                     gh: deps.gh,
                     runner,
                     token,
-                    config,
+                    config: saved,
                     reviews: deps.reviews?.(),
                     runId,
                     ...(typeof args.notes === 'string' ? { notes: args.notes } : {}),
@@ -239,7 +276,8 @@ export function buildReleaseTool(deps) {
             }
             if (action === 'publish') {
                 const binding = await requireTaskBinding(root);
-                const authorized = enabledReleaseJob(config, binding, exec, root);
+                const saved = authoritativeConfigOf(binding, root, config, readConfig);
+                const authorized = enabledReleaseJob(config, saved, binding, exec, root);
                 if (authorized === undefined) {
                     return {
                         ok: false,
@@ -255,7 +293,7 @@ export function buildReleaseTool(deps) {
                     git: deps.git,
                     gh: deps.gh,
                     token,
-                    config,
+                    config: saved,
                     readConfig,
                     jobId: authorized.id,
                     runId,

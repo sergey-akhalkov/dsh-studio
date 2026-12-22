@@ -1,9 +1,10 @@
+import { samePath } from './checkout.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv } from './github.js';
 import { appPushUrl, pushEnvironment } from './implementation.js';
 import { releaseJobEnabled } from './release-gate.js';
 import { readReleaseState, updateReleaseState, writeReleaseReport, } from './release-state.js';
-import { acquireCheckoutLock, holdCheckoutLock, releaseCheckoutLock, verifyCheckoutLock, } from './state.js';
+import { acquireCheckoutLock, holdCheckoutLock, readTaskBinding, releaseCheckoutLock, verifyCheckoutLock, } from './state.js';
 /**
  * Guarded publication of one prepared release commit through the GitHub App
  * installation token. Only the exact validated commit may fast-forward
@@ -267,13 +268,31 @@ export async function publishPreparedRelease(input) {
     if (runId === '')
         return { ok: false, reason: 'publish needs the runId that holds the checkout lock' };
     const jobId = typeof input.jobId === 'string' ? input.jobId : '';
-    const getConfig = () => input.readConfig !== undefined
-        ? input.readConfig(input.root)
-        : (input.config ?? readBacklogConfig(input.root));
-    if (!releaseJobEnabled(getConfig(), jobId)) {
+    const readConfigAt = (root) => input.readConfig !== undefined
+        ? input.readConfig(root)
+        : samePath(root, input.root) && input.config !== undefined
+            ? input.config
+            : readBacklogConfig(root);
+    const authorization = async () => {
+        const binding = await readTaskBinding(input.root);
+        if (binding === undefined || !samePath(binding.checkout, input.root))
+            return 'checkout';
+        if (!releaseJobEnabled(readConfigAt(input.root), jobId) || binding.jobs[jobId] === undefined) {
+            return 'disabled';
+        }
+        const mainRoot = binding.mainRoot?.trim();
+        if (mainRoot === undefined || mainRoot === '' || samePath(mainRoot, input.root))
+            return 'ok';
+        return releaseJobEnabled(readConfigAt(mainRoot), jobId) ? 'ok' : 'disabled';
+    };
+    const deniedReason = (result, disabled) => result === 'disabled'
+        ? disabled
+        : 'this working root is not the automation checkout assigned by the saved task binding; no release commit was published';
+    const initialAuthorization = await authorization();
+    if (initialAuthorization !== 'ok') {
         return {
             ok: false,
-            reason: 'the release job is disabled in .dsh/backlog.json; no release commit was published',
+            reason: deniedReason(initialAuthorization, 'the release job is disabled in .dsh/backlog.json; no release commit was published'),
         };
     }
     const initial = await readReleaseState(input.root);
@@ -345,11 +364,12 @@ export async function publishPreparedRelease(input) {
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     })).owned;
     try {
-        if (!releaseJobEnabled(getConfig(), jobId)) {
+        const lockedAuthorization = await authorization();
+        if (lockedAuthorization !== 'ok') {
             return {
                 ok: false,
                 phase: initial.phase,
-                reason: 'the release job was disabled before publication; no release commit was published',
+                reason: deniedReason(lockedAuthorization, 'the release job was disabled before publication; no release commit was published'),
             };
         }
         const state = await readReleaseState(input.root);
@@ -552,11 +572,12 @@ export async function publishPreparedRelease(input) {
                 state,
             };
         }
-        if (!releaseJobEnabled(getConfig(), jobId)) {
+        const beforePublication = await authorization();
+        if (beforePublication !== 'ok') {
             return {
                 ok: false,
                 phase: state.phase,
-                reason: 'the release job was disabled immediately before publication; no release commit was published',
+                reason: deniedReason(beforePublication, 'the release job was disabled immediately before publication; no release commit was published'),
             };
         }
         if (!(await ownsCheckoutLock())) {
@@ -578,7 +599,8 @@ export async function publishPreparedRelease(input) {
             head,
             version,
         });
-        if (!releaseJobEnabled(getConfig(), jobId)) {
+        const beforePush = await authorization();
+        if (beforePush !== 'ok') {
             const reverted = withPhase({
                 ...saved,
                 phase: 'prepared',
@@ -594,7 +616,7 @@ export async function publishPreparedRelease(input) {
                 ok: false,
                 phase: 'prepared',
                 commit,
-                reason: 'the release job was disabled immediately before push; no release commit was published',
+                reason: deniedReason(beforePush, 'the release job was disabled immediately before push; no release commit was published'),
                 state: saved,
             };
         }

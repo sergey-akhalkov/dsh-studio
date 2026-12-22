@@ -10,7 +10,7 @@ import {
   readReleaseState,
   updateReleaseState,
 } from '../src/host/release-state.ts'
-import { readCheckoutLock, releaseCheckoutLock } from '../src/host/state.ts'
+import { readCheckoutLock, releaseCheckoutLock, writeTaskBinding } from '../src/host/state.ts'
 
 const NOW = Date.parse('2026-12-14T06:15:00.000Z')
 const HEAD = 'a1'.repeat(20)
@@ -32,6 +32,10 @@ async function tempRoot(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'backlog-release-publish-'))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
+  await writeTaskBinding(root, {
+    checkout: root,
+    jobs: { release: 'task-1', 'extra-release': 'task-2' },
   })
   return root
 }
