@@ -436,4 +436,31 @@ describe('release incident escalation', () => {
     expect(parallelStub.counts().creates).toBe(1)
     expect(new Set(results.map((entry) => entry.issue)).size).toBe(1)
   })
+
+  it('serializes concurrent incident checks across a slow GitHub response', async () => {
+    const root = await tempRoot()
+    const release = failedState()
+    const state = { issues: [] as Issue[], listDelayMs: 5500 }
+    const stub = ghStub(state)
+    const results = await Promise.all([
+      ensureReleaseIncident({
+        root,
+        repository: 'owner/repo',
+        state: release,
+        now: NOW,
+        token: 'app-token',
+        gh: stub.gh,
+      }),
+      ensureReleaseIncident({
+        root,
+        repository: 'owner/repo',
+        state: release,
+        now: NOW,
+        token: 'app-token',
+        gh: stub.gh,
+      }),
+    ])
+    expect(stub.counts().creates).toBe(1)
+    expect(new Set(results.map((entry) => entry.issue)).size).toBe(1)
+  })
 })

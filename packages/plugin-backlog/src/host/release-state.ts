@@ -108,14 +108,14 @@ export function redactReleaseSecrets(text: string): string {
       '[REDACTED PRIVATE KEY]',
     )
     .replace(
-      /\b(authorization|proxy-authorization)\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?[^\s,;'"`]+/giu,
-      '$1: [REDACTED]',
+      /\b(authorization|proxy-authorization)(\\*["']?\s*[:=]\s*\\*["']?)(?:(?:bearer|basic|token)\s+)?[^\s,;'"`\\}]+/giu,
+      '$1$2[REDACTED]',
     )
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gu, 'Bearer [REDACTED]')
     .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)/gu, '[REDACTED]')
     .replace(
-      /\b(access_token|installation_token|token|api[_-]?key|password|secret)\s*[:=]\s*[^\s,;'"`]+/giu,
-      '$1=[REDACTED]',
+      /\b(access_token|installation_token|token|api[_-]?key|password|secret)(\\*["']?\s*[:=]\s*\\*["']?)[^\s,;'"`\\}]+/giu,
+      '$1$2[REDACTED]',
     )
     .replace(/(https?:\/\/)[^/\s:@]+:[^@\s]+@/giu, '$1[REDACTED]@')
     .replace(/\bx-access-token:[^@\s]+@/giu, 'x-access-token:[REDACTED]@')

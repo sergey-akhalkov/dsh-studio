@@ -1,13 +1,16 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
+import { releaseMonitorDecision } from '../src/host/release-monitor.ts'
 import { publishPreparedRelease as publishPreparedReleaseWithDeps } from '../src/host/release-publish.ts'
 import {
   initialReleaseState,
   readReleaseState,
+  releaseReportFile,
+  releaseStateFile,
   updateReleaseState,
 } from '../src/host/release-state.ts'
 import { readCheckoutLock, releaseCheckoutLock, writeTaskBinding } from '../src/host/state.ts'
@@ -717,5 +720,99 @@ describe('guarded release publication', () => {
       escalation: { marker: 'marker', issue: 99 },
       lastErrorStage: 'ci',
     })
+  })
+
+  it('redacts authorization values from structured push stderr in state and report', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const secret = 'synthetic-basic-secret'
+    const stderr = JSON.stringify({
+      error: 'push refused',
+      headers: { Authorization: `Basic ${secret}` },
+    })
+    const { git } = gitStub({ push: failed(stderr) })
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result).toMatchObject({ ok: false, phase: 'failed' })
+    const state = await readFile(releaseStateFile(root), 'utf8')
+    const report = await readFile(releaseReportFile(root, 'run-1-publish'), 'utf8')
+    expect(state).not.toContain(secret)
+    expect(report).not.toContain(secret)
+    expect(state).toContain('[REDACTED]')
+    expect(report).toContain('[REDACTED]')
+  })
+
+  it('does not carry a cancelled pre-push timestamp into the next CI observation', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const firstAt = Date.parse('2026-12-14T08:15:00.000Z')
+    const secondAt = Date.parse('2026-12-14T11:15:00.000Z')
+    let reads = 0
+    const readConfig = () => {
+      reads += 1
+      return configAt(root, reads < 4)
+    }
+    const cancelled = gitStub()
+    const refused = await publishPreparedRelease({
+      root,
+      git: cancelled.git,
+      token: 'app-token',
+      readConfig,
+      runId: 'run-1',
+      now: firstAt,
+    })
+    expect(refused).toMatchObject({ ok: false, phase: 'prepared' })
+    expect(pushCalls(cancelled.calls)).toEqual([])
+    expect((await readReleaseState(root))?.timestamps.pushedAt).toBeUndefined()
+    const next = gitStub({ push: ok() })
+    const published = await publishPreparedRelease({
+      root,
+      git: next.git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: secondAt,
+    })
+    expect(published).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending' })
+    const state = await readReleaseState(root)
+    expect(state?.timestamps.pushedAt).toBe(new Date(secondAt).toISOString())
+    const decision = state === undefined ? undefined : releaseMonitorDecision(state, secondAt + 1)
+    expect(decision?.decision).toBe('observe')
+  })
+
+  it('restores a previous push attempt timestamp when publication is cancelled before push', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const earlier = new Date(NOW - 60_000).toISOString()
+    await updateReleaseState(root, (current) =>
+      current === undefined
+        ? undefined
+        : { ...current, timestamps: { ...current.timestamps, pushedAt: earlier } },
+    )
+    let reads = 0
+    const readConfig = () => {
+      reads += 1
+      return configAt(root, reads < 4)
+    }
+    const { git, calls } = gitStub()
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      token: 'app-token',
+      readConfig,
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(result).toMatchObject({ ok: false, phase: 'prepared' })
+    expect(pushCalls(calls)).toEqual([])
+    const state = await readReleaseState(root)
+    expect(state?.phase).toBe('prepared')
+    expect(state?.timestamps.pushedAt).toBe(earlier)
   })
 })

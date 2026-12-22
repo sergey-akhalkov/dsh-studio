@@ -256,7 +256,7 @@ The Host SHALL publish only the validated release commit through an authenticate
 
 ### Requirement: Release kill switch
 
-The release job enabled flag SHALL control new automated release initiation. The Host SHALL check the flag at task entry and immediately before push. Disabling the job SHALL prevent new publication while preserving observation and recovery of a previously accepted release.
+The release job enabled flag SHALL control new automated release initiation. The Host SHALL check the flag at task entry and immediately before push. Disabling the job SHALL prevent new publication while preserving observation and recovery of a previously accepted release. A publication cancelled before the push executes SHALL restore the previous attempt timestamp so a later accepted push does not inherit an earlier pending clock.
 
 #### Scenario: Disabling a prepared release
 
@@ -268,6 +268,12 @@ The release job enabled flag SHALL control new automated release initiation. The
 - **WHEN** the owner disables the release job after GitHub has accepted a release commit
 - **THEN** the existing CI run may complete
 - **AND** no subsequent automated release is initiated
+
+#### Scenario: Disabling before push and publishing later
+
+- **WHEN** the owner disables the release job immediately before push and later re-enables it for a successful publication
+- **THEN** the cancelled attempt advances no push timestamp
+- **AND** the new CI run is observed for the full two-hour threshold
 
 ### Requirement: GitHub Actions release ownership
 
@@ -319,7 +325,7 @@ The existing CI `close-issues` job SHALL own automated issue closure after succe
 
 ### Requirement: Durable release recovery
 
-The automation SHALL persist recoverable release state under `.dsh/backlog/release/state.json` and reconcile remote evidence before initiating another release. Interrupted execution, uncertain push outcomes, missing local state, and partial publication SHALL not produce duplicate version bumps, releases, or comments.
+The automation SHALL persist recoverable release state under `.dsh/backlog/release/state.json` and reconcile remote evidence before initiating another release. Interrupted execution, uncertain push outcomes, missing local state, and partial publication SHALL not produce duplicate version bumps, releases, or comments. Persisted state and reports SHALL redact authentication header values, including values embedded in structured, quoted, or escaped JSON diagnostics.
 
 #### Scenario: The task loses the push response
 
@@ -348,9 +354,15 @@ The automation SHALL persist recoverable release state under `.dsh/backlog/relea
 - **THEN** recovery targets the outstanding closeout stage
 - **AND** it does not create another version or release
 
+#### Scenario: Push refusal carries structured authentication diagnostics
+
+- **WHEN** a refused push reports a synthetic JSON diagnostic containing an `Authorization` header with a Basic value
+- **THEN** persisted state and reports replace the value with a redaction marker
+- **AND** the raw authentication value is absent from both files
+
 ### Requirement: Release monitoring and single escalation
 
-The existing monitor SHALL reconcile unfinished releases through `backlog_release status`. Explicit failures, inconsistent release state, blocked compatibility decisions, and publication pending for two hours SHALL produce at most one escalation issue per unresolved incident. Repeated observations SHALL reuse the same incident identity.
+The existing monitor SHALL reconcile unfinished releases through `backlog_release status`. Explicit failures, inconsistent release state, blocked compatibility decisions, and publication pending for two hours SHALL produce at most one escalation issue per unresolved incident. Repeated observations SHALL reuse the same incident identity. Concurrent observations SHALL serialize incident creation under a lock bound covering slow GitHub searches and creates.
 
 #### Scenario: A release becomes stuck
 
@@ -367,6 +379,12 @@ The existing monitor SHALL reconcile unfinished releases through `backlog_releas
 
 - **WHEN** the result of creating an escalation issue is uncertain
 - **THEN** the next attempt checks the stable incident marker before creating another issue
+
+#### Scenario: Concurrent checks meet a slow GitHub response
+
+- **WHEN** two simultaneous status observations of the same blocked release wait on a GitHub issue search longer than five seconds
+- **THEN** the incident is created once
+- **AND** both observations reuse the same escalation issue
 
 ### Requirement: Explicit single-machine activation
 
