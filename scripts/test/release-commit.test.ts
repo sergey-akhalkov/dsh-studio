@@ -354,6 +354,9 @@ describe('release commit message parsing', () => {
       'Windows Defender. Windows Defender.',
       'My Files and Microsoft Excel.',
       'Build Tools for Visual Studio.',
+      'Advanced Installer and Visual Studio.',
+      'Advanced Installer. Advanced Installer.',
+      'Updated Microsoft Excel.',
       '**Fixed export** with _Excel_.',
       '+\nFixed CSV export.',
       '1.\nFixed CSV export.',
@@ -380,12 +383,21 @@ describe('release commit message parsing', () => {
     }
     for (const summary of [
       'Fixed export.',
+      'Fixed CSV export in Microsoft Excel Online.',
+      'Updated Microsoft Excel export handling.',
       'Windows Server update fixes export.',
       'The Windows Server installer works.',
       'Our Windows Server tests succeeded.',
       'Added Windows Server support.',
+      'Improved login flow for Microsoft Excel Online.',
+      'Improved GitHub App authentication for Microsoft Excel Online.',
+      'Added support for Slack and Zoom.',
       'Installing Windows Defender works.',
       'Installing Microsoft Excel failed.',
+      'The GitHub App works.',
+      'Our Windows Server works.',
+      'Restore Windows Server support.',
+      'A patch release.',
     ]) {
       expect(
         validateAutomatedReleaseCommit({

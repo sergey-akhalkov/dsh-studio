@@ -389,6 +389,8 @@ describe('verified release recovery', () => {
     for (const summary of [
       'Windows Server and Microsoft Excel.',
       'Windows Server. Windows Server.',
+      'Advanced Installer and Visual Studio.',
+      'Advanced Installer. Advanced Installer.',
       '**Fixed export** with _Excel_.',
       '+\nFixed CSV export.',
       '1.\nFixed CSV export.',
@@ -402,6 +404,15 @@ describe('verified release recovery', () => {
     const valid = run(NOTES.replace('A patch release.', 'Windows Server update fixes export.'))
     expect(valid.code).toBe(0)
     expect(valid.outputs.resume).toBe('true')
+    for (const summary of [
+      'The GitHub App works.',
+      'Our Windows Server works.',
+      'Restore Windows Server support.',
+    ]) {
+      const accepted = run(NOTES.replace('A patch release.', summary))
+      expect(accepted.code).toBe(0)
+      expect(accepted.outputs.resume).toBe('true')
+    }
     const directLine = `- \`${SHA.slice(0, 12)}\``
     const canonicalInventory =
       '# dsh-studio 1.2.4\n\nFixed export.\n\n## Changes\n\n- #42\n\n## Direct commits\n\n' +
