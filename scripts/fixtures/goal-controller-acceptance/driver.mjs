@@ -149,6 +149,7 @@ export function apply(ctx) {
     const crashMode = process.env.GC_CRASH_MODE ?? ''
     let crashed = false
     let resolvedSent = false
+    let statusProbeSent = false
     let secondSentAt = 0
     let lastRecordLine = ''
     let lastRetryAction = ''
@@ -312,6 +313,22 @@ export function apply(ctx) {
         }
       } else {
         lastRetryAction = ''
+      }
+      if (
+        process.env.GC_GOAL_STATUS === '1' &&
+        !statusProbeSent &&
+        record?.state === 'RETRY_WAIT'
+      ) {
+        statusProbeSent = true
+        const commands = ctx.get('commands')
+        if (commands === undefined) {
+          log('GOAL_STATUS_UNAVAILABLE')
+        } else {
+          const execution = await commands.execute(agent, '/goal', [], new AbortController().signal)
+          log(
+            `GOAL_STATUS kind=${execution?.result.kind ?? 'undefined'} text=${JSON.stringify(execution?.result.text ?? '')}`,
+          )
+        }
       }
 
       if (

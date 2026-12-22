@@ -225,9 +225,16 @@ export function classifyTurnEnd(reason: TurnEndLike): {
   return { outcome: 'unknown', detail: `turn ended with reason "${String(reason.kind)}"` }
 }
 
+export interface DependencyReference {
+  readonly category: BlockerCategory
+  readonly action: string
+}
+
 export interface ControllerEventBase {
   readonly goalId?: string
   readonly revision?: number
+  /** Optional binding for a dependency-resolution proof. */
+  readonly dependency?: DependencyReference
 }
 
 export type ControllerEvent =
@@ -1374,6 +1381,21 @@ function refMatches(
   return true
 }
 
+function dependencyProofMatches(
+  event: ControllerEvent,
+  goal: GoalLike,
+  record: ExecutionRecord,
+): boolean {
+  if (event.goalId !== goal.id || event.revision !== goal.revision) return false
+  if (event.dependency === undefined || record.blocker === undefined) return false
+  if (record.blocker.revision !== goal.revision) return false
+  if (typeof event.dependency.action !== 'string') return false
+  return (
+    event.dependency.category === record.blocker.category &&
+    event.dependency.action.trim() === record.blocker.action
+  )
+}
+
 function claimAttempt(
   record: ExecutionRecord,
   goal: GoalLike,
@@ -1902,10 +1924,6 @@ export function decide(input: {
   }
 
   if (event.kind === 'dependency-cleared') {
-    const resolved =
-      options.blockerResolved !== undefined
-        ? options.blockerResolved === true
-        : event.blockerResolved === true && (event.evidence?.length ?? 0) > 0
     if (record.state !== 'WAITING_USER' || record.blocker === undefined) {
       return {
         record,
@@ -1914,7 +1932,33 @@ export function decide(input: {
         reason: 'no validated owner dependency to clear',
       }
     }
+    const boundProof = dependencyProofMatches(event, goal, record)
+    if (
+      !boundProof &&
+      (event.goalId !== undefined || event.revision !== undefined || event.dependency !== undefined)
+    ) {
+      return {
+        record,
+        changed,
+        startAttempt: false,
+        reason: 'stale dependency resolution proof ignored',
+      }
+    }
+    const resolved =
+      options.blockerResolved === true ||
+      (options.blockerResolved === undefined &&
+        boundProof &&
+        event.blockerResolved === true &&
+        (event.evidence?.some((entry) => entry.trim().length > 0) ?? false))
     if (!resolved) {
+      if (options.blockerResolved === undefined) {
+        return {
+          record,
+          changed,
+          startAttempt: false,
+          reason: 'unbound dependency notification requires authoritative re-check',
+        }
+      }
       record = withDefined(record, {
         lastDecision: {
           at: now,
@@ -2018,7 +2062,11 @@ export function decide(input: {
 
   if (event.kind === 'owner-message' || event.kind === 'owner-input') {
     if (record.state === 'WAITING_USER') {
-      const resolved = options.blockerResolved ?? event.blockerResolved ?? false
+      const boundProof =
+        options.blockerResolved === undefined &&
+        dependencyProofMatches(event, goal, record) &&
+        event.blockerResolved === true
+      const resolved = options.blockerResolved === true || boundProof
       if (resolved) {
         record = withDefined(record, {
           state: 'READY',

@@ -773,6 +773,80 @@ describe('GoalControllerRuntime tool mediation and verification', () => {
     await h.flush()
     expect(h.agent.messages).toHaveLength(1)
   })
+
+  it('does not accept a non-mechanical assessment criterion through the mechanical fallback', async () => {
+    const criterion = 'The prepared release text is understandable to a new operator'
+    const h = createHarness({ goal: { objective: criterion } })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    await h.runtime.submitCompletionProposal(h.agent as never, [
+      {
+        criterion,
+        evidence: 'The author says the released text is understandable',
+        kind: 'assessment',
+        current: true,
+        revision: 1,
+      },
+    ])
+    await h.endTurn(1, { kind: 'completed' })
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).not.toBe('COMPLETED')
+    expect(record.corrections.some((entry) => entry.includes('Unmet completion criterion'))).toBe(
+      true,
+    )
+    expect(h.calls.some((call) => call.op === 'complete')).toBe(false)
+  })
+
+  it('uses an independent assessment refusal as corrective work and completes after recovery', async () => {
+    const criterion = 'The prepared release text is understandable to a new operator'
+    const seen: Array<{ evidence: readonly { kind: string }[] }> = []
+    let calls = 0
+    const h = createHarness({
+      goal: { objective: criterion },
+      verify: async (input: unknown) => {
+        calls += 1
+        seen.push(input as { evidence: readonly { kind: string }[] })
+        return calls === 1
+          ? {
+              verified: false,
+              missing: ['The opening paragraph still uses unexplained jargon'],
+            }
+          : { verified: true }
+      },
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    const evidence = {
+      criterion,
+      evidence: 'Independent assessment against the accepted objective',
+      kind: 'assessment' as const,
+      current: true,
+      revision: 1,
+    }
+    await h.runtime.submitCompletionProposal(h.agent as never, [evidence])
+    await h.endTurn(1, { kind: 'completed' })
+    await h.flush()
+    let record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).not.toBe('COMPLETED')
+    expect(record.nextAction).toContain('unexplained jargon')
+    expect(h.agent.messages).toHaveLength(2)
+    await h.admit(2)
+    await h.runtime.submitCompletionProposal(h.agent as never, [
+      { ...evidence, evidence: 'Reassessment after removing unexplained jargon' },
+    ])
+    await h.endTurn(2, { kind: 'completed' })
+    for (let attempt = 0; attempt < 50 && record.state !== 'COMPLETED'; attempt += 1) {
+      await h.flush()
+      record = h.runtime.record(h.agent.id) as ExecutionRecord
+    }
+    expect(calls).toBe(2)
+    expect(seen[0]?.evidence[0]?.kind).toBe('assessment')
+    expect(record.state).toBe('COMPLETED')
+    expect(h.calls.some((call) => call.op === 'complete')).toBe(true)
+  })
 })
 
 describe('GoalControllerRuntime recovery and cold discovery', () => {
@@ -1352,6 +1426,86 @@ describe('GoalControllerRuntime recovery and cold discovery', () => {
       kind: 'dependency-cleared',
       blockerResolved: true,
       evidence: ['owner completed MFA'],
+    })
+    await h.flush()
+    expect(h.calls.some((call) => call.op === 'resume')).toBe(true)
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RUNNING')
+    expect(record.blocker).toBeUndefined()
+  })
+
+  it('rechecks only the current dependency for unbound notices and ignores stale bound proofs', async () => {
+    const resolvedInputs: Array<{ blocker: { action: string } }> = []
+    let resolution: 'resolved' | 'unresolved' = 'unresolved'
+    const h = createHarness({
+      resolveBlocker: (input: unknown) => {
+        resolvedInputs.push(input as { blocker: { action: string } })
+        return resolution
+      },
+      blockerCheck: () => ({ ok: true }),
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    const proposal = {
+      category: 'mfa',
+      action: 'Approve the current goal MFA prompt',
+      ownerOnlyReason: 'Only the owner holds the MFA device for this account',
+      alternativesChecked: ['no authorized alternative exists'],
+      dependentWork: ['publish the protected report'],
+      evidence: ['HTTP 403 mfa_required'],
+      independentWorkRemaining: false,
+      revision: 1,
+    }
+    const blockedCall = {
+      name: 'update_goal',
+      agent: h.agent as never,
+      arguments: {
+        goal_id: h.goal.id,
+        revision: h.goal.revision,
+        action: 'blocked',
+        blocked_reason: JSON.stringify(proposal),
+      },
+    } as never
+    await h.runtime.preTool(blockedCall, async () => ({ kind: 'allow' }))
+    await h.endTurn(1, { kind: 'completed' })
+    await h.flush()
+    await h.runtime.preTool(blockedCall, async () => ({ kind: 'allow' }))
+    await h.flush()
+    expect(h.runtime.record(h.agent.id)?.state).toBe('WAITING_USER')
+    await h.runtime.notify(h.agent.id, {
+      kind: 'dependency-cleared',
+      blockerResolved: true,
+      evidence: ['owner completed a different goal dependency'],
+    })
+    await h.flush()
+    expect(resolvedInputs.at(-1)?.blocker.action).toBe(proposal.action)
+    expect(h.runtime.record(h.agent.id)?.state).toBe('WAITING_USER')
+    expect(h.runtime.record(h.agent.id)?.blocker?.action).toBe(proposal.action)
+    expect(h.calls.some((call) => call.op === 'resume')).toBe(false)
+
+    resolution = 'resolved'
+    const before = resolvedInputs.length
+    await h.runtime.notify(h.agent.id, {
+      kind: 'dependency-cleared',
+      goalId: 'goal-cleared-A',
+      revision: 9,
+      dependency: { category: 'payment', action: 'Top up the cleared goal invoice' },
+      blockerResolved: true,
+      evidence: ['late proof for cleared goal A'],
+    })
+    await h.flush()
+    expect(resolvedInputs).toHaveLength(before)
+    expect(h.runtime.record(h.agent.id)?.state).toBe('WAITING_USER')
+    expect(h.calls.some((call) => call.op === 'resume')).toBe(false)
+
+    await h.runtime.notify(h.agent.id, {
+      kind: 'dependency-cleared',
+      goalId: h.goal.id,
+      revision: h.goal.revision,
+      dependency: { category: 'mfa', action: proposal.action },
+      blockerResolved: true,
+      evidence: ['owner completed the current MFA prompt'],
     })
     await h.flush()
     expect(h.calls.some((call) => call.op === 'resume')).toBe(true)

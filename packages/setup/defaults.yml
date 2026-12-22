@@ -320,8 +320,9 @@
 
 # Goal execution remains on the previous verified stack: the stock goal-round
 # driver and the legacy goal-continuity supervisor own execution. The Goal
-# Controller row stays mounted but disabled until its /goal dispatcher proof and
-# activation prerequisites are accepted for the shipped setup.
+# Controller row stays mounted but disabled until native /goal retry-time status,
+# production blocker confirmation/resolution observation, production independent
+# assessment, and the single target-composition switch have recorded evidence.
 - id: dsh-studio-goal-controller
   disabled: true
 

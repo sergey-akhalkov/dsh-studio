@@ -8,7 +8,7 @@ Keep an accepted goal progressing autonomously while DSH Host is running, until 
 
 ### Requirement: Exclusive goal execution
 
-The setup SHALL run one Goal Controller in DSH Host as the sole automatic goal-round starter, with the stock `dsh-goal-round-driver` and the old `goal-continuity` supervisor disabled for goal execution. It SHALL retain the Goal Service, `/goal` grammar and UI, session log, Agent Loop, Workflows and review checks. No external process, service, credential or permission SHALL be required for the controller.
+The setup SHALL run one Goal Controller in DSH Host as the sole automatic goal-round starter, with the stock goal-round driver and old goal-continuity supervisor disabled for goal execution. It SHALL retain Goal Service, /goal, session log, Agent Loop, Workflows and review checks. The controller core needs no separate external process or credential; independent assessment and owner-dependency confirmation SHALL be mounted Host services required for activation.
 
 #### Scenario: Effective setup composition
 
@@ -32,7 +32,7 @@ The setup SHALL run one Goal Controller in DSH Host as the sole automatic goal-r
 
 ### Requirement: Feasibility before activation
 
-Production activation SHALL require recorded evidence from an isolated real DSH profile proving exclusive driver replacement, attributed and journaled goal rounds, enforcement of goal-tool authority, progress past the technical round cap, cold recovery of unloaded sessions, duplicate prevention and durable Stop. A failed or unproven capability SHALL prevent activation.
+Production activation SHALL require recorded evidence from an isolated real DSH profile proving exclusive driver replacement, attributed and journaled rounds, goal-tool authority, progress past the technical round cap, cold recovery, duplicate prevention, durable Stop, native /goal next-attempt status, independent owner-dependency confirmation and resolution observation, and bounded independent assessment for non-mechanical criteria. Any failed or unproven capability SHALL prevent activation.
 
 #### Scenario: Exclusive replacement
 
@@ -58,6 +58,21 @@ Production activation SHALL require recorded evidence from an isolated real DSH 
 
 - **WHEN** the plugin boundary cannot provide a required guarantee
 - **THEN** production activation remains disabled and the feasibility result documents the smallest required DSH extension and its compatibility impact or returns the design for an owner decision
+
+#### Scenario: Native status prerequisite
+
+- **WHEN** the target composition has an automatic retry due in the future and the owner invokes `/goal` without an argument
+- **THEN** the native DSH summary shows the execution state and next automatic attempt time; a separate `goalController.status()` service, a displayed active phase, or a duplicate command registration does not satisfy this requirement
+
+#### Scenario: Independent owner-dependency sources
+
+- **WHEN** production activation is considered for owner-only blockers
+- **THEN** the target composition mounts an independent confirmation source and a resolution observer; test-only providers and untrusted notification payloads do not qualify
+
+#### Scenario: Independent assessment source
+
+- **WHEN** an accepted criterion is non-mechanical
+- **THEN** the target composition mounts a bounded independent assessment provider that can refuse, retry and later confirm that criterion; the mechanical file and Workflows fallback alone does not qualify
 
 ### Requirement: Durable execution state and status
 
@@ -86,7 +101,7 @@ The Goal Service and owning session log SHALL govern identity, revision, accepte
 #### Scenario: Read-only status
 
 - **WHEN** the owner invokes `/goal` without an argument
-- **THEN** the existing summary includes execution state and the next automatic attempt or required owner action when applicable, without mutation or a new turn
+- **THEN** the native DSH summary includes execution state and the next automatic attempt time or required owner action when applicable, without mutation or a new turn; the separate controller status service is not a substitute
 
 #### Scenario: Lost auxiliary state
 
@@ -202,7 +217,7 @@ The controller SHALL persist one exclusive claim with attempt identity, revision
 
 ### Requirement: Verified completion
 
-The controller SHALL treat `work_checkpoint` with `done` and `update_goal` with `complete` only as verification requests. It SHALL complete only when current evidence covers the entire owner-approved objective and every criterion for this revision. It SHALL reuse applicable Workflows checks and reviews and use a bounded independent assessment for non-mechanical criteria. The model and verifier MUST NOT change scope.
+The controller SHALL treat checkpoint done and update_goal complete only as verification requests. It SHALL complete only when current evidence covers the whole owner-approved objective and every criterion for this revision, reusing Workflows checks/reviews and bounded independent assessment for non-mechanical criteria. Model and verifier MUST NOT change scope. Non-mechanical activation requires a mounted independent assessment provider; mechanical fallback alone is insufficient.
 
 #### Scenario: Incomplete objective
 
@@ -218,6 +233,11 @@ The controller SHALL treat `work_checkpoint` with `done` and `update_goal` with 
 
 - **WHEN** an acceptance criterion cannot be verified mechanically
 - **THEN** an independent assessment evaluates the available result against the owner's accepted wording and identifies any specific unmet requirement
+
+#### Scenario: Missing independent assessment provider
+
+- **WHEN** the target composition has no mounted provider for a non-mechanical criterion
+- **THEN** activation remains disabled and the controller does not accept that criterion through mechanical file or Workflows evidence alone
 
 #### Scenario: Verification unavailable
 
@@ -236,7 +256,7 @@ The controller SHALL treat `work_checkpoint` with `done` and `update_goal` with 
 
 ### Requirement: Owner-only blockers
 
-The controller SHALL enter `waiting-user` only when every remaining path requires one proven owner action involving payment or top-up, login or MFA, physical access, owner-held data or consent beyond a current grant. A structured proposal SHALL identify the category, action, why only the owner can act, alternatives checked, dependent work and supporting evidence. A model claim or review verdict alone MUST NOT qualify.
+The controller SHALL enter waiting-user only when every remaining path requires one proven owner action: payment/top-up, login/MFA, physical access, owner-held data or consent beyond a grant. A proposal SHALL name category, action, why owner-only, alternatives checked, dependent work and evidence. Model claims or reviewer verdicts alone MUST NOT qualify. Activation requires mounted independent confirmation/observer; test providers, unbound notices and payload claims MUST NOT qualify.
 
 #### Scenario: Valid owner-only dependency
 
@@ -262,6 +282,11 @@ The controller SHALL enter `waiting-user` only when every remaining path require
 
 - **WHEN** an optional independent blocker check fails or cannot run
 - **THEN** its failure supplies no blocker evidence and any necessary verification is retried automatically
+
+#### Scenario: Missing independent dependency sources
+
+- **WHEN** the target composition lacks independent blocker confirmation or dependency resolution observation
+- **THEN** activation remains disabled and the previous verified goal execution stack stays shipped
 
 #### Scenario: Automatic quota reset
 

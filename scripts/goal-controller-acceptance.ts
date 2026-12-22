@@ -948,6 +948,53 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
     },
   },
   {
+    name: 'goal_status_retry_wait_gap',
+    run: () => {
+      const env = makeEnv('goal_status_retry_wait_gap', {
+        retryDelaysMs: [5000, 15000, 60000, 300000, 900000],
+      })
+      const outcome = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'retry_once',
+          GC_EXIT_ON: 'retry',
+          GC_GOAL_STATUS: '1',
+        }),
+        30000,
+      )
+      const record = readRecord(env)
+      const line = outcome.log.split('\n').find((entry) => entry.includes('GOAL_STATUS ')) ?? ''
+      const marker = line.indexOf('text=')
+      let text = ''
+      if (marker !== -1) {
+        try {
+          text = JSON.parse(line.slice(marker + 5)) as string
+        } catch {
+          text = ''
+        }
+      }
+      const checks: ScenarioResult['checks'] = []
+      check(
+        checks,
+        '/goal without an argument dispatches through the real command dispatcher during RETRY_WAIT',
+        outcome.status === 0 &&
+          record?.state === 'RETRY_WAIT' &&
+          line.includes('GOAL_STATUS kind=success'),
+        text.length > 0 ? text : line || `status=${String(outcome.status)}`,
+      )
+      check(
+        checks,
+        'upstream gap confirmed: native /goal shows active but omits the next automatic retry time',
+        text.includes('active') &&
+          typeof record?.nextDueAt === 'number' &&
+          !text.includes(new Date(record.nextDueAt).toISOString()) &&
+          !text.includes(String(record.nextDueAt)),
+        text,
+      )
+      return finish('goal_status_retry_wait_gap', checks)
+    },
+  },
+  {
     name: 'downgrade_rehearsal',
     run: () => {
       const env = makeEnv('downgrade_rehearsal', {

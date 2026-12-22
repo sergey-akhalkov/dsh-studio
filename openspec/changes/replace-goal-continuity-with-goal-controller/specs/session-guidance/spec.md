@@ -108,6 +108,40 @@ The always-on working contract SHALL state that a multi-step task runs under an 
 - **WHEN** repository validation measures the working contract
 - **THEN** the measured size stays within the documented 1500 estimated-token budget
 
+### Requirement: Effective default policy in the prompt
+
+The setup SHALL render the effective question-default policy into the always-on working contract through the prompt registration, including when goal-continuity is absent, and the rendered section MUST stay within the documented 1500 estimated-token budget. In setup controller mode, the contract SHALL name the controller policy, allow authorized reversible in-scope defaults to continue automatically without a timeout or recorded assumption, keep protected choices unauthorized, and preserve that silence grants no owner consent or assumed answer. In standalone legacy mode without the Goal Controller, the contract SHALL name the effective `defaultOnPending` value and its assumption policy; when the policy is disabled or its prerequisites are unavailable, it SHALL direct the agent to use `timeout: -1` and withhold dependent work.
+
+#### Scenario: Controller mode is rendered
+
+- **WHEN** the Goal Controller is mounted and the standalone legacy `defaultOnPending` status is disabled
+- **THEN** the assembled contract names the controller policy, allows authorized reversible in-scope defaults without timeout or recorded assumption, and does not present the legacy disabled policy as controlling the goal
+
+#### Scenario: Policy enabled is rendered
+
+- **WHEN** the standalone legacy package runs without the Goal Controller and enables `defaultOnPending` with its question review and checkpoint prerequisites
+- **THEN** the assembled contract names the enabled legacy policy before the agent asks
+
+#### Scenario: Prerequisites disabled render false
+
+- **WHEN** standalone legacy `defaultOnPending` is configured true but the question review or checkpoint tool is disabled or absent
+- **THEN** the assembled contract names the effective disabled policy and the `timeout: -1` route
+
+#### Scenario: Policy disabled is rendered
+
+- **WHEN** the standalone legacy profile disables `defaultOnPending`
+- **THEN** the assembled contract names the disabled policy, directs `timeout: -1`, and withholds dependent work
+
+#### Scenario: Goal continuity is absent
+
+- **WHEN** neither the Goal Controller nor goal-continuity is installed
+- **THEN** the working-principles section still renders the disabled policy without the plugin
+
+#### Scenario: Budget preserved
+
+- **WHEN** the controller and legacy renderings of the section are measured
+- **THEN** each stays within the documented 1500 estimated-token budget
+
 ## REMOVED Requirements
 
 ### Requirement: Pending question policy
@@ -120,7 +154,7 @@ The always-on working contract SHALL state that a multi-step task runs under an 
 
 ### Requirement: Goal question continuation
 
-The always-on working contract SHALL direct the agent to continue independent work while a question is pending and use a reversible in-scope technical default when authorized. Silence MUST NOT count as an answer or expand authority. Only the Goal Controller MAY place the goal in `waiting-user` after validating an owner-only dependency. Resolving it SHALL trigger re-evaluation without a separate resume command.
+In setup controller mode, the always-on working contract SHALL direct the agent to continue independent work while a question is pending and use a reversible in-scope technical default when authorized. Silence MUST NOT count as an answer, an assumed owner answer or expanded authority. Only the Goal Controller MAY place the goal in `waiting-user` after validating an owner-only dependency. Resolving it SHALL trigger re-evaluation without a separate resume command.
 
 #### Scenario: Reversible technical question
 

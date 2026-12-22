@@ -26,6 +26,7 @@ interface FakePrompt {
 function fakeContext(
   defaultOnPending: boolean,
   assumptionPolicy?: 'operational' | 'reversible',
+  controller = false,
 ): { ctx: Context; prompt: FakePrompt } {
   const prompt: FakePrompt = { sections: [], variables: new Map() }
   const ctx = {
@@ -41,13 +42,15 @@ function fakeContext(
       },
     },
     get: (name: string) =>
-      name === 'goalContinuityStatus'
-        ? {
-            automation: true,
-            defaultOnPending,
-            ...(assumptionPolicy === undefined ? {} : { assumptionPolicy }),
-          }
-        : undefined,
+      name === 'goalController' && controller
+        ? {}
+        : name === 'goalContinuityStatus'
+          ? {
+              automation: true,
+              defaultOnPending,
+              ...(assumptionPolicy === undefined ? {} : { assumptionPolicy }),
+            }
+          : undefined,
   } as unknown as Context
   return { ctx, prompt }
 }
@@ -56,8 +59,9 @@ function fakeContext(
 function registeredSection(
   defaultOnPending: boolean,
   assumptionPolicy?: 'operational' | 'reversible',
+  controller = false,
 ): string {
-  const { ctx, prompt } = fakeContext(defaultOnPending, assumptionPolicy)
+  const { ctx, prompt } = fakeContext(defaultOnPending, assumptionPolicy, controller)
   apply(ctx)
   const section = prompt.sections[0] as PromptSection
   const provider = prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)
@@ -79,12 +83,17 @@ const POLICY_CONFIGS = [
   { name: 'operational', defaultOnPending: true, assumptionPolicy: 'operational' as const },
   { name: 'reversible', defaultOnPending: true, assumptionPolicy: 'reversible' as const },
   { name: 'disabled', defaultOnPending: false, assumptionPolicy: undefined },
+  { name: 'controller', defaultOnPending: false, assumptionPolicy: undefined, controller: true },
 ] as const
 const registered = POLICY_CONFIGS.map((config) => ({
   ...config,
   // The registered section text already includes the always-on footer.
   bytes: Buffer.byteLength(
-    registeredSection(config.defaultOnPending, config.assumptionPolicy),
+    registeredSection(
+      config.defaultOnPending,
+      config.assumptionPolicy,
+      'controller' in config && config.controller,
+    ),
     'utf8',
   ),
 }))

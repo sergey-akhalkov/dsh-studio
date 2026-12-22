@@ -141,9 +141,15 @@ export declare function classifyTurnEnd(reason: TurnEndLike): {
     detail?: string;
     retryAfterMs?: number;
 };
+export interface DependencyReference {
+    readonly category: BlockerCategory;
+    readonly action: string;
+}
 export interface ControllerEventBase {
     readonly goalId?: string;
     readonly revision?: number;
+    /** Optional binding for a dependency-resolution proof. */
+    readonly dependency?: DependencyReference;
 }
 export type ControllerEvent = (ControllerEventBase & {
     readonly kind: 'startup' | 'reconcile' | 'timer' | 'owner-message' | 'owner-input' | 'worker-event' | 'guard-reset' | 'checkpoint';

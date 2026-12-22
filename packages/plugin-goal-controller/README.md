@@ -1,11 +1,13 @@
 # @dsh-studio/plugin-goal-controller
 
-Host-only Goal Controller for DeepSeek Harness. It is the single automatic
-goal-round starter when explicitly enabled alongside the stock
+Host-only Goal Controller for DeepSeek Harness. It is designed as the single
+automatic goal-round starter in the prepared target composition, with the stock
 `goal-round-driver` disabled and the legacy goal-continuity supervisor in
-checkpoint-only mode (`supervise: false`). The shipped setup row is disabled; a
-mounted controller also suppresses legacy supervision automatically even when an
-older profile config leaves `supervise` at its default.
+checkpoint-only mode (`supervise: false`). The shipped setup row is disabled and
+production activation is forbidden until the mandatory prerequisites in the
+change feasibility record pass. A mounted controller also suppresses legacy
+supervision automatically even when an older profile config leaves `supervise`
+at its default, but that does not waive activation prerequisites.
 
 ## Model
 
@@ -53,32 +55,43 @@ results, and reconciliation. Every unfinished goal outside `WAITING_USER` and
 
 The generated setup layer ships the controller row `disabled: true` and keeps
 the previous verified composition (`goal-round-driver` enabled,
-`dsh-studio-goal-continuity` `supervise: true`) until activation is accepted.
-An opt-in profile disables `goal-round-driver`, sets
-`dsh-studio-goal-continuity` `supervise: false`, and enables the controller.
-Rollback restores the previous setup; goal history and owner data stay in the
-session log and the durable execution record remains ignorable host data.
+`dsh-studio-goal-continuity` `supervise: true`), preserving Workflows and its
+checkpoint gates. The composition validator has separate baseline and target
+proofs; the shipped defaults and expected validator mode remain baseline until
+the single activation switch task passes every prerequisite. Rollback restores
+the previous setup; goal history and owner data stay in the session log and the
+durable execution record remains ignorable host data.
 
 ## Verification
 
 `verify` and `resolveBlocker` are injectable ports on the runtime, and a mounted
 plugin may provide the optional `goalControllerVerifier` service for bounded
-independent semantic assessment. The default mechanical verifier accepts only
-current structured evidence covering every criterion for the current revision:
+independent semantic assessment. No production evaluator is shipped, so
+activation is forbidden for non-mechanical criteria. The default mechanical
+verifier accepts only current structured evidence covering every criterion for
+the current revision:
 workspace-relative non-empty `file` artifacts (optional sha256 `digest`) and
 `workflow` records under `.dsh/workflows/records/` with verdict `PASS`.
 Checkpoint self-claims, stale revisions, failed artifacts, and malformed,
 unavailable, quota-exhausted, or timed-out verification never complete a goal.
-The optional `goalControllerBlockerVerifier` service adds an independent check
-to structured owner-only blocker proposals; without it the built-in structural
-validator still applies. The optional `goalControllerBlockerResolver` service
-reports observed dependency resolution, and `goalController.notify(...,
-{ kind: 'dependency-cleared', blockerResolved: true, evidence: [...] })` can
-report resolution from another plugin.
+The optional `goalControllerBlockerVerifier` service supplies the required
+independent check for structured owner-only blocker proposals; without it
+proposals are rejected and activation is forbidden. The optional
+`goalControllerBlockerResolver` service must be deployed to observe dependency
+resolution. An unbound `goalController.notify(..., { kind: 'dependency-cleared'
+})` only triggers an authoritative resolver re-check; embedded
+`blockerResolved`/`evidence` is accepted only when bound to the current
+`goalId`, `revision`, and `dependency` category/action. Stale proofs for another
+goal or cleared blocker are ignored. Native `/goal` output currently omits the
+next automatic retry time during `RETRY_WAIT`; the read-only
+`goalController.status()` service exposes `nextDueAt`, but does not replace the
+required native status extension.
 The isolated real-Host acceptance suite is
 `scripts/goal-controller-acceptance.ts`; results are recorded in the change's
 `feasibility.md`. It includes `goal_command_dispatcher`, which creates a goal
 through `/goal` via the real DSH command dispatcher with the stock driver
-disabled and the legacy supervisor excluded. Its owner-only login/MFA scenario is synthetic/local per the
-2026-12-18 owner decision: a local owner approval marker resolves the validated
-blocker without an external credential or MFA service.
+disabled and the legacy supervisor excluded, and `goal_status_retry_wait_gap`,
+which confirms the upstream native `/goal` status gap. Its owner-only login/MFA
+scenario is synthetic/local per the 2026-12-18 owner decision and uses the
+acceptance driver's test-only verifier/resolver and local approval marker; it
+does not prove the shipped composition.

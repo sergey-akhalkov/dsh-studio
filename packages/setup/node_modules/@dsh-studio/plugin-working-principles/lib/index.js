@@ -111,18 +111,24 @@ function createSkillProvider(note) {
         },
     };
 }
-/** Read the effective policy; absent goal-continuity means an unauthenticated default. */
+/**
+ * Read the effective policy: the controller owns question continuation when mounted;
+ * otherwise the standalone legacy goal-continuity status supplies the policy.
+ */
 function effectiveDefaultOnPending(ctx) {
     try {
-        const status = ctx.get('goalContinuityStatus');
-        if (status?.defaultOnPending !== true)
-            return 'disabled';
-        return status.assumptionPolicy === 'reversible'
-            ? 'enabled (reversible)'
-            : 'enabled (operational)';
+        const get = ctx.get.bind(ctx);
+        if (get('goalController') !== undefined) {
+            return 'controller: authorized reversible defaults proceed; no timeout or assumed answer';
+        }
+        const status = get('goalContinuityStatus');
+        if (status?.defaultOnPending !== true) {
+            return 'disabled: timeout: -1; withhold dependent work';
+        }
+        return status.assumptionPolicy === 'reversible' ? 'enabled/reversible' : 'enabled/operational';
     }
     catch {
-        return 'disabled';
+        return 'disabled: timeout: -1; withhold dependent work';
     }
 }
 /** Register the working contract as an interpolated system-prompt section. */
