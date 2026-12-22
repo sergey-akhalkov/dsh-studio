@@ -149,7 +149,7 @@ The Host SHALL select the next version using the strongest applicable classifica
 
 ### Requirement: Completed issue attribution
 
-Release planning, preparation, notes, and CI closeout SHALL share the archived-proposal issue collector. It SHALL deduplicate standalone `Fixes` directives in the release window, ignore `Refs` and incidental mentions, and exclude `wontfix` and `invalid` issues from eligible completion. Preparation SHALL pin excluded issue numbers in the automated release commit metadata as `Release-Excluded-Issues` so CI can reconstruct the exact eligible set from the shared `T..H` range. Known completed implementations missing canonical attribution SHALL block preparation.
+Release planning, preparation, notes, and CI closeout SHALL share the archived-proposal issue collector. It SHALL deduplicate standalone `Fixes` directives in the release window, ignore `Refs` and incidental mentions, and exclude `wontfix` and `invalid` issues from eligible completion. Known completed implementations missing canonical attribution SHALL block preparation.
 
 #### Scenario: Extracting completed issues
 
@@ -168,6 +168,10 @@ Release planning, preparation, notes, and CI closeout SHALL share the archived-p
 - **THEN** the changes remain eligible for release
 - **AND** the completed issue set may be empty
 
+### Requirement: Pinned release exclusions
+
+Preparation SHALL pin excluded issue numbers in the automated release commit metadata as `Release-Excluded-Issues` so CI can reconstruct the exact eligible set from the shared `T..H` range.
+
 #### Scenario: Preparation pins excluded issues
 
 - **WHEN** an archived proposal completes an issue carrying `wontfix` or `invalid` during planning
@@ -176,9 +180,7 @@ Release planning, preparation, notes, and CI closeout SHALL share the archived-p
 
 ### Requirement: Prepared release notes
 
-Each automated release SHALL include tracked `docs/release-notes/v<V>.md` with a substantive English summary, eligible completed-issue links, and a comparison link. The skill SHALL supply only plain-text summary text; the Host SHALL be the sole generator of document structure and links, strip or reject summary Markdown, HTML, links, and autolinks, validate the entire document against the canonical rendering for the planned evidence, and CI SHALL enforce the same structure, summary, and link rules before publication and recovery. CI SHALL derive the canonical archived-proposal issues from the shared `Release-Base..Release-Head` range and subtract the pinned `Release-Excluded-Issues` recorded at preparation.
-
-Inventory titles and subjects SHALL be reduced to one safe plain-text line; when sanitization leaves nothing, the entry SHALL render deterministically as a bare pull-request number line or bare commit SHA line without a trailing placeholder, and the Host and CI validators SHALL accept that canonical form.
+Each automated release SHALL include tracked `docs/release-notes/v<V>.md` with a substantive English summary, eligible completed-issue links, and a comparison link. The skill SHALL supply only plain-text summary text; the Host SHALL be the sole generator of document structure and links, strip or reject summary Markdown, HTML, links, and autolinks, and validate the entire document against the canonical rendering for the planned evidence.
 
 #### Scenario: Preparing notes from mixed changes
 
@@ -215,16 +217,14 @@ Inventory titles and subjects SHALL be reduced to one safe plain-text line; when
 - **THEN** the Host strips the markup and URLs and renders only plain-text English prose
 - **AND** CI accepts the canonical plain-text notes while refusing a tracked document carrying the markup or links
 
-#### Scenario: Pull-request title is only a URL
-
-- **WHEN** a merged pull request title consists only of a URL or other content that sanitizes to nothing
-- **THEN** the Host renders its deterministic bare `- #<number>` inventory entry without a trailing placeholder
-- **AND** the Host and CI accept the canonical notes document
-
 #### Scenario: Canonical notes are accepted
 
 - **WHEN** the Host renders the planned evidence and English summary into the canonical notes document
 - **THEN** the Host and CI accept the exact document with only the Host-generated issue and comparison links
+
+### Requirement: CI validation of release notes
+
+CI SHALL enforce the same structure, summary, and link rules before publication and recovery. CI SHALL derive the canonical archived-proposal issues from the shared `Release-Base..Release-Head` range and subtract the pinned `Release-Excluded-Issues` recorded at preparation.
 
 #### Scenario: CI enforces the exact canonical issue links
 
@@ -232,9 +232,19 @@ Inventory titles and subjects SHALL be reduced to one safe plain-text line; when
 - **THEN** CI refuses normal publication and recovery of that commit
 - **AND** CI accepts notes linking exactly the archived-proposal issues of `Release-Base..Release-Head` minus the pinned exclusions
 
+### Requirement: Deterministic release inventory entries
+
+Inventory titles and subjects SHALL be reduced to one safe plain-text line; when sanitization leaves nothing, the entry SHALL render deterministically as a bare pull-request number line or bare commit SHA line without a trailing placeholder, and the Host and CI validators SHALL accept that canonical form.
+
+#### Scenario: Pull-request title is only a URL
+
+- **WHEN** a merged pull request title consists only of a URL or other content that sanitizes to nothing
+- **THEN** the Host renders its deterministic bare `- #<number>` inventory entry without a trailing placeholder
+- **AND** the Host and CI accept the canonical notes document
+
 ### Requirement: Isolated release preparation
 
-Release preparation SHALL use the dedicated automation checkout and existing checkout lock for HEAD and index mutations. It SHALL start from the pinned remote head, require a clean checkout, preserve the owner's working copy, and defer builds that would interrupt an active review. It SHALL create the notes file exclusively, refuse an existing or altered notes file without overwriting it, and form the tree only from notes bytes matching the Host-canonical content. Approved vendored runtime dependency outputs SHALL be derived from the installed dependency composition and content, not a generic extension allowlist; unconfirmed dependency paths SHALL never enter owned content. Ownership SHALL be proven from the pinned head and selected version: version manifests and the lockfile by their exact version transforms, release notes by exact Host-written content, and vendored runtime dependency outputs by matching the installed dependency content. A modified generated output without an independently proven expectation from the planned head SHALL be refused and preserved rather than restored or deleted. Failed cleanup SHALL restore only content confirmed as its own preparation in both the index and worktree and SHALL preserve detected foreign edits for reconciliation.
+Release preparation SHALL use the dedicated automation checkout and existing checkout lock for HEAD and index mutations. It SHALL start from the pinned remote head, require a clean checkout, preserve the owner's working copy, and defer builds that would interrupt an active review.
 
 #### Scenario: The automation checkout is occupied
 
@@ -245,6 +255,10 @@ Release preparation SHALL use the dedicated automation checkout and existing che
 
 - **WHEN** preparing a release would rebuild code used by an active review
 - **THEN** preparation defers until the build can run safely
+
+### Requirement: Exclusive release notes file
+
+Release preparation SHALL create the notes file exclusively, refuse an existing or altered notes file without overwriting it, and form the tree only from notes bytes matching the Host-canonical content.
 
 #### Scenario: A foreign notes draft appears at the target path
 
@@ -258,6 +272,10 @@ Release preparation SHALL use the dedicated automation checkout and existing che
 - **THEN** preparation aborts before tree formation
 - **AND** the altered file is not claimed as own and is preserved
 
+### Requirement: Approved vendored runtime dependency outputs
+
+Approved vendored runtime dependency outputs SHALL be derived from the installed dependency composition and content, not a generic extension allowlist; unconfirmed dependency paths SHALL never enter owned content.
+
 #### Scenario: A foreign dependency file appears under the vendored tree
 
 - **WHEN** an untracked file such as `packages/setup/node_modules/yaml/debug.js` appears that no installed dependency package provides
@@ -268,6 +286,10 @@ Release preparation SHALL use the dedicated automation checkout and existing che
 
 - **WHEN** release preparation regenerates a vendored dependency file whose bytes match the installed dependency content
 - **THEN** the output is approved and confirmed as own
+
+### Requirement: Preparation ownership proof
+
+Ownership SHALL be proven from the pinned head and selected version: version manifests and the lockfile by their exact version transforms, release notes by exact Host-written content, and vendored runtime dependency outputs by matching the installed dependency content. A modified generated output without an independently proven expectation from the planned head SHALL be refused and preserved rather than restored or deleted.
 
 #### Scenario: A foreign edit appears during preparation
 
@@ -281,6 +303,10 @@ Release preparation SHALL use the dedicated automation checkout and existing che
 - **THEN** the Host refuses the prepared tree
 - **AND** cleanup preserves the file in the working tree without restoring or deleting it
 
+### Requirement: Failed preparation cleanup
+
+Failed cleanup SHALL restore only content confirmed as its own preparation in both the index and worktree and SHALL preserve detected foreign edits for reconciliation.
+
 #### Scenario: A release commit is refused after notes are staged
 
 - **WHEN** the guarded release commit fails after the Host staged the prepared files
@@ -289,13 +315,28 @@ Release preparation SHALL use the dedicated automation checkout and existing che
 
 ### Requirement: Complete local release gate
 
-The Host SHALL prepare one version across all packages using the repository release procedure. Before publication it SHALL pass the complete local release gate, generated-output checks, review checks, composition and installer validation, isolated dogfood, and issue-close preview. Release preparation and every gate command SHALL use a long wall-clock timeout that covers a full validation pass at the configured test pool rather than the two-minute default, while preserving caller cancellation and reporting a genuinely timed-out process as a failed stage. The Host SHALL reject unexpected file changes and bind successful validation to the prepared commit.
+The Host SHALL prepare one version across all packages using the repository release procedure. Before publication it SHALL pass the complete local release gate, generated-output checks, review checks, composition and installer validation, isolated dogfood, and issue-close preview. The Host SHALL reject unexpected file changes and bind successful validation to the prepared commit.
 
 #### Scenario: All release checks pass
 
 - **WHEN** the prepared tree passes the complete gate and contains only approved release changes
 - **THEN** the Host creates one release commit whose sole parent is the planned remote head
 - **AND** the validated tree is bound to that commit
+
+#### Scenario: Local validation fails
+
+- **WHEN** any mandatory release check fails
+- **THEN** the release commit is not published
+- **AND** the failed check is recorded in the release report
+
+#### Scenario: Preparation introduces unexpected files
+
+- **WHEN** preparation changes files outside the approved release output set
+- **THEN** the Host refuses publication
+
+### Requirement: Long release command timeout
+
+Release preparation and every gate command SHALL use a long wall-clock timeout that covers a full validation pass at the configured test pool rather than the two-minute default, while preserving caller cancellation and reporting a genuinely timed-out process as a failed stage.
 
 #### Scenario: Full validation exceeds the default command timeout
 
@@ -309,20 +350,9 @@ The Host SHALL prepare one version across all packages using the repository rele
 - **THEN** the process result is reported as a failed stage
 - **AND** no release commit is created and its prepared tree is cleaned up
 
-#### Scenario: Local validation fails
-
-- **WHEN** any mandatory release check fails
-- **THEN** the release commit is not published
-- **AND** the failed check is recorded in the release report
-
-#### Scenario: Preparation introduces unexpected files
-
-- **WHEN** preparation changes files outside the approved release output set
-- **THEN** the Host refuses publication
-
 ### Requirement: Guarded GitHub App publication
 
-The Host SHALL publish only the validated release commit through an authenticated GitHub App fast-forward push to `refs/heads/main`. It SHALL verify the enabled state, expected remote parent, prepared tree, and confirmed absence of the target GitHub Release (including drafts) immediately before publication from the complete paginated GitHub Releases list of the confirmed push repository. A failed, timed-out, incomplete, or malformed list response, a repository access error, CLI `release not found` output by itself, or an existing published Release or draft for the target version SHALL reject publication without pushing and preserve the recorded phase and state. Owner credentials and forced updates SHALL be prohibited.
+The Host SHALL publish only the validated release commit through an authenticated GitHub App fast-forward push to `refs/heads/main`. It SHALL verify the enabled state, expected remote parent, prepared tree, and confirmed absence of the target GitHub Release (including drafts) immediately before publication from the complete paginated GitHub Releases list of the confirmed push repository. Owner credentials and forced updates SHALL be prohibited.
 
 #### Scenario: Publishing a validated release
 
@@ -346,6 +376,10 @@ The Host SHALL publish only the validated release commit through an authenticate
 - **WHEN** the complete paginated Releases list for the confirmed repository contains no published Release or draft for the target version
 - **THEN** publication proceeds only if every other guard passes
 - **AND** a draft of another version does not block publication
+
+### Requirement: Unconfirmed release availability blocks publication
+
+A failed, timed-out, incomplete, or malformed list response, a repository access error, CLI `release not found` output by itself, or an existing published Release or draft for the target version SHALL reject publication without pushing and preserve the recorded phase and state.
 
 #### Scenario: Target GitHub Release availability is uncertain or already drafted
 
