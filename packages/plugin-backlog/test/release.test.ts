@@ -75,6 +75,8 @@ interface ArchivedFixture {
   readonly proposal: string
   readonly fixes?: readonly number[]
   readonly specs?: Readonly<Record<string, string>>
+  readonly metadata?: string
+  readonly missing?: readonly string[]
 }
 
 interface Scenario {
@@ -124,6 +126,7 @@ function scenarioFixture(input: Scenario): {
   const archived = input.archived ?? []
   const specPaths = archived.flatMap((entry) => [
     `${entry.directory}/proposal.md`,
+    ...(entry.metadata === undefined ? [] : [`${entry.directory}/.openspec.yaml`]),
     ...Object.keys(entry.specs ?? {}).map((path) => `${entry.directory}/${path}`),
   ])
   const git = new Stub((command, args) => {
@@ -148,6 +151,18 @@ function scenarioFixture(input: Scenario): {
       }
       if (path === 'packages/setup/package.json') {
         return ok(JSON.stringify({ version: input.setupVersion ?? '6.1.0' }))
+      }
+      const archivedEntry = archived.find((entry) => path.startsWith(`${entry.directory}/`))
+      if (
+        archivedEntry?.missing?.some((name) => path === `${archivedEntry.directory}/${name}`) ===
+        true
+      ) {
+        return failed('no such path')
+      }
+      if (path.endsWith('/.openspec.yaml')) {
+        return archivedEntry?.metadata === undefined
+          ? failed('no such path')
+          : ok(archivedEntry.metadata)
       }
       const proposal = archived.find((entry) => path === `${entry.directory}/proposal.md`)
       if (proposal !== undefined) return ok(proposal.proposal)
@@ -530,6 +545,179 @@ describe('release window planning', () => {
     // The archived delta adds a requirement, so the window is a feature.
     expect(plan.bump).toBe('minor')
     expect(plan.version).toBe('6.2.0')
+  })
+
+  it('plans a skip_specs docs change identically for automated and ordinary pull requests', async () => {
+    const archivedDocs = {
+      directory: 'openspec/changes/archive/2026-12-22-fix-docs',
+      proposal: '# Proposal\n\nCorrect the stale release documentation.\n\nFixes #7\n',
+      fixes: [7],
+      metadata: 'schema: spec-driven\ncreated: 2026-12-22\nskip_specs: true\n',
+    }
+    const automation = scenarioFixture({
+      commits: [{ sha: AUTOMATION, subject: 'Implement fix-docs' }],
+      merged: [
+        {
+          number: 42,
+          headRefName: 'automation/impl/fix-docs',
+          mergeCommit: { oid: AUTOMATION },
+          title: 'Correct the documentation',
+          body: 'Refs #7\n',
+        },
+      ],
+      archived: [archivedDocs],
+    })
+    const automatedPlan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: automation.git,
+      gh: automation.gh,
+      runner: automation.runner,
+      token: 'token',
+    })
+    expect(automatedPlan.decision, automatedPlan.reason).toBe('planned')
+    expect(automatedPlan.classification).toBe('maintenance')
+    expect(automatedPlan.bump).toBe('patch')
+    expect(automatedPlan.version).toBe('6.1.1')
+    expect(automatedPlan.changes.map((change) => change.name)).toEqual(['fix-docs'])
+    expect(automatedPlan.pullRequests).toMatchObject([
+      { number: 42, automation: true, change: 'fix-docs' },
+    ])
+
+    const ordinary = scenarioFixture({
+      commits: [{ sha: ORDINARY, subject: 'docs: correct the stale release documentation' }],
+      merged: [
+        {
+          number: 43,
+          headRefName: 'docs/fix-docs',
+          mergeCommit: { oid: ORDINARY },
+          title: 'Correct the documentation',
+          body: 'Fixes #7\n',
+        },
+      ],
+      archived: [archivedDocs],
+    })
+    const ordinaryPlan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: ordinary.git,
+      gh: ordinary.gh,
+      runner: ordinary.runner,
+      token: 'token',
+    })
+    expect(ordinaryPlan.decision, ordinaryPlan.reason).toBe('planned')
+    expect(ordinaryPlan.classification).toBe('maintenance')
+    expect(ordinaryPlan.bump).toBe('patch')
+    expect(ordinaryPlan.version).toBe('6.1.1')
+    expect(ordinaryPlan.changes.map((change) => change.name)).toEqual(['fix-docs'])
+    expect(ordinaryPlan.pullRequests).toMatchObject([{ number: 43, automation: false }])
+  })
+
+  it('still blocks a skip_specs automated change with a missing required artifact', async () => {
+    const fixture = scenarioFixture({
+      commits: [{ sha: AUTOMATION, subject: 'Implement fix-docs' }],
+      merged: [
+        {
+          number: 42,
+          headRefName: 'automation/impl/fix-docs',
+          mergeCommit: { oid: AUTOMATION },
+          title: 'Correct the documentation',
+          body: 'Refs #7\n',
+        },
+      ],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-fix-docs',
+          proposal: '# Proposal\n\nCorrect the stale release documentation.\n\nFixes #7\n',
+          fixes: [7],
+          metadata: 'schema: spec-driven\nskip_specs: true\n',
+          missing: ['design.md'],
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.reason).toContain('incomplete: design.md is missing')
+  })
+
+  it('still blocks a skip_specs automated change that declares a capability without a delta', async () => {
+    const fixture = scenarioFixture({
+      commits: [{ sha: AUTOMATION, subject: 'Implement fix-docs' }],
+      merged: [
+        {
+          number: 42,
+          headRefName: 'automation/impl/fix-docs',
+          mergeCommit: { oid: AUTOMATION },
+          title: 'Correct the documentation',
+          body: '',
+        },
+      ],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-fix-docs',
+          proposal: '# Proposal\n\n### New Capabilities\n\n- `docs`\n',
+          metadata: 'schema: spec-driven\nskip_specs: true\n',
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.reason).toContain('declares capability docs without a delta spec')
+  })
+
+  it('still blocks an automated change with no delta spec and no explicit skip_specs marker', async () => {
+    const fixture = scenarioFixture({
+      commits: [{ sha: AUTOMATION, subject: 'Implement fix-docs' }],
+      merged: [
+        {
+          number: 42,
+          headRefName: 'automation/impl/fix-docs',
+          mergeCommit: { oid: AUTOMATION },
+          title: 'Correct the documentation',
+          body: '',
+        },
+      ],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-fix-docs',
+          proposal: '# Proposal\n\nCorrect the stale release documentation.\n',
+          metadata: 'schema: spec-driven\nskip_specs: "true"\n',
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.reason).toContain('no readable delta spec')
+    expect(plan.reason).toContain('skip_specs: true')
   })
 
   it('resolves the stored installed app identity for release selection', async () => {
@@ -1021,6 +1209,60 @@ describe('release window planning', () => {
     expect(plan.version).toBeUndefined()
     expect(plan.bump).toBeUndefined()
     expect(plan.blockers.join(' ')).toContain('alpha declares a breaking change')
+  })
+
+  it('blocks a proposal whose BREAKING declaration starts with None of', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-alpha',
+          proposal:
+            '# Proposal\n\n## What Changes\n\n- **BREAKING**: None of the existing integration records will be accepted without a conformance ledger.\n',
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- a conformance ledger\n' },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
+    expect(plan.version).toBeUndefined()
+    expect(plan.bump).toBeUndefined()
+    expect(plan.blockers.join(' ')).toContain('alpha declares a breaking change')
+  })
+
+  it('plans a feature when the BREAKING declaration is an empty None template with ADDED Requirements', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-alpha',
+          proposal: '# Proposal\n\n## What Changes\n\n- **BREAKING**: None.\n',
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- the new API\n' },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision, plan.reason).toBe('planned')
+    expect(plan.classification).toBe('feature')
+    expect(plan.bump).toBe('minor')
+    expect(plan.version).toBe('6.2.0')
   })
 
   it.each([
@@ -1871,6 +2113,21 @@ describe('release version classification', () => {
     })
     expect(classifyChangeText('**BREAKING**: none; this is a new repository.\n')).toEqual({
       addsCapability: false,
+    })
+    expect(
+      classifyChangeText(
+        '## ADDED Requirements\n\n- the new API\n\n- **BREAKING**: None of the existing integration records will be accepted without a conformance ledger.\n',
+      ),
+    ).toEqual({ addsCapability: true, breaking: true })
+    expect(
+      classifyChangeText('## ADDED Requirements\n\n- the new API\n\n- **BREAKING**: None.\n'),
+    ).toEqual({ addsCapability: true })
+    expect(classifyChangeText('**BREAKING**: none. No existing behavior changes.\n')).toEqual({
+      addsCapability: false,
+    })
+    expect(classifyChangeText('**BREAKING**: Nothing is preserved.\n')).toEqual({
+      addsCapability: false,
+      breaking: true,
     })
     expect(classifyChangeText('No BREAKING changes.\n')).toEqual({ addsCapability: false })
     expect(classifyChangeText('This change is non-breaking.\n')).toEqual({ addsCapability: false })

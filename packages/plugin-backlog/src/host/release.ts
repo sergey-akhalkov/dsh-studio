@@ -1,4 +1,5 @@
 import { join } from 'node:path'
+import { parseDocument } from 'yaml'
 import { type CommandRunner, defaultCommandRunner } from './command.js'
 import { appTokenEnv, isAppAccount } from './github.js'
 import { IMPLEMENTATION_PREFIX, RELEASE_PREFIX, TARGET_BRANCH } from './implementation.js'
@@ -311,7 +312,7 @@ function negatedBreaking(text: string): boolean {
   const normalized = text.replace(/^[\s:;,.—–-]+/u, '').trim()
   if (normalized === '') return true
   return (
-    /^(?:none|n\/a|nothing)\b/iu.test(normalized) ||
+    /^(?:none|n\/a|nothing)(?:\s*$|\s*[.;:,!—–-])/iu.test(normalized) ||
     /^no\s+(?:breaking|changes?\b|incompatib)/iu.test(normalized) ||
     /^not\s+(?:a\s+)?breaking\b/iu.test(normalized) ||
     /^non[- ]?breaking\b/iu.test(normalized)
@@ -395,6 +396,18 @@ function declaredCapabilities(proposal: string): string[] {
     }
   }
   return [...names]
+}
+
+/** Whether `.openspec.yaml` explicitly declares the boolean `skip_specs: true`. */
+function declaresSkipSpecs(text: string): boolean {
+  try {
+    const document = parseDocument(text)
+    if (document.errors.length > 0) return false
+    const value: unknown = document.toJS()
+    return isRecord(value) && value.skip_specs === true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -990,11 +1003,18 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
               .filter((line) => line.endsWith('/spec.md'))
           : []
       if (deltaPaths.length === 0) {
-        return finishPlan(state, {
-          decision: 'blocked',
-          classification: 'maintenance',
-          reason: `the archived change ${directory} of implementation pull request #${String(number)} has no readable delta spec in ${head.slice(0, 12)}; the release class cannot be decided`,
-        })
+        const metadata = await input.git.run(
+          'git',
+          ['show', `${head}:${directory}/.openspec.yaml`],
+          options,
+        )
+        if (metadata.exitCode !== 0 || !declaresSkipSpecs(metadata.stdout)) {
+          return finishPlan(state, {
+            decision: 'blocked',
+            classification: 'maintenance',
+            reason: `the archived change ${directory} of implementation pull request #${String(number)} has no readable delta spec and no explicit skip_specs: true marker in ${head.slice(0, 12)}; the release class cannot be decided`,
+          })
+        }
       }
       archived.add(directory)
     }
