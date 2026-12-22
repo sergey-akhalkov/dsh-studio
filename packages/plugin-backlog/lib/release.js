@@ -170,8 +170,8 @@ export function proposalSummary(text) {
 /** Explicit unresolved compatibility concerns recorded in commit or proposal text. */
 function compatibilityConcerns(text) {
     const concerns = [];
-    for (const line of withoutComments(text).split(/\r?\n/u)) {
-        const match = /^\s*(?:[-*+]\s+)?(?:unresolved\s+)?compatibility concern:\s*(.+)$/iu.exec(line);
+    for (const line of markdownProseLines(text)) {
+        const match = /^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:unresolved\s+)?compatibility concern:\s*(.+)$/iu.exec(line);
         if (match?.[1] !== undefined && match[1].trim() !== '')
             concerns.push(match[1].trim());
     }
@@ -204,9 +204,9 @@ function hasBreakingDeclaration(text) {
             return combined;
         for (const next of lines.slice(index + 1)) {
             const trimmed = next.trim();
-            if (trimmed === '' || /^(?:[-*]|\d+\.|#)/u.test(trimmed))
+            if (trimmed === '' || /^#/u.test(trimmed))
                 break;
-            combined += ` ${trimmed}`;
+            combined += ` ${trimmed.replace(/^(?:[-*+]|\d+[.)])\s+/u, '')}`;
             if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '')
                 break;
         }

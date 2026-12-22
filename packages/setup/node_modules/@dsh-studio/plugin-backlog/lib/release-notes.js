@@ -442,15 +442,26 @@ const ENGLISH_WORDS = new Set(`
 function commonEnglishWord(word) {
     return ENGLISH_WORDS.has(word.toLowerCase().replace(/’/gu, "'"));
 }
+/** Closed-class English words that connect prose but carry no release content. */
+const FUNCTION_WORDS = new Set(`
+  a an the this that these those my your his her its our their whose which what whatever whichever whoever whomever
+  some any all both each every either neither no none much many more most few fewer fewest little less least several such another other others own
+  i me myself we us ourselves you yourself yourselves he him himself she hers herself it itself they them themselves who whom
+  be am is are was were been being have has had having do does did doing done will would shall should can could may might must ought
+  and or but nor for yet so because although though while whereas if unless until till when whenever where wherever whether than since as lest once
+  about above across after against along amid amidst among amongst around at before behind below beneath beside besides between beyond by despite down during except from in inside into like near of off on onto out outside over past per round through throughout to toward towards under underneath until up upon via with within without
+  not also only just too very then
+  `
+    .split(/\s+/u)
+    .filter((word) => word !== ''));
 /**
- * A sentence-leading participle introduces a product name (`Installing
- * Windows Defender`, `Added Windows Server`): only a common English verb with
- * a grammatical `-ing`/`-ed` ending is prose, never a leading noun or
- * possessive such as `My Files` or `Build Tools`, and never `-s` (`Windows`).
+ * A sentence-leading common English or closed-class word can introduce a
+ * product name (`The Windows Server`, `Added Windows Server`) without being
+ * part of the product span itself.
  */
-function sentenceLeadingParticiple(word) {
+function sentenceLeadingProse(word) {
     const lower = word.toLowerCase().replace(/’/gu, "'");
-    return commonEnglishWord(lower) && /(?:ing|ed)$/u.test(lower);
+    return commonEnglishWord(lower) || FUNCTION_WORDS.has(lower);
 }
 function meaningfulEnglishSummary(summary) {
     const text = visibleText(summary.join(' '));
@@ -470,7 +481,7 @@ function meaningfulEnglishSummary(summary) {
             const lead = words[productStart]?.[0] ?? '';
             const leadStart = words[productStart]?.index ?? 0;
             const sentenceStart = start === 0 || /[.!?;:]\s*$/u.test(text.slice(0, leadStart));
-            if (sentenceStart && sentenceLeadingParticiple(lead))
+            if (sentenceStart && sentenceLeadingProse(lead))
                 productStart += 1;
             for (let index = productStart; index < end; index += 1)
                 productWords.add(index);
@@ -480,6 +491,7 @@ function meaningfulEnglishSummary(summary) {
     let foreignLetters = 0;
     let proseLetters = 0;
     let commonWords = 0;
+    let substantiveWords = 0;
     let previousEnd = 0;
     for (const [index, match] of words.entries()) {
         const word = match[0];
@@ -502,8 +514,12 @@ function meaningfulEnglishSummary(summary) {
         proseLetters += letters.length;
         if (commonEnglishWord(word))
             commonWords += 1;
+        if (word === word.toLowerCase() &&
+            !FUNCTION_WORDS.has(word.toLowerCase().replace(/’/gu, "'"))) {
+            substantiveWords += 1;
+        }
     }
-    if (commonWords < 2)
+    if (commonWords < 2 || substantiveWords === 0)
         return false;
     if (foreignLetters > 0)
         return proseLetters > foreignLetters;

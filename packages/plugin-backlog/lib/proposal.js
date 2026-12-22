@@ -6,6 +6,7 @@ import { jobById, readBacklogConfig, trackerBoundaryError } from './config.js';
 import { appTokenEnv, isAppAccount } from './github.js';
 import { assignSharedChange, deliverPublishedChange, } from './issue-delivery.js';
 import { transitionIssueLabels } from './publisher.js';
+import { markdownProseLines } from './release-markdown.js';
 import { listIssueBindings, readCheckoutLock, readIdentity, readIssueBinding, readProposalRun, readSelection, readTaskBinding, updateIssueBinding, writeProposalRun, writeSelection, } from './state.js';
 /**
  * The proposal job: approved-only issue selection, change artifact creation on
@@ -160,7 +161,7 @@ async function readLiveProposals(input) {
 }
 function fixesOf(text) {
     const issues = [];
-    for (const line of text.split(/\r?\n/u)) {
+    for (const line of markdownProseLines(text)) {
         const issue = FIXES_LINE.exec(line)?.[1];
         if (issue !== undefined)
             issues.push(Number(issue));

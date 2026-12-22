@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { appTokenEnv } from './github.js';
 import { ensureReleaseIncident, incidentMarker, releaseIdentityOf, } from './release-incident.js';
+import { markdownProseLines } from './release-markdown.js';
 import { releaseMonitorDecision } from './release-monitor.js';
 import { readReleaseState, releaseRunIdProblem, updateReleaseState, writeReleaseReport, } from './release-state.js';
 /**
@@ -243,7 +244,7 @@ async function canonicalIssuesOf(input) {
         if (shown.exitCode !== 0) {
             fail(`the archived proposal ${directory} could not be read: ${firstLine(shown.stderr)}`);
         }
-        for (const line of shown.stdout.split(/\r?\n/u)) {
+        for (const line of markdownProseLines(shown.stdout)) {
             const issue = /^Fixes #(\d+)$/u.exec(line)?.[1];
             if (issue !== undefined)
                 issues.add(Number(issue));

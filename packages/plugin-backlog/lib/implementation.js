@@ -9,6 +9,7 @@ import { appTokenEnv, isAppAccount, isAppLogin } from './github.js';
 import { deliverPublishedChange } from './issue-delivery.js';
 import { CLOSING_KEYWORD, githubHttpsUrl, readIssueDiscussion, } from './proposal.js';
 import { attributedIssues, planReleaseWindow, } from './release.js';
+import { markdownProseLines } from './release-markdown.js';
 import { appendJournalEntry, consumeReviewEvidence, listClaimRecords, listIssueBindings, readApproval, readClaimRecord, readIdentity, readJournal, readMonitorRecord, readPresentation, readTaskBinding, reconcileExpiration, stateDirectory, verifyCheckoutLock, writeJsonFile, writeMonitorRecord, } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
@@ -915,7 +916,7 @@ export function laneGroups(lanes, cap = LANE_CAP) {
 /** The issue numbers named by standalone `Fixes #<n>` lines of a plan. */
 function issuesOf(proposal) {
     const issues = [];
-    for (const line of proposal.split(/\r?\n/u)) {
+    for (const line of markdownProseLines(proposal)) {
         const match = /^Fixes #(\d+)$/u.exec(line.trim());
         if (match?.[1] !== undefined)
             issues.push(Number(match[1]));
@@ -2293,7 +2294,7 @@ async function reconcileExpiredPublications(input) {
 }
 function fixesOf(text) {
     const issues = [];
-    for (const line of text.split(/\r?\n/u)) {
+    for (const line of markdownProseLines(text)) {
         const match = /^Fixes #(\d+)$/u.exec(line);
         if (match?.[1] !== undefined)
             issues.push(Number(match[1]));
