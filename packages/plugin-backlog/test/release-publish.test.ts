@@ -184,8 +184,19 @@ function pushCalls(calls: readonly Call[]): readonly Call[] {
 function missingReleaseGh(): CommandRunner {
   return {
     run(_command, args) {
-      if (args[0] === 'release' && args[1] === 'view') {
-        return Promise.resolve(failed('release not found'))
+      if (args[0] === 'api' && (args.at(-1) ?? '').includes('/releases')) {
+        return Promise.resolve(
+          ok(
+            JSON.stringify([
+              {
+                tag_name: 'v1.2.3',
+                draft: false,
+                prerelease: false,
+                published_at: '2026-12-01T00:00:00Z',
+              },
+            ]),
+          ),
+        )
       }
       return Promise.resolve(failed(`unexpected gh ${args.join(' ')}`))
     },
@@ -512,7 +523,7 @@ describe('guarded release publication', () => {
 
   it('blocks an existing GitHub Release and an uncertain Release lookup before push', async () => {
     for (const response of [
-      ok(JSON.stringify({ tagName: 'v1.2.4', isDraft: false, url: 'https://example.test/r' })),
+      ok(JSON.stringify([[{ tag_name: 'v1.2.4', draft: false }]])),
       failed('HTTP 503 service unavailable'),
     ]) {
       const root = await tempRoot()
@@ -532,7 +543,7 @@ describe('guarded release publication', () => {
     }
   })
 
-  it('publishes when another version is released and the target Release is confirmed missing', async () => {
+  it('publishes when another version is released and the complete target Release list confirms absence', async () => {
     const root = await tempRoot()
     await preparedRoot(root)
     const { git, calls } = gitStub({ push: ok() })
@@ -540,11 +551,24 @@ describe('guarded release publication', () => {
     const gh: CommandRunner = {
       run(_command, args) {
         ghCalls.push([...args])
-        if (args[0] === 'release' && args[1] === 'view') {
+        if (args[0] === 'api' && (args.at(-1) ?? '').includes('/releases')) {
           return Promise.resolve(
-            args[2] === 'v1.2.4'
-              ? failed('release not found')
-              : ok(JSON.stringify({ tagName: args[2], isDraft: false })),
+            ok(
+              JSON.stringify([
+                {
+                  tag_name: 'v1.2.3',
+                  draft: false,
+                  prerelease: false,
+                  published_at: '2026-12-01T00:00:00Z',
+                },
+                {
+                  tag_name: 'v1.3.0',
+                  draft: true,
+                  prerelease: false,
+                  published_at: '2026-12-13T00:00:00Z',
+                },
+              ]),
+            ),
           )
         }
         return Promise.resolve(failed(`unexpected gh ${args.join(' ')}`))
@@ -560,7 +584,9 @@ describe('guarded release publication', () => {
       now: NOW,
     })
     expect(result).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending', commit: COMMIT })
-    expect(ghCalls).toEqual([['release', 'view', 'v1.2.4', '--json', 'tagName,url,isDraft']])
+    expect(ghCalls).toEqual([
+      ['api', '--paginate', '--slurp', 'repos/owner/repo/releases?per_page=100'],
+    ])
     expect(pushCalls(calls)).toHaveLength(1)
   })
 
@@ -574,7 +600,12 @@ describe('guarded release publication', () => {
       gh: {
         run: () =>
           Promise.resolve(
-            ok(JSON.stringify({ tagName: 'v1.2.4', isDraft: true, url: 'https://example.test/r' })),
+            ok(
+              JSON.stringify([
+                [{ tag_name: 'v1.2.3', draft: false }],
+                [{ tag_name: 'v1.2.4', draft: true }],
+              ]),
+            ),
           ),
       },
       token: 'app-token',
@@ -590,7 +621,41 @@ describe('guarded release publication', () => {
     expect(state?.timestamps.pushedAt).toBeUndefined()
   })
 
-  it('blocks uncertain, timed-out, ambiguous, and mismatched Release responses without pushing', async () => {
+  it('never treats the ambiguous CLI "release not found" result as proof the target Release is absent', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const { git, calls } = gitStub({ push: ok() })
+    const ghCalls: string[][] = []
+    const result = await publishPreparedRelease({
+      root,
+      git,
+      gh: {
+        run(_command, args) {
+          ghCalls.push([...args])
+          return Promise.resolve(failed('release not found'))
+        },
+      },
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'run-1',
+      now: NOW,
+    })
+    expect(ghCalls).not.toContainEqual([
+      'release',
+      'view',
+      'v1.2.4',
+      '--json',
+      'tagName,url,isDraft',
+    ])
+    expect(result).toMatchObject({ ok: false, phase: 'prepared' })
+    expect(result.reason).toContain('could not be ruled out')
+    expect(pushCalls(calls)).toEqual([])
+    const state = await readReleaseState(root)
+    expect(state?.phase).toBe('prepared')
+    expect(state?.timestamps.pushedAt).toBeUndefined()
+  })
+
+  it('blocks uncertain, timed-out, ambiguous, and malformed Release responses without pushing', async () => {
     const cases: ReadonlyArray<{ readonly label: string; readonly response: CommandResult }> = [
       {
         label: 'repository access error',
@@ -606,17 +671,20 @@ describe('guarded release publication', () => {
       },
       { label: 'DNS error', response: failed('host not found') },
       { label: 'ambiguous missing wording', response: failed('not found') },
+      { label: 'ambiguous release-not-found wording', response: failed('release not found') },
       { label: 'service unavailable', response: failed('HTTP 503 service unavailable') },
       { label: 'unreadable success', response: ok('not json') },
       {
-        label: 'different tag',
-        response: ok(
-          JSON.stringify({
-            tagName: 'v1.2.3',
-            isDraft: false,
-            url: 'https://example.test/r',
-          }),
-        ),
+        label: 'non-list response',
+        response: ok(JSON.stringify({ tag_name: 'v1.2.3', draft: false })),
+      },
+      {
+        label: 'malformed release entry without a draft flag',
+        response: ok(JSON.stringify([{ tag_name: 'v1.2.4' }])),
+      },
+      {
+        label: 'existing published target Release',
+        response: ok(JSON.stringify([[{ tag_name: 'v1.2.4', draft: false }]])),
       },
     ]
     for (const { label, response } of cases) {

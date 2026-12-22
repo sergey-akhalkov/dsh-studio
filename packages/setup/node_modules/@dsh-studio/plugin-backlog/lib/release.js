@@ -52,8 +52,10 @@ function flattenedPages(parsed, what) {
     }
     return entries;
 }
-async function paginatedGhApi(input) {
+export async function paginatedGhApi(input) {
     const result = await input.gh.run('gh', ['api', '--paginate', '--slurp', input.endpoint], input.tokenOptions);
+    if (result.timedOut === true)
+        fail(`${input.what} timed out`);
     if (result.exitCode !== 0) {
         fail(`${input.what} could not be read: ${firstLine(result.stderr)}`);
     }

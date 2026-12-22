@@ -253,7 +253,7 @@ The Host SHALL prepare one version across all packages using the repository rele
 
 ### Requirement: Guarded GitHub App publication
 
-The Host SHALL publish only the validated release commit through an authenticated GitHub App fast-forward push to `refs/heads/main`. It SHALL verify the enabled state, expected remote parent, prepared tree, and confirmed absence of the target GitHub Release (including drafts) immediately before publication. Uncertain availability checks SHALL block publication without pushing and preserve state. Owner credentials and forced updates SHALL be prohibited.
+The Host SHALL publish only the validated release commit through an authenticated GitHub App fast-forward push to `refs/heads/main`. It SHALL verify the enabled state, expected remote parent, prepared tree, and confirmed absence of the target GitHub Release (including drafts) immediately before publication from the complete paginated GitHub Releases list of the confirmed push repository. A failed, timed-out, incomplete, or malformed list response, a repository access error, CLI `release not found` output by itself, or an existing published Release or draft for the target version SHALL reject publication without pushing and preserve the recorded phase and state. Owner credentials and forced updates SHALL be prohibited.
 
 #### Scenario: Publishing a validated release
 
@@ -272,9 +272,15 @@ The Host SHALL publish only the validated release commit through an authenticate
 - **WHEN** the proposed publication commit differs from the validated commit or tree
 - **THEN** publication is rejected
 
+#### Scenario: Complete Releases list confirms the target is missing
+
+- **WHEN** the complete paginated Releases list for the confirmed repository contains no published Release or draft for the target version
+- **THEN** publication proceeds only if every other guard passes
+- **AND** a draft of another version does not block publication
+
 #### Scenario: Target GitHub Release availability is uncertain or already drafted
 
-- **WHEN** the lookup of the target GitHub Release fails (including repository access errors), times out, returns an ambiguous or mismatched response, or finds an existing published Release or draft for the target version
+- **WHEN** the Releases list lookup fails (including repository access errors), times out, returns an incomplete or malformed response, a CLI lookup returns only the ambiguous `release not found` result, or the list contains an existing published Release or draft for the target version
 - **THEN** publication is rejected without pushing
 - **AND** the recorded release phase and state remain unchanged
 

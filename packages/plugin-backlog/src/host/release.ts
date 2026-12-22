@@ -132,7 +132,7 @@ function flattenedPages(parsed: unknown, what: string): unknown[] {
   return entries
 }
 
-async function paginatedGhApi(input: {
+export async function paginatedGhApi(input: {
   readonly gh: CommandRunner
   readonly root: string
   readonly tokenOptions: {
@@ -148,6 +148,7 @@ async function paginatedGhApi(input: {
     ['api', '--paginate', '--slurp', input.endpoint],
     input.tokenOptions,
   )
+  if (result.timedOut === true) fail(`${input.what} timed out`)
   if (result.exitCode !== 0) {
     fail(`${input.what} could not be read: ${firstLine(result.stderr)}`)
   }
