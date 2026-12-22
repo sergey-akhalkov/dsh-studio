@@ -23,6 +23,7 @@ const FAILED_CONCLUSIONS = new Set([
     'startup_failure',
     'action_required',
 ]);
+const RECOVERY_TITLE = /^release recovery ([0-9a-f]{40}) (release|close-issues|publish)$/u;
 function fail(message) {
     throw new Error(`backlog release status: ${message}`);
 }
@@ -208,7 +209,9 @@ async function reconstructState(input) {
             preparedCommit: record.sha,
             preparedTree: treeSha,
             phase: 'ci_pending',
-            timestamps: { createdAt: at, updatedAt: at, phaseChangedAt: at },
+            // The first confirmed observation of an accepted commit starts the
+            // publication clock that the two-hour pending threshold reads.
+            timestamps: { createdAt: at, updatedAt: at, phaseChangedAt: at, pushedAt: at },
         };
     }
     return undefined;
@@ -389,6 +392,49 @@ export async function observeRelease(input) {
             }
         }
     }
+    if (commit !== undefined &&
+        workflowRun?.conclusion !== undefined &&
+        workflowRun.conclusion !== null &&
+        FAILED_CONCLUSIONS.has(workflowRun.conclusion)) {
+        const recovery = await input.gh.run('gh', [
+            'run',
+            'list',
+            '--workflow',
+            'release.yml',
+            '--event',
+            'workflow_dispatch',
+            '--limit',
+            '50',
+            '--json',
+            'databaseId,status,conclusion,url,name,headSha,displayTitle,event',
+        ], ghOptions);
+        if (recovery.exitCode === 0) {
+            try {
+                const parsed = JSON.parse(recovery.stdout);
+                if (Array.isArray(parsed)) {
+                    for (const entry of parsed.filter(isRecord)) {
+                        if (entry.event !== 'workflow_dispatch' ||
+                            entry.status !== 'completed' ||
+                            entry.conclusion !== 'success' ||
+                            typeof entry.displayTitle !== 'string') {
+                            continue;
+                        }
+                        const match = RECOVERY_TITLE.exec(entry.displayTitle.trim());
+                        if (match === null || match[1] !== commit)
+                            continue;
+                        const recovered = workflowRunFrom(entry);
+                        if (recovered !== undefined) {
+                            workflowRun = recovered;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch {
+                // An unreadable recovery list cannot confirm a later success.
+            }
+        }
+    }
     const workflowForState = workflowRun ?? state.workflowRun;
     if (uncertain.length > 0) {
         return {
@@ -453,7 +499,9 @@ export async function observeRelease(input) {
             state: next,
         };
     }
-    if (workflowRun?.conclusion !== undefined && workflowRun.conclusion !== null) {
+    if (state.phase !== 'completed' &&
+        workflowRun?.conclusion !== undefined &&
+        workflowRun.conclusion !== null) {
         if (FAILED_CONCLUSIONS.has(workflowRun.conclusion)) {
             const reason = `the release workflow concluded ${workflowRun.conclusion}${workflowRun.url === undefined ? '' : ` (${workflowRun.url})`}`;
             const next = withObservedPhase(state, 'failed', nowIso, {
@@ -519,10 +567,13 @@ export async function observeRelease(input) {
             uncertain: issueUncertain,
         };
         const complete = issueUncertain.length === 0 && open.length === 0;
-        const phase = complete ? 'completed' : 'closing_issues';
-        const reason = complete
-            ? `the release ${tagName} is published and every eligible issue is closed`
-            : `the release ${tagName} is published; ${String(open.length + issueUncertain.length)} issue(s) still need completion`;
+        const alreadyCompleted = state.phase === 'completed';
+        const phase = alreadyCompleted || complete ? 'completed' : 'closing_issues';
+        const reason = alreadyCompleted && !complete
+            ? `the release ${tagName} is already completed; later issue changes do not reopen it`
+            : complete
+                ? `the release ${tagName} is published and every eligible issue is closed`
+                : `the release ${tagName} is published; ${String(open.length + issueUncertain.length)} issue(s) still need completion`;
         const next = withObservedPhase(state, phase, nowIso, { workflowRun: workflowForState });
         return {
             found: true,
@@ -533,7 +584,7 @@ export async function observeRelease(input) {
             release,
             ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
             issues,
-            ...(complete ? {} : { recoveryStage: 'close-issues' }),
+            ...(phase === 'completed' ? {} : { recoveryStage: 'close-issues' }),
             uncertain,
             state: next,
         };

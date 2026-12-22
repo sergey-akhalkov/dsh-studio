@@ -441,7 +441,11 @@ coordinates them and drafts the English summary. The Host owns every decision an
   own state lock, excludes authentication material, and fails closed when corrupted. `status`
   reconciles remote `main`, the release commit trailers, tags, GitHub Release, workflow runs, and
   issue states, and recovers a missing local state from a verified release commit on `origin/main`
-  including its canonical completed issues. The previous stable release tag, not a prerelease tag,
+  including its canonical completed issues. A recovered accepted release anchors the two-hour
+  publication deadline at its first confirmed observation, so a later phase change does not reset
+  the wait. A scheduled plan reconciles remote evidence before persisting a blocking decision, so a
+  missing state file never hides an accepted release behind a new plan block. The previous stable
+  release tag, not a prerelease tag,
   is the shared default lower bound of the release window and CI closeout. A subsequent ordinary
   push carrying the same version, whether already released or still pending, never claims
   publication on a different commit.
@@ -456,7 +460,11 @@ coordinates them and drafts the English summary. The Host owns every decision an
   closeout is incomplete, status records `closing_issues` and only the idempotent `close-issues`
   stage resumes, without another bump, release publication, or duplicate comment; publishing an
   interrupted marked comment then closing the issue completes without a second comment, and closed,
-  `wontfix`, and `invalid` issues stay excluded. Disabling the job does not discard state or closeout
+  `wontfix`, and `invalid` issues stay excluded. A later successful `workflow_dispatch` recovery
+  confirmed by its run title for the original release SHA and stage supersedes the original failed
+  run and reconciles issue completion; an unconfirmed failure still escalates immediately. A
+  completed release remains completed when a released issue is reopened later, leaving the reopened
+  issue to ordinary quiet-window accounting. Disabling the job does not discard state or closeout
   progress.
 - **Monitoring and the two-hour threshold.** The existing monitor's `scan` includes read-only
   reconciliation of persisted or missing release state and never builds, pushes, merges, or
@@ -465,7 +473,8 @@ coordinates them and drafts the English summary. The Host owns every decision an
   compatibility block, an inconsistent remote state, or publication still pending
   (`prepared`, `push_pending`, `ci_pending`, `published`, `closing_issues`) after two hours
   escalates through one GitHub App incident issue identified by a stable hidden marker derived from
-  the repository and release identity. Repeated observations and restarts update only when the
+  the repository and release identity. A recovered release keeps the publication wait anchored at
+  its first confirmed observation across phase changes. Repeated observations and restarts update only when the
   substantive state changes and never post duplicate incidents or repetitive comments; an uncertain
   or unavailable API leaves the escalation pending locally and the next attempt checks the marker
   before creating again.

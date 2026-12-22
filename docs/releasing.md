@@ -107,7 +107,10 @@ issue set, and no competing release pull request or unfinished release.
   `.dsh/backlog/release/reports/`, updated atomically under a state lock and free of authentication
   material; a corrupt state fails closed. `status` reconciles remote `main`, release commit
   trailers, tags, GitHub Releases, workflow runs, and issue states; missing local state is rebuilt
-  from a verified release commit on `origin/main` including its canonical completed issues. A lost
+  from a verified release commit on `origin/main` including its canonical completed issues. A
+  recovered accepted release anchors the two-hour publication wait at first confirmed observation,
+  and a scheduled plan reconciles remote evidence before persisting a new block. A completed release
+  stays completed if a released issue is reopened later. A lost
   push response leaves `push_pending` until remote history proves acceptance, then records
   `ci_pending` without a second push. If remote `main` still equals `H` and the commit was not
   accepted, status keeps `push_pending`: recheck `H` and the destination, then an explicit retry of
@@ -119,7 +122,9 @@ issue set, and no competing release pull request or unfinished release.
   `close-issues`) issue states and never moves a tag. A tag on another SHA blocks and escalates. If
   the Release exists and closeout is incomplete, status records `closing_issues` and only the
   idempotent closeout stage resumes — no new bump, release, or duplicate comment. If closeout was
-  interrupted after its marked comment, the rerun closes the issue without posting again.
+  interrupted after its marked comment, the rerun closes the issue without posting again. A later
+  successful `workflow_dispatch` recovery whose run name confirms the original release SHA and
+  stage supersedes the original failed run; an unconfirmed failure still escalates immediately.
 - **Monitoring, escalation, and rollback.** The monitor observes releases read-only and calls
   `backlog_release status` for unfinished ones; it never builds, pushes, merges, or initiates a
   release. Explicit failures, compatibility blocks, inconsistent remote state, or a publication

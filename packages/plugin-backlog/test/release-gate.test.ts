@@ -11,6 +11,7 @@ import {
   readReleaseState,
   updateReleaseState,
 } from '../src/host/release-state.ts'
+import { statusRelease } from '../src/host/release-status.ts'
 import {
   acquireCheckoutLock,
   readCheckoutLock,
@@ -585,7 +586,7 @@ describe('isolated release preparation preflight', () => {
     )
   })
 
-  it('creates a clean state when a new attempt fails after a completed release', async () => {
+  it('creates a clean state when a new attempt fails after a completed release with a reopened issue', async () => {
     const root = await tempRoot()
     const now = Date.parse('2026-12-14T06:15:00.000Z')
     const oldAt = '2026-12-13T06:15:00.000Z'
@@ -629,6 +630,42 @@ describe('isolated release preparation preflight', () => {
         pushedAt: oldAt,
       },
     }))
+    const reopenGit = new Stub((command, args) => {
+      if (command !== 'git') return failed(`unexpected ${command}`)
+      if (args[0] === 'fetch') return ok()
+      if (args[0] === 'rev-parse' && args[1] === 'origin/main') return ok(`${oldHead}\n`)
+      if (args[0] === 'rev-parse' && args[1] === '--verify') return ok(`${oldCommit}\n`)
+      if (args[0] === 'merge-base') return ok()
+      return failed(`unexpected git ${args.join(' ')}`)
+    })
+    const reopenGh = new Stub((command, args) => {
+      if (command !== 'gh') return failed(`unexpected ${command}`)
+      if (args[0] === 'release' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            tagName: 'v1.2.3',
+            url: 'https://example.test/releases/v1.2.3',
+            isDraft: false,
+          }),
+        )
+      }
+      if (args[0] === 'run' && args[1] === 'list') return ok('[]')
+      if (args[0] === 'issue' && args[1] === 'view') {
+        return ok(JSON.stringify({ number: 3, state: 'OPEN', labels: [] }))
+      }
+      if (args[0] === 'issue' && args[1] === 'list') return ok('[]')
+      return failed(`unexpected gh ${args.join(' ')}`)
+    })
+    const scanned = await statusRelease({
+      root,
+      git: reopenGit,
+      gh: reopenGh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: Date.parse('2026-12-14T05:00:00.000Z'),
+    })
+    expect(scanned.phase).toBe('completed')
+    expect((await readReleaseState(root))?.phase).toBe('completed')
     const head = 'a1'.repeat(20)
     const base = 'b0'.repeat(20)
     const direct = 'c1'.repeat(20)

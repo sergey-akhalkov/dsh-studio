@@ -9,6 +9,7 @@ import {
   readReleaseState,
   updateReleaseState,
 } from '../src/host/release-state.ts'
+import { statusRelease } from '../src/host/release-status.ts'
 import { buildReleaseTool } from '../src/host/release-tool.ts'
 import { backlogTaskMarker, registryIdOf } from '../src/host/schedule.ts'
 import { writeTaskBinding } from '../src/host/state.ts'
@@ -62,6 +63,14 @@ function planStub(extra?: {
   readonly logSubject?: string
   readonly logBody?: string
   readonly incidentIssues?: Array<Record<string, unknown>>
+  readonly tagTarget?: () => string | undefined
+  readonly accepted?: {
+    readonly sha: string
+    readonly version: string
+    readonly message: string
+    readonly diffLog?: string
+    readonly files?: Readonly<Record<string, string>>
+  }
 }): Stub {
   return new Stub((command, args) => {
     if (command === process.execPath) {
@@ -140,7 +149,24 @@ function planStub(extra?: {
     if (args[0] === 'rev-parse' && args[1] === '--verify') {
       const ref = args.find((entry) => entry.startsWith('refs/tags/')) ?? ''
       if (ref.startsWith('refs/tags/v1.2.3')) return ok(`${BASE}\n`)
+      const tag = extra?.tagTarget?.()
+      if (ref.startsWith('refs/tags/v1.2.4') && tag !== undefined) return ok(`${tag}\n`)
       return failed('missing')
+    }
+    if (
+      args[0] === 'rev-parse' &&
+      extra?.accepted !== undefined &&
+      args[1] === `${extra.accepted.sha}^{tree}`
+    ) {
+      return ok(`${TREE}\n`)
+    }
+    if (
+      args[0] === 'rev-list' &&
+      extra?.accepted !== undefined &&
+      args.includes('--parents') &&
+      args[args.length - 1] === extra.accepted.sha
+    ) {
+      return ok(`${extra.accepted.sha} ${HEAD}\n`)
     }
     if (args[0] === 'rev-parse' && (args[1] ?? '').startsWith('refs/tags/')) {
       return ok(`${BASE}\n`)
@@ -148,6 +174,12 @@ function planStub(extra?: {
     if (args[0] === 'merge-base') return ok()
     if (args[0] === 'show') {
       const spec = args[1] ?? ''
+      if (extra?.accepted !== undefined && spec === `${extra.accepted.sha}:package.json`) {
+        return ok(JSON.stringify({ version: extra.accepted.version }))
+      }
+      if (extra?.accepted?.files?.[spec] !== undefined) {
+        return ok(extra.accepted.files[spec] ?? '')
+      }
       const path = spec.slice(spec.indexOf(':') + 1)
       if (path === 'package.json' || path === 'packages/setup/package.json') {
         return ok(JSON.stringify({ version: '1.2.3' }))
@@ -155,8 +187,22 @@ function planStub(extra?: {
       return failed('missing')
     }
     if (args[0] === 'log') {
+      if (args.includes('--diff-filter=A')) {
+        return ok(
+          extra?.accepted !== undefined &&
+            args.some((arg) => arg.endsWith(`..${extra.accepted?.sha ?? ''}`))
+            ? (extra.accepted.diffLog ?? '')
+            : '',
+        )
+      }
+      if (args.some((arg) => arg.startsWith('--grep='))) {
+        return ok(
+          extra?.accepted === undefined
+            ? ''
+            : `${extra.accepted.sha}\u001f${extra.accepted.message}\u001e\n`,
+        )
+      }
       if (extra?.logSubject === undefined) return ok('')
-      if (args.includes('--diff-filter=A')) return ok('')
       if ((args[1] ?? '').includes('%b')) return ok(`${HEAD}\x1f${extra.logBody ?? ''}\x1e\n`)
       return ok(`${HEAD}\x1f${extra.logSubject}\x1e\n`)
     }
@@ -555,6 +601,118 @@ describe('backlog_release Host tool', () => {
     expect(state?.preparedTree).toBe(TREE)
     expect(state?.workflowRun?.id).toBe(99)
     expect(state?.expectedIssues).toEqual([7])
+  })
+
+  it('recovers an accepted release from remote evidence when a scheduled plan is blocked after lost state', async () => {
+    const root = await tempRoot()
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+    let releasePublished = false
+    let issueClosed = false
+    const incidentIssues: Array<Record<string, unknown>> = []
+    const stub = planStub({
+      logSubject: 'fix: update',
+      logBody: 'Unresolved compatibility concern: the plugin API change is undecided',
+      incidentIssues,
+      accepted: {
+        sha: COMMIT,
+        version: '1.2.4',
+        message,
+        diffLog: `${proposal}\n`,
+        files: { [`${COMMIT}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
+      },
+      releaseView: () =>
+        releasePublished
+          ? ok(
+              JSON.stringify({
+                tagName: 'v1.2.4',
+                url: 'https://github.com/owner/repo/releases/tag/v1.2.4',
+                isDraft: false,
+              }),
+            )
+          : failed('not found'),
+      tagTarget: () => (releasePublished ? COMMIT : undefined),
+      issueView: () =>
+        ok(
+          JSON.stringify({
+            number: 7,
+            state: issueClosed ? 'CLOSED' : 'OPEN',
+            labels: [],
+          }),
+        ),
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const tool = toolFor(root, stub, config)
+    const planned = (await tool.execute({ action: 'plan' }, scheduledExec(root))) as {
+      plan: { decision: string }
+      state?: { phase: string; preparedCommit?: string; expectedIssues?: number[] }
+    }
+    expect(planned.plan.decision).toBe('blocked')
+    expect(planned.state).toMatchObject({
+      phase: 'ci_pending',
+      preparedCommit: COMMIT,
+      expectedIssues: [7],
+    })
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'ci_pending',
+      preparedCommit: COMMIT,
+      expectedIssues: [7],
+    })
+    expect(incidentIssues).toHaveLength(0)
+    releasePublished = true
+    issueClosed = true
+    const completed = await statusRelease({
+      root,
+      git: stub,
+      gh: stub,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW + 60_000,
+    })
+    expect(completed.phase).toBe('completed')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'completed',
+      preparedCommit: COMMIT,
+    })
+  })
+
+  it('preserves a saved planned state when a scheduled plan is blocked after restart', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => ({
+      ...initialReleaseState({
+        repository: 'owner/repo',
+        occurrence: '2026-12-14',
+        runId: 'run-1',
+        baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+        head: HEAD,
+        version: '1.2.4',
+        expectedIssues: [7],
+        phase: 'planned',
+        now: NOW,
+      }),
+    }))
+    const stub = planStub({
+      logSubject: 'fix: update',
+      logBody: 'Unresolved compatibility concern: the plugin API change is undecided',
+      incidentIssues: [],
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const tool = toolFor(root, stub, config)
+    const result = (await tool.execute({ action: 'plan' }, scheduledExec(root))) as {
+      plan: { decision: string }
+    }
+    expect(result.plan.decision).toBe('blocked')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'planned',
+      occurrence: '2026-12-14',
+      version: '1.2.4',
+    })
   })
 
   it('runs an explicitly enabled extra release-kind job through its bound task', async () => {

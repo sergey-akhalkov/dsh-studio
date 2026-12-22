@@ -24,6 +24,7 @@ interface Job {
 const root = join(import.meta.dirname, '..', '..')
 const workflowDir = join(root, '.github', 'workflows')
 const document = parse(readFileSync(join(workflowDir, 'release.yml'), 'utf8')) as {
+  'run-name'?: string
   on?: Record<string, unknown>
   jobs?: Record<string, Job>
   permissions?: Record<string, string>
@@ -50,6 +51,9 @@ describe('release workflow', () => {
     expect(jobs.publish?.needs).toBe('gate')
     expect(jobs.release?.needs).toEqual(['gate', 'publish'])
     expect(jobs['close-issues']?.needs).toEqual(['gate', 'release'])
+    expect(document['run-name']).toContain(
+      "format('release recovery {0} {1}', inputs.resume_sha, inputs.resume_stage)",
+    )
   })
 
   it('publishes only a version whose tag does not exist yet', () => {
