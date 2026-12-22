@@ -132,6 +132,9 @@ function fixture(input: Scenario = {}) {
         ]),
       )
     }
+    if (args[0] === 'api' && (args.at(-1) ?? '').includes('/pulls?')) {
+      return ok('[]')
+    }
     if (args[0] === 'release' && args[1] === 'view') {
       if (input.release === undefined) return failed(input.releaseError ?? 'release not found')
       return ok(

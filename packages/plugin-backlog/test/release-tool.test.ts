@@ -237,6 +237,7 @@ function publishStub(): Stub {
           ]),
         )
       }
+      if (args[0] === 'api' && (args.at(-1) ?? '').includes('/pulls?')) return ok('[]')
       return failed(`unexpected gh ${args.join(' ')}`)
     }
     if (command !== 'git') return failed(`unexpected ${command}`)
