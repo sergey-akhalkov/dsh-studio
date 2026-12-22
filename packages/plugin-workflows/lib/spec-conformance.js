@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
 import { parseDocument } from 'yaml';
 import { isInside } from './fs-change.js';
@@ -407,6 +407,14 @@ export function integrationConformanceLedgerDetail(record, expected) {
  */
 export async function integrationConformanceRecordError(input) {
     const changeDir = join(input.workspace, 'openspec', 'changes', input.change);
+    // Archived history keeps its records untouched; only active changes are checked.
+    try {
+        if (!(await stat(changeDir)).isDirectory())
+            return undefined;
+    }
+    catch {
+        return undefined;
+    }
     const skipSpecs = await declaresSkipSpecs(changeDir);
     const derived = await readExpectedConformance(changeDir, { skipSpecs });
     if (!derived.ok) {

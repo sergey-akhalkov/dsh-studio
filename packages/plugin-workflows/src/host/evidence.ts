@@ -1153,17 +1153,26 @@ async function recordCheck(
         item,
       )
     }
-    const conformanceError = await integrationConformanceRecordError({
-      workspace: context.workspace,
-      change: changeText,
-      record,
-    })
-    if (conformanceError !== undefined) {
-      return mismatch(
-        `an explicit integration review cannot reuse a PASS without a complete current conformance ledger: ${conformanceError}; dispatch a new review`,
-        path.text,
-        item,
-      )
+  }
+  // Every active-change integration PASS, reused or checked as freshness
+  // evidence, must carry the complete all-met ledger for the current delta specs.
+  if (
+    record.verdict === 'PASS' &&
+    record.rule === 'integration-review' &&
+    record.phase === 'integration' &&
+    record.scope === 'whole'
+  ) {
+    const changeText =
+      change?.text ?? (typeof record.change === 'string' ? record.change : undefined)
+    if (changeText !== undefined) {
+      const conformanceError = await integrationConformanceRecordError({
+        workspace: context.workspace,
+        change: changeText,
+        record,
+      })
+      if (conformanceError !== undefined) {
+        return mismatch(conformanceError, path.text, item)
+      }
     }
   }
   // An explicit review start reopens an earlier ERROR so a retry can dispatch a

@@ -22,6 +22,7 @@ import {
   verifyMergeCommit,
   writeMergeState,
 } from '../src/host/merge-authorization.ts'
+import { readExpectedConformance } from '../src/host/spec-conformance.ts'
 import { taskIdOf } from '../src/host/tasks.ts'
 
 /**
@@ -142,6 +143,40 @@ async function integrationPass(
       ...extra,
     }),
   )
+}
+
+/** 57 requirements with one scenario each plus one bare requirement: 115 expected IDs. */
+const CONFORMANCE_SPEC = [
+  '## ADDED Requirements',
+  '',
+  ...Array.from({ length: 57 }, (_, index) => {
+    const n = index + 1
+    return `### Requirement: Feature ${n}\nImplemented.\n\n#### Scenario: Case ${n}\nVerified.\n`
+  }),
+  '### Requirement: Tail requirement\nImplemented.\n',
+].join('\n')
+
+async function conformanceRows(root: string): Promise<Record<string, unknown>[]> {
+  const derived = await readExpectedConformance(join(root, 'openspec', 'changes', 'auth'))
+  if (!derived.ok) throw new Error(derived.error)
+  expect(derived.expected.ids).toHaveLength(115)
+  return derived.expected.ids.map((id) => ({
+    id,
+    status: 'met',
+    evidence: 'src/engine.ts; vitest',
+  }))
+}
+
+async function updateIntegrationRecord(
+  root: string,
+  patch: Record<string, unknown>,
+): Promise<void> {
+  const path = '.dsh/workflows/records/integration-review/auth/integration.json'
+  const record = JSON.parse(await readFile(join(root, ...path.split('/')), 'utf8')) as Record<
+    string,
+    unknown
+  >
+  await write(root, path, `${JSON.stringify({ ...record, ...patch })}\n`)
 }
 
 /** An active change with a committed plan and approval and a current spec PASS. */
@@ -1681,6 +1716,142 @@ describe('managed merge authorization', () => {
         change: 'auth',
         branch: 'work',
         base: 'base2',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
+  })
+
+  it('requires the complete current conformance ledger to authorize an active change merge', async () => {
+    const { root } = await approvedChange()
+    await write(root, 'openspec/changes/auth/specs/workflows/spec.md', CONFORMANCE_SPEC)
+    const reviewed = await commit(root, 'delta spec')
+    await specPass(root)
+    const rows = await conformanceRows(root)
+    git(root, 'branch', 'work', reviewed)
+    git(root, 'checkout', 'work')
+    git(root, 'branch', 'base', reviewed)
+    const authorize = () =>
+      authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      })
+    const status = () => integrationConformanceStatus({ workspace: root, change: 'auth' })
+    await integrationPass(root, reviewed, { conformance: rows })
+    expect(await authorize()).toEqual({ ok: true })
+    expect(await status()).toEqual({ ok: true })
+    // A ledger missing the last of 115 required rows must not authorize a merge.
+    await integrationPass(root, reviewed, { conformance: rows.slice(0, 114) })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('does not match the current expected IDs'),
+    })
+    expect(await status()).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('does not match the current expected IDs'),
+    })
+    // A record that predates the conformance ledger must not authorize a merge.
+    await integrationPass(root, reviewed, { conformance: undefined })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('predates the conformance ledger'),
+    })
+    expect(await status()).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('predates the conformance ledger'),
+    })
+    await integrationPass(root, reviewed, { conformance: rows })
+    expect(await authorize()).toEqual({ ok: true })
+    expect(await status()).toEqual({ ok: true })
+  })
+
+  it('requires the complete ledger on a clean base update and authorizes with the full ledger', async () => {
+    const { root } = await approvedChange()
+    await write(root, 'openspec/changes/auth/specs/workflows/spec.md', CONFORMANCE_SPEC)
+    const reviewed = await commit(root, 'delta spec')
+    await specPass(root)
+    const rows = await conformanceRows(root)
+    await integrationPass(root, reviewed, { conformance: rows })
+    git(root, 'branch', 'work', reviewed)
+    git(root, 'branch', 'base', reviewed)
+    git(root, 'checkout', 'base')
+    await write(root, 'src/engine.ts', 'export const engine = 2\n')
+    await commit(root, 'base advances an owned path')
+    git(root, 'checkout', 'work')
+    const updated = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: defaultGit,
+    })
+    expect(updated).toMatchObject({ ok: true, transition: 'updated' })
+    const authorize = () =>
+      authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      })
+    const status = () => integrationConformanceStatus({ workspace: root, change: 'auth' })
+    const coverage = () =>
+      verifyIntegrationCoverage({ workspace: root, change: 'auth', runGit: defaultGit })
+    await updateIntegrationRecord(root, { conformance: rows.slice(0, 114) })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('does not match the current expected IDs'),
+    })
+    expect(await status()).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('does not match the current expected IDs'),
+    })
+    expect(await coverage()).toMatchObject({ ok: false })
+    await updateIntegrationRecord(root, { conformance: undefined })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('predates the conformance ledger'),
+    })
+    expect(await status()).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('predates the conformance ledger'),
+    })
+    await updateIntegrationRecord(root, { conformance: rows })
+    expect(await coverage()).toMatchObject({ ok: true, cleanTransition: true })
+    expect(await status()).toEqual({ ok: true })
+    expect(await authorize()).toEqual({ ok: true })
+  })
+
+  it('authorizes fast-forward and merge pairs with the complete ledger', async () => {
+    const { root, head } = await approvedChange()
+    await write(root, 'openspec/changes/auth/specs/workflows/spec.md', CONFORMANCE_SPEC)
+    const reviewed = await commit(root, 'delta spec')
+    await specPass(root)
+    const rows = await conformanceRows(root)
+    await integrationPass(root, reviewed, { conformance: rows })
+    git(root, 'branch', 'work', reviewed)
+    git(root, 'branch', 'base-ff', head)
+    git(root, 'checkout', '-b', 'base', reviewed)
+    await write(root, 'base.txt', 'base\n')
+    await commit(root, 'base advance')
+    git(root, 'checkout', 'work')
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base-ff',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
         runGit: defaultGit,
       }),
     ).toEqual({ ok: true })
