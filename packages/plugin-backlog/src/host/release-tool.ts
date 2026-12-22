@@ -267,6 +267,17 @@ export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
               lastErrorStage: 'plan',
               lastError: plan.reason,
             })
+            // Reconcile remote evidence before persisting a plan block so an
+            // accepted release is recovered instead of hidden by the block.
+            await statusRelease({
+              root,
+              git: deps.git,
+              gh: deps.gh,
+              token,
+              ...(repository === undefined ? {} : { repository }),
+              now: nowMs,
+              ...(signal === undefined ? {} : { signal }),
+            })
             const persisted = await updateReleaseState(root, (current) => {
               if (
                 current !== undefined &&
@@ -285,15 +296,22 @@ export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
               }
               return blocked
             })
-            await statusRelease({
-              root,
-              git: deps.git,
-              gh: deps.gh,
-              token,
-              ...(repository === undefined ? {} : { repository }),
-              now: nowMs,
-              ...(signal === undefined ? {} : { signal }),
-            })
+            if (
+              persisted !== undefined &&
+              persisted.phase === 'blocked' &&
+              persisted.lastErrorStage === 'plan' &&
+              persisted.runId === blocked.runId
+            ) {
+              await statusRelease({
+                root,
+                git: deps.git,
+                gh: deps.gh,
+                token,
+                ...(repository === undefined ? {} : { repository }),
+                now: nowMs,
+                ...(signal === undefined ? {} : { signal }),
+              })
+            }
             return { plan, enabled, ...(persisted === undefined ? {} : { state: persisted }) }
           }
         }

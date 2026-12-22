@@ -337,6 +337,33 @@ The automation SHALL persist recoverable release state under `.dsh/backlog/relea
 - **WHEN** local state is unavailable and remote evidence identifies an unfinished release
 - **THEN** automation reconstructs the pending release state before considering a new version
 
+#### Scenario: A scheduled plan finds a release accepted remotely while local state is missing
+
+- **WHEN** a scheduled plan is blocked and local release state is missing
+- **AND** remote evidence identifies an unfinished release
+- **THEN** automation reconstructs and reconciles that release first
+- **AND** it persists a new plan block only when no release requires reconciliation
+
+#### Scenario: A recovered release reaches the two-hour threshold after a phase change
+
+- **WHEN** local state is missing and an accepted release is first observed in `ci_pending`
+- **AND** a later reconciliation observes `closing_issues` exactly two hours after that observation
+- **THEN** the publication deadline remains anchored at the first confirmed observation
+- **AND** an escalation incident is recorded
+
+#### Scenario: A completed release has a reopened issue
+
+- **WHEN** a release has completed and an eligible released issue is reopened later
+- **THEN** reconciliation keeps the release completed
+- **AND** the reopened issue does not block the next daily release
+
+#### Scenario: A confirmed recovery dispatch supersedes an original failed run
+
+- **WHEN** the original release workflow run failed
+- **AND** a later successful `workflow_dispatch` is confirmed by its run name for the original release SHA and a verified stage
+- **THEN** status reconciles issue completion instead of keeping the failure
+- **AND** an unconfirmed failure still escalates immediately
+
 #### Scenario: A tag exists without its release
 
 - **WHEN** the expected tag points to the intended release commit and its GitHub Release is missing
