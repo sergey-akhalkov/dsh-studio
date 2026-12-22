@@ -411,6 +411,9 @@ describe('release notes', () => {
       'Fixed CSV export in Microsoft Excel Online.',
       'Updated Microsoft Excel export handling.',
       'Windows Server update fixes export.',
+      'The Windows Server installer works.',
+      'Our Windows Server tests succeeded.',
+      'Added Windows Server support.',
       'Improved login flow for Microsoft Excel Online.',
       'Improved GitHub App authentication for Microsoft Excel Online.',
       'Added support for Slack and Zoom.',
@@ -424,6 +427,8 @@ describe('release notes', () => {
     for (const summary of [
       'Windows Server and Microsoft Excel.',
       'Windows Server. Windows Server.',
+      'Windows Defender and Microsoft Excel.',
+      'Windows Defender. Windows Defender.',
     ]) {
       expect(validateReleaseNotes(notes.replace('A patch release.', summary), evidence)).toContain(
         'the notes omit a meaningful English summary',
