@@ -625,6 +625,7 @@ describe('managed merge host services', () => {
         reviewedHead,
         verdict: 'PASS',
         findings: [],
+        conformance: [],
         target: { provider: 'spawn' },
         time: '2026-01-01T00:00:00.000Z',
       }),
@@ -21882,7 +21883,7 @@ describe('review status service integration unit', () => {
     await mkdir(record, { recursive: true })
     await writeFile(
       join(record, 'integration.json'),
-      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', verdict: 'PASS', digest, findings: [], reviewer: 'codex', target: { provider: 'codex-subagent', model: 'gpt-5.1-codex' }, time: '2026-11-08T00:00:00.000Z' })}\n`,
+      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', verdict: 'PASS', digest, findings: [], conformance: [], reviewer: 'codex', target: { provider: 'codex-subagent', model: 'gpt-5.1-codex' }, time: '2026-11-08T00:00:00.000Z' })}\n`,
       'utf8',
     )
     const host = fakeHost(workspace)
