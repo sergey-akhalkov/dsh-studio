@@ -417,6 +417,8 @@ describe('release notes', () => {
       'Improved login flow for Microsoft Excel Online.',
       'Improved GitHub App authentication for Microsoft Excel Online.',
       'Added support for Slack and Zoom.',
+      'Installing Windows Defender works.',
+      'Installing Microsoft Excel failed.',
     ]) {
       expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toEqual([])
     }
@@ -429,6 +431,8 @@ describe('release notes', () => {
       'Windows Server. Windows Server.',
       'Windows Defender and Microsoft Excel.',
       'Windows Defender. Windows Defender.',
+      'My Files and Microsoft Excel.',
+      'Build Tools for Visual Studio.',
     ]) {
       expect(validateReleaseNotes(notes.replace('A patch release.', summary), evidence)).toContain(
         'the notes omit a meaningful English summary',

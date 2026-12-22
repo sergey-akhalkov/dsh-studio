@@ -352,6 +352,8 @@ describe('release commit message parsing', () => {
       'Windows Server. Windows Server.',
       'Windows Defender and Microsoft Excel.',
       'Windows Defender. Windows Defender.',
+      'My Files and Microsoft Excel.',
+      'Build Tools for Visual Studio.',
       '**Fixed export** with _Excel_.',
       '+\nFixed CSV export.',
       '1.\nFixed CSV export.',
@@ -382,7 +384,15 @@ describe('release commit message parsing', () => {
       'The Windows Server installer works.',
       'Our Windows Server tests succeeded.',
       'Added Windows Server support.',
+      'Installing Windows Defender works.',
+      'Installing Microsoft Excel failed.',
     ]) {
+      expect(
+        validateAutomatedReleaseCommit({
+          ...base,
+          notesContent: NOTES.replace('A patch release.', summary),
+        }),
+      ).toEqual([])
       const safe = check({
         command: fixture({
           message: messageFor(),
