@@ -94,6 +94,10 @@ export interface ReleaseState {
 export type ReleaseReport = Readonly<Record<string, unknown>>
 
 const SECRET_KEY = /token|authorization|private.?key|secret|password|credential/iu
+const REDACTED = '[REDACTED]'
+const SENSITIVE_HEADER_SOURCE =
+  '(?:(?:proxy[-_]?)?authorization|(?:[A-Za-z0-9]+[-_])*(?:token|secret|password|credential|api[-_]?key|private[-_]?key|cookie))'
+const SENSITIVE_HEADER_NAME = new RegExp(`^${SENSITIVE_HEADER_SOURCE}$`, 'iu')
 const MAX_STRING = 4000
 const MAX_ARRAY = 100
 const MAX_KEYS = 100
@@ -122,9 +126,241 @@ export function releaseRunIdProblem(
   return undefined
 }
 
-/** Remove authentication material from diagnostic strings before persisting them. */
-export function redactReleaseSecrets(text: string): string {
-  return text
+const JSON_ESCAPES: Readonly<Record<string, string>> = {
+  '"': '"',
+  '\\': '\\',
+  '/': '/',
+  b: '\b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+}
+
+function decodeJsonEscapes(text: string): string {
+  return text.replace(
+    /\\(["\\/bfnrt])/gu,
+    (_match, escaped: string) => JSON_ESCAPES[escaped] ?? escaped,
+  )
+}
+
+function addSecretCandidate(raw: string, add: (secret: string) => void): void {
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed === REDACTED) return
+  add(trimmed)
+  const scheme = /^(?:bearer|basic|token)\s+(.+)$/isu.exec(trimmed)
+  if (scheme !== null) {
+    const credential = (scheme[1] ?? '').trim()
+    if (credential !== '' && credential !== REDACTED) add(credential)
+  }
+}
+
+/** Read a quoted, bracketed, or bare header value and return the position after it. */
+function collectHeaderValue(
+  text: string,
+  start: number,
+  add: (raw: string) => void,
+): number | undefined {
+  let index = start
+  while (index < text.length && /\s/u.test(text.charAt(index))) index += 1
+  const first = text.charAt(index)
+  if (first === '"' || first === "'") {
+    const quote = first
+    let cursor = index + 1
+    let value = ''
+    while (cursor < text.length) {
+      const char = text.charAt(cursor)
+      if (char === '\\' && cursor + 1 < text.length) {
+        value += text.charAt(cursor + 1)
+        cursor += 2
+        continue
+      }
+      if (char === quote) {
+        add(value)
+        return cursor + 1
+      }
+      value += char
+      cursor += 1
+    }
+    return undefined
+  }
+  if (first === '[') {
+    let depth = 0
+    for (let cursor = index; cursor < text.length; cursor += 1) {
+      const char = text.charAt(cursor)
+      if (char === '[') depth += 1
+      else if (char === ']') {
+        depth -= 1
+        if (depth === 0) {
+          const inner = text.slice(index + 1, cursor)
+          let matched = false
+          for (const match of inner.matchAll(/(["'])((?:\\.|(?!\1)[\s\S])*?)\1/gu)) {
+            matched = true
+            add((match[2] ?? '').replace(/\\(.)/gu, '$1'))
+          }
+          if (!matched) {
+            for (const part of inner.split(',')) {
+              const item = part.trim()
+              if (item !== '') add(item)
+            }
+          }
+          return cursor + 1
+        }
+      }
+    }
+    return undefined
+  }
+  if (first === '{') return undefined
+  const match = /^(?:(?:bearer|basic|token)\s+)?[^\s,;'"`\\}[\]@]+/iu.exec(text.slice(index))
+  if (match === null) return undefined
+  add(match[0])
+  return index + match[0].length
+}
+
+function collectHeaderSecrets(text: string, add: (secret: string) => void): void {
+  const addValue = (raw: string): void => {
+    addSecretCandidate(raw, add)
+  }
+  const keyValue = new RegExp(
+    `(?<![A-Za-z0-9_-])["']?(${SENSITIVE_HEADER_SOURCE})["']?(?![A-Za-z0-9_-])\\s*[:=]\\s*`,
+    'giu',
+  )
+  for (const match of text.matchAll(keyValue)) {
+    collectHeaderValue(text, (match.index ?? 0) + match[0].length, addValue)
+  }
+  const pair = new RegExp(
+    `(?<![A-Za-z0-9_-])["']?name["']?(?![A-Za-z0-9_-])\\s*[:=]\\s*["']?(${SENSITIVE_HEADER_SOURCE})(?![A-Za-z0-9_-])["']?\\s*[,;]\\s*["']?value["']?(?![A-Za-z0-9_-])\\s*[:=]\\s*`,
+    'giu',
+  )
+  for (const match of text.matchAll(pair)) {
+    collectHeaderValue(text, (match.index ?? 0) + match[0].length, addValue)
+  }
+  const valueKey = /(?<![A-Za-z0-9_-])["']?value["']?(?![A-Za-z0-9_-])\s*[:=]\s*/giu
+  const nameAfterValue = new RegExp(
+    `^\\s*[,;]?\\s*["']?name["']?(?![A-Za-z0-9_-])\\s*[:=]\\s*["']?${SENSITIVE_HEADER_SOURCE}(?![A-Za-z0-9_-])["']?`,
+    'iu',
+  )
+  for (const match of text.matchAll(valueKey)) {
+    const values: string[] = []
+    const end = collectHeaderValue(text, (match.index ?? 0) + match[0].length, (raw) => {
+      values.push(raw)
+    })
+    if (end === undefined || values.length === 0) continue
+    if (!nameAfterValue.test(text.slice(end, end + 240))) continue
+    for (const value of values) addValue(value)
+  }
+  const tuple = new RegExp(`["'](${SENSITIVE_HEADER_SOURCE})(?![A-Za-z0-9_-])["']\\s*,\\s*`, 'giu')
+  for (const match of text.matchAll(tuple)) {
+    const values: string[] = []
+    const end = collectHeaderValue(text, (match.index ?? 0) + match[0].length, (raw) => {
+      values.push(raw)
+    })
+    if (end === undefined || values.length === 0) continue
+    // `"Authorization", "value": ...` is an object property pair, not a header tuple.
+    if (text.slice(end).trimStart().startsWith(':')) continue
+    for (const value of values) addValue(value)
+  }
+}
+
+function collectSecretsFromText(text: string, secrets: Set<string>): void {
+  const add = (secret: string): void => {
+    secrets.add(secret)
+  }
+  let variant = text
+  for (let depth = 0; depth < 4; depth += 1) {
+    collectHeaderSecrets(variant, add)
+    const decoded = decodeJsonEscapes(variant)
+    if (decoded === variant) break
+    variant = decoded
+  }
+}
+
+function collectSensitiveEntrySecrets(entry: unknown, secrets: Set<string>): void {
+  const add = (secret: string): void => {
+    secrets.add(secret)
+  }
+  if (typeof entry === 'string') {
+    addSecretCandidate(entry, add)
+    collectSecretsFromText(entry, secrets)
+    return
+  }
+  if (Array.isArray(entry)) {
+    for (const item of entry.slice(0, MAX_ARRAY)) {
+      if (typeof item === 'string') addSecretCandidate(item, add)
+      else collectStructuredSecrets(item, secrets, 1)
+    }
+    return
+  }
+  collectStructuredSecrets(entry, secrets, 1)
+}
+
+/** Gather credentials from structured fields so echoes elsewhere in the record are scrubbed too. */
+function collectStructuredSecrets(value: unknown, secrets: Set<string>, depth = 0): void {
+  if (typeof value === 'string') {
+    collectSecretsFromText(value, secrets)
+    return
+  }
+  if (depth >= 4 || value === null || typeof value !== 'object') return
+  if (Array.isArray(value)) {
+    const items = value.slice(0, MAX_ARRAY)
+    if (
+      items.length === 2 &&
+      typeof items[0] === 'string' &&
+      SENSITIVE_HEADER_NAME.test(items[0])
+    ) {
+      collectSensitiveEntrySecrets(items[1], secrets)
+      return
+    }
+    for (const item of items) collectStructuredSecrets(item, secrets, depth + 1)
+    return
+  }
+  if (!isRecord(value)) return
+  const headerPair = typeof value.name === 'string' && SENSITIVE_HEADER_NAME.test(value.name)
+  for (const [key, entry] of Object.entries(value).slice(0, MAX_KEYS)) {
+    if (headerPair && key === 'value') {
+      collectSensitiveEntrySecrets(entry, secrets)
+      continue
+    }
+    if (SENSITIVE_HEADER_NAME.test(key) || SECRET_KEY.test(key)) {
+      collectSensitiveEntrySecrets(entry, secrets)
+      continue
+    }
+    collectStructuredSecrets(entry, secrets, depth + 1)
+  }
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
+function applyReleaseRedaction(text: string, secrets: ReadonlySet<string>): string {
+  const replacements = new Set<string>()
+  const addReplacement = (value: string): void => {
+    if (value !== '' && value !== REDACTED) replacements.add(value)
+  }
+  for (const secret of secrets) {
+    let encoded = secret
+    for (let level = 0; level < 3; level += 1) {
+      addReplacement(encoded)
+      const next = JSON.stringify(encoded).slice(1, -1)
+      if (next === encoded) break
+      encoded = next
+    }
+    if (secret.includes('/')) addReplacement(secret.replace(/\//gu, '\\/'))
+  }
+  let result = text
+  for (const replacement of [...replacements].sort((left, right) => right.length - left.length)) {
+    if (replacement.length < 4) {
+      const pattern = new RegExp(
+        `(?<![A-Za-z0-9_])${escapeRegExp(replacement)}(?![A-Za-z0-9_])`,
+        'gu',
+      )
+      result = result.replace(pattern, REDACTED)
+    } else {
+      result = result.split(replacement).join(REDACTED)
+    }
+  }
+  return result
     .replace(
       /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gu,
       '[REDACTED PRIVATE KEY]',
@@ -149,24 +385,34 @@ export function redactReleaseSecrets(text: string): string {
     .replace(/\bx-access-token:[^@\s]+@/giu, 'x-access-token:[REDACTED]@')
 }
 
+function redactWithKnownSecrets(text: string, known: ReadonlySet<string>): string {
+  const secrets = new Set(known)
+  collectSecretsFromText(text, secrets)
+  return applyReleaseRedaction(text, secrets)
+}
+
+/** Remove authentication material from diagnostic strings before persisting them. */
+export function redactReleaseSecrets(text: string): string {
+  return redactWithKnownSecrets(text, new Set())
+}
+
 function sanitizeState(state: ReleaseState): ReleaseState {
+  const secrets = new Set<string>()
+  collectStructuredSecrets(state, secrets)
+  const redact = (text: string): string => redactWithKnownSecrets(text, secrets)
   return {
     ...state,
-    ...(state.lastErrorStage === undefined
-      ? {}
-      : { lastErrorStage: redactReleaseSecrets(state.lastErrorStage) }),
-    ...(state.lastError === undefined ? {} : { lastError: redactReleaseSecrets(state.lastError) }),
+    ...(state.lastErrorStage === undefined ? {} : { lastErrorStage: redact(state.lastErrorStage) }),
+    ...(state.lastError === undefined ? {} : { lastError: redact(state.lastError) }),
     ...(state.workflowRun === undefined
       ? {}
       : {
           workflowRun: {
             ...state.workflowRun,
-            ...(state.workflowRun.url === undefined
-              ? {}
-              : { url: redactReleaseSecrets(state.workflowRun.url) }),
+            ...(state.workflowRun.url === undefined ? {} : { url: redact(state.workflowRun.url) }),
             ...(state.workflowRun.name === undefined
               ? {}
-              : { name: redactReleaseSecrets(state.workflowRun.name) }),
+              : { name: redact(state.workflowRun.name) }),
           },
         }),
     ...(state.escalation === undefined
@@ -174,13 +420,11 @@ function sanitizeState(state: ReleaseState): ReleaseState {
       : {
           escalation: {
             ...state.escalation,
-            marker: redactReleaseSecrets(state.escalation.marker),
-            ...(state.escalation.url === undefined
-              ? {}
-              : { url: redactReleaseSecrets(state.escalation.url) }),
+            marker: redact(state.escalation.marker),
+            ...(state.escalation.url === undefined ? {} : { url: redact(state.escalation.url) }),
             ...(state.escalation.lastSubstantive === undefined
               ? {}
-              : { lastSubstantive: redactReleaseSecrets(state.escalation.lastSubstantive) }),
+              : { lastSubstantive: redact(state.escalation.lastSubstantive) }),
           },
         }),
   }
@@ -365,18 +609,31 @@ export async function updateReleaseState(
   })
 }
 
-function bounded(value: unknown, depth = 0): unknown {
+function bounded(value: unknown, secrets: ReadonlySet<string>, depth = 0): unknown {
   if (value === null || typeof value === 'boolean' || typeof value === 'number') return value
-  if (typeof value === 'string') return redactReleaseSecrets(value).slice(0, MAX_STRING)
+  if (typeof value === 'string') return redactWithKnownSecrets(value, secrets).slice(0, MAX_STRING)
   if (depth >= 4) return undefined
   if (Array.isArray(value)) {
-    return value.slice(0, MAX_ARRAY).map((entry) => bounded(entry, depth + 1))
+    const items = value.slice(0, MAX_ARRAY)
+    if (
+      items.length === 2 &&
+      typeof items[0] === 'string' &&
+      SENSITIVE_HEADER_NAME.test(items[0])
+    ) {
+      return [redactWithKnownSecrets(items[0], secrets), REDACTED]
+    }
+    return items.map((entry) => bounded(entry, secrets, depth + 1))
   }
   if (isRecord(value)) {
+    const headerPair = typeof value.name === 'string' && SENSITIVE_HEADER_NAME.test(value.name)
     const result: Record<string, unknown> = {}
     for (const [key, entry] of Object.entries(value).slice(0, MAX_KEYS)) {
       if (SECRET_KEY.test(key)) continue
-      const clean = bounded(entry, depth + 1)
+      if (headerPair && key === 'value') {
+        result[key] = REDACTED
+        continue
+      }
+      const clean = bounded(entry, secrets, depth + 1)
       if (clean !== undefined) result[key] = clean
     }
     return result
@@ -390,7 +647,9 @@ export async function writeReleaseReport(
   runId: string,
   report: ReleaseReport,
 ): Promise<void> {
-  const clean = bounded(report)
+  const secrets = new Set<string>()
+  collectStructuredSecrets(report, secrets)
+  const clean = bounded(report, secrets)
   await writeJsonFile(releaseReportFile(root, runId), isRecord(clean) ? clean : {})
 }
 
