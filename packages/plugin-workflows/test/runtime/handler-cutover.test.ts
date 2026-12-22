@@ -435,6 +435,111 @@ describe('handler zero-latency cutover', () => {
     }
   })
 
+  it('freezes first-close-attempt obligations when the turn ends by pending cap before timeout', async () => {
+    const realSetTimeout = globalThis.setTimeout
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const stop = new AbortController()
+    try {
+      await host.emit('agent/created', { agent: host.agent, source: 'fresh' })
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'do work' }] }],
+          signal: stop.signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      for (let index = 0; index < 4; index += 1) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${String(index)}`,
+            name: index === 0 ? 'write' : 'read',
+            arguments:
+              index === 0 ? { file_path: 'src/app.ts', content: 'x' } : { file_path: 'notes.md' },
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      await new Promise((resolve) => realSetTimeout(resolve, 100))
+      const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      try {
+        const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
+        }
+        // The next empty turn ends turn 1 before the 30-second preparation deadline.
+        await host.emit(
+          'agent/pre-step',
+          {
+            agent: host.agent,
+            turn: 2,
+            step: 1,
+            messages: [{ role: 'user', content: [{ type: 'text', text: 'next' }] }],
+            signal: new AbortController().signal,
+          },
+          async () => ({ kind: 'continue' }),
+        )
+      } finally {
+        await release().catch(() => undefined)
+      }
+      const runsDirectory = join(workspace, '.dsh', 'workflows', 'runs')
+      let failed: Array<{
+        definition: { id: string }
+        status: string
+        reason?: string
+        session: string
+        dedupeKey?: string
+        steps: Array<{ state: string; reason?: string }>
+      }> = []
+      for (let attempt = 0; attempt < 120; attempt += 1) {
+        const files = await readdir(runsDirectory).catch(() => [] as string[])
+        const runs = await Promise.all(
+          files
+            .filter((file) => file.endsWith('.json'))
+            .map(
+              async (file) =>
+                JSON.parse(await readFile(join(runsDirectory, file), 'utf8')) as {
+                  definition: { id: string }
+                  status: string
+                  reason?: string
+                  session: string
+                  dedupeKey?: string
+                  steps: Array<{ state: string; reason?: string }>
+                },
+            ),
+        )
+        failed = runs.filter(
+          (run) =>
+            run.status === 'failed' && run.reason === 'unfulfilled (close preparation timeout)',
+        )
+        if (failed.length >= 2) break
+        await new Promise((resolve) => realSetTimeout(resolve, 25))
+      }
+      expect(failed.map((run) => run.definition.id).sort()).toEqual(['retro', 'verify'])
+      for (const run of failed) {
+        expect(run.session).toBe('session-1')
+        expect(run.dedupeKey).toContain('\u0000turn\u0000session-1\u00001')
+        expect(
+          run.steps.every((step) => step.state === 'failed' && step.reason === run.reason),
+        ).toBe(true)
+      }
+      const journalText = await readFile(
+        join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl'),
+        'utf8',
+      ).catch(() => '')
+      expect(journalText).not.toContain('agent/turn-close-timeout')
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('revokes a pending close steer and its watchdog when the turn stops', async () => {
     const realSetTimeout = globalThis.setTimeout
     const workspace = await tempWorkspace()

@@ -10,6 +10,12 @@ import { runSubagentStep } from '../src/host/executors.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
 import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
 import { definitionsRegistry } from '../src/host/registry.ts'
+import {
+  type CloseTracker,
+  createCloseTracker,
+  emitWithCloseRetry,
+  withCloseTracker,
+} from './close-state-signal.ts'
 import { contributedIntake, openspecWorkflowAssets } from './intake-definition.ts'
 import {
   notifySettlement,
@@ -18,13 +24,16 @@ import {
 } from './settlement-signal.ts'
 
 const HOST_SIGNALS = new SettlementSignals()
+const HOST_CLOSE_TRACKERS = new WeakMap<object, CloseTracker>()
 
 function apply(
   ctx: never,
   config: Parameters<typeof applyHost>[1] = {},
   observers?: WorkflowsObservers,
 ): void {
-  applyHost(ctx, config, observers ?? HOST_SIGNALS.observers)
+  const base = observers ?? HOST_SIGNALS.observers
+  const tracker = HOST_CLOSE_TRACKERS.get(ctx as unknown as object)
+  applyHost(ctx, config, tracker === undefined ? base : withCloseTracker(base, tracker))
 }
 
 // The real profile installs the OpenSpec plugin's contribution beside the
@@ -340,6 +349,8 @@ describe('obligation engine live proxy', () => {
       session: { id: 'session-live', header: { origin: 'root' } },
       ctx: { on: () => () => {} },
       steer: (message: { content?: Array<{ text?: string }> }) => {
+        // steers pushed below; close tracker lives on ctx
+
         const text = message?.content?.[0]?.text
         if (typeof text === 'string') steers.push(text)
       },
@@ -420,6 +431,8 @@ describe('obligation engine live proxy', () => {
         return () => {}
       },
     }
+    const closeTracker = createCloseTracker()
+    HOST_CLOSE_TRACKERS.set(ctx, closeTracker)
     const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
       const dispatch = async (): Promise<unknown> => {
         // A pre-execute dispatch is a waterfall: each listener's `next` continues
@@ -440,18 +453,15 @@ describe('obligation engine live proxy', () => {
         notifySettlement()
         return result
       }
-      let outcome: unknown
-      for (let attempt = 0; attempt < 6000; attempt += 1) {
-        const steerStart = steers.length
-        outcome = await dispatch()
-        const addedPending = steers.slice(steerStart).some(isPendingSteer)
-        if (!addedPending && !transientText(outcome)) return outcome
-        for (let index = steers.length - 1; index >= steerStart; index -= 1) {
-          if (isPendingSteer(steers[index] ?? '')) steers.splice(index, 1)
-        }
-        await new Promise((resolve) => setTimeout(resolve, 5))
-      }
-      return outcome
+      return await emitWithCloseRetry({
+        name,
+        args,
+        dispatch,
+        steers,
+        tracker: closeTracker,
+        transient: transientText,
+        isPending: isPendingSteer,
+      })
     }
     const route = (path: string): Route => {
       const found = routes.find((entry) => entry.path === path)

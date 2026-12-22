@@ -14,6 +14,12 @@ import {
   OwnerIntakeFileStorage,
   ownerIntakeStateFile,
 } from '../../src/host/runtime/owner-intake-storage.ts'
+import {
+  type CloseTracker,
+  createCloseTracker,
+  emitWithCloseRetry,
+  withCloseTracker,
+} from '../close-state-signal.ts'
 
 const fsFaults = vi.hoisted(() => ({
   holdOwnerIntakeRead: undefined as Promise<void> | undefined,
@@ -148,6 +154,7 @@ interface TestHost {
   readonly other: TestAgent
   readonly steers: Array<{ readonly agentId: string; readonly text: string }>
   readonly toolDefinitions: Array<Record<string, unknown>>
+  readonly closeTracker: CloseTracker
   emit(name: string, ...args: unknown[]): Promise<unknown>
   emitOnce(name: string, ...args: unknown[]): Promise<unknown>
   preExecute(
@@ -166,6 +173,7 @@ function createHost(workspace: string): TestHost {
   const disposers: Array<() => unknown> = []
   const steers: Array<{ readonly agentId: string; readonly text: string }> = []
   const toolDefinitions: Array<Record<string, unknown>> = []
+  const closeTracker = createCloseTracker()
   const makeAgent = (id: string): TestAgent => ({
     id,
     session: { id, header: { origin: 'root' as const, cwd: workspace } },
@@ -256,34 +264,27 @@ function createHost(workspace: string): TestHost {
     return result
   }
   const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
-    for (let attempt = 0; attempt < 6000; attempt += 1) {
-      const steerStart = steers.length
-      const outcome = await emitOnce(name, ...args)
-      const added = steers.slice(steerStart)
-      const reason =
-        typeof outcome === 'object' && outcome !== null && 'reason' in outcome
-          ? String((outcome as { readonly reason?: unknown }).reason ?? '')
-          : typeof outcome === 'string'
-            ? outcome
-            : ''
-      const pendingSteer = added.some((steer) =>
-        steer.text.includes('workflows state is being prepared'),
-      )
-      if (
-        !pendingSteer &&
-        !reason.includes('workflows state is being prepared') &&
-        !reason.includes('workflows definitions are still loading')
-      ) {
-        return outcome
-      }
-      for (let index = steers.length - 1; index >= steerStart; index -= 1) {
-        if (steers[index]?.text.includes('workflows state is being prepared')) {
-          steers.splice(index, 1)
-        }
-      }
-      await new Promise((resolve) => setTimeout(resolve, 5))
-    }
-    throw new Error(`${name} did not settle into a decision`)
+    const outcome = await emitWithCloseRetry({
+      name,
+      args,
+      dispatch: () => emitOnce(name, ...args),
+      steers,
+      tracker: closeTracker,
+      transient: (result) => {
+        const reason =
+          typeof result === 'object' && result !== null && 'reason' in result
+            ? String((result as { readonly reason?: unknown }).reason ?? '')
+            : typeof result === 'string'
+              ? result
+              : ''
+        return (
+          reason.includes('workflows state is being prepared') ||
+          reason.includes('workflows definitions are still loading')
+        )
+      },
+      isPending: (steer) => steer.text.includes('workflows state is being prepared'),
+    })
+    return outcome
   }
   const host: TestHost = {
     ctx,
@@ -291,6 +292,7 @@ function createHost(workspace: string): TestHost {
     other,
     steers,
     toolDefinitions,
+    closeTracker,
     emit,
     emitOnce,
     async preExecute(agent, callId, name, args) {
@@ -315,7 +317,7 @@ function createHost(workspace: string): TestHost {
 
 function apply(host: TestHost, config: Record<string, unknown> = {}): void {
   process.env.DSH_WORKFLOWS_HOST_KEY = KEY
-  applyHost(host.ctx as never, config)
+  applyHost(host.ctx as never, config, withCloseTracker({}, host.closeTracker))
 }
 
 function textsFor(host: TestHost, agentId: string): string {
@@ -863,7 +865,7 @@ describe('owner-intake host wiring', () => {
     const workspace = await gitWorkspace()
     process.env.DSH_WORKFLOWS_HOST_KEY = 'not-a-valid-host-key'
     const host = createHost(workspace)
-    applyHost(host.ctx as never, {})
+    applyHost(host.ctx as never, {}, withCloseTracker({}, host.closeTracker))
     const archive = await host.preExecute(host.agent, 'archive-keyless', 'pwsh', {
       command: 'openspec archive auth',
     })

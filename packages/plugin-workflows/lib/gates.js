@@ -24,6 +24,12 @@ export function reviewDeliveryFor(states, session, turn, maxBlocks) {
             const state = stored();
             return state === undefined ? maxBlocks : Math.max(0, state.cap - state.used);
         },
+        tighten: (nextMaxBlocks) => {
+            const state = stored();
+            if (state === undefined)
+                return;
+            state.cap = Math.min(state.cap, nextMaxBlocks);
+        },
         spend: () => {
             const state = stored();
             if (state === undefined) {
@@ -123,11 +129,14 @@ function reviewObligationReached(run, definition) {
  */
 function reviewRefusal(input, stepId, text) {
     const delivery = input.delivery;
+    // A current shared-budget refusal fixes or lowers the turn's effective cap
+    // before its own delivery capacity is checked.
+    delivery?.tighten(input.maxBlocks);
     if (delivery !== undefined && delivery.remaining() <= 0) {
         return { kind: 'refuse', hold: false, run: input.run, stepId, text };
     }
-    delivery?.spend();
     input.agent.steer(text);
+    delivery?.spend();
     return { kind: 'refuse', hold: true, run: input.run, stepId, text };
 }
 /**

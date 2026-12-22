@@ -1,6 +1,6 @@
 import { type Definition } from './definitions.js';
 import { type ExecutionProjection } from './execution/projection.js';
-import type { WorkflowHealth } from './health.js';
+import { type WorkflowHealth } from './health.js';
 import type { Journal } from './journal.js';
 import type { WorkflowsMutationReceipt, WorkflowsMutationScope } from './mutation-receipts.js';
 import { type PhaseSpan } from './phases.js';

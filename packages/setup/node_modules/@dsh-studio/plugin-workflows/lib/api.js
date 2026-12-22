@@ -4,6 +4,7 @@ import { loadShippedDefinitions } from './definitions.js';
 import { MAX_REVIEW_RECORD_BYTES } from './evidence.js';
 import { unavailableExecutionProjection } from './execution/projection.js';
 import { isInside } from './fs-change.js';
+import { sanitizeCloseWarning } from './health.js';
 import { parseMutationReceipt } from './mutation-status.js';
 import { sanitizePhaseSpans } from './phases.js';
 import { sessionRuns } from './projection.js';
@@ -164,21 +165,46 @@ function liveWorkspaceOf(services, session) {
         return undefined;
     }
 }
-/** Every stored evaluation for a session: last one wins, plus the counters. */
+/** Positive multiplicity of one retained evaluation row; absent historical counts mean one. */
+function evaluationMultiplicity(evaluation) {
+    const count = evaluation.count;
+    return typeof count === 'number' && Number.isSafeInteger(count) && count > 0 ? count : 1;
+}
+/** Additive omitted-diagnostic counts on one stored journal record. */
+function omittedCounts(record) {
+    const rawCount = record.omittedCount;
+    const omittedCount = typeof rawCount === 'number' && Number.isSafeInteger(rawCount) && rawCount > 0 ? rawCount : 0;
+    const rawMatched = record.omittedMatched;
+    const omittedMatched = typeof rawMatched === 'number' && Number.isSafeInteger(rawMatched) && rawMatched > 0
+        ? Math.min(omittedCount, rawMatched)
+        : 0;
+    return { omittedCount, omittedMatched };
+}
+/**
+ * Every stored evaluation for a session: last one wins, plus weighted counters.
+ * Retained rows carry `count` (absent means one); compacted records also carry
+ * `omittedCount` and `omittedMatched`, which stay separate from attributed rows.
+ */
 async function lastEvaluations(services, workspace, session) {
     const latest = new Map();
+    let omittedCount = 0;
+    let omittedMatched = 0;
     let cursor = 0;
     for (;;) {
         const page = await services.journal.read(workspace, session, cursor, MAX_LIMIT);
         for (const record of page.records) {
+            const omitted = omittedCounts(record);
+            omittedCount += omitted.omittedCount;
+            omittedMatched += omitted.omittedMatched;
             for (const evaluation of record.triggers ?? []) {
+                const multiplicity = evaluationMultiplicity(evaluation);
                 const previous = latest.get(evaluation.id);
                 latest.set(evaluation.id, {
                     at: record.at,
                     matched: evaluation.matched,
                     reason: evaluation.reason,
-                    matchedCount: (previous?.matchedCount ?? 0) + (evaluation.matched ? 1 : 0),
-                    total: (previous?.total ?? 0) + 1,
+                    matchedCount: (previous?.matchedCount ?? 0) + (evaluation.matched ? multiplicity : 0),
+                    total: (previous?.total ?? 0) + multiplicity,
                 });
             }
         }
@@ -186,14 +212,16 @@ async function lastEvaluations(services, workspace, session) {
             break;
         cursor = Number(page.next);
     }
-    return latest;
+    return { latest, omittedCount, omittedMatched };
 }
 async function sessionHasMatched(services, workspace, session) {
     let cursor = 0;
     for (;;) {
         const page = await services.journal.read(workspace, session, cursor, MAX_LIMIT);
         for (const record of page.records) {
-            if (record.triggers?.some((evaluation) => evaluation.matched) === true) {
+            if (omittedCounts(record).omittedMatched > 0)
+                return true;
+            if (record.triggers?.some((evaluation) => evaluation.matched && evaluationMultiplicity(evaluation) > 0) === true) {
                 return true;
             }
         }
@@ -367,7 +395,9 @@ export function createWorkflowRoutes(services) {
             const resolved = resolveSession(services, request);
             if ('response' in resolved)
                 return resolved.response;
-            const evaluations = await lastEvaluations(services, resolved.workspace, resolved.session);
+            const { latest: evaluations, omittedCount, omittedMatched, } = await lastEvaluations(services, resolved.workspace, resolved.session);
+            // Omitted rows carry no trigger identity, so every attributed total may be missing some.
+            const incomplete = omittedCount > 0;
             const cached = services.definitionsFor?.(resolved.workspace) ?? [];
             const lastOf = (id) => {
                 const evaluation = evaluations.get(id);
@@ -395,6 +425,10 @@ export function createWorkflowRoutes(services) {
                 : (installed.get(definition.id)?.definition ?? definition);
             return json(200, {
                 session: resolved.session,
+                // Additive diagnostics: retained rows are weighted by count (absent = 1), while
+                // omitted outcomes stay unattributed and are never folded into a trigger total.
+                omittedCount,
+                omittedMatched,
                 triggers: [
                     ...(services.triggersFor?.() ??
                         services.triggers.map((trigger) => ({ trigger, source: 'shipped' }))).map(({ trigger, source, plugin }) => {
@@ -408,6 +442,7 @@ export function createWorkflowRoutes(services) {
                             ...(source === undefined ? {} : { source }),
                             ...(plugin === undefined ? {} : { plugin }),
                             ...(last === undefined ? {} : { last }),
+                            ...(incomplete ? { incomplete: true } : {}),
                             counts: countsOf(trigger.id),
                         };
                     }),
@@ -423,6 +458,7 @@ export function createWorkflowRoutes(services) {
                             dedupe: definition.trigger.dedupe,
                             source: 'workflow-definition',
                             ...(last === undefined ? {} : { last }),
+                            ...(incomplete ? { incomplete: true } : {}),
                             counts: countsOf(id),
                         };
                     }),
@@ -623,7 +659,10 @@ export function createWorkflowRoutes(services) {
             const health = services.healthFor(resolved.workspace);
             const matched = await sessionHasMatched(services, resolved.workspace, resolved.session);
             const lastEventAt = services.lastEventAtFor?.(resolved.session);
-            const { lastEventAt: _workspaceLastEvent, ...snapshot } = health.snapshot();
+            const { lastEventAt: _workspaceLastEvent, closeWarning, ...snapshot } = health.snapshot();
+            const scopedWarning = closeWarning !== undefined && closeWarning.session === resolved.session
+                ? sanitizeCloseWarning(closeWarning)
+                : undefined;
             let execution;
             if (services.executionStatusFor !== undefined) {
                 try {
@@ -639,6 +678,7 @@ export function createWorkflowRoutes(services) {
                 state: health.stateFor(matched, true),
                 ...snapshot,
                 ...(lastEventAt === undefined ? {} : { lastEventAt }),
+                ...(scopedWarning === undefined ? {} : { closeWarning: scopedWarning }),
                 ...(execution === undefined ? {} : { execution }),
             });
         }),

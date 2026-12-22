@@ -35,6 +35,8 @@ export interface TriggerEvaluationRecord {
     readonly detail?: string;
     /** The created run id for a run-created outcome. */
     readonly runId?: string;
+    /** Positive multiplicity of equivalent evaluations represented by this row; absent means one. */
+    readonly count?: number;
 }
 /** One journal record, as the read API and the Why-not view consume it. */
 export interface JournalRecord {
@@ -52,6 +54,10 @@ export interface JournalRecord {
     readonly bytes: number;
     readonly truncated: boolean;
     readonly triggers?: readonly TriggerEvaluationRecord[];
+    /** Original evaluations omitted from bounded diagnostic details; absent means zero. */
+    readonly omittedCount?: number;
+    /** Matched original evaluations among the omitted outcomes. */
+    readonly omittedMatched?: number;
     /** Paired phase marks of one step; never prompt text. */
     readonly phases?: readonly PhaseSpan[];
 }
@@ -125,8 +131,9 @@ export declare function summarize(text: string, maxChars?: number): {
 };
 /**
  * Shrink one record until its JSON line fits the per-record cap. The summary
- * and then the subject are cut; optional metadata is dropped last, so an
- * oversized field can never push the line over the limit.
+ * and then the subject are cut, optional evidence and phases are trimmed,
+ * equivalent evaluations aggregate, and whole rows are omitted by priority.
+ * Oversized metadata falls back to a bounded record that still fits the cap.
  */
 export declare function capRecord(record: JournalRecord, maxBytes?: number): {
     record: JournalRecord;

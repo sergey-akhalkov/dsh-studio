@@ -20,12 +20,18 @@ export interface PreparedDecisionLookup<V> {
 export declare class PreparedDecisionCache<V> {
     private readonly entries;
     private readonly preparing;
+    private nextToken;
     lookup(key: string, current: DecisionRevision): PreparedDecisionLookup<V>;
     /** Start one preparation per key; a different revision cannot start while one runs. */
     begin(key: string, revision: DecisionRevision): boolean;
+    /** Start one preparation per key and return the ownership token for its cleanup. */
+    claim(key: string, revision: DecisionRevision): number | undefined;
+    /** Replace any in-flight preparation for a genuinely invalidated revision. */
+    supersede(key: string, revision: DecisionRevision): number;
+    owns(key: string, token: number): boolean;
     /** Publish only if the evaluation is for the current lifecycle of this key. */
-    publish(key: string, revision: DecisionRevision, value: V): boolean;
-    finish(key: string): void;
+    publish(key: string, revision: DecisionRevision, value: V, token?: number): boolean;
+    finish(key: string, token?: number): void;
     delete(key: string): void;
     clear(): void;
 }

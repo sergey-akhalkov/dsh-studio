@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
@@ -526,6 +527,40 @@ function reviewVerdict(workspace: string, path: string): string | undefined {
   } catch {
     return undefined
   }
+}
+
+/** Shared review facts for one event or close preparation, keyed by its revision. */
+interface ReviewFactsStore {
+  readonly entries: Map<string, Promise<unknown>>
+  readonly revision: (workspace: string) => string
+}
+const reviewFactsScope = new AsyncLocalStorage<ReviewFactsStore>()
+class AdmissionLostError extends Error {}
+
+function withReviewFacts<T>(
+  revision: (workspace: string) => string,
+  work: () => Promise<T>,
+): Promise<T> {
+  if (reviewFactsScope.getStore() !== undefined) return work()
+  return reviewFactsScope.run({ entries: new Map(), revision }, work)
+}
+
+function cachedReviewFact<T>(
+  workspace: string,
+  key: string,
+  compute: () => Promise<T>,
+): Promise<T> {
+  const store = reviewFactsScope.getStore()
+  if (store === undefined) return compute()
+  const fullKey = `${store.revision(workspace)}\u0000${key}`
+  const cached = store.entries.get(fullKey) as Promise<T> | undefined
+  if (cached !== undefined) return cached
+  const pending = compute()
+  store.entries.set(fullKey, pending)
+  void pending.catch(() => {
+    if (store.entries.get(fullKey) === pending) store.entries.delete(fullKey)
+  })
+  return pending
 }
 
 /** Normalize one observed plugin event into definition trigger events. */
@@ -1670,7 +1705,9 @@ async function workerIntentEvaluationFor(
 
 /** Worker-backed change digest for module-level helpers outside one plugin closure. */
 function workerSpecDigest(workspace: string, change: string): Promise<string | undefined> {
-  return workerSpecDigestFor(heavyTasksForWorkspace(workspace), workspace, change)
+  return cachedReviewFact(workspace, `spec-digest:${workspace}:${change}`, () =>
+    workerSpecDigestFor(heavyTasksForWorkspace(workspace), workspace, change),
+  )
 }
 
 /** Worker-backed worktree digest for module-level helpers outside one plugin closure. */
@@ -1681,7 +1718,22 @@ function workerWorktreeDigest(
   return workerWorktreeDigestFor(heavyTasksForWorkspace(workspace), workspace, signal)
 }
 
-async function settledWholeScopeOf(
+function settledWholeScopeOf(
+  workspace: string,
+  definition: Definition,
+  step: Step,
+  change: string,
+  timeoutMs: number,
+): Promise<SettledReviewRound | undefined> {
+  if (!CHANGE_NAME.test(change)) return Promise.resolve(undefined)
+  return cachedReviewFact(
+    workspace,
+    `settled-whole:${workspace}:${definition.id}:${step.id}:${change}`,
+    () => settledWholeScopeOfUncached(workspace, definition, step, change, timeoutMs),
+  )
+}
+
+async function settledWholeScopeOfUncached(
   workspace: string,
   definition: Definition,
   step: Step,
@@ -1765,7 +1817,21 @@ async function withResolutionConflict(
  * or the full reviewed tree when it does not. Due rows, live rows and
  * settlements all compare this one identity.
  */
-async function currentWholeScopeDigest(
+function currentWholeScopeDigest(
+  workspace: string,
+  step: Step,
+  change: string,
+  timeoutMs: number,
+): Promise<string | undefined> {
+  const evidence = step.evidence?.kind === 'record' ? `record:${step.evidence.digest}` : 'none'
+  return cachedReviewFact(
+    workspace,
+    `whole-digest:${workspace}:${change}:${step.id}:${evidence}`,
+    async () => await currentWholeScopeDigestUncached(workspace, step, change, timeoutMs),
+  )
+}
+
+async function currentWholeScopeDigestUncached(
   workspace: string,
   step: Step,
   change: string,
@@ -2236,6 +2302,13 @@ export interface WorkflowsObservers {
   readonly reviewSettled?: (status: ReviewSettlementStatus) => void
   /** Called once with each handler's own-work span; an isolated metrics sink. */
   readonly handlerSpan?: (span: HandlerSpan) => void
+  /** Called when a close preparation starts, settles, or its decision is consumed. */
+  readonly turnClosePrepared?: (
+    workspace: string,
+    session: string,
+    turn: number,
+    state: 'started' | 'ready' | 'failed' | 'consumed' | 'superseded' | 'cancelled',
+  ) => void
   /** Test-only override for the compiled heavy worker entry; production uses the sibling file. */
   readonly workerEntry?: URL | string
 }
@@ -3492,6 +3565,45 @@ export function apply(
     readonly capturedAt: number
   }
   const timeoutObligations = new Map<string, TimeoutObligation[]>()
+  interface CloseTurnFacts {
+    readonly turn: number
+    readonly toolCalls: number
+    readonly lastTool?: string
+    readonly lastAskOutcome?: 'pending' | 'answered'
+    readonly written: number
+    readonly workers: number
+    readonly lastWriteAt?: number
+    readonly lastWritePath?: string
+    readonly lastCheckAt?: number
+    readonly calls: readonly ToolCallObservation[]
+    readonly steps: number
+  }
+  const closeTurnFacts = new Map<string, CloseTurnFacts>()
+  const rememberCloseTurnFacts = (workspace: string, session: string, turn: number): void => {
+    if (rootSessions.get(session) !== true) return
+    const metrics = turnMetrics.get(session)
+    const current = metrics !== undefined && metrics.turn === turn ? metrics : undefined
+    const calls = (sessionToolCalls.get(session) ?? [])
+      .filter((call) => call.turn === undefined || call.turn === turn)
+      .map((call) => ({ ...call }))
+    closeTurnFacts.set(timeoutTurnKey(workspace, session, turn), {
+      turn,
+      toolCalls: current?.toolCalls ?? calls.length,
+      ...(current?.lastTool === undefined ? {} : { lastTool: current.lastTool }),
+      ...(current?.lastAskOutcome === undefined ? {} : { lastAskOutcome: current.lastAskOutcome }),
+      written: current?.written ?? 0,
+      workers: current?.workers ?? 0,
+      ...(current?.lastWriteAt === undefined ? {} : { lastWriteAt: current.lastWriteAt }),
+      ...(current?.lastWritePath === undefined ? {} : { lastWritePath: current.lastWritePath }),
+      ...(current?.lastCheckAt === undefined ? {} : { lastCheckAt: current.lastCheckAt }),
+      calls,
+      steps: turnSteps.get(session) ?? 0,
+    })
+    if (closeTurnFacts.size > 1024) {
+      const oldest = closeTurnFacts.keys().next().value
+      if (oldest !== undefined) closeTurnFacts.delete(oldest)
+    }
+  }
   const timeoutOutcomeQueue = new Map<string, TimeoutObligation>()
   const closedTimeoutOutcomes = new Map<string, TimeoutObligation>()
   let timeoutDrainTimer: ReturnType<typeof setInterval> | undefined
@@ -3522,11 +3634,17 @@ export function apply(
     const definitions = definitionsByWorkspace.get(workspace) ?? []
     const definitionOf = (id: string): Definition | undefined =>
       definitions.find((entry) => entry.id === id) ?? definitionsRegistry.installed(id)?.definition
-    const metrics = turnMetrics.get(sessionId)
-    const current = metrics !== undefined && metrics.turn === turn ? metrics : undefined
-    const calls = (sessionToolCalls.get(sessionId) ?? []).filter(
-      (call) => call.turn === undefined || call.turn === turn,
-    )
+    const facts = closeTurnFacts.get(timeoutTurnKey(workspace, sessionId, turn))
+    const liveMetrics = turnMetrics.get(sessionId)
+    const liveCurrent =
+      liveMetrics !== undefined && liveMetrics.turn === turn ? liveMetrics : undefined
+    const current = facts ?? liveCurrent
+    const calls =
+      facts?.calls ??
+      (sessionToolCalls.get(sessionId) ?? []).filter(
+        (call) => call.turn === undefined || call.turn === turn,
+      )
+    const steps = facts?.steps ?? turnSteps.get(sessionId) ?? 0
     const capturedAt = journal.time()
     const obligations: TimeoutObligation[] = []
     const retro = definitionOf('retro')
@@ -3548,8 +3666,7 @@ export function apply(
       const lastCheckpoint = checkpointCalls.at(-1)
       const fresh =
         lastCheckpoint !== undefined &&
-        (turnSteps.get(sessionId) ?? 0) - (lastCheckpoint.step ?? 0) <
-          checkpointApplicability.stepInterval
+        steps - (lastCheckpoint.step ?? 0) < checkpointApplicability.stepInterval
       if (applicable && !fresh) {
         const checkpoint = `.dsh/work-checkpoints/${sessionHash(sessionId)}/${String(turn)}.json`
         obligations.push({
@@ -3619,11 +3736,16 @@ export function apply(
     }
     if (obligations.length > 0) {
       timeoutObligations.set(timeoutTurnKey(workspace, sessionId, turn), obligations)
+    } else {
+      timeoutObligations.delete(timeoutTurnKey(workspace, sessionId, turn))
     }
   }
   const timeoutObligationStillUnfulfilled = (obligation: TimeoutObligation): boolean => {
     const metrics = turnMetrics.get(obligation.session)
     const current = metrics !== undefined && metrics.turn === obligation.turn ? metrics : undefined
+    // The originating turn's facts are frozen at its last close attempt; once
+    // a later turn replaces the metrics, only those captured facts describe it.
+    if (current === undefined) return true
     if (obligation.definition.id === 'retro') {
       const checkpointCalls = (sessionToolCalls.get(obligation.session) ?? []).filter(
         (call) =>
@@ -6583,7 +6705,29 @@ export function apply(
     }
   }
 
-  const recordNow = async (
+  const reviewFactsRevision = (workspace: string): string =>
+    `${String(_lifecycleEpoch)}:${String(mutationEpochs.get(workspace) ?? 0)}:${String(workspaceExternalActivityEpochs.get(workspaceStoreKey(workspace)) ?? 0)}:${String(definitionsRegistry.revision)}`
+  const recordNow = (
+    workspace: string,
+    input: JournalInput,
+    event: ObservedEvent,
+    cancelled?: () => boolean,
+    deferReviewDispatch = false,
+    skipRecovery = false,
+    requestedAt?: number,
+  ): Promise<void> =>
+    withReviewFacts(reviewFactsRevision, () =>
+      recordNowBody(
+        workspace,
+        input,
+        event,
+        cancelled,
+        deferReviewDispatch,
+        skipRecovery,
+        requestedAt,
+      ),
+    )
+  const recordNowBody = async (
     workspace: string,
     input: JournalInput,
     event: ObservedEvent,
@@ -6767,12 +6911,10 @@ export function apply(
     let releaseAdmission = async (): Promise<void> => undefined
     let acquiredHold = false
     for (let attempt = 0; attempt < 64; attempt += 1) {
-      const recordWait = trace?.begin('shared-wait')
       releaseAdmission = await acquireAdmission(workspace, {
         session: input.session,
         ...(input.turn === undefined ? {} : { turn: input.turn }),
       })
-      if (recordWait !== undefined) trace?.end(recordWait)
       acquiredHold = true
       // A stop that lands while this event waits for shared access starts nothing.
       if (stopped()) {
@@ -6794,7 +6936,6 @@ export function apply(
       preparedKnown = await prepareKnown()
     }
     if (!acquiredHold) return
-    const recordHold = trace?.begin('shared-hold')
     try {
       let stableKnownCache: Awaited<ReturnType<typeof stableRuns>> | undefined = preparedKnown
       const stableKnownNow = async (): Promise<Awaited<ReturnType<typeof stableRuns>>> =>
@@ -7762,7 +7903,6 @@ export function apply(
       })
       watchChanges(workspace)
     } finally {
-      if (recordHold !== undefined) trace?.end(recordHold)
       await releaseAdmission()
     }
   }
@@ -10095,7 +10235,10 @@ export function apply(
       stop !== undefined &&
       (turnCancelled(stop.session, stop.turn) || stop.signal?.aborted === true)
     const noop = async (): Promise<void> => undefined
+    const session = stop?.session ?? activeSession.get(workspace)
+    const trace = session === undefined ? undefined : phaseTrace(session)
     if (stopped()) return noop
+    const waitSpan = trace?.begin('shared-wait')
     let releaseLock: (() => Promise<void>) | undefined
     try {
       releaseLock = await acquireFileLock(workspace, 'admission', {
@@ -10105,13 +10248,16 @@ export function apply(
         stopped,
       })
     } catch (error) {
+      if (waitSpan !== undefined) trace?.end(waitSpan)
       if (stopped() && error instanceof AdmissionLockError) return noop
       throw error
     }
+    if (waitSpan !== undefined) trace?.end(waitSpan)
     if (stopped()) {
       await releaseLock()
       return noop
     }
+    const holdSpan = trace?.begin('shared-hold')
     const holdKey = workspaceStoreKey(workspace)
     localAdmissionHolds.set(holdKey, (localAdmissionHolds.get(holdKey) ?? 0) + 1)
     let released = false
@@ -10121,6 +10267,7 @@ export function apply(
       try {
         await releaseLock()
       } finally {
+        if (holdSpan !== undefined) trace?.end(holdSpan)
         const left = (localAdmissionHolds.get(holdKey) ?? 0) - 1
         if (left <= 0) localAdmissionHolds.delete(holdKey)
         else localAdmissionHolds.set(holdKey, left)
@@ -11649,6 +11796,7 @@ export function apply(
           session: sessionId,
           ...(signal === undefined ? {} : { signal }),
         })
+        let adopted: WorkflowRun | undefined
         try {
           if (signal?.aborted ?? false) break
           const started = await startOrResumeReview({
@@ -11678,11 +11826,18 @@ export function apply(
           }
           if (started.kind !== 'started') continue
           reviewStarting.set(started.run.id, started.run)
+          adopted = started.run
+        } catch (error) {
+          publishListenerError(workspace, error)
+        } finally {
+          await release()
+        }
+        if (adopted !== undefined) {
           try {
             const legacy = legacySignalState()
             await advanceRun(
               workspace,
-              started.run,
+              adopted,
               definition,
               agent,
               auth,
@@ -11694,13 +11849,11 @@ export function apply(
               signal,
               () => signal?.aborted === true,
             )
+          } catch (error) {
+            publishListenerError(workspace, error)
           } finally {
-            reviewStarting.delete(started.run.id)
+            reviewStarting.delete(adopted.id)
           }
-        } catch (error) {
-          publishListenerError(workspace, error)
-        } finally {
-          await release()
         }
       }
       // Mark the session scanned only after every candidate was considered: a
@@ -11944,7 +12097,25 @@ export function apply(
    * The live and settled review facts one workspace's feed and integration
    * readiness share: the same liveness projection and durable records.
    */
-  const reviewFeedFacts = async (
+  const reviewFeedFacts = (
+    workspace: string,
+    authenticatedRun: (
+      workspace: string,
+      runId: string,
+    ) => Promise<WorkflowRun | undefined> = authenticatedRunLookup,
+    options: { readonly includeExpired?: boolean } = {},
+  ): Promise<{
+    readonly live: readonly ReviewLiveEntry[]
+    readonly settled: readonly ReviewSettledEntry[]
+  }> => {
+    if (authenticatedRun !== authenticatedRunLookup || options.includeExpired === true) {
+      return reviewFeedFactsUncached(workspace, authenticatedRun, options)
+    }
+    return cachedReviewFact(workspace, `review-feed:${workspace}`, () =>
+      reviewFeedFactsUncached(workspace, authenticatedRun, options),
+    )
+  }
+  const reviewFeedFactsUncached = async (
     workspace: string,
     authenticatedRun: (
       workspace: string,
@@ -11999,7 +12170,17 @@ export function apply(
     return { live, settled }
   }
   /** The one shared integration-readiness decision for the current live facts. */
-  const integrationReadinessOf = async (
+  const integrationReadinessOf = (
+    workspace: string,
+    change: string,
+    branch?: string,
+  ): Promise<Awaited<ReturnType<typeof evaluateIntegrationReadiness>>> =>
+    cachedReviewFact(
+      workspace,
+      `integration-readiness:${workspace}:${change}:${branch ?? ''}`,
+      () => integrationReadinessOfUncached(workspace, change, branch),
+    )
+  const integrationReadinessOfUncached = async (
     workspace: string,
     change: string,
     branch?: string,
@@ -12140,6 +12321,10 @@ export function apply(
     const due = uncoveredDueReviews(dueReviewsByWorkspace.get(workspace) ?? [], live, settled)
     return { live, settled, ...(due.length === 0 ? {} : { due }) }
   }
+  /**
+   * `lifecycleCancelled` is long-lived run cancellation: a preparation deadline
+   * must not revoke an admitted review.
+   */
   const advanceRun = async (
     workspace: string,
     run: WorkflowRun,
@@ -12153,10 +12338,13 @@ export function apply(
     capturedSessionGeneration?: number,
     stop?: AbortSignal,
     cancelled?: () => boolean,
+    lifecycleCancelled?: () => boolean,
   ): Promise<WorkflowRun> => {
     // A user stop wins over this advance: an abort that lands during any await
     // below keeps the run as it is and dispatches/persists nothing.
     const aborted = (): boolean => stop?.aborted === true || cancelled?.() === true
+    const lifecycleStopped = (): boolean =>
+      stop?.aborted === true || (lifecycleCancelled ?? cancelled)?.() === true
     if (aborted()) return run
     // A finalized timeout outcome owns this obligation; delayed observations
     // must not resume or advance it before the queued history write drains.
@@ -13189,8 +13377,8 @@ export function apply(
               runGit: defaultGit,
               verifyHistory: async () => {
                 try {
-                  const snapshot = await stableRunsCached(workspace, auth, aborted)
-                  if (aborted() || !snapshot.stable || snapshot.revision === undefined) {
+                  const snapshot = await stableRunsCached(workspace, auth, lifecycleStopped)
+                  if (lifecycleStopped() || !snapshot.stable || snapshot.revision === undefined) {
                     return { verified: false, revision: snapshot.revision ?? '' }
                   }
                   return {
@@ -13417,7 +13605,7 @@ export function apply(
             session: sessionId,
             now: journal.time(),
             ...(stop === undefined ? {} : { signal: stop }),
-            cancelled: aborted,
+            cancelled: lifecycleStopped,
           }
           if (!reviewQueue.enabled) {
             // Release A runs native reviews only through the engine queue; a
@@ -13668,14 +13856,12 @@ export function apply(
     // units is bounded by the plan, not by the run history, so it reads no full
     // listing for that check. That listing is the expensive part of admission.
     if (!isReviewDefinition(definition)) {
-      if (preparedHistory?.complete === false) {
+      if (preparedHistory === undefined || !preparedHistory.complete) {
         throw new Error(
           'the run history could not be read completely, so no run was started; retry',
         )
       }
-      const runs =
-        preparedHistory?.runs ?? (await listAuthenticatedRunsReporting(workspace, auth)).runs
-      if (atRunLimit(workspace, runs)) {
+      if (atRunLimit(workspace, preparedHistory.runs)) {
         throw new Error(
           `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
         )
@@ -14078,7 +14264,7 @@ export function apply(
    * discovery match otherwise. A resume commits under the per-run lifecycle
    * lock after a fresh selection refresh and live-coverage check.
    */
-  const startOrResumeReview = async (input: {
+  const startOrResumeReviewBody = async (input: {
     readonly workspace: string
     readonly sessionId: string
     readonly auth: HostAuth
@@ -14090,6 +14276,12 @@ export function apply(
     readonly explicit: boolean
     readonly signal?: AbortSignal
     readonly cancelled?: () => boolean
+    /** The caller's workspace admission, released for heavy preparation and reacquired for commit. */
+    readonly admission?: {
+      readonly release: () => Promise<void>
+      readonly reacquire: () => Promise<boolean>
+      readonly runs?: () => readonly WorkflowRun[]
+    }
     readonly dedupeKey?: string
     /** Pin an explicit retry to its own run; discovery otherwise. */
     readonly targetId?: string
@@ -14111,6 +14303,23 @@ export function apply(
       cancelled?: () => boolean,
     ) => Promise<WorkflowRun>
   }): Promise<ReviewStartResult> => {
+    const runs: WorkflowRun[] = [...input.runs]
+    const prepareOutside = async <T>(work: () => Promise<T>): Promise<T> => {
+      const admission = input.admission
+      if (admission === undefined) return await work()
+      await admission.release()
+      let result: T
+      try {
+        result = await work()
+      } catch (error) {
+        if (!(await admission.reacquire())) throw new AdmissionLostError()
+        if (admission.runs !== undefined) runs.splice(0, runs.length, ...admission.runs())
+        throw error
+      }
+      if (!(await admission.reacquire())) throw new AdmissionLostError()
+      if (admission.runs !== undefined) runs.splice(0, runs.length, ...admission.runs())
+      return result
+    }
     if (input.deferred !== undefined) return { kind: 'deferred', reason: input.deferred }
     if (timeoutOutcomeBlocks(input.workspace, input.dedupeKey)) return { kind: 'skipped' }
     const requestedAt = input.requestedAt ?? journal.time()
@@ -14127,8 +14336,10 @@ export function apply(
     // automatic, only with autostart enabled.
     let admittedExplicit = input.explicit
     if (input.targetId !== undefined) {
-      const pinned = await readAuthenticatedRun(input.workspace, input.targetId, input.auth).catch(
-        () => undefined,
+      const pinned = await prepareOutside(async () =>
+        readAuthenticatedRun(input.workspace, input.targetId ?? '', input.auth).catch(
+          () => undefined,
+        ),
       )
       if (pinned === undefined) {
         if (input.adoption === true) return { kind: 'skipped' }
@@ -14150,7 +14361,9 @@ export function apply(
       typeof input.context.name === 'string' &&
       CHANGE_NAME.test(input.context.name)
     ) {
-      const readiness = await integrationReadinessOf(input.workspace, input.context.name)
+      const readiness = await prepareOutside(() =>
+        integrationReadinessOf(input.workspace, input.context.name as string),
+      )
       if (!readiness.ready) {
         return {
           kind: 'refused',
@@ -14239,137 +14452,140 @@ export function apply(
       const name = context.name
       if (typeof name !== 'string' || !CHANGE_NAME.test(name)) return false
       const recordId = typeof context.taskId === 'string' ? context.taskId : undefined
-      const record = await readUnitReviewRecord(
-        input.workspace,
-        input.definition,
-        reviewStep,
-        name,
-        recordId,
-      )
-      if (record === undefined) return false
-      const verdict = record.verdict
-      const settled =
-        verdict === 'PASS' ||
-        verdict === 'FINDINGS' ||
-        (verdict === 'ERROR' && record.failureClass === 'invalid-output')
-      if (!settled) return false
-      if (reviewStep.review.phase === 'integration') {
-        const merge = await readMergeState(input.workspace, name).catch(() => undefined)
-        if (merge === undefined || !merge.ok) return false
-        if (merge.state?.state === 'review-required') {
-          const conflict = merge.state.conflictAt
-          const resolution = isRecord(record.resolutionRevision)
-            ? record.resolutionRevision
-            : undefined
-          const identity =
-            resolution !== undefined && isRecord(resolution.conflictAt)
-              ? resolution.conflictAt
+      return prepareOutside(async () => {
+        const record = await readUnitReviewRecord(
+          input.workspace,
+          input.definition,
+          reviewStep,
+          name,
+          recordId,
+        )
+        if (record === undefined) return false
+        const verdict = record.verdict
+        const settled =
+          verdict === 'PASS' ||
+          verdict === 'FINDINGS' ||
+          (verdict === 'ERROR' && record.failureClass === 'invalid-output')
+        if (!settled) return false
+        if (reviewStep.review?.phase === 'integration') {
+          const merge = await readMergeState(input.workspace, name).catch(() => undefined)
+          if (merge === undefined || !merge.ok) return false
+          if (merge.state?.state === 'review-required') {
+            const conflict = merge.state.conflictAt
+            const resolution = isRecord(record.resolutionRevision)
+              ? record.resolutionRevision
               : undefined
-          if (
-            conflict === undefined ||
-            identity === undefined ||
-            identity.baseHead !== conflict.baseHead ||
-            identity.branchHead !== conflict.branchHead ||
-            typeof resolution?.head !== 'string' ||
-            record.reviewedHead !== resolution.head
-          ) {
+            const identity =
+              resolution !== undefined && isRecord(resolution.conflictAt)
+                ? resolution.conflictAt
+                : undefined
+            if (
+              conflict === undefined ||
+              identity === undefined ||
+              identity.baseHead !== conflict.baseHead ||
+              identity.branchHead !== conflict.branchHead ||
+              typeof resolution?.head !== 'string' ||
+              record.reviewedHead !== resolution.head
+            ) {
+              return false
+            }
+          }
+          if (verdict === 'PASS' && typeof record.reviewedHead === 'string') {
+            const head = await resolveCommit(input.workspace, 'HEAD', defaultGit).catch(
+              () => undefined,
+            )
+            if (head !== undefined && head !== record.reviewedHead) {
+              const clean = await verifyCleanIntegrationCoverage({
+                workspace: input.workspace,
+                change: name,
+                record,
+                branchHead: head,
+                runGit: defaultGit,
+                ...(input.signal === undefined ? {} : { signal: input.signal }),
+              }).catch(() => ({ ok: false as const }))
+              return clean.ok
+            }
+          }
+        }
+        // The record must cover exactly this unit: stale section coverage is a
+        // different unit and stays due.
+        if (reviewStep.review?.scope === 'task') {
+          const covered = coveredIdsOf(context)
+          if (Array.isArray(record.taskIds) && record.taskIds.length > 0) {
+            const ids = record.taskIds.filter((id): id is string => typeof id === 'string')
+            if (ids.length !== covered.length || !covered.every((id) => ids.includes(id)))
+              return false
+          } else if (recordId !== undefined && record.taskId !== recordId) {
             return false
           }
         }
-        if (verdict === 'PASS' && typeof record.reviewedHead === 'string') {
-          const head = await resolveCommit(input.workspace, 'HEAD', defaultGit).catch(
-            () => undefined,
-          )
-          if (head !== undefined && head !== record.reviewedHead) {
-            const clean = await verifyCleanIntegrationCoverage({
-              workspace: input.workspace,
-              change: name,
-              record,
-              branchHead: head,
-              runGit: defaultGit,
-              ...(input.signal === undefined ? {} : { signal: input.signal }),
-            }).catch(() => ({ ok: false as const }))
-            return clean.ok
+        try {
+          const plan = await readTasksPlan(input.workspace, name)
+          const sectionKey =
+            typeof context.section === 'string' && context.section !== ''
+              ? context.section
+              : undefined
+          const section =
+            sectionKey === undefined
+              ? undefined
+              : resolveSectionReview(
+                  plan,
+                  {
+                    key: sectionKey,
+                    taskIds: coveredIdsOf(context),
+                    recordId:
+                      typeof context.taskId === 'string'
+                        ? context.taskId
+                        : sectionRecordId(sectionKey),
+                  },
+                  name,
+                  false,
+                )
+          const recordScope =
+            typeof record.scopeDigest === 'string' ? record.scopeDigest : undefined
+          if (recordScope !== undefined) {
+            const specDigest = await workerSpecDigest(input.workspace, name)
+            if (specDigest === undefined) return false
+            const owned = reviewOwnedPaths(
+              plan,
+              sectionKey !== undefined
+                ? { sectionKey }
+                : recordId !== undefined
+                  ? { taskId: recordId }
+                  : {},
+            )
+            const scopeTree = await scopedReviewTree(
+              input.workspace,
+              join(input.workspace, 'openspec', 'changes', name),
+              owned,
+              defaultGit,
+              input.signal ?? AbortSignal.timeout(60_000),
+            )
+            if (scopeTree === undefined) return false
+            const scopeDigest = preparedReviewDigest(
+              {
+                specDigest,
+                tree: scopeTree,
+                artifactDigest: specDigest,
+                ...(section === undefined ? {} : { section }),
+              },
+              reviewStep,
+            )
+            return scopeDigest === recordScope
           }
-        }
-      }
-      // The record must cover exactly this unit: stale section coverage is a
-      // different unit and stays due.
-      if (reviewStep.review.scope === 'task') {
-        const covered = coveredIdsOf(context)
-        if (Array.isArray(record.taskIds) && record.taskIds.length > 0) {
-          const ids = record.taskIds.filter((id): id is string => typeof id === 'string')
-          if (ids.length !== covered.length || !covered.every((id) => ids.includes(id)))
-            return false
-        } else if (recordId !== undefined && record.taskId !== recordId) {
+          const digests = await currentReviewUnitDigests({
+            workspace: input.workspace,
+            change: name,
+            step: reviewStep,
+            ...(section === undefined ? {} : { section }),
+            runGit: defaultGit,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+          })
+          return digests.includes(String(record.digest))
+        } catch {
           return false
         }
-      }
-      try {
-        const plan = await readTasksPlan(input.workspace, name)
-        const sectionKey =
-          typeof context.section === 'string' && context.section !== ''
-            ? context.section
-            : undefined
-        const section =
-          sectionKey === undefined
-            ? undefined
-            : resolveSectionReview(
-                plan,
-                {
-                  key: sectionKey,
-                  taskIds: coveredIdsOf(context),
-                  recordId:
-                    typeof context.taskId === 'string'
-                      ? context.taskId
-                      : sectionRecordId(sectionKey),
-                },
-                name,
-                false,
-              )
-        const recordScope = typeof record.scopeDigest === 'string' ? record.scopeDigest : undefined
-        if (recordScope !== undefined) {
-          const specDigest = await workerSpecDigest(input.workspace, name)
-          if (specDigest === undefined) return false
-          const owned = reviewOwnedPaths(
-            plan,
-            sectionKey !== undefined
-              ? { sectionKey }
-              : recordId !== undefined
-                ? { taskId: recordId }
-                : {},
-          )
-          const scopeTree = await scopedReviewTree(
-            input.workspace,
-            join(input.workspace, 'openspec', 'changes', name),
-            owned,
-            defaultGit,
-            input.signal ?? AbortSignal.timeout(60_000),
-          )
-          if (scopeTree === undefined) return false
-          const scopeDigest = preparedReviewDigest(
-            {
-              specDigest,
-              tree: scopeTree,
-              artifactDigest: specDigest,
-              ...(section === undefined ? {} : { section }),
-            },
-            reviewStep,
-          )
-          return scopeDigest === recordScope
-        }
-        const digests = await currentReviewUnitDigests({
-          workspace: input.workspace,
-          change: name,
-          step: reviewStep,
-          ...(section === undefined ? {} : { section }),
-          runGit: defaultGit,
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-        })
-        return digests.includes(String(record.digest))
-      } catch {
-        return false
-      }
+      })
     }
     const createFresh = async (
       context: Readonly<Record<string, unknown>>,
@@ -14415,7 +14631,9 @@ export function apply(
     if (reviewKey === undefined) return createFresh(input.context)
     const enforceConflict = step.review?.phase === 'integration'
     const conflictAt = enforceConflict
-      ? await currentConflictAt(input.workspace, change).catch(() => undefined)
+      ? await prepareOutside(() =>
+          currentConflictAt(input.workspace, change).catch(() => undefined),
+        )
       : undefined
     const recordId = typeof input.context.taskId === 'string' ? input.context.taskId : undefined
     if (input.historyComplete === false) {
@@ -14424,13 +14642,8 @@ export function apply(
         reason: 'the run history could not be read completely, so no review was started; retry',
       }
     }
-    const runs: WorkflowRun[] = [...input.runs]
-    const publication = await publishedReviewState(
-      input.workspace,
-      input.definition,
-      step,
-      change,
-      recordId,
+    const publication = await prepareOutside(() =>
+      publishedReviewState(input.workspace, input.definition, step, change, recordId),
     )
     // A record that cannot be read now is not proof of an absent publisher:
     // defer both resume and fresh creation until it is readable again, so a
@@ -14495,7 +14708,7 @@ export function apply(
       context: Readonly<Record<string, unknown>>,
       ids: readonly string[],
     ): Promise<ReviewStartResult> => {
-      const coverage = await liveReviewCoverage({
+      const coverageInput = {
         workspace: input.workspace,
         auth: input.auth,
         definition: input.definition,
@@ -14506,7 +14719,11 @@ export function apply(
         section: context.section !== undefined,
         session: input.sessionId,
         runs,
-      })
+      }
+      let coverage = await prepareOutside(() => liveReviewCoverage(coverageInput))
+      if (input.admission !== undefined) {
+        coverage = await liveReviewCoverage(coverageInput)
+      }
       if (coverage.complete !== undefined) return { kind: 'live', run: coverage.complete }
       if (coverage.partial !== undefined) {
         return {
@@ -14571,13 +14788,15 @@ export function apply(
       // No resume candidate: refresh the selection under this admission before
       // the live-coverage decision and any creation, so a concurrent resume or
       // a checked-set change cannot create a second run for the same unit.
-      const refreshed = await refreshReviewSelection({
-        workspace: input.workspace,
-        change,
-        step,
-        selection: input.context,
-        explicit: input.explicit,
-      })
+      const refreshed = await prepareOutside(() =>
+        refreshReviewSelection({
+          workspace: input.workspace,
+          change,
+          step,
+          selection: input.context,
+          explicit: input.explicit,
+        }),
+      )
       if (refreshed.kind === 'refused') return { kind: 'refused', reason: refreshed.reason }
       if (refreshed.kind === 'skipped') return { kind: 'skipped' }
       if (refreshed.kind === 'overflow') return { kind: 'overflow', ids: refreshed.ids }
@@ -14927,19 +15146,21 @@ export function apply(
     if (input.adoption === true) return { kind: 'skipped' }
     // The candidate moved while the lock waited: recheck the refreshed live
     // coverage, then create only when no live run covers or overlaps.
-    const refreshed = await refreshReviewSelection({
-      workspace: input.workspace,
-      change,
-      step,
-      selection: input.context,
-      explicit: input.explicit,
-    })
+    const refreshed = await prepareOutside(() =>
+      refreshReviewSelection({
+        workspace: input.workspace,
+        change,
+        step,
+        selection: input.context,
+        explicit: input.explicit,
+      }),
+    )
     if (refreshed.kind === 'refused') return { kind: 'refused', reason: refreshed.reason }
     if (refreshed.kind === 'skipped') return { kind: 'skipped' }
     if (refreshed.kind === 'overflow') return { kind: 'overflow', ids: refreshed.ids }
     const refreshedKey = reviewKeyOfContext(step, refreshed.context)
     if (refreshedKey !== reviewKey) return createReviewed(refreshed.context, refreshed.ids)
-    const coverage = await liveReviewCoverage({
+    const finalCoverageInput = {
       workspace: input.workspace,
       auth: input.auth,
       definition: input.definition,
@@ -14950,7 +15171,11 @@ export function apply(
       section: refreshed.context.section !== undefined,
       session: input.sessionId,
       runs,
-    })
+    }
+    let coverage = await prepareOutside(() => liveReviewCoverage(finalCoverageInput))
+    if (input.admission !== undefined) {
+      coverage = await liveReviewCoverage(finalCoverageInput)
+    }
     if (coverage.complete !== undefined) return { kind: 'live', run: coverage.complete }
     if (coverage.partial !== undefined) {
       return {
@@ -14959,6 +15184,16 @@ export function apply(
       }
     }
     return createFresh(refreshed.context)
+  }
+  const startOrResumeReview = async (
+    input: Parameters<typeof startOrResumeReviewBody>[0],
+  ): Promise<ReviewStartResult> => {
+    try {
+      return await startOrResumeReviewBody(input)
+    } catch (error) {
+      if (error instanceof AdmissionLostError) return { kind: 'stopped' }
+      throw error
+    }
   }
 
   /** The shared readiness and conflict coverage a direct resume of an integration review must pass. */
@@ -15393,13 +15628,11 @@ export function apply(
               'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
           }
         }
-        const firstWait = trace?.begin('shared-wait')
         let releaseAdmission = await acquireAdmission(workspace, {
           session: sessionId,
           ...(entryTurn === undefined ? {} : { turn: entryTurn }),
           ...(exec.signal === undefined ? {} : { signal: exec.signal }),
         })
-        if (firstWait !== undefined) trace?.end(firstWait)
         const revisionIsCurrent = async (): Promise<boolean> => {
           if (preparedRevision === undefined) return true
           try {
@@ -15431,13 +15664,11 @@ export function apply(
                 'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
             }
           }
-          const refreshedWait = trace?.begin('shared-wait')
           releaseAdmission = await acquireAdmission(workspace, {
             session: sessionId,
             ...(entryTurn === undefined ? {} : { turn: entryTurn }),
             ...(exec.signal === undefined ? {} : { signal: exec.signal }),
           })
-          if (refreshedWait !== undefined) trace?.end(refreshedWait)
           if (cancelled()) {
             await releaseAdmission()
             return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
@@ -15455,7 +15686,6 @@ export function apply(
           await releaseAdmission()
           return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
         }
-        const sharedHold = trace?.begin('shared-hold')
         try {
           // The prepared history carries its completeness; nothing re-reads the
           // store while the shared hold is held.
@@ -15837,7 +16067,6 @@ export function apply(
             return { kind: 'deny', reason: capacityReason }
           }
         } finally {
-          if (sharedHold !== undefined) trace?.end(sharedHold)
           await releaseAdmission()
         }
       }
@@ -18829,7 +19058,12 @@ export function apply(
     return texts.length === 0 ? undefined : texts.join('\n')
   }
 
-  const evaluateTurnCloseRules = async (
+  interface CloseDeliveryProposal {
+    readonly maxBlocks: number
+    readonly texts: readonly string[]
+    readonly tighten: boolean
+  }
+  const evaluateTurnCloseRules = (
     payload: {
       readonly agent: Agent
       readonly turn: number
@@ -18843,6 +19077,72 @@ export function apply(
       readonly processedChanges?: number
       readonly totalChanges?: number
     }) => void = () => undefined,
+  ): Promise<CloseDeliveryProposal | undefined> => {
+    const sessionId = String(payload.agent.session.id)
+    const base = reviewRefusals.get(sessionId)
+    const sameTurn = base !== undefined && base.turn === payload.turn
+    let cap: number | undefined = sameTurn ? base.cap : undefined
+    let used = sameTurn ? base.used : 0
+    let tighten = false
+    let lastSteer: string | undefined
+    const sharedTexts: string[] = []
+    const deliveryFor = (maxBlocks: number): ReviewDelivery => ({
+      remaining: () => Math.max(0, (cap ?? maxBlocks) - used),
+      tighten: (nextMaxBlocks: number) => {
+        if (cap === undefined) {
+          cap = nextMaxBlocks
+          tighten = true
+        } else if (nextMaxBlocks < cap) {
+          cap = nextMaxBlocks
+          tighten = true
+        }
+      },
+      spend: () => {
+        used += 1
+        if (lastSteer !== undefined) {
+          sharedTexts.push(lastSteer)
+          lastSteer = undefined
+        }
+      },
+    })
+    const wrappedSteer = (text: string): void => {
+      lastSteer = text
+      steer(text)
+    }
+    return withReviewFacts(reviewFactsRevision, async () => {
+      await evaluateTurnCloseRulesBody(
+        payload,
+        wrappedSteer,
+        expectedGeneration,
+        expired,
+        progress,
+        deliveryFor,
+      )
+      if (sharedTexts.length === 0 && !tighten) return undefined
+      return {
+        maxBlocks:
+          cap ?? definitionsRegistry.installed('task-review')?.definition.settings.maxBlocks ?? 3,
+        texts: sharedTexts,
+        tighten,
+      }
+    })
+  }
+  const evaluateTurnCloseRulesBody = async (
+    payload: {
+      readonly agent: Agent
+      readonly turn: number
+      readonly signal?: AbortSignal
+    },
+    steer: (text: string) => void,
+    expectedGeneration: number,
+    expired: () => boolean = () => false,
+    progress: (update: {
+      readonly phase?: string
+      readonly processedChanges?: number
+      readonly totalChanges?: number
+    }) => void = () => undefined,
+    deliveryFor: (maxBlocks: number) => ReviewDelivery = (maxBlocks) =>
+      reviewDeliveryFor(reviewRefusals, String(payload.agent.session.id), payload.turn, maxBlocks),
   ): Promise<void> => {
     try {
       if (payload.agent.session.header.origin === 'subagent') return
@@ -18894,7 +19194,7 @@ export function apply(
       await ensureAuth()
       const auth = storedAuth
       const ownerIntakeHandle = ownerIntakeFor(workspace)
-      await ownerIntakeHandle.intake.start().catch(() => undefined)
+      void ownerIntakeHandle.intake.start().catch(() => undefined)
       if (stopped()) return
       if (ownerIntakeHandle.storage.ownershipBusy) {
         void refreshOwnerIntakeReadOnly(workspace).catch(() => undefined)
@@ -19818,9 +20118,7 @@ export function apply(
       // One per-turn delivery budget across every review-refusal steer site. A
       // review refusal that reaches the bound stops holding the turn but never
       // settles the run; the first site that actually submits fixes the cap.
-      const reviewDelivery = (maxBlocks: number): ReviewDelivery => {
-        return reviewDeliveryFor(reviewRefusals, sessionId, payload.turn, maxBlocks)
-      }
+      const reviewDelivery = (maxBlocks: number): ReviewDelivery => deliveryFor(maxBlocks)
       // The engine dispatches every due lane unit itself: a code fix leaves
       // tasks.md unchanged, so no fs.change creates a run and a due unit must
       // not wait for a tick. Each start uses the trigger's own start path with
@@ -20577,8 +20875,19 @@ export function apply(
             dispatchMarkerDone(run.id)
             continue
           }
+          const ownerStopped = (): boolean =>
+            pluginDisposed ||
+            stopSignal?.aborted === true ||
+            turnCancelled(liveSessionId, payload.turn) ||
+            expectedGeneration !== sessionGeneration(liveSessionId)
           const runCancelled = (): boolean =>
             stopped() ||
+            runGeneration(run.id) !== generation ||
+            endedRunIds.has(run.id) ||
+            disposalFenced.has(run.id) ||
+            endedSessionIds.has(run.session)
+          const runOwnerCancelled = (): boolean =>
+            ownerStopped() ||
             runGeneration(run.id) !== generation ||
             endedRunIds.has(run.id) ||
             disposalFenced.has(run.id) ||
@@ -20596,6 +20905,7 @@ export function apply(
             sessionGenerationAtRead,
             stopSignal,
             runCancelled,
+            runOwnerCancelled,
           )
           advanced.set(run.id, current)
           advancedGenerations.set(run.id, generation)
@@ -21262,7 +21572,11 @@ export function apply(
     }
   }
 
-  const preparedTurnCloses = new PreparedDecisionCache<readonly string[]>()
+  interface PreparedCloseValue {
+    readonly steers: readonly string[]
+    readonly shared?: CloseDeliveryProposal
+  }
+  const preparedTurnCloses = new PreparedDecisionCache<PreparedCloseValue>()
   type ClosePreparationState =
     | 'idle'
     | 'preparing'
@@ -21316,6 +21630,14 @@ export function apply(
       preparedTurnCloses.delete(prepared.baseKey)
     }
     preparedTurnCloses.finish(prepared.baseKey, prepared.token)
+    if (state === 'cancelled' || state === 'superseded') {
+      const retireObserver = observers?.turnClosePrepared
+      notifyObserver(
+        retireObserver === undefined
+          ? undefined
+          : () => retireObserver(prepared.workspace, prepared.sessionId, prepared.turn, state),
+      )
+    }
   }
   function cancelClosePreparationForTurn(sessionId: string, turn: number): void {
     for (const prepared of [...closePreparations.values()]) {
@@ -21465,9 +21787,10 @@ export function apply(
         const consumePreparedClose = (revision = closeRevision): boolean => {
           const preparedEntry = preparedTurnCloses.lookup(baseKey, revision)
           if (preparedEntry.status !== 'ready' || preparedEntry.value === undefined) return false
+          const decision = preparedEntry.value
           const prepared: PreparedClose = {
             externalRevision: revision.revision,
-            steers: preparedEntry.value,
+            steers: decision.steers,
           }
           preparedTurnCloses.delete(baseKey)
           const steers = preparedCloseSteers(prepared, {
@@ -21477,16 +21800,41 @@ export function apply(
             disposed: pluginDisposed,
           })
           if (steers !== undefined) {
+            let deliverable: readonly string[] = steers
+            if (decision.shared !== undefined) {
+              const shared = decision.shared
+              const delivery = reviewDeliveryFor(reviewRefusals, sessionId, turn, shared.maxBlocks)
+              delivery.tighten(shared.maxBlocks)
+              const sharedTexts = new Set(shared.texts)
+              const filtered: string[] = []
+              for (const text of steers) {
+                if (!sharedTexts.has(text)) {
+                  filtered.push(text)
+                  continue
+                }
+                if (delivery.remaining() <= 0) continue
+                delivery.spend()
+                filtered.push(text)
+              }
+              deliverable = filtered
+            }
+            const preparedAttempt = closePreparations.get(baseKey)?.attempt
             if (closePreparations.get(baseKey)?.state === 'ready') {
               closePreparations.delete(baseKey)
             }
-            deliverTurnCloseSteers(payload.agent, stopSignal, steers, {
+            deliverTurnCloseSteers(payload.agent, stopSignal, deliverable, {
               workspace,
               sessionId,
               turn,
               generation,
-              attempt: closePreparations.get(baseKey)?.attempt,
+              attempt: preparedAttempt,
             })
+            const consumedObserver = observers?.turnClosePrepared
+            notifyObserver(
+              consumedObserver === undefined
+                ? undefined
+                : () => consumedObserver(workspace, sessionId, turn, 'consumed'),
+            )
             return true
           }
           const current = closePreparations.get(baseKey)
@@ -21502,6 +21850,8 @@ export function apply(
           return
         }
         if (consumePreparedClose(closeRevision)) return
+        rememberCloseTurnFacts(workspace, sessionId, turn)
+        captureTimeoutObligations(workspace, sessionId, turn)
         let retainedDeadline: number | undefined
         let preparation = closePreparations.get(baseKey)
         if (preparation !== undefined) {
@@ -21561,6 +21911,12 @@ export function apply(
             timedOut: false,
           }
           rememberClosePreparation(prepared)
+          const startObserver = observers?.turnClosePrepared
+          notifyObserver(
+            startObserver === undefined
+              ? undefined
+              : () => startObserver(workspace, sessionId, turn, 'started'),
+          )
           let timedOut = false
           const turnStopped = (): boolean =>
             pluginDisposed ||
@@ -21633,6 +21989,12 @@ export function apply(
                 attempt,
               })
             }
+            const timeoutObserver = observers?.turnClosePrepared
+            notifyObserver(
+              timeoutObserver === undefined
+                ? undefined
+                : () => timeoutObserver(workspace, sessionId, turn, 'failed'),
+            )
           }
           prepared.watchdog = setTimeout(expire, Math.max(0, deadline - Date.now()))
           prepared.watchdog.unref?.()
@@ -21653,7 +22015,7 @@ export function apply(
               }
               prepared.phase = 'gate-evaluation'
               const collected: string[] = []
-              await evaluateTurnCloseRules(
+              const closeDelivery = await evaluateTurnCloseRules(
                 payload,
                 (text) => {
                   if (!stopped()) collected.push(text)
@@ -21682,11 +22044,22 @@ export function apply(
               const published = preparedTurnCloses.publish(
                 baseKey,
                 { generation, revision: finalExternal },
-                collected,
+                {
+                  steers: collected,
+                  ...(closeDelivery === undefined ? {} : { shared: closeDelivery }),
+                },
                 token,
               )
               if (published && closePreparations.get(baseKey) === prepared) {
                 if (prepared.state === 'preparing') prepared.state = 'ready'
+                // A resolved close owns its obligations through normal triggers.
+                timeoutObligations.delete(timeoutTurnKey(workspace, sessionId, turn))
+                const observer = observers?.turnClosePrepared
+                notifyObserver(
+                  observer === undefined
+                    ? undefined
+                    : () => observer(workspace, sessionId, turn, 'ready'),
+                )
               }
             } finally {
               if (prepared.watchdog !== undefined) {
@@ -22308,6 +22681,31 @@ export function apply(
           await release()
           throw incompleteHistory()
         }
+        let admissionHeld = true
+        const releasePreparation = async (): Promise<void> => {
+          if (!admissionHeld) return
+          admissionHeld = false
+          await release()
+        }
+        const reacquireCommit = async (): Promise<boolean> => {
+          if (admissionHeld) return true
+          for (let attempt = 0; attempt < 64; attempt += 1) {
+            release = await acquireAdmission(workspace, reviewWait)
+            if (cancelled()) {
+              await release()
+              return false
+            }
+            if (await revisionIsCurrent()) {
+              admissionHeld = true
+              return true
+            }
+            await release()
+            if (cancelled()) return false
+            preparedHistory = await prepareCompleteHistory()
+            if (cancelled() || !preparedHistory.complete) return false
+          }
+          return false
+        }
         try {
           if (reviewStep === undefined) {
             run = await startRunForUnlocked(
@@ -22410,6 +22808,11 @@ export function apply(
                 ...(pending === undefined ? {} : { deferred: pending }),
                 runs: history,
                 historyComplete: true,
+                admission: {
+                  release: releasePreparation,
+                  reacquire: reacquireCommit,
+                  runs: () => preparedHistory?.runs ?? [],
+                },
                 create: (selection, createCancelled) =>
                   startRunForUnlocked(
                     workspace,
@@ -22479,6 +22882,7 @@ export function apply(
           // run (fresh or resumed) before its reviewer is admitted.
           if (dispatchNow && reviewStep !== undefined) reviewStarting.set(run.id, run)
         } finally {
+          await releasePreparation()
           await release()
         }
         if (!dispatchNow) {

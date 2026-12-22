@@ -26,11 +26,13 @@ import { type SteerTarget } from './steer.js';
 export interface ReviewDelivery {
     remaining(): number;
     spend(): void;
+    /** Lower the effective cap of an already-started turn budget. */
+    tighten(maxBlocks: number): void;
 }
 /** One session's per-turn review-refusal delivery count, held by the listener. */
 export interface ReviewDeliveryState {
     readonly turn: number;
-    readonly cap: number;
+    cap: number;
     used: number;
 }
 /**

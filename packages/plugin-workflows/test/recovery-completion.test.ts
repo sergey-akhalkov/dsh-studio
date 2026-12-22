@@ -19,16 +19,25 @@ import {
   writeRun,
 } from '../src/host/runs.ts'
 import { sectionRecordId, taskIdOf } from '../src/host/tasks.ts'
+import {
+  type CloseTracker,
+  createCloseTracker,
+  emitWithCloseRetry,
+  withCloseTracker,
+} from './close-state-signal.ts'
 import { notifySettlement, SettlementSignals, waitForFileContent } from './settlement-signal.ts'
 
 const HOST_SIGNALS = new SettlementSignals()
+const HOST_CLOSE_TRACKERS = new WeakMap<object, CloseTracker>()
 
 function apply(
   ctx: never,
   config: Parameters<typeof applyHost>[1] = {},
   observers?: WorkflowsObservers,
 ): void {
-  applyHost(ctx, config, observers ?? HOST_SIGNALS.observers)
+  const base = observers ?? HOST_SIGNALS.observers
+  const tracker = HOST_CLOSE_TRACKERS.get(ctx as unknown as object)
+  applyHost(ctx, config, tracker === undefined ? base : withCloseTracker(base, tracker))
 }
 
 /**
@@ -222,22 +231,27 @@ function fakeHost(
       text.includes('run history could not be read completely')
     )
   }
+  const closeTracker = createCloseTracker()
+  HOST_CLOSE_TRACKERS.set(ctx, closeTracker)
   const host = {
     ctx,
     agent,
     emit: async (name: string, payload: unknown): Promise<void> => {
-      for (let attempt = 0; attempt < 6000; attempt += 1) {
-        const steerStart = steers.length
+      const dispatch = async (): Promise<unknown> => {
         let outcome: unknown
         for (const listener of listeners.get(name) ?? []) outcome = await listener(payload)
         notifySettlement()
-        const addedPending = steers.slice(steerStart).some(isPendingCloseSteer)
-        if (!addedPending && !transientDecision(outcome)) return
-        for (let index = steers.length - 1; index >= steerStart; index -= 1) {
-          if (isPendingCloseSteer(steers[index])) steers.splice(index, 1)
-        }
-        await new Promise((resolve) => setTimeout(resolve, 5))
+        return outcome
       }
+      await emitWithCloseRetry({
+        name,
+        args: [payload],
+        dispatch,
+        steers,
+        tracker: closeTracker,
+        transient: transientDecision,
+        isPending: isPendingCloseSteer,
+      })
     },
     dispose(): void {
       for (let index = disposers.length - 1; index >= 0; index -= 1) {

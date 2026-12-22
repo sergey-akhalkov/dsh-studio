@@ -1,9 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import z from '@deepseek-ai/schemastery';
-import { AdmissionLockError, acquireFileLock, fileLockPath } from './admission-lock.js';
+import { AdmissionLockError, acquireFileLock } from './admission-lock.js';
 import { adoptChange, verifyAdoptionEvidence } from './adoption.js';
 import { registerWorkflowRoutes } from './api.js';
 import { installDefinition, loadApprovedDefinitions } from './approval-store.js';
@@ -117,6 +118,30 @@ function reviewVerdict(workspace, path) {
     catch {
         return undefined;
     }
+}
+const reviewFactsScope = new AsyncLocalStorage();
+class AdmissionLostError extends Error {
+}
+function withReviewFacts(revision, work) {
+    if (reviewFactsScope.getStore() !== undefined)
+        return work();
+    return reviewFactsScope.run({ entries: new Map(), revision }, work);
+}
+function cachedReviewFact(workspace, key, compute) {
+    const store = reviewFactsScope.getStore();
+    if (store === undefined)
+        return compute();
+    const fullKey = `${store.revision(workspace)}\u0000${key}`;
+    const cached = store.entries.get(fullKey);
+    if (cached !== undefined)
+        return cached;
+    const pending = compute();
+    store.entries.set(fullKey, pending);
+    void pending.catch(() => {
+        if (store.entries.get(fullKey) === pending)
+            store.entries.delete(fullKey);
+    });
+    return pending;
 }
 /** Normalize one observed plugin event into definition trigger events. */
 export function definitionEventsOf(input, event, workspace) {
@@ -994,13 +1019,18 @@ async function workerIntentEvaluationFor(heavy, workspace, definition, classific
 }
 /** Worker-backed change digest for module-level helpers outside one plugin closure. */
 function workerSpecDigest(workspace, change) {
-    return workerSpecDigestFor(heavyTasksForWorkspace(workspace), workspace, change);
+    return cachedReviewFact(workspace, `spec-digest:${workspace}:${change}`, () => workerSpecDigestFor(heavyTasksForWorkspace(workspace), workspace, change));
 }
 /** Worker-backed worktree digest for module-level helpers outside one plugin closure. */
 function workerWorktreeDigest(workspace, signal) {
     return workerWorktreeDigestFor(heavyTasksForWorkspace(workspace), workspace, signal);
 }
-async function settledWholeScopeOf(workspace, definition, step, change, timeoutMs) {
+function settledWholeScopeOf(workspace, definition, step, change, timeoutMs) {
+    if (!CHANGE_NAME.test(change))
+        return Promise.resolve(undefined);
+    return cachedReviewFact(workspace, `settled-whole:${workspace}:${definition.id}:${step.id}:${change}`, () => settledWholeScopeOfUncached(workspace, definition, step, change, timeoutMs));
+}
+async function settledWholeScopeOfUncached(workspace, definition, step, change, timeoutMs) {
     if (!CHANGE_NAME.test(change))
         return undefined;
     const bindsWorktree = step.evidence?.kind === 'record' && step.evidence.digest === 'current-worktree';
@@ -1067,7 +1097,11 @@ async function withResolutionConflict(workspace, definition, context) {
  * or the full reviewed tree when it does not. Due rows, live rows and
  * settlements all compare this one identity.
  */
-async function currentWholeScopeDigest(workspace, step, change, timeoutMs) {
+function currentWholeScopeDigest(workspace, step, change, timeoutMs) {
+    const evidence = step.evidence?.kind === 'record' ? `record:${step.evidence.digest}` : 'none';
+    return cachedReviewFact(workspace, `whole-digest:${workspace}:${change}:${step.id}:${evidence}`, async () => await currentWholeScopeDigestUncached(workspace, step, change, timeoutMs));
+}
+async function currentWholeScopeDigestUncached(workspace, step, change, timeoutMs) {
     const specDigest = await workerSpecDigest(workspace, change);
     if (specDigest === undefined)
         return undefined;
@@ -2446,8 +2480,374 @@ export function apply(ctx, config = {}, observers) {
         bumpWorkspaceExternalActivity(workspace);
     };
     const recordedTurnStopPayloads = new WeakSet();
-    const pendingCloseStepEpochs = new Map();
+    /** Synthetic close observations recorded through the normal event queue. */
+    const syntheticStopEvents = new WeakSet();
+    /** Turns whose active step is a Workflows-owned close continuation. */
+    const syntheticCloseTurns = new Set();
+    /** Delivered pending/timeout continuations bound to their exact message identity. */
+    const gateContinuations = new Map();
+    /** Delivered Workflows gate messages, revocable on stop, disposal or session replacement. */
+    const deliveredGateMessages = new Map();
+    const revokeGateMessage = (id) => {
+        const delivered = deliveredGateMessages.get(id);
+        gateContinuations.delete(id);
+        if (delivered === undefined)
+            return;
+        deliveredGateMessages.delete(id);
+        try {
+            delivered.agent.inbox.remove(id);
+        }
+        catch {
+            // A disposed agent owns no inbox any more.
+        }
+    };
+    const revokeGateMessagesFor = (predicate) => {
+        for (const [id, entry] of [...deliveredGateMessages]) {
+            if (predicate(entry))
+                revokeGateMessage(id);
+        }
+    };
     const closeStepEpochKey = (workspace, sessionId, turn) => `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`;
+    const takeGateContinuation = (messages, workspace, sessionId, turn, generation) => {
+        for (let index = messages.length - 1; index >= 0; index -= 1) {
+            const message = messages[index];
+            if (!isRecord(message) || message.role !== 'user')
+                continue;
+            const id = typeof message.id === 'string' ? message.id : undefined;
+            const source = isRecord(message.source) ? message.source : undefined;
+            if (id === undefined || source?.kind !== 'workflows-gate')
+                continue;
+            const entry = gateContinuations.get(id);
+            if (entry === undefined)
+                continue;
+            gateContinuations.delete(id);
+            if (entry.workspace !== workspaceStoreKey(workspace) ||
+                entry.sessionId !== sessionId ||
+                entry.turn !== turn ||
+                entry.generation !== generation) {
+                continue;
+            }
+            return { id, kind: entry.kind, attempt: entry.attempt };
+        }
+        return undefined;
+    };
+    const TIMEOUT_OBLIGATION_REASON = 'unfulfilled (close preparation timeout)';
+    const timeoutObligations = new Map();
+    const closeTurnFacts = new Map();
+    const rememberCloseTurnFacts = (workspace, session, turn) => {
+        if (rootSessions.get(session) !== true)
+            return;
+        const metrics = turnMetrics.get(session);
+        const current = metrics !== undefined && metrics.turn === turn ? metrics : undefined;
+        const calls = (sessionToolCalls.get(session) ?? [])
+            .filter((call) => call.turn === undefined || call.turn === turn)
+            .map((call) => ({ ...call }));
+        closeTurnFacts.set(timeoutTurnKey(workspace, session, turn), {
+            turn,
+            toolCalls: current?.toolCalls ?? calls.length,
+            ...(current?.lastTool === undefined ? {} : { lastTool: current.lastTool }),
+            ...(current?.lastAskOutcome === undefined ? {} : { lastAskOutcome: current.lastAskOutcome }),
+            written: current?.written ?? 0,
+            workers: current?.workers ?? 0,
+            ...(current?.lastWriteAt === undefined ? {} : { lastWriteAt: current.lastWriteAt }),
+            ...(current?.lastWritePath === undefined ? {} : { lastWritePath: current.lastWritePath }),
+            ...(current?.lastCheckAt === undefined ? {} : { lastCheckAt: current.lastCheckAt }),
+            calls,
+            steps: turnSteps.get(session) ?? 0,
+        });
+        if (closeTurnFacts.size > 1024) {
+            const oldest = closeTurnFacts.keys().next().value;
+            if (oldest !== undefined)
+                closeTurnFacts.delete(oldest);
+        }
+    };
+    const timeoutOutcomeQueue = new Map();
+    const closedTimeoutOutcomes = new Map();
+    let timeoutDrainTimer;
+    let timeoutDraining = false;
+    const timeoutTurnKey = (workspace, session, turn) => `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(turn)}`;
+    const timeoutOutcomeKey = (workspace, dedupeKey) => `${workspaceStoreKey(workspace)}\u0000${dedupeKey}`;
+    const timeoutOutcomeBlocks = (workspace, dedupeKey) => dedupeKey !== undefined && closedTimeoutOutcomes.has(timeoutOutcomeKey(workspace, dedupeKey));
+    const timeoutRunExpired = (workspace, run) => timeoutOutcomeBlocks(workspace, run.dedupeKey) ||
+        run.triggerKeys?.some((key) => timeoutOutcomeBlocks(workspace, key)) === true;
+    const timeoutRunDedupeKey = (definitionId, trigger, session, turn) => obligationDedupeKey(definitionId, trigger, { kind: 'turn.stopping', subject: 'stop-attempt', session, turn }, undefined) ?? `${definitionId}\u0000turn\u0000${session}\u0000${String(turn)}`;
+    const captureTimeoutObligations = (workspace, sessionId, turn) => {
+        if (rootSessions.get(sessionId) !== true)
+            return;
+        const definitions = definitionsByWorkspace.get(workspace) ?? [];
+        const definitionOf = (id) => definitions.find((entry) => entry.id === id) ?? definitionsRegistry.installed(id)?.definition;
+        const facts = closeTurnFacts.get(timeoutTurnKey(workspace, sessionId, turn));
+        const liveMetrics = turnMetrics.get(sessionId);
+        const liveCurrent = liveMetrics !== undefined && liveMetrics.turn === turn ? liveMetrics : undefined;
+        const current = facts ?? liveCurrent;
+        const calls = facts?.calls ??
+            (sessionToolCalls.get(sessionId) ?? []).filter((call) => call.turn === undefined || call.turn === turn);
+        const steps = facts?.steps ?? turnSteps.get(sessionId) ?? 0;
+        const capturedAt = journal.time();
+        const obligations = [];
+        const retro = definitionOf('retro');
+        if (retro !== undefined) {
+            const applicable = checkpointRequired({
+                toolCalls: current?.toolCalls ?? calls.length,
+                ...(current?.lastTool === undefined ? {} : { lastTool: current.lastTool }),
+                ...(current?.lastAskOutcome === undefined
+                    ? {}
+                    : { lastAskOutcome: current.lastAskOutcome }),
+                written: current?.written ?? 0,
+                workers: current?.workers ?? 0,
+                minToolCalls: checkpointApplicability.minToolCalls,
+                requireWrite: checkpointApplicability.requireWrite,
+            });
+            const checkpointCalls = calls.filter((call) => call.name === 'work_checkpoint' && call.ok && call.turn === turn);
+            const lastCheckpoint = checkpointCalls.at(-1);
+            const fresh = lastCheckpoint !== undefined &&
+                steps - (lastCheckpoint.step ?? 0) < checkpointApplicability.stepInterval;
+            if (applicable && !fresh) {
+                const checkpoint = `.dsh/work-checkpoints/${sessionHash(sessionId)}/${String(turn)}.json`;
+                obligations.push({
+                    workspace,
+                    session: sessionId,
+                    turn,
+                    definition: { id: retro.id, name: retro.name, version: retro.version },
+                    steps: retro.steps.map((step) => step.id),
+                    dedupeKey: timeoutRunDedupeKey(retro.id, retro.trigger, sessionId, turn),
+                    context: {
+                        checkpoint,
+                        originTurn: turn,
+                        originSession: sessionId,
+                        applicability: {
+                            kind: 'checkpoint-required',
+                            toolCalls: current?.toolCalls ?? calls.length,
+                            written: current?.written ?? 0,
+                            workers: current?.workers ?? 0,
+                            minToolCalls: checkpointApplicability.minToolCalls,
+                            requireWrite: checkpointApplicability.requireWrite,
+                        },
+                        evidence: {
+                            checkpointPresent: lastCheckpoint !== undefined,
+                            lastWriteAt: current?.lastWriteAt ?? null,
+                            lastCheckAt: current?.lastCheckAt ?? null,
+                        },
+                    },
+                    capturedAt,
+                });
+            }
+        }
+        const verify = definitionOf('verify');
+        if (verify !== undefined) {
+            const codeWrite = lastCodeWriteAt(calls, workspace);
+            const lastWriteAt = current?.turn === turn ? current?.lastWriteAt : undefined;
+            const writeAt = lastWriteAt ?? codeWrite;
+            if (writeAt !== undefined) {
+                const lastCheckAt = current?.lastCheckAt;
+                const fulfilled = lastCheckAt !== undefined && lastCheckAt >= writeAt;
+                if (!fulfilled) {
+                    obligations.push({
+                        workspace,
+                        session: sessionId,
+                        turn,
+                        definition: { id: verify.id, name: verify.name, version: verify.version },
+                        steps: verify.steps.map((step) => step.id),
+                        dedupeKey: timeoutRunDedupeKey(verify.id, verify.trigger, sessionId, turn),
+                        context: {
+                            originTurn: turn,
+                            originSession: sessionId,
+                            applicability: {
+                                kind: 'code-write',
+                                lastWriteAt: writeAt,
+                                ...(current?.lastWritePath === undefined
+                                    ? {}
+                                    : { lastWritePath: current.lastWritePath }),
+                            },
+                            evidence: {
+                                lastWriteAt: writeAt,
+                                lastCheckAt: lastCheckAt ?? null,
+                            },
+                        },
+                        capturedAt,
+                    });
+                }
+            }
+        }
+        if (obligations.length > 0) {
+            timeoutObligations.set(timeoutTurnKey(workspace, sessionId, turn), obligations);
+        }
+        else {
+            timeoutObligations.delete(timeoutTurnKey(workspace, sessionId, turn));
+        }
+    };
+    const timeoutObligationStillUnfulfilled = (obligation) => {
+        const metrics = turnMetrics.get(obligation.session);
+        const current = metrics !== undefined && metrics.turn === obligation.turn ? metrics : undefined;
+        // The originating turn's facts are frozen at its last close attempt; once
+        // a later turn replaces the metrics, only those captured facts describe it.
+        if (current === undefined)
+            return true;
+        if (obligation.definition.id === 'retro') {
+            const checkpointCalls = (sessionToolCalls.get(obligation.session) ?? []).filter((call) => call.name === 'work_checkpoint' &&
+                call.ok &&
+                call.turn === obligation.turn &&
+                (call.turn === undefined || call.turn === obligation.turn));
+            const lastCheckpoint = checkpointCalls.at(-1);
+            if (lastCheckpoint === undefined)
+                return true;
+            return ((turnSteps.get(obligation.session) ?? 0) - (lastCheckpoint.step ?? 0) >=
+                checkpointApplicability.stepInterval);
+        }
+        if (obligation.definition.id === 'verify') {
+            const writeAt = current?.lastWriteAt ??
+                obligation.context.applicability?.lastWriteAt;
+            const lastCheckAt = current?.lastCheckAt;
+            return writeAt === undefined || lastCheckAt === undefined || lastCheckAt < writeAt;
+        }
+        return false;
+    };
+    const drainTimeoutOutcomes = async () => {
+        if (timeoutDraining || pluginDisposed || timeoutOutcomeQueue.size === 0)
+            return;
+        timeoutDraining = true;
+        try {
+            const auth = storedAuth ?? (await ensureAuth());
+            if (auth === undefined)
+                return;
+            for (const [queueKey, obligation] of [...timeoutOutcomeQueue]) {
+                if (pluginDisposed)
+                    return;
+                let release;
+                try {
+                    release = await acquireAdmission(obligation.workspace, {
+                        session: obligation.session,
+                        turn: obligation.turn,
+                    });
+                }
+                catch {
+                    continue;
+                }
+                try {
+                    if (pluginDisposed)
+                        return;
+                    let runs;
+                    try {
+                        runs = await listAuthenticatedRuns(obligation.workspace, auth);
+                    }
+                    catch {
+                        continue;
+                    }
+                    const existing = runs.find((run) => run.definition.id === obligation.definition.id &&
+                        run.session === obligation.session &&
+                        (run.dedupeKey === obligation.dedupeKey ||
+                            run.triggerKeys?.includes(obligation.dedupeKey) === true));
+                    if (existing !== undefined &&
+                        (existing.status === 'completed' ||
+                            existing.status === 'cancelled' ||
+                            existing.status === 'interrupted')) {
+                        timeoutOutcomeQueue.delete(queueKey);
+                        continue;
+                    }
+                    if (existing !== undefined &&
+                        existing.status === 'failed' &&
+                        existing.reason === TIMEOUT_OBLIGATION_REASON) {
+                        timeoutOutcomeQueue.delete(queueKey);
+                        continue;
+                    }
+                    const now = journal.time();
+                    let run;
+                    if (existing !== undefined) {
+                        run = setRunStatus(existing, 'failed', now, TIMEOUT_OBLIGATION_REASON);
+                        run = {
+                            ...run,
+                            steps: run.steps.map((step) => step.state === 'open' || step.state === 'blocked' || step.state === 'failed'
+                                ? {
+                                    ...step,
+                                    state: 'failed',
+                                    at: now,
+                                    reason: TIMEOUT_OBLIGATION_REASON,
+                                }
+                                : step),
+                        };
+                    }
+                    else {
+                        const id = `run-${obligation.capturedAt.toString(36)}-${createHash('sha256')
+                            .update(obligation.dedupeKey)
+                            .digest('hex')
+                            .slice(0, 8)}`;
+                        const created = createRun({
+                            id,
+                            definition: obligation.definition,
+                            trigger: 'turn.stopping',
+                            session: obligation.session,
+                            workspace: obligation.workspace,
+                            context: obligation.context,
+                            steps: obligation.steps,
+                            now,
+                            dedupeKey: obligation.dedupeKey,
+                        });
+                        const failing = setRunStatus(created, 'failed', now, TIMEOUT_OBLIGATION_REASON);
+                        run = {
+                            ...failing,
+                            steps: failing.steps.map((step) => ({
+                                ...step,
+                                state: 'failed',
+                                at: now,
+                                reason: TIMEOUT_OBLIGATION_REASON,
+                            })),
+                        };
+                    }
+                    const written = await writeRun(obligation.workspace, run, auth, {
+                        cancelled: () => pluginDisposed,
+                    });
+                    if (written) {
+                        timeoutOutcomeQueue.delete(queueKey);
+                        bumpRunGeneration(run.id);
+                        void refreshPromptRuns(obligation.workspace).catch(() => undefined);
+                    }
+                }
+                catch {
+                    // Storage is unavailable: keep the queued outcome for the next drain.
+                }
+                finally {
+                    await release().catch(() => undefined);
+                }
+            }
+        }
+        finally {
+            timeoutDraining = false;
+            if (timeoutOutcomeQueue.size === 0 && timeoutDrainTimer !== undefined) {
+                clearInterval(timeoutDrainTimer);
+                timeoutDrainTimer = undefined;
+            }
+        }
+    };
+    const ensureTimeoutDrain = () => {
+        if (timeoutDrainTimer !== undefined || timeoutOutcomeQueue.size === 0 || pluginDisposed)
+            return;
+        timeoutDrainTimer = setInterval(() => {
+            void drainTimeoutOutcomes();
+        }, 25);
+        timeoutDrainTimer.unref?.();
+    };
+    const finalizeTimeoutObligations = (workspace, sessionId, endedTurn) => {
+        const turnKey = timeoutTurnKey(workspace, sessionId, endedTurn);
+        const obligations = timeoutObligations.get(turnKey);
+        if (obligations === undefined)
+            return;
+        timeoutObligations.delete(turnKey);
+        for (const obligation of obligations) {
+            if (!timeoutObligationStillUnfulfilled(obligation))
+                continue;
+            const outcomeKey = timeoutOutcomeKey(workspace, obligation.dedupeKey);
+            if (closedTimeoutOutcomes.has(outcomeKey))
+                continue;
+            closedTimeoutOutcomes.set(outcomeKey, obligation);
+            if (closedTimeoutOutcomes.size > 1024) {
+                const oldest = closedTimeoutOutcomes.keys().next().value;
+                if (oldest !== undefined)
+                    closedTimeoutOutcomes.delete(oldest);
+            }
+            timeoutOutcomeQueue.set(outcomeKey, obligation);
+        }
+        ensureTimeoutDrain();
+    };
     /** Load the host key; a failed load is reported and retried on the next call. */
     const ensureAuth = () => {
         if (authPromise !== undefined)
@@ -4114,6 +4514,12 @@ export function apply(ctx, config = {}, observers) {
     };
     ctx.effect(() => () => {
         pluginDisposed = true;
+        cancelAllClosePreparations();
+        revokeGateMessagesFor(() => true);
+        if (timeoutDrainTimer !== undefined) {
+            clearInterval(timeoutDrainTimer);
+            timeoutDrainTimer = undefined;
+        }
         void heavyTasks.dispose();
         for (const [key, tasks] of hostHeavyTasksByWorkspace) {
             if (tasks === heavyTasks)
@@ -4834,13 +5240,18 @@ export function apply(ctx, config = {}, observers) {
             healthFor(workspace).setJournalWritable(false);
             healthFor(workspace).recordError(result.error);
         }
-        else
+        else {
+            healthFor(workspace).setJournalWritable(true);
             notifyJournalAppended(workspace, bounded, rows);
+        }
     };
-    const recordNow = async (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false, requestedAt) => {
+    const reviewFactsRevision = (workspace) => `${String(_lifecycleEpoch)}:${String(mutationEpochs.get(workspace) ?? 0)}:${String(workspaceExternalActivityEpochs.get(workspaceStoreKey(workspace)) ?? 0)}:${String(definitionsRegistry.revision)}`;
+    const recordNow = (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false, requestedAt) => withReviewFacts(reviewFactsRevision, () => recordNowBody(workspace, input, event, cancelled, deferReviewDispatch, skipRecovery, requestedAt));
+    const recordNowBody = async (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false, requestedAt) => {
         // A stopped turn starts no review: every asynchronous step below re-checks
         // the caller's signal before a trigger may create or persist a run.
         const stopped = () => cancelled?.() === true;
+        const syntheticStop = syntheticStopEvents.has(event);
         const eventRequestedAt = requestedAt ?? journal.time();
         const explicitTargets = new Map();
         const pendingWholeScopeDue = [];
@@ -4944,6 +5355,7 @@ export function apply(ctx, config = {}, observers) {
             sessionEventAt.set(input.session, bounded.at);
             void journal.append(workspace, bounded).then((result) => {
                 if (result.ok) {
+                    health.setJournalWritable(true);
                     notifyJournalAppended(workspace, bounded, evaluations);
                     return;
                 }
@@ -5000,21 +5412,13 @@ export function apply(ctx, config = {}, observers) {
         let preparedKnown = await prepareKnown();
         if (stopped())
             return;
-        const needsEventWorktree = workspaceDefinitions.some((definition) => definition.trigger.condition !== undefined &&
-            conditionNeedsWorktree(definition.trigger.condition));
-        const eventWorktree = needsEventWorktree
-            ? await worktreeDigest(workspace, defaultGit).catch(() => undefined)
-            : undefined;
         let releaseAdmission = async () => undefined;
         let acquiredHold = false;
         for (let attempt = 0; attempt < 64; attempt += 1) {
-            const recordWait = trace?.begin('shared-wait');
             releaseAdmission = await acquireAdmission(workspace, {
                 session: input.session,
                 ...(input.turn === undefined ? {} : { turn: input.turn }),
             });
-            if (recordWait !== undefined)
-                trace?.end(recordWait);
             acquiredHold = true;
             // A stop that lands while this event waits for shared access starts nothing.
             if (stopped()) {
@@ -5039,7 +5443,6 @@ export function apply(ctx, config = {}, observers) {
         }
         if (!acquiredHold)
             return;
-        const recordHold = trace?.begin('shared-hold');
         try {
             let stableKnownCache = preparedKnown;
             const stableKnownNow = async () => (stableKnownCache ??= {
@@ -5164,20 +5567,32 @@ export function apply(ctx, config = {}, observers) {
                 specWrites !== undefined &&
                 specWrites.turn === input.turn &&
                 specWrites.changes.has(change);
-            const conditionsFor = async (definitionEvent, change) => {
-                if (conditionalDefinitions.length === 0)
+            let eventWorktreePromise;
+            const readinessByChange = new Map();
+            const conditionsFor = async (definitionEvent, change, applicable) => {
+                const applicableConditionals = applicable.filter((definition) => definition.trigger.condition !== undefined);
+                if (applicableConditionals.length === 0)
                     return undefined;
                 const conditionChange = definitionEvent.name ?? change;
                 // The worktree digest runs git on every close; only a predicate that
                 // reads it pays that cost.
-                const needsWorktree = conditionalDefinitions.some((definition) => conditionNeedsWorktree(definition.trigger.condition));
+                const needsWorktree = applicableConditionals.some((definition) => conditionNeedsWorktree(definition.trigger.condition));
+                let worktree;
+                if (needsWorktree) {
+                    eventWorktreePromise ??= worktreeDigest(workspace, defaultGit).catch(() => undefined);
+                    worktree = await eventWorktreePromise;
+                }
                 // The shared readiness reads Git and the review stores, so only a
                 // matching integration condition pays that cost.
                 const needsIntegration = conditionChange !== undefined &&
-                    conditionalDefinitions.some((definition) => conditionNeedsIntegration(definition.trigger.condition) &&
-                        triggerEventMatches(definition, definitionEvent));
+                    applicableConditionals.some((definition) => conditionNeedsIntegration(definition.trigger.condition));
+                if (conditionChange !== undefined &&
+                    needsIntegration &&
+                    !readinessByChange.has(conditionChange)) {
+                    readinessByChange.set(conditionChange, await integrationReadinessOf(workspace, conditionChange).then((readiness) => readiness.ready, () => false));
+                }
                 const integrationReady = conditionChange !== undefined && needsIntegration
-                    ? await integrationReadinessOf(workspace, conditionChange).then((readiness) => readiness.ready, () => false)
+                    ? readinessByChange.get(conditionChange)
                     : undefined;
                 let conditionContext;
                 try {
@@ -5193,7 +5608,7 @@ export function apply(ctx, config = {}, observers) {
                                 : { command: definitionEvent.command }),
                             ...(definitionEvent.path === undefined ? {} : { path: definitionEvent.path }),
                         },
-                        ...(needsWorktree && eventWorktree !== undefined ? { worktree: eventWorktree } : {}),
+                        ...(needsWorktree && worktree !== undefined ? { worktree } : {}),
                         // Involvement is retained by session and change: a review condition
                         // must still fire on a later turn that writes nothing new.
                         involved: conditionChange !== undefined,
@@ -5208,21 +5623,26 @@ export function apply(ctx, config = {}, observers) {
                     publishListenerError(workspace, error);
                     return { conditionError: 'the condition context could not be built' };
                 }
-                return { conditions: evaluateConditions(conditionalDefinitions, conditionContext) };
+                return { conditions: evaluateConditions(applicableConditionals, conditionContext) };
             };
             const evaluationChanges = involvedChanges.length === 0 ? [undefined] : involvedChanges;
             const workspaceDefinitions = definitionsByWorkspace.get(workspace) ?? [];
             // Unconditional definitions run once per event; only a condition-bearing
             // definition is evaluated again for each involved change.
             const conditionalOnlyDefinitions = workspaceDefinitions.filter((definition) => definition.trigger.condition !== undefined);
-            for (const definitionEvent of definitionEventsOf(input, event, workspace)) {
+            for (const definitionEvent of definitionEvents) {
+                const applicableConditionals = conditionalOnlyDefinitions.filter((definition) => triggerEventMatches(definition, definitionEvent));
                 for (const [changeIndex, currentChange] of evaluationChanges.entries()) {
+                    const candidates = changeIndex === 0 ? workspaceDefinitions : applicableConditionals;
+                    if (candidates.length === 0)
+                        continue;
                     // Condition and settlement preparation may run Git and hash review
                     // trees; release workspace admission for it, then re-establish the
                     // fresh hold before the trigger decision starts or settles a run.
                     await releaseForPreparation();
-                    const conditionDecision = await conditionsFor(definitionEvent, currentChange);
-                    const candidates = changeIndex === 0 ? workspaceDefinitions : conditionalOnlyDefinitions;
+                    const conditionDecision = applicableConditionals.length > 0
+                        ? await conditionsFor(definitionEvent, currentChange, applicableConditionals)
+                        : { conditions: new Map() };
                     // A settled whole-scope unit starts no reviewer. Gather the settlement
                     // only for active review definitions this event already matches, then
                     // suppress the definition for the event and record why; an ordinary
@@ -5291,11 +5711,17 @@ export function apply(ctx, config = {}, observers) {
                         // when the whole-file content key was already seen for another
                         // task's run; the guard below still prevents duplicates.
                         ...(conditionDecision === undefined ? {} : conditionDecision),
-                        isDuplicate: (key, definition) => definition?.id === 'task-review' && taskReviewTaskIds.length > 0
-                            ? false
-                            : sessionSeen.has(definition?.trigger.condition !== undefined && currentChange !== undefined
-                                ? `${key}\0${currentChange}`
-                                : key),
+                        isDuplicate: (key, definition) => (syntheticStop &&
+                            definition !== undefined &&
+                            definition.trigger.mode === 'active' &&
+                            definition.trigger.kind === 'turn.stopping') ||
+                            timeoutOutcomeBlocks(workspace, key)
+                            ? true
+                            : definition?.id === 'task-review' && taskReviewTaskIds.length > 0
+                                ? false
+                                : sessionSeen.has(definition?.trigger.condition !== undefined && currentChange !== undefined
+                                    ? `${key}\0${currentChange}`
+                                    : key),
                         markKey: (key, definition) => sessionSeen.set(definition.trigger.condition !== undefined && currentChange !== undefined
                             ? `${key}\0${currentChange}`
                             : key, input.at),
@@ -5425,6 +5851,10 @@ export function apply(ctx, config = {}, observers) {
                                             reason: 'the host key is unavailable; no run was created',
                                         };
                                     }
+                                    const reviewDedupeKey = effectiveTriggerKey(obligationDedupeKey(definition.id, definition.trigger, matched, typeof context.name === 'string' ? context.name : undefined));
+                                    if (timeoutOutcomeBlocks(workspace, reviewDedupeKey)) {
+                                        return { ok: false, reason: TIMEOUT_OBLIGATION_REASON };
+                                    }
                                     // Claim only once the start is about to dispatch; the batch's
                                     // claim lives until every queued path of that scan has run.
                                     const claimed = batchUnitKey !== undefined &&
@@ -5446,7 +5876,7 @@ export function apply(ctx, config = {}, observers) {
                                         ...(deferReviewDispatch ? { deferred: REVIEW_START_DEFERRED_REASON } : {}),
                                         runs: knownRuns,
                                         historyComplete: stableKnown.stable,
-                                        dedupeKey: effectiveTriggerKey(obligationDedupeKey(definition.id, definition.trigger, matched, typeof context.name === 'string' ? context.name : undefined)),
+                                        dedupeKey: reviewDedupeKey,
                                         create: createRunFor,
                                     });
                                     const outcome = mapOutcome(started);
@@ -5643,6 +6073,10 @@ export function apply(ctx, config = {}, observers) {
                                 !batchClaims.claim(workspace, definition.id, `change:${String(contextName)}`, event.batch)) {
                                 return { ok: false, reason: 'the unit already started in this batch' };
                             }
+                            const reviewDedupeKey = effectiveTriggerKey(obligationDedupeKey(definition.id, definition.trigger, matched, contextName));
+                            if (timeoutOutcomeBlocks(workspace, reviewDedupeKey)) {
+                                return { ok: false, reason: TIMEOUT_OBLIGATION_REASON };
+                            }
                             const started = await startOrResumeReview({
                                 workspace,
                                 sessionId: input.session,
@@ -5663,7 +6097,7 @@ export function apply(ctx, config = {}, observers) {
                                 ...(deferReviewDispatch && reviewStepOf(definition) !== undefined
                                     ? { deferred: REVIEW_START_DEFERRED_REASON }
                                     : {}),
-                                dedupeKey: effectiveTriggerKey(obligationDedupeKey(definition.id, definition.trigger, matched, contextName)),
+                                dedupeKey: reviewDedupeKey,
                                 create: createRunFor,
                             });
                             const outcome = mapOutcome(started);
@@ -5780,6 +6214,8 @@ export function apply(ctx, config = {}, observers) {
                         (run.status === 'running' || run.status === 'blocked'));
                     if (existing === undefined)
                         continue;
+                    if (timeoutRunExpired(workspace, existing))
+                        continue;
                     await persistRun(workspace, completeNotApplicable(existing, input.at), storedAuth, stableKnown.generations.get(existing.id), entrySessionGeneration, existing.updatedAt, stopped);
                 }
             }
@@ -5792,6 +6228,7 @@ export function apply(ctx, config = {}, observers) {
             sessionEventAt.set(input.session, bounded.at);
             void journal.append(workspace, bounded).then((result) => {
                 if (result.ok) {
+                    health.setJournalWritable(true);
                     notifyJournalAppended(workspace, bounded, evaluations);
                     return;
                 }
@@ -5802,13 +6239,60 @@ export function apply(ctx, config = {}, observers) {
             watchChanges(workspace);
         }
         finally {
-            if (recordHold !== undefined)
-                trace?.end(recordHold);
             await releaseAdmission();
         }
     };
     /** Preserve observation order per session while definitions and keys load. */
     const recordQueues = new Map();
+    /** Ordered processing boundary of observed records, per session. */
+    const recordTicketStates = new Map();
+    const recordBoundaryWaiters = new Map();
+    const recordTicketStateFor = (session) => {
+        let state = recordTicketStates.get(session);
+        if (state === undefined) {
+            state = { issued: 0, completed: 0 };
+            recordTicketStates.set(session, state);
+        }
+        return state;
+    };
+    const notifyRecordBoundary = (session) => {
+        const waiters = recordBoundaryWaiters.get(session);
+        if (waiters === undefined)
+            return;
+        for (const check of [...waiters])
+            check();
+    };
+    const waitForRecordBoundary = (session, boundary, timeoutMs, signal) => new Promise((resolve) => {
+        if (recordTicketStateFor(session).completed >= boundary || timeoutMs <= 0) {
+            resolve();
+            return;
+        }
+        let settled = false;
+        const waiters = recordBoundaryWaiters.get(session) ?? new Set();
+        recordBoundaryWaiters.set(session, waiters);
+        const finish = () => {
+            if (settled)
+                return;
+            settled = true;
+            waiters.delete(check);
+            if (waiters.size === 0)
+                recordBoundaryWaiters.delete(session);
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', finish);
+            resolve();
+        };
+        const check = () => {
+            if (recordTicketStateFor(session).completed >= boundary)
+                finish();
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        timer.unref?.();
+        waiters.add(check);
+        if (signal?.aborted === true)
+            finish();
+        else
+            signal?.addEventListener('abort', finish, { once: true });
+    });
     /**
      * Turns whose stop signal has aborted. A queued watcher event looks this up
      * when it finally runs, so a user stop during the wait starts nothing.
@@ -5852,11 +6336,16 @@ export function apply(ctx, config = {}, observers) {
         stoppedTurnKeys.add(stopKey);
         const separator = stopKey.indexOf('\u0000');
         const stoppedSessionId = separator < 0 ? stopKey : stopKey.slice(0, separator);
+        const stoppedTurn = separator < 0 ? undefined : Number(stopKey.slice(separator + 1));
         const stoppedWorkspace = sessionWorkspaces.get(stoppedSessionId);
         if (stoppedWorkspace !== undefined)
             heavyTasks.fence(stoppedWorkspace);
         revokePreparedProtected({ session: stoppedSessionId }, 'the user stopped the turn');
         cancelSessionMutations(stoppedSessionId, 'the user stopped the turn');
+        if (stoppedTurn !== undefined && Number.isFinite(stoppedTurn)) {
+            cancelClosePreparationForTurn(stoppedSessionId, stoppedTurn);
+            revokeGateMessagesFor((entry) => entry.sessionId === stoppedSessionId && entry.turn === stoppedTurn);
+        }
         const waiters = stopWaiters.get(stopKey);
         if (waiters === undefined)
             return;
@@ -5946,6 +6435,7 @@ export function apply(ctx, config = {}, observers) {
             });
             const result = await journal.append(workspace, bounded);
             if (result.ok) {
+                healthFor(workspace).setJournalWritable(true);
                 notifyJournalAppended(workspace, bounded, []);
                 return;
             }
@@ -5964,6 +6454,9 @@ export function apply(ctx, config = {}, observers) {
         const trace = phaseTrace(inputSession);
         const queueWait = trace?.begin('queue-wait');
         const previous = recordQueues.get(inputSession) ?? Promise.resolve();
+        const ticketState = recordTicketStateFor(inputSession);
+        const ticket = ticketState.issued;
+        ticketState.issued += 1;
         const stop = cancelled === undefined
             ? undefined
             : cancelled()
@@ -5990,6 +6483,10 @@ export function apply(ctx, config = {}, observers) {
                 publishListenerError(workspace, error);
             }
             finally {
+                if (ticketState.completed < ticket + 1) {
+                    ticketState.completed = ticket + 1;
+                    notifyRecordBoundary(inputSession);
+                }
                 batchClaims.finish(workspace, event.batch);
             }
         })
@@ -6065,6 +6562,8 @@ export function apply(ctx, config = {}, observers) {
                 const turn = liveTurn ?? (await journalTurnOf(workspace, session));
                 if (turn !== undefined && liveTurn === undefined)
                     recoveredTurns.set(session, turn);
+                if (turn !== undefined)
+                    syntheticCloseTurns.delete(closeStepEpochKey(workspace, session, turn));
                 const summary = `${event.change} ${event.path}`;
                 record(workspace, {
                     at: journal.time(),
@@ -6181,18 +6680,37 @@ export function apply(ctx, config = {}, observers) {
                 trace = beginStepPhases(sessionId, payload.turn, payload.step);
                 beforeOperation = trace.begin(listenerBeforePhase('agent/pre-step'));
                 const previousTurn = turns.get(sessionId);
+                if (previousTurn !== undefined && previousTurn !== payload.turn) {
+                    finalizeTimeoutObligations(activeWorkspace, sessionId, previousTurn);
+                }
                 turns.set(sessionId, payload.turn);
-                const incomingText = lastUserText(payload.messages);
                 const pendingRetryKey = ownPendingRetryKey(sessionId, payload.turn);
                 const retryingOwnPendingRefusal = previousTurn === payload.turn && ownPendingRetryTurns.has(pendingRetryKey);
+                const pendingGeneration = sessionGeneration(sessionId);
+                const continuation = takeGateContinuation(payload.messages, activeWorkspace, sessionId, payload.turn, pendingGeneration);
+                const activePreparation = continuation === undefined
+                    ? undefined
+                    : closePreparations.get(`${workspaceStoreKey(activeWorkspace)}\u0000${sessionId}\u0000${String(payload.turn)}\u0000${String(pendingGeneration)}`);
                 const syntheticPendingStep = retryingOwnPendingRefusal ||
-                    (previousTurn === payload.turn &&
-                        (incomingText === undefined || incomingText === PENDING_CLOSE_STEER));
+                    (continuation !== undefined &&
+                        activePreparation !== undefined &&
+                        activePreparation.attempt === continuation.attempt &&
+                        activePreparation.generation === pendingGeneration);
                 if (retryingOwnPendingRefusal)
                     ownPendingRetryTurns.delete(pendingRetryKey);
                 if (syntheticPendingStep) {
-                    const stepEpochKey = closeStepEpochKey(activeWorkspace, sessionId, payload.turn);
-                    pendingCloseStepEpochs.set(stepEpochKey, (pendingCloseStepEpochs.get(stepEpochKey) ?? 0) + 1);
+                    syntheticCloseTurns.add(closeStepEpochKey(activeWorkspace, sessionId, payload.turn));
+                }
+                else {
+                    syntheticCloseTurns.delete(closeStepEpochKey(activeWorkspace, sessionId, payload.turn));
+                }
+                const warningHealth = healthFor(activeWorkspace);
+                const closeWarning = warningHealth.snapshot().closeWarning;
+                if (closeWarning !== undefined &&
+                    (closeWarning.session !== sessionId ||
+                        closeWarning.turn !== payload.turn ||
+                        !syntheticPendingStep)) {
+                    warningHealth.clearCloseWarning();
                 }
                 if (!syntheticPendingStep)
                     bumpExternalActivity(activeWorkspace, sessionId);
@@ -6751,6 +7269,10 @@ export function apply(ctx, config = {}, observers) {
             workspace = workspaceFor(services, session);
             if (workspace === undefined)
                 return;
+            const previousStopTurn = turns.get(String(session.id));
+            if (previousStopTurn !== undefined && previousStopTurn !== payload.turn) {
+                finalizeTimeoutObligations(workspace, String(session.id), previousStopTurn);
+            }
             turns.set(String(session.id), payload.turn);
             // The turn's last step closes here; a stop leaves its open pair started
             // so the surface reports it as unfinished rather than measured.
@@ -6772,6 +7294,10 @@ export function apply(ctx, config = {}, observers) {
             if (payload.agent.session.header.origin !== 'subagent') {
                 void executionService.recordSessionMilestone(workspace, String(session.id), 'turn_close', undefined, `turn:${String(payload.turn)}`);
             }
+            const stopEvent = { kind: 'agent.turn-stop', subject: 'stop-attempt' };
+            if (syntheticCloseTurns.has(closeStepEpochKey(workspace, String(session.id), payload.turn))) {
+                syntheticStopEvents.add(stopEvent);
+            }
             void record(workspace, {
                 at: journal.time(),
                 session: String(session.id),
@@ -6781,7 +7307,7 @@ export function apply(ctx, config = {}, observers) {
                 summary,
                 bytes: Buffer.byteLength(summary, 'utf8'),
                 truncated: false,
-            }, { kind: 'agent.turn-stop', subject: 'stop-attempt' }, () => payload.signal?.aborted === true, false, false, eventRequestedAt);
+            }, stopEvent, () => payload.signal?.aborted === true, false, false, eventRequestedAt);
         }
         catch (error) {
             // An observer never fails a turn, but its failure stays visible.
@@ -6854,6 +7380,10 @@ export function apply(ctx, config = {}, observers) {
                 }
                 ownPendingRetryTurns.add(retryKey);
                 return;
+            }
+            const activeResultTurn = turns.get(String(session.id)) ?? recoveredTurns.get(String(session.id));
+            if (activeResultTurn !== undefined) {
+                syntheticCloseTurns.delete(closeStepEpochKey(workspace, String(session.id), activeResultTurn));
             }
             if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
                 invalidatePreparedReviewInputs(workspace);
@@ -7647,10 +8177,18 @@ export function apply(ctx, config = {}, observers) {
         // and an in-flight advance must not win the race. The session generation
         // keeps the invalidation after a recreated agent clears the fence.
         endedSessionIds.add(String(agent.session.id));
+        cancelClosePreparationsForSession(String(agent.session.id));
+        revokeGateMessagesFor((entry) => entry.sessionId === String(agent.session.id));
         bumpSessionGeneration(String(agent.session.id));
         revokePreparedProtected({ session: String(agent.session.id) }, 'the session was disposed');
         cancelSessionMutations(String(agent.session.id), 'the session was disposed');
         const disposedWorkspace = workspaceFor(services, agent.session);
+        if (disposedWorkspace !== undefined) {
+            const disposedTurn = turns.get(String(agent.session.id));
+            if (disposedTurn !== undefined) {
+                finalizeTimeoutObligations(disposedWorkspace, String(agent.session.id), disposedTurn);
+            }
+        }
         if (disposedWorkspace !== undefined)
             heavyTasks.fence(disposedWorkspace);
         const expectedGenerations = new Map(runGenerations);
@@ -7720,8 +8258,11 @@ export function apply(ctx, config = {}, observers) {
         const stopped = () => stop !== undefined &&
             (turnCancelled(stop.session, stop.turn) || stop.signal?.aborted === true);
         const noop = async () => undefined;
+        const session = stop?.session ?? activeSession.get(workspace);
+        const trace = session === undefined ? undefined : phaseTrace(session);
         if (stopped())
             return noop;
+        const waitSpan = trace?.begin('shared-wait');
         let releaseLock;
         try {
             releaseLock = await acquireFileLock(workspace, 'admission', {
@@ -7732,14 +8273,19 @@ export function apply(ctx, config = {}, observers) {
             });
         }
         catch (error) {
+            if (waitSpan !== undefined)
+                trace?.end(waitSpan);
             if (stopped() && error instanceof AdmissionLockError)
                 return noop;
             throw error;
         }
+        if (waitSpan !== undefined)
+            trace?.end(waitSpan);
         if (stopped()) {
             await releaseLock();
             return noop;
         }
+        const holdSpan = trace?.begin('shared-hold');
         const holdKey = workspaceStoreKey(workspace);
         localAdmissionHolds.set(holdKey, (localAdmissionHolds.get(holdKey) ?? 0) + 1);
         let released = false;
@@ -7751,6 +8297,8 @@ export function apply(ctx, config = {}, observers) {
                 await releaseLock();
             }
             finally {
+                if (holdSpan !== undefined)
+                    trace?.end(holdSpan);
                 const left = (localAdmissionHolds.get(holdKey) ?? 0) - 1;
                 if (left <= 0)
                     localAdmissionHolds.delete(holdKey);
@@ -9052,6 +9600,7 @@ export function apply(ctx, config = {}, observers) {
                     session: sessionId,
                     ...(signal === undefined ? {} : { signal }),
                 });
+                let adopted;
                 try {
                     if (signal?.aborted ?? false)
                         break;
@@ -9084,19 +9633,25 @@ export function apply(ctx, config = {}, observers) {
                     if (started.kind !== 'started')
                         continue;
                     reviewStarting.set(started.run.id, started.run);
-                    try {
-                        const legacy = legacySignalState();
-                        await advanceRun(workspace, started.run, definition, agent, auth, legacy.installed, legacy.enabled, turn, undefined, undefined, signal, () => signal?.aborted === true);
-                    }
-                    finally {
-                        reviewStarting.delete(started.run.id);
-                    }
+                    adopted = started.run;
                 }
                 catch (error) {
                     publishListenerError(workspace, error);
                 }
                 finally {
                     await release();
+                }
+                if (adopted !== undefined) {
+                    try {
+                        const legacy = legacySignalState();
+                        await advanceRun(workspace, adopted, definition, agent, auth, legacy.installed, legacy.enabled, turn, undefined, undefined, signal, () => signal?.aborted === true);
+                    }
+                    catch (error) {
+                        publishListenerError(workspace, error);
+                    }
+                    finally {
+                        reviewStarting.delete(adopted.id);
+                    }
                 }
             }
             // Mark the session scanned only after every candidate was considered: a
@@ -9320,7 +9875,13 @@ export function apply(ctx, config = {}, observers) {
      * The live and settled review facts one workspace's feed and integration
      * readiness share: the same liveness projection and durable records.
      */
-    const reviewFeedFacts = async (workspace, authenticatedRun = authenticatedRunLookup, options = {}) => {
+    const reviewFeedFacts = (workspace, authenticatedRun = authenticatedRunLookup, options = {}) => {
+        if (authenticatedRun !== authenticatedRunLookup || options.includeExpired === true) {
+            return reviewFeedFactsUncached(workspace, authenticatedRun, options);
+        }
+        return cachedReviewFact(workspace, `review-feed:${workspace}`, () => reviewFeedFactsUncached(workspace, authenticatedRun, options));
+    };
+    const reviewFeedFactsUncached = async (workspace, authenticatedRun = authenticatedRunLookup, options = {}) => {
         await loadDefinitions(workspace);
         const runs = new Map();
         for (const run of promptRunsByWorkspace.get(workspace) ?? [])
@@ -9354,7 +9915,8 @@ export function apply(ctx, config = {}, observers) {
         return { live, settled };
     };
     /** The one shared integration-readiness decision for the current live facts. */
-    const integrationReadinessOf = async (workspace, change, branch) => {
+    const integrationReadinessOf = (workspace, change, branch) => cachedReviewFact(workspace, `integration-readiness:${workspace}:${change}:${branch ?? ''}`, () => integrationReadinessOfUncached(workspace, change, branch));
+    const integrationReadinessOfUncached = async (workspace, change, branch) => {
         const handoff = await readLaneHandoff(workspace, change);
         if (!handoff.ok) {
             return {
@@ -9462,12 +10024,23 @@ export function apply(ctx, config = {}, observers) {
         const due = uncoveredDueReviews(dueReviewsByWorkspace.get(workspace) ?? [], live, settled);
         return { live, settled, ...(due.length === 0 ? {} : { due }) };
     }
-    const advanceRun = async (workspace, run, definition, agent, auth, installedLegacy, enabledLegacy, turn, capturedGeneration, capturedSessionGeneration, stop, cancelled) => {
+    /**
+     * `lifecycleCancelled` is long-lived run cancellation: a preparation deadline
+     * must not revoke an admitted review.
+     */
+    const advanceRun = async (workspace, run, definition, agent, auth, installedLegacy, enabledLegacy, turn, capturedGeneration, capturedSessionGeneration, stop, cancelled, lifecycleCancelled) => {
         // A user stop wins over this advance: an abort that lands during any await
         // below keeps the run as it is and dispatches/persists nothing.
         const aborted = () => stop?.aborted === true || cancelled?.() === true;
+        const lifecycleStopped = () => stop?.aborted === true || (lifecycleCancelled ?? cancelled)?.() === true;
         if (aborted())
             return run;
+        // A finalized timeout outcome owns this obligation; delayed observations
+        // must not resume or advance it before the queued history write drains.
+        if ((definition.id === 'retro' || definition.id === 'verify') &&
+            timeoutRunExpired(workspace, run)) {
+            return run;
+        }
         if (capturedGeneration !== undefined && capturedGeneration !== runGeneration(run.id)) {
             // The snapshot was read before a resume replaced its lifecycle; never
             // dispatch or persist from it.
@@ -10376,8 +10949,8 @@ export function apply(ctx, config = {}, observers) {
                             runGit: defaultGit,
                             verifyHistory: async () => {
                                 try {
-                                    const snapshot = await stableRunsCached(workspace, auth, aborted);
-                                    if (aborted() || !snapshot.stable || snapshot.revision === undefined) {
+                                    const snapshot = await stableRunsCached(workspace, auth, lifecycleStopped);
+                                    if (lifecycleStopped() || !snapshot.stable || snapshot.revision === undefined) {
                                         return { verified: false, revision: snapshot.revision ?? '' };
                                     }
                                     return {
@@ -10574,7 +11147,7 @@ export function apply(ctx, config = {}, observers) {
                         session: sessionId,
                         now: journal.time(),
                         ...(stop === undefined ? {} : { signal: stop }),
-                        cancelled: aborted,
+                        cancelled: lifecycleStopped,
                     };
                     if (!reviewQueue.enabled) {
                         // Release A runs native reviews only through the engine queue; a
@@ -10774,11 +11347,10 @@ export function apply(ctx, config = {}, observers) {
         // units is bounded by the plan, not by the run history, so it reads no full
         // listing for that check. That listing is the expensive part of admission.
         if (!isReviewDefinition(definition)) {
-            if (preparedHistory?.complete === false) {
+            if (preparedHistory === undefined || !preparedHistory.complete) {
                 throw new Error('the run history could not be read completely, so no run was started; retry');
             }
-            const runs = preparedHistory?.runs ?? (await listAuthenticatedRunsReporting(workspace, auth)).runs;
-            if (atRunLimit(workspace, runs)) {
+            if (atRunLimit(workspace, preparedHistory.runs)) {
                 throw new Error(`the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`);
             }
         }
@@ -10987,6 +11559,8 @@ export function apply(ctx, config = {}, observers) {
                 (resumedHere === run.id && run.session === input.session)));
         const sameUnit = (run) => reviewKeyOfContext(input.step, run.context) === input.reviewKey;
         if (input.step.review?.scope !== 'task') {
+            if (live.length === 0)
+                return {};
             // A whole-scope admission reuses a live run only when it is bound to the
             // digest the current inputs produce; an older-digest run is not coverage.
             const requestedDigest = await currentWholeScopeDigest(input.workspace, input.step, input.change, reviewTimeoutMs()).catch(() => undefined);
@@ -11075,9 +11649,34 @@ export function apply(ctx, config = {}, observers) {
      * discovery match otherwise. A resume commits under the per-run lifecycle
      * lock after a fresh selection refresh and live-coverage check.
      */
-    const startOrResumeReview = async (input) => {
+    const startOrResumeReviewBody = async (input) => {
+        const runs = [...input.runs];
+        const prepareOutside = async (work) => {
+            const admission = input.admission;
+            if (admission === undefined)
+                return await work();
+            await admission.release();
+            let result;
+            try {
+                result = await work();
+            }
+            catch (error) {
+                if (!(await admission.reacquire()))
+                    throw new AdmissionLostError();
+                if (admission.runs !== undefined)
+                    runs.splice(0, runs.length, ...admission.runs());
+                throw error;
+            }
+            if (!(await admission.reacquire()))
+                throw new AdmissionLostError();
+            if (admission.runs !== undefined)
+                runs.splice(0, runs.length, ...admission.runs());
+            return result;
+        };
         if (input.deferred !== undefined)
             return { kind: 'deferred', reason: input.deferred };
+        if (timeoutOutcomeBlocks(input.workspace, input.dedupeKey))
+            return { kind: 'skipped' };
         const requestedAt = input.requestedAt ?? journal.time();
         // The shipped setup disables automatic review starts: a change event or a
         // turn close leaves the unit due and the close gate names the explicit start.
@@ -11092,7 +11691,7 @@ export function apply(ctx, config = {}, observers) {
         // automatic, only with autostart enabled.
         let admittedExplicit = input.explicit;
         if (input.targetId !== undefined) {
-            const pinned = await readAuthenticatedRun(input.workspace, input.targetId, input.auth).catch(() => undefined);
+            const pinned = await prepareOutside(async () => readAuthenticatedRun(input.workspace, input.targetId ?? '', input.auth).catch(() => undefined));
             if (pinned === undefined) {
                 if (input.adoption === true)
                     return { kind: 'skipped' };
@@ -11113,7 +11712,7 @@ export function apply(ctx, config = {}, observers) {
             input.step.review?.phase === 'integration' &&
             typeof input.context.name === 'string' &&
             CHANGE_NAME.test(input.context.name)) {
-            const readiness = await integrationReadinessOf(input.workspace, input.context.name);
+            const readiness = await prepareOutside(() => integrationReadinessOf(input.workspace, input.context.name));
             if (!readiness.ready) {
                 return {
                     kind: 'refused',
@@ -11196,112 +11795,114 @@ export function apply(ctx, config = {}, observers) {
             if (typeof name !== 'string' || !CHANGE_NAME.test(name))
                 return false;
             const recordId = typeof context.taskId === 'string' ? context.taskId : undefined;
-            const record = await readUnitReviewRecord(input.workspace, input.definition, reviewStep, name, recordId);
-            if (record === undefined)
-                return false;
-            const verdict = record.verdict;
-            const settled = verdict === 'PASS' ||
-                verdict === 'FINDINGS' ||
-                (verdict === 'ERROR' && record.failureClass === 'invalid-output');
-            if (!settled)
-                return false;
-            if (reviewStep.review.phase === 'integration') {
-                const merge = await readMergeState(input.workspace, name).catch(() => undefined);
-                if (merge === undefined || !merge.ok)
+            return prepareOutside(async () => {
+                const record = await readUnitReviewRecord(input.workspace, input.definition, reviewStep, name, recordId);
+                if (record === undefined)
                     return false;
-                if (merge.state?.state === 'review-required') {
-                    const conflict = merge.state.conflictAt;
-                    const resolution = isRecord(record.resolutionRevision)
-                        ? record.resolutionRevision
-                        : undefined;
-                    const identity = resolution !== undefined && isRecord(resolution.conflictAt)
-                        ? resolution.conflictAt
-                        : undefined;
-                    if (conflict === undefined ||
-                        identity === undefined ||
-                        identity.baseHead !== conflict.baseHead ||
-                        identity.branchHead !== conflict.branchHead ||
-                        typeof resolution?.head !== 'string' ||
-                        record.reviewedHead !== resolution.head) {
+                const verdict = record.verdict;
+                const settled = verdict === 'PASS' ||
+                    verdict === 'FINDINGS' ||
+                    (verdict === 'ERROR' && record.failureClass === 'invalid-output');
+                if (!settled)
+                    return false;
+                if (reviewStep.review?.phase === 'integration') {
+                    const merge = await readMergeState(input.workspace, name).catch(() => undefined);
+                    if (merge === undefined || !merge.ok)
+                        return false;
+                    if (merge.state?.state === 'review-required') {
+                        const conflict = merge.state.conflictAt;
+                        const resolution = isRecord(record.resolutionRevision)
+                            ? record.resolutionRevision
+                            : undefined;
+                        const identity = resolution !== undefined && isRecord(resolution.conflictAt)
+                            ? resolution.conflictAt
+                            : undefined;
+                        if (conflict === undefined ||
+                            identity === undefined ||
+                            identity.baseHead !== conflict.baseHead ||
+                            identity.branchHead !== conflict.branchHead ||
+                            typeof resolution?.head !== 'string' ||
+                            record.reviewedHead !== resolution.head) {
+                            return false;
+                        }
+                    }
+                    if (verdict === 'PASS' && typeof record.reviewedHead === 'string') {
+                        const head = await resolveCommit(input.workspace, 'HEAD', defaultGit).catch(() => undefined);
+                        if (head !== undefined && head !== record.reviewedHead) {
+                            const clean = await verifyCleanIntegrationCoverage({
+                                workspace: input.workspace,
+                                change: name,
+                                record,
+                                branchHead: head,
+                                runGit: defaultGit,
+                                ...(input.signal === undefined ? {} : { signal: input.signal }),
+                            }).catch(() => ({ ok: false }));
+                            return clean.ok;
+                        }
+                    }
+                }
+                // The record must cover exactly this unit: stale section coverage is a
+                // different unit and stays due.
+                if (reviewStep.review?.scope === 'task') {
+                    const covered = coveredIdsOf(context);
+                    if (Array.isArray(record.taskIds) && record.taskIds.length > 0) {
+                        const ids = record.taskIds.filter((id) => typeof id === 'string');
+                        if (ids.length !== covered.length || !covered.every((id) => ids.includes(id)))
+                            return false;
+                    }
+                    else if (recordId !== undefined && record.taskId !== recordId) {
                         return false;
                     }
                 }
-                if (verdict === 'PASS' && typeof record.reviewedHead === 'string') {
-                    const head = await resolveCommit(input.workspace, 'HEAD', defaultGit).catch(() => undefined);
-                    if (head !== undefined && head !== record.reviewedHead) {
-                        const clean = await verifyCleanIntegrationCoverage({
-                            workspace: input.workspace,
-                            change: name,
-                            record,
-                            branchHead: head,
-                            runGit: defaultGit,
-                            ...(input.signal === undefined ? {} : { signal: input.signal }),
-                        }).catch(() => ({ ok: false }));
-                        return clean.ok;
+                try {
+                    const plan = await readTasksPlan(input.workspace, name);
+                    const sectionKey = typeof context.section === 'string' && context.section !== ''
+                        ? context.section
+                        : undefined;
+                    const section = sectionKey === undefined
+                        ? undefined
+                        : resolveSectionReview(plan, {
+                            key: sectionKey,
+                            taskIds: coveredIdsOf(context),
+                            recordId: typeof context.taskId === 'string'
+                                ? context.taskId
+                                : sectionRecordId(sectionKey),
+                        }, name, false);
+                    const recordScope = typeof record.scopeDigest === 'string' ? record.scopeDigest : undefined;
+                    if (recordScope !== undefined) {
+                        const specDigest = await workerSpecDigest(input.workspace, name);
+                        if (specDigest === undefined)
+                            return false;
+                        const owned = reviewOwnedPaths(plan, sectionKey !== undefined
+                            ? { sectionKey }
+                            : recordId !== undefined
+                                ? { taskId: recordId }
+                                : {});
+                        const scopeTree = await scopedReviewTree(input.workspace, join(input.workspace, 'openspec', 'changes', name), owned, defaultGit, input.signal ?? AbortSignal.timeout(60_000));
+                        if (scopeTree === undefined)
+                            return false;
+                        const scopeDigest = preparedReviewDigest({
+                            specDigest,
+                            tree: scopeTree,
+                            artifactDigest: specDigest,
+                            ...(section === undefined ? {} : { section }),
+                        }, reviewStep);
+                        return scopeDigest === recordScope;
                     }
-                }
-            }
-            // The record must cover exactly this unit: stale section coverage is a
-            // different unit and stays due.
-            if (reviewStep.review.scope === 'task') {
-                const covered = coveredIdsOf(context);
-                if (Array.isArray(record.taskIds) && record.taskIds.length > 0) {
-                    const ids = record.taskIds.filter((id) => typeof id === 'string');
-                    if (ids.length !== covered.length || !covered.every((id) => ids.includes(id)))
-                        return false;
-                }
-                else if (recordId !== undefined && record.taskId !== recordId) {
-                    return false;
-                }
-            }
-            try {
-                const plan = await readTasksPlan(input.workspace, name);
-                const sectionKey = typeof context.section === 'string' && context.section !== ''
-                    ? context.section
-                    : undefined;
-                const section = sectionKey === undefined
-                    ? undefined
-                    : resolveSectionReview(plan, {
-                        key: sectionKey,
-                        taskIds: coveredIdsOf(context),
-                        recordId: typeof context.taskId === 'string'
-                            ? context.taskId
-                            : sectionRecordId(sectionKey),
-                    }, name, false);
-                const recordScope = typeof record.scopeDigest === 'string' ? record.scopeDigest : undefined;
-                if (recordScope !== undefined) {
-                    const specDigest = await workerSpecDigest(input.workspace, name);
-                    if (specDigest === undefined)
-                        return false;
-                    const owned = reviewOwnedPaths(plan, sectionKey !== undefined
-                        ? { sectionKey }
-                        : recordId !== undefined
-                            ? { taskId: recordId }
-                            : {});
-                    const scopeTree = await scopedReviewTree(input.workspace, join(input.workspace, 'openspec', 'changes', name), owned, defaultGit, input.signal ?? AbortSignal.timeout(60_000));
-                    if (scopeTree === undefined)
-                        return false;
-                    const scopeDigest = preparedReviewDigest({
-                        specDigest,
-                        tree: scopeTree,
-                        artifactDigest: specDigest,
+                    const digests = await currentReviewUnitDigests({
+                        workspace: input.workspace,
+                        change: name,
+                        step: reviewStep,
                         ...(section === undefined ? {} : { section }),
-                    }, reviewStep);
-                    return scopeDigest === recordScope;
+                        runGit: defaultGit,
+                        ...(input.signal === undefined ? {} : { signal: input.signal }),
+                    });
+                    return digests.includes(String(record.digest));
                 }
-                const digests = await currentReviewUnitDigests({
-                    workspace: input.workspace,
-                    change: name,
-                    step: reviewStep,
-                    ...(section === undefined ? {} : { section }),
-                    runGit: defaultGit,
-                    ...(input.signal === undefined ? {} : { signal: input.signal }),
-                });
-                return digests.includes(String(record.digest));
-            }
-            catch {
-                return false;
-            }
+                catch {
+                    return false;
+                }
+            });
         };
         const createFresh = async (context) => {
             if (stoppedNow())
@@ -11347,7 +11948,7 @@ export function apply(ctx, config = {}, observers) {
             return createFresh(input.context);
         const enforceConflict = step.review?.phase === 'integration';
         const conflictAt = enforceConflict
-            ? await currentConflictAt(input.workspace, change).catch(() => undefined)
+            ? await prepareOutside(() => currentConflictAt(input.workspace, change).catch(() => undefined))
             : undefined;
         const recordId = typeof input.context.taskId === 'string' ? input.context.taskId : undefined;
         if (input.historyComplete === false) {
@@ -11356,8 +11957,7 @@ export function apply(ctx, config = {}, observers) {
                 reason: 'the run history could not be read completely, so no review was started; retry',
             };
         }
-        const runs = [...input.runs];
-        const publication = await publishedReviewState(input.workspace, input.definition, step, change, recordId);
+        const publication = await prepareOutside(() => publishedReviewState(input.workspace, input.definition, step, change, recordId));
         // A record that cannot be read now is not proof of an absent publisher:
         // defer both resume and fresh creation until it is readable again, so a
         // round that already published never starts a second reviewer.
@@ -11405,7 +12005,7 @@ export function apply(ctx, config = {}, observers) {
         };
         /** No candidate under admission: a live run created while we waited is the winner. */
         const createReviewed = async (context, ids) => {
-            const coverage = await liveReviewCoverage({
+            const coverageInput = {
                 workspace: input.workspace,
                 auth: input.auth,
                 definition: input.definition,
@@ -11416,7 +12016,11 @@ export function apply(ctx, config = {}, observers) {
                 section: context.section !== undefined,
                 session: input.sessionId,
                 runs,
-            });
+            };
+            let coverage = await prepareOutside(() => liveReviewCoverage(coverageInput));
+            if (input.admission !== undefined) {
+                coverage = await liveReviewCoverage(coverageInput);
+            }
             if (coverage.complete !== undefined)
                 return { kind: 'live', run: coverage.complete };
             if (coverage.partial !== undefined) {
@@ -11476,13 +12080,13 @@ export function apply(ctx, config = {}, observers) {
             // No resume candidate: refresh the selection under this admission before
             // the live-coverage decision and any creation, so a concurrent resume or
             // a checked-set change cannot create a second run for the same unit.
-            const refreshed = await refreshReviewSelection({
+            const refreshed = await prepareOutside(() => refreshReviewSelection({
                 workspace: input.workspace,
                 change,
                 step,
                 selection: input.context,
                 explicit: input.explicit,
-            });
+            }));
             if (refreshed.kind === 'refused')
                 return { kind: 'refused', reason: refreshed.reason };
             if (refreshed.kind === 'skipped')
@@ -11787,13 +12391,13 @@ export function apply(ctx, config = {}, observers) {
             return { kind: 'skipped' };
         // The candidate moved while the lock waited: recheck the refreshed live
         // coverage, then create only when no live run covers or overlaps.
-        const refreshed = await refreshReviewSelection({
+        const refreshed = await prepareOutside(() => refreshReviewSelection({
             workspace: input.workspace,
             change,
             step,
             selection: input.context,
             explicit: input.explicit,
-        });
+        }));
         if (refreshed.kind === 'refused')
             return { kind: 'refused', reason: refreshed.reason };
         if (refreshed.kind === 'skipped')
@@ -11803,7 +12407,7 @@ export function apply(ctx, config = {}, observers) {
         const refreshedKey = reviewKeyOfContext(step, refreshed.context);
         if (refreshedKey !== reviewKey)
             return createReviewed(refreshed.context, refreshed.ids);
-        const coverage = await liveReviewCoverage({
+        const finalCoverageInput = {
             workspace: input.workspace,
             auth: input.auth,
             definition: input.definition,
@@ -11814,7 +12418,11 @@ export function apply(ctx, config = {}, observers) {
             section: refreshed.context.section !== undefined,
             session: input.sessionId,
             runs,
-        });
+        };
+        let coverage = await prepareOutside(() => liveReviewCoverage(finalCoverageInput));
+        if (input.admission !== undefined) {
+            coverage = await liveReviewCoverage(finalCoverageInput);
+        }
         if (coverage.complete !== undefined)
             return { kind: 'live', run: coverage.complete };
         if (coverage.partial !== undefined) {
@@ -11824,6 +12432,16 @@ export function apply(ctx, config = {}, observers) {
             };
         }
         return createFresh(refreshed.context);
+    };
+    const startOrResumeReview = async (input) => {
+        try {
+            return await startOrResumeReviewBody(input);
+        }
+        catch (error) {
+            if (error instanceof AdmissionLostError)
+                return { kind: 'stopped' };
+            throw error;
+        }
     };
     /** The shared readiness and conflict coverage a direct resume of an integration review must pass. */
     const integrationResumeRefusal = async (workspace, prior) => {
@@ -12210,14 +12828,11 @@ export function apply(ctx, config = {}, observers) {
                         reason: 'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
                     };
                 }
-                const firstWait = trace?.begin('shared-wait');
                 let releaseAdmission = await acquireAdmission(workspace, {
                     session: sessionId,
                     ...(entryTurn === undefined ? {} : { turn: entryTurn }),
                     ...(exec.signal === undefined ? {} : { signal: exec.signal }),
                 });
-                if (firstWait !== undefined)
-                    trace?.end(firstWait);
                 const revisionIsCurrent = async () => {
                     if (preparedRevision === undefined)
                         return true;
@@ -12251,14 +12866,11 @@ export function apply(ctx, config = {}, observers) {
                             reason: 'workflows: the run history could not be read completely, so no workflow admission was made; retry the call',
                         };
                     }
-                    const refreshedWait = trace?.begin('shared-wait');
                     releaseAdmission = await acquireAdmission(workspace, {
                         session: sessionId,
                         ...(entryTurn === undefined ? {} : { turn: entryTurn }),
                         ...(exec.signal === undefined ? {} : { signal: exec.signal }),
                     });
-                    if (refreshedWait !== undefined)
-                        trace?.end(refreshedWait);
                     if (cancelled()) {
                         await releaseAdmission();
                         return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
@@ -12275,7 +12887,6 @@ export function apply(ctx, config = {}, observers) {
                     await releaseAdmission();
                     return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
                 }
-                const sharedHold = trace?.begin('shared-hold');
                 try {
                     let knownRunsCache = preparedHistory;
                     const knownRuns = async () => {
@@ -12602,8 +13213,6 @@ export function apply(ctx, config = {}, observers) {
                     }
                 }
                 finally {
-                    if (sharedHold !== undefined)
-                        trace?.end(sharedHold);
                     await releaseAdmission();
                 }
             }
@@ -15014,7 +15623,51 @@ export function apply(ctx, config = {}, observers) {
         }
         return texts.length === 0 ? undefined : texts.join('\n');
     };
-    const evaluateTurnCloseRules = async (payload, steer, expectedGeneration, expired = () => false) => {
+    const evaluateTurnCloseRules = (payload, steer, expectedGeneration, expired = () => false, progress = () => undefined) => {
+        const sessionId = String(payload.agent.session.id);
+        const base = reviewRefusals.get(sessionId);
+        const sameTurn = base !== undefined && base.turn === payload.turn;
+        let cap = sameTurn ? base.cap : undefined;
+        let used = sameTurn ? base.used : 0;
+        let tighten = false;
+        let lastSteer;
+        const sharedTexts = [];
+        const deliveryFor = (maxBlocks) => ({
+            remaining: () => Math.max(0, (cap ?? maxBlocks) - used),
+            tighten: (nextMaxBlocks) => {
+                if (cap === undefined) {
+                    cap = nextMaxBlocks;
+                    tighten = true;
+                }
+                else if (nextMaxBlocks < cap) {
+                    cap = nextMaxBlocks;
+                    tighten = true;
+                }
+            },
+            spend: () => {
+                used += 1;
+                if (lastSteer !== undefined) {
+                    sharedTexts.push(lastSteer);
+                    lastSteer = undefined;
+                }
+            },
+        });
+        const wrappedSteer = (text) => {
+            lastSteer = text;
+            steer(text);
+        };
+        return withReviewFacts(reviewFactsRevision, async () => {
+            await evaluateTurnCloseRulesBody(payload, wrappedSteer, expectedGeneration, expired, progress, deliveryFor);
+            if (sharedTexts.length === 0 && !tighten)
+                return undefined;
+            return {
+                maxBlocks: cap ?? definitionsRegistry.installed('task-review')?.definition.settings.maxBlocks ?? 3,
+                texts: sharedTexts,
+                tighten,
+            };
+        });
+    };
+    const evaluateTurnCloseRulesBody = async (payload, steer, expectedGeneration, expired = () => false, progress = () => undefined, deliveryFor = (maxBlocks) => reviewDeliveryFor(reviewRefusals, String(payload.agent.session.id), payload.turn, maxBlocks)) => {
         try {
             if (payload.agent.session.header.origin === 'subagent')
                 return;
@@ -15065,12 +15718,15 @@ export function apply(ctx, config = {}, observers) {
             const workspace = workspaceFor(services, payload.agent.session);
             if (workspace === undefined)
                 return;
+            progress({ phase: 'preparation' });
             // The journal record that creates an observational run is queued before
             // this listener; settle it so a run created by this stop is advanced now.
             await ensureAuth();
             const auth = storedAuth;
             const ownerIntakeHandle = ownerIntakeFor(workspace);
             void ownerIntakeHandle.intake.start().catch(() => undefined);
+            if (stopped())
+                return;
             if (ownerIntakeHandle.storage.ownershipBusy) {
                 void refreshOwnerIntakeReadOnly(workspace).catch(() => undefined);
             }
@@ -15793,7 +16449,7 @@ export function apply(ctx, config = {}, observers) {
             // One per-turn delivery budget across every review-refusal steer site. A
             // review refusal that reaches the bound stops holding the turn but never
             // settles the run; the first site that actually submits fixes the cap.
-            const reviewDelivery = (maxBlocks) => reviewDeliveryFor(reviewRefusals, sessionId, payload.turn, maxBlocks);
+            const reviewDelivery = (maxBlocks) => deliveryFor(maxBlocks);
             // The engine dispatches every due lane unit itself: a code fix leaves
             // tasks.md unchanged, so no fs.change creates a run and a due unit must
             // not wait for a tick. Each start uses the trigger's own start path with
@@ -15821,8 +16477,14 @@ export function apply(ctx, config = {}, observers) {
                     const closeChanges = [
                         ...(await involvedChangesOf(workspace, sessionId, payload.turn)).changes,
                     ].sort();
+                    progress({
+                        phase: 'dispatch-preparation',
+                        totalChanges: closeChanges.length,
+                        processedChanges: 0,
+                    });
                     const planStates = new Map();
-                    for (const change of closeChanges) {
+                    for (const [changeIndex, change] of closeChanges.entries()) {
+                        progress({ phase: 'dispatch-preparation', processedChanges: changeIndex });
                         const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`, 4 * 1024 * 1024).catch(() => undefined);
                         if (plan === undefined) {
                             const presence = await workspaceFilePresence(workspace, `openspec/changes/${change}/tasks.md`).catch(() => 'unreadable');
@@ -15832,6 +16494,7 @@ export function apply(ctx, config = {}, observers) {
                         const tasks = numberedTasks(plan.text);
                         planStates.set(change, tasks.length === 0 || tasks.some((task) => !task.checked) ? 'reopened' : 'complete');
                     }
+                    progress({ phase: 'dispatch', processedChanges: closeChanges.length });
                     const activeNames = await readdir(join(workspace, 'openspec', 'changes')).catch(() => undefined);
                     const active = activeNames === undefined
                         ? undefined
@@ -16397,6 +17060,14 @@ export function apply(ctx, config = {}, observers) {
                     const generation = resumeGenerationOverrides.get(run.id) ??
                         runGenerationsAtRead.get(run.id) ??
                         runGeneration(run.id);
+                    if ((definition.id === 'retro' || definition.id === 'verify') &&
+                        timeoutRunExpired(workspace, run)) {
+                        advanced.set(run.id, run);
+                        advancedGenerations.set(run.id, generation);
+                        definitionOf.set(run.id, definition);
+                        dispatchMarkerDone(run.id);
+                        continue;
+                    }
                     if (archivedReviewRun(run, definition)) {
                         // The review can never run for an archived change: settle an
                         // unresolved run cancelled once so it stops holding the close (and a
@@ -16443,12 +17114,21 @@ export function apply(ctx, config = {}, observers) {
                         dispatchMarkerDone(run.id);
                         continue;
                     }
+                    const ownerStopped = () => pluginDisposed ||
+                        stopSignal?.aborted === true ||
+                        turnCancelled(liveSessionId, payload.turn) ||
+                        expectedGeneration !== sessionGeneration(liveSessionId);
                     const runCancelled = () => stopped() ||
                         runGeneration(run.id) !== generation ||
                         endedRunIds.has(run.id) ||
                         disposalFenced.has(run.id) ||
                         endedSessionIds.has(run.session);
-                    const current = await advanceRun(workspace, run, definition, payload.agent, auth, legacy.installed, legacy.enabled, payload.turn, generation, sessionGenerationAtRead, stopSignal, runCancelled);
+                    const runOwnerCancelled = () => ownerStopped() ||
+                        runGeneration(run.id) !== generation ||
+                        endedRunIds.has(run.id) ||
+                        disposalFenced.has(run.id) ||
+                        endedSessionIds.has(run.session);
+                    const current = await advanceRun(workspace, run, definition, payload.agent, auth, legacy.installed, legacy.enabled, payload.turn, generation, sessionGenerationAtRead, stopSignal, runCancelled, runOwnerCancelled);
                     advanced.set(run.id, current);
                     advancedGenerations.set(run.id, generation);
                     definitionOf.set(run.id, definition);
@@ -16492,6 +17172,8 @@ export function apply(ctx, config = {}, observers) {
                 // The same archived review run is skipped here as well: the advance
                 // above kept its stored state, and the close owes it nothing.
                 if (archivedReviewRun(current, definition))
+                    continue;
+                if (timeoutRunExpired(workspace, current))
                     continue;
                 // A watcher observation can only name the session active at delivery
                 // time, so it never holds this close before the first attributed
@@ -16780,6 +17462,9 @@ export function apply(ctx, config = {}, observers) {
                                 dispatchFailure !== undefined) {
                                 continue;
                             }
+                            delivery.tighten(definition.settings.maxBlocks);
+                            if (delivery.remaining() <= 0)
+                                break;
                             steer(`the close is refused: the ${definition.id} review for "${name}" is due and has not started; start it with ${reviewStartCommand(name, definition.id)}`);
                             delivery.spend();
                             refusedThisClose = true;
@@ -16787,6 +17472,9 @@ export function apply(ctx, config = {}, observers) {
                         }
                         if (settled.verdict === 'PASS')
                             continue;
+                        delivery.tighten(definition.settings.maxBlocks);
+                        if (delivery.remaining() <= 0)
+                            break;
                         steer(`the close is refused: ${settledWholeScopeText(definition, name, settled)}`);
                         delivery.spend();
                         refusedThisClose = true;
@@ -16830,6 +17518,9 @@ export function apply(ctx, config = {}, observers) {
                             const cached = (dueReviewsByWorkspace.get(workspace) ?? []).filter((row) => row.change === name && row.unit === 'tasks');
                             if (cached.length === 0)
                                 continue;
+                            delivery.tighten(taskSettlement.settings.maxBlocks);
+                            if (delivery.remaining() <= 0)
+                                break;
                             const labels = cached
                                 .slice(0, 3)
                                 .map((row) => row.label ?? row.unitKey ?? row.definition)
@@ -16880,6 +17571,9 @@ export function apply(ctx, config = {}, observers) {
                         }
                         if (dueUnit === undefined)
                             continue;
+                        delivery.tighten(taskSettlement.settings.maxBlocks);
+                        if (delivery.remaining() <= 0)
+                            break;
                         steer(`the close is refused: rule "${rule ?? 'task-review'}": ${reviewUnitText(name, dueUnit, { ...(rule === undefined ? {} : { rule }) })}`);
                         delivery.spend();
                         refusedThisClose = true;
@@ -16891,7 +17585,9 @@ export function apply(ctx, config = {}, observers) {
             // close retries it and the failure names the cause. It shares the
             // per-turn review delivery bound and holds the close only when steered.
             if (!refusedThisClose && !stopped() && dispatchFailure !== undefined) {
-                const delivery = reviewDelivery(definitions.find((entry) => entry.id === 'task-review')?.settings.maxBlocks ?? 3);
+                const maxBlocks = definitions.find((entry) => entry.id === 'task-review')?.settings.maxBlocks ?? 3;
+                const delivery = reviewDelivery(maxBlocks);
+                delivery.tighten(maxBlocks);
                 if (delivery.remaining() > 0) {
                     steer(`the close is refused: the review run for a due unit could not start: ${dispatchFailure.slice(0, 200)}; the next close retries it`);
                     delivery.spend();
@@ -16937,13 +17633,17 @@ export function apply(ctx, config = {}, observers) {
             // the turn-close delivery bound: past it they submit nothing and the
             // obligation stays due for the next turn, which starts a fresh budget.
             if (!refusedThisClose && !stopped()) {
-                const delivery = reviewDelivery(definitions.find((entry) => entry.id === 'task-review')?.settings.maxBlocks ?? 3);
+                const maxBlocks = definitions.find((entry) => entry.id === 'task-review')?.settings.maxBlocks ?? 3;
+                const delivery = reviewDelivery(maxBlocks);
                 if (delivery.remaining() > 0) {
                     const ownedText = await ownedGateRefusal(workspace, sessionId, payload.turn, payload.agent);
                     if (ownedText !== undefined) {
-                        steer(ownedText);
-                        delivery.spend();
-                        refusedThisClose = true;
+                        delivery.tighten(maxBlocks);
+                        if (delivery.remaining() > 0) {
+                            steer(ownedText);
+                            delivery.spend();
+                            refusedThisClose = true;
+                        }
                     }
                 }
             }
@@ -16954,10 +17654,60 @@ export function apply(ctx, config = {}, observers) {
         }
     };
     const preparedTurnCloses = new PreparedDecisionCache();
-    const preparingTurnCloses = new Set();
-    const closePreparationWaiters = new Map();
-    const TURN_CLOSE_PREPARATION_WAIT_MS = 5_000;
-    const TURN_CLOSE_LOCKED_WAIT_MS = 1_600;
+    const closePreparations = new Map();
+    const rememberClosePreparation = (prepared) => {
+        closePreparations.delete(prepared.baseKey);
+        closePreparations.set(prepared.baseKey, prepared);
+        if (closePreparations.size <= 512)
+            return;
+        for (const [key, candidate] of [...closePreparations]) {
+            if (candidate.state === 'preparing')
+                continue;
+            closePreparations.delete(key);
+            if (closePreparations.size <= 512)
+                break;
+        }
+    };
+    const retireClosePreparation = (prepared, state) => {
+        if (prepared.state !== 'preparing' && prepared.state !== 'ready')
+            return;
+        prepared.state = state;
+        prepared.controller.abort();
+        if (prepared.watchdog !== undefined) {
+            clearTimeout(prepared.watchdog);
+            prepared.watchdog = undefined;
+        }
+        if (closePreparations.get(prepared.baseKey) === prepared) {
+            preparedTurnCloses.delete(prepared.baseKey);
+        }
+        preparedTurnCloses.finish(prepared.baseKey, prepared.token);
+        if (state === 'cancelled' || state === 'superseded') {
+            const retireObserver = observers?.turnClosePrepared;
+            notifyObserver(retireObserver === undefined
+                ? undefined
+                : () => retireObserver(prepared.workspace, prepared.sessionId, prepared.turn, state));
+        }
+    };
+    function cancelClosePreparationForTurn(sessionId, turn) {
+        for (const prepared of [...closePreparations.values()]) {
+            if (prepared.sessionId !== sessionId || prepared.turn !== turn)
+                continue;
+            retireClosePreparation(prepared, 'cancelled');
+        }
+    }
+    function cancelClosePreparationsForSession(sessionId) {
+        for (const prepared of [...closePreparations.values()]) {
+            if (prepared.sessionId !== sessionId)
+                continue;
+            retireClosePreparation(prepared, 'cancelled');
+        }
+    }
+    function cancelAllClosePreparations() {
+        for (const prepared of [...closePreparations.values()]) {
+            retireClosePreparation(prepared, 'cancelled');
+        }
+    }
+    let closeAttempts = 0;
     const TURN_CLOSE_PREPARATION_TIMEOUT_MS = 30_000;
     const closeRequestGenerations = new Map();
     const closeExternalRevision = (workspace, sessionId, turn) => {
@@ -16972,18 +17722,13 @@ export function apply(ctx, config = {}, observers) {
             definitionsFailed: definitionLoadFailed.get(workspace) === true,
         });
     };
-    const deliverTurnCloseSteers = (agent, stopSignal, texts) => {
+    const deliverTurnCloseSteers = (agent, stopSignal, texts, continuation) => {
         if (texts.length === 0)
             return;
         const gateMessages = new Set();
         const revoke = () => {
             for (const id of gateMessages) {
-                try {
-                    agent.inbox.remove(id);
-                }
-                catch {
-                    // A disposed agent owns no inbox any more.
-                }
+                revokeGateMessage(id);
             }
             gateMessages.clear();
         };
@@ -16999,53 +17744,35 @@ export function apply(ctx, config = {}, observers) {
             };
             agent.steer(message);
             gateMessages.add(message.id);
+            if (deliveredGateMessages.size >= 1024) {
+                const oldest = deliveredGateMessages.keys().next().value;
+                if (oldest !== undefined)
+                    revokeGateMessage(oldest);
+            }
+            deliveredGateMessages.set(message.id, {
+                agent,
+                sessionId: continuation?.sessionId ?? '',
+                turn: continuation?.turn ?? -1,
+                generation: continuation?.generation ?? -1,
+            });
+            if (continuation?.kind !== undefined) {
+                if (gateContinuations.size >= 1024) {
+                    const oldest = gateContinuations.keys().next().value;
+                    if (oldest !== undefined)
+                        gateContinuations.delete(oldest);
+                }
+                gateContinuations.set(message.id, {
+                    workspace: workspaceStoreKey(continuation.workspace),
+                    sessionId: continuation.sessionId,
+                    turn: continuation.turn,
+                    generation: continuation.generation,
+                    kind: continuation.kind,
+                    attempt: continuation.attempt,
+                });
+            }
         }
         if (stopSignal?.aborted === true || pluginDisposed)
             revoke();
-    };
-    const waitForTurnClosePreparation = (workspace, baseKey) => new Promise((resolve) => {
-        let settled = false;
-        let firstTimer;
-        let secondTimer;
-        const wake = () => {
-            if (settled)
-                return;
-            settled = true;
-            if (firstTimer !== undefined)
-                clearTimeout(firstTimer);
-            if (secondTimer !== undefined)
-                clearTimeout(secondTimer);
-            const waiters = closePreparationWaiters.get(baseKey);
-            waiters?.delete(wake);
-            if (waiters !== undefined && waiters.size === 0)
-                closePreparationWaiters.delete(baseKey);
-            resolve();
-        };
-        firstTimer = setTimeout(() => {
-            firstTimer = undefined;
-            if (settled)
-                return;
-            const key = workspaceStoreKey(workspace);
-            if ((localAdmissionHolds.get(key) ?? 0) === 0 &&
-                existsSync(fileLockPath(workspace, 'admission'))) {
-                wake();
-                return;
-            }
-            secondTimer = setTimeout(wake, TURN_CLOSE_PREPARATION_WAIT_MS - TURN_CLOSE_LOCKED_WAIT_MS);
-            secondTimer.unref?.();
-        }, TURN_CLOSE_LOCKED_WAIT_MS);
-        firstTimer.unref?.();
-        const waiters = closePreparationWaiters.get(baseKey) ?? new Set();
-        waiters.add(wake);
-        closePreparationWaiters.set(baseKey, waiters);
-    });
-    const wakeTurnCloseWaiters = (baseKey) => {
-        const waiters = closePreparationWaiters.get(baseKey);
-        if (waiters === undefined)
-            return;
-        closePreparationWaiters.delete(baseKey);
-        for (const wake of [...waiters])
-            wake();
     };
     listenEngine(() => measuredOn('agent/turn-stopping', (payload) => {
         try {
@@ -17063,29 +17790,30 @@ export function apply(ctx, config = {}, observers) {
             };
             if (stopSignal?.aborted === true)
                 markTurnStopped();
-            else {
+            else
                 stopSignal?.addEventListener('abort', markTurnStopped, { once: true });
-            }
             if (stopSignal?.aborted === true) {
-                if (workspace !== undefined) {
-                    const generation = sessionGeneration(sessionId);
-                    const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`;
-                    if (preparingTurnCloses.has(baseKey)) {
-                        return {
-                            reason: 'workflows state is being prepared; retry close',
-                        };
-                    }
-                }
                 return;
             }
             if (workspace === undefined)
                 return;
+            if (turnCancelled(sessionId, turn))
+                return;
+            const closePriorTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
+            if (closePriorTurn !== undefined && closePriorTurn !== turn) {
+                finalizeTimeoutObligations(workspace, sessionId, closePriorTurn);
+            }
+            const warningHealth = healthFor(workspace);
+            const existingWarning = warningHealth.snapshot().closeWarning;
+            if (existingWarning !== undefined &&
+                existingWarning.session === sessionId &&
+                existingWarning.turn !== turn) {
+                warningHealth.clearCloseWarning();
+            }
             const generation = sessionGeneration(sessionId);
             const requestKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`;
             const requestGeneration = closeRequestGenerations.get(requestKey);
             if (requestGeneration !== undefined && requestGeneration !== generation) {
-                // A retried close from an older session lifetime must not prepare or
-                // advance the recreated session's runs.
                 closeRequestGenerations.delete(requestKey);
                 return;
             }
@@ -17097,16 +17825,16 @@ export function apply(ctx, config = {}, observers) {
             }
             const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`;
             const externalRevision = closeExternalRevision(workspace, sessionId, turn);
-            const closeRecord = recordQueues.get(sessionId);
             submitRuntimeEvent(workspace, 'turn/stopping', { turn, generation }, { sessionId, turnId: String(turn) });
             const closeRevision = { generation, revision: externalRevision };
             const consumePreparedClose = (revision = closeRevision) => {
                 const preparedEntry = preparedTurnCloses.lookup(baseKey, revision);
                 if (preparedEntry.status !== 'ready' || preparedEntry.value === undefined)
                     return false;
+                const decision = preparedEntry.value;
                 const prepared = {
                     externalRevision: revision.revision,
-                    steers: preparedEntry.value,
+                    steers: decision.steers,
                 };
                 preparedTurnCloses.delete(baseKey);
                 const steers = preparedCloseSteers(prepared, {
@@ -17116,87 +17844,270 @@ export function apply(ctx, config = {}, observers) {
                     disposed: pluginDisposed,
                 });
                 if (steers !== undefined) {
-                    deliverTurnCloseSteers(payload.agent, stopSignal, steers);
+                    let deliverable = steers;
+                    if (decision.shared !== undefined) {
+                        const shared = decision.shared;
+                        const delivery = reviewDeliveryFor(reviewRefusals, sessionId, turn, shared.maxBlocks);
+                        delivery.tighten(shared.maxBlocks);
+                        const sharedTexts = new Set(shared.texts);
+                        const filtered = [];
+                        for (const text of steers) {
+                            if (!sharedTexts.has(text)) {
+                                filtered.push(text);
+                                continue;
+                            }
+                            if (delivery.remaining() <= 0)
+                                continue;
+                            delivery.spend();
+                            filtered.push(text);
+                        }
+                        deliverable = filtered;
+                    }
+                    const preparedAttempt = closePreparations.get(baseKey)?.attempt;
+                    if (closePreparations.get(baseKey)?.state === 'ready') {
+                        closePreparations.delete(baseKey);
+                    }
+                    deliverTurnCloseSteers(payload.agent, stopSignal, deliverable, {
+                        workspace,
+                        sessionId,
+                        turn,
+                        generation,
+                        attempt: preparedAttempt,
+                    });
+                    const consumedObserver = observers?.turnClosePrepared;
+                    notifyObserver(consumedObserver === undefined
+                        ? undefined
+                        : () => consumedObserver(workspace, sessionId, turn, 'consumed'));
                     return true;
                 }
+                const current = closePreparations.get(baseKey);
+                if (current?.state === 'ready')
+                    retireClosePreparation(current, 'cancelled');
                 return false;
             };
-            if (consumePreparedClose())
+            const existingPreparation = closePreparations.get(baseKey);
+            if (existingPreparation?.state === 'failed' &&
+                existingPreparation.generation === generation &&
+                existingPreparation.revision === externalRevision) {
                 return;
-            if (preparedTurnCloses.begin(baseKey, closeRevision)) {
-                preparingTurnCloses.add(baseKey);
+            }
+            if (consumePreparedClose(closeRevision))
+                return;
+            rememberCloseTurnFacts(workspace, sessionId, turn);
+            captureTimeoutObligations(workspace, sessionId, turn);
+            let retainedDeadline;
+            let preparation = closePreparations.get(baseKey);
+            if (preparation !== undefined) {
+                if (preparation.generation === generation &&
+                    preparation.revision === externalRevision &&
+                    preparation.state === 'preparing') {
+                    // An unchanged retry joins the one current attempt and its deadline.
+                }
+                else if (preparation.state === 'cancelled') {
+                    return;
+                }
+                else {
+                    if (preparation.generation === generation &&
+                        (preparation.state === 'preparing' ||
+                            preparation.state === 'ready' ||
+                            preparation.state === 'superseded')) {
+                        retainedDeadline = preparation.deadline;
+                    }
+                    retireClosePreparation(preparation, preparation.generation === generation ? 'superseded' : 'cancelled');
+                    preparation = undefined;
+                }
+            }
+            if (preparation === undefined || preparation.state !== 'preparing') {
+                closeAttempts += 1;
+                const attempt = closeAttempts;
+                const startedAt = Date.now();
+                const deadline = retainedDeadline ?? startedAt + TURN_CLOSE_PREPARATION_TIMEOUT_MS;
+                const boundaryState = recordTicketStateFor(sessionId);
+                const requiredBoundary = boundaryState.issued;
+                const token = preparedTurnCloses.supersede(baseKey, closeRevision);
+                const prepared = {
+                    baseKey,
+                    workspace,
+                    sessionId,
+                    turn,
+                    generation,
+                    controller: new AbortController(),
+                    token,
+                    state: 'preparing',
+                    revision: externalRevision,
+                    startedAt,
+                    attempt,
+                    deadline,
+                    phase: boundaryState.completed >= requiredBoundary ? 'gate-evaluation' : 'record-wait',
+                    processedChanges: 0,
+                    totalChanges: involvedChangesBySession.get(`${workspaceStoreKey(workspace)}\u0000${sessionId}`)
+                        ?.size ??
+                        involvedChangesBySession.get(`${workspace}\u0000${sessionId}`)?.size ??
+                        0,
+                    queueWaitMs: 0,
+                    timedOut: false,
+                };
+                rememberClosePreparation(prepared);
+                const startObserver = observers?.turnClosePrepared;
+                notifyObserver(startObserver === undefined
+                    ? undefined
+                    : () => startObserver(workspace, sessionId, turn, 'started'));
+                let timedOut = false;
+                const turnStopped = () => pluginDisposed ||
+                    stopSignal?.aborted === true ||
+                    turnCancelled(sessionId, turn) ||
+                    generation !== sessionGeneration(sessionId);
+                const stoppedNow = () => turnStopped() ||
+                    timedOut ||
+                    prepared.controller.signal.aborted ||
+                    closePreparations.get(baseKey) !== prepared;
+                const expire = () => {
+                    if (timedOut || pluginDisposed)
+                        return;
+                    if (closePreparations.get(baseKey) !== prepared || prepared.state !== 'preparing') {
+                        return;
+                    }
+                    if (turnStopped()) {
+                        retireClosePreparation(prepared, 'cancelled');
+                        return;
+                    }
+                    if (closeExternalRevision(workspace, sessionId, turn) !== externalRevision) {
+                        retireClosePreparation(prepared, 'superseded');
+                        return;
+                    }
+                    timedOut = true;
+                    prepared.timedOut = true;
+                    retireClosePreparation(prepared, 'failed');
+                    const elapsedMs = Date.now() - startedAt;
+                    const reason = `close preparation timed out after 30 seconds (${prepared.phase})`;
+                    const warning = `workflows close preparation timeout: turn ${String(turn)} still unresolved after 30s at phase ${prepared.phase}; processed ${String(prepared.processedChanges)}/${String(prepared.totalChanges)} involved changes; queue wait ${String(prepared.queueWaitMs)}ms; ${reason}. Unresolved obligations remain open; review and checkpoint work is not approved.`;
+                    healthFor(workspace).setCloseWarning({
+                        session: sessionId,
+                        turn,
+                        phase: prepared.phase,
+                        elapsedMs,
+                        processedChanges: prepared.processedChanges,
+                        totalChanges: prepared.totalChanges,
+                        queueWaitMs: prepared.queueWaitMs,
+                        reason,
+                    });
+                    const { record: warningRecord } = journal.record({
+                        at: journal.time(),
+                        session: sessionId,
+                        turn,
+                        kind: 'agent/turn-close-timeout',
+                        subject: 'timeout',
+                        summary: warning,
+                        bytes: Buffer.byteLength(warning, 'utf8'),
+                        truncated: false,
+                    });
+                    const warningHealth = healthFor(workspace);
+                    warningHealth.markEvent(warningRecord.at);
+                    void journal.append(workspace, warningRecord).then((result) => {
+                        if (result.ok) {
+                            warningHealth.setJournalWritable(true);
+                            notifyJournalAppended(workspace, warningRecord, []);
+                            return;
+                        }
+                        warningHealth.setJournalWritable(false);
+                        warningHealth.recordError(new Error(result.error));
+                    });
+                    if (!turnStopped()) {
+                        captureTimeoutObligations(workspace, sessionId, turn);
+                        deliverTurnCloseSteers(payload.agent, stopSignal, [warning], {
+                            workspace,
+                            sessionId,
+                            turn,
+                            generation,
+                            kind: 'timeout',
+                            attempt,
+                        });
+                    }
+                    const timeoutObserver = observers?.turnClosePrepared;
+                    notifyObserver(timeoutObserver === undefined
+                        ? undefined
+                        : () => timeoutObserver(workspace, sessionId, turn, 'failed'));
+                };
+                prepared.watchdog = setTimeout(expire, Math.max(0, deadline - Date.now()));
+                prepared.watchdog.unref?.();
                 backgroundTask(workspace, 'turn-close', async () => {
-                    let timedOut = false;
-                    const deadline = Date.now() + TURN_CLOSE_PREPARATION_TIMEOUT_MS;
-                    const expired = () => timedOut || Date.now() >= deadline;
-                    const watchdog = setTimeout(() => {
-                        timedOut = true;
-                        if (!preparingTurnCloses.has(baseKey))
-                            return;
-                        preparingTurnCloses.delete(baseKey);
-                        preparedTurnCloses.finish(baseKey);
-                        wakeTurnCloseWaiters(baseKey);
-                    }, TURN_CLOSE_PREPARATION_TIMEOUT_MS);
-                    watchdog.unref?.();
+                    const stopped = stoppedNow;
                     try {
-                        const stopped = () => pluginDisposed ||
-                            stopSignal?.aborted === true ||
-                            turnCancelled(sessionId, turn) ||
-                            generation !== sessionGeneration(sessionId);
-                        if (stopped() || expired())
+                        if (stopped())
                             return;
-                        // The observer's close record can create the integration run this
-                        // evaluation must advance. This is the background evaluation, never
-                        // a handler, so waiting for the preceding record cannot delay DSH;
-                        // the record itself never waits for this evaluation.
-                        if (closeRecord !== undefined) {
-                            await closeRecord.catch(() => undefined);
-                            if (stopped() || expired())
+                        if (boundaryState.completed < requiredBoundary) {
+                            prepared.phase = 'record-wait';
+                            await waitForRecordBoundary(sessionId, requiredBoundary, Math.max(0, deadline - Date.now()), prepared.controller.signal);
+                            prepared.queueWaitMs = Math.max(0, journal.time() - startedAt);
+                            if (stopped())
                                 return;
                         }
+                        prepared.phase = 'gate-evaluation';
                         const collected = [];
-                        await evaluateTurnCloseRules(payload, (text) => {
+                        const closeDelivery = await evaluateTurnCloseRules(payload, (text) => {
                             if (!stopped())
                                 collected.push(text);
-                        }, generation, expired);
-                        const finalExternal = closeExternalRevision(workspace, sessionId, turn);
-                        if (timedOut || expired() || stopped() || finalExternal !== externalRevision)
+                        }, generation, () => stopped() || Date.now() >= deadline, (update) => {
+                            if (stopped())
+                                return;
+                            if (update.phase !== undefined)
+                                prepared.phase = update.phase;
+                            if (update.processedChanges !== undefined) {
+                                prepared.processedChanges = update.processedChanges;
+                            }
+                            if (update.totalChanges !== undefined) {
+                                prepared.totalChanges = update.totalChanges;
+                            }
+                        });
+                        if (stopped())
                             return;
-                        preparedTurnCloses.publish(baseKey, { generation, revision: finalExternal }, collected);
+                        const finalExternal = closeExternalRevision(workspace, sessionId, turn);
+                        if (finalExternal !== externalRevision) {
+                            if (closePreparations.get(baseKey) === prepared && prepared.state === 'preparing') {
+                                retireClosePreparation(prepared, 'superseded');
+                            }
+                            return;
+                        }
+                        const published = preparedTurnCloses.publish(baseKey, { generation, revision: finalExternal }, {
+                            steers: collected,
+                            ...(closeDelivery === undefined ? {} : { shared: closeDelivery }),
+                        }, token);
+                        if (published && closePreparations.get(baseKey) === prepared) {
+                            if (prepared.state === 'preparing')
+                                prepared.state = 'ready';
+                            // A resolved close owns its obligations through normal triggers.
+                            timeoutObligations.delete(timeoutTurnKey(workspace, sessionId, turn));
+                            const observer = observers?.turnClosePrepared;
+                            notifyObserver(observer === undefined
+                                ? undefined
+                                : () => observer(workspace, sessionId, turn, 'ready'));
+                        }
                     }
                     finally {
-                        clearTimeout(watchdog);
-                        if (!timedOut) {
-                            preparingTurnCloses.delete(baseKey);
-                            preparedTurnCloses.finish(baseKey);
-                            wakeTurnCloseWaiters(baseKey);
+                        if (prepared.watchdog !== undefined) {
+                            clearTimeout(prepared.watchdog);
+                            prepared.watchdog = undefined;
                         }
+                        preparedTurnCloses.finish(baseKey, token);
                     }
                 });
             }
-            // Never silently allow a close while its decision is unresolved; the
-            // background decision gets a bounded wait before the legacy retry
-            // steer is used. The synthetic step is fenced out of external activity
-            // so a fallback steer cannot invalidate the decision it is waiting for.
-            return waitForTurnClosePreparation(workspace, baseKey).then(() => {
-                if (stopSignal?.aborted === true ||
-                    pluginDisposed ||
-                    turnCancelled(sessionId, turn) ||
-                    generation !== sessionGeneration(sessionId)) {
-                    return;
-                }
-                const currentRevision = {
+            const bound = definitionsRegistry.installed('task-review')?.definition.settings.maxBlocks ?? 3;
+            const delivery = reviewDeliveryFor(reviewRefusals, sessionId, turn, bound);
+            if (delivery.remaining() > 0) {
+                deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER], {
+                    workspace,
+                    sessionId,
+                    turn,
                     generation,
-                    revision: closeExternalRevision(workspace, sessionId, turn),
-                };
-                if (currentRevision.revision !== closeRevision.revision) {
-                    deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER]);
-                    return;
-                }
-                if (consumePreparedClose(currentRevision))
-                    return;
-                deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER]);
-            });
+                    kind: 'pending',
+                    attempt: closePreparations.get(baseKey)?.state === 'preparing'
+                        ? closePreparations.get(baseKey)?.attempt
+                        : undefined,
+                });
+                delivery.spend();
+            }
+            return;
         }
         catch (error) {
             publishListenerError(workspaceFor(services, payload.agent.session), error);
@@ -17713,29 +18624,38 @@ export function apply(ctx, config = {}, observers) {
                     }
                 }
                 if (!revisionVerified) {
-                    // D3: the store kept moving across refreshes, so read it once
-                    // authoritatively while the shared hold is held.
-                    if (cancelled()) {
-                        await release();
-                        throw stoppedReview();
-                    }
-                    const listing = await listAuthenticatedRunsReporting(workspace, auth, {
-                        stopped: cancelled,
-                    }).catch(() => undefined);
-                    if (cancelled()) {
-                        await release();
-                        throw stoppedReview();
-                    }
-                    if (listing === undefined || !listing.complete) {
-                        await release();
-                        throw incompleteHistory();
-                    }
-                    preparedHistory = {
-                        runs: [...listing.runs],
-                        complete: true,
-                        ...(listing.revision === undefined ? {} : { revision: listing.revision }),
-                    };
+                    await release();
+                    throw incompleteHistory();
                 }
+                let admissionHeld = true;
+                const releasePreparation = async () => {
+                    if (!admissionHeld)
+                        return;
+                    admissionHeld = false;
+                    await release();
+                };
+                const reacquireCommit = async () => {
+                    if (admissionHeld)
+                        return true;
+                    for (let attempt = 0; attempt < 64; attempt += 1) {
+                        release = await acquireAdmission(workspace, reviewWait);
+                        if (cancelled()) {
+                            await release();
+                            return false;
+                        }
+                        if (await revisionIsCurrent()) {
+                            admissionHeld = true;
+                            return true;
+                        }
+                        await release();
+                        if (cancelled())
+                            return false;
+                        preparedHistory = await prepareCompleteHistory();
+                        if (cancelled() || !preparedHistory.complete)
+                            return false;
+                    }
+                    return false;
+                };
                 try {
                     if (reviewStep === undefined) {
                         run = await startRunForUnlocked(workspace, sessionId, auth, definition, context, undefined, cancelled, preparedHistory, linkRun);
@@ -17829,6 +18749,11 @@ export function apply(ctx, config = {}, observers) {
                                 ...(pending === undefined ? {} : { deferred: pending }),
                                 runs: history,
                                 historyComplete: true,
+                                admission: {
+                                    release: releasePreparation,
+                                    reacquire: reacquireCommit,
+                                    runs: () => preparedHistory?.runs ?? [],
+                                },
                                 create: (selection, createCancelled) => startRunForUnlocked(workspace, sessionId, auth, definition, selection, undefined, createCancelled ?? cancelled, preparedHistory, linkRun),
                             });
                             if (started.kind === 'started') {
@@ -17890,6 +18815,7 @@ export function apply(ctx, config = {}, observers) {
                         reviewStarting.set(run.id, run);
                 }
                 finally {
+                    await releasePreparation();
                     await release();
                 }
                 if (!dispatchNow) {

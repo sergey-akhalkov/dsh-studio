@@ -12,6 +12,7 @@ const MAX_PREPARED_DECISIONS = 256;
 export class PreparedDecisionCache {
     entries = new Map();
     preparing = new Map();
+    nextToken = 0;
     lookup(key, current) {
         const entry = this.entries.get(key);
         if (entry !== undefined) {
@@ -32,13 +33,35 @@ export class PreparedDecisionCache {
     }
     /** Start one preparation per key; a different revision cannot start while one runs. */
     begin(key, revision) {
+        return this.claim(key, revision) !== undefined;
+    }
+    /** Start one preparation per key and return the ownership token for its cleanup. */
+    claim(key, revision) {
         if (this.preparing.has(key))
-            return false;
-        this.preparing.set(key, revision);
-        return true;
+            return undefined;
+        return this.supersede(key, revision);
+    }
+    /** Replace any in-flight preparation for a genuinely invalidated revision. */
+    supersede(key, revision) {
+        this.nextToken += 1;
+        const token = this.nextToken;
+        this.preparing.set(key, { ...revision, token });
+        return token;
+    }
+    owns(key, token) {
+        return this.preparing.get(key)?.token === token;
     }
     /** Publish only if the evaluation is for the current lifecycle of this key. */
-    publish(key, revision, value) {
+    publish(key, revision, value, token) {
+        if (token !== undefined) {
+            const pending = this.preparing.get(key);
+            if (pending === undefined ||
+                pending.token !== token ||
+                pending.generation !== revision.generation ||
+                pending.revision !== revision.revision) {
+                return false;
+            }
+        }
         const existing = this.entries.get(key);
         if (existing !== undefined && existing.generation > revision.generation)
             return false;
@@ -50,7 +73,9 @@ export class PreparedDecisionCache {
         this.entries.set(key, { ...revision, value });
         return true;
     }
-    finish(key) {
+    finish(key, token) {
+        if (token !== undefined && this.preparing.get(key)?.token !== token)
+            return;
         this.preparing.delete(key);
     }
     delete(key) {

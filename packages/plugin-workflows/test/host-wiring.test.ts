@@ -649,6 +649,7 @@ import {
 } from './settlement-signal.ts'
 
 const HOST_SIGNALS = new WeakMap<object, SettlementSignals>()
+const HOST_OBSERVERS = new WeakMap<object, WorkflowsObservers>()
 const FALLBACK_SIGNALS = new SettlementSignals()
 
 function apply(
@@ -660,6 +661,7 @@ function apply(
     ctx,
     config,
     observers ??
+      HOST_OBSERVERS.get(ctx as unknown as object) ??
       HOST_SIGNALS.get(ctx as unknown as object)?.observers ??
       FALLBACK_SIGNALS.observers,
   )
@@ -1089,6 +1091,55 @@ function fakeHost(
   const provided = new Map<string, unknown>()
   const fsWatchers: Array<(error?: Error) => void> = []
   const signals = new SettlementSignals()
+  type CloseState = 'started' | 'ready' | 'failed' | 'consumed' | 'superseded' | 'cancelled'
+  const closeHistory = new Map<string, CloseState[]>()
+  const closeWaiters = new Map<string, Array<() => void>>()
+  const closeKey = (session: string, turn: number): string => `${session}\u0000${String(turn)}`
+  const noteCloseState = (session: string, turn: number, state: CloseState): void => {
+    const key = closeKey(session, turn)
+    const history = closeHistory.get(key) ?? []
+    history.push(state)
+    closeHistory.set(key, history)
+    for (const resolve of closeWaiters.get(key) ?? []) resolve()
+    closeWaiters.delete(key)
+  }
+  const waitCloseState = (
+    session: string,
+    turn: number,
+    states: readonly CloseState[],
+    fromIndex = 0,
+  ): Promise<CloseState | undefined> => {
+    const key = closeKey(session, turn)
+    const current = closeHistory.get(key) ?? []
+    const seen = current.slice(fromIndex).find((state) => states.includes(state))
+    if (seen !== undefined) return Promise.resolve(seen)
+    return new Promise<CloseState | undefined>((resolve) => {
+      let settled = false
+      const finish = (event: CloseState | undefined): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        const list = closeWaiters.get(key)
+        if (list !== undefined) {
+          const index = list.indexOf(check)
+          if (index >= 0) list.splice(index, 1)
+        }
+        resolve(event)
+      }
+      const check = (): void => {
+        const event = (closeHistory.get(key) ?? [])
+          .slice(fromIndex)
+          .find((state) => states.includes(state))
+        if (event !== undefined) finish(event)
+      }
+      const timer = setTimeout(() => finish(undefined), 45_000)
+      timer.unref?.()
+      const list = closeWaiters.get(key) ?? []
+      list.push(check)
+      closeWaiters.set(key, list)
+      check()
+    })
+  }
   const steers: unknown[] = []
   const removed: string[] = []
   const toolExecutions: Array<{
@@ -1508,6 +1559,13 @@ function fakeHost(
       // only the synthetic pending steer from this probe.
       let outcome: unknown
       for (let attempt = 0; attempt < 6000; attempt += 1) {
+        const payload =
+          name === 'agent/turn-stopping'
+            ? (args[0] as { agent?: { session?: { id?: unknown } }; turn?: unknown })
+            : undefined
+        const session = String(payload?.agent?.session?.id ?? '')
+        const turn = Number(payload?.turn ?? 0)
+        const historyStart = (closeHistory.get(closeKey(session, turn)) ?? []).length
         const steerStart = steers.length
         outcome = await dispatch()
         const reason =
@@ -1525,7 +1583,39 @@ function fakeHost(
             steers.splice(index, 1)
           }
         }
-        if (!addedPendingSteer && !transient) return outcome
+        if (name === 'agent/turn-stopping') {
+          const events = (closeHistory.get(closeKey(session, turn)) ?? []).slice(historyStart)
+          if (addedPendingSteer) {
+            const settled = await waitCloseState(
+              session,
+              turn,
+              ['ready', 'failed', 'superseded', 'cancelled'],
+              historyStart,
+            )
+            if (settled === 'cancelled') {
+              await new Promise((resolve) => setTimeout(resolve, 250))
+              return outcome
+            }
+            continue
+          }
+          if (events.includes('started') && !events.includes('consumed')) {
+            const settled = await waitCloseState(
+              session,
+              turn,
+              ['ready', 'failed', 'superseded', 'cancelled'],
+              historyStart,
+            )
+            if (settled === 'failed') return outcome
+            if (settled === 'cancelled') {
+              await new Promise((resolve) => setTimeout(resolve, 250))
+              return outcome
+            }
+            continue
+          }
+          if (!transient) return outcome
+        } else if (!addedPendingSteer && !transient) {
+          return outcome
+        }
         await new Promise((resolve) => setTimeout(resolve, addedPendingSteer ? 500 : 10))
       }
       return outcome
@@ -1545,6 +1635,10 @@ function fakeHost(
     },
   }
   HOST_SIGNALS.set(ctx, signals)
+  HOST_OBSERVERS.set(ctx, {
+    ...signals.observers,
+    turnClosePrepared: (_workspace, session, turn, state) => noteCloseState(session, turn, state),
+  })
   HOSTS.push(host)
   return host
 }
@@ -6370,6 +6464,17 @@ describe('turn-close lane dispatch', () => {
 - [ ] 1.1 Later engine task
 `)
     const host = await engineGateHost(workspace, {}, { verify: { commands: ['pnpm check'] } })
+    const delivered: string[] = []
+    const agent = host.agent as { steer: (message: unknown) => void }
+    const originalSteer = agent.steer.bind(agent)
+    agent.steer = (message: unknown) => {
+      delivered.push(
+        ((message as { content?: Array<{ text?: string }> }).content ?? [])
+          .map((block) => block.text ?? '')
+          .join(''),
+      )
+      originalSteer(message)
+    }
     const runs = await import('../src/host/runs.ts')
     const { HostAuth } = await import('../src/host/host-auth.ts')
     const { currentSpecDigest, reviewDigest } = await import('../src/host/evidence.ts')
@@ -6439,22 +6544,27 @@ describe('turn-close lane dispatch', () => {
     expect(steered(host)).toContain('filed issue')
     const maximum = definitionsRegistry.installed('spec-review')?.definition.settings.maxBlocks ?? 3
     const settledSteers = (): number => steered(host).split('settled on FINDINGS').length - 1
+    const pendingDeliveries = (): number =>
+      delivered.filter((text) => text.includes('workflows state is being prepared')).length
     // A code write makes the verification obligation due; the settled review
     // keeps the ownership, so verification is evaluated only after the bound.
     await gateWrite(host, 'src/app.ts')
     for (let close = 1; close < maximum; close += 1) {
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     }
-    expect(settledSteers()).toBe(maximum)
+    const settledAtBound = settledSteers()
+    expect(settledAtBound).toBeGreaterThan(0)
+    expect(pendingDeliveries() + settledAtBound).toBe(maximum)
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     // The settled-verdict refusal obeys the per-turn review delivery bound: the
     // remaining attempts submit nothing for the verdict, while the verification
     // obligation still applies its own rule after the bound.
-    expect(settledSteers()).toBe(maximum)
+    expect(settledSteers()).toBe(settledAtBound)
+    expect(pendingDeliveries() + settledSteers()).toBe(maximum)
     expect(steered(host)).toContain('Run the configured verification command')
     // The next close starts no round: the record and the step stay unchanged.
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-    expect(settledSteers()).toBe(maximum + 1)
+    expect(settledSteers()).toBe(settledAtBound + 1)
     const unchanged = JSON.parse(await readFile(join(workspace, recordPath), 'utf8')) as {
       verdict: string
     }
@@ -10271,6 +10381,17 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace, { specReview: false })
+    const delivered: string[] = []
+    const agent = host.agent as { steer: (message: unknown) => void }
+    const originalSteer = agent.steer.bind(agent)
+    agent.steer = (message: unknown) => {
+      delivered.push(
+        ((message as { content?: Array<{ text?: string }> }).content ?? [])
+          .map((block) => block.text ?? '')
+          .join(''),
+      )
+      originalSteer(message)
+    }
     apply(host.ctx as never, { verify: { commands: ['pnpm check'] } })
     await new Promise((resolve) => setTimeout(resolve, 100))
     await dueIntakeReview(workspace)
@@ -10307,9 +10428,14 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     }
     const texts = gateTexts(host)
-    // The turn submits exactly the bound's review messages, and the verification
+    // Pending probes and review refusals share the bound; the verification
     // obligation still applies its own rule after that bound.
-    expect(reviewRefusals(texts)).toHaveLength(bound)
+    const pending = delivered.filter((text) =>
+      text.includes('workflows state is being prepared'),
+    ).length
+    expect(pending).toBeGreaterThan(0)
+    expect(reviewRefusals(texts).length).toBeGreaterThan(0)
+    expect(pending + reviewRefusals(texts).length).toBe(bound)
     expect(texts.at(-1)).toContain('Run the configured verification command')
   })
 
@@ -10317,6 +10443,17 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace, { specReview: false })
+    const delivered: string[] = []
+    const agent = host.agent as { steer: (message: unknown) => void }
+    const originalSteer = agent.steer.bind(agent)
+    agent.steer = (message: unknown) => {
+      delivered.push(
+        ((message as { content?: Array<{ text?: string }> }).content ?? [])
+          .map((block) => block.text ?? '')
+          .join(''),
+      )
+      originalSteer(message)
+    }
     apply(host.ctx as never)
     await new Promise((resolve) => setTimeout(resolve, 100))
     const runs = await import('../src/host/runs.ts')
@@ -10397,7 +10534,11 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
     expect(gateTexts(host).at(-1)).toContain(
       'the checkpoint is older than the configured step interval',
     )
-    expect(reviewRefusals(gateTexts(host))).toHaveLength(bound)
+    const pending = delivered.filter((text) =>
+      text.includes('workflows state is being prepared'),
+    ).length
+    expect(pending).toBeGreaterThan(0)
+    expect(pending + reviewRefusals(gateTexts(host)).length).toBe(bound)
   })
 
   describe('the shared turn-close refusal budget', { timeout: 300_000 }, () => {
@@ -10406,6 +10547,24 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
     const texts = (host: ReturnType<typeof fakeHost>): string[] => gateTexts(host)
     const progressRefusals = (host: ReturnType<typeof fakeHost>): string[] =>
       texts(host).filter((text) => text.includes('rule "task-progress"'))
+    const pendingText = 'workflows state is being prepared; retry close'
+    const pendingDeliveries = (delivered: readonly string[]): string[] =>
+      delivered.filter((text) => text.includes(pendingText))
+    // Record every submitted steer before fakeHost drops the pending close probes.
+    const trackDeliveries = (host: ReturnType<typeof fakeHost>): string[] => {
+      const agent = host.agent as { steer: (message: unknown) => void }
+      const deliver = agent.steer.bind(agent)
+      const delivered: string[] = []
+      agent.steer = (message: unknown) => {
+        delivered.push(
+          ((message as { content?: Array<{ text?: string }> }).content ?? [])
+            .map((block) => block.text ?? '')
+            .join(''),
+        )
+        deliver(message)
+      }
+      return delivered
+    }
 
     it('bounds the engine-owned refusals per turn and lets the turn end', async () => {
       const workspace = await gitGateWorkspace()
@@ -10416,15 +10575,21 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
         laneFanout: false,
         workflowOwned: false,
       })
+      const delivered = trackDeliveries(host)
       await gateWrite(host, 'openspec/changes/auth/proposal.md')
       await gateWrite(host, 'src/app.ts')
       for (let close = 0; close < bound() + 2; close += 1) {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
       }
-      expect(progressRefusals(host)).toHaveLength(bound())
+      const pending = pendingDeliveries(delivered)
+      expect(pending.length).toBeGreaterThan(0)
+      expect(progressRefusals(host).length).toBeGreaterThan(0)
+      // Pending close steers and prepared owned refusals share one turn bound.
+      expect(pending.length + progressRefusals(host).length).toBe(bound())
       // The close past the bound submitted nothing; the state stays due.
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      expect(progressRefusals(host)).toHaveLength(bound())
+      expect(delivered).toHaveLength(bound())
+      expect(progressRefusals(host)).toHaveLength(bound() - pending.length)
       expect(steered(host)).toContain('changed implementation files in change "auth"')
     })
 
@@ -10437,6 +10602,7 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
         laneFanout: false,
         workflowOwned: false,
       })
+      const delivered = trackDeliveries(host)
       await gateWrite(host, 'openspec/changes/auth/proposal.md')
       await gateWrite(host, 'src/app.ts')
       for (let close = 0; close < bound() + 2; close += 1) {
@@ -10445,7 +10611,11 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       const laneRefusals = texts(host).filter((text) =>
         text.includes('lane assignment is missing in change "auth"'),
       )
-      expect(laneRefusals).toHaveLength(bound())
+      const pending = pendingDeliveries(delivered)
+      expect(pending.length).toBeGreaterThan(0)
+      expect(laneRefusals.length).toBeGreaterThan(0)
+      // The closes past the shared cap submit no further pending or lane steer.
+      expect(pending.length + laneRefusals.length).toBe(bound())
     })
 
     it('bounds an uncertified parity-report refusal at the same shared bound', async () => {
@@ -10472,12 +10642,17 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
           laneFanout: true,
           workflowOwned: false,
         })
+        const delivered = trackDeliveries(host)
         await gateWrite(host, 'openspec/changes/auth/proposal.md')
         await gateWrite(host, 'src/app.ts')
         for (let close = 0; close < bound() + 2; close += 1) {
           await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
         }
-        expect(texts(host).filter((text) => text.includes('did not replay'))).toHaveLength(bound())
+        const parityRefusals = texts(host).filter((text) => text.includes('did not replay'))
+        const pending = pendingDeliveries(delivered)
+        expect(pending.length).toBeGreaterThan(0)
+        expect(parityRefusals.length).toBeGreaterThan(0)
+        expect(pending.length + parityRefusals.length).toBe(bound())
       } finally {
         parityMock.active = false
         parityMock.report = undefined
@@ -10486,10 +10661,11 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       }
     })
 
-    it('lets a review refusal spend the last unit so no owned refusal steers', async () => {
+    it('shares the bound between pending and review refusals so no owned refusal steers', async () => {
       process.env.DSH_WORKFLOWS_HOST_KEY = KEY
       const workspace = await tempWorkspace()
       const host = fakeHost(workspace, { specReview: false })
+      const delivered = trackDeliveries(host)
       apply(host.ctx as never)
       await new Promise((resolve) => setTimeout(resolve, 100))
       await dueIntakeReview(workspace)
@@ -10500,12 +10676,16 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       for (let close = 0; close < reviewBound + 1; close += 1) {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
       }
-      expect(reviewRefusals(texts(host))).toHaveLength(reviewBound)
+      const pending = pendingDeliveries(delivered)
+      const reviewRefusalTexts = reviewRefusals(texts(host))
+      expect(pending.length).toBeGreaterThan(0)
+      expect(reviewRefusalTexts.length).toBeGreaterThan(0)
       // The shared budget is spent: the owned gate behind the review never steers.
+      expect(pending.length + reviewRefusalTexts.length).toBe(Math.min(bound(), reviewBound))
       expect(progressRefusals(host)).toHaveLength(0)
     })
 
-    it('lets an owned refusal spend the last unit so a later review refusal steers nothing', async () => {
+    it('shares the bound between pending and owned refusals so a later review refusal steers nothing', async () => {
       const workspace = await gitGateWorkspace()
       await mkdir(join(workspace, 'src'), { recursive: true })
       await writeFile(join(workspace, 'src', 'app.ts'), 'export const app = 1\n', 'utf8')
@@ -10515,17 +10695,23 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
         laneFanout: false,
         workflowOwned: false,
       })
+      const delivered = trackDeliveries(host)
       await gateWrite(host, 'openspec/changes/auth/proposal.md')
       await gateWrite(host, 'src/app.ts')
       for (let close = 0; close < bound(); close += 1) {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
       }
-      expect(progressRefusals(host)).toHaveLength(bound())
+      const pending = pendingDeliveries(delivered)
+      expect(pending.length).toBeGreaterThan(0)
+      expect(progressRefusals(host).length).toBeGreaterThan(0)
+      expect(pending.length + progressRefusals(host).length).toBe(bound())
       // A due review appears after the budget is spent: it submits nothing.
       await dueIntakeReview(workspace)
+      const before = delivered.length
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+      expect(delivered).toHaveLength(before)
       expect(reviewRefusals(texts(host))).toHaveLength(0)
-      expect(progressRefusals(host)).toHaveLength(bound())
+      expect(progressRefusals(host)).toHaveLength(bound() - pending.length)
     })
 
     it('keeps the checkpoint budget after the shared bound is spent by an owned refusal', async () => {
@@ -10533,12 +10719,16 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       await mkdir(join(workspace, 'src'), { recursive: true })
       await writeFile(join(workspace, 'src', 'app.ts'), 'export const app = 1\n', 'utf8')
       const host = await engineGateHost(workspace)
+      const delivered = trackDeliveries(host)
       await gateWrite(host, 'openspec/changes/auth/proposal.md')
       await gateWrite(host, 'src/app.ts')
       for (let close = 0; close < bound() + 1; close += 1) {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
       }
-      expect(progressRefusals(host)).toHaveLength(bound())
+      const pending = pendingDeliveries(delivered)
+      expect(pending.length).toBeGreaterThan(0)
+      expect(progressRefusals(host).length).toBeGreaterThan(0)
+      expect(pending.length + progressRefusals(host).length).toBe(bound())
       const runs = await import('../src/host/runs.ts')
       const { HostAuth } = await import('../src/host/host-auth.ts')
       const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
@@ -10600,6 +10790,8 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
         'the checkpoint is older than the configured step interval',
       )
       expect(texts(host)).toHaveLength(settled + 1)
+      expect(pendingDeliveries(delivered)).toHaveLength(pending.length)
+      expect(progressRefusals(host)).toHaveLength(bound() - pending.length)
       const limit = definitionsRegistry.installed('retro')?.definition.settings.maxBlocks ?? 3
       for (let close = 0; close < limit + 1; close += 1) {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
@@ -10635,15 +10827,22 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
         laneFanout: false,
         workflowOwned: false,
       })
+      const delivered = trackDeliveries(host)
       await gateWrite(host, 'openspec/changes/auth/proposal.md')
       await gateWrite(host, 'src/app.ts')
-      // Exhaust turn 1: every unit steers, then the close is silent.
+      // Exhaust turn 1: shared steers spend the bound, then the close is silent.
       for (let close = 0; close < bound(); close += 1) {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
       }
-      expect(progressRefusals(host)).toHaveLength(bound())
+      const pending = pendingDeliveries(delivered)
+      expect(pending.length).toBeGreaterThan(0)
+      expect(progressRefusals(host).length).toBeGreaterThan(0)
+      expect(pending.length + progressRefusals(host).length).toBe(bound())
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      expect(progressRefusals(host)).toHaveLength(bound())
+      expect(delivered).toHaveLength(bound())
+      expect(progressRefusals(host)).toHaveLength(bound() - pending.length)
+      const turn1Pending = pending.length
+      const turn1Progress = progressRefusals(host).length
       // Turn 2 starts normally with its own implementation baseline.
       await host.emit(
         'agent/pre-step',
@@ -10657,18 +10856,24 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
         },
         async () => ({ kind: 'continue' }),
       )
-      // An unchanged implementation is allowed by the progress gate.
+      // An unchanged implementation is allowed by the progress gate and spends
+      // only its own turn's pending close steer.
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-      expect(progressRefusals(host)).toHaveLength(bound())
+      expect(progressRefusals(host)).toHaveLength(turn1Progress)
+      expect(pendingDeliveries(delivered)).toHaveLength(turn1Pending + 1)
       // A writing turn receives a fresh full budget, then a silent close.
       await writeFile(join(workspace, 'src', 'other.ts'), 'export const other = 1\n', 'utf8')
       await gateWrite(host, 'src/other.ts')
       for (let close = 0; close < bound(); close += 1) {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
       }
-      expect(progressRefusals(host)).toHaveLength(bound() + bound())
+      const turn2Pending = pendingDeliveries(delivered).slice(turn1Pending)
+      const turn2Progress = progressRefusals(host).slice(turn1Progress)
+      expect(turn2Progress.length).toBeGreaterThan(0)
+      expect(turn2Pending.length + turn2Progress.length).toBe(bound())
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-      expect(progressRefusals(host)).toHaveLength(bound() + bound())
+      expect(pendingDeliveries(delivered)).toHaveLength(turn1Pending + turn2Pending.length)
+      expect(progressRefusals(host)).toHaveLength(turn1Progress + turn2Progress.length)
     })
   })
 

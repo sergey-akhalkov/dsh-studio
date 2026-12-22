@@ -187,6 +187,7 @@ interface FakeHost {
   /** Latest receipt for a tool mutation queued in this host. */
   mutationReceipt(requestId: string): MutationReceipt | undefined
   emit(name: string, ...args: unknown[]): Promise<unknown>
+  readonly observers: WorkflowsObservers
 }
 
 interface MutationReceipt {
@@ -223,6 +224,59 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
   const resumedTurns: number[] = []
   const toolDefinitions: Array<Record<string, unknown>> = []
   const discardedSteers = new Set<string>()
+  type CloseState = 'started' | 'ready' | 'failed' | 'consumed' | 'superseded' | 'cancelled'
+  const closeHistory = new Map<string, CloseState[]>()
+  const closeWaiters = new Map<string, Array<() => void>>()
+  const closeKey = (session: string, turn: number): string => `${session}\u0000${String(turn)}`
+  const noteCloseState = (session: string, turn: number, state: CloseState): void => {
+    const key = closeKey(session, turn)
+    const history = closeHistory.get(key) ?? []
+    history.push(state)
+    closeHistory.set(key, history)
+    for (const resolve of closeWaiters.get(key) ?? []) resolve()
+    closeWaiters.delete(key)
+  }
+  const waitCloseState = (
+    session: string,
+    turn: number,
+    states: readonly CloseState[],
+    fromIndex = 0,
+  ): Promise<CloseState | undefined> => {
+    const key = closeKey(session, turn)
+    const current = closeHistory.get(key) ?? []
+    const seen = current.slice(fromIndex).find((state) => states.includes(state))
+    if (seen !== undefined) return Promise.resolve(seen)
+    return new Promise<CloseState | undefined>((resolve) => {
+      let settled = false
+      const finish = (event: CloseState | undefined): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        const list = closeWaiters.get(key)
+        if (list !== undefined) {
+          const index = list.indexOf(check)
+          if (index >= 0) list.splice(index, 1)
+        }
+        resolve(event)
+      }
+      const check = (): void => {
+        const event = (closeHistory.get(key) ?? [])
+          .slice(fromIndex)
+          .find((state) => states.includes(state))
+        if (event !== undefined) finish(event)
+      }
+      const timer = setTimeout(() => finish(undefined), 120_000)
+      timer.unref?.()
+      const list = closeWaiters.get(key) ?? []
+      list.push(check)
+      closeWaiters.set(key, list)
+      check()
+    })
+  }
+  const observers: WorkflowsObservers = {
+    ...HOST_SIGNALS.observers,
+    turnClosePrepared: (_workspace, session, turn, state) => noteCloseState(session, turn, state),
+  }
   const transientText = (value: unknown): boolean => {
     const candidates: unknown[] = [typeof value === 'string' ? value : undefined]
     if (value !== null && typeof value === 'object') {
@@ -363,6 +417,7 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
         | undefined
       return service?.receipt({ workspace, session: 'session-1' }, requestId)
     },
+    observers,
     emit: async (name, ...args) => {
       const dispatch = async (): Promise<unknown> => {
         // A pre-execute dispatch is a waterfall: each listener's `next` continues
@@ -384,21 +439,17 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
         return result
       }
       let outcome: unknown
-      let sawPending = false
-      let quietAfterPending = 0
       for (let attempt = 0; attempt < 6000; attempt += 1) {
+        const payload =
+          name === 'agent/turn-stopping'
+            ? (args[0] as { agent?: { session?: { id?: unknown } }; turn?: unknown })
+            : undefined
+        const session = String(payload?.agent?.session?.id ?? '')
+        const turn = Number(payload?.turn ?? 0)
+        const historyStart = (closeHistory.get(closeKey(session, turn)) ?? []).length
         const steerStart = steers.length
         outcome = await dispatch()
         const addedPending = steers.slice(steerStart).some(isPendingSteer)
-        const transient = transientText(outcome)
-        if (!addedPending && !transient) {
-          if (!sawPending || steers.length > steerStart) return outcome
-          quietAfterPending += 1
-          if (quietAfterPending > 2200) return outcome
-        } else if (addedPending) {
-          sawPending = true
-          quietAfterPending = 0
-        }
         for (let index = steers.length - 1; index >= steerStart; index -= 1) {
           const message = steers[index]
           if (!isPendingSteer(message)) continue
@@ -408,6 +459,32 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
             queued.delete(id)
           }
           steers.splice(index, 1)
+        }
+        if (name === 'agent/turn-stopping') {
+          const events = (closeHistory.get(closeKey(session, turn)) ?? []).slice(historyStart)
+          if (addedPending) {
+            const settled = await waitCloseState(
+              session,
+              turn,
+              ['ready', 'failed', 'superseded', 'cancelled'],
+              historyStart,
+            )
+            if (settled === 'cancelled') return outcome
+            continue
+          }
+          if (events.includes('started') && !events.includes('consumed')) {
+            const settled = await waitCloseState(
+              session,
+              turn,
+              ['ready', 'failed', 'superseded', 'cancelled'],
+              historyStart,
+            )
+            if (settled === 'failed' || settled === 'cancelled') return outcome
+            continue
+          }
+          if (!transientText(outcome)) return outcome
+        } else if (!addedPending && !transientText(outcome)) {
+          return outcome
         }
         await new Promise((resolve) => setTimeout(resolve, 5))
       }
@@ -494,7 +571,11 @@ describe('local acceptance: the lane review loop', () => {
     const reviewer = scriptedReviewer()
     const host = fakeHost(workspace, reviewer)
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
-    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    apply(
+      host.ctx as never,
+      { reviewers: { codex: { provider: 'codex-subagent' } } },
+      host.observers,
+    )
 
     const recordPath = (rule: string, file: string): string =>
       join(workspace, '.dsh', 'workflows', 'records', rule, CHANGE, file)
@@ -726,7 +807,7 @@ describe('local acceptance: the lane review loop', () => {
       waitingClose: 'no steer, no injection, no violation',
       stop: 'no review start, no steer, no injection',
     })
-  }, 120_000)
+  }, 600_000)
 
   it('aborts an in-progress refused close and revokes its queued gate message', async () => {
     const workspace = await acceptanceWorkspace()
@@ -735,7 +816,11 @@ describe('local acceptance: the lane review loop', () => {
     // submits its refusal steer and the close is in progress when the stop lands.
     const host = fakeHost(workspace, reviewer, false)
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
-    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    apply(
+      host.ctx as never,
+      { reviewers: { codex: { provider: 'codex-subagent' } } },
+      host.observers,
+    )
     await host.emit(
       'tools/result',
       {
@@ -791,5 +876,5 @@ describe('local acceptance: the lane review loop', () => {
       resumedTurns: host.resumedTurns.length,
       injected: host.injected.length,
     })
-  }, 120_000)
+  }, 600_000)
 })

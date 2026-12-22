@@ -9,6 +9,7 @@ import { HostAuth } from '../src/host/host-auth.ts'
 import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
 import { definitionsRegistry } from '../src/host/registry.ts'
 import { createRun, writeRun } from '../src/host/runs.ts'
+import { type CloseTracker, createCloseTracker, withCloseTracker } from './close-state-signal.ts'
 import {
   notifySettlement,
   SettlementSignals,
@@ -16,13 +17,16 @@ import {
 } from './settlement-signal.ts'
 
 const HOST_SIGNALS = new SettlementSignals()
+const HOST_CLOSE_TRACKERS = new WeakMap<object, CloseTracker>()
 
 function apply(
   ctx: never,
   config: Parameters<typeof applyHost>[1] = {},
   observers?: WorkflowsObservers,
 ): void {
-  applyHost(ctx, config, observers ?? HOST_SIGNALS.observers)
+  const base = observers ?? HOST_SIGNALS.observers
+  const tracker = HOST_CLOSE_TRACKERS.get(ctx as unknown as object)
+  applyHost(ctx, config, tracker === undefined ? base : withCloseTracker(base, tracker))
 }
 
 // The recorded probe stays failed for the pinned rc.5 build, so quiet resolves
@@ -243,6 +247,7 @@ function hostHarness(
 ): HostHarness {
   const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
   const forwarded: unknown[] = []
+  const closeTracker = createCloseTracker()
   let subagents = options.runtime
   const agent: Record<string, unknown> = {
     id: 'session-1',
@@ -260,6 +265,8 @@ function hostHarness(
   const ctx = {
     get(name: string): unknown {
       if (name === 'agents') return { get: () => agent, list: () => [agent] }
+      // close observer registered below before apply
+
       if (name === 'workingDirectory') return { get: () => workspace }
       if (name === 'fs') {
         return {
@@ -286,6 +293,7 @@ function hostHarness(
       return () => {}
     },
   }
+  HOST_CLOSE_TRACKERS.set(ctx, closeTracker)
   return {
     ctx,
     agent,
@@ -296,6 +304,13 @@ function hostHarness(
     async emit(name, ...args) {
       let outcome: unknown
       for (let attempt = 0; attempt < 6000; attempt += 1) {
+        const payload =
+          name === 'agent/turn-stopping'
+            ? (args[0] as { agent?: { session?: { id?: unknown } }; turn?: unknown } | undefined)
+            : undefined
+        const session = String(payload?.agent?.session?.id ?? '')
+        const turn = Number(payload?.turn ?? 0)
+        const historyStart = closeTracker.history(session, turn).length
         const forwardStart = forwarded.length
         let result: unknown
         for (const listener of listeners.get(name) ?? []) result = await listener(...args)
@@ -304,11 +319,36 @@ function hostHarness(
         const addedPendingSteer = forwarded
           .slice(forwardStart)
           .some((message) => JSON.stringify(message).includes(PENDING_PREPARATION))
-        if (!transientOutcome(outcome) && !addedPendingSteer) return outcome
         for (let index = forwarded.length - 1; index >= forwardStart; index -= 1) {
           if (JSON.stringify(forwarded[index]).includes(PENDING_PREPARATION)) {
             forwarded.splice(index, 1)
           }
+        }
+        if (name === 'agent/turn-stopping') {
+          const events = closeTracker.history(session, turn).slice(historyStart)
+          if (addedPendingSteer) {
+            const settled = await closeTracker.wait(
+              session,
+              turn,
+              ['ready', 'failed', 'superseded', 'cancelled'],
+              historyStart,
+            )
+            if (settled === 'cancelled') return outcome
+            continue
+          }
+          if (events.includes('started') && !events.includes('consumed')) {
+            const settled = await closeTracker.wait(
+              session,
+              turn,
+              ['ready', 'failed', 'superseded', 'cancelled'],
+              historyStart,
+            )
+            if (settled === 'failed' || settled === 'cancelled') return outcome
+            continue
+          }
+          if (!transientOutcome(outcome)) return outcome
+        } else if (!addedPendingSteer && !transientOutcome(outcome)) {
+          return outcome
         }
         await new Promise((resolve) => setTimeout(resolve, 5))
       }

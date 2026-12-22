@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { validateDefinition } from '../../src/host/definitions.js'
 import { clearWorktreeDigestCache, defaultGit } from '../../src/host/git.js'
 import { HostAuth } from '../../src/host/host-auth.js'
-import { apply as applyHost } from '../../src/host/index.js'
+import { apply as applyHost, type WorkflowsObservers } from '../../src/host/index.js'
 import { definitionsRegistry } from '../../src/host/registry.js'
 import {
   ReviewPreparationOrchestrator,
@@ -28,6 +28,12 @@ import { WorktreeIndex } from '../../src/host/review/worktree-index.js'
 import { clearReviewSnapshotCache } from '../../src/host/review-snapshot.js'
 import { createRun, readAuthenticatedRun, writeRun } from '../../src/host/runs.js'
 import { taskIdOf } from '../../src/host/tasks.js'
+import {
+  type CloseTracker,
+  createCloseTracker,
+  emitWithCloseRetry,
+  withCloseTracker,
+} from '../close-state-signal.ts'
 
 const KEY = 'a'.repeat(64)
 const TASK_ID = taskIdOf('Task')
@@ -250,6 +256,7 @@ interface FakeHost {
   readonly ctx: Record<string, unknown>
   readonly agent: Record<string, unknown>
   readonly activations: string[]
+  readonly observers: WorkflowsObservers
   emit(name: string, ...args: unknown[]): Promise<unknown>
 }
 
@@ -258,6 +265,7 @@ function fakeHost(workspace: string, options: { readonly autoPass?: boolean } = 
   const provided = new Map<string, unknown>()
   const activations: string[] = []
   const steers: string[] = []
+  const closeTracker: CloseTracker = createCloseTracker()
   const disposers: Array<() => Promise<void> | void> = []
   const agent = {
     id: 'session-1',
@@ -341,35 +349,32 @@ function fakeHost(workspace: string, options: { readonly autoPass?: boolean } = 
     ctx,
     agent,
     activations,
+    observers: withCloseTracker({}, closeTracker),
     emit: async (name: string, ...args: unknown[]): Promise<unknown> => {
-      let result: unknown
-      for (let attempt = 0; attempt < 6000; attempt += 1) {
-        const steerStart = steers.length
-        for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-        const addedPendingSteer = steers
-          .slice(steerStart)
-          .some((text) => text.includes('workflows state is being prepared'))
-        const reason =
-          typeof result === 'string'
-            ? result
-            : typeof result === 'object' && result !== null && 'reason' in result
-              ? String((result as { reason?: unknown }).reason ?? '')
-              : ''
-        if (
-          !addedPendingSteer &&
-          !reason.includes('workflows state is being prepared') &&
-          !reason.includes('run history could not be read completely')
-        ) {
+      return await emitWithCloseRetry({
+        name,
+        args,
+        dispatch: async () => {
+          let result: unknown
+          for (const listener of listeners.get(name) ?? []) result = await listener(...args)
           return result
-        }
-        for (let index = steers.length - 1; index >= steerStart; index -= 1) {
-          if ((steers[index] ?? '').includes('workflows state is being prepared')) {
-            steers.splice(index, 1)
-          }
-        }
-        await new Promise((done) => setTimeout(done, 5))
-      }
-      return result
+        },
+        steers,
+        tracker: closeTracker,
+        transient: (outcome) => {
+          const reason =
+            typeof outcome === 'string'
+              ? outcome
+              : typeof outcome === 'object' && outcome !== null && 'reason' in outcome
+                ? String((outcome as { reason?: unknown }).reason ?? '')
+                : ''
+          return (
+            reason.includes('workflows state is being prepared') ||
+            reason.includes('run history could not be read completely')
+          )
+        },
+        isPending: (text) => text.includes('workflows state is being prepared'),
+      })
     },
   }
 }
@@ -446,7 +451,11 @@ describe('host review preparation wiring', () => {
     cleanups.push(async () => unregister())
     const prepareSpy = vi.spyOn(ReviewPreparationOrchestrator.prototype, 'prepare')
     const host = fakeHost(workspace, { autoPass: true })
-    applyHost(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    applyHost(
+      host.ctx as never,
+      { reviewers: { codex: { provider: 'codex-subagent' } } },
+      host.observers,
+    )
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
     const run = createRun({
       definition: definition.id,
@@ -497,7 +506,7 @@ describe('host review preparation wiring', () => {
     const prewarmSpy = vi.spyOn(ReviewPreparationOrchestrator.prototype, 'prewarm')
     const invalidateSpy = vi.spyOn(ReviewPreparationOrchestrator.prototype, 'invalidate')
     const host = fakeHost(workspace)
-    applyHost(host.ctx as never, {})
+    applyHost(host.ctx as never, {}, host.observers)
     // A close ensures the host auth is loaded without creating any review run.
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     await writeTick(host, 'auth')

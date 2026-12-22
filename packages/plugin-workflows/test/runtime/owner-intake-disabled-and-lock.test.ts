@@ -14,6 +14,12 @@ import {
   ownerIntakeStateFile,
 } from '../../src/host/runtime/owner-intake-storage.ts'
 import { ProjectionStore } from '../../src/host/runtime/projections.ts'
+import {
+  type CloseTracker,
+  createCloseTracker,
+  emitWithCloseRetry,
+  withCloseTracker,
+} from '../close-state-signal.ts'
 
 const KEY = 'a'.repeat(64)
 const OWNER_INTAKE_KEY = HostAuth.fromKey(Buffer.from(KEY, 'hex')).runtimeJournalKey()
@@ -116,6 +122,7 @@ interface TestHost {
   readonly agent: TestAgent
   readonly other: TestAgent
   readonly steers: Array<{ readonly agentId: string; readonly text: string }>
+  readonly closeTracker: CloseTracker
   emit(name: string, ...args: unknown[]): Promise<unknown>
   preExecute(
     agent: TestAgent,
@@ -212,11 +219,13 @@ function createHost(workspace: string): TestHost {
     for (const listener of registered) result = await listener(...args)
     return result
   }
+  const closeTracker: CloseTracker = createCloseTracker()
   return {
     ctx,
     agent,
     other,
     steers,
+    closeTracker,
     emit,
     async preExecute(agent, callId, name, args) {
       let nextCalled = false
@@ -231,31 +240,31 @@ function createHost(workspace: string): TestHost {
       return { result, nextCalled }
     },
     async close(agent, turn) {
-      let last: string[] = []
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        const before = steers.length
-        await emit('agent/turn-stopping', { agent, turn, signal: new AbortController().signal })
-        const added = steers.slice(before)
-        last = added.map((entry) => entry.text)
-        const pendingIndex = added.findIndex((entry) =>
-          entry.text.includes('workflows state is being prepared'),
-        )
-        if (pendingIndex === -1) return
-        const target = added[pendingIndex]
-        if (target !== undefined) {
-          const index = steers.lastIndexOf(target)
-          if (index !== -1) steers.splice(index, 1)
-        }
-        await new Promise((resolve) => setTimeout(resolve, 50))
-      }
-      throw new Error(`close did not settle into a decision: ${JSON.stringify(last)}`)
+      const payload = { agent, turn, signal: new AbortController().signal }
+      await emitWithCloseRetry({
+        name: 'agent/turn-stopping',
+        args: [payload],
+        dispatch: () => emit('agent/turn-stopping', payload),
+        steers,
+        tracker: closeTracker,
+        transient: (outcome) => {
+          const reason =
+            typeof outcome === 'object' && outcome !== null && 'reason' in outcome
+              ? String((outcome as { readonly reason?: unknown }).reason ?? '')
+              : typeof outcome === 'string'
+                ? outcome
+                : ''
+          return reason.includes('workflows state is being prepared')
+        },
+        isPending: (steer) => steer.text.includes('workflows state is being prepared'),
+      })
     },
   }
 }
 
 function apply(host: TestHost, config: Record<string, unknown> = {}): void {
   process.env.DSH_WORKFLOWS_HOST_KEY = KEY
-  applyHost(host.ctx as never, config)
+  applyHost(host.ctx as never, config, withCloseTracker({}, host.closeTracker))
 }
 
 function denialReason(result: unknown): string {
@@ -878,7 +887,7 @@ describe('owner intake durability across disabled execution and cross-process lo
     const workspace = await gitWorkspace()
     process.env.DSH_WORKFLOWS_HOST_KEY = 'not-a-valid-host-key'
     const host = createHost(workspace)
-    applyHost(host.ctx as never, {})
+    applyHost(host.ctx as never, {}, withCloseTracker({}, host.closeTracker))
     await new Promise((resolve) => setTimeout(resolve, 500))
     for (let close = 0; close < 6; close += 1) await host.close(host.agent, 1)
     const closeTexts = host.steers

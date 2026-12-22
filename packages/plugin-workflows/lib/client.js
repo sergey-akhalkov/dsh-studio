@@ -11506,6 +11506,14 @@ window.__ModuleLoader__.load({
       "health.lastEvent": "last event",
       "health.lastCheck": "last check",
       "health.lastError": "last error",
+      "health.closeWarning": "Close preparation timed out",
+      "health.closeWarning.turn": "turn",
+      "health.closeWarning.phase": "phase",
+      "health.closeWarning.elapsed": "elapsed",
+      "health.closeWarning.changes": "changes",
+      "health.closeWarning.queueWait": "queue wait",
+      "health.closeWarning.reason": "termination reason",
+      "health.closeWarning.outstanding": "mandatory reviews and turn-bound obligations remain outstanding; no verdict, approval or completion is implied",
       "segment.label": "Workflows view",
       "segment.workflows": "Workflows",
       "segment.runs": "Runs",
@@ -11541,6 +11549,8 @@ window.__ModuleLoader__.load({
       "events.truncated": "payload truncated",
       "events.evaluations": "Trigger evaluations",
       "events.openRun": "Open run",
+      "events.omitted": "omitted evaluations",
+      "events.omittedMatched": "matched",
       "phases.heading": "Step preparation",
       "phases.intro": "Measured on the host clock from the existing session journal. A phase with no end mark is Not measured; a measured zero stays a measured zero.",
       "phases.empty": "No measured step is recorded in this session yet.",
@@ -11570,6 +11580,9 @@ window.__ModuleLoader__.load({
       "overview.noWorkflows": "No workflow is bound to this trigger.",
       "overview.unbound": "unbound triggers",
       "overview.firings": "firings",
+      "overview.incomplete": "incomplete",
+      "overview.omitted": "omitted evaluations",
+      "overview.omittedMatched": "matched",
       "overview.runs": "runs",
       "overview.failed": "failed",
       "overview.running": "running",
@@ -16624,6 +16637,19 @@ window.__ModuleLoader__.load({
       const hours = Math.floor(minutes / 60);
       return `${String(hours)}h ${String(minutes % 60)}m`;
     }
+    function closeWarningOf(health) {
+      const warning = health.closeWarning;
+      return warning === void 0 || warning.session !== health.session ? void 0 : warning;
+    }
+    function waitText(ms) {
+      const bounded = Math.max(0, ms);
+      return bounded < 1e3 ? `${String(Math.round(bounded))} ms` : `${(bounded / 1e3).toFixed(2)} s`;
+    }
+    function closeWarningSummary(health, t) {
+      const warning = closeWarningOf(health);
+      if (warning === void 0) return void 0;
+      return `${t("health.closeWarning")} \xB7 ${t("health.closeWarning.turn")} ${String(warning.turn)} \xB7 ${warning.phase} \xB7 ${waitText(warning.elapsedMs)}`;
+    }
     function statusDetails(health, t) {
       const parts = [
         `${String(health.listenerCount)} ${t("health.listeners")}`,
@@ -16632,13 +16658,21 @@ window.__ModuleLoader__.load({
         `${t("health.lastCheck")}: ${formatTime(health.lastCheckAt, t)}`
       ];
       if (health.lastError !== void 0) parts.push(`${t("health.lastError")}: ${health.lastError}`);
+      const warning = closeWarningOf(health);
+      if (warning !== void 0) {
+        parts.push(
+          `${t("health.closeWarning")}: ${t("health.closeWarning.turn")} ${String(warning.turn)} \xB7 ${t("health.closeWarning.phase")} ${warning.phase} \xB7 ${t("health.closeWarning.elapsed")} ${waitText(warning.elapsedMs)} \xB7 ${t("health.closeWarning.changes")} ${String(warning.processedChanges)} / ${String(warning.totalChanges)} \xB7 ${t("health.closeWarning.queueWait")} ${waitText(warning.queueWaitMs)} \xB7 ${t("health.closeWarning.reason")} ${warning.reason} \xB7 ${t("health.closeWarning.outstanding")}`
+        );
+      }
       return parts.join(" \xB7 ");
     }
     function StatusLine(props) {
       const { health, t } = props;
+      const warning = closeWarningSummary(health, t);
       return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "dsh-wf-status", "data-state": health.state, children: [
         /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives12.StateDot, { state: healthDot(health.state) }),
         /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "dsh-wf-status-text", children: t(`health.${health.state}`) }),
+        warning === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives12.Tag, { tone: "warning", "data-warning": "close-preparation-timeout", children: warning }),
         /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives12.Tooltip, { label: statusDetails(health, t), children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(import_dsh_client_ui_primitives12.Button, { type: "button", variant: "ghost", size: "sm", children: t("status.details") }) }),
         props.onRefresh === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
           import_dsh_client_ui_primitives12.Button,
@@ -16719,18 +16753,22 @@ window.__ModuleLoader__.load({
       return `${t("definitions.mode")}: ${trigger.mode ?? "\u2014"} \xB7 ${t("triggers.filter")}: ${matchText(trigger.match)}`;
     }
     function triggerCountsFor(triggers, definitionId) {
-      return triggers.find((trigger) => trigger.id === definitionEvaluationId(definitionId))?.counts;
+      const found = triggers.find((trigger) => trigger.id === definitionEvaluationId(definitionId));
+      if (found?.counts === void 0) return void 0;
+      return found.incomplete === true || found.counts.incomplete === true ? { ...found.counts, incomplete: true } : found.counts;
     }
     function sumFirings(workflows) {
       if (workflows.length === 0) return void 0;
       let matched = 0;
       let total = 0;
+      let incomplete = false;
       for (const workflow of workflows) {
         if (workflow.firings === void 0) return void 0;
         matched += workflow.firings.matched;
         total += workflow.firings.total;
+        if (workflow.firings.incomplete === true) incomplete = true;
       }
-      return { matched, total };
+      return { matched, total, ...incomplete ? { incomplete: true } : {} };
     }
     function groupByTrigger(definitions, triggers, stats) {
       const order = [];
@@ -16853,17 +16891,29 @@ window.__ModuleLoader__.load({
           /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: event.kind }),
           /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-subject", children: event.subject }),
           /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-summary", children: event.summary }),
-          event.truncated ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "warning", children: t("events.truncated") }) : null
+          event.truncated ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "warning", children: t("events.truncated") }) : null,
+          (event.omittedCount ?? 0) > 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+            "span",
+            {
+              className: "dsh-wf-muted",
+              "data-omitted-count": String(event.omittedCount),
+              "data-omitted-matched": String(event.omittedMatched ?? 0),
+              children: `${t("events.omitted")}: ${String(event.omittedCount)} \xB7 ${t("events.omittedMatched")}: ${String(event.omittedMatched ?? 0)}`
+            }
+          ) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("ul", { className: "dsh-wf-evaluations", "aria-label": t("events.evaluations"), children: evaluations.map((evaluation) => {
+        /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("ul", { className: "dsh-wf-evaluations", "aria-label": t("events.evaluations"), children: evaluations.map((evaluation, evaluationIndex) => {
           const runId = evaluation.runId === void 0 ? void 0 : projectedRunId(evaluation.runId);
+          const count = evaluation.count ?? 1;
           return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(
             "li",
             {
               "data-trigger": evaluation.id,
               "data-matched": evaluation.matched ? "true" : "false",
+              "data-count": String(count),
               children: [
                 /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-trigger", children: evaluation.id }),
+                count > 1 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: `\xD7${String(count)}` }) : null,
                 /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-reason", children: reasonLabel(evaluation.reason, t) }),
                 evaluation.path === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-muted", children: `${t("triggers.filter")}: ${evaluation.path}` }),
                 evaluation.filter === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-muted", children: evaluation.filter }),
@@ -16881,7 +16931,7 @@ window.__ModuleLoader__.load({
                 )
               ]
             },
-            evaluation.id
+            `${evaluation.id}:${String(evaluationIndex)}`
           );
         }) })
       ] }, `${String(event.at)}:${String(index2)}`)) });
@@ -16929,9 +16979,20 @@ window.__ModuleLoader__.load({
     }
     function WorkflowOverview(props) {
       const { t } = props;
+      const omitted = (props.omittedCount ?? 0) > 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+        "p",
+        {
+          className: "dsh-wf-muted",
+          "data-section": "omitted-diagnostics",
+          "data-omitted-count": String(props.omittedCount),
+          "data-omitted-matched": String(props.omittedMatched ?? 0),
+          children: `${t("overview.omitted")}: ${String(props.omittedCount)} \xB7 ${t("overview.omittedMatched")}: ${String(props.omittedMatched ?? 0)}`
+        }
+      ) : null;
       if (props.definitions.length === 0) {
         return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-overview", "data-section": "workflow-overview", children: [
           /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-muted", "data-state": "empty", children: t("overview.empty") }),
+          omitted,
           /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(EngineGateCards, { t })
         ] });
       }
@@ -16940,6 +17001,7 @@ window.__ModuleLoader__.load({
       const bound = groups.filter((group) => group.workflows.length > 0);
       const unbound = groups.filter((group) => group.workflows.length === 0);
       return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-overview", "data-section": "workflow-overview", children: [
+        omitted,
         bound.map((group) => {
           const label = group.kind === "" ? t("overview.unknownKind") : group.kind;
           return /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)(
@@ -16950,7 +17012,14 @@ window.__ModuleLoader__.load({
               children: [
                 /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-group-head", children: [
                   /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("h3", { className: "dsh-wf-group-title", children: label }),
-                  group.firings === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: "quiet", children: `${String(group.firings.matched)} / ${String(group.firings.total)} ${t("overview.firings")}` })
+                  group.firings === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
+                    import_dsh_client_ui_primitives13.Tag,
+                    {
+                      tone: "quiet",
+                      ...group.firings.incomplete === true ? { "data-incomplete": "true" } : {},
+                      children: `${String(group.firings.matched)} / ${String(group.firings.total)} ${t("overview.firings")}${group.firings.incomplete === true ? ` \xB7 ${t("overview.incomplete")}` : ""}`
+                    }
+                  )
                 ] }),
                 /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("ul", { className: "dsh-wf-rows", "aria-label": label, children: group.workflows.map((bucket) => {
                   const latest = props.latestRuns === void 0 ? latestRunFor(props.runs, bucket.definition.id) : Object.hasOwn(props.latestRuns, bucket.definition.id) ? props.latestRuns[bucket.definition.id] : void 0;
@@ -17213,7 +17282,7 @@ window.__ModuleLoader__.load({
               Fact,
               {
                 label: t("workflow.firings"),
-                value: counts === void 0 ? t("workflow.countsUnavailable") : `${String(counts.matched)} / ${String(counts.total)} ${t("overview.firings")}`
+                value: counts === void 0 ? t("workflow.countsUnavailable") : `${String(counts.matched)} / ${String(counts.total)} ${t("overview.firings")}${counts.incomplete === true ? ` \xB7 ${t("overview.incomplete")}` : ""}`
               }
             )
           ] }),
@@ -17604,7 +17673,11 @@ window.__ModuleLoader__.load({
     }
     async function readTriggers(session) {
       const body = await requestJson(triggersUrl(session));
-      return Array.isArray(body.triggers) ? body.triggers : [];
+      return {
+        triggers: Array.isArray(body.triggers) ? body.triggers : [],
+        ...typeof body.omittedCount === "number" ? { omittedCount: body.omittedCount } : {},
+        ...typeof body.omittedMatched === "number" ? { omittedMatched: body.omittedMatched } : {}
+      };
     }
     async function readRunStats(session) {
       const body = await requestJson(
@@ -17755,6 +17828,8 @@ window.__ModuleLoader__.load({
               triggers: loaded.triggers,
               ...loaded.stats === void 0 ? {} : { stats: loaded.stats },
               ...props.latestRuns === void 0 ? {} : { latestRuns: props.latestRuns },
+              ...loaded.omittedCount === void 0 ? {} : { omittedCount: loaded.omittedCount },
+              ...loaded.omittedMatched === void 0 ? {} : { omittedMatched: loaded.omittedMatched },
               runs: loaded.runs.items,
               t,
               ...props.now === void 0 ? {} : { now: props.now },
@@ -17991,8 +18066,9 @@ window.__ModuleLoader__.load({
           readRunStats(sessionId),
           readPhases(sessionId)
         ]).then(
-          async ([health, runs, definitions, triggers, stats, phases]) => {
+          async ([health, runs, definitions, catalog, stats, phases]) => {
             if (isStaleGeneration(generation, loadId.current)) return;
+            const triggers = catalog.triggers;
             const latestResult = await readLatestRuns(
               sessionId,
               definitions.map((definition) => definition.id)
@@ -18018,6 +18094,8 @@ window.__ModuleLoader__.load({
                 triggers,
                 latestRuns,
                 phases,
+                ...catalog.omittedCount === void 0 ? {} : { omittedCount: catalog.omittedCount },
+                ...catalog.omittedMatched === void 0 ? {} : { omittedMatched: catalog.omittedMatched },
                 ...stats === void 0 ? {} : { stats }
               },
               ...latestResult.failed.length === 0 ? {} : { refreshError: t("overview.latestUnavailable") }

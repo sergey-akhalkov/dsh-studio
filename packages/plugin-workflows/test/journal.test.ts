@@ -1648,7 +1648,7 @@ describe('bounded diagnostic records', () => {
         {
           session: `session-${'セッション🔐'.repeat(600)}`,
           kind: `fs.change-${'k'.repeat(5000)}`,
-          subject: `subject-"\\-\n-${'主题'.repeat(400)}`,
+          subject: `subject-"\u005c-\n-${'主题'.repeat(400)}`,
           summary: `Authorization: Bearer synthetic-close-secret ${'summary'.repeat(800)}`,
           callId,
           ok: false,

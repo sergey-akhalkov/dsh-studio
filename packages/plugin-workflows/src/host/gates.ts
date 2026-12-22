@@ -254,8 +254,8 @@ function reviewRefusal(input: TurnCloseInput, stepId: string, text: string): Tur
   if (delivery !== undefined && delivery.remaining() <= 0) {
     return { kind: 'refuse', hold: false, run: input.run, stepId, text }
   }
-  delivery?.spend()
   input.agent.steer(text)
+  delivery?.spend()
   return { kind: 'refuse', hold: true, run: input.run, stepId, text }
 }
 

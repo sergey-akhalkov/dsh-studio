@@ -40,6 +40,28 @@ function boundedError(error) {
     const message = error instanceof Error ? error.message : String(error);
     return redactText(message).slice(0, 300);
 }
+function boundedWarningText(value) {
+    return redactText(String(value)).slice(0, 300);
+}
+function boundedWarningNumber(value, integer = false) {
+    if (!Number.isFinite(value))
+        return 0;
+    const nonNegative = Math.max(0, value);
+    return integer ? Math.trunc(nonNegative) : nonNegative;
+}
+/** Bound and redact the warning fields before they reach disk or the API. */
+export function sanitizeCloseWarning(warning) {
+    return {
+        session: boundedWarningText(warning.session),
+        turn: boundedWarningNumber(warning.turn, true),
+        phase: boundedWarningText(warning.phase),
+        elapsedMs: boundedWarningNumber(warning.elapsedMs),
+        processedChanges: boundedWarningNumber(warning.processedChanges, true),
+        totalChanges: boundedWarningNumber(warning.totalChanges, true),
+        queueWaitMs: boundedWarningNumber(warning.queueWaitMs),
+        reason: boundedWarningText(warning.reason),
+    };
+}
 /**
  * One workspace's health writer. Writes are serialized; a failed write never
  * throws into an event listener, and the self-check never rejects.
@@ -105,6 +127,19 @@ export class WorkflowHealth {
         };
         void this.persist();
     }
+    /** Publish the current bounded close-preparation warning. */
+    setCloseWarning(warning) {
+        this.state = { ...this.state, closeWarning: sanitizeCloseWarning(warning) };
+        void this.persist();
+    }
+    /** Clear the current close-preparation warning after recovery. */
+    clearCloseWarning() {
+        if (this.state.closeWarning === undefined)
+            return;
+        const { closeWarning: _closeWarning, ...rest } = this.state;
+        this.state = rest;
+        void this.persist();
+    }
     /** Flip journal writability without throwing. */
     setJournalWritable(writable) {
         this.state = { ...this.state, journalWritable: writable };
@@ -137,7 +172,12 @@ export class WorkflowHealth {
     }
     /** A copy of the published fields. */
     snapshot() {
-        return { ...this.state };
+        return {
+            ...this.state,
+            ...(this.state.closeWarning === undefined
+                ? {}
+                : { closeWarning: { ...this.state.closeWarning } }),
+        };
     }
     /** Await every queued write; tests use this before reading the file. */
     async flush() {

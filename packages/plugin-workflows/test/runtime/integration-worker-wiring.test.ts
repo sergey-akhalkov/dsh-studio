@@ -6,11 +6,12 @@ import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { validateDefinition } from '../../src/host/definitions.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
-import { apply as applyHost } from '../../src/host/index.ts'
+import { apply as applyHost, type WorkflowsObservers } from '../../src/host/index.ts'
 import { definitionsRegistry } from '../../src/host/registry.ts'
 import { createRun, readAuthenticatedRun, writeRun } from '../../src/host/runs.ts'
 import { HostHeavyTasks } from '../../src/host/runtime/integration-worker.ts'
 import { taskIdOf } from '../../src/host/tasks.ts'
+import { createCloseTracker, emitWithCloseRetry, withCloseTracker } from '../close-state-signal.ts'
 
 const KEY = 'a'.repeat(64)
 const TASK_ID = taskIdOf('Task')
@@ -81,6 +82,7 @@ interface FakeHost {
   readonly agent: Record<string, unknown>
   readonly listeners: Map<string, Listener[]>
   readonly activations: string[]
+  readonly observers: WorkflowsObservers
   emit(name: string, ...args: unknown[]): Promise<unknown>
   dispose(): void
 }
@@ -90,6 +92,7 @@ function fakeHost(workspace: string, options: { readonly autoPass?: boolean } = 
   const provided = new Map<string, unknown>()
   const activations: string[] = []
   const steers: string[] = []
+  const closeTracker = createCloseTracker()
   const disposers: Array<() => Promise<void> | void> = []
   const agent = {
     id: 'session-1',
@@ -172,35 +175,32 @@ function fakeHost(workspace: string, options: { readonly autoPass?: boolean } = 
     agent,
     listeners,
     activations,
+    observers: withCloseTracker({}, closeTracker),
     emit: async (name: string, ...args: unknown[]): Promise<unknown> => {
-      let result: unknown
-      for (let attempt = 0; attempt < 6000; attempt += 1) {
-        const steerStart = steers.length
-        for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-        const addedPendingSteer = steers
-          .slice(steerStart)
-          .some((text) => text.includes('workflows state is being prepared'))
-        const reason =
-          typeof result === 'string'
-            ? result
-            : typeof result === 'object' && result !== null && 'reason' in result
-              ? String((result as { reason?: unknown }).reason ?? '')
-              : ''
-        if (
-          !addedPendingSteer &&
-          !reason.includes('workflows state is being prepared') &&
-          !reason.includes('run history could not be read completely')
-        ) {
+      return await emitWithCloseRetry({
+        name,
+        args,
+        dispatch: async () => {
+          let result: unknown
+          for (const listener of listeners.get(name) ?? []) result = await listener(...args)
           return result
-        }
-        for (let index = steers.length - 1; index >= steerStart; index -= 1) {
-          if ((steers[index] ?? '').includes('workflows state is being prepared')) {
-            steers.splice(index, 1)
-          }
-        }
-        await new Promise((done) => setTimeout(done, 5))
-      }
-      return result
+        },
+        steers,
+        tracker: closeTracker,
+        transient: (outcome) => {
+          const reason =
+            typeof outcome === 'string'
+              ? outcome
+              : typeof outcome === 'object' && outcome !== null && 'reason' in outcome
+                ? String((outcome as { reason?: unknown }).reason ?? '')
+                : ''
+          return (
+            reason.includes('workflows state is being prepared') ||
+            reason.includes('run history could not be read completely')
+          )
+        },
+        isPending: (text) => text.includes('workflows state is being prepared'),
+      })
     },
     dispose(): void {
       for (const dispose of disposers.splice(0).reverse()) void dispose()
@@ -269,6 +269,7 @@ describe('host heavy worker wiring', () => {
         host.ctx as never,
         { reviewers: { codex: { provider: 'codex-subagent' } } },
         {
+          ...host.observers,
           workerEntry: WORKER_ENTRY,
         },
       )
@@ -310,7 +311,7 @@ describe('host heavy worker wiring', () => {
     const fenceSpy = vi.spyOn(HostHeavyTasks.prototype, 'fence')
     const disposeSpy = vi.spyOn(HostHeavyTasks.prototype, 'dispose')
     const host = fakeHost(workspace)
-    applyHost(host.ctx as never, {})
+    applyHost(host.ctx as never, {}, host.observers)
     try {
       const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
       expect(turnStopping).toBeDefined()

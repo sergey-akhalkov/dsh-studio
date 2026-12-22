@@ -9,6 +9,17 @@ export declare const SELF_CHECK_MS = 60000;
 export declare const HEALTH_STALE_MS: number;
 /** The main event observers plus the per-workspace change source. */
 export declare const REQUIRED_LISTENERS = 5;
+/** The bounded close-preparation warning for one session's unresolved close. */
+export interface ClosePreparationWarning {
+    readonly session: string;
+    readonly turn: number;
+    readonly phase: string;
+    readonly elapsedMs: number;
+    readonly processedChanges: number;
+    readonly totalChanges: number;
+    readonly queueWaitMs: number;
+    readonly reason: string;
+}
 /** The bounded health file shape. */
 export interface HealthFile {
     readonly listenerCount: number;
@@ -18,6 +29,7 @@ export interface HealthFile {
     readonly triggerCount: number;
     readonly lastErrorAt?: number;
     readonly lastError?: string;
+    readonly closeWarning?: ClosePreparationWarning;
 }
 export type HealthState = 'listener-down' | 'journal-readonly' | 'waiting' | 'healthy';
 /** Everything one workspace's health writer needs. */
@@ -37,6 +49,8 @@ export interface HealthOptions {
 }
 /** The health file path for one workspace. */
 export declare function healthPath(root: string): string;
+/** Bound and redact the warning fields before they reach disk or the API. */
+export declare function sanitizeCloseWarning(warning: ClosePreparationWarning): ClosePreparationWarning;
 /**
  * One workspace's health writer. Writes are serialized; a failed write never
  * throws into an event listener, and the self-check never rejects.
@@ -61,6 +75,10 @@ export declare class WorkflowHealth {
     setListenerCount(count: number): void;
     /** Record a contained listener failure. */
     recordError(error: unknown): void;
+    /** Publish the current bounded close-preparation warning. */
+    setCloseWarning(warning: ClosePreparationWarning): void;
+    /** Clear the current close-preparation warning after recovery. */
+    clearCloseWarning(): void;
     /** Flip journal writability without throwing. */
     setJournalWritable(writable: boolean): void;
     /** Probe the journal directory and publish the result. Never rejects. */

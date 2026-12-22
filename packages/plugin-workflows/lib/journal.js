@@ -89,39 +89,235 @@ export function summarize(text, maxChars = MAX_SUMMARY_CHARS) {
         return { summary: redacted, bytes, truncated: oversized };
     return { summary: `${redacted.slice(0, maxChars - 1)}…`, bytes, truncated: true };
 }
+function positiveCount(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+function evaluationCount(evaluation) {
+    return positiveCount(evaluation.count) || 1;
+}
+/**
+ * Aggregate equivalent evaluations without losing run links. Map insertion
+ * keeps the original first-seen identity; sorting by the latest position keeps
+ * the newest ordering after repeated outcomes merge into one row.
+ */
+function aggregateEvaluations(evaluations) {
+    const groups = new Map();
+    for (const [index, evaluation] of evaluations.entries()) {
+        const key = JSON.stringify([
+            evaluation.id,
+            evaluation.matched,
+            evaluation.reason,
+            evaluation.runId === undefined ? null : evaluation.runId,
+        ]);
+        const count = evaluationCount(evaluation);
+        const existing = groups.get(key);
+        if (existing !== undefined) {
+            existing.count += count;
+            existing.lastIndex = index;
+            continue;
+        }
+        groups.set(key, {
+            id: evaluation.id,
+            matched: evaluation.matched,
+            reason: evaluation.reason,
+            ...(evaluation.runId === undefined ? {} : { runId: evaluation.runId }),
+            count,
+            lastIndex: index,
+        });
+    }
+    return [...groups.values()].sort((left, right) => left.lastIndex - right.lastIndex);
+}
+function groupRow(group) {
+    return {
+        id: group.id,
+        matched: group.matched,
+        reason: group.reason,
+        ...(group.runId === undefined ? {} : { runId: group.runId }),
+        ...(group.count > 1 ? { count: group.count } : {}),
+    };
+}
+function omitKeys(record, keys) {
+    const copy = { ...record };
+    for (const key of keys)
+        delete copy[key];
+    return copy;
+}
+/** Keep the longest UTF-8 prefix that fits the raw byte budget. */
+function truncateUtf8(text, maxBytes) {
+    if (maxBytes <= 0)
+        return '';
+    if (Buffer.byteLength(text, 'utf8') <= maxBytes)
+        return text;
+    let result = '';
+    let used = 0;
+    for (const character of text) {
+        const size = Buffer.byteLength(character, 'utf8');
+        if (used + size > maxBytes)
+            break;
+        result += character;
+        used += size;
+    }
+    return result;
+}
+function ellipsizeToBytes(text, maxBytes) {
+    if (Buffer.byteLength(text, 'utf8') <= maxBytes)
+        return text;
+    if (maxBytes <= 0)
+        return '';
+    const ellipsis = '…';
+    const ellipsisBytes = Buffer.byteLength(ellipsis, 'utf8');
+    if (maxBytes <= ellipsisBytes)
+        return truncateUtf8(text, maxBytes);
+    return `${truncateUtf8(text, maxBytes - ellipsisBytes)}${ellipsis}`;
+}
+/**
+ * The longest ellipsized prefix of one string field that still leaves the
+ * serialized record within the byte limit. Undefined means even the empty
+ * field cannot fit and the optional property must be omitted.
+ */
+function boundedFieldValue(base, field, original, fits) {
+    if (!fits({ ...base, [field]: '' }))
+        return undefined;
+    let low = 0;
+    let high = Buffer.byteLength(original, 'utf8');
+    let best = '';
+    while (low <= high) {
+        const middle = Math.floor((low + high) / 2);
+        const value = ellipsizeToBytes(original, middle);
+        if (fits({ ...base, [field]: value })) {
+            best = value;
+            low = middle + 1;
+        }
+        else {
+            high = middle - 1;
+        }
+    }
+    return best;
+}
+/**
+ * Final metadata fallback for records whose string metadata itself exceeds
+ * the cap. Event identity gets priority, then callId/ok wherever they fit.
+ */
+function boundedMetadata(record, fits) {
+    let candidate = {
+        ...omitKeys(record, ['triggers', 'phases']),
+        subject: '…',
+        summary: '',
+        truncated: true,
+    };
+    if (fits(candidate))
+        return candidate;
+    const originalSession = candidate.session;
+    const originalKind = candidate.kind;
+    const originalCallId = candidate.callId;
+    const withoutCallId = omitKeys(candidate, ['callId']);
+    if (fits(withoutCallId)) {
+        if (originalCallId === undefined)
+            return withoutCallId;
+        const callId = boundedFieldValue(withoutCallId, 'callId', originalCallId, fits);
+        if (callId !== undefined) {
+            candidate = { ...withoutCallId, callId };
+            if (fits(candidate))
+                return candidate;
+        }
+    }
+    // Reserve a bounded callId slot before filling identity so a long callId is
+    // not crowded out entirely by oversized session or kind metadata.
+    const callIdReserve = originalCallId === undefined
+        ? {}
+        : {
+            callId: ellipsizeToBytes(originalCallId, Math.min(Buffer.byteLength(originalCallId, 'utf8'), 64)),
+        };
+    let template = { ...withoutCallId, session: '', kind: '', ...callIdReserve };
+    if (!fits(template)) {
+        template = omitKeys(template, ['callId']);
+        if (!fits(template)) {
+            template = omitKeys(template, ['ok']);
+            if (!fits(template)) {
+                template = omitKeys(template, ['omittedCount', 'omittedMatched']);
+                if (!fits(template))
+                    template = omitKeys(template, ['turn', 'step']);
+            }
+        }
+    }
+    const sessionBytes = Buffer.byteLength(originalSession, 'utf8');
+    const kindBytes = Buffer.byteLength(originalKind, 'utf8');
+    const identityFor = (sessionCap, kindCap) => ({
+        ...template,
+        session: originalSession === '' ? '' : ellipsizeToBytes(originalSession, sessionCap),
+        kind: originalKind === '' ? '' : ellipsizeToBytes(originalKind, kindCap),
+    });
+    let low = 0;
+    let high = Math.max(sessionBytes, kindBytes);
+    let common = 0;
+    while (low <= high) {
+        const middle = Math.floor((low + high) / 2);
+        if (fits(identityFor(middle, middle))) {
+            common = middle;
+            low = middle + 1;
+        }
+        else {
+            high = middle - 1;
+        }
+    }
+    let state = identityFor(common, common);
+    if (!fits(state)) {
+        // Only reachable for a byte cap too small to carry a valid record shape.
+        return { ...template, session: '', kind: '' };
+    }
+    const session = boundedFieldValue({ ...state, session: '' }, 'session', originalSession, fits);
+    if (session !== undefined)
+        state = { ...state, session };
+    const kind = boundedFieldValue({ ...state, kind: '' }, 'kind', originalKind, fits);
+    if (kind !== undefined)
+        state = { ...state, kind };
+    if (originalCallId !== undefined) {
+        const callId = boundedFieldValue(state, 'callId', originalCallId, fits);
+        if (callId !== undefined)
+            state = { ...state, callId };
+    }
+    return state;
+}
 /**
  * Shrink one record until its JSON line fits the per-record cap. The summary
- * and then the subject are cut; optional metadata is dropped last, so an
- * oversized field can never push the line over the limit.
+ * and then the subject are cut, optional evidence and phases are trimmed,
+ * equivalent evaluations aggregate, and whole rows are omitted by priority.
+ * Oversized metadata falls back to a bounded record that still fits the cap.
  */
 export function capRecord(record, maxBytes = MAX_RECORD_BYTES) {
     const fits = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8') <= maxBytes;
     if (fits(record))
         return { record, truncated: false };
     let candidate = { ...record, truncated: true };
+    const baseOmittedCount = positiveCount(record.omittedCount);
+    const baseOmittedMatched = Math.min(baseOmittedCount, positiveCount(record.omittedMatched));
+    const groups = record.triggers === undefined ? [] : aggregateEvaluations(record.triggers);
+    const compactRows = groups.map(groupRow);
+    if (compactRows.length > 0) {
+        const compact = { ...candidate, triggers: compactRows };
+        if (fits(compact))
+            return { record: compact, truncated: true };
+    }
     for (const field of ['summary', 'subject']) {
         let value = candidate[field];
         while (value.length > 0) {
-            const shorter = value.slice(0, Math.floor(value.length / 2));
+            let shorter = value.slice(0, Math.floor(value.length / 2));
+            if (/[\uD800-\uDBFF]$/u.test(shorter))
+                shorter = shorter.slice(0, -1);
             candidate = { ...candidate, [field]: `${shorter}…` };
-            if (fits(candidate))
-                return { record: candidate, truncated: true };
+            const compact = compactRows.length > 0 ? { ...candidate, triggers: compactRows } : candidate;
+            if (fits(compact))
+                return { record: compact, truncated: true };
             value = shorter;
         }
         candidate = { ...candidate, [field]: '…' };
-        if (fits(candidate))
-            return { record: candidate, truncated: true };
+        const compact = compactRows.length > 0 ? { ...candidate, triggers: compactRows } : candidate;
+        if (fits(compact))
+            return { record: compact, truncated: true };
     }
-    if (candidate.triggers !== undefined) {
-        // Evaluations are the Why-not data; keep every id/result/reason and drop
-        // only the optional evidence fields before falling back to a bare record.
-        const compact = candidate.triggers.map((evaluation) => ({
-            id: evaluation.id.slice(0, 60),
-            matched: evaluation.matched,
-            reason: evaluation.reason,
-            ...(evaluation.runId === undefined ? {} : { runId: evaluation.runId }),
-        }));
-        candidate = { ...candidate, triggers: compact };
+    if (groups.length > 0) {
+        // Aggregate and drop optional evidence before omitting whole rows.
+        candidate = { ...candidate, triggers: compactRows };
         if (fits(candidate))
             return { record: candidate, truncated: true };
     }
@@ -136,23 +332,49 @@ export function capRecord(record, maxBytes = MAX_RECORD_BYTES) {
         if (fits(candidate))
             return { record: candidate, truncated: true };
     }
-    const minimal = {
-        v: candidate.v,
-        at: candidate.at,
-        session: candidate.session,
-        ...(candidate.turn === undefined ? {} : { turn: candidate.turn }),
-        ...(candidate.step === undefined ? {} : { step: candidate.step }),
-        kind: candidate.kind,
-        subject: '…',
-        summary: '',
-        bytes: candidate.bytes,
-        truncated: true,
-        ...(candidate.triggers === undefined ? {} : { triggers: candidate.triggers }),
-    };
-    if (!fits(minimal)) {
-        throw new Error(`journal record metadata exceeds the ${String(maxBytes)}-byte cap`);
+    if (groups.length > 0) {
+        const totalCount = groups.reduce((sum, group) => sum + group.count, 0);
+        const totalMatched = groups.reduce((sum, group) => sum + (group.matched ? group.count : 0), 0);
+        const rowFor = (indices) => {
+            let keptCount = 0;
+            let keptMatched = 0;
+            const rows = indices
+                .map((index) => groups[index])
+                .filter((group) => group !== undefined)
+                .sort((left, right) => left.lastIndex - right.lastIndex);
+            for (const group of rows) {
+                keptCount += group.count;
+                if (group.matched)
+                    keptMatched += group.count;
+            }
+            const omittedCount = baseOmittedCount + (totalCount - keptCount);
+            const omittedMatched = baseOmittedMatched + (totalMatched - keptMatched);
+            return {
+                ...omitKeys(candidate, ['triggers', 'omittedCount', 'omittedMatched']),
+                ...(rows.length === 0 ? {} : { triggers: rows.map(groupRow) }),
+                ...(omittedCount > 0 ? { omittedCount, omittedMatched } : {}),
+            };
+        };
+        const tier = (group) => group.runId !== undefined ? 0 : group.reason === 'error' ? 1 : 2;
+        const priority = groups
+            .map((group, index) => ({ group, index }))
+            .sort((left, right) => {
+            const difference = tier(left.group) - tier(right.group);
+            return difference !== 0 ? difference : left.group.lastIndex - right.group.lastIndex;
+        })
+            .map(({ index }) => index);
+        const kept = [];
+        for (const index of priority) {
+            const next = [...kept, index];
+            if (fits(rowFor(next)))
+                kept.push(index);
+        }
+        const bounded = rowFor(kept);
+        if (fits(bounded))
+            return { record: bounded, truncated: true };
+        candidate = bounded;
     }
-    return { record: minimal, truncated: true };
+    return { record: boundedMetadata(candidate, fits), truncated: true };
 }
 /**
  * Append-only JSONL journal. Writes are serialized per session file so record

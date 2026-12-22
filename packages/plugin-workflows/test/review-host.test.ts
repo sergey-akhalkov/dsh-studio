@@ -30,6 +30,12 @@ import {
 } from '../src/host/runs.ts'
 import { reviewOwnedPaths, sectionRecordId, sectionSelector, taskIdOf } from '../src/host/tasks.ts'
 import {
+  type CloseTracker,
+  createCloseTracker,
+  emitWithCloseRetry,
+  withCloseTracker,
+} from './close-state-signal.ts'
+import {
   CountSignal,
   SettlementSignals,
   SignalLog,
@@ -157,6 +163,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 })
 
 const HOST_SIGNALS = new WeakMap<object, SettlementSignals>()
+const HOST_CLOSE_TRACKERS = new WeakMap<object, CloseTracker>()
 
 async function waitUntilBounded(
   check: () => boolean | Promise<boolean>,
@@ -211,21 +218,22 @@ function transientOutcome(outcome: unknown): boolean {
 }
 
 /** Prepared decisions are computed in the background; retry a transient probe. */
-async function emitPrepared(dispatch: () => Promise<unknown>, steers: string[]): Promise<unknown> {
-  let outcome: unknown
-  for (let attempt = 0; attempt < 6000; attempt += 1) {
-    const steerStart = steers.length
-    outcome = await dispatch()
-    const addedPendingSteer = steers
-      .slice(steerStart)
-      .some((text) => text.includes(PENDING_PREPARATION))
-    if (!transientOutcome(outcome) && !addedPendingSteer) return outcome
-    for (let index = steers.length - 1; index >= steerStart; index -= 1) {
-      if ((steers[index] ?? '').includes(PENDING_PREPARATION)) steers.splice(index, 1)
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-  return outcome
+async function emitPrepared(
+  name: string,
+  args: readonly unknown[],
+  dispatch: () => Promise<unknown>,
+  steers: string[],
+  tracker: CloseTracker,
+): Promise<unknown> {
+  return await emitWithCloseRetry({
+    name,
+    args,
+    dispatch,
+    steers,
+    tracker,
+    transient: transientOutcome,
+    isPending: (text) => text.includes(PENDING_PREPARATION),
+  })
 }
 
 async function writeTaskApproval(workspace: string, taskId: string, minute = '01'): Promise<void> {
@@ -280,7 +288,9 @@ function apply(
   config: Parameters<typeof applyHost>[1] = {},
   observers?: WorkflowsObservers,
 ): void {
-  applyHost(ctx, config, observers ?? HOST_SIGNALS.get(ctx as unknown as object)?.observers)
+  const base = observers ?? HOST_SIGNALS.get(ctx as unknown as object)?.observers ?? {}
+  const tracker = HOST_CLOSE_TRACKERS.get(ctx as unknown as object)
+  applyHost(ctx, config, tracker === undefined ? base : withCloseTracker(base, tracker))
 }
 
 /**
@@ -606,6 +616,7 @@ function delayedReviewHost(
   const routes: FetchRoute[] = []
   const watchTriggers: Array<{ target: string; changed: (error?: Error) => void }> = []
   const signals = new SettlementSignals()
+  const closeTracker = createCloseTracker()
   const watchLog = new SignalLog<{ readonly target: string }>()
   const activations = new CountSignal()
   const disposals = new CountSignal()
@@ -736,13 +747,20 @@ function delayedReviewHost(
     effect: collectEffect,
   }
   const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
-    return await emitPrepared(async () => {
-      let result: unknown
-      for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-      return result
-    }, steers)
+    return await emitPrepared(
+      name,
+      args,
+      async () => {
+        let result: unknown
+        for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+        return result
+      },
+      steers,
+      closeTracker,
+    )
   }
   HOST_SIGNALS.set(ctx, signals)
+  HOST_CLOSE_TRACKERS.set(ctx, closeTracker)
   return {
     ctx,
     agent,
@@ -997,12 +1015,20 @@ describe('native review host admission', { timeout: 300_000 }, () => {
       },
       effect: collectEffect,
     }
+    const closeTracker = createCloseTracker()
+    HOST_CLOSE_TRACKERS.set(ctx, closeTracker)
     const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
-      return await emitPrepared(async () => {
-        let result: unknown
-        for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-        return result
-      }, steers)
+      return await emitPrepared(
+        name,
+        args,
+        async () => {
+          let result: unknown
+          for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+          return result
+        },
+        steers,
+        closeTracker,
+      )
     }
     try {
       apply(ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
@@ -1096,12 +1122,20 @@ describe('native review host admission', { timeout: 300_000 }, () => {
       },
       effect: collectEffect,
     }
+    const closeTracker = createCloseTracker()
+    HOST_CLOSE_TRACKERS.set(ctx, closeTracker)
     const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
-      return await emitPrepared(async () => {
-        let result: unknown
-        for (const listener of listeners.get(name) ?? []) result = await listener(...args)
-        return result
-      }, steers)
+      return await emitPrepared(
+        name,
+        args,
+        async () => {
+          let result: unknown
+          for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+          return result
+        },
+        steers,
+        closeTracker,
+      )
     }
     try {
       apply(ctx as never, { reviewers: { codex: { provider: 'missing-provider' } } })
@@ -4431,7 +4465,9 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
         } else {
           let runReads = 0
           fsFaults.pauseRead = readGate
-          fsFaults.pauseReadFor = (path) => path.endsWith(`/runs/${runId}.json`)
+          fsFaults.pauseReadFor = (path) =>
+            path.endsWith(`/runs/${runId}.json`) &&
+            (new Error().stack ?? '').includes('publishUnlocked')
           fsFaults.onReadPaused = () => {
             runReads += 1
             if (runReads === 1) {
