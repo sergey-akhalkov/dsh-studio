@@ -86,6 +86,9 @@ interface CommitScenario {
   readonly commitResult?: CommandResult
   readonly checkoutHead?: string
   readonly identityLine?: string
+  readonly readBackFailure?: boolean
+  readonly parentFailure?: boolean
+  readonly treeFailure?: boolean
 }
 
 async function stageFixture(input: CommitScenario = {}) {
@@ -96,6 +99,7 @@ async function stageFixture(input: CommitScenario = {}) {
       recorded.push({ command: 'git', args: [...args] })
       headReads += 1
       if (headReads === 1) return ok(`${input.checkoutHead ?? HEAD}\n`)
+      if (input.readBackFailure === true) return failed('head read failed')
       return ok(`${COMMIT}\n`)
     }
     if (args[0] === 'status') {
@@ -114,9 +118,13 @@ async function stageFixture(input: CommitScenario = {}) {
     if (args[0] === 'commit') return input.commitResult ?? ok()
     if (args[0] === 'show' && args[1] === '-s') return ok(input.identityLine ?? IDENTITY_LINE)
     if (args[0] === 'reset') return ok()
-    if (args[0] === 'rev-list') return ok(input.parent ?? `${COMMIT} ${HEAD}\n`)
+    if (args[0] === 'rev-list') {
+      return input.parentFailure === true
+        ? failed('parent read failed')
+        : ok(input.parent ?? `${COMMIT} ${HEAD}\n`)
+    }
     if (args[0] === 'rev-parse' && args[1] === `${COMMIT}^{tree}`)
-      return ok(`${input.tree ?? TREE}\n`)
+      return input.treeFailure === true ? failed('tree read failed') : ok(`${input.tree ?? TREE}\n`)
     return failed(`unexpected git ${args.join(' ')}`)
   })
   return { git: stub, calls: recorded }
@@ -517,5 +525,37 @@ describe('guarded release commit', () => {
     })
     expect(refused.ok).toBe(false)
     expect(refused.ok ? '' : refused.reason).toContain('identity could not be confirmed')
+  })
+
+  it('reports every post-commit verification failure as a created commit for lock-owned rollback', async () => {
+    const cases: ReadonlyArray<{
+      readonly scenario: CommitScenario
+      readonly postCommit: { readonly commit?: string }
+    }> = [
+      { scenario: { readBackFailure: true }, postCommit: {} },
+      { scenario: { parentFailure: true }, postCommit: { commit: COMMIT } },
+      { scenario: { treeFailure: true }, postCommit: { commit: COMMIT } },
+      {
+        scenario: {
+          identityLine: 'Owner\u001fowner@example.org\u001fOwner\u001fowner@example.org\n',
+        },
+        postCommit: { commit: COMMIT },
+      },
+    ]
+    for (const { scenario, postCommit } of cases) {
+      const fixture = await stageFixture(scenario)
+      const result = await stageAndCommitRelease({
+        root: '/automation',
+        git: fixture.git,
+        appIdentity: IDENTITY,
+        head: HEAD,
+        version: '1.2.4',
+        baselineTag: 'v1.2.3',
+      })
+      expect(result.ok).toBe(false)
+      if (result.ok) throw new Error('expected a failed post-commit result')
+      expect(result.postCommit).toEqual(postCommit)
+      expect(fixture.git.calls.some((call) => call.args[0] === 'reset')).toBe(false)
+    }
   })
 })

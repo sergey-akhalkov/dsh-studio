@@ -4,6 +4,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
+  type CommandResult,
   type CommandRunner,
   commandInvocation,
   RELEASE_TIMEOUT_MS,
@@ -24,6 +25,9 @@ import { transformLockfileText, transformManifestText } from './release-version.
 
 const VERSION = /^\d+\.\d+\.\d+$/u
 const SHA = /^[0-9a-f]{40}$/u
+
+/** Cleanup Git reads and restores stay bounded without inheriting a cancelled signal. */
+export const RELEASE_CLEANUP_TIMEOUT_MS = 30_000
 
 const VENDOR_PREFIX = 'packages/setup/node_modules/'
 const HINDSIGHT_PACKAGE = '@vectorize-io/hindsight-coding-agents'
@@ -523,7 +527,7 @@ async function expectedManifestText(
   input: { readonly git: CommandRunner; readonly head: string },
   path: string,
   workspaceNames: ReadonlySet<string>,
-  options: { readonly cwd: string; readonly signal?: AbortSignal },
+  options: { readonly cwd: string; readonly signal?: AbortSignal; readonly timeoutMs?: number },
   version: string,
 ): Promise<ExpectedText> {
   const base = await input.git.run('git', ['show', `${input.head}:${path}`], options)
@@ -548,7 +552,7 @@ async function expectedManifestText(
 async function expectedLockfileText(
   input: { readonly git: CommandRunner; readonly head: string },
   workspaceNames: ReadonlySet<string>,
-  options: { readonly cwd: string; readonly signal?: AbortSignal },
+  options: { readonly cwd: string; readonly signal?: AbortSignal; readonly timeoutMs?: number },
   version: string,
 ): Promise<ExpectedText> {
   const base = await input.git.run('git', ['show', `${input.head}:pnpm-lock.yaml`], options)
@@ -572,7 +576,7 @@ async function expectedLockfileText(
 async function manifestChangeProblem(
   input: ReleasePreparationInput,
   entries: readonly ReleaseOutputEntry[],
-  options: { readonly cwd: string; readonly signal?: AbortSignal },
+  options: { readonly cwd: string; readonly signal?: AbortSignal; readonly timeoutMs?: number },
   version: string,
 ): Promise<string | undefined> {
   const changed = entries.map((entry) => entry.path).filter((path) => MANIFEST_PATH.test(path))
@@ -603,7 +607,11 @@ async function captureOwnedContent(input: {
   readonly notesPath: string
   readonly notesText: string | undefined
   readonly entries: readonly ReleaseOutputEntry[]
-  readonly options: { readonly cwd: string; readonly signal?: AbortSignal }
+  readonly options: {
+    readonly cwd: string
+    readonly signal?: AbortSignal
+    readonly timeoutMs?: number
+  }
   readonly approved: (path: string) => boolean
   readonly runtime: RuntimeDependencyOutputs
 }): Promise<Record<string, string>> {
@@ -727,6 +735,7 @@ export async function prepareReleaseTree(
     cwd: input.root,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   }
+  const cleanupOptions = { cwd: input.root, timeoutMs: RELEASE_CLEANUP_TIMEOUT_MS }
   if (!VERSION.test(version)) {
     return failed(input, '', `"${version}" is not a stable X.Y.Z version`)
   }
@@ -782,16 +791,11 @@ export async function prepareReleaseTree(
   const plannedPlugins = await plannedRuntimePlugins(input, options)
   const runtime = runtimeDependencyOutputs(input.root, plannedPlugins)
   const approved = approvedOutputsFor(approvedReleasePaths(input.root, version), runtime)
-  const prepared = await runner.run(
-    process.execPath,
-    [join(input.root, 'scripts', 'release-prepare.ts'), '--version', version],
-    options,
-  )
   const ownedAfterFailure = async (
     notesText: string | undefined,
   ): Promise<Record<string, string>> => {
     const status = await input.git
-      .run('git', ['status', '--porcelain', '-z'], options)
+      .run('git', ['status', '--porcelain', '-z'], cleanupOptions)
       .catch(() => undefined)
     if (status === undefined || status.exitCode !== 0) return {}
     return captureOwnedContent({
@@ -802,10 +806,26 @@ export async function prepareReleaseTree(
       notesPath,
       notesText,
       entries: parseStatus(status.stdout),
-      options,
+      options: cleanupOptions,
       approved,
       runtime,
     })
+  }
+  let prepared: CommandResult
+  try {
+    prepared = await runner.run(
+      process.execPath,
+      [join(input.root, 'scripts', 'release-prepare.ts'), '--version', version],
+      options,
+    )
+  } catch (error) {
+    return failed(
+      input,
+      notesPath,
+      `release:prepare failed: ${error instanceof Error ? error.message : String(error)}`,
+      [],
+      await ownedAfterFailure(undefined),
+    )
   }
   if (prepared.exitCode !== 0) {
     return failed(
@@ -847,6 +867,8 @@ export async function prepareReleaseTree(
       input,
       notesPath,
       `the prepared tree could not be inspected: ${firstLine(status.stderr)}`,
+      [],
+      await ownedAfterFailure(notesText),
     )
   }
   const entries = parseStatus(status.stdout)
@@ -858,7 +880,7 @@ export async function prepareReleaseTree(
     notesPath,
     notesText,
     entries,
-    options,
+    options: cleanupOptions,
     approved,
     runtime,
   })

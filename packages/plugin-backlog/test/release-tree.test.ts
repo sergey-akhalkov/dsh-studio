@@ -20,6 +20,8 @@ const PROJECT_ROOT = join(fileURLToPath(new URL('..', import.meta.url)), '..', '
 interface RecordedCall {
   readonly command: string
   readonly args: readonly string[]
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
 }
 
 class Stub implements CommandRunner {
@@ -29,8 +31,18 @@ class Stub implements CommandRunner {
     private readonly handle: (command: string, args: readonly string[]) => CommandResult,
   ) {}
 
-  run(command: string, args: readonly string[]): Promise<CommandResult> {
-    this.calls.push({ command, args: [...args] })
+  run(
+    command: string,
+    args: readonly string[],
+    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ): Promise<CommandResult> {
+    this.calls.push({
+      command,
+      args: [...args],
+      ...(options?.signal === undefined ? {} : { signal: options.signal }),
+      ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    })
+    if (options?.signal?.aborted === true) return Promise.resolve(failed('command aborted'))
     return Promise.resolve(this.handle(command, args))
   }
 }
@@ -153,11 +165,7 @@ async function dependencyWorkspace(): Promise<string> {
     'utf8',
   )
   await writeManifest(root, 'packages/setup/package.json', '6.1.1')
-  await writeFile(
-    join(root, 'pnpm-lock.yaml'),
-    BASE_LOCKFILE.replace('6.1.0', '6.1.1'),
-    'utf8',
-  )
+  await writeFile(join(root, 'pnpm-lock.yaml'), BASE_LOCKFILE.replace('6.1.0', '6.1.1'), 'utf8')
   const sourceDir = join(root, 'node_modules', 'yaml')
   await mkdir(join(sourceDir, 'dist'), { recursive: true })
   const sourceManifest = `${JSON.stringify({ name: 'yaml', version: '2.9.1' }, null, 2)}\n`
@@ -341,6 +349,39 @@ describe('prepared release tree', () => {
     expect(tree.ok).toBe(false)
     expect(tree.reason).toContain('release:prepare failed: the inventory is stale')
     expect(existsSync(join(root, 'docs/release-notes/v6.1.1.md'))).toBe(false)
+  })
+
+  it('captures confirmed own changes for cleanup when preparation is cancelled', async () => {
+    const root = await workspace()
+    const fixture = treeFixture()
+    const controller = new AbortController()
+    const runner: CommandRunner = {
+      run() {
+        controller.abort()
+        return Promise.resolve(failed('preparation cancelled'))
+      },
+    }
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+      signal: controller.signal,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('release:prepare failed: preparation cancelled')
+    expect(tree.owned['package.json']).toBeDefined()
+    expect(tree.owned['pnpm-lock.yaml']).toBeDefined()
+    expect(tree.owned['packages/plugin-x/package.json']).toBeDefined()
+    expect(tree.owned['packages/setup/package.json']).toBeDefined()
+    expect(tree.owned['docs/release-notes/v6.1.1.md']).toBeUndefined()
+    const statusCall = fixture.git.calls.find(
+      (call) => call.args[0] === 'status' && call.args.includes('-z'),
+    )
+    expect(statusCall?.signal).toBeUndefined()
+    expect(statusCall?.timeoutMs).toBeTypeOf('number')
   })
 
   it('refuses a tree whose package versions disagree', async () => {
