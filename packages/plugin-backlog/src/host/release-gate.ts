@@ -895,7 +895,8 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
         preparedAt,
       },
     }
-    await updateReleaseState(input.root, () => next)
+    const saved = await updateReleaseState(input.root, () => next)
+    attemptState = saved ?? next
     await writeReleaseReport(input.root, runId, {
       action: 'prepare',
       phase: 'prepared',
@@ -907,7 +908,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
       tree: committed.tree,
       expectedIssues: plan.issues,
       gate: { ok: true, stages: gate.stages, closeout: gate.closeout },
-    })
+    }).catch(() => undefined)
     return {
       ok: true,
       phase: 'prepared',
@@ -916,7 +917,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
       version,
       plan,
       gate,
-      state: next,
+      state: saved ?? next,
     }
   } catch (error) {
     if (

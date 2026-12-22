@@ -157,7 +157,14 @@ issue set, and no competing release pull request or unfinished release.
   `ci_pending` without a second push. If remote `main` still equals `H` and the commit was not
   accepted, status keeps `push_pending`: recheck `H` and the destination, then an explicit retry of
   `publish` is allowed through the same guards; if remote `main` moved to another commit, stop and
-  require a new plan. If the
+  require a new plan. A failed publication before the target tag or GitHub Release exists records
+  `failed` at the `ci` stage with `recoveryStage: publish`; do not amend the release commit or bump
+  the version again. Dispatch the `release` workflow manually on `main` with the original release
+  commit as `resume_sha` and `resume_stage=publish`: the recovery script re-verifies that SHA is on
+  `origin/main`, carries a valid release commit and tracked notes for its version transition, and
+  that the expected tag is absent or already points at it with no published Release, then reruns
+  the publication, tag/Release creation, and closeout stages for that same SHA. A draft Release is
+  not replaced automatically. If the
   expected tag already points at the verified release SHA but the GitHub Release is missing, run
   the workflow manually with the original `resume_sha` and `resume_stage=release`; the recovery
   script validates the commit, version transition, tag target, Release state, and (for

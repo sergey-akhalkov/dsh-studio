@@ -9,6 +9,7 @@ import { commandInvocation, defaultCommandRunner, RELEASE_TIMEOUT_MS } from '../
 import { parseBacklogConfig } from '../src/host/config.ts'
 import { prepareRelease, RELEASE_GATE_STEPS, runReleaseGate } from '../src/host/release-gate.ts'
 import { releaseEvidence, renderReleaseNotes } from '../src/host/release-notes.ts'
+import { publishPreparedRelease } from '../src/host/release-publish.ts'
 import {
   initialReleaseState,
   readReleaseState,
@@ -20,6 +21,7 @@ import {
   readCheckoutLock,
   releaseCheckoutLock,
   writeIdentity,
+  writeTaskBinding,
 } from '../src/host/state.ts'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -1300,5 +1302,288 @@ describe('isolated release preparation preflight', () => {
     expect(gitOutput(root, ['rev-parse', 'HEAD'])).toBe(head)
     expect(existsSync(join(root, 'docs', 'release-notes', 'v1.2.4.md'))).toBe(false)
     expect(await readCheckoutLock(root)).toBeUndefined()
+  })
+  it('fails closed when archived proposal history times out while reconstructing a release', async () => {
+    const root = await tempRoot()
+    const now = Date.parse('2026-12-14T06:15:00.000Z')
+    const occurrence = '2026-12-14'
+    const head = 'a1'.repeat(20)
+    const releaseCommit = 'b2'.repeat(20)
+    const releaseParent = 'c3'.repeat(20)
+    const releaseTree = 'd4'.repeat(20)
+    const baseline = 'e5'.repeat(20)
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${releaseParent}\nBacklog-Occurrence: ${occurrence}\n`
+    const git = new Stub((command, args) => {
+      if (command !== 'git') return failed(`unexpected ${command}`)
+      if (args[0] === 'fetch') return ok()
+      if (args[0] === 'rev-parse' && args[1] === 'origin/main') return ok(`${head}\n`)
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return ok('main\n')
+      if (args[0] === 'merge-base') return ok()
+      if (args[0] === 'rev-parse' && args.includes('refs/tags/v1.2.3^{commit}')) {
+        return ok(`${baseline}\n`)
+      }
+      if (args[0] === 'rev-parse' && args[1] === `${releaseCommit}^{tree}`) {
+        return ok(`${releaseTree}\n`)
+      }
+      if (args[0] === 'rev-list' && args[1] === '--parents') {
+        return ok(`${releaseCommit} ${releaseParent}\n`)
+      }
+      if (args[0] === 'log') {
+        if (args.includes('--diff-filter=A')) {
+          return { exitCode: 1, stdout: '', stderr: 'timed out', timedOut: true }
+        }
+        if (args.includes('--grep=^release: ')) {
+          return ok(`${releaseCommit}\u001f${message}\u001e\n`)
+        }
+        return ok('')
+      }
+      if (args[0] === 'show' && args[1] === `${releaseCommit}:package.json`) {
+        return ok(JSON.stringify({ version: '1.2.4' }))
+      }
+      if (args[0] === 'show') return failed('missing')
+      if (args[0] === 'status') return ok('')
+      return failed(`unexpected git ${args.join(' ')}`)
+    })
+    const gh = new Stub((command, args) => failed(`unexpected ${command} ${args.join(' ')}`))
+    const runner = new Stub(() => failed('the gate must not run'))
+    const result = await prepareRelease({
+      root,
+      git,
+      gh,
+      runner,
+      token: 'token',
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'next-run',
+      summary: 'A compatible patch release.',
+      now,
+      lockWaitMs: 0,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain('timed out')
+    expect(await readReleaseState(root)).toBeUndefined()
+    expect(runner.calls).toEqual([])
+    expect(git.calls.some((call) => call.args[0] === 'switch' || call.args[0] === 'commit')).toBe(
+      false,
+    )
+  })
+
+  it('keeps a prepared release publishable when writing its prepare report fails', async () => {
+    const { root } = await isolatedAutomationRepo()
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      appAccountId: 4242,
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const runId = 'report-failure'
+    await mkdir(join(root, '.dsh', 'backlog', 'release', 'reports', `${runId}.json`), {
+      recursive: true,
+    })
+    const runner = isolatedRunner(async (cwd, version) => {
+      for (const file of [
+        join(cwd, 'package.json'),
+        join(cwd, 'packages', 'plugin-x', 'package.json'),
+        join(cwd, 'packages', 'setup', 'package.json'),
+      ]) {
+        const manifest = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
+        await writeFile(file, `${JSON.stringify({ ...manifest, version }, null, 2)}\n`, 'utf8')
+      }
+      return undefined
+    })
+    const now = Date.parse('2026-12-14T06:15:00.000Z')
+    const prepared = await prepareRelease({
+      root,
+      git: defaultCommandRunner,
+      runner,
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId,
+      summary: 'A compatible patch release.',
+      now,
+      lockWaitMs: 0,
+    })
+    expect(prepared.ok).toBe(true)
+    expect(prepared.phase).toBe('prepared')
+    expect(prepared.commit).toMatch(/^[0-9a-f]{40}$/u)
+    expect(prepared.tree).toMatch(/^[0-9a-f]{40}$/u)
+    const state = await readReleaseState(root)
+    expect(state).toMatchObject({
+      phase: 'prepared',
+      preparedCommit: prepared.commit,
+      preparedTree: prepared.tree,
+    })
+    await writeTaskBinding(root, { checkout: root, jobs: { release: 'task-1' } })
+    let remote = state?.head ?? ''
+    const gh = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'release' && args[1] === 'view') {
+        return failed('release not found')
+      }
+      return failed(`unexpected ${command} ${args.join(' ')}`)
+    })
+    const publishingGit: CommandRunner = {
+      async run(command, args, options) {
+        if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        if (command === 'git' && args[0] === 'ls-remote') {
+          const ref = args[2] ?? ''
+          if (ref === 'refs/heads/main') return ok(remote === '' ? '' : `${remote}\t${ref}\n`)
+          return ok('')
+        }
+        if (command === 'git' && args[0] === '-c' && args[2] === 'push') {
+          remote = prepared.commit ?? ''
+          return ok()
+        }
+        return defaultCommandRunner.run(command, args, options)
+      },
+    }
+    const published = await publishPreparedRelease({
+      root,
+      git: publishingGit,
+      gh,
+      token: 'app-token',
+      config: enabledConfig(root),
+      jobId: 'release',
+      runId,
+      now: now + 1000,
+    })
+    expect(published).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending' })
+    expect((await readReleaseState(root))?.phase).toBe('ci_pending')
+  })
+
+  it('retires a stale push attempt before planning the next day release without publishing', async () => {
+    const { root, head } = await isolatedAutomationRepo()
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      appAccountId: 4242,
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const baseline = gitOutput(root, ['rev-parse', 'v1.2.3^{commit}'])
+    gitOutput(root, ['switch', '-c', 'stale-release'])
+    await writeFile(join(root, 'stale.txt'), 'stale\n', 'utf8')
+    gitOutput(root, ['add', 'stale.txt'])
+    gitOutput(root, ['commit', '-q', '-m', 'chore: stale prepared release'])
+    const staleCommit = gitOutput(root, ['rev-parse', 'HEAD'])
+    const staleTree = gitOutput(root, ['rev-parse', 'HEAD^{tree}'])
+    gitOutput(root, ['switch', 'main'])
+    gitOutput(root, ['branch', '-D', 'stale-release'])
+    await writeFile(join(root, 'later.md'), 'later change\n', 'utf8')
+    gitOutput(root, ['add', 'later.md'])
+    gitOutput(root, ['commit', '-q', '-m', 'docs: advance main after timed out push'])
+    gitOutput(root, ['push', '-q', 'origin', 'main'])
+    gitOutput(root, ['fetch', 'origin'])
+    const oldNow = Date.parse('2026-12-14T06:15:00.000Z')
+    const nextNow = Date.parse('2026-12-15T06:15:00.000Z')
+    await updateReleaseState(root, () => ({
+      ...initialReleaseState({
+        repository: 'owner/repo',
+        occurrence: '2026-12-14',
+        runId: 'old-run',
+        baseline: { tag: 'v1.2.3', commit: baseline, version: '1.2.3' },
+        head,
+        version: '1.2.4',
+        expectedIssues: [],
+        phase: 'push_pending',
+        now: oldNow,
+      }),
+      preparedCommit: staleCommit,
+      preparedTree: staleTree,
+      timestamps: {
+        createdAt: new Date(oldNow).toISOString(),
+        updatedAt: new Date(oldNow).toISOString(),
+        phaseChangedAt: new Date(oldNow).toISOString(),
+        preparedAt: new Date(oldNow).toISOString(),
+        pushedAt: new Date(oldNow).toISOString(),
+      },
+    }))
+    let createdBody = ''
+    const gh = new Stub((command, args) => {
+      if (command !== 'gh') return failed(`unexpected ${command}`)
+      if (args[0] === 'release' && args[1] === 'view') return failed('release not found')
+      if (args[0] === 'run' && args[1] === 'list') return ok('[]')
+      if (args[0] === 'api') {
+        return ok(
+          JSON.stringify([
+            createdBody === ''
+              ? []
+              : [{ number: 99, body: createdBody, url: 'https://github.com/owner/repo/issues/99' }],
+          ]),
+        )
+      }
+      if (args[0] === 'issue' && args[1] === 'list') {
+        return ok(
+          createdBody === ''
+            ? '[]'
+            : JSON.stringify([
+                { number: 99, body: createdBody, url: 'https://github.com/owner/repo/issues/99' },
+              ]),
+        )
+      }
+      if (args[0] === 'issue' && args[1] === 'create') {
+        createdBody = args[args.indexOf('--body') + 1] ?? ''
+        return ok('https://github.com/owner/repo/issues/99\n')
+      }
+      if (args[0] === 'issue' && args[1] === 'view') {
+        if (args[2] === '99' && createdBody !== '') {
+          return ok(
+            JSON.stringify({
+              number: 99,
+              body: createdBody,
+              url: 'https://github.com/owner/repo/issues/99',
+            }),
+          )
+        }
+        return failed('issue not found')
+      }
+      if (args[0] === 'issue' && args[1] === 'edit') return ok()
+      return failed(`unexpected gh ${args.join(' ')}`)
+    })
+    const observed = await statusRelease({
+      root,
+      git: defaultCommandRunner,
+      gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: oldNow + 60_000,
+    })
+    expect(observed.phase).toBe('failed')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      lastErrorStage: 'push',
+    })
+    const runner = isolatedRunner(async (cwd, version) => {
+      for (const file of [
+        join(cwd, 'package.json'),
+        join(cwd, 'packages', 'plugin-x', 'package.json'),
+        join(cwd, 'packages', 'setup', 'package.json'),
+      ]) {
+        const manifest = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
+        await writeFile(file, `${JSON.stringify({ ...manifest, version }, null, 2)}\n`, 'utf8')
+      }
+      return undefined
+    })
+    const prepared = await prepareRelease({
+      root,
+      git: defaultCommandRunner,
+      runner,
+      token: 'token',
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'next-run',
+      summary: 'A compatible patch release.',
+      now: nextNow,
+      lockWaitMs: 0,
+    })
+    expect(prepared.ok).toBe(true)
+    expect(prepared.phase).toBe('prepared')
+    expect(await readReleaseState(root)).toMatchObject({
+      occurrence: '2026-12-15',
+      phase: 'prepared',
+    })
   })
 })

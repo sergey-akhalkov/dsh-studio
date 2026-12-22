@@ -130,6 +130,12 @@ export function redactReleaseSecrets(text: string): string {
       '[REDACTED PRIVATE KEY]',
     )
     .replace(
+      // JSON header arrays (including escaped copies) carry the value after the
+      // opening bracket, so consume the whole array instead of stopping at `[`.
+      /\b(authorization|proxy-authorization)((?:\\*["']?\s*[:=]\s*\\*["']?)\s*)\\*\[[^[\]]*\\*\]/giu,
+      '$1$2[REDACTED]',
+    )
+    .replace(
       /\b(authorization|proxy-authorization)(\\*["']?\s*[:=]\s*\\*["']?)(?:(?:bearer|basic|token)\s+)?[^\s,;'"`\\}]+/giu,
       '$1$2[REDACTED]',
     )

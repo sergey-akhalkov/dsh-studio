@@ -1361,4 +1361,140 @@ describe('release reconciliation', () => {
       false,
     )
   })
+
+  it('keeps a published release unfinished until its workflow concludes and escalates a later failure', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending', expectedIssues: [] }))
+    const running = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      release: {},
+      run: {
+        databaseId: 5,
+        status: 'in_progress',
+        conclusion: null,
+        url: 'https://github.com/owner/repo/actions/runs/5',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+    })
+    const first = await statusRelease({
+      root,
+      git: running.git,
+      gh: running.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(first.phase).toBe('published')
+    expect(first.decision?.decision).toBe('observe')
+    expect(await readReleaseState(root)).toMatchObject({ phase: 'published' })
+    const failing = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      release: {},
+      run: {
+        databaseId: 5,
+        status: 'completed',
+        conclusion: 'failure',
+        url: 'https://github.com/owner/repo/actions/runs/5',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+    })
+    const second = await statusRelease({
+      root,
+      git: failing.git,
+      gh: failing.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW + 60_000,
+    })
+    expect(second.phase).toBe('failed')
+    expect(second.decision?.decision).toBe('escalate')
+    expect(second.incident?.status).toBe('created')
+    expect(await readReleaseState(root)).toMatchObject({ phase: 'failed', lastErrorStage: 'ci' })
+  })
+
+  it('retires an unconfirmed push when remote main advanced without the prepared release commit', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => stateFixture({ phase: 'push_pending' }))
+    const stub = fixture({ remoteMain: OTHER, presentOnMain: false, release: undefined })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.phase).toBe('failed')
+    expect(result.observation.recoveryStage).toBeUndefined()
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      lastErrorStage: 'push',
+      preparedCommit: COMMIT,
+    })
+    expect(stub.git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+  })
+
+  it('serializes concurrent status observations across a slow GitHub search without duplicate escalation', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      release: undefined,
+      run: {
+        databaseId: 5,
+        status: 'completed',
+        conclusion: 'failure',
+        url: 'https://github.com/owner/repo/actions/runs/5',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+    })
+    let delayed = false
+    const gh: CommandRunner = {
+      async run(command, args, options) {
+        if (command === 'gh' && !delayed && args[0] === 'api') {
+          delayed = true
+          await new Promise((resolve) => setTimeout(resolve, 11_000))
+        }
+        return stub.gh.run(command, args, options)
+      },
+    }
+    const [first, second] = await Promise.all([
+      statusRelease({
+        root,
+        git: stub.git,
+        gh,
+        token: 'token',
+        repository: 'owner/repo',
+        now: NOW,
+      }),
+      statusRelease({
+        root,
+        git: stub.git,
+        gh,
+        token: 'token',
+        repository: 'owner/repo',
+        now: NOW,
+      }),
+    ])
+    expect(first.phase).toBe('failed')
+    expect(second.phase).toBe('failed')
+    expect(first.incident?.issue).toBe(99)
+    expect(second.incident?.issue).toBe(99)
+    expect(stub.counts().createCalls).toBe(1)
+    expect(await readReleaseState(root)).toMatchObject({
+      escalation: { issue: 99, pending: false },
+    })
+  })
 })
