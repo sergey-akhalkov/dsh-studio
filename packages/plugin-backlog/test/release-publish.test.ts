@@ -1101,6 +1101,41 @@ describe('guarded release publication', () => {
     }
   })
 
+  it('redacts structured headers with extra fields from push failure state and report', async () => {
+    const secret = 'DUMMY_SENTINEL_123'
+    const structured = JSON.stringify({
+      error: 'push refused',
+      headers: [{ name: 'Authorization', sensitive: true, value: ` Basic ${secret}` }],
+    })
+    const reescaped = JSON.stringify({ stderr: structured })
+    for (const stderr of [structured, reescaped]) {
+      const root = await tempRoot()
+      await preparedRoot(root)
+      const { git } = gitStub({ push: failed(stderr) })
+      const result = await publishPreparedRelease({
+        root,
+        git,
+        token: 'app-token',
+        config: configAt(root, true),
+        runId: 'run-1',
+        now: NOW,
+      })
+      expect(result).toMatchObject({ ok: false, phase: 'failed' })
+      expect(result.reason).not.toContain(secret)
+      expect(result.reason).toContain('push refused')
+      expect(result.reason).toContain('[REDACTED]')
+      const state = await readFile(releaseStateFile(root), 'utf8')
+      const report = await readFile(releaseReportFile(root, 'run-1-publish'), 'utf8')
+      for (const document of [state, report]) {
+        expect(document).not.toContain(secret)
+        expect(document).toContain('push refused')
+        expect(document).toContain('[REDACTED]')
+        expect(document).toContain('Authorization')
+        expect(document).toContain('sensitive')
+      }
+    }
+  })
+
   it('redacts authorization values from remote check errors returned to the publisher', async () => {
     const secret = 'synthetic-basic-secret'
     const structured = JSON.stringify({

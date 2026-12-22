@@ -299,6 +299,65 @@ describe('durable release state', () => {
     expect(saved?.lastError).toContain('push refused')
     expect(saved?.lastErrorStage).toContain('push refused')
   })
+
+  it('redacts serialized header objects with extra fields and re-escaped JSON', async () => {
+    const root = await tempRoot()
+    const secret = 'DUMMY_SENTINEL_123'
+    const structured = JSON.stringify({
+      headers: [{ name: 'Authorization', sensitive: true, value: ` Basic ${secret}` }],
+    })
+    const reordered = JSON.stringify({
+      headers: [{ value: ` Basic ${secret}`, sensitive: true, name: 'Authorization' }],
+    })
+    const reescaped = JSON.stringify({ stderr: structured })
+    const quoted = JSON.stringify(structured)
+    const doubleEscaped = JSON.stringify({ stderr: reescaped })
+
+    for (const diagnostic of [structured, reordered, reescaped, quoted, doubleEscaped]) {
+      const redacted = redactReleaseSecrets(diagnostic)
+      expect(redacted).not.toContain(secret)
+      expect(redacted).toContain('[REDACTED]')
+      expect(redacted).toContain('Authorization')
+      expect(redacted).toContain('sensitive')
+    }
+
+    await writeReleaseReport(root, 'run-1', {
+      action: 'publish',
+      raw: structured,
+      escaped: reescaped,
+    })
+    const report = await readFile(releaseReportFile(root, 'run-1'), 'utf8')
+    expect(report).not.toContain(secret)
+    expect(report).toContain('[REDACTED]')
+    const parsedReport = JSON.parse(report) as Record<string, unknown>
+    expect(parsedReport.action).toBe('publish')
+    expect(String(parsedReport.raw)).toContain('"sensitive":true')
+    expect(String(parsedReport.raw)).toContain('"name":"Authorization"')
+    expect(String(parsedReport.raw)).not.toContain(secret)
+    expect(String(parsedReport.escaped)).toContain('Authorization')
+    expect(String(parsedReport.escaped)).toContain('sensitive')
+    expect(String(parsedReport.escaped)).not.toContain(secret)
+
+    await updateReleaseState(root, () =>
+      stateFixture({
+        lastError: `remote rejected ${structured}`,
+        lastErrorStage: `remote rejected ${reescaped}`,
+      }),
+    )
+    const state = await readFile(releaseStateFile(root), 'utf8')
+    expect(state).not.toContain(secret)
+    expect(state).toContain('[REDACTED]')
+    expect(state).toContain('Authorization')
+    expect(state).toContain('sensitive')
+    const saved = await readReleaseState(root)
+    expect(saved?.lastError).toContain('"sensitive":true')
+    expect(saved?.lastError).toContain('"name":"Authorization"')
+    expect(saved?.lastError).not.toContain(secret)
+    expect(saved?.lastErrorStage).toContain('Authorization')
+    expect(saved?.lastErrorStage).toContain('sensitive')
+    expect(saved?.lastErrorStage).not.toContain(secret)
+  })
+
   it('bounds run ids at 128 characters and validates their derived report names', async () => {
     const root = await tempRoot()
     const max = 'a'.repeat(128)
