@@ -922,6 +922,50 @@ describe('focused re-review', () => {
     expect(Object.keys(approval)).not.toContain('reviewedTree')
   })
 
+  it('redacts bearer credentials from a stored prior finding before replay', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const credential = 'synthetic-review-credential'
+    await writePriorFindings(root, {
+      digest: reviewDigest({ scope: 'task', specDigest: DIGEST }),
+      findings: [
+        testFinding({
+          title: `Auth failure Bearer ${credential}`,
+          evidence: `src/auth.ts + auth.test.ts; Bearer ${credential}`,
+          fix: `rotate credentials; see Bearer ${credential}`,
+        }),
+      ],
+      reviewedTree: TREE_BEFORE,
+    })
+    const digest = focusedDigest(TREE_AFTER)
+    const text = fenced({
+      digest,
+      verdict: 'PASS',
+      previous: [{ id: 'f1', status: 'closed' }],
+      findings: [],
+    })
+    let prompt = ''
+    const result = await invoke(
+      root,
+      {
+        run: async (request) => {
+          prompt = request.prompt
+          return { childId: 'child-1', completed: true, text }
+        },
+      },
+      {
+        prepared: { specDigest: DIGEST, tree: TREE_AFTER, reviewCwd: '/snapshot/run-1' },
+        runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+        renderPrompt: renderReviewPrompt,
+      },
+    )
+    expect(result.run.steps[0]?.state).toBe('done')
+    expect(prompt).toContain('## Previous findings')
+    expect(prompt).not.toContain(credential)
+    expect(prompt).toContain('src/auth.ts + auth.test.ts')
+    expect(prompt).toContain('Bearer [REDACTED]')
+  })
+
   it('ignores prior findings from a record outside this unit identity', async () => {
     const root = await workspace()
     roots.push(root)
@@ -3704,6 +3748,46 @@ describe('integration review worktree binding', () => {
         verdict: 'PASS',
         conformance: metRows,
       })
+    })
+
+    it('redacts a bearer credential from stored prior evidence and the returned verdict', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const reviewCwd = await snapshotDir()
+      const credential = 'synthetic-review-credential'
+      const evidence = `src/auth.ts + auth.test.ts; Bearer ${credential}`
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: {
+          conformance: [{ id: ALPHA, status: 'met', evidence }, { ...metRows[1] }],
+        },
+      })
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+      const { prompt, outcome } = await integrationAttempt(
+        root,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        {
+          text: fenced({
+            digest,
+            verdict: 'PASS',
+            previous: [],
+            findings: [],
+            conformance: [{ ...metRows[0], evidence }, { ...metRows[1] }],
+          }),
+          runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+        },
+      )
+      expect(prompt).toContain('## Prior conformance ledger')
+      expect(prompt).not.toContain(credential)
+      expect(prompt).toContain('src/auth.ts + auth.test.ts')
+      expect(prompt).toContain('Bearer [REDACTED]')
+      expect(outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
+      if (outcome.result.kind === 'verdict') {
+        const returned = outcome.result.conformance?.[0]?.evidence ?? ''
+        expect(returned).not.toContain(credential)
+        expect(returned).toContain('src/auth.ts + auth.test.ts')
+        expect(returned).toContain('Bearer [REDACTED]')
+      }
     })
 
     it('blocks one P1 conformance gap while an ordinary P1 permits PASS on full and focused rounds', async () => {

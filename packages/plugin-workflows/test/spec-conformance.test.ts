@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -8,7 +8,9 @@ import {
   type FindingClass,
   normalizeFindingClass,
   parseReviewVerdict,
+  type ReviewRecord,
   renderReviewPrompt,
+  writeLocalReviewRecord,
 } from '../src/host/review.ts'
 import {
   conformanceRowsError,
@@ -744,6 +746,74 @@ describe('integration conformance verdict validation', () => {
         }),
       ),
     ).toContain('2000')
+  })
+
+  it('redacts bearer credentials before storing evidence and replaying it to the reviewer', async () => {
+    const credential = 'synthetic-review-credential'
+    const evidence = `src/auth.ts + auth.test.ts; Bearer ${credential}`
+    const otherRow = {
+      id: 'workflows::alpha::one',
+      status: 'met' as const,
+      evidence: 'src/alpha.ts scenario; test/alpha.test.ts covers it',
+    }
+    const parsed = parseReviewVerdict(
+      fenced({
+        digest: DIGEST,
+        verdict: 'PASS',
+        findings: [],
+        conformance: [{ id: 'workflows::alpha', status: 'met', evidence }, otherRow],
+      }),
+      DIGEST,
+      undefined,
+      EXPECTED,
+    )
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
+    expect(parsed.verdict).toBe('PASS')
+    const storedEvidence = parsed.conformance?.[0]?.evidence ?? ''
+    expect(storedEvidence).not.toContain(credential)
+    expect(storedEvidence).toContain('src/auth.ts + auth.test.ts')
+    expect(storedEvidence).toContain('Bearer [REDACTED]')
+
+    const root = await tempDir()
+    const record: ReviewRecord = {
+      definition: 'integration-review',
+      rule: 'integration-review',
+      change: 'auth',
+      phase: 'integration',
+      scope: 'whole',
+      digest: DIGEST,
+      verdict: 'PASS',
+      findings: [],
+      conformance: parsed.conformance,
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: '2026-12-01T00:00:00.000Z',
+    }
+    const written = await writeLocalReviewRecord(root, record)
+    expect(written.ok).toBe(true)
+    if (!written.ok) return
+    const raw = await readFile(join(root, written.path), 'utf8')
+    expect(raw).not.toContain(credential)
+    expect(raw).toContain('src/auth.ts + auth.test.ts')
+    expect(localRecordError(JSON.parse(raw) as Record<string, unknown>)).toBeUndefined()
+
+    const prompt = renderReviewPrompt({
+      instruction: 'review-integration',
+      rule: 'integration-review',
+      change: 'auth',
+      scope: 'whole',
+      phase: 'integration',
+      digest: DIGEST,
+      snapshot: true,
+      conformance: {
+        expected: EXPECTED,
+        prior: [{ id: 'workflows::alpha', status: 'met', evidence }, otherRow],
+      },
+    })
+    expect(prompt).not.toContain(credential)
+    expect(prompt).toContain('src/auth.ts + auth.test.ts')
+    expect(prompt).toContain('Bearer [REDACTED]')
   })
 
   it('keeps an open prior conformance P1 blocking while an ordinary open P1 permits PASS', () => {
