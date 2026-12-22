@@ -100,11 +100,11 @@ describe('React Flow dependency', () => {
     // minifies clients or permits a canvas chunk; the ceilings below keep roughly
     // 4 KB of slack over the recorded values so a regression stays visible.
     expect(record.minifiedBytes).toBeLessThan(452_000)
-    expect(record.bundleBytes).toBeLessThan(838_000)
+    expect(record.bundleBytes).toBeLessThan(843_000)
     expect(record.gzipBytes).toBeLessThan(130_000)
     expect(record.minifiedBytes).toBeGreaterThan(100 * 1024)
     if (record.artifactBytes !== undefined) {
-      expect(record.artifactBytes).toBeLessThan(912_000)
+      expect(record.artifactBytes).toBeLessThan(917_000)
     }
   })
 

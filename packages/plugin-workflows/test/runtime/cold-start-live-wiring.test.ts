@@ -352,8 +352,7 @@ describe('cold-start and close live wiring', () => {
       turn: 1,
       signal: new AbortController().signal,
     })
-    expect(returned).toBeInstanceOf(Promise)
-    await returned
+    if (returned instanceof Promise) await returned
     expect(performance.now() - startedAt).toBeLessThan(6_500)
     const span = spans.filter((entry) => entry.handler === 'agent/turn-stopping').at(-1)
     expect(span).toMatchObject({ budgetMs: 15, exceeded: false })

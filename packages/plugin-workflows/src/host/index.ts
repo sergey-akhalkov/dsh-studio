@@ -14642,8 +14642,12 @@ export function apply(
         reason: 'the run history could not be read completely, so no review was started; retry',
       }
     }
-    const publication = await prepareOutside(() =>
-      publishedReviewState(input.workspace, input.definition, step, change, recordId),
+    const publication = await publishedReviewState(
+      input.workspace,
+      input.definition,
+      step,
+      change,
+      recordId,
     )
     // A record that cannot be read now is not proof of an absent publisher:
     // defer both resume and fresh creation until it is readable again, so a
@@ -14788,15 +14792,13 @@ export function apply(
       // No resume candidate: refresh the selection under this admission before
       // the live-coverage decision and any creation, so a concurrent resume or
       // a checked-set change cannot create a second run for the same unit.
-      const refreshed = await prepareOutside(() =>
-        refreshReviewSelection({
-          workspace: input.workspace,
-          change,
-          step,
-          selection: input.context,
-          explicit: input.explicit,
-        }),
-      )
+      const refreshed = await refreshReviewSelection({
+        workspace: input.workspace,
+        change,
+        step,
+        selection: input.context,
+        explicit: input.explicit,
+      })
       if (refreshed.kind === 'refused') return { kind: 'refused', reason: refreshed.reason }
       if (refreshed.kind === 'skipped') return { kind: 'skipped' }
       if (refreshed.kind === 'overflow') return { kind: 'overflow', ids: refreshed.ids }
@@ -15146,15 +15148,13 @@ export function apply(
     if (input.adoption === true) return { kind: 'skipped' }
     // The candidate moved while the lock waited: recheck the refreshed live
     // coverage, then create only when no live run covers or overlaps.
-    const refreshed = await prepareOutside(() =>
-      refreshReviewSelection({
-        workspace: input.workspace,
-        change,
-        step,
-        selection: input.context,
-        explicit: input.explicit,
-      }),
-    )
+    const refreshed = await refreshReviewSelection({
+      workspace: input.workspace,
+      change,
+      step,
+      selection: input.context,
+      explicit: input.explicit,
+    })
     if (refreshed.kind === 'refused') return { kind: 'refused', reason: refreshed.reason }
     if (refreshed.kind === 'skipped') return { kind: 'skipped' }
     if (refreshed.kind === 'overflow') return { kind: 'overflow', ids: refreshed.ids }

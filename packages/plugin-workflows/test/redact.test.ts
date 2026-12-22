@@ -450,19 +450,20 @@ describe('redaction', () => {
     expect(digest).not.toContain('response="r"')
   })
 
-  it('refuses a record whose retained metadata cannot fit the cap', () => {
+  it('bounds a record whose retained metadata cannot fit the cap', () => {
     const journal = new Journal()
-    expect(() =>
-      journal.record({
-        at: 1,
-        session: 's'.repeat(10_000),
-        kind: 'tools/result',
-        subject: 'read',
-        summary: 'ok',
-        bytes: 1,
-        truncated: false,
-      }),
-    ).toThrow(/cap/u)
+    const { record, truncated } = journal.record({
+      at: 1,
+      session: 's'.repeat(10_000),
+      kind: 'tools/result',
+      subject: 'read',
+      summary: 'ok',
+      bytes: 1,
+      truncated: false,
+    })
+    expect(truncated).toBe(true)
+    expect(Buffer.byteLength(JSON.stringify(record), 'utf8')).toBeLessThanOrEqual(4096)
+    expect(record.session.length).toBeLessThan(10_000)
   })
 
   it('caps oversized metadata as well as an oversized summary', () => {

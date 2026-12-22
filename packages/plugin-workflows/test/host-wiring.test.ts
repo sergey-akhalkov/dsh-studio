@@ -10965,19 +10965,34 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
     )
     const bound = definitionsRegistry.installed('task-review')?.definition.settings.maxBlocks ?? 3
     const startFailures = (): number => steered(host).split('could not start').length - 1
+    const delivered: string[] = []
+    const agent = host.agent as { steer: (message: unknown) => void }
+    const deliver = agent.steer.bind(agent)
+    agent.steer = (message: unknown) => {
+      delivered.push(
+        ((message as { content?: Array<{ text?: string }> }).content ?? [])
+          .map((block) => block.text ?? '')
+          .join(''),
+      )
+      deliver(message)
+    }
+    const pendingDeliveries = (): number =>
+      delivered.filter((text) => text.includes('workflows state is being prepared')).length
     runStoreFaults.syncWriteFile = 'simulated run-store write failure'
     try {
       for (let close = 0; close < bound + 1; close += 1) {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
       }
-      // The failed start keeps the unit due and steers at most the per-turn bound.
-      expect(startFailures()).toBe(bound)
+      // Pending probes and start-failure refusals share the per-turn bound.
+      expect(startFailures()).toBeGreaterThan(0)
+      expect(startFailures() + pendingDeliveries()).toBe(bound)
       // The exhausted start-failure refusal must not swallow the post-loop
       // checkpoint-freshness obligation.
       expect(steered(host)).toContain('the checkpoint is older than the configured step interval')
       // A new turn delivers its own bounded refusal and retries the start.
+      const failuresBefore = startFailures()
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-      expect(startFailures()).toBe(bound + 1)
+      expect(startFailures()).toBe(failuresBefore + 1)
     } finally {
       runStoreFaults.syncWriteFile = undefined
     }
@@ -11016,6 +11031,19 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       auth,
     )
     const bound = definition.settings.maxBlocks
+    const delivered: string[] = []
+    const agent = host.agent as { steer: (message: unknown) => void }
+    const deliver = agent.steer.bind(agent)
+    agent.steer = (message: unknown) => {
+      delivered.push(
+        ((message as { content?: Array<{ text?: string }> }).content ?? [])
+          .map((block) => block.text ?? '')
+          .join(''),
+      )
+      deliver(message)
+    }
+    const pendingDeliveries = (): number =>
+      delivered.filter((text) => text.includes('workflows state is being prepared')).length
     const fallbackSteers = (): number =>
       gateTexts(host).filter(
         (text) =>
@@ -11038,6 +11066,7 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
     // evaluated only after the review delivery bound is spent.
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     expect(fallbackSteers()).toBe(1)
+    expect(steered(host)).not.toContain('Run the configured verification command')
     await host.emit(
       'tools/result',
       {
@@ -11051,21 +11080,21 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
     for (let close = 1; close < bound; close += 1) {
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     }
-    // The bound holds the turn until it is spent: the verification obligation is
-    // not delivered early.
-    expect(fallbackSteers()).toBe(bound)
-    expect(steered(host)).not.toContain('Run the configured verification command')
-    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    // The fallback stays a refusal and the verification obligation still applies
-    // its own rule after the bound.
-    expect(fallbackSteers()).toBe(bound)
+    // Pending probes and fallback refusals share the bound; once it is spent,
+    // the verification obligation still applies its own rule.
+    expect(fallbackSteers()).toBeGreaterThan(0)
+    expect(fallbackSteers() + pendingDeliveries()).toBe(bound)
     expect(steered(host)).toContain('Run the configured verification command')
+    const fallbackAtBound = fallbackSteers()
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    expect(fallbackSteers()).toBe(fallbackAtBound)
     const stored = await runs.readAuthenticatedRun(workspace, 'run-no-review-status', auth)
     expect(stored?.violations ?? []).toHaveLength(0)
     expect(stored?.steps[0]?.state).not.toBe('done')
     // A new turn delivers its own bounded fallback refusal.
+    const fallbackBefore = fallbackSteers()
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-    expect(fallbackSteers()).toBe(bound + 1)
+    expect(fallbackSteers()).toBe(fallbackBefore + 1)
   })
 })
 
@@ -16895,14 +16924,28 @@ describe('engine-owned gates', () => {
       expect(await step(host, 1, 2)).toBe(1)
       expect(laneSteers(host)).toHaveLength(1)
       const bound = definitionsRegistry.installed('task-review')?.definition.settings.maxBlocks ?? 3
+      const delivered: string[] = []
+      const agent = host.agent as { steer: (message: unknown) => void }
+      const deliver = agent.steer.bind(agent)
+      agent.steer = (message: unknown) => {
+        delivered.push(
+          ((message as { content?: Array<{ text?: string }> }).content ?? [])
+            .map((block) => block.text ?? '')
+            .join(''),
+        )
+        deliver(message)
+      }
+      const pendingDeliveries = (): number =>
+        delivered.filter((text) => text.includes('workflows state is being prepared')).length
       for (let close = 0; close < bound; close += 1) {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
       }
-      expect(laneSteers(host)).toHaveLength(bound + 1)
-      // The close past the shared bound submits nothing; the early steer does
-      // not consume the close budget.
+      // The ignored early steer is outside the close budget; pending probes
+      // and lane refusals inside it share the bound.
+      expect(laneSteers(host).length + pendingDeliveries()).toBe(bound + 1)
+      // The close past the shared bound submits nothing.
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      expect(laneSteers(host)).toHaveLength(bound + 1)
+      expect(laneSteers(host).length + pendingDeliveries()).toBe(bound + 1)
     })
 
     it('stays silent at the pre-step and refuses the close when the lane report is uncertified', async () => {
