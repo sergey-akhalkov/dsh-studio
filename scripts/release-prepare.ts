@@ -52,7 +52,7 @@ function main(): number {
   if (existsSync(setupManifest)) setVersion(setupManifest, version, workspaceNames)
   setLockfileVersions(version, workspaceNames)
 
-  execFileSync(process.execPath, [join(rootDir, 'scripts', 'generate.ts')], {
+  execFileSync(process.execPath, [join(rootDir, 'scripts', 'generate.ts'), '--guard'], {
     cwd: rootDir,
     stdio: 'inherit',
   })

@@ -14,6 +14,7 @@ import {
   computeGenerated,
   diffGenerated,
   displayPath,
+  gitHeadBaseline,
   parseDefaults,
   SETUP_VENDOR_DIR,
   writeGenerated,
@@ -28,6 +29,7 @@ import {
 } from './lib/workspace.ts'
 
 const CHECK = process.argv.includes('--check')
+const GUARDED = process.argv.includes('--guard')
 
 /**
  * A repository view whose generated paths read the proposed files instead of
@@ -102,7 +104,9 @@ function main(): number {
     return 0
   }
 
-  const count = writeGenerated(expected)
+  const count = GUARDED
+    ? writeGenerated(expected, SETUP_VENDOR_DIR, gitHeadBaseline(rootDir))
+    : writeGenerated(expected)
   const vendored = [...expected.keys()].filter((path) => path.startsWith(SETUP_VENDOR_DIR)).length
   console.log(
     `gen: wrote ${count} files for ${pluginPackages.length} plugin(s), ${defaults.length} default(s), ${vendored} vendored file(s)`,

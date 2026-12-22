@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import {
   mkdirSync,
   readdirSync,
@@ -457,29 +458,86 @@ export function diffGenerated(expected: GeneratedFiles, scanRoots: string[]): Dr
 /**
  * Write every generated file, then remove vendored files the generation no
  * longer lists. `vendorRoot` is injectable so a test can never prune the real
- * setup tree.
+ * setup tree. With `baseline`, every write or deletion must start from that
+ * confirmed content (the planned head) or the call refuses without mutating.
  */
 export function writeGenerated(
   expected: GeneratedFiles,
   vendorRoot: string = SETUP_VENDOR_DIR,
+  baseline?: (path: string) => Buffer | undefined,
 ): number {
-  for (const [path, content] of expected) {
-    let unchanged = false
+  const current = (path: string): Buffer | undefined => {
     try {
-      unchanged = readFileSync(path).equals(content)
+      return readFileSync(path)
     } catch {
-      // A missing file is written below.
+      return undefined
     }
+  }
+  const same = (left: Buffer | undefined, right: Buffer | undefined): boolean =>
+    left === undefined || right === undefined ? left === right : left.equals(right)
+  const pendingWrites = new Map<string, Buffer>()
+  const pendingDeletes: string[] = []
+  const unconfirmed: string[] = []
+  for (const [path, content] of expected) {
+    const existing = current(path)
     // Byte-identical output keeps its timestamp, so a Client bundle nothing
     // rebuilt does not get a new revision in the watcher's view.
-    if (unchanged) continue
+    if (existing?.equals(content)) continue
+    if (baseline !== undefined && !same(existing, baseline(path))) {
+      unconfirmed.push(path)
+      continue
+    }
+    pendingWrites.set(path, content)
+  }
+  for (const file of walkFiles(vendorRoot)) {
+    if (expected.has(file)) continue
+    if (baseline !== undefined) {
+      // A guarded release preparation approves no deletions; preserve every
+      // existing unexpected file instead of pruning it before the tree check.
+      unconfirmed.push(file)
+      continue
+    }
+    pendingDeletes.push(file)
+  }
+  if (unconfirmed.length > 0) {
+    const paths = [...new Set(unconfirmed)].map(displayPath).sort()
+    throw new Error(`refusing to overwrite or delete unconfirmed changes: ${paths.join(', ')}`)
+  }
+  for (const [path, content] of pendingWrites) {
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, content)
   }
-  for (const file of walkFiles(vendorRoot)) {
-    if (!expected.has(file)) rmSync(file)
-  }
+  for (const file of pendingDeletes) rmSync(file)
   return expected.size
+}
+
+/** Content of a path at HEAD, or undefined when the commit does not carry it. */
+export function gitHeadBaseline(root: string): (path: string) => Buffer | undefined {
+  const cache = new Map<string, Buffer | undefined>()
+  return (path) => {
+    if (cache.has(path)) return cache.get(path)
+    const relativePath = relative(root, path).replaceAll('\\', '/')
+    let content: Buffer | undefined
+    if (
+      relativePath !== '' &&
+      relativePath !== '..' &&
+      !relativePath.startsWith('../') &&
+      !relativePath.startsWith('/')
+    ) {
+      try {
+        const shown = execFileSync('git', ['show', `HEAD:${relativePath}`], {
+          cwd: root,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          maxBuffer: 64 * 1024 * 1024,
+        })
+        if (Buffer.isBuffer(shown)) content = shown
+      } catch {
+        // A path absent at HEAD has no confirmed baseline.
+      }
+    }
+    cache.set(path, content)
+    return content
+  }
 }
 
 /** Path reported relative to the repository root. */

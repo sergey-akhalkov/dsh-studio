@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { commandInvocation, defaultCommandRunner, RELEASE_TIMEOUT_MS } from '../src/host/command.ts'
@@ -1185,6 +1185,48 @@ describe('isolated release preparation preflight', () => {
       phase: 'failed',
       lastErrorStage: 'prepare',
     })
+  })
+
+  it('preserves a foreign staged setup dependency copy when preparation refuses it', async () => {
+    const { root } = await isolatedAutomationRepo()
+    const semverManifest = `${JSON.stringify({ name: 'semver', version: '7.6.0' }, null, 2)}\n`
+    const sourceDir = join(root, 'node_modules', 'semver')
+    await mkdir(sourceDir, { recursive: true })
+    await writeFile(join(sourceDir, 'package.json'), semverManifest, 'utf8')
+    const foreignPath = 'packages/setup/node_modules/semver/package.json'
+    const runner = isolatedRunner(async (cwd, version) => {
+      const setupFile = join(cwd, 'packages', 'setup', 'package.json')
+      const setup = JSON.parse(await readFile(setupFile, 'utf8')) as Record<string, unknown>
+      const dependencies = {
+        semver: '7.6.0',
+      }
+      await writeFile(
+        setupFile,
+        `${JSON.stringify({ ...setup, version, dependencies }, null, 2)}\n`,
+        'utf8',
+      )
+      const foreignFile = join(cwd, ...foreignPath.split('/'))
+      await mkdir(dirname(foreignFile), { recursive: true })
+      await writeFile(foreignFile, semverManifest, 'utf8')
+      gitOutput(cwd, ['add', foreignPath])
+      return undefined
+    })
+    const result = await prepareRelease({
+      root,
+      git: defaultCommandRunner,
+      runner,
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'foreign-setup-dependency',
+      summary: 'A compatible patch release.',
+      now: Date.parse('2026-12-14T06:15:00.000Z'),
+      lockWaitMs: 0,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.phase).toBe('failed')
+    expect(await readFile(join(root, ...foreignPath.split('/')), 'utf8')).toBe(semverManifest)
+    expect(gitOutput(root, ['status', '--porcelain'])).toContain(`A  ${foreignPath}`)
   })
 
   it('restores confirmed indexed notes and leaves a clean checkout when the commit is refused', async () => {
