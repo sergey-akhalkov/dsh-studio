@@ -5,18 +5,31 @@ import { appTokenEnv } from './github.js';
 import { planReleaseWindow } from './release.js';
 import { prepareRelease, releaseJobEnabled } from './release-gate.js';
 import { publishPreparedRelease } from './release-publish.js';
-import { initialReleaseState, occurrenceOf, releaseRunIdProblem, updateReleaseState, } from './release-state.js';
+import { initialReleaseState, occurrenceOf, redactReleaseSecrets, releaseRunIdProblem, updateReleaseState, } from './release-state.js';
 import { statusRelease } from './release-status.js';
 import { parseBacklogTaskMarker, registryIdOf } from './schedule.js';
 import { readTaskBinding } from './state.js';
 const OUTPUT = {
     schema: { type: 'object', additionalProperties: true },
     render: (_args, value) => [
-        { type: 'text', text: JSON.stringify(value, null, 2) },
+        { type: 'text', text: JSON.stringify(redactDiagnostics(value), null, 2) },
     ],
 };
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+const SECRET_KEY = /token|authorization|private.?key|secret|password|credential/iu;
+function redactDiagnostics(value) {
+    if (typeof value === 'string')
+        return redactReleaseSecrets(value);
+    if (Array.isArray(value))
+        return value.map(redactDiagnostics);
+    if (!isRecord(value))
+        return value;
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [
+        key,
+        SECRET_KEY.test(key) ? '[REDACTED]' : redactDiagnostics(entry),
+    ]));
 }
 function fail(message) {
     throw new Error(`backlog release: ${message}`);

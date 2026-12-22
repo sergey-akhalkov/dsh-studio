@@ -279,7 +279,7 @@ function normalizePullRequest(entry) {
         ...(owner === undefined ? {} : { headRepositoryOwner: { login: owner.login } }),
     };
 }
-async function competingReleasePullRequest(input) {
+export async function competingReleasePullRequest(input) {
     const openList = (await paginatedGhApi({
         gh: input.gh,
         root: input.root,

@@ -98,6 +98,15 @@ export declare function classifyChangeText(text: string): ChangeClassification;
  * marker describes a breaking change.
  */
 export declare function declaredClassification(subject: string, body: string): 'breaking' | 'feature' | undefined;
+export declare function competingReleasePullRequest(input: {
+    readonly gh: CommandRunner;
+    readonly root: string;
+    readonly tokenOptions: {
+        readonly cwd: string;
+        readonly env?: NodeJS.ProcessEnv;
+        readonly signal?: AbortSignal;
+    };
+}): Promise<number | undefined>;
 /** The issues one pull request body names with a standalone `Refs` line. */
 export declare function attributedIssues(body: string): number[];
 /**

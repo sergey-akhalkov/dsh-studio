@@ -244,31 +244,38 @@ async function cleanupPreparedTree(input) {
         if (expected === undefined)
             continue;
         const file = join(input.root, ...entry.path.split('/'));
+        const index = await input.git
+            .run('git', ['show', `:${entry.path}`], options)
+            .catch(() => undefined);
+        const indexPresent = index !== undefined && index.exitCode === 0;
+        const indexOwned = indexPresent && releaseContentDigest(index.stdout) === expected;
+        if (indexOwned) {
+            await input.git
+                .run('git', ['restore', `--source=${input.head}`, '--staged', '--', entry.path], options)
+                .catch(() => undefined);
+        }
         const worktree = await readFile(file).catch(() => undefined);
         if (worktree === undefined || releaseContentDigest(worktree) !== expected)
             continue;
         if (entry.status === '??') {
-            await rm(file, { force: true }).catch(() => undefined);
+            if (!indexPresent || indexOwned)
+                await rm(file, { force: true }).catch(() => undefined);
             continue;
         }
-        const staged = entry.status[0] !== ' ' && entry.status[0] !== '?';
-        if (staged) {
-            const index = await input.git
-                .run('git', ['show', `:${entry.path}`], options)
-                .catch(() => undefined);
-            if (index === undefined ||
-                index.exitCode !== 0 ||
-                releaseContentDigest(index.stdout) !== expected) {
-                continue;
-            }
-            await input.git
-                .run('git', ['restore', `--source=${input.head}`, '--staged', '--worktree', '--', entry.path], options)
-                .catch(() => undefined);
-            continue;
-        }
-        await input.git
+        const restored = await input.git
             .run('git', ['restore', `--source=${input.head}`, '--worktree', '--', entry.path], options)
             .catch(() => undefined);
+        if (restored !== undefined && restored.exitCode === 0)
+            continue;
+        const inHead = await input.git
+            .run('git', ['cat-file', '-e', `${input.head}:${entry.path}`], options)
+            .catch(() => undefined);
+        if (inHead !== undefined && inHead.exitCode !== 0) {
+            const current = await readFile(file).catch(() => undefined);
+            if (current !== undefined && releaseContentDigest(current) === expected) {
+                await rm(file, { force: true }).catch(() => undefined);
+            }
+        }
     }
 }
 /**

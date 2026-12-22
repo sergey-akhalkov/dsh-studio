@@ -113,6 +113,15 @@ export async function stageAndCommitRelease(input) {
             reason: 'the prepared tree carries no release changes; nothing was committed',
         };
     }
+    const alreadyStaged = entries.filter((entry) => entry.status[0] !== ' ' && entry.status[0] !== '?');
+    if (alreadyStaged.length > 0) {
+        return {
+            ok: false,
+            reason: `the checkout index already carries staged changes before release staging: ${alreadyStaged
+                .map((entry) => `${entry.status.trim()} ${entry.path}`)
+                .join('; ')}; nothing was committed`,
+        };
+    }
     const problems = releaseOutputProblems(entries, input.version, input.root);
     if (problems.length > 0) {
         return {

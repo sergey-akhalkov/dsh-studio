@@ -2,9 +2,9 @@ import { samePath } from './checkout.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv } from './github.js';
 import { appPushUrl, pushEnvironment } from './implementation.js';
-import { paginatedGhApi } from './release.js';
+import { competingReleasePullRequest, paginatedGhApi } from './release.js';
 import { releaseJobEnabled } from './release-gate.js';
-import { readReleaseState, releaseRunIdProblem, updateReleaseState, writeReleaseReport, } from './release-state.js';
+import { readReleaseState, redactReleaseSecrets, releaseRunIdProblem, updateReleaseState, writeReleaseReport, } from './release-state.js';
 import { acquireCheckoutLock, holdCheckoutLock, readTaskBinding, releaseCheckoutLock, verifyCheckoutLock, } from './state.js';
 /**
  * Guarded publication of one prepared release commit through the GitHub App
@@ -26,7 +26,7 @@ export async function remoteRef(input) {
     if (listed.exitCode !== 0) {
         return {
             ok: false,
-            reason: `the remote ref ${input.ref} could not be read: ${firstLine(listed.stderr)}`,
+            reason: `the remote ref ${input.ref} could not be read: ${firstLine(redactReleaseSecrets(listed.stderr))}`,
         };
     }
     const line = listed.stdout
@@ -115,7 +115,7 @@ async function githubReleaseExists(input) {
         return {
             ok: false,
             exists: false,
-            reason: error instanceof Error ? error.message : String(error),
+            reason: redactReleaseSecrets(error instanceof Error ? error.message : String(error)),
         };
     }
     let exists = false;
@@ -167,7 +167,7 @@ export async function reconcilePushOutcome(input) {
     if (fetched.exitCode !== 0) {
         return {
             outcome: 'unresolved',
-            reason: `the remote history at ${head.sha.slice(0, 12)} could not be fetched: ${firstLine(fetched.stderr)}`,
+            reason: `the remote history at ${head.sha.slice(0, 12)} could not be fetched: ${firstLine(redactReleaseSecrets(fetched.stderr))}`,
         };
     }
     const ancestor = await input.git.run('git', ['merge-base', '--is-ancestor', input.commit, head.sha], {
@@ -180,13 +180,13 @@ export async function reconcilePushOutcome(input) {
         return { outcome: 'advanced', head: head.sha };
     return {
         outcome: 'unresolved',
-        reason: `the ancestry of ${input.commit.slice(0, 12)} in remote main could not be checked: ${firstLine(ancestor.stderr)}`,
+        reason: `the ancestry of ${input.commit.slice(0, 12)} in remote main could not be checked: ${firstLine(redactReleaseSecrets(ancestor.stderr))}`,
     };
 }
 function pushFailureReason(result) {
     if (result.timedOut === true)
         return 'the push timed out before its remote outcome could be confirmed';
-    return `the release commit could not be pushed: ${firstLine(result.stderr) || `exit ${String(result.exitCode)}`}`;
+    return `the release commit could not be pushed: ${firstLine(redactReleaseSecrets(result.stderr)) || `exit ${String(result.exitCode)}`}`;
 }
 function withPhase(state, phase, nowIso, extra = {}) {
     const changed = state.phase !== phase;
@@ -436,7 +436,7 @@ export async function publishPreparedRelease(input) {
         catch (error) {
             return {
                 ok: false,
-                reason: error instanceof Error ? error.message : String(error),
+                reason: redactReleaseSecrets(error instanceof Error ? error.message : String(error)),
             };
         }
         const remote = { root: input.root, git: input.git, url, token: input.token };
@@ -587,6 +587,48 @@ export async function publishPreparedRelease(input) {
                 phase: state.phase,
                 commit,
                 reason: `the GitHub Release v${version} already exists${release.draft === true ? ' as a draft' : ''}; reconcile it with status instead of publishing again`,
+                state,
+            };
+        }
+        if (input.gh === undefined) {
+            return {
+                ok: false,
+                pending: state.phase === 'push_pending',
+                phase: state.phase,
+                commit,
+                reason: 'the open release pull requests could not be confirmed (the GitHub CLI seam is unavailable); nothing was pushed',
+                state,
+            };
+        }
+        let competing;
+        try {
+            competing = await competingReleasePullRequest({
+                gh: input.gh,
+                root: input.root,
+                tokenOptions: {
+                    cwd: input.root,
+                    env: appTokenEnv(input.token),
+                    ...(input.signal === undefined ? {} : { signal: input.signal }),
+                },
+            });
+        }
+        catch (error) {
+            return {
+                ok: false,
+                pending: state.phase === 'push_pending',
+                phase: state.phase,
+                commit,
+                reason: `the open release pull requests could not be confirmed (${redactReleaseSecrets(error instanceof Error ? error.message : String(error))}); nothing was pushed`,
+                state,
+            };
+        }
+        if (competing !== undefined) {
+            return {
+                ok: false,
+                deferred: true,
+                phase: state.phase,
+                commit,
+                reason: `the open competing release pull request #${String(competing)} defers publication until the competing release is resolved; nothing was pushed`,
                 state,
             };
         }
@@ -768,7 +810,7 @@ export async function publishPreparedRelease(input) {
         return { ok: false, phase: 'failed', commit, reason, state: saved };
     }
     catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
+        const reason = redactReleaseSecrets(error instanceof Error ? error.message : String(error));
         await writeReleaseReport(input.root, `${runId}-publish`, {
             action: 'publish',
             phase: 'failed',

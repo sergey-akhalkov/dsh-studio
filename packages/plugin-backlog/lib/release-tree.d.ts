@@ -31,7 +31,6 @@ export interface ReleaseOutputEntry {
 }
 /** Parse a null-terminated status list, keeping the new path of a rename. */
 export declare function parseStatus(text: string): ReleaseOutputEntry[];
-/** Whether one changed path belongs to the approved release output set. */
 export declare function approvedReleaseOutputs(version: string, root?: string): (path: string) => boolean;
 /** Every path the prepared tree may not contain, with the change it would carry. */
 export declare function releaseOutputProblems(entries: readonly ReleaseOutputEntry[], version: string, root?: string): string[];

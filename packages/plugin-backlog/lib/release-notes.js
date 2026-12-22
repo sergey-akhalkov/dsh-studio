@@ -230,7 +230,12 @@ function oneLine(text) {
         .replace(MARKDOWN_CONTROL, ' ')
         .replace(/\s+/gu, ' ')
         .trim()
-        .slice(0, MAX_SUMMARY_LINE_LENGTH);
+        .slice(0, MAX_SUMMARY_LINE_LENGTH)
+        .trimEnd();
+}
+/** Inventory text is canonical only when oneLine leaves it unchanged. */
+function isCanonicalInventoryText(text) {
+    return oneLine(text) === text;
 }
 function changeLine(change) {
     return `- \`${oneLine(change.name)}\` (\`${oneLine(change.directory)}\`)`;
@@ -584,25 +589,18 @@ function isCanonicalComparisonLine(line, expected) {
     return pattern.test(line);
 }
 function isCanonicalChangeLine(line) {
-    if (/https?:\/\//iu.test(line) || /\]\(/u.test(line) || /[[\]|~\\]/u.test(line))
-        return false;
-    return /^- `[^`]+` \(`[^`]+`\)$/u.test(line);
-}
-function isCanonicalPullRequestLine(line) {
-    if (/https?:\/\//iu.test(line) || /\]\(/u.test(line))
-        return false;
-    if (/[[\]`~\\|]/u.test(line))
-        return false;
-    return /^- #\d+(?: \S.*)?$/u.test(line);
-}
-function isCanonicalDirectLine(line) {
-    if (/https?:\/\//iu.test(line) || /\]\(/u.test(line))
-        return false;
-    const match = /^- `([0-9a-f]{12})`(?: (\S.*))?$/u.exec(line);
+    const match = /^- `([^`]+)` \(`([^`]+)`\)$/u.exec(line);
     if (match === null)
         return false;
-    const subject = match[2] ?? '';
-    return !/[[\]`~\\|]/u.test(subject);
+    return isCanonicalInventoryText(match[1] ?? '') && isCanonicalInventoryText(match[2] ?? '');
+}
+function isCanonicalPullRequestLine(line) {
+    const match = /^- #\d+(?: (\S.*))?$/u.exec(line);
+    return match !== null && (match[1] === undefined || isCanonicalInventoryText(match[1]));
+}
+function isCanonicalDirectLine(line) {
+    const match = /^- `[0-9a-f]{12}`(?: (\S.*))?$/u.exec(line);
+    return match !== null && (match[1] === undefined || isCanonicalInventoryText(match[1]));
 }
 function validateSectionBody(heading, body, expected, problems) {
     if (heading === '## Completed issues') {
