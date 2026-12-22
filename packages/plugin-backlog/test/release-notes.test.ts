@@ -419,8 +419,27 @@ describe('release notes', () => {
       'Added support for Slack and Zoom.',
       'Installing Windows Defender works.',
       'Installing Microsoft Excel failed.',
+      'The GitHub App works.',
+      'Our Windows Server works.',
+      'Restore Windows Server support.',
+      'A patch release.',
     ]) {
       expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toEqual([])
+    }
+  })
+  it('rejects product-only titles whose first word is common English prose', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    for (const summary of [
+      'Advanced Installer and Visual Studio.',
+      'Advanced Installer. Advanced Installer.',
+    ]) {
+      expect(validateReleaseNotes(notes.replace('A patch release.', summary), evidence)).toContain(
+        'the notes omit a meaningful English summary',
+      )
+      expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toContain(
+        'the notes omit a meaningful English summary',
+      )
     }
   })
   it('does not count words from compound product names as substantive English prose', () => {
