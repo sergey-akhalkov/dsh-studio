@@ -236,6 +236,58 @@ describe('release commit message parsing', () => {
       }).join(' '),
     ).toMatch(/not the next patch or minor/u)
   })
+  it('rejects summary markup, automatic links, unresolved entities, and product-only names', () => {
+    const trailers = { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT }
+    const base = {
+      trailers,
+      message: messageFor(),
+      version: '1.2.4',
+      parentVersion: '1.2.3',
+      baselineTagExists: true,
+      soleParent: true,
+      parentCommit: PARENT,
+      repository: 'owner/repo',
+    }
+    for (const summary of [
+      'Fixed export.\n---',
+      'Fixed export.\n===',
+      'Fixed export at www.example.com today.',
+      '&and; &or;',
+      'Windows Server',
+    ]) {
+      const notes = NOTES.replace('A patch release.', summary)
+      expect(
+        validateAutomatedReleaseCommit({ ...base, notesContent: notes }).length,
+      ).toBeGreaterThan(0)
+      const result = check({
+        command: fixture({
+          message: messageFor(),
+          tags: { 'v1.2.3': BASE },
+          files: {
+            'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+            'package.json': JSON.stringify({ version: '1.2.4' }),
+            'docs/release-notes/v1.2.4.md': notes,
+          },
+        }),
+      })
+      expect(result.code).toBe(1)
+      expect(result.outputs).toEqual({})
+    }
+    const safe = check({
+      command: fixture({
+        message: messageFor(),
+        tags: { 'v1.2.3': BASE },
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+          'docs/release-notes/v1.2.4.md': NOTES.replace('A patch release.', 'Fixed export.'),
+        },
+      }),
+    })
+    expect(safe.code).toBe(0)
+    expect(safe.outputs.publish).toBe('true')
+  })
+
   it('accepts canonical notes and rejects prefix HTML or a duplicate Changes section with a foreign issue link', () => {
     const trailers = { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT }
     const base = {
