@@ -1,7 +1,7 @@
 import { releaseNotesPath } from './release-notes.js';
 import { parseStatus, releaseOutputProblems } from './release-tree.js';
 import { readIdentity } from './state.js';
-/** The exact commit message of an automated release, with its three trailers. */
+/** The exact commit message of an automated release, with its required and optional trailers. */
 export function releaseCommitMessage(input) {
     if (input.occurrence !== undefined) {
         const parsed = /^\d{4}-\d{2}-\d{2}$/u.test(input.occurrence)
@@ -13,8 +13,15 @@ export function releaseCommitMessage(input) {
             throw new Error(`backlog release: occurrence "${input.occurrence}" is not a YYYY-MM-DD date`);
         }
     }
+    const excluded = [...new Set(input.excludedIssues ?? [])].sort((left, right) => left - right);
+    for (const issue of excluded) {
+        if (!Number.isSafeInteger(issue) || issue <= 0) {
+            throw new Error(`backlog release: excluded issue ${String(issue)} is not a positive issue number`);
+        }
+    }
     const occurrence = input.occurrence === undefined ? '' : `Backlog-Occurrence: ${input.occurrence}\n`;
-    return `release: ${input.version}\n\nBacklog-Release: ${input.version}\nRelease-Base: ${input.baselineTag}\nRelease-Head: ${input.head}\n${occurrence}`;
+    const excludedLine = excluded.length === 0 ? '' : `Release-Excluded-Issues: ${excluded.join(', ')}\n`;
+    return `release: ${input.version}\n\nBacklog-Release: ${input.version}\nRelease-Base: ${input.baselineTag}\nRelease-Head: ${input.head}\n${occurrence}${excludedLine}`;
 }
 /** Parse the machine-readable dry-run plan of `scripts/close-issues.ts`. */
 export function parseCloseoutPreview(text) {
@@ -193,6 +200,7 @@ export async function stageAndCommitRelease(input) {
             baselineTag: input.baselineTag,
             head: input.head,
             ...(input.occurrence === undefined ? {} : { occurrence: input.occurrence }),
+            ...(input.excludedIssues === undefined ? {} : { excludedIssues: input.excludedIssues }),
         }),
     ], { ...options, env: identityEnv });
     if (committed.exitCode !== 0) {

@@ -154,6 +154,49 @@ describe('release commit message and closeout preview', () => {
     )
   })
 
+  it('records pinned excluded issues in the release commit trailer', async () => {
+    expect(
+      releaseCommitMessage({
+        version: '1.2.4',
+        baselineTag: 'v1.2.3',
+        head: HEAD,
+        occurrence: '2026-12-14',
+        excludedIssues: [9, 7, 7],
+      }),
+    ).toBe(
+      `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\nRelease-Excluded-Issues: 7, 9\n`,
+    )
+    expect(() =>
+      releaseCommitMessage({
+        version: '1.2.4',
+        baselineTag: 'v1.2.3',
+        head: HEAD,
+        excludedIssues: [0],
+      }),
+    ).toThrow(/excluded issue/u)
+    const { git, calls } = await stageFixture()
+    await stageAndCommitRelease({
+      root: '/automation',
+      git,
+      appIdentity: IDENTITY,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+      occurrence: '2026-12-14',
+      excludedIssues: [8],
+    })
+    const commit = calls.find((call) => call.args[0] === 'commit')
+    expect(commit?.args).toContain(
+      releaseCommitMessage({
+        version: '1.2.4',
+        baselineTag: 'v1.2.3',
+        head: HEAD,
+        occurrence: '2026-12-14',
+        excludedIssues: [8],
+      }),
+    )
+  })
+
   it('parses and compares the issue-close dry-run JSON with the canonical set', () => {
     expect(parseCloseoutPreview('[{"issue":8},{"issue":7}]')).toEqual({ ok: true, issues: [7, 8] })
     expect(parseCloseoutPreview('not json')).toMatchObject({ ok: false })

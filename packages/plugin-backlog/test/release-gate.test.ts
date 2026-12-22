@@ -637,7 +637,7 @@ describe('isolated release preparation preflight', () => {
         if (spec === `${releaseCommit}:package.json`) {
           return ok(JSON.stringify({ version: '1.2.4' }))
         }
-        if (spec === `${releaseCommit}:${proposal}`) {
+        if (spec === `${releaseParent}:${proposal}` || spec === `${releaseCommit}:${proposal}`) {
           return ok('# Proposal\n\nFixes #7\n')
         }
         return failed(`unexpected show ${spec}`)

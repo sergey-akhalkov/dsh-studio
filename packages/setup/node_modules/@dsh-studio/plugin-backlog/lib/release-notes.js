@@ -444,6 +444,80 @@ const KNOWN_HEADINGS = [
     '## Direct commits',
     '## Comparison',
 ];
+/**
+ * Require the document's issue links to match the eligible completed set
+ * exactly. Both the Host and CI use this rule so a substituted, omitted,
+ * duplicated, foreign, or misplaced link is refused before publication.
+ */
+function validateExpectedIssueLinks(normalized, lines, expected, problems) {
+    if (expected.issues === undefined)
+        return;
+    const repository = expected.repository?.trim();
+    const wanted = new Set(expected.issues);
+    const canonicalLines = new Set();
+    if (repository !== undefined && repository !== '') {
+        for (const issue of wanted) {
+            canonicalLines.add(`- [#${String(issue)}](${issueUrl(repository, issue)})`);
+        }
+    }
+    const isCanonicalWanted = (line) => {
+        if (canonicalLines.size > 0)
+            return canonicalLines.has(line);
+        const issue = canonicalIssueNumber(line, repository);
+        return issue !== undefined && wanted.has(issue);
+    };
+    const issueSection = sectionLines(lines, '## Completed issues') ?? [];
+    const linked = new Map();
+    for (const line of issueSection) {
+        const issue = canonicalIssueNumber(line, repository);
+        if (issue !== undefined) {
+            if (!wanted.has(issue)) {
+                problems.push(`the notes link an unexpected issue #${String(issue)}`);
+            }
+            else {
+                linked.set(issue, (linked.get(issue) ?? 0) + 1);
+            }
+            continue;
+        }
+        const referenced = /\/issues\/(\d+)/iu.exec(line)?.[1];
+        if (referenced !== undefined && !wanted.has(Number(referenced))) {
+            problems.push(`the notes link an unexpected issue #${referenced}`);
+        }
+        else {
+            problems.push('the completed-issues section carries an unexpected line');
+        }
+    }
+    const totalIssueLines = lines.filter(isCanonicalWanted).length;
+    const sectionIssueLines = issueSection.filter(isCanonicalWanted).length;
+    if (totalIssueLines !== sectionIssueLines) {
+        problems.push('the notes link a completed issue outside the completed-issues list');
+    }
+    for (const line of lines) {
+        if (isCanonicalWanted(line))
+            continue;
+        for (const match of line.matchAll(/https?:\/\/github\.com\/([^/\s)>`]+)\/([^/\s)>`]+)\/issues\/(\d+)/giu)) {
+            const linkRepository = `${match[1] ?? ''}/${match[2] ?? ''}`;
+            const issue = Number(match[3]);
+            if ((repository !== undefined && repository !== '' && linkRepository !== repository) ||
+                !wanted.has(issue)) {
+                problems.push(`the notes link an unexpected issue #${match[3] ?? ''}`);
+            }
+            else {
+                problems.push(`the notes link issue #${match[3] ?? ''} outside the completed-issues list`);
+            }
+        }
+    }
+    for (const issue of wanted) {
+        const count = linked.get(issue) ?? 0;
+        if (count === 0)
+            problems.push(`the notes omit the eligible issue #${String(issue)}`);
+        else if (count > 1)
+            problems.push(`the notes link issue #${String(issue)} more than once`);
+    }
+    if (wanted.size === 0 && /github\.com\/[^)\s]+\/issues\/\d+/iu.test(normalized)) {
+        problems.push('the notes link an issue although the release completed none');
+    }
+}
 function escapeRegExp(text) {
     return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
@@ -666,6 +740,7 @@ export function validateReleaseNotesDocument(text, expected) {
     if (!seenHeadings.includes('## Comparison')) {
         problems.push('the tracked release notes omit the comparison section');
     }
+    validateExpectedIssueLinks(normalized, lines, expected, problems);
     return problems;
 }
 /**
@@ -678,64 +753,10 @@ export function validateReleaseNotes(text, evidence) {
         baselineTag: evidence.baseline.tag,
         head: evidence.head,
         repository: evidence.repository,
+        issues: evidence.issues,
     });
     const normalized = text.replace(/\r\n/gu, '\n');
     const lines = normalized.split('\n');
-    const canonicalIssueLines = new Map();
-    for (const issue of evidence.issues) {
-        canonicalIssueLines.set(issue, `- [#${String(issue)}](${issueUrl(evidence.repository, issue)})`);
-    }
-    const linked = new Map();
-    const canonicalSet = new Set(canonicalIssueLines.values());
-    const issueSection = sectionLines(lines, '## Completed issues') ?? [];
-    for (const line of issueSection) {
-        const canonical = [...canonicalIssueLines.entries()].find(([, expected]) => expected === line);
-        if (canonical !== undefined)
-            continue;
-        const match = /\/issues\/(\d+)/iu.exec(line);
-        if (match?.[1] !== undefined && !evidence.issues.includes(Number(match[1]))) {
-            problems.push(`the notes link an unexpected issue #${match[1]}`);
-        }
-        else {
-            problems.push('the completed-issues section carries an unexpected line');
-        }
-    }
-    for (const line of issueSection) {
-        if (!canonicalSet.has(line))
-            continue;
-        const issue = [...canonicalIssueLines.entries()].find(([, expected]) => expected === line)?.[0];
-        if (issue !== undefined)
-            linked.set(issue, (linked.get(issue) ?? 0) + 1);
-    }
-    const totalIssueLines = lines.filter((line) => canonicalSet.has(line)).length;
-    const sectionIssueLines = issueSection.filter((line) => canonicalSet.has(line)).length;
-    if (totalIssueLines !== sectionIssueLines) {
-        problems.push('the notes link a completed issue outside the completed-issues list');
-    }
-    for (const line of lines) {
-        if (canonicalSet.has(line))
-            continue;
-        for (const match of line.matchAll(/https?:\/\/github\.com\/([^/\s)>`]+)\/([^/\s)>`]+)\/issues\/(\d+)/giu)) {
-            const repository = `${match[1] ?? ''}/${match[2] ?? ''}`;
-            const issue = Number(match[3]);
-            if (repository !== evidence.repository || !evidence.issues.includes(issue)) {
-                problems.push(`the notes link an unexpected issue #${String(issue)}`);
-            }
-            else {
-                problems.push(`the notes link issue #${String(issue)} outside the completed-issues list`);
-            }
-        }
-    }
-    for (const issue of evidence.issues) {
-        const count = linked.get(issue) ?? 0;
-        if (count === 0)
-            problems.push(`the notes omit the eligible issue #${String(issue)}`);
-        else if (count > 1)
-            problems.push(`the notes link issue #${String(issue)} more than once`);
-    }
-    if (evidence.issues.length === 0 && /github\.com\/[^)\s]+\/issues\/\d+/iu.test(normalized)) {
-        problems.push('the notes link an issue although the release completed none');
-    }
     const changeSection = sectionLines(lines, '## Changes') ?? [];
     const changeSet = new Set(changeSection);
     const expectedChanges = new Set();

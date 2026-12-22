@@ -7,6 +7,16 @@ const PARENT = 'b2'.repeat(20)
 const BASE = 'c3'.repeat(20)
 const NOTES = `# dsh-studio 1.2.4\n\nA patch release.\n\n## Comparison\n\n[v1.2.3...${PARENT.slice(0, 12)}](https://github.com/owner/repo/compare/v1.2.3...${PARENT})\n`
 
+function notesWithIssues(issues: readonly number[]): string {
+  const section =
+    issues.length === 0
+      ? ''
+      : `## Completed issues\n\n${issues
+          .map((issue) => `- [#${issue}](https://github.com/owner/repo/issues/${issue})`)
+          .join('\n')}\n\n`
+  return `# dsh-studio 1.2.4\n\nA patch release.\n\n${section}## Comparison\n\n[v1.2.3...${PARENT.slice(0, 12)}](https://github.com/owner/repo/compare/v1.2.3...${PARENT})\n`
+}
+
 interface FixtureInput {
   readonly message?: string
   readonly version?: string
@@ -69,6 +79,8 @@ function fixture(input: FixtureInput = {}): Command {
         const revision = spec.slice(0, separator)
         const path = spec.slice(separator + 1)
         if (revision === PARENT) {
+          const parentFile = files[`parent:${path}`]
+          if (parentFile !== undefined) return { status: 0, stdout: parentFile, stderr: '' }
           if (path === 'packages/setup/package.json') {
             return {
               status: 0,
@@ -170,14 +182,17 @@ describe('verified release recovery', () => {
   })
 
   it('resumes only the closeout stage when the Release exists and verifies issue state', () => {
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const proposalText = '# Proposal\n\nFixes #7\n'
     const command = fixture({
       release: true,
-      log: 'openspec/changes/archive/2026-11-24-alpha/proposal.md\n',
+      log: `${proposal}\n`,
       files: {
         'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
         'package.json': JSON.stringify({ version: '1.2.4' }),
-        'docs/release-notes/v1.2.4.md': NOTES,
-        'openspec/changes/archive/2026-11-24-alpha/proposal.md': '# Proposal\n\nFixes #7\n',
+        'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+        [`parent:${proposal}`]: proposalText,
+        [proposal]: proposalText,
       },
       issues: {
         7: { number: 7, state: 'OPEN', labels: [] },
@@ -202,12 +217,13 @@ describe('verified release recovery', () => {
       stage: 'close-issues',
       command: fixture({
         release: true,
-        log: 'openspec/changes/archive/2026-11-24-alpha/proposal.md\n',
+        log: `${proposal}\n`,
         files: {
           'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
           'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': NOTES,
-          'openspec/changes/archive/2026-11-24-alpha/proposal.md': '# Proposal\n\nFixes #7\n',
+          'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+          [`parent:${proposal}`]: proposalText,
+          [proposal]: proposalText,
         },
         issues: { 7: { number: 7, state: 5, labels: [] } },
       }),
@@ -217,18 +233,20 @@ describe('verified release recovery', () => {
   })
 
   it('uses the shared standalone Fixes rule for closeout recovery', () => {
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const proposalText = '# Proposal\n\nFixes #7\n    Fixes #8\n'
     const result = check({
       sha: SHA,
       stage: 'close-issues',
       command: fixture({
         release: true,
-        log: 'openspec/changes/archive/2026-11-24-alpha/proposal.md\n',
+        log: `${proposal}\n`,
         files: {
           'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
           'package.json': JSON.stringify({ version: '1.2.4' }),
-          'docs/release-notes/v1.2.4.md': NOTES,
-          'openspec/changes/archive/2026-11-24-alpha/proposal.md':
-            '# Proposal\n\nFixes #7\n    Fixes #8\n',
+          'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+          [`parent:${proposal}`]: proposalText,
+          [proposal]: proposalText,
         },
         issues: {
           7: { number: 7, state: 'OPEN', labels: [] },
@@ -237,6 +255,58 @@ describe('verified release recovery', () => {
     })
     expect(result.code).toBe(0)
     expect(result.outputs).toMatchObject({ closeout_issues: '7' })
+  })
+
+  it('refuses recovery when the tracked notes omit or substitute the canonical issue links', () => {
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const proposalText = '# Proposal\n\nFixes #7\nFixes #8\n'
+    const baseFiles = {
+      'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+      'package.json': JSON.stringify({ version: '1.2.4' }),
+      [`parent:${proposal}`]: proposalText,
+      [proposal]: proposalText,
+    }
+    const message = releaseCommitMessage({
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+      head: PARENT,
+      excludedIssues: [8],
+    })
+    const valid = check({
+      sha: SHA,
+      stage: 'release',
+      command: fixture({
+        message,
+        log: `${proposal}\n`,
+        tags: { 'v1.2.3': BASE, 'v1.2.4': SHA },
+        files: { ...baseFiles, 'docs/release-notes/v1.2.4.md': notesWithIssues([7]) },
+      }),
+    })
+    expect(valid.code).toBe(0)
+    const removed = check({
+      sha: SHA,
+      stage: 'publish',
+      command: fixture({
+        message,
+        log: `${proposal}\n`,
+        tags: { 'v1.2.3': BASE },
+        files: { ...baseFiles, 'docs/release-notes/v1.2.4.md': NOTES },
+      }),
+    })
+    expect(removed.code).toBe(1)
+    expect(removed.errors.join(' ')).toMatch(/omit the eligible issue #7/u)
+    const substituted = check({
+      sha: SHA,
+      stage: 'publish',
+      command: fixture({
+        message,
+        log: `${proposal}\n`,
+        tags: { 'v1.2.3': BASE },
+        files: { ...baseFiles, 'docs/release-notes/v1.2.4.md': notesWithIssues([8]) },
+      }),
+    })
+    expect(substituted.code).toBe(1)
+    expect(substituted.errors.join(' ')).toMatch(/unexpected issue #8/u)
   })
 
   it('validates the publication stage and refuses an existing Release or invalid stage/SHA', () => {

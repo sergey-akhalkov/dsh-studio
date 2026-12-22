@@ -90,9 +90,12 @@ export function parseFixes(text: string): number[] {
   return [...issues]
 }
 
-/** The archived changes the window `from..to` adds, read from `to` rather than the worktree. */
-export function archivedChanges(root: string, from: string, to: string): ChangeIssues[] {
-  const output = git(root, [
+/** A command-backed git text read; throws when the git command fails. */
+export type GitRead = (args: readonly string[]) => string
+
+/** The archived changes the window `from..to` adds, read from `to` through any git text reader. */
+export function archivedChangesFrom(read: GitRead, from: string, to: string): ChangeIssues[] {
+  const output = read([
     'log',
     '--diff-filter=A',
     '--name-only',
@@ -113,9 +116,14 @@ export function archivedChanges(root: string, from: string, to: string): ChangeI
       name: match?.[2] ?? directory,
       date: match?.[1] ?? '',
       changePath: `openspec/changes/archive/${directory}`,
-      fixes: parseFixes(git(root, ['show', `${to}:${path}`])),
+      fixes: parseFixes(read(['show', `${to}:${path}`])),
     }
   })
+}
+
+/** The archived changes the window `from..to` adds, read from `to` rather than the worktree. */
+export function archivedChanges(root: string, from: string, to: string): ChangeIssues[] {
+  return archivedChangesFrom((args) => git(root, args), from, to)
 }
 
 /** The earliest change wins an issue; every later change that names it is recorded. */

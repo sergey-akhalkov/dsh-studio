@@ -195,7 +195,9 @@ function planStub(extra?: {
       if (args.includes('--diff-filter=A')) {
         return ok(
           extra?.accepted !== undefined &&
-            args.some((arg) => arg.endsWith(`..${extra.accepted?.sha ?? ''}`))
+            args.some(
+              (arg) => arg.endsWith(`..${extra.accepted?.sha ?? ''}`) || arg.endsWith(`..${HEAD}`),
+            )
             ? (extra.accepted.diffLog ?? '')
             : '',
         )
@@ -667,7 +669,7 @@ describe('backlog_release Host tool', () => {
         version: '1.2.4',
         message,
         diffLog: `${proposal}\n`,
-        files: { [`${COMMIT}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
+        files: { [`${HEAD}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
       },
       releaseView: () =>
         releasePublished

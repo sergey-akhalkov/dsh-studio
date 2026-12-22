@@ -11,6 +11,16 @@ const PARENT = 'b2'.repeat(20)
 const BASE = 'c3'.repeat(20)
 const NOTES = `# dsh-studio 1.2.4\n\nA patch release.\n\n## Comparison\n\n[v1.2.3...${PARENT.slice(0, 12)}](https://github.com/owner/repo/compare/v1.2.3...${PARENT})\n`
 
+function notesWithIssues(issues: readonly number[], repository = 'owner/repo'): string {
+  const section =
+    issues.length === 0
+      ? ''
+      : `## Completed issues\n\n${issues
+          .map((issue) => `- [#${issue}](https://github.com/${repository}/issues/${issue})`)
+          .join('\n')}\n\n`
+  return `# dsh-studio 1.2.4\n\nA patch release.\n\n${section}## Comparison\n\n[v1.2.3...${PARENT.slice(0, 12)}](https://github.com/owner/repo/compare/v1.2.3...${PARENT})\n`
+}
+
 function messageFor(version = '1.2.4', baseline = 'v1.2.3', head = PARENT): string {
   return releaseCommitMessage({ version, baselineTag: baseline, head })
 }
@@ -23,6 +33,7 @@ interface FixtureInput {
   readonly tags?: Readonly<Record<string, string | undefined>>
   readonly parents?: string
   readonly baselineAncestor?: boolean
+  readonly archived?: Readonly<Record<string, string>>
 }
 
 function fixture(input: FixtureInput): Command {
@@ -53,6 +64,14 @@ function fixture(input: FixtureInput): Command {
     if (args[0] === 'rev-list') {
       return { status: 0, stdout: input.parents ?? `${SHA} ${PARENT}\n`, stderr: '' }
     }
+    if (args[0] === 'log' && args.includes('--diff-filter=A')) {
+      const archived = Object.keys(input.archived ?? {})
+      return {
+        status: 0,
+        stdout: archived.map((path) => `${path}\n`).join(''),
+        stderr: '',
+      }
+    }
     if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
       return input.baselineAncestor === false
         ? { status: 1, stdout: '', stderr: '' }
@@ -64,7 +83,7 @@ function fixture(input: FixtureInput): Command {
       const revision = spec.slice(0, separator)
       const path = spec.slice(separator + 1)
       if (revision === PARENT) {
-        const parentFile = files[`parent:${path}`]
+        const parentFile = files[`parent:${path}`] ?? input.archived?.[path]
         if (parentFile !== undefined) return { status: 0, stdout: parentFile, stderr: '' }
         if (path === 'packages/setup/package.json') {
           return {
@@ -153,6 +172,79 @@ describe('release commit message parsing', () => {
     ).toMatchObject({ kind: 'malformed' })
   })
 
+  it('records pinned excluded issues in an optional trailer and rejects malformed lists', () => {
+    const message = releaseCommitMessage({
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+      head: PARENT,
+      occurrence: '2026-12-16',
+      excludedIssues: [9, 7, 7],
+    })
+    expect(message).toContain('Backlog-Occurrence: 2026-12-16\nRelease-Excluded-Issues: 7, 9\n')
+    expect(parseReleaseCommitMessage(message)).toEqual({
+      kind: 'automated',
+      trailers: {
+        version: '1.2.4',
+        baselineTag: 'v1.2.3',
+        head: PARENT,
+        occurrence: '2026-12-16',
+        excludedIssues: [7, 9],
+      },
+    })
+    for (const trailer of [
+      'Release-Excluded-Issues: \n',
+      'Release-Excluded-Issues: 0\n',
+      'Release-Excluded-Issues: 9, 7\n',
+      'Release-Excluded-Issues: 7, 7\n',
+      'Release-Excluded-Issues: 7\nRelease-Excluded-Issues: 8\n',
+    ]) {
+      expect(parseReleaseCommitMessage(`${messageFor()}${trailer}`)).toMatchObject({
+        kind: 'malformed',
+      })
+    }
+  })
+
+  it('enforces the exact eligible issue link set with pinned exclusions', () => {
+    const trailers = {
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+      head: PARENT,
+      excludedIssues: [8],
+    }
+    const base = {
+      trailers,
+      message: releaseCommitMessage({
+        version: '1.2.4',
+        baselineTag: 'v1.2.3',
+        head: PARENT,
+        excludedIssues: [8],
+      }),
+      version: '1.2.4',
+      parentVersion: '1.2.3',
+      baselineTagExists: true,
+      soleParent: true,
+      parentCommit: PARENT,
+      repository: 'owner/repo',
+      completedIssues: [7, 8],
+    }
+    expect(validateAutomatedReleaseCommit({ ...base, notesContent: notesWithIssues([7]) })).toEqual(
+      [],
+    )
+    expect(
+      validateAutomatedReleaseCommit({ ...base, notesContent: notesWithIssues([7, 8]) }).join(' '),
+    ).toMatch(/unexpected issue #8/u)
+    expect(
+      validateAutomatedReleaseCommit({ ...base, notesContent: notesWithIssues([]) }).join(' '),
+    ).toMatch(/omit the eligible issue #7/u)
+    expect(
+      validateAutomatedReleaseCommit({
+        ...base,
+        completedIssues: [7],
+        notesContent: notesWithIssues([7]),
+      }).join(' '),
+    ).toMatch(/not a completed issue of the release window/u)
+  })
+
   it('validates version transition, parent, baseline tag, and notes', () => {
     const trailers = { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT }
     const base = {
@@ -165,6 +257,7 @@ describe('release commit message parsing', () => {
       parentCommit: PARENT,
       notesContent: NOTES,
       repository: 'owner/repo',
+      completedIssues: [],
     }
     expect(validateAutomatedReleaseCommit(base)).toEqual([])
     expect(validateAutomatedReleaseCommit({ ...base, version: '1.2.5' }).join(' ')).toMatch(
@@ -247,6 +340,7 @@ describe('release commit message parsing', () => {
       soleParent: true,
       parentCommit: PARENT,
       repository: 'owner/repo',
+      completedIssues: [],
     }
     const withChanges =
       '# dsh-studio 1.2.4\n\nA patch release.\n\n## Changes\n\n- `alpha` (`openspec/changes/archive/2026-11-24-alpha`)\n\n## Comparison\n\n' +
@@ -496,5 +590,81 @@ describe('release workflow commit gate', () => {
     })
     expect(foreign.code).toBe(1)
     expect(foreign.errors.join(' ')).toMatch(/points to/u)
+  })
+
+  const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+  const archived = {
+    [proposal]: '# Proposal\n\nFixes #7\nRefs #9\n',
+  }
+  const archivedCheck = (input: {
+    readonly notes: string
+    readonly message?: string
+    readonly archived?: Readonly<Record<string, string>>
+  }) =>
+    check({
+      command: fixture({
+        message: input.message ?? messageFor(),
+        archived: input.archived ?? archived,
+        tags: { 'v1.2.3': BASE },
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+          'docs/release-notes/v1.2.4.md': input.notes,
+        },
+      }),
+    })
+
+  it('publishes only when the notes link the exact canonical issue set of the release range', () => {
+    const valid = archivedCheck({ notes: notesWithIssues([7]) })
+    expect(valid.code).toBe(0)
+    expect(valid.outputs.publish).toBe('true')
+    const removed = archivedCheck({ notes: NOTES })
+    expect(removed.code).toBe(1)
+    expect(removed.errors.join(' ')).toMatch(/omit the eligible issue #7/u)
+    expect(removed.outputs).toEqual({})
+    const substituted = archivedCheck({ notes: notesWithIssues([8]) })
+    expect(substituted.code).toBe(1)
+    expect(substituted.errors.join(' ')).toMatch(/unexpected issue #8/u)
+    const foreign = archivedCheck({ notes: notesWithIssues([7], 'other/repo') })
+    expect(foreign.code).toBe(1)
+  })
+
+  it('accepts exact issue links with exclusions pinned in the release commit metadata', () => {
+    const rangeArchived = {
+      'openspec/changes/archive/2026-11-24-alpha/proposal.md': '# Proposal\n\nFixes #7\n',
+      'openspec/changes/archive/2026-11-25-beta/proposal.md': '# Proposal\n\nFixes #8\n',
+    }
+    const message = releaseCommitMessage({
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+      head: PARENT,
+      excludedIssues: [8],
+    })
+    const valid = archivedCheck({
+      archived: rangeArchived,
+      notes: notesWithIssues([7]),
+      message,
+    })
+    expect(valid.code).toBe(0)
+    expect(valid.outputs.publish).toBe('true')
+    const stillLinked = archivedCheck({
+      archived: rangeArchived,
+      notes: notesWithIssues([7, 8]),
+      message,
+    })
+    expect(stillLinked.code).toBe(1)
+    expect(stillLinked.errors.join(' ')).toMatch(/unexpected issue #8/u)
+    const unknownExclusion = archivedCheck({
+      archived: rangeArchived,
+      notes: notesWithIssues([7]),
+      message: releaseCommitMessage({
+        version: '1.2.4',
+        baselineTag: 'v1.2.3',
+        head: PARENT,
+        excludedIssues: [9],
+      }),
+    })
+    expect(unknownExclusion.code).toBe(1)
+    expect(unknownExclusion.errors.join(' ')).toMatch(/not a completed issue/u)
   })
 })

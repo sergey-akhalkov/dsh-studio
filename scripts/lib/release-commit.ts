@@ -1,13 +1,16 @@
 import { validateReleaseNotesDocument } from '../../packages/plugin-backlog/src/host/release-notes.ts'
+import { archivedChangesFrom, planFromChanges } from './release-window.ts'
 
 /**
  * Automated release commit message and trailer metadata.
  *
- * The Host creates release commits with exactly three trailers naming the
+ * The Host creates release commits with the required trailers naming the
  * version, the previous stable baseline tag, and the planned head (the sole
- * parent). CI and the recovery script parse only the commit message; a commit
- * that looks automated but is malformed, or that lacks its tracked notes,
- * refuses publication instead of falling back to generated notes.
+ * parent), plus optional occurrence and pinned issue exclusions. CI and the
+ * recovery script parse the commit message and read the canonical completed
+ * issues from the Release-Base..Release-Head range; a commit that looks
+ * automated but is malformed, or whose tracked notes do not match that exact
+ * issue set, refuses publication instead of falling back to generated notes.
  */
 
 const VERSION = /^(\d+)\.(\d+)\.(\d+)$/u
@@ -20,6 +23,7 @@ export interface ReleaseTrailers {
   readonly baselineTag: string
   readonly head: string
   readonly occurrence?: string
+  readonly excludedIssues?: readonly number[]
 }
 
 export type ReleaseCommitClassification =
@@ -27,19 +31,28 @@ export type ReleaseCommitClassification =
   | { readonly kind: 'automated'; readonly trailers: ReleaseTrailers }
   | { readonly kind: 'malformed'; readonly reason: string }
 
-/** The exact release commit message with its three trailers. */
+/** The exact release commit message with its required and optional trailers. */
 export function releaseCommitMessage(input: {
   readonly version: string
   readonly baselineTag: string
   readonly head: string
   readonly occurrence?: string
+  readonly excludedIssues?: readonly number[]
 }): string {
   if (input.occurrence !== undefined && !isOccurrence(input.occurrence)) {
     throw new Error(`Backlog-Occurrence "${input.occurrence}" is not a YYYY-MM-DD date`)
   }
   const occurrence =
     input.occurrence === undefined ? '' : `Backlog-Occurrence: ${input.occurrence}\n`
-  return `release: ${input.version}\n\nBacklog-Release: ${input.version}\nRelease-Base: ${input.baselineTag}\nRelease-Head: ${input.head}\n${occurrence}`
+  const excluded = [...new Set(input.excludedIssues ?? [])].sort((left, right) => left - right)
+  for (const issue of excluded) {
+    if (!Number.isSafeInteger(issue) || issue <= 0) {
+      throw new Error(`excluded issue ${String(issue)} is not a positive issue number`)
+    }
+  }
+  const excludedLine =
+    excluded.length === 0 ? '' : `Release-Excluded-Issues: ${excluded.join(', ')}\n`
+  return `release: ${input.version}\n\nBacklog-Release: ${input.version}\nRelease-Base: ${input.baselineTag}\nRelease-Head: ${input.head}\n${occurrence}${excludedLine}`
 }
 
 function isOccurrence(value: string): boolean {
@@ -67,12 +80,14 @@ export function parseReleaseCommitMessage(
     'Release-Base': [],
     'Release-Head': [],
     'Backlog-Occurrence': [],
+    'Release-Excluded-Issues': [],
   }
   for (const raw of lines) {
     const line = raw.trim()
-    const match = /^(Backlog-Release|Release-Base|Release-Head|Backlog-Occurrence):(.*)$/u.exec(
-      line,
-    )
+    const match =
+      /^(Backlog-Release|Release-Base|Release-Head|Backlog-Occurrence|Release-Excluded-Issues):(.*)$/u.exec(
+        line,
+      )
     if (match?.[1] === undefined || match[2] === undefined) continue
     fields[match[1]]?.push(match[2].trim())
   }
@@ -111,6 +126,44 @@ export function parseReleaseCommitMessage(
       reason: `Backlog-Occurrence "${occurrence}" is not a YYYY-MM-DD date`,
     }
   }
+  const excludedValues = fields['Release-Excluded-Issues'] ?? []
+  if (excludedValues.length > 1) {
+    return {
+      kind: 'malformed',
+      reason: 'the automated release commit repeats Release-Excluded-Issues',
+    }
+  }
+  let excludedIssues: number[] | undefined
+  const excludedRaw = excludedValues[0]
+  if (excludedRaw !== undefined) {
+    const tokens = excludedRaw === '' ? [] : excludedRaw.split(',').map((token) => token.trim())
+    const parsed: number[] = []
+    let previous = 0
+    for (const token of tokens) {
+      if (!/^[1-9]\d*$/u.test(token)) {
+        return {
+          kind: 'malformed',
+          reason: `Release-Excluded-Issues "${excludedRaw}" is not a comma-separated list of issue numbers`,
+        }
+      }
+      const issue = Number(token)
+      if (!Number.isSafeInteger(issue) || issue <= previous) {
+        return {
+          kind: 'malformed',
+          reason: `Release-Excluded-Issues "${excludedRaw}" must list unique issue numbers in increasing order`,
+        }
+      }
+      previous = issue
+      parsed.push(issue)
+    }
+    if (parsed.length === 0) {
+      return {
+        kind: 'malformed',
+        reason: 'Release-Excluded-Issues carries no issue numbers',
+      }
+    }
+    excludedIssues = parsed
+  }
   const version = fields['Backlog-Release']?.[0] ?? ''
   const baselineTag = fields['Release-Base']?.[0] ?? ''
   const head = fields['Release-Head']?.[0] ?? ''
@@ -139,6 +192,7 @@ export function parseReleaseCommitMessage(
       baselineTag,
       head,
       ...(occurrence === undefined ? {} : { occurrence }),
+      ...(excludedIssues === undefined ? {} : { excludedIssues }),
     },
   }
 }
@@ -155,6 +209,54 @@ function nextPatchOrMinor(previous: string): string[] {
   ]
 }
 
+export interface ReleaseGitCommandResult {
+  readonly status: number | null
+  readonly stdout: string
+  readonly stderr: string
+}
+
+export type ReleaseGitCommand = (
+  command: string,
+  args: readonly string[],
+) => ReleaseGitCommandResult
+
+export type CanonicalCompletedIssuesRead =
+  | { readonly ok: true; readonly issues: readonly number[] }
+  | { readonly ok: false; readonly reason: string }
+
+/**
+ * Read the canonical completed issue set from the archived proposals added in
+ * the Release-Base tag .. Release-Head range, shared by CI publication and
+ * recovery.
+ */
+export function readCanonicalCompletedIssues(input: {
+  readonly command: ReleaseGitCommand
+  readonly baselineTag: string
+  readonly head: string
+}): CanonicalCompletedIssuesRead {
+  try {
+    const changes = archivedChangesFrom(
+      (args) => {
+        const result = input.command('git', args)
+        if (result.status !== 0) {
+          const detail =
+            (result.stderr || result.stdout).trim().split('\n')[0]?.trim().slice(0, 300) ?? ''
+          throw new Error(`git ${args[0] ?? 'command'} failed${detail === '' ? '' : `: ${detail}`}`)
+        }
+        return result.stdout
+      },
+      input.baselineTag,
+      input.head,
+    )
+    return { ok: true, issues: planFromChanges(changes).map((entry) => entry.issue) }
+  } catch (error) {
+    return {
+      ok: false,
+      reason: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
 export interface AutomatedCommitValidationInput {
   readonly trailers: ReleaseTrailers
   readonly message: string
@@ -167,6 +269,8 @@ export interface AutomatedCommitValidationInput {
   readonly parentCommit?: string
   readonly notesContent?: string | null
   readonly repository?: string
+  /** Canonical completed issues of the Release-Base..Release-Head archived proposals. */
+  readonly completedIssues: readonly number[]
 }
 
 /**
@@ -218,6 +322,16 @@ export function validateAutomatedReleaseCommit(input: AutomatedCommitValidationI
       )
     }
   }
+  const excluded = trailers.excludedIssues ?? []
+  for (const issue of excluded) {
+    if (!input.completedIssues.includes(issue)) {
+      problems.push(
+        `Release-Excluded-Issues names #${String(issue)} which is not a completed issue of the release window`,
+      )
+    }
+  }
+  const excludedSet = new Set(excluded)
+  const expectedIssues = input.completedIssues.filter((issue) => !excludedSet.has(issue))
   const notes = input.notesContent
   if (notes === undefined || notes === null) {
     problems.push(
@@ -232,6 +346,7 @@ export function validateAutomatedReleaseCommit(input: AutomatedCommitValidationI
       baselineTag: trailers.baselineTag,
       head: trailers.head,
       ...(repository === undefined || repository === '' ? {} : { repository }),
+      issues: expectedIssues,
     })) {
       problems.push(problem)
     }

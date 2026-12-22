@@ -56,7 +56,22 @@ function workflowRunFrom(value) {
         ...(conclusion === undefined ? {} : { conclusion }),
     };
 }
-/** Parse the trailers of one release commit message; all three must be present. */
+function parseIssueNumberList(raw) {
+    const tokens = raw === '' ? [] : raw.split(',').map((token) => token.trim());
+    const issues = [];
+    let previous = 0;
+    for (const token of tokens) {
+        if (!/^[1-9]\d*$/u.test(token))
+            return undefined;
+        const issue = Number(token);
+        if (!Number.isSafeInteger(issue) || issue <= previous)
+            return undefined;
+        previous = issue;
+        issues.push(issue);
+    }
+    return issues.length === 0 ? undefined : issues;
+}
+/** Parse the trailers of one release commit message; the three release identity trailers must be present. */
 function releaseTrailers(body) {
     const field = (name) => {
         for (const line of body.split(/\r?\n/u)) {
@@ -70,6 +85,7 @@ function releaseTrailers(body) {
     const baselineTag = field('Release-Base');
     const head = field('Release-Head');
     const occurrence = field('Backlog-Occurrence');
+    const excludedRaw = field('Release-Excluded-Issues');
     if (version === undefined || baselineTag === undefined || head === undefined)
         return undefined;
     if (!VERSION.test(version) || !STABLE_TAG.test(baselineTag) || !SHA.test(head))
@@ -84,7 +100,20 @@ function releaseTrailers(body) {
             return undefined;
         }
     }
-    return { version, baselineTag, head, ...(occurrence === undefined ? {} : { occurrence }) };
+    let excludedIssues;
+    if (excludedRaw !== undefined) {
+        const parsed = parseIssueNumberList(excludedRaw);
+        if (parsed === undefined)
+            return undefined;
+        excludedIssues = parsed;
+    }
+    return {
+        version,
+        baselineTag,
+        head,
+        ...(occurrence === undefined ? {} : { occurrence }),
+        ...(excludedIssues === undefined ? {} : { excludedIssues }),
+    };
 }
 function logRecords(text) {
     const records = [];
@@ -184,14 +213,16 @@ async function reconstructState(input) {
         const base = await input.git.run('git', ['rev-parse', '--verify', `refs/tags/${trailers.baselineTag}^{commit}`], options);
         if (base.exitCode !== 0)
             continue;
-        const expectedIssues = await canonicalIssuesOf({
+        const canonicalIssues = await canonicalIssuesOf({
             git: input.git,
             options,
             baselineTag: trailers.baselineTag,
-            sha: record.sha,
+            sha: trailers.head,
         });
-        if (expectedIssues === undefined)
+        if (canonicalIssues === undefined)
             continue;
+        const excluded = new Set(trailers.excludedIssues ?? []);
+        const expectedIssues = canonicalIssues.filter((issue) => !excluded.has(issue));
         const at = new Date(input.now).toISOString();
         return {
             schemaVersion: 1,

@@ -836,6 +836,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
       version,
       baselineTag,
       occurrence,
+      excludedIssues: plan.excludedIssues,
       expectedTree: prepared.tree,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })

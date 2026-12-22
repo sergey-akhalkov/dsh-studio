@@ -58,6 +58,8 @@ export interface ReleaseNotesDocumentExpectations {
     readonly baselineTag: string;
     readonly head: string;
     readonly repository?: string;
+    /** The exact eligible completed issue set the document must link. */
+    readonly issues?: readonly number[];
 }
 /**
  * Validate the entire notes document against the canonical Host layout for the

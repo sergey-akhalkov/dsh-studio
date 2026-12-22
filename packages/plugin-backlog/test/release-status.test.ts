@@ -283,7 +283,7 @@ describe('release reconciliation', () => {
       presentOnMain: true,
       log: `${COMMIT}\u001f${message}\u001e\n`,
       diffLog: `${proposal}\n`,
-      files: { [`${COMMIT}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
+      files: { [`${HEAD}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
       release: {},
       issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
     })
@@ -298,6 +298,32 @@ describe('release reconciliation', () => {
     expect(result.found).toBe(true)
     expect(result.phase).toBe('closing_issues')
     expect(result.observation.issues).toMatchObject({ total: 1, open: [7], closed: 0 })
+    expect((await readReleaseState(root))?.expectedIssues).toEqual([7])
+  })
+
+  it('excludes pinned completed issues when reconstructing missing local state', async () => {
+    const root = await tempRoot()
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nRelease-Excluded-Issues: 8\n`
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      presentOnMain: true,
+      log: `${COMMIT}\u001f${message}\u001e\n`,
+      diffLog: `${proposal}\n`,
+      files: { [`${HEAD}:${proposal}`]: '# Proposal\n\nFixes #7\nFixes #8\n' },
+      release: {},
+      issues: { 7: { number: 7, state: 'CLOSED', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.phase).toBe('completed')
     expect((await readReleaseState(root))?.expectedIssues).toEqual([7])
   })
 
@@ -801,7 +827,7 @@ describe('release reconciliation', () => {
       presentOnMain: true,
       log: `${COMMIT}\u001f${message}\u001e\n`,
       diffLog: `${proposal}\n`,
-      files: { [`${COMMIT}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
+      files: { [`${HEAD}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
       release: undefined,
     })
     const first = await statusRelease({

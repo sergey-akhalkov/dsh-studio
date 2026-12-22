@@ -17,9 +17,10 @@ export interface ReleaseCommitMessageInput {
   readonly baselineTag: string
   readonly head: string
   readonly occurrence?: string
+  readonly excludedIssues?: readonly number[]
 }
 
-/** The exact commit message of an automated release, with its three trailers. */
+/** The exact commit message of an automated release, with its required and optional trailers. */
 export function releaseCommitMessage(input: ReleaseCommitMessageInput): string {
   if (input.occurrence !== undefined) {
     const parsed = /^\d{4}-\d{2}-\d{2}$/u.test(input.occurrence)
@@ -33,9 +34,19 @@ export function releaseCommitMessage(input: ReleaseCommitMessageInput): string {
       throw new Error(`backlog release: occurrence "${input.occurrence}" is not a YYYY-MM-DD date`)
     }
   }
+  const excluded = [...new Set(input.excludedIssues ?? [])].sort((left, right) => left - right)
+  for (const issue of excluded) {
+    if (!Number.isSafeInteger(issue) || issue <= 0) {
+      throw new Error(
+        `backlog release: excluded issue ${String(issue)} is not a positive issue number`,
+      )
+    }
+  }
   const occurrence =
     input.occurrence === undefined ? '' : `Backlog-Occurrence: ${input.occurrence}\n`
-  return `release: ${input.version}\n\nBacklog-Release: ${input.version}\nRelease-Base: ${input.baselineTag}\nRelease-Head: ${input.head}\n${occurrence}`
+  const excludedLine =
+    excluded.length === 0 ? '' : `Release-Excluded-Issues: ${excluded.join(', ')}\n`
+  return `release: ${input.version}\n\nBacklog-Release: ${input.version}\nRelease-Base: ${input.baselineTag}\nRelease-Head: ${input.head}\n${occurrence}${excludedLine}`
 }
 
 export type CloseoutPreview =
@@ -101,6 +112,7 @@ export interface StageAndCommitInput {
   readonly version: string
   readonly baselineTag: string
   readonly occurrence?: string
+  readonly excludedIssues?: readonly number[]
   /** The tree SHA bound by preparation and validation. */
   readonly expectedTree?: string
   /** The installed app identity; read from the checkout when omitted. */
@@ -260,6 +272,7 @@ export async function stageAndCommitRelease(
         baselineTag: input.baselineTag,
         head: input.head,
         ...(input.occurrence === undefined ? {} : { occurrence: input.occurrence }),
+        ...(input.excludedIssues === undefined ? {} : { excludedIssues: input.excludedIssues }),
       }),
     ],
     { ...options, env: identityEnv },
