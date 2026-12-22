@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,6 +8,7 @@ import { parseBacklogConfig } from '../src/host/config.ts'
 import {
   initialReleaseState,
   readReleaseState,
+  releaseReportFile,
   updateReleaseState,
 } from '../src/host/release-state.ts'
 import { statusRelease } from '../src/host/release-status.ts'
@@ -863,5 +865,50 @@ describe('backlog_release Host tool', () => {
       expect((await readReleaseState(root))?.phase).toBe('prepared')
       expect(tokenCalls.count).toBe(1)
     }
+  })
+
+  it('rejects run ids over 128 characters before token mint or state mutation and accepts 128', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => ({
+      ...initialReleaseState({
+        repository: 'owner/repo',
+        occurrence: '2026-12-14',
+        runId: 'run-1',
+        baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+        head: HEAD,
+        version: '1.2.4',
+        expectedIssues: [7],
+        phase: 'prepared',
+        now: NOW,
+      }),
+      preparedCommit: COMMIT,
+      preparedTree: TREE,
+    }))
+    const config = parseBacklogConfig(
+      JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const stub = publishStub()
+    const tokenCalls = { count: 0 }
+    const tool = toolFor(root, stub, config, tokenCalls)
+    const tooLong = 'a'.repeat(129)
+    for (const action of ['prepare', 'publish', 'status'] as const) {
+      await expect(tool.execute({ action, runId: tooLong }, EXEC)).rejects.toThrow(/128/u)
+    }
+    expect(tokenCalls.count).toBe(0)
+    expect(stub.calls).toEqual([])
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'prepared',
+      preparedCommit: COMMIT,
+    })
+
+    const max = 'a'.repeat(128)
+    const published = (await tool.execute({ action: 'publish', runId: max }, EXEC)) as {
+      ok: boolean
+      phase?: string
+    }
+    expect(published).toMatchObject({ ok: true, phase: 'ci_pending' })
+    expect(await readReleaseState(root)).toMatchObject({ phase: 'ci_pending' })
+    expect(existsSync(releaseReportFile(root, `${max}-publish`))).toBe(true)
   })
 })

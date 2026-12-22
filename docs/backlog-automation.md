@@ -408,8 +408,10 @@ coordinates them and drafts the English summary. The Host owns every decision an
   and a clean tree, defers while another operation holds the checkout lock or a live review is
   running, pins the detached planned head, runs `pnpm release:prepare --version X.Y.Z`, accepts only
   the approved release outputs (version manifests, the lockfile, generated plugin/setup outputs, and
-  the intended notes file), rejects unexpected tracked/untracked changes or deletions, and cleans its
-  own failed preparation without deleting foreign files.
+  the intended notes file), rejects unexpected tracked/untracked changes or deletions, and rolls back
+  only content it can confirm as its own preparation. Cleanup restores its confirmed own index and
+  worktree changes relative to the planned head, deletes only its own confirmed untracked files, and
+  preserves detected foreign edits in approved paths for reconciliation and refusal.
 - **Complete local gate and guarded commit.** After preparation the Host runs, in order:
   `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
   `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and `pnpm issues:close`. The last
@@ -444,7 +446,10 @@ coordinates them and drafts the English summary. The Host owns every decision an
   observation never holds it.
 - **Recovery and escalation.** Durable state lives at `.dsh/backlog/release/state.json` and bounded
   per-run reports under `.dsh/backlog/release/reports/`; the state is atomically replaced under its
-  own state lock, excludes authentication material including structured or quoted JSON header values, and fails closed when corrupted. `status`
+  own state lock, excludes authentication material including structured or quoted JSON header
+  values, and fails closed when corrupted. Run ids are bounded to 128 safe characters, and each
+  derived report name is validated before a phase changes or publication intent is persisted.
+  `status`
   reconciles remote `main`, the release commit trailers, tags, GitHub Release, workflow runs, and
   issue states, and recovers a missing local state from a verified release commit on `origin/main`
   including its canonical completed issues. A recovered accepted release anchors the two-hour

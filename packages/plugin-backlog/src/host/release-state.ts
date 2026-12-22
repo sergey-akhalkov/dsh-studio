@@ -99,6 +99,28 @@ const MAX_ARRAY = 100
 const MAX_KEYS = 100
 // A report name adds "-publish" or "-status" to the up-to-128-character run id.
 const REPORT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,135}$/u
+/** The longest run id whose derived state, lock, and report names stay bounded. */
+export const RELEASE_RUN_ID_MAX_LENGTH = 128
+const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u
+
+/**
+ * Validate a trimmed run id and the report name derived from it for one action.
+ * Returns the reason it is unusable, or undefined when both are valid.
+ */
+export function releaseRunIdProblem(
+  runId: string,
+  action: 'prepare' | 'publish' | 'status',
+): string | undefined {
+  if (runId === '') return 'the run id is empty'
+  if (runId.length > RELEASE_RUN_ID_MAX_LENGTH || !RUN_ID.test(runId)) {
+    return `the run id "${runId}" must be 1-${String(RELEASE_RUN_ID_MAX_LENGTH)} letters, digits, ".", "_", or "-" starting with a letter or digit`
+  }
+  const suffix = action === 'prepare' ? '' : `-${action}`
+  if (!REPORT_NAME.test(`${runId}${suffix}`)) {
+    return `the run id "${runId}" does not produce a usable ${action} report name`
+  }
+  return undefined
+}
 
 /** Remove authentication material from diagnostic strings before persisting them. */
 export function redactReleaseSecrets(text: string): string {
@@ -201,6 +223,7 @@ function validateState(raw: unknown, file: string): ReleaseState {
   const repository = typeof raw.repository === 'string' ? raw.repository : ''
   const occurrence = nonEmptyString(raw.occurrence, 'occurrence')
   const runId = nonEmptyString(raw.runId, 'runId')
+  if (!RUN_ID.test(runId)) fail(`the state "${file}" carries an unusable runId`)
   const head = typeof raw.head === 'string' && /^[0-9a-f]{40}$/u.test(raw.head) ? raw.head : ''
   if (head === '') fail(`the state "${file}" carries no valid head commit`)
   if (typeof raw.version !== 'string') fail(`the state "${file}" carries no version`)

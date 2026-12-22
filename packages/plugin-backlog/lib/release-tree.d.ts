@@ -1,4 +1,6 @@
 import { type CommandRunner } from './command.js';
+/** Hash one prepared content version; cleanup restores only content still matching its hash. */
+export declare function releaseContentDigest(content: string | Uint8Array): string;
 export interface ReleasePreparationInput {
     readonly root: string;
     readonly git: CommandRunner;
@@ -19,6 +21,8 @@ export interface PreparedReleaseTree {
     readonly notesFile: string;
     readonly tree?: string;
     readonly unexpected: readonly string[];
+    /** Digests of approved paths whose content was confirmed as this preparation's own. */
+    readonly owned: Readonly<Record<string, string>>;
 }
 /** One `git status --porcelain -z` entry. */
 export interface ReleaseOutputEntry {

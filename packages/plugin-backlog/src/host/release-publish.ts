@@ -9,6 +9,7 @@ import {
   type ReleaseState,
   type ReleaseWorkflowRun,
   readReleaseState,
+  releaseRunIdProblem,
   updateReleaseState,
   writeReleaseReport,
 } from './release-state.js'
@@ -419,6 +420,8 @@ export async function publishPreparedRelease(
   const runId = input.runId.trim()
   if (runId === '')
     return { ok: false, reason: 'publish needs the runId that holds the checkout lock' }
+  const runIdProblem = releaseRunIdProblem(runId, 'publish')
+  if (runIdProblem !== undefined) return { ok: false, reason: runIdProblem }
   const jobId = typeof input.jobId === 'string' ? input.jobId : ''
   const readConfigAt = (root: string): BacklogConfig =>
     input.readConfig !== undefined

@@ -1,9 +1,11 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
-import { commandInvocation } from '../src/host/command.ts'
+import { commandInvocation, defaultCommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import { prepareRelease, RELEASE_GATE_STEPS, runReleaseGate } from '../src/host/release-gate.ts'
 import { releaseEvidence, renderReleaseNotes } from '../src/host/release-notes.ts'
@@ -97,6 +99,77 @@ function gateRunner(options: { readonly failAt?: number; readonly closeout?: str
 
 function enabledConfig(root: string) {
   return parseBacklogConfig(JSON.stringify({ jobs: [{ id: 'release', enabled: true }] }), root)
+}
+
+function gitOutput(cwd: string, args: readonly string[]): string {
+  const result = spawnSync('git', [...args], { cwd, encoding: 'utf8' })
+  if (result.status !== 0) {
+    throw new Error(`git ${args.join(' ')} failed: ${String(result.stderr)}`)
+  }
+  return result.stdout.trim()
+}
+
+async function isolatedAutomationRepo(): Promise<{ root: string; head: string }> {
+  const base = await mkdtemp(join(tmpdir(), 'backlog-release-cleanup-'))
+  cleanups.push(async () => {
+    await rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
+  const remote = join(base, 'remote.git')
+  const seed = join(base, 'seed')
+  const root = join(base, 'automation')
+  await mkdir(remote, { recursive: true })
+  await mkdir(seed, { recursive: true })
+  gitOutput(remote, ['init', '--bare', '-q'])
+  gitOutput(seed, ['init', '-q', '-b', 'main'])
+  gitOutput(seed, ['config', 'user.email', 'fixture@example.com'])
+  gitOutput(seed, ['config', 'user.name', 'fixture'])
+  const manifest = (version: string, description?: string): string =>
+    `${JSON.stringify({ name: 'fixture', version, ...(description === undefined ? {} : { description }) }, null, 2)}\n`
+  await writeFile(join(seed, '.gitignore'), 'node_modules/\n.dsh/\n', 'utf8')
+  await writeFile(join(seed, 'package.json'), manifest('1.2.3', 'original description'), 'utf8')
+  await mkdir(join(seed, 'packages', 'setup'), { recursive: true })
+  await writeFile(join(seed, 'packages', 'setup', 'package.json'), manifest('1.2.3'), 'utf8')
+  await mkdir(join(seed, 'docs', 'release-notes'), { recursive: true })
+  await writeFile(join(seed, 'docs', 'release-notes', 'README.md'), '# Notes\n', 'utf8')
+  await writeFile(join(seed, 'README.md'), '# Fixture\n', 'utf8')
+  gitOutput(seed, ['add', '-A'])
+  gitOutput(seed, ['commit', '-q', '-m', 'chore: seed release baseline'])
+  gitOutput(seed, ['tag', 'v1.2.3'])
+  await writeFile(join(seed, 'docs.md'), 'Window change.\n', 'utf8')
+  gitOutput(seed, ['add', '-A'])
+  gitOutput(seed, ['commit', '-q', '-m', 'docs: describe the release'])
+  gitOutput(seed, ['remote', 'add', 'origin', remote])
+  gitOutput(seed, ['push', '-q', 'origin', 'main', '--tags'])
+  gitOutput(base, ['clone', '-q', '-b', 'main', remote, root])
+  gitOutput(root, ['config', 'user.email', 'fixture@example.com'])
+  gitOutput(root, ['config', 'user.name', 'fixture'])
+  await mkdir(join(root, 'node_modules'), { recursive: true })
+  const head = gitOutput(root, ['rev-parse', 'HEAD'])
+  return { root, head }
+}
+
+function isolatedRunner(
+  onPrepare: (root: string, version: string) => Promise<void>,
+): CommandRunner {
+  return {
+    async run(command, args, options): Promise<CommandResult> {
+      if (command === process.execPath) {
+        const script = args[0] ?? ''
+        if (script.endsWith('release-window.ts')) {
+          const root = options?.cwd ?? process.cwd()
+          const head = gitOutput(root, ['rev-parse', 'origin/main'])
+          return ok(JSON.stringify({ from: 'v1.2.3', to: head, changes: [], issues: [] }))
+        }
+        if (script.endsWith('release-prepare.ts')) {
+          const version = args[args.indexOf('--version') + 1] ?? ''
+          await onPrepare(options?.cwd ?? '', version)
+          return ok()
+        }
+      }
+      if (args.join(' ').includes('issues:close')) return ok('[]')
+      return ok()
+    },
+  }
 }
 
 describe('complete local release gate', () => {
@@ -815,5 +888,124 @@ describe('isolated release preparation preflight', () => {
     expect(state?.escalation).toBeUndefined()
     expect(state?.timestamps.pushedAt).toBeUndefined()
     expect(state?.timestamps.createdAt).not.toBe(oldAt)
+  })
+
+  it('rejects a run id over 128 characters before any checkout or state write', async () => {
+    const root = await tempRoot()
+    const git = new Stub(() => ok())
+    const runner = new Stub(() => ok())
+    const result = await prepareRelease({
+      root,
+      git,
+      runner,
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      runId: 'a'.repeat(129),
+      lockWaitMs: 0,
+    })
+    expect(result).toMatchObject({ ok: false })
+    expect(result.reason).toMatch(/128/u)
+    expect(git.calls).toEqual([])
+    expect(runner.calls).toEqual([])
+    expect(await readReleaseState(root)).toBeUndefined()
+  })
+
+  it('preserves a foreign manifest edit when preparation refuses its own failed tree', async () => {
+    const { root } = await isolatedAutomationRepo()
+    const runner = isolatedRunner(async (cwd, version) => {
+      const rootFile = join(cwd, 'package.json')
+      const rootManifest = JSON.parse(await readFile(rootFile, 'utf8')) as Record<string, unknown>
+      await writeFile(
+        rootFile,
+        `${JSON.stringify({ ...rootManifest, version, description: 'foreign edit retained' }, null, 2)}\n`,
+        'utf8',
+      )
+      const setupFile = join(cwd, 'packages', 'setup', 'package.json')
+      const setupManifest = JSON.parse(await readFile(setupFile, 'utf8')) as Record<string, unknown>
+      await writeFile(
+        setupFile,
+        `${JSON.stringify({ ...setupManifest, version }, null, 2)}\n`,
+        'utf8',
+      )
+    })
+    const result = await prepareRelease({
+      root,
+      git: defaultCommandRunner,
+      runner,
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'foreign-edit',
+      summary: 'A compatible patch release.',
+      now: Date.parse('2026-12-14T06:15:00.000Z'),
+      lockWaitMs: 0,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain('beyond its version and workspace dependency references')
+    const rootManifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as Record<
+      string,
+      unknown
+    >
+    expect(rootManifest).toMatchObject({ version: '1.2.4', description: 'foreign edit retained' })
+    const setupManifest = JSON.parse(
+      await readFile(join(root, 'packages', 'setup', 'package.json'), 'utf8'),
+    ) as Record<string, unknown>
+    expect(setupManifest.version).toBe('1.2.3')
+    expect(existsSync(join(root, 'docs', 'release-notes', 'v1.2.4.md'))).toBe(false)
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      lastErrorStage: 'prepare',
+    })
+  })
+
+  it('restores confirmed indexed notes and leaves a clean checkout when the commit is refused', async () => {
+    const { root, head } = await isolatedAutomationRepo()
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      appAccountId: 4242,
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const runner = isolatedRunner(async (cwd, version) => {
+      for (const file of [
+        join(cwd, 'package.json'),
+        join(cwd, 'packages', 'setup', 'package.json'),
+      ]) {
+        const manifest = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
+        await writeFile(file, `${JSON.stringify({ ...manifest, version }, null, 2)}\n`, 'utf8')
+      }
+    })
+    const git: CommandRunner = {
+      run(command, args, options) {
+        if (command === 'git' && args[0] === 'commit')
+          return Promise.resolve(failed('commit refused'))
+        return defaultCommandRunner.run(command, args, options)
+      },
+    }
+    const result = await prepareRelease({
+      root,
+      git,
+      runner,
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'commit-refusal',
+      summary: 'A compatible patch release.',
+      now: Date.parse('2026-12-14T06:15:00.000Z'),
+      lockWaitMs: 0,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain('commit refused')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      lastErrorStage: 'commit',
+    })
+    expect(gitOutput(root, ['status', '--porcelain'])).toBe('')
+    expect(gitOutput(root, ['diff', '--cached', '--name-only'])).toBe('')
+    expect(gitOutput(root, ['rev-parse', 'HEAD'])).toBe(head)
+    expect(existsSync(join(root, 'docs', 'release-notes', 'v1.2.4.md'))).toBe(false)
+    expect(
+      JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as Record<string, unknown>,
+    ).toMatchObject({ version: '1.2.3' })
   })
 })

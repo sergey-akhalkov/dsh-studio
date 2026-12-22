@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { type Dirent, existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -34,6 +34,15 @@ const DEPENDENCY_SECTIONS = [
 ] as const
 
 const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u
+const MANIFEST_PATH = /^(?:package\.json|packages\/[^/]+\/package\.json)$/u
+
+/** Hash one prepared content version; cleanup restores only content still matching its hash. */
+export function releaseContentDigest(content: string | Uint8Array): string {
+  const hash = createHash('sha256')
+  if (typeof content === 'string') hash.update(content, 'utf8')
+  else hash.update(content)
+  return hash.digest('hex')
+}
 
 export interface ReleasePreparationInput {
   readonly root: string
@@ -56,6 +65,8 @@ export interface PreparedReleaseTree {
   readonly notesFile: string
   readonly tree?: string
   readonly unexpected: readonly string[]
+  /** Digests of approved paths whose content was confirmed as this preparation's own. */
+  readonly owned: Readonly<Record<string, string>>
 }
 
 /** One `git status --porcelain -z` entry. */
@@ -312,6 +323,68 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+async function workspacePackageNames(root: string): Promise<Set<string>> {
+  const packageDirs = await readdir(join(root, 'packages'), { withFileTypes: true }).catch(() => [])
+  const names = new Set<string>()
+  for (const entry of packageDirs) {
+    if (!entry.isDirectory() || entry.name === 'setup') continue
+    try {
+      const parsed = JSON.parse(
+        await readFile(join(root, 'packages', entry.name, 'package.json'), 'utf8'),
+      ) as unknown
+      if (isRecord(parsed) && typeof parsed.name === 'string') names.add(parsed.name)
+    } catch {
+      // A missing or unreadable manifest is reported by the version check.
+    }
+  }
+  return names
+}
+
+type ExpectedManifest =
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly problem: string }
+
+async function expectedManifestText(
+  input: { readonly git: CommandRunner; readonly head: string },
+  path: string,
+  workspaceNames: ReadonlySet<string>,
+  options: { readonly cwd: string; readonly signal?: AbortSignal },
+  version: string,
+): Promise<ExpectedManifest> {
+  const base = await input.git.run('git', ['show', `${input.head}:${path}`], options)
+  if (base.exitCode !== 0) {
+    return {
+      ok: false,
+      problem: `the manifest ${path} at ${input.head} could not be read: ${firstLine(base.stderr)}`,
+    }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(base.stdout)
+  } catch {
+    return { ok: false, problem: `the manifest ${path} at ${input.head} is not valid JSON` }
+  }
+  if (!isRecord(parsed)) {
+    return { ok: false, problem: `the manifest ${path} at ${input.head} is not an object` }
+  }
+  const expected: Record<string, unknown> = structuredClone(parsed)
+  expected['version'] = version
+  for (const section of DEPENDENCY_SECTIONS) {
+    if (!isRecord(expected[section])) continue
+    const dependencies = expected[section] as Record<string, unknown>
+    for (const [name, specifier] of Object.entries(dependencies)) {
+      if (
+        workspaceNames.has(name) &&
+        typeof specifier === 'string' &&
+        EXACT_VERSION.test(specifier)
+      ) {
+        dependencies[name] = version
+      }
+    }
+  }
+  return { ok: true, text: `${JSON.stringify(expected, null, 2)}\n` }
+}
+
 /** Check every changed handwritten manifest differs from H only by version and exact workspace refs. */
 async function manifestChangeProblem(
   input: ReleasePreparationInput,
@@ -319,58 +392,70 @@ async function manifestChangeProblem(
   options: { readonly cwd: string; readonly signal?: AbortSignal },
   version: string,
 ): Promise<string | undefined> {
-  const changed = entries
-    .map((entry) => entry.path)
-    .filter((path) => /^(?:package\.json|packages\/[^/]+\/package\.json)$/u.test(path))
+  const changed = entries.map((entry) => entry.path).filter((path) => MANIFEST_PATH.test(path))
   if (changed.length === 0) return undefined
-  const packageDirs = await readdir(join(input.root, 'packages'), { withFileTypes: true }).catch(
-    () => [],
-  )
-  const workspaceNames = new Set<string>()
-  for (const entry of packageDirs) {
-    if (!entry.isDirectory() || entry.name === 'setup') continue
-    try {
-      const parsed = JSON.parse(
-        await readFile(join(input.root, 'packages', entry.name, 'package.json'), 'utf8'),
-      ) as unknown
-      if (isRecord(parsed) && typeof parsed.name === 'string') workspaceNames.add(parsed.name)
-    } catch {
-      // A missing or unreadable manifest is reported by the version check.
-    }
-  }
+  const workspaceNames = await workspacePackageNames(input.root)
   for (const path of changed) {
-    const base = await input.git.run('git', ['show', `${input.head}:${path}`], options)
-    if (base.exitCode !== 0) {
-      return `the manifest ${path} at ${input.head} could not be read: ${firstLine(base.stderr)}`
-    }
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(base.stdout)
-    } catch {
-      return `the manifest ${path} at ${input.head} is not valid JSON`
-    }
-    if (!isRecord(parsed)) return `the manifest ${path} at ${input.head} is not an object`
-    const expected: Record<string, unknown> = structuredClone(parsed)
-    expected['version'] = version
-    for (const section of DEPENDENCY_SECTIONS) {
-      if (!isRecord(expected[section])) continue
-      const dependencies = expected[section] as Record<string, unknown>
-      for (const [name, specifier] of Object.entries(dependencies)) {
-        if (
-          workspaceNames.has(name) &&
-          typeof specifier === 'string' &&
-          EXACT_VERSION.test(specifier)
-        ) {
-          dependencies[name] = version
-        }
-      }
-    }
+    const expected = await expectedManifestText(input, path, workspaceNames, options, version)
+    if (!expected.ok) return expected.problem
     const current = await readFile(join(input.root, path), 'utf8')
-    if (current !== `${JSON.stringify(expected, null, 2)}\n`) {
+    if (current !== expected.text) {
       return `the manifest ${path} carries changes beyond its version and workspace dependency references`
     }
   }
   return undefined
+}
+
+/**
+ * Capture the content this preparation can claim as its own. Manifests must
+ * match the exact version transform of H, notes must match what the Host wrote,
+ * and generated outputs are bound to the bytes present after release:prepare.
+ */
+async function captureOwnedContent(input: {
+  readonly root: string
+  readonly git: CommandRunner
+  readonly head: string
+  readonly version: string
+  readonly notesPath: string
+  readonly notesText: string | undefined
+  readonly entries: readonly ReleaseOutputEntry[]
+  readonly options: { readonly cwd: string; readonly signal?: AbortSignal }
+}): Promise<Record<string, string>> {
+  const approved = approvedReleaseOutputs(input.version, input.root)
+  const workspaceNames = await workspacePackageNames(input.root)
+  const owned: Record<string, string> = {}
+  for (const entry of input.entries) {
+    if (entry.status.includes('D') || entry.status.includes('R')) continue
+    const path = entry.path
+    if (path !== input.notesPath && !approved(path)) continue
+    let content: Buffer
+    try {
+      content = await readFile(join(input.root, ...path.split('/')))
+    } catch {
+      continue
+    }
+    if (path === input.notesPath) {
+      if (input.notesText !== undefined && content.toString('utf8') === input.notesText) {
+        owned[path] = releaseContentDigest(content)
+      }
+      continue
+    }
+    if (MANIFEST_PATH.test(path)) {
+      const expected = await expectedManifestText(
+        input,
+        path,
+        workspaceNames,
+        input.options,
+        input.version,
+      )
+      if (expected.ok && content.toString('utf8') === expected.text) {
+        owned[path] = releaseContentDigest(content)
+      }
+      continue
+    }
+    owned[path] = releaseContentDigest(content)
+  }
+  return owned
 }
 
 /** Compute the exact tree of the prepared worktree against `head` without touching the real index. */
@@ -409,6 +494,7 @@ function failed(
   notesPath: string,
   reason: string,
   unexpected: readonly string[] = [],
+  owned: Readonly<Record<string, string>> = {},
 ): PreparedReleaseTree {
   return {
     ok: false,
@@ -418,6 +504,7 @@ function failed(
     notesPath,
     notesFile: notesPath === '' ? '' : join(input.root, notesPath),
     unexpected,
+    owned,
   }
 }
 
@@ -492,35 +579,45 @@ export async function prepareReleaseTree(
     [join(input.root, 'scripts', 'release-prepare.ts'), '--version', version],
     options,
   )
+  const ownedAfterFailure = async (
+    notesText: string | undefined,
+  ): Promise<Record<string, string>> => {
+    const status = await input.git
+      .run('git', ['status', '--porcelain', '-z'], options)
+      .catch(() => undefined)
+    if (status === undefined || status.exitCode !== 0) return {}
+    return captureOwnedContent({
+      root: input.root,
+      git: input.git,
+      head: input.head,
+      version,
+      notesPath,
+      notesText,
+      entries: parseStatus(status.stdout),
+      options,
+    })
+  }
   if (prepared.exitCode !== 0) {
-    return failed(input, notesPath, `release:prepare failed: ${firstLine(prepared.stderr)}`)
+    return failed(
+      input,
+      notesPath,
+      `release:prepare failed: ${firstLine(prepared.stderr)}`,
+      [],
+      await ownedAfterFailure(undefined),
+    )
   }
   const notesFile = join(input.root, notesPath)
+  const notesText = input.notes.endsWith('\n') ? input.notes : `${input.notes}\n`
   try {
     await mkdir(dirname(notesFile), { recursive: true })
-    await writeFile(
-      notesFile,
-      input.notes.endsWith('\n') ? input.notes : `${input.notes}\n`,
-      'utf8',
-    )
+    await writeFile(notesFile, notesText, 'utf8')
   } catch (error) {
     return failed(
       input,
       notesPath,
       `the release notes could not be written: ${error instanceof Error ? error.message : String(error)}`,
-    )
-  }
-
-  const mismatched = (await packageVersions(input.root)).filter(
-    (entry) => entry.version !== version,
-  )
-  if (mismatched.length > 0) {
-    return failed(
-      input,
-      notesPath,
-      `the release version is not consistent: ${mismatched
-        .map((entry) => `${entry.path} is ${entry.version ?? 'unreadable'}`)
-        .join(', ')}`,
+      [],
+      await ownedAfterFailure(notesText),
     )
   }
 
@@ -533,6 +630,30 @@ export async function prepareReleaseTree(
     )
   }
   const entries = parseStatus(status.stdout)
+  const owned = await captureOwnedContent({
+    root: input.root,
+    git: input.git,
+    head: input.head,
+    version,
+    notesPath,
+    notesText,
+    entries,
+    options,
+  })
+  const mismatched = (await packageVersions(input.root)).filter(
+    (entry) => entry.version !== version,
+  )
+  if (mismatched.length > 0) {
+    return failed(
+      input,
+      notesPath,
+      `the release version is not consistent: ${mismatched
+        .map((entry) => `${entry.path} is ${entry.version ?? 'unreadable'}`)
+        .join(', ')}`,
+      [],
+      owned,
+    )
+  }
   const problems = releaseOutputProblems(entries, version, input.root)
   if (problems.length > 0) {
     const approved = approvedReleaseOutputs(version, input.root)
@@ -541,17 +662,47 @@ export async function prepareReleaseTree(
       notesPath,
       `the prepared tree carries unexpected changes: ${problems.join('; ')}`,
       entries.filter((entry) => !approved(entry.path)).map((entry) => entry.path),
+      owned,
     )
   }
   if (!entries.some((entry) => entry.path === 'package.json')) {
-    return failed(input, notesPath, 'release:prepare changed no package version')
+    return failed(input, notesPath, 'release:prepare changed no package version', [], owned)
   }
   if (!entries.some((entry) => entry.path === notesPath)) {
-    return failed(input, notesPath, 'the prepared tree does not carry its release notes file')
+    return failed(
+      input,
+      notesPath,
+      'the prepared tree does not carry its release notes file',
+      [],
+      owned,
+    )
   }
   const manifestProblem = await manifestChangeProblem(input, entries, options, version)
   if (manifestProblem !== undefined) {
-    return failed(input, notesPath, manifestProblem)
+    return failed(input, notesPath, manifestProblem, [], owned)
+  }
+  for (const [path, digest] of Object.entries(owned)) {
+    let current: Buffer
+    try {
+      current = await readFile(join(input.root, ...path.split('/')))
+    } catch {
+      return failed(
+        input,
+        notesPath,
+        `the prepared path ${path} disappeared after its release content was confirmed`,
+        [],
+        owned,
+      )
+    }
+    if (releaseContentDigest(current) !== digest) {
+      return failed(
+        input,
+        notesPath,
+        `the prepared path ${path} changed after its release content was confirmed`,
+        [],
+        owned,
+      )
+    }
   }
   const tree = await preparedTreeSha({
     root: input.root,
@@ -561,7 +712,13 @@ export async function prepareReleaseTree(
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   if (tree === undefined) {
-    return failed(input, notesPath, 'the prepared release tree could not be bound to a tree SHA')
+    return failed(
+      input,
+      notesPath,
+      'the prepared release tree could not be bound to a tree SHA',
+      [],
+      owned,
+    )
   }
   return {
     ok: true,
@@ -571,5 +728,6 @@ export async function prepareReleaseTree(
     notesFile,
     tree,
     unexpected: [],
+    owned,
   }
 }

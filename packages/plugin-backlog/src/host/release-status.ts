@@ -13,6 +13,7 @@ import {
   type ReleaseState,
   type ReleaseWorkflowRun,
   readReleaseState,
+  releaseRunIdProblem,
   updateReleaseState,
   writeReleaseReport,
 } from './release-state.js'
@@ -820,6 +821,11 @@ export interface StatusReleaseResult {
 
 /** Reconcile one release, persist its phase and report, and ensure one incident if needed. */
 export async function statusRelease(input: StatusReleaseInput): Promise<StatusReleaseResult> {
+  const requestedRunId = input.runId?.trim()
+  if (requestedRunId !== undefined && requestedRunId !== '') {
+    const runIdProblem = releaseRunIdProblem(requestedRunId, 'status')
+    if (runIdProblem !== undefined) fail(runIdProblem)
+  }
   const nowMs = input.now ?? Date.now()
   const nowIso = new Date(nowMs).toISOString()
   let settled:
@@ -932,7 +938,7 @@ export async function statusRelease(input: StatusReleaseInput): Promise<StatusRe
       if (saved !== undefined) finalState = saved
     }
   }
-  const reportRunId = `${input.runId?.trim() || current.runId}-status`
+  const reportRunId = `${requestedRunId || current.runId}-status`
   await writeReleaseReport(input.root, reportRunId, {
     action: 'status',
     phase: finalState.phase,

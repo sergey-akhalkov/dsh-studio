@@ -44,13 +44,19 @@ The default release recurrence SHALL consist of `DTSTART:20260101T061500Z` follo
 
 ### Requirement: Release Host tool
 
-The plugin SHALL register `backlog_release` with `plan`, `prepare`, `publish`, and `status` actions. The Host SHALL enforce release decisions and mutation guards. The `plan` action SHALL support inspection without public writes, package preparation, or release publication.
+The plugin SHALL register `backlog_release` with `plan`, `prepare`, `publish`, and `status` actions. The Host SHALL enforce release decisions and mutation guards. Run ids SHALL be bounded to at most 128 safe characters, and each derived report name SHALL be validated before acquiring the checkout lock, minting a token, or changing release state or phase. The `plan` action SHALL support inspection without public writes, package preparation, or release publication.
 
 #### Scenario: Inspecting a release before activation
 
 - **WHEN** the owner invokes `plan` while scheduled release initiation is disabled
 - **THEN** the Host returns the release window, proposed version, eligible issues, and blockers
 - **AND** it creates no commit, push, tag, release, or issue comment
+
+#### Scenario: A run id exceeds the bounded report name
+
+- **WHEN** `prepare`, `publish`, or `status` receives a run id longer than 128 characters or one that produces an unusable derived report name
+- **THEN** the Host rejects it before acquiring the checkout lock, minting a token, or changing release state or phase
+- **AND** any existing release state remains preserved
 
 ### Requirement: Published release window
 
@@ -194,7 +200,7 @@ Each automated release SHALL include a tracked `docs/release-notes/v<V>.md` file
 
 ### Requirement: Isolated release preparation
 
-Release preparation SHALL use the dedicated automation checkout and existing checkout lock for HEAD and index mutations. It SHALL start from the pinned remote head, require a clean checkout, preserve the owner's working copy, and defer builds that would interrupt an active review.
+Release preparation SHALL use the dedicated automation checkout and existing checkout lock for HEAD and index mutations. It SHALL start from the pinned remote head, require a clean checkout, preserve the owner's working copy, and defer builds that would interrupt an active review. Failed cleanup SHALL restore only content confirmed as its own preparation in both the index and worktree and SHALL preserve detected foreign edits for reconciliation.
 
 #### Scenario: The automation checkout is occupied
 
@@ -205,6 +211,18 @@ Release preparation SHALL use the dedicated automation checkout and existing che
 
 - **WHEN** preparing a release would rebuild code used by an active review
 - **THEN** preparation defers until the build can run safely
+
+#### Scenario: A foreign edit appears during preparation
+
+- **WHEN** preparation detects a change in an approved path that is not its own confirmed content
+- **THEN** the Host refuses the prepared tree
+- **AND** cleanup preserves that foreign edit in the working tree
+
+#### Scenario: A release commit is refused after notes are staged
+
+- **WHEN** the guarded release commit fails after the Host staged the prepared files
+- **THEN** cleanup restores the index and worktree relative to the planned head for its own confirmed files
+- **AND** the checkout is clean for the next preparation
 
 ### Requirement: Complete local release gate
 
