@@ -47,7 +47,7 @@ describe('release-prepare closeout preview', () => {
       expect(releaseWindow.archivedChanges).toHaveBeenCalledWith(root, 'v1.0.0', 'HEAD')
       expect(vi.mocked(execFileSync)).toHaveBeenCalledWith(
         process.execPath,
-        [join(root, 'scripts', 'generate.ts')],
+        [join(root, 'scripts', 'generate.ts'), '--guard'],
         { cwd: root, stdio: 'inherit' },
       )
       expect(vi.mocked(execFileSync)).toHaveBeenCalledWith(

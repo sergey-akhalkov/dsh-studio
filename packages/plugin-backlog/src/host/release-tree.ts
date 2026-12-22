@@ -163,12 +163,45 @@ interface RuntimeDependencyOutputs {
   readonly digests: ReadonlyMap<string, string>
 }
 
+interface RuntimePlugin {
+  readonly dir: string
+  readonly manifest: Record<string, unknown>
+}
+
+/** Plugin packages as the generator selects them, from the current working tree. */
+function workingRuntimePlugins(root: string): RuntimePlugin[] {
+  const packagesRoot = join(root, 'packages')
+  let entries: Dirent[] = []
+  try {
+    entries = readdirSync(packagesRoot, { withFileTypes: true })
+  } catch {
+    entries = []
+  }
+  const plugins: RuntimePlugin[] = []
+  for (const entry of entries
+    .filter((candidate) => candidate.isDirectory() && candidate.name !== 'setup')
+    .sort((left, right) => left.name.localeCompare(right.name))) {
+    const dir = join(packagesRoot, entry.name)
+    const manifest = manifestOf(dir)
+    if (manifest === undefined) continue
+    const dsh = manifest.dsh
+    if (!isRecord(dsh) || dsh.bundle === undefined) continue
+    plugins.push({ dir, manifest })
+  }
+  return plugins
+}
+
 /**
  * Derive the vendored runtime dependency outputs from the same installed
- * packages and dependency traversal that `scripts/lib/generate.ts` composes.
- * A path that no installed dependency package provides is never approved.
+ * packages, plugin selection, and dependency traversal that
+ * `scripts/lib/generate.ts` composes. The setup manifest never adds dependencies:
+ * the generator hoists them from plugin packages only, so a foreign dependency
+ * in `packages/setup/package.json` cannot expand the owned file set.
  */
-function runtimeDependencyOutputs(root: string): RuntimeDependencyOutputs {
+function runtimeDependencyOutputs(
+  root: string,
+  plugins: readonly RuntimePlugin[] = workingRuntimePlugins(root),
+): RuntimeDependencyOutputs {
   const resolved = new Map<string, string>()
   const store = join(root, 'node_modules', '.pnpm')
   const storeCandidates = (name: string): string[] => {
@@ -208,30 +241,10 @@ function runtimeDependencyOutputs(root: string): RuntimeDependencyOutputs {
       ])
     }
   }
-  const packagesRoot = join(root, 'packages')
-  let packageEntries: Dirent[] = []
-  try {
-    packageEntries = readdirSync(packagesRoot, { withFileTypes: true })
-  } catch {
-    packageEntries = []
-  }
-  const packageDirs = packageEntries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => ({ name: entry.name, dir: join(packagesRoot, entry.name) }))
-    .sort((left, right) => left.name.localeCompare(right.name))
-  for (const pkg of packageDirs) {
-    if (pkg.name === 'setup') continue
-    const manifest = manifestOf(pkg.dir)
-    if (!isRecord(manifest?.dependencies)) continue
-    for (const name of Object.keys(manifest.dependencies)) {
+  for (const pkg of plugins) {
+    if (!isRecord(pkg.manifest.dependencies)) continue
+    for (const name of Object.keys(pkg.manifest.dependencies)) {
       add(name, [join(pkg.dir, 'node_modules', name), join(root, 'node_modules', name)])
-    }
-  }
-  const setupManifest = manifestOf(join(packagesRoot, 'setup'))
-  if (isRecord(setupManifest?.dependencies)) {
-    for (const name of Object.keys(setupManifest.dependencies)) {
-      if (name.startsWith('@dsh-studio/')) continue
-      add(name, [join(root, 'node_modules', name)])
     }
   }
   const paths = new Set<string>()
@@ -375,25 +388,27 @@ function approvedReleasePaths(root: string, version: string): Set<string> {
 }
 
 /** Whether one changed path belongs to the approved release output set. */
-export function approvedReleaseOutputs(
-  version: string,
-  root: string = process.cwd(),
+function approvedOutputsFor(
+  allowed: ReadonlySet<string>,
+  runtime: RuntimeDependencyOutputs,
 ): (path: string) => boolean {
-  const allowed = approvedReleasePaths(root, version)
-  const runtime = runtimeDependencyOutputs(root)
   return (path) =>
     allowed.has(path) ||
     /^packages\/[^/]+\/(?:package\.json|cordis\.patch\.yml)$/u.test(path) ||
     runtime.paths.has(path)
 }
 
-/** Every path the prepared tree may not contain, with the change it would carry. */
-export function releaseOutputProblems(
-  entries: readonly ReleaseOutputEntry[],
+export function approvedReleaseOutputs(
   version: string,
   root: string = process.cwd(),
+): (path: string) => boolean {
+  return approvedOutputsFor(approvedReleasePaths(root, version), runtimeDependencyOutputs(root))
+}
+
+function outputProblems(
+  entries: readonly ReleaseOutputEntry[],
+  approved: (path: string) => boolean,
 ): string[] {
-  const approved = approvedReleaseOutputs(version, root)
   const problems: string[] = []
   for (const entry of entries) {
     const change = entry.status.trim()
@@ -406,6 +421,15 @@ export function releaseOutputProblems(
     }
   }
   return problems
+}
+
+/** Every path the prepared tree may not contain, with the change it would carry. */
+export function releaseOutputProblems(
+  entries: readonly ReleaseOutputEntry[],
+  version: string,
+  root: string = process.cwd(),
+): string[] {
+  return outputProblems(entries, approvedReleaseOutputs(version, root))
 }
 
 interface PackageVersion {
@@ -457,6 +481,38 @@ async function workspacePackageNames(root: string): Promise<Set<string>> {
     }
   }
   return names
+}
+
+/** Plugin manifests of the planned head H, selected as the generator selects packages. */
+async function plannedRuntimePlugins(
+  input: { readonly root: string; readonly git: CommandRunner; readonly head: string },
+  options: { readonly cwd: string; readonly signal?: AbortSignal },
+): Promise<RuntimePlugin[]> {
+  const packagesRoot = join(input.root, 'packages')
+  const listed = await readdir(packagesRoot, { withFileTypes: true }).catch(() => [])
+  const entries = listed
+    .filter((entry) => entry.isDirectory() && entry.name !== 'setup')
+    .sort((left, right) => left.name.localeCompare(right.name))
+  const plugins: RuntimePlugin[] = []
+  for (const entry of entries) {
+    const shown = await input.git.run(
+      'git',
+      ['show', `${input.head}:packages/${entry.name}/package.json`],
+      options,
+    )
+    if (shown.exitCode !== 0) continue
+    let manifest: unknown
+    try {
+      manifest = JSON.parse(shown.stdout)
+    } catch {
+      continue
+    }
+    if (!isRecord(manifest)) continue
+    const dsh = manifest.dsh
+    if (!isRecord(dsh) || dsh.bundle === undefined) continue
+    plugins.push({ dir: join(packagesRoot, entry.name), manifest })
+  }
+  return plugins
 }
 
 type ExpectedText =
@@ -548,9 +604,10 @@ async function captureOwnedContent(input: {
   readonly notesText: string | undefined
   readonly entries: readonly ReleaseOutputEntry[]
   readonly options: { readonly cwd: string; readonly signal?: AbortSignal }
+  readonly approved: (path: string) => boolean
+  readonly runtime: RuntimeDependencyOutputs
 }): Promise<Record<string, string>> {
-  const approved = approvedReleaseOutputs(input.version, input.root)
-  const runtime = runtimeDependencyOutputs(input.root)
+  const { approved, runtime } = input
   const workspaceNames = await workspacePackageNames(input.root)
   const owned: Record<string, string> = {}
   for (const entry of input.entries) {
@@ -722,6 +779,9 @@ export async function prepareReleaseTree(
       )
     }
   }
+  const plannedPlugins = await plannedRuntimePlugins(input, options)
+  const runtime = runtimeDependencyOutputs(input.root, plannedPlugins)
+  const approved = approvedOutputsFor(approvedReleasePaths(input.root, version), runtime)
   const prepared = await runner.run(
     process.execPath,
     [join(input.root, 'scripts', 'release-prepare.ts'), '--version', version],
@@ -743,6 +803,8 @@ export async function prepareReleaseTree(
       notesText,
       entries: parseStatus(status.stdout),
       options,
+      approved,
+      runtime,
     })
   }
   if (prepared.exitCode !== 0) {
@@ -797,6 +859,8 @@ export async function prepareReleaseTree(
     notesText,
     entries,
     options,
+    approved,
+    runtime,
   })
   if (!entries.some((entry) => entry.path === notesPath)) {
     return failed(
@@ -816,7 +880,6 @@ export async function prepareReleaseTree(
       owned,
     )
   }
-  const runtime = runtimeDependencyOutputs(input.root)
   for (const entry of entries) {
     if (entry.status.includes('D') || entry.status.includes('R')) continue
     if (runtime.paths.has(entry.path) && owned[entry.path] === undefined) {
@@ -843,9 +906,8 @@ export async function prepareReleaseTree(
       owned,
     )
   }
-  const problems = releaseOutputProblems(entries, version, input.root)
+  const problems = outputProblems(entries, approved)
   if (problems.length > 0) {
-    const approved = approvedReleaseOutputs(version, input.root)
     return failed(
       input,
       notesPath,
@@ -861,7 +923,6 @@ export async function prepareReleaseTree(
   if (manifestProblem !== undefined) {
     return failed(input, notesPath, manifestProblem, [], owned)
   }
-  const approved = approvedReleaseOutputs(version, input.root)
   const unproven = entries.filter(
     (entry) =>
       !entry.status.includes('D') &&

@@ -193,6 +193,7 @@ interface TreeScenario {
   readonly prepare?: CommandResult
   readonly status?: string
   readonly baseDescription?: string
+  readonly headManifests?: Readonly<Record<string, Record<string, unknown>>>
 }
 
 function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
@@ -215,6 +216,9 @@ function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
     if (args[0] === 'show') {
       const spec = args[1] ?? ''
       const path = spec.slice(spec.indexOf(':') + 1)
+      if (input.headManifests?.[path] !== undefined) {
+        return ok(`${JSON.stringify(input.headManifests[path], null, 2)}\n`)
+      }
       if (path === 'packages/setup/node_modules/@dsh-studio/plugin-x/package.json') {
         return ok(
           `${JSON.stringify({ name: '@dsh-studio/plugin-x', version: '6.1.0' }, null, 2)}\n`,
@@ -244,6 +248,21 @@ function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
     return input.prepare ?? ok()
   })
   return { git, runner }
+}
+
+function dependencyTreeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
+  return treeFixture({
+    ...input,
+    headManifests: {
+      'packages/plugin-x/package.json': {
+        name: '@dsh-studio/plugin-x',
+        version: '6.1.0',
+        dependencies: { yaml: '2.9.1' },
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+      },
+      ...input.headManifests,
+    },
+  })
 }
 
 const NOTES = '# dsh-studio 6.1.1\n\nA patch release.\n'
@@ -695,7 +714,7 @@ describe('prepared release tree', () => {
     const foreignFile = join(root, ...foreignPath.split('/'))
     const foreign = 'throw new Error("foreign")\n'
     await writeFile(foreignFile, foreign, 'utf8')
-    const fixture = treeFixture({
+    const fixture = dependencyTreeFixture({
       status: statusOf([
         [' M', 'package.json'],
         [' M', 'pnpm-lock.yaml'],
@@ -730,7 +749,7 @@ describe('prepared release tree', () => {
     const file = join(root, ...path.split('/'))
     const foreign = 'export const foreign = true\n'
     await writeFile(file, foreign, 'utf8')
-    const fixture = treeFixture({
+    const fixture = dependencyTreeFixture({
       status: statusOf([
         [' M', 'package.json'],
         [' M', 'packages/setup/package.json'],
@@ -755,7 +774,7 @@ describe('prepared release tree', () => {
   it('accepts and owns generated dependency outputs matching the installed package', async () => {
     const root = await dependencyWorkspace()
     const path = 'packages/setup/node_modules/yaml/dist/index.js'
-    const fixture = treeFixture({
+    const fixture = dependencyTreeFixture({
       status: statusOf([
         [' M', 'package.json'],
         [' M', 'pnpm-lock.yaml'],
@@ -777,6 +796,55 @@ describe('prepared release tree', () => {
     expect(tree.unexpected).toEqual([])
     expect(tree.tree).toBe(TREE)
     expect(tree.owned[path]).toBeDefined()
+  })
+
+  it('refuses a foreign setup dependency file without expanding ownership from the modified setup manifest', async () => {
+    const root = await dependencyWorkspace()
+    const setupManifestFile = join(root, 'packages', 'setup', 'package.json')
+    const setupManifest = JSON.parse(await readFile(setupManifestFile, 'utf8')) as Record<
+      string,
+      unknown
+    >
+    const modifiedSetup = {
+      ...setupManifest,
+      dependencies: { semver: '7.6.0' },
+    }
+    await writeFile(setupManifestFile, `${JSON.stringify(modifiedSetup, null, 2)}\n`, 'utf8')
+    const semverManifest = `${JSON.stringify({ name: 'semver', version: '7.6.0' }, null, 2)}\n`
+    const sourceDir = join(root, 'node_modules', 'semver')
+    await mkdir(sourceDir, { recursive: true })
+    await writeFile(join(sourceDir, 'package.json'), semverManifest, 'utf8')
+    const foreignPath = 'packages/setup/node_modules/semver/package.json'
+    const foreignFile = join(root, ...foreignPath.split('/'))
+    await mkdir(dirname(foreignFile), { recursive: true })
+    await writeFile(foreignFile, semverManifest, 'utf8')
+    const fixture = dependencyTreeFixture({
+      status: statusOf([
+        [' M', 'package.json'],
+        [' M', 'pnpm-lock.yaml'],
+        [' M', 'packages/setup/package.json'],
+        ['A ', foreignPath],
+        ['??', 'docs/release-notes/v6.1.1.md'],
+      ]),
+    })
+    expect(approvedReleaseOutputs('6.1.1', root)(foreignPath)).toBe(false)
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.unexpected).toContain(foreignPath)
+    expect(tree.owned[foreignPath]).toBeUndefined()
+    expect(tree.owned['packages/setup/package.json']).toBeUndefined()
+    expect(tree.tree).toBeUndefined()
+    expect(await readFile(foreignFile, 'utf8')).toBe(semverManifest)
+    expect(
+      JSON.parse(await readFile(setupManifestFile, 'utf8')) as Record<string, unknown>,
+    ).toMatchObject({ dependencies: { semver: '7.6.0' } })
   })
 })
 
