@@ -284,8 +284,9 @@ export function proposalSummary(text: string): string {
 /** Explicit unresolved compatibility concerns recorded in commit or proposal text. */
 function compatibilityConcerns(text: string): string[] {
   const concerns: string[] = []
-  for (const line of withoutComments(text).split(/\r?\n/u)) {
-    const match = /^\s*(?:[-*+]\s+)?(?:unresolved\s+)?compatibility concern:\s*(.+)$/iu.exec(line)
+  for (const line of markdownProseLines(text)) {
+    const match =
+      /^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:unresolved\s+)?compatibility concern:\s*(.+)$/iu.exec(line)
     if (match?.[1] !== undefined && match[1].trim() !== '') concerns.push(match[1].trim())
   }
   return concerns
@@ -328,8 +329,8 @@ function hasBreakingDeclaration(text: string): boolean {
     if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '') return combined
     for (const next of lines.slice(index + 1)) {
       const trimmed = next.trim()
-      if (trimmed === '' || /^(?:[-*]|\d+\.|#)/u.test(trimmed)) break
-      combined += ` ${trimmed}`
+      if (trimmed === '' || /^#/u.test(trimmed)) break
+      combined += ` ${trimmed.replace(/^(?:[-*+]|\d+[.)])\s+/u, '')}`
       if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '') break
     }
     return combined
