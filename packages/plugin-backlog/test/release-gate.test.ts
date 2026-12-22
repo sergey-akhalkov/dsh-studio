@@ -6,6 +6,7 @@ import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { commandInvocation } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import { prepareRelease, RELEASE_GATE_STEPS, runReleaseGate } from '../src/host/release-gate.ts'
+import { releaseEvidence, renderReleaseNotes } from '../src/host/release-notes.ts'
 import {
   initialReleaseState,
   readReleaseState,
@@ -373,7 +374,7 @@ describe('isolated release preparation preflight', () => {
     expect(runner.calls).toEqual([])
   })
 
-  it('rejects proposed notes that drift from the planned evidence before any preparation', async () => {
+  it('rejects ready notes with raw HTML, duplicate sections, or foreign links and accepts canonical notes', async () => {
     const root = await tempRoot()
     const head = 'a1'.repeat(20)
     const base = 'b0'.repeat(20)
@@ -449,21 +450,36 @@ describe('isolated release preparation preflight', () => {
       }
       return failed('the gate must not run')
     })
-    const result = await prepareRelease({
-      root,
-      git,
-      gh: git,
-      runner,
-      token: 'token',
-      config: enabledConfig(root),
-      reviews: { live: () => Promise.resolve([]) },
-      repository: 'owner/repo',
-      runId: 'release-run',
-      notes: '# dsh-studio 1.2.4\n\nMissing links.\n',
-      lockWaitMs: 0,
-    })
-    expect(result.ok).toBe(false)
-    expect(result.reason).toContain('proposed release notes are invalid')
+    const attempt = (notes: string) =>
+      prepareRelease({
+        root,
+        git,
+        gh: git,
+        runner,
+        token: 'token',
+        config: enabledConfig(root),
+        reviews: { live: () => Promise.resolve([]) },
+        repository: 'owner/repo',
+        runId: 'release-run',
+        notes,
+        lockWaitMs: 0,
+      })
+    const invalid = await attempt('# dsh-studio 1.2.4\n\nMissing links.\n')
+    expect(invalid.ok).toBe(false)
+    expect(invalid.reason).toContain('proposed release notes are invalid')
+    if (invalid.plan === undefined) throw new Error('expected a release plan')
+    const canonical = renderReleaseNotes(
+      releaseEvidence(invalid.plan, 'owner/repo'),
+      'A patch release.',
+    )
+    for (const notes of [
+      `<pre>\n${canonical}`,
+      `${canonical}\n## Changes\n\n- [#8](/owner/repo/issues/8)\n`,
+    ]) {
+      const result = await attempt(notes)
+      expect(result.ok).toBe(false)
+      expect(result.reason).toContain('proposed release notes are invalid')
+    }
     expect(runner.calls.filter((call) => call.command !== process.execPath)).toEqual([])
     expect(git.calls.some((call) => call.args[0] === 'switch' || call.args[0] === 'commit')).toBe(
       false,
@@ -488,6 +504,11 @@ describe('isolated release preparation preflight', () => {
       expect(rejected.reason).toContain('meaningful English summary')
       expect(await readReleaseState(root)).toBeUndefined()
     }
+    const accepted = await attempt(canonical)
+    expect(accepted.reason ?? '').not.toContain('proposed release notes are invalid')
+    expect(git.calls.some((call) => call.args[0] === 'rev-parse' && call.args[1] === 'HEAD')).toBe(
+      true,
+    )
   })
 
   it.each([

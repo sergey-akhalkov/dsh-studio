@@ -136,6 +136,9 @@ function planStub(extra?: {
     }
     if (command !== 'git') return failed(`unexpected ${command}`)
     if (args[0] === 'fetch') return ok()
+    if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return ok('main\n')
+    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return ok(`${HEAD}\n`)
+    if (args[0] === 'status') return ok('')
     if (args[0] === 'rev-parse' && args[1] === 'origin/main') return ok(`${HEAD}\n`)
     if (args[0] === 'rev-parse' && args[1] === '--verify') {
       const ref = args.find((entry) => entry.startsWith('refs/tags/')) ?? ''
@@ -354,6 +357,49 @@ describe('backlog_release Host tool', () => {
     expect(stub.calls).toEqual([])
   })
 
+  it('rejects ready notes with prefix HTML or a duplicate section before any preparation', async () => {
+    const root = await tempRoot()
+    const stub = planStub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const tool = toolFor(root, stub, config)
+    const base = [
+      '# dsh-studio 1.2.4',
+      '',
+      'A patch release.',
+      '',
+      '## Changes',
+      '',
+      '- `alpha` (`openspec/changes/archive/2026-11-24-alpha`)',
+      '',
+      '## Comparison',
+      '',
+      `[v1.2.3...${HEAD.slice(0, 12)}](https://github.com/owner/repo/compare/v1.2.3...${HEAD})`,
+      '',
+    ].join('\n')
+    for (const notes of [
+      `<pre>\n${base}`,
+      `${base}\n## Changes\n\n- [#8](/owner/repo/issues/8)\n`,
+    ]) {
+      const result = (await tool.execute({ action: 'prepare', runId: 'run-1', notes }, EXEC)) as {
+        ok: boolean
+        reason: string
+      }
+      expect(result.ok).toBe(false)
+      expect(result.reason).toContain('proposed release notes are invalid')
+    }
+    expect(await readReleaseState(root)).toBeUndefined()
+    expect(
+      stub.calls.some(
+        (call) =>
+          (call.command === 'git' &&
+            ['add', 'commit', 'switch', 'checkout'].includes(call.args[0] ?? '')) ||
+          (call.command === 'gh' && call.args[0] === 'issue' && call.args[1] === 'create'),
+      ),
+    ).toBe(false)
+  })
   it('refuses prepare and publish from a checkout bootstrap did not bind', async () => {
     const root = await tempRoot(false)
     const stub = planStub()
