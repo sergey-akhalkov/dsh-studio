@@ -169,7 +169,31 @@ describe('monitor release observation', () => {
             return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'not found' })
           }
           if (args[0] === 'run' && args[1] === 'list') {
-            return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
+            return Promise.resolve({
+              exitCode: 0,
+              stdout: JSON.stringify([
+                {
+                  databaseId: 5,
+                  status: 'completed',
+                  conclusion: 'success',
+                  url: 'https://github.com/owner/repo/actions/runs/5',
+                  name: 'release',
+                  headSha: COMMIT,
+                  displayTitle: 'release',
+                  event: 'push',
+                },
+              ]),
+              stderr: '',
+            })
+          }
+          if (args[0] === 'run' && args[1] === 'view') {
+            return Promise.resolve({
+              exitCode: 0,
+              stdout: JSON.stringify({
+                jobs: [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+              }),
+              stderr: '',
+            })
           }
           return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
         }
@@ -270,7 +294,31 @@ describe('monitor release observation', () => {
             })
           }
           if (args[0] === 'run' && args[1] === 'list') {
-            return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
+            return Promise.resolve({
+              exitCode: 0,
+              stdout: JSON.stringify([
+                {
+                  databaseId: 5,
+                  status: 'completed',
+                  conclusion: 'success',
+                  url: 'https://github.com/owner/repo/actions/runs/5',
+                  name: 'release',
+                  headSha: COMMIT,
+                  displayTitle: 'release',
+                  event: 'push',
+                },
+              ]),
+              stderr: '',
+            })
+          }
+          if (args[0] === 'run' && args[1] === 'view') {
+            return Promise.resolve({
+              exitCode: 0,
+              stdout: JSON.stringify({
+                jobs: [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+              }),
+              stderr: '',
+            })
           }
           return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
         }
@@ -391,7 +439,31 @@ describe('monitor release observation', () => {
             return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
           }
           if (args[0] === 'run' && args[1] === 'list') {
-            return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
+            return Promise.resolve({
+              exitCode: 0,
+              stdout: JSON.stringify([
+                {
+                  databaseId: 5,
+                  status: 'completed',
+                  conclusion: 'success',
+                  url: 'https://github.com/owner/repo/actions/runs/5',
+                  name: 'release',
+                  headSha: COMMIT,
+                  displayTitle: 'release',
+                  event: 'push',
+                },
+              ]),
+              stderr: '',
+            })
+          }
+          if (args[0] === 'run' && args[1] === 'view') {
+            return Promise.resolve({
+              exitCode: 0,
+              stdout: JSON.stringify({
+                jobs: [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+              }),
+              stderr: '',
+            })
           }
           return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
         }

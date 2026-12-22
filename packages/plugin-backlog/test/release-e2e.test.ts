@@ -503,6 +503,7 @@ describe('isolated release pipeline end to end', () => {
     expect(closing.phase).toBe('closing_issues')
     const closedGh = ghStub({
       release: 'present',
+      runConclusion: 'success',
       issues: { 7: { state: 'OPEN', labels: ['wontfix'] } },
     })
     const completed = await statusRelease({
@@ -551,7 +552,11 @@ describe('isolated release pipeline end to end', () => {
     expect(pushed.ok).toBe(true)
     // Disabling after an accepted push leaves the release observable and history intact.
     git(fixture.remote, ['tag', 'v1.2.4', fixture.commit])
-    const statusGh = ghStub({ release: 'present', issues: { 7: { state: 'CLOSED', labels: [] } } })
+    const statusGh = ghStub({
+      release: 'present',
+      runConclusion: 'success',
+      issues: { 7: { state: 'CLOSED', labels: [] } },
+    })
     const observed = await statusRelease({
       root: fixture.automation,
       git: defaultCommandRunner,
