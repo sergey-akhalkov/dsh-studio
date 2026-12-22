@@ -1,7 +1,8 @@
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import {
@@ -14,6 +15,7 @@ import {
 const HEAD = 'b2'.repeat(20)
 const OTHER = 'c3'.repeat(20)
 const TREE = 'e5'.repeat(20)
+const PROJECT_ROOT = join(fileURLToPath(new URL('..', import.meta.url)), '..', '..')
 
 interface RecordedCall {
   readonly command: string
@@ -112,6 +114,23 @@ async function workspace(
   await writeManifest(root, 'packages/setup/package.json', '6.1.1')
   if (input.nodeModules !== false) await mkdir(join(root, 'node_modules'), { recursive: true })
   return root
+}
+
+async function hindsightWorkspace(): Promise<{ readonly root: string; readonly version: string }> {
+  const root = await tempRoot()
+  const source = join(PROJECT_ROOT, 'packages', 'plugin-hindsight')
+  const manifest = await readFile(join(source, 'package.json'), 'utf8')
+  const parsed = JSON.parse(manifest) as { readonly version?: unknown }
+  if (typeof parsed.version !== 'string') throw new Error('plugin-hindsight has no version')
+  const version = parsed.version
+  await writeManifest(root, 'package.json', version)
+  await writeManifest(root, 'packages/setup/package.json', version)
+  const target = join(root, 'packages', 'plugin-hindsight')
+  await mkdir(target, { recursive: true })
+  await writeFile(join(target, 'package.json'), manifest, 'utf8')
+  await cp(join(source, 'src', 'host'), join(target, 'src', 'host'), { recursive: true })
+  await mkdir(join(root, 'node_modules'), { recursive: true })
+  return { root, version }
 }
 
 interface TreeScenario {
@@ -416,6 +435,38 @@ describe('prepared release tree', () => {
     expect(tree.ok).toBe(false)
     expect(tree.reason).toContain('beyond its version and workspace dependency references')
   })
+
+  it('refuses plugin-hindsight declaration-source output before tree formation', async () => {
+    const { root, version } = await hindsightWorkspace()
+    const bogus = 'packages/plugin-hindsight/lib/hindsight.d.js'
+    const fixture = treeFixture({
+      status: statusOf([
+        [' M', 'package.json'],
+        [' M', 'pnpm-lock.yaml'],
+        [' M', 'packages/plugin-hindsight/package.json'],
+        [' M', 'packages/setup/package.json'],
+        ['??', `docs/release-notes/v${version}.md`],
+        ['??', bogus],
+      ]),
+    })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version,
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.unexpected).toContain(bogus)
+    expect(tree.reason).toContain('outside the approved release output set')
+    expect(
+      fixture.git.calls.some(
+        (call) =>
+          call.args[0] === 'read-tree' || call.args[0] === 'add' || call.args[0] === 'write-tree',
+      ),
+    ).toBe(false)
+  })
 })
 
 describe('approved release outputs', () => {
@@ -438,6 +489,38 @@ describe('approved release outputs', () => {
     expect(approved('packages/setup/defaults.yml')).toBe(false)
     expect(approved('pnpm-lock.yaml')).toBe(true)
     expect(approved('scripts/release-window.ts')).toBe(false)
+  })
+
+  it('rejects declaration-source derivatives for existing plugin-hindsight and its setup copy', () => {
+    const approved = approvedReleaseOutputs('7.10.1', PROJECT_ROOT)
+    for (const prefix of [
+      'packages/plugin-hindsight',
+      'packages/setup/node_modules/@dsh-studio/plugin-hindsight',
+    ]) {
+      expect(approved(`${prefix}/package.json`)).toBe(true)
+      expect(approved(`${prefix}/lib/index.js`)).toBe(true)
+      expect(approved(`${prefix}/lib/index.d.ts`)).toBe(true)
+      expect(approved(`${prefix}/lib/export-zip.js`)).toBe(true)
+      expect(approved(`${prefix}/lib/export-zip.d.ts`)).toBe(true)
+      expect(approved(`${prefix}/lib/hindsight.d.js`)).toBe(false)
+      expect(approved(`${prefix}/lib/hindsight.d.ts`)).toBe(false)
+      expect(approved(`${prefix}/lib/hindsight.js`)).toBe(false)
+    }
+  })
+
+  it('derives no outputs from declaration-only sources', async () => {
+    const root = await workspace()
+    await writeFile(
+      join(root, 'packages', 'plugin-x', 'src', 'host', 'hindsight.d.ts'),
+      "declare module 'hindsight' {}\n",
+      'utf8',
+    )
+    const approved = approvedReleaseOutputs('6.1.1', root)
+    expect(approved('packages/plugin-x/lib/index.js')).toBe(true)
+    expect(approved('packages/plugin-x/lib/index.d.ts')).toBe(true)
+    expect(approved('packages/plugin-x/lib/hindsight.d.js')).toBe(false)
+    expect(approved('packages/plugin-x/lib/hindsight.d.ts')).toBe(false)
+    expect(approved('packages/plugin-x/lib/hindsight.js')).toBe(false)
   })
 
   it('parses a null-terminated status list with renames', () => {
