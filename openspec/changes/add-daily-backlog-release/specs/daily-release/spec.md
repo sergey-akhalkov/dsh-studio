@@ -176,7 +176,7 @@ Release planning, preparation, notes, and CI closeout SHALL share the archived-p
 
 ### Requirement: Prepared release notes
 
-Each automated release SHALL include a tracked `docs/release-notes/v<V>.md` file with a human-readable English summary, links to the eligible completed issues, and a comparison link. The skill SHALL supply only summary text; the Host SHALL be the sole generator of document structure and links, validate the entire document against the canonical rendering for the planned evidence, and CI SHALL enforce the same structure and allowed links before publication and recovery. CI SHALL derive the canonical archived-proposal issues from the shared `Release-Base..Release-Head` range and subtract the pinned `Release-Excluded-Issues` recorded at preparation.
+Each automated release SHALL include tracked `docs/release-notes/v<V>.md` with a substantive English summary, eligible completed-issue links, and a comparison link. The skill SHALL supply only plain-text summary text; the Host SHALL be the sole generator of document structure and links, strip or reject summary Markdown, HTML, links, and autolinks, validate the entire document against the canonical rendering for the planned evidence, and CI SHALL enforce the same structure, summary, and link rules before publication and recovery. CI SHALL derive the canonical archived-proposal issues from the shared `Release-Base..Release-Head` range and subtract the pinned `Release-Excluded-Issues` recorded at preparation.
 
 #### Scenario: Preparing notes from mixed changes
 
@@ -191,8 +191,9 @@ Each automated release SHALL include a tracked `docs/release-notes/v<V>.md` file
 
 #### Scenario: Summary is not substantive English
 
-- **WHEN** prepared notes carry only HTML entities or invisible text, or a non-English sentence whose Latin words are only product names
+- **WHEN** prepared notes carry only HTML entities including unresolved named entities, invisible text, a non-English sentence whose Latin words are only product names, or a single common English word beside product names such as `Windows Server`
 - **THEN** the Host rejects the notes before preparation
+- **AND** CI refuses publication of a commit carrying such notes
 
 #### Scenario: Notes hide or add issue links
 
@@ -202,9 +203,15 @@ Each automated release SHALL include a tracked `docs/release-notes/v<V>.md` file
 
 #### Scenario: Notes deviate from the canonical layout
 
-- **WHEN** proposed notes add Markdown structure or links in the summary, an unexpected section, or a foreign, absent, or misplaced issue link
+- **WHEN** proposed notes add summary headings or setext underlines, thematic breaks, lists, code blocks, raw HTML, Markdown links, autolinks, bare URLs or `www.` hosts, an unexpected section, or a foreign, absent, or misplaced issue link
 - **THEN** the Host rejects the notes before preparation
 - **AND** CI refuses publication of a commit carrying such notes
+
+#### Scenario: Summary draft carries Markdown or automatic links
+
+- **WHEN** a summary draft carries block Markdown, HTML, or automatic links and no other prohibited content
+- **THEN** the Host strips the markup and URLs and renders only plain-text English prose
+- **AND** CI accepts the canonical plain-text notes while refusing a tracked document carrying the markup or links
 
 #### Scenario: Canonical notes are accepted
 

@@ -204,7 +204,13 @@ describe('release notes', () => {
       excludedEvidence,
       'Updated the export. <HTTPS://github.com/sergey-akhalkov/dsh-studio/issues/8>',
     )
-    expect(validateReleaseNotes(excludedNotes, excludedEvidence)).toContain(
+    expect(excludedNotes).not.toContain('/issues/8')
+    expect(validateReleaseNotes(excludedNotes, excludedEvidence)).toEqual([])
+    const injected = excludedNotes.replace(
+      '## Changes',
+      `- [#8](${issueUrl(REPOSITORY, 8)})\n\n## Changes`,
+    )
+    expect(validateReleaseNotes(injected, excludedEvidence)).toContain(
       'the notes link an unexpected issue #8',
     )
   })
@@ -255,6 +261,7 @@ describe('release notes', () => {
     for (const summary of [
       '&nbsp; &nbsp;',
       '&#160;&#xA0;&ensp;&zwnj;',
+      '&and; &or;',
       '\u200B\u200D\u2060\uFEFF',
       'Исправлен экспорт CSV в Microsoft Excel Online.',
       '&#1048;&#1089;&#1087;&#1088;&#1072;&#1074;&#1083;&#1077;&#1085; &#1101;&#1082;&#1089;&#1087;&#1086;&#1088;&#1090; CSV &#1074; Microsoft Excel Online.',
@@ -268,6 +275,24 @@ describe('release notes', () => {
     }
     const blank = renderReleaseNotes(evidence, '&nbsp; &nbsp;')
     expect(blank).not.toContain('&nbsp;')
+    const unknownEntities = renderReleaseNotes(evidence, '&and; &or;')
+    expect(unknownEntities).not.toContain('&and;')
+    expect(validateReleaseNotes(unknownEntities, evidence)).toContain(
+      'the notes omit a meaningful English summary',
+    )
+  })
+
+  it('rejects a single common English word beside product names', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    for (const summary of ['Windows Server', 'Updated Microsoft Excel.']) {
+      expect(validateReleaseNotes(notes.replace('A patch release.', summary), evidence)).toContain(
+        'the notes omit a meaningful English summary',
+      )
+      expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toContain(
+        'the notes omit a meaningful English summary',
+      )
+    }
   })
 
   it('accepts substantive English summaries that name products and technical tokens', () => {
@@ -275,7 +300,8 @@ describe('release notes', () => {
     for (const summary of [
       'Fixed export.',
       'Fixed CSV export in Microsoft Excel Online.',
-      'Updated Microsoft Excel.',
+      'Updated Microsoft Excel export handling.',
+      'Windows Server update fixes export.',
       'Improved login flow for Microsoft Excel Online.',
       'Improved GitHub App authentication for Microsoft Excel Online.',
       'Added support for Slack and Zoom.',
@@ -301,6 +327,71 @@ describe('release notes', () => {
     expect(sanitized).not.toContain('~~~')
     expect(sanitized).not.toContain('[issue]')
     expect(validateReleaseNotes(sanitized, evidence)).toEqual([])
+  })
+
+  it('turns summary headings and automatic links into plain text', () => {
+    const evidence = evidenceFixture()
+    const summaries = [
+      'Fixed export.\n---',
+      'Fixed export.\n===',
+      'Fixed export at www.example.com today.',
+      'Fixed export.\n- injected',
+      'Fixed export.\n1. injected',
+      'Fixed export.\n> quoted',
+      'Fixed export.\n    indented code',
+      'Fixed export.\n~~~\ncode\n~~~',
+      'Fixed export.\n<div>block</div>',
+      'Fixed export. https://example.com',
+      'Fixed export. user@example.com',
+    ]
+    for (const summary of summaries) {
+      const rendered = renderReleaseNotes(evidence, summary)
+      expect(validateReleaseNotes(rendered, evidence)).toEqual([])
+      expect(rendered).not.toContain('www.example.com')
+      expect(rendered).not.toContain('https://example.com')
+      expect(rendered).not.toContain('user@example.com')
+      const summaryEnd = rendered.indexOf('\n\n## ')
+      const summaryText = rendered.slice(rendered.indexOf('\n\n') + 2, summaryEnd)
+      expect(summaryText).not.toMatch(/^(?:[-=]{2,}|[>*-]\s|\d+[.)]\s)/mu)
+    }
+    expect(renderReleaseNotes(evidence, 'Fixed export.\n---')).toContain(
+      'Fixed export.\n\n## Completed issues',
+    )
+    expect(renderReleaseNotes(evidence, 'Fixed export.\n===')).toContain(
+      'Fixed export.\n\n## Completed issues',
+    )
+    expect(renderReleaseNotes(evidence, 'Fixed export at www.example.com today.')).toContain(
+      'Fixed export at today.',
+    )
+  })
+
+  it('rejects proposed summary block Markdown and automatic links', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    const crafted = (summary: string) => notes.replace('A patch release.', summary)
+    for (const summary of [
+      'Fixed export.\n---',
+      'Fixed export.\n===',
+      'Fixed export.\n- injected',
+      'Fixed export.\n1. injected',
+      'Fixed export.\n> quoted',
+      'Fixed export.\n    indented code',
+      'Fixed export.\n~~~\ncode\n~~~',
+      'Fixed export.\n<div>block</div>',
+    ]) {
+      expect(validateReleaseNotes(crafted(summary), evidence)).toContain(
+        'the notes carry Markdown structure in the summary',
+      )
+    }
+    for (const summary of [
+      'Fixed export at www.example.com today.',
+      'Fixed export. https://example.com',
+      'Fixed export. user@example.com',
+    ]) {
+      expect(validateReleaseNotes(crafted(summary), evidence)).toContain(
+        'the notes carry a link in the summary',
+      )
+    }
   })
 
   it('accepts a meaningful summary with no completed issues and no issue links', () => {

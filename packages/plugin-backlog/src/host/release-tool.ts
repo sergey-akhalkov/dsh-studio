@@ -200,7 +200,7 @@ export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
       summary: {
         type: 'string',
         description:
-          'The release skill draft of the human-readable English summary (prepare); the Host renders and validates the tracked notes.',
+          'The release skill draft of the plain-text human-readable English summary (prepare); the Host renders and validates the tracked notes.',
       },
       notes: {
         type: 'string',

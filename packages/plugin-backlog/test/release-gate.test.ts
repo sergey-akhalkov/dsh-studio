@@ -661,6 +661,9 @@ describe('isolated release preparation preflight', () => {
     for (const notes of [
       `<pre>\n${canonical}`,
       `${canonical}\n## Changes\n\n- [#8](/owner/repo/issues/8)\n`,
+      ...['Fixed export.\n---', 'Fixed export.\n===', 'Fixed export at www.example.com today.'].map(
+        (summary) => canonical.replace('A patch release.', summary),
+      ),
     ]) {
       const result = await attempt(notes)
       expect(result.ok).toBe(false)
@@ -671,7 +674,12 @@ describe('isolated release preparation preflight', () => {
       false,
     )
     expect(await readReleaseState(root)).toBeUndefined()
-    for (const summary of ['&nbsp; &nbsp;', 'Исправлен экспорт CSV в Microsoft Excel Online.']) {
+    for (const summary of [
+      '&nbsp; &nbsp;',
+      '&and; &or;',
+      'Windows Server',
+      'Исправлен экспорт CSV в Microsoft Excel Online.',
+    ]) {
       const rejected = await prepareRelease({
         root,
         git,

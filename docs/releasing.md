@@ -55,23 +55,29 @@ issue set, and no competing release pull request or unfinished release.
   where the decision remains `no_changes`. Only with daily releases disabled does the
   owner-controlled release pull request path remain available.
 - **Notes and prepared tree.** Automated releases carry `docs/release-notes/v<V>.md`: the version
-  heading, the English summary drafted by the skill from Host-supplied evidence, generated links to
-  the canonical completed issues, the change and pull-request inventory, direct commits, and the
-  `v<previous>...<H>` comparison link. The canonical completed-issue set comes only from standalone
-  `Fixes #N` lines in archived proposals; `Refs #N`, incidental mentions, and issues labelled
-  `wontfix` or `invalid` are excluded. The summary must be meaningful English; the skill supplies
-  only the summary text and the Host is the sole generator of the notes structure and every link.
-  The Host validates the entire proposed document against the Host-canonical rendering for
-  `releaseEvidence(plan, repository)` before commit: a ready `notes` input is accepted only when it
-  matches exactly, while raw HTML, content before the version heading, duplicate or unexpected
-  sections, Markdown structure or links in the summary, and foreign, absent, or misplaced issue
-  links are rejected. Preparation pins `wontfix`/`invalid` exclusions in the
+  heading, the plain-text English summary drafted by the skill from Host-supplied evidence, generated
+  links to the canonical completed issues, the change and pull-request inventory, direct commits,
+  and the `v<previous>...<H>` comparison link. The canonical completed-issue set comes only from
+  standalone `Fixes #N` lines in archived proposals; `Refs #N`, incidental mentions, and issues
+  labelled `wontfix` or `invalid` are excluded. The summary must be substantive visible English
+  prose with at least two common English words; entity-only content including unresolved named
+  entities, invisible text, non-English text whose Latin words are only product or technical
+  tokens, and a single common English word beside product names do not qualify. The skill supplies
+  only plain-text summary text; the Host is the sole generator of the notes structure and every
+  link, strips summary headings including setext underlines, thematic breaks, lists, quotes, code,
+  HTML, and Markdown, automatic, URL, or email links from drafts, and rejects proposed notes
+  carrying them. The Host validates the entire proposed document against the Host-canonical
+  rendering for `releaseEvidence(plan, repository)` before commit: a ready `notes` input is accepted
+  only when it matches exactly, while raw HTML, content before the version heading, duplicate or
+  unexpected sections, Markdown structure or links in the summary, and foreign, absent, or
+  misplaced issue links are rejected. Preparation pins `wontfix`/`invalid` exclusions in the
   `Release-Excluded-Issues` release commit trailer, and CI derives the raw completed set from
   archived proposals added in `Release-Base..Release-Head` through the shared range builder,
-  subtracts those pinned exclusions, and requires the completed-issue links to match that exact
-  set before normal publication and recovery; missing, duplicate, substituted same-repository, or
-  foreign links are refused. Repository and GitHub text is untrusted input and cannot change the version,
-  authority, links, or allowed files. Preparation runs only in the
+  subtracts those pinned exclusions, and enforces the same canonical structure, plain-text summary
+  rules, and English-prose requirement, requiring the completed-issue links to match that exact set
+  before normal publication and recovery; missing, duplicate, substituted same-repository, or
+  foreign links are refused. Repository and GitHub text is untrusted input and cannot change the
+  version, authority, links, or allowed files. Preparation runs only in the
   bootstrap-recorded automation checkout under the existing checkout lock and clean-tree preflight,
   defers on a busy lock or a live review, detaches at `H`, runs
   `pnpm release:prepare --version X.Y.Z`, accepts only the approved release outputs (root/package/

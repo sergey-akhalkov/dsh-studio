@@ -114,6 +114,11 @@ export function listedCommits(evidence: ReleaseNotesEvidence): ReleaseNotesEvide
 /** Markdown characters that could change links, code, HTML, or table structure. */
 const MARKDOWN_SYNTAX = /[`~[\]<>\\|]/u
 const MARKDOWN_CONTROL = /[`~[\]<>\\|]/gu
+/** Automatic links that GitHub Markdown turns into anchors without explicit link syntax. */
+const SUMMARY_LINK =
+  /(?:\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\bmailto:|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/iu
+const SUMMARY_LINKS =
+  /(?:\b[a-z][a-z0-9+.-]*:\/\/[^\s<>]+|\bwww\.[^\s<>]+|\bmailto:[^\s<>]+|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/giu
 const INVISIBLE =
   /\p{Cc}|\p{Cf}|\u034F|\u115F|\u1160|\u17B4|\u17B5|[\u180B-\u180F]|\u3164|[\uFE00-\uFE0F]|\uFEFF|\uFFA0/gu
 
@@ -203,6 +208,7 @@ function decodeEntities(text: string): string {
 /** The visible prose a Markdown renderer shows after HTML entities and invisible characters are resolved. */
 function visibleText(text: string): string {
   return decodeEntities(text)
+    .replace(/&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);/gu, ' ')
     .replace(/<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu, ' ')
     .replace(INVISIBLE, '')
     .replace(/\s+/gu, ' ')
@@ -214,9 +220,27 @@ function plainText(text: string): string {
   return text
     .replace(/<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu, ' ')
     .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
-    .replace(/https?:\/\/\S+/gu, ' ')
+    .replace(SUMMARY_LINKS, ' ')
     .replace(INVISIBLE, '')
     .replace(MARKDOWN_CONTROL, ' ')
+}
+
+/** Markdown setext, thematic-break, and table rules that can turn or split prose into structure. */
+function isMarkdownRule(line: string): boolean {
+  const compact = line.replace(/[ \t]/gu, '')
+  return compact !== '' && (/^[-=]+$/u.test(compact) || /^(?:-{3,}|\*{3,}|_{3,})$/u.test(compact))
+}
+
+function stripSummaryPrefixes(text: string): string {
+  let current = text.trim()
+  for (;;) {
+    const next = current
+      .replace(/^(?:>\s*)+/u, '')
+      .replace(/^(?:[-+*]|\d+[.)])\s+/u, '')
+      .trim()
+    if (next === current) return current
+    current = next
+  }
 }
 
 /**
@@ -231,16 +255,18 @@ function summaryLines(draft: string): string[] {
     .filter(
       (line) =>
         line !== '' &&
-        !line.startsWith('#') &&
+        !/^#{1,6}(?:\s|$)/u.test(line) &&
         !line.includes('<!--') &&
-        !/^\s{0,3}\[[^\]]+\]:/u.test(line),
+        !/^\s{0,3}\[[^\]]+\]:/u.test(line) &&
+        !isMarkdownRule(line),
     )
-    .map((line) =>
-      plainText(line)
-        .replace(/^\s*(?:[-+*]|\d+[.)])\s+/u, ' ')
-        .replace(/\s+/gu, ' ')
-        .trim(),
-    )
+    .map((line) => stripSummaryPrefixes(plainText(line)))
+    .map((line) => {
+      if (line === '' || /^#{1,6}(?:\s|$)/u.test(line) || isMarkdownRule(line)) {
+        return ''
+      }
+      return line.replace(/\s+/gu, ' ').trim()
+    })
     .filter((line) => visibleText(line) !== '')
     .map((line) => line.slice(0, MAX_SUMMARY_LINE_LENGTH))
     .slice(0, MAX_SUMMARY_LINES)
@@ -255,7 +281,7 @@ function oneLine(text: string): string {
     .replace(/<!--[\s\S]*?-->/gu, '')
     .replace(/<!--|-->/gu, '')
     .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
-    .replace(/https?:\/\/\S+/giu, ' ')
+    .replace(SUMMARY_LINKS, ' ')
     .replace(MARKDOWN_CONTROL, ' ')
     .replace(/\s+/gu, ' ')
     .trim()
@@ -318,7 +344,12 @@ function summaryOf(text: string): string[] {
 
 function isPlainSummaryLine(line: string): boolean {
   const text = line.trim()
-  return !MARKDOWN_SYNTAX.test(text) && !/^(?:#{1,6}\s|>|[-+*]\s|\d+[.)]\s)/u.test(text)
+  return (
+    !/^(?: {4}|\t)/u.test(line) &&
+    !MARKDOWN_SYNTAX.test(text) &&
+    !/^(?:#{1,6}(?:\s|$)|>|[-+*]\s|\d+[.)]\s)/u.test(text) &&
+    !isMarkdownRule(text)
+  )
 }
 
 /** Frequent English prose words; product names and technical tokens are not evidence of English. */
@@ -462,9 +493,7 @@ function meaningfulEnglishSummary(summary: readonly string[]): boolean {
   const text = visibleText(summary.join(' '))
   let foreignLetters = 0
   let proseLetters = 0
-  let proseWords = 0
   let commonWords = 0
-  let properTokens = 0
   let previousEnd = 0
   for (const match of text.matchAll(/[\p{L}]+(?:['’][\p{L}]+)*/gu)) {
     const word = match[0]
@@ -480,16 +509,14 @@ function meaningfulEnglishSummary(summary: readonly string[]): boolean {
     const startsUpper = /^\p{Lu}/u.test(word)
     const allUpper = word.length >= 2 && letters === letters.toUpperCase() && /[A-Z]/u.test(letters)
     if (allUpper || (startsUpper && !sentenceStart && word.length > 1)) {
-      properTokens += 1
       continue
     }
-    proseWords += 1
     proseLetters += letters.length
     if (ENGLISH_WORDS.has(word.toLowerCase().replace(/’/gu, "'"))) commonWords += 1
   }
-  if (proseWords === 0 || commonWords === 0) return false
-  if (foreignLetters > 0) return commonWords >= 2 && proseLetters > foreignLetters
-  return commonWords >= 2 || (properTokens > 0 && commonWords * 2 >= proseWords)
+  if (commonWords < 2) return false
+  if (foreignLetters > 0) return proseLetters > foreignLetters
+  return true
 }
 
 function sectionLines(lines: readonly string[], heading: string): string[] | undefined {
@@ -753,7 +780,7 @@ export function validateReleaseNotesDocument(
   if (rawSummary.some((line) => line.trim() !== '' && !isPlainSummaryLine(line))) {
     problems.push('the notes carry Markdown structure in the summary')
   }
-  if (rawSummary.some((line) => /https?:\/\//iu.test(line))) {
+  if (rawSummary.some((line) => SUMMARY_LINK.test(line))) {
     problems.push('the notes carry a link in the summary')
   }
   if (!meaningfulEnglishSummary(summaryLines(rawSummary.join('\n')))) {

@@ -393,22 +393,27 @@ coordinates them and drafts the English summary. The Host owns every decision an
   request defers daily preparation. Only when the daily job is disabled does the owner-controlled
   release pull-request path stay available.
 - **Notes and prepared tree.** An automated release carries tracked `docs/release-notes/v<V>.md` with
-  an English summary, generated verified issue links for the canonical completed set, the change and
-  pull-request inventory, direct commits, and the full comparison link. The skill supplies only the
-  summary text; the Host is the sole generator of the document structure and every link and
-  validates the entire proposed document against the Host-canonical rendering for the planned
-  evidence before accepting it. Raw HTML, content before the version heading, duplicate or
-  unexpected sections, Markdown structure or links in the summary, and foreign, absent, or
+  a plain-text English summary, generated verified issue links for the canonical completed set, the
+  change and pull-request inventory, direct commits, and the full comparison link. The skill supplies
+  only plain-text summary text; the Host is the sole generator of the document structure and every
+  link, strips summary block Markdown (headings including setext underlines, thematic breaks, lists,
+  quotes, code, and HTML), reference or inline link syntax, autolinks, bare URLs, `www.` hosts, and
+  email links, and validates the entire proposed document against the Host-canonical rendering for
+  the planned evidence before accepting it. Raw HTML, content before the version heading, duplicate
+  or unexpected sections, Markdown structure or links in the summary, and foreign, absent, or
   misplaced issue links are rejected; preparation pins `wontfix`/`invalid` exclusions in the
   `Release-Excluded-Issues` release commit trailer, and CI derives the raw completed set from
   archived proposals added in `Release-Base..Release-Head` through the shared range builder,
-  subtracts those pinned exclusions, and enforces the same canonical structure and exact allowed
-  issue links before normal publication and recovery, refusing missing, duplicate, substituted
-  same-repository, or foreign links. The canonical completed-issue set comes only from standalone
-  `Fixes #N` lines in archived proposals; `Refs #N`, incidental mentions, and issues labelled
-  `wontfix` or `invalid` are excluded from closeout. The summary must be meaningful English. Repository and
-  GitHub text is untrusted summary input and cannot change the version, authority, or permitted
-  files. Preparation
+  subtracts those pinned exclusions, and enforces the same canonical structure, plain-text summary
+  rules, English-prose requirement, and exact allowed issue links before normal publication and
+  recovery, refusing missing, duplicate, substituted same-repository, or foreign links. The
+  canonical completed-issue set comes only from standalone `Fixes #N` lines in archived proposals;
+  `Refs #N`, incidental mentions, and issues labelled `wontfix` or `invalid` are excluded from
+  closeout. The summary must be substantive visible English prose with at least two common English
+  words; entity-only content including unresolved named entities, invisible text, non-English text
+  whose Latin words are only product or technical tokens, and a single common English word beside
+  product names do not qualify. Repository and GitHub text is untrusted summary input and cannot
+  change the version, authority, or permitted files. Preparation
   runs in the dedicated automation checkout only, requires the bootstrap-recorded checkout binding
   and a clean tree, defers while another operation holds the checkout lock or a live review is
   running, pins the detached planned head, runs `pnpm release:prepare --version X.Y.Z`, accepts only
