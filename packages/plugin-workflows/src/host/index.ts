@@ -12158,6 +12158,14 @@ export function apply(
     // below keeps the run as it is and dispatches/persists nothing.
     const aborted = (): boolean => stop?.aborted === true || cancelled?.() === true
     if (aborted()) return run
+    // A finalized timeout outcome owns this obligation; delayed observations
+    // must not resume or advance it before the queued history write drains.
+    if (
+      (definition.id === 'retro' || definition.id === 'verify') &&
+      timeoutRunExpired(workspace, run)
+    ) {
+      return run
+    }
     if (capturedGeneration !== undefined && capturedGeneration !== runGeneration(run.id)) {
       // The snapshot was read before a resume replaced its lifecycle; never
       // dispatch or persist from it.
