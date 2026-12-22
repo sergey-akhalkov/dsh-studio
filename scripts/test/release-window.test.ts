@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   decisionLabel,
   eligibleIssues,
+  parseFixes,
   planFromChanges,
   previousTag,
   releaseWindow,
@@ -86,6 +87,57 @@ describe('release window', () => {
 
     // The later window excludes what the older release already completed.
     expect(releaseWindow(root, 'v2.0.0', 'HEAD').issues).toEqual([])
+  })
+
+  it('ignores fenced code blocks and HTML comments when extracting Fixes directives', () => {
+    const proposal = [
+      '# Proposal',
+      '',
+      'Refs #17',
+      '',
+      '```text',
+      'Fixes #17',
+      '```',
+      '',
+      '~~~text',
+      'Fixes #18',
+      '~~~',
+      '',
+      '<!--',
+      'Fixes #19',
+      '-->',
+      '',
+      'Fixes #20',
+    ].join('\n')
+    expect(parseFixes(proposal)).toEqual([20])
+  })
+
+  it('plans no issue for a reference-only proposal with Markdown Fixes examples', async () => {
+    const root = await gitRepo()
+    git(root, ['tag', 'v1.0.0'])
+    await commitArchive(
+      root,
+      '2026-11-23-reference-only',
+      [
+        '# Proposal',
+        '',
+        'Refs #17',
+        '',
+        '~~~text',
+        'Fixes #17',
+        '~~~',
+        '',
+        '<!--',
+        'Fixes #18',
+        '-->',
+      ].join('\n'),
+    )
+    git(root, ['tag', 'v2.0.0'])
+    const window = releaseWindow(root, 'v1.0.0', 'v2.0.0')
+    expect(window.changes.map((change) => [change.name, change.fixes])).toEqual([
+      ['reference-only', []],
+    ])
+    expect(window.issues).toEqual([])
   })
 
   it('prints the machine-readable window and defaults the lower bound to the previous tag', async () => {

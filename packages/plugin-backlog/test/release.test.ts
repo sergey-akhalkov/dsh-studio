@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { parseFixes } from '../../../scripts/lib/release-window.ts'
 import { createReleaseBoundaryFixture } from '../../../scripts/test/release-boundary-fixture.ts'
 import {
   type CommandResult,
@@ -10,6 +11,7 @@ import {
   defaultCommandRunner,
 } from '../src/host/command.ts'
 import {
+  attributedIssues,
   classifyChangeText,
   declaredClassification,
   nextVersion,
@@ -124,6 +126,8 @@ function scenarioFixture(input: Scenario): {
   const head = input.headEqualsTag === true ? TAG_COMMIT : HEAD
   const commits = input.commits ?? []
   const archived = input.archived ?? []
+  const fixesOf = (entry: ArchivedFixture): readonly number[] =>
+    entry.fixes ?? parseFixes(entry.proposal)
   const specPaths = archived.flatMap((entry) => [
     `${entry.directory}/proposal.md`,
     ...(entry.metadata === undefined ? [] : [`${entry.directory}/.openspec.yaml`]),
@@ -289,7 +293,7 @@ function scenarioFixture(input: Scenario): {
       if (issueMatch?.[1] !== undefined) {
         if (input.issuesRaw !== undefined) return ok(input.issuesRaw)
         const number = Number(issueMatch[1])
-        const defaultLabels = [...new Set(archived.flatMap((entry) => entry.fixes ?? []))].map(
+        const defaultLabels = [...new Set(archived.flatMap((entry) => fixesOf(entry)))].map(
           (issue) => ({ number: issue, labels: [] }),
         )
         const source = input.labels ?? defaultLabels
@@ -344,14 +348,14 @@ function scenarioFixture(input: Scenario): {
     }
     if (args[0] === 'issue' && args[1] === 'list') {
       if (input.issuesRaw !== undefined) return ok(input.issuesRaw)
-      const defaultLabels = [...new Set(archived.flatMap((entry) => entry.fixes ?? []))].map(
+      const defaultLabels = [...new Set(archived.flatMap((entry) => fixesOf(entry)))].map(
         (issue) => ({ number: issue, labels: [] }),
       )
       return ok(JSON.stringify(input.labels ?? defaultLabels))
     }
     return failed(`unexpected gh ${args[0] ?? ''}`)
   })
-  const windowIssues = [...new Set(archived.flatMap((entry) => entry.fixes ?? []))].sort(
+  const windowIssues = [...new Set(archived.flatMap((entry) => fixesOf(entry)))].sort(
     (left, right) => left - right,
   )
   const window = {
@@ -363,11 +367,11 @@ function scenarioFixture(input: Scenario): {
         name,
         date: '',
         changePath: entry.directory,
-        fixes: entry.fixes ?? [],
+        fixes: [...fixesOf(entry)],
       }
     }),
     issues: windowIssues.map((issue) => {
-      const origin = archived.find((entry) => (entry.fixes ?? []).includes(issue))
+      const origin = archived.find((entry) => fixesOf(entry).includes(issue))
       return {
         issue,
         change: changeNameOf(origin?.directory ?? ''),
@@ -1754,6 +1758,80 @@ describe('release window planning', () => {
     })
     expect(plan.decision).toBe('blocked')
     expect(plan.blockers.join(' ')).toContain('#12')
+  })
+
+  it('ignores Refs directives in fenced code blocks and HTML comments in pull request bodies', () => {
+    const body = [
+      'Refs #17',
+      '',
+      '~~~text',
+      'Refs #18',
+      '~~~',
+      '',
+      '```text',
+      'Refs #19',
+      '```',
+      '',
+      '<!--',
+      'Refs #20',
+      '-->',
+    ].join('\n')
+    expect(attributedIssues(body)).toEqual([17])
+  })
+
+  it('blocks a reference-only implementation whose Fixes attribution is only in Markdown examples', async () => {
+    const fixture = scenarioFixture({
+      commits: [
+        { sha: AUTOMATION, subject: 'Implement alpha' },
+        { sha: DIRECT, subject: 'docs: describe the release' },
+      ],
+      merged: [
+        {
+          number: 42,
+          headRefName: 'automation/impl/alpha',
+          mergeCommit: { oid: AUTOMATION },
+          title: 'Implement alpha',
+          body: 'Refs #17\n',
+        },
+      ],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: [
+            '# Proposal',
+            '',
+            'Refs #17',
+            '',
+            '~~~text',
+            'Fixes #17',
+            '~~~',
+            '',
+            '```text',
+            'Fixes #18',
+            '```',
+            '',
+            '<!--',
+            'Fixes #19',
+            '-->',
+          ].join('\n'),
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n' },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.issues).toEqual([])
+    expect(plan.changes[0]?.issues).toEqual([])
+    expect(plan.blockers.join(' ')).toContain('#17')
+    expect(plan.blockers.join(' ')).toContain('no completion directive')
   })
 
   it('defers publication for an open competing release pull request only', async () => {
