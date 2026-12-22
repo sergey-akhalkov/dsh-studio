@@ -94,10 +94,6 @@ function resolveCommit(root: string, revision: string): string | undefined {
   return result.status === 0 && /^[0-9a-f]{40}$/u.test(sha) ? sha : undefined
 }
 
-function isAncestor(root: string, ancestor: string, descendant: string): boolean {
-  return gitAt(root, ['merge-base', '--is-ancestor', ancestor, descendant]).status === 0
-}
-
 /**
  * Return the closeout window for an apply run after confirming it stays inside the release:
  * manual releases are bounded by their tag, automated releases by their verified trailers.
@@ -125,9 +121,9 @@ function applyWindow(
   if (release.kind === 'manual') {
     if (options.to === undefined) return { revision: tag, from: options.from }
     const toCommit = resolveCommit(root, options.to)
-    if (toCommit === undefined || !isAncestor(root, toCommit, tagCommit)) {
+    if (toCommit === undefined || toCommit !== tagCommit) {
       throw new Error(
-        `--to ${options.to} is outside or after the release tag ${tag}; no issue was changed`,
+        `--to ${options.to} conflicts with the release tag ${tag}; no issue was changed`,
       )
     }
     return { revision: options.to, from: options.from }

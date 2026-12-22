@@ -1032,6 +1032,57 @@ describe('close-issues apply', () => {
     expect(calls.some((call) => call[0] === 'gh' && call[1] === 'issue')).toBe(false)
   })
 
+  it('refuses an earlier --to tag for a manual release without commenting or closing issues', async () => {
+    const root = await gitRepo()
+    git(root, ['tag', 'v0.9.0'])
+    await commitArchive(root, '2026-11-01-old', '# Proposal\n\nFixes #1\n')
+    git(root, ['tag', 'v1.0.0'])
+    await commitArchive(root, '2026-11-20-reference-only', '# Proposal\n\nRefs #2\n')
+    git(root, ['tag', 'v2.0.0'])
+    const calls: string[][] = []
+    const command: Command = (name, args) => {
+      calls.push([name, ...args])
+      if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && args[0] === '--version') return ok('gh version 2.0.0')
+      if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            tagName: args[2],
+            isDraft: false,
+            url: `https://github.com/o/r/releases/tag/${String(args[2])}`,
+          }),
+        )
+      }
+      if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
+      if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            state: 'OPEN',
+            labels: [],
+            comments: [],
+            url: 'https://github.com/o/r/issues/1',
+          }),
+        )
+      }
+      return ok('')
+    }
+    const lines: string[] = []
+    const code = main(['--apply', '--version', 'v2.0.0', '--to', 'v1.0.0'], {
+      root,
+      command,
+      out: (line) => lines.push(line),
+    })
+    expect(code).toBe(1)
+    expect(lines).toEqual([])
+    expect(
+      calls.some(
+        (call) =>
+          call[0] === 'gh' && call[1] === 'issue' && (call[2] === 'comment' || call[2] === 'close'),
+      ),
+    ).toBe(false)
+    expect(calls.some((call) => call[0] === 'gh' && call[1] === 'issue')).toBe(false)
+  })
+
   it('applies the verified Release-Head window and refuses a conflicting --to', async () => {
     const { root, head, later } = await automatedReleaseRepo()
     let state = 'OPEN'
