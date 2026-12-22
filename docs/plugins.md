@@ -1342,18 +1342,29 @@ does not mean anything acted.
 The pre-step recorder also appends one bounded `agent/step-phases` record per measured step with
 paired timestamps on the journal clock. The Workflows overview renders the newest five measured
 steps as a read-only `Step preparation` section and `GET /api/workflows/phases?session=<id>` serves
-the same sanitized pairs without prompt text. Its boundaries are plugin-owned: `queue-wait` waits
+the same sanitized pairs without prompt text, merging compatible DSH session marks when the host
+supplies them: `step/phase` start/end marks are paired by `executionId` within one turn and step
+(already-paired `step/phases` records are accepted too), and only allow-listed timing fields are
+kept. Its plugin boundaries are: `queue-wait` waits
 behind earlier plugin-recorded events of the same session; `history-seeding` restores trigger
 identities; `history-verification` reads and authenticates run history; `shared-wait` and
 `shared-hold` span cross-process admission wait and hold; `intent` classifies or prepares an
-intent action; `fingerprint` wraps root first-step implementation fingerprinting; the
-`listener:agent/pre-step:before` and `listener:agent/pre-step:after` pairs cover listener work on
-each side of `next()`; and `recorder` covers work inside the recorder from entry to return. A
-missing or unpaired mark shows `Not measured`, while a measured zero stays a duration. Reading the
-surface writes nothing and starts no work. The isolated history bench
+intent action in the background on its originating step without holding pre-step; `fingerprint`
+wraps root first-step implementation fingerprinting; the
+`listener:agent/pre-step:workflows:before` and `...:after` pairs cover Workflows' own listener
+work on each side of `next()` (legacy `listener:agent/pre-step:before|after` records stay
+readable); and `recorder` covers work inside the recorder from entry to return. DSH-owned phases
+accepted from a compatible host are `turn-start-to-first-step`, `tool-permission`, `tools-resolve`,
+`prompt-assembly`, `after-recorder`, and `request-to-first-chunk`; per-listener marks use
+`listener:<event>:<listenerId>:before|after`, with DSH event dispatch owning every other listener's
+chain. A missing or unpaired mark shows `Not measured`, while a measured zero stays a duration.
+Reading the surface writes nothing and starts no work. The isolated history bench
 `scripts/manual/bench-session-responsiveness.mjs` measures plugin-owned cold and warm verification
-and revision proofs at small and large fixtures; DSH interaction and model-wait intervals are
-reported as unavailable because this repository does not own those phase marks.
+and revision proofs at small and large fixtures. With a compatible DSH build, captured client/server
+samples are supplied per history size with `--dsh-measurements`; the bench checks per-size p95
+thresholds (100 ms per button, 1 s Open-to-ready, 5 s first step) so any exceeding group fails
+acceptance, keeps old or incompatible builds' DSH intervals explicitly unavailable, and reports
+request-to-first-chunk external model latency separately.
 
 The view projects existing records without copying them: checkpoints from
 `.dsh/work-checkpoints/<sha256(session) first 16 hex>/<turn>.json`, native review

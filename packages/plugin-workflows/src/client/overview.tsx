@@ -628,9 +628,10 @@ export function workflowCanvasModel(
 export function phaseBoundary(phase: string, t: Translate): string {
   const known = t(`phases.boundary.${phase}`)
   if (known !== `phases.boundary.${phase}`) return known
-  const listener = /^listener:(.+):(before|after)$/u.exec(phase)
+  const listener = /^listener:([^:]+)(?::([^:]+))?:(before|after)$/u.exec(phase)
   if (listener === null) return t('phases.boundary.unknown')
-  return `${t(`phases.boundary.${listener[2]}`)} (${listener[1]})`
+  const listenerId = listener[2]
+  return `${t(`phases.boundary.${listener[3]}`)} (${listener[1]}${listenerId === undefined ? '' : ` · ${listenerId}`})`
 }
 
 /** A pair's duration in milliseconds; an unpaired mark has none, never zero. */
@@ -653,8 +654,14 @@ export const REQUIRED_PHASES = [
   'intent',
   'fingerprint',
   'recorder',
-  'listener:agent/pre-step:before',
-  'listener:agent/pre-step:after',
+  'listener:agent/pre-step:workflows:before',
+  'listener:agent/pre-step:workflows:after',
+  'turn-start-to-first-step',
+  'tool-permission',
+  'tools-resolve',
+  'prompt-assembly',
+  'after-recorder',
+  'request-to-first-chunk',
 ] as const
 
 /**

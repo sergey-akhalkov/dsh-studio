@@ -575,9 +575,8 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
         return undefined
       }
     }
-    await waitForFileContent(
-      join(workspace, '.dsh', 'workflows', 'health.json'),
-      (text) => text !== undefined && text.includes('boom'),
+    await waitForFileContent(join(workspace, '.dsh', 'workflows', 'health.json'), (text) =>
+      text === undefined ? false : text.includes('boom'),
     )
     expect(typeof (await readHealth())?.lastErrorAt).toBe('number')
     failure.mockRestore()
@@ -1408,9 +1407,49 @@ describe('step phase timing', { timeout: 300_000 }, () => {
   it('journals paired marks that separate queue wait, recorder, and the delegation sides', async () => {
     const workspace = await tempWorkspace()
     const host = createHost(workspace)
+    const unregisterIntent = definitionsRegistry.register({
+      source: '@test/journal-intent',
+      definitions: [
+        {
+          v: 1,
+          id: 'journal-intent-watch',
+          name: 'Journal intent watch',
+          version: 1,
+          trigger: {
+            kind: 'intent',
+            match: { intent: 'new-change', classifier: 'heuristic-v1' },
+            mode: 'shadow',
+            dedupe: 'turn',
+          },
+          settings: {
+            allowModelStart: false,
+            risk: 'low',
+            gateOwnership: 'own',
+            maxBlocks: 3,
+            allowIntent: false,
+          },
+          steps: [
+            {
+              id: 'observe',
+              title: 'Observe',
+              executor: 'main',
+              prompt: 'Observe.',
+              evidence: { kind: 'file', path: 'out.md' },
+              next: 'end',
+            },
+          ],
+        },
+      ],
+      triggers: [],
+    })
     apply(host.ctx as never)
     const journal = new Journal()
     const messages = [{ role: 'user', content: 'please create a new change for the bench' }]
+    let secondListenerCalls = 0
+    host.listeners.get('agent/pre-step')?.push((_payload, next) => {
+      secondListenerCalls += 1
+      return (next as () => unknown)()
+    })
 
     const emitStep = async (number: number, text: readonly unknown[]): Promise<unknown> =>
       host.emit(
@@ -1426,50 +1465,72 @@ describe('step phase timing', { timeout: 300_000 }, () => {
         async () => ({ kind: 'continue' }),
       )
 
-    await emitStep(1, messages)
-    // The next step closes the previous one's pairing and journals it.
-    await emitStep(2, [])
-    await host.emit('agent/turn-stopping', {
-      agent: host.agent,
-      turn: 1,
-      signal: new AbortController().signal,
-    })
+    try {
+      await emitStep(1, messages)
+      // Background intent work completes without holding the pre-step; its
+      // recorded evaluation proves the span has closed before the next step.
+      await waitFor(async () =>
+        (await journal.read(workspace, 'session-1', 0, 50)).records.some(
+          (record) => record.kind === 'intent',
+        ),
+      )
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      // The next step closes the previous one's pairing and journals it.
+      await emitStep(2, [])
+      await host.emit('agent/turn-stopping', {
+        agent: host.agent,
+        turn: 1,
+        signal: new AbortController().signal,
+      })
 
-    const phaseRecords = async (): Promise<Array<Record<string, unknown>>> =>
-      (await journal.read(workspace, 'session-1', 0, 50)).records.filter(
-        (record) => record.kind === 'agent/step-phases',
-      ) as unknown as Array<Record<string, unknown>>
-    await waitFor(async () => (await phaseRecords()).length === 2)
-    const [first, second] = await phaseRecords()
-    expect(first?.step).toBe(1)
-    expect(first?.turn).toBe(1)
-    expect(first?.subject).toBe('complete')
-    const spans = (first?.phases ?? []) as Array<{ phase: string; start: number; end?: number }>
-    const names = spans.map((span) => span.phase)
-    for (const phase of [
-      'queue-wait',
-      'recorder',
-      'listener:agent/pre-step:before',
-      'listener:agent/pre-step:after',
-    ]) {
-      expect(names).toContain(phase)
+      const phaseRecords = async (): Promise<Array<Record<string, unknown>>> =>
+        (await journal.read(workspace, 'session-1', 0, 50)).records.filter(
+          (record) => record.kind === 'agent/step-phases',
+        ) as unknown as Array<Record<string, unknown>>
+      await waitFor(async () => (await phaseRecords()).length === 2)
+      const [first, second] = await phaseRecords()
+      expect(first?.step).toBe(1)
+      expect(first?.turn).toBe(1)
+      expect(first?.subject).toBe('complete')
+      const spans = (first?.phases ?? []) as Array<{ phase: string; start: number; end?: number }>
+      const names = spans.map((span) => span.phase)
+      for (const phase of [
+        'queue-wait',
+        'recorder',
+        'intent',
+        'listener:agent/pre-step:workflows:before',
+        'listener:agent/pre-step:workflows:after',
+      ]) {
+        expect(names).toContain(phase)
+      }
+      // Two registered listeners do not share a trace phase: Workflows records
+      // only its own identity and leaves the other listener to DSH measurement.
+      expect(secondListenerCalls).toBeGreaterThan(0)
+      expect(names.filter((name) => name.startsWith('listener:')).sort()).toEqual([
+        'listener:agent/pre-step:workflows:after',
+        'listener:agent/pre-step:workflows:before',
+      ])
+      for (const phase of ['history-seeding', 'shared-wait', 'shared-hold']) {
+        expect(names).not.toContain(phase)
+      }
+      const intentSpan = spans.find((span) => span.phase === 'intent')
+      expect(intentSpan?.start).toEqual(expect.any(Number))
+      expect(intentSpan?.end).toEqual(expect.any(Number))
+      // Every pair is closed on the journal's clock and never runs backwards.
+      for (const span of spans) {
+        expect(typeof span.start).toBe('number')
+        expect(typeof span.end).toBe('number')
+        expect(span.end as number).toBeGreaterThanOrEqual(span.start)
+      }
+      // The first record of a session waits for nothing: a measured zero, not a miss.
+      const queueWait = spans.find((span) => span.phase === 'queue-wait')
+      expect(queueWait).toBeDefined()
+      expect(second?.step).toBe(2)
+      // No prompt text reaches a timing record.
+      expect(JSON.stringify(first)).not.toContain('bench')
+    } finally {
+      unregisterIntent()
     }
-    // Intent evaluation runs in the background now, off the step's trace.
-    for (const phase of ['history-seeding', 'shared-wait', 'shared-hold', 'intent']) {
-      expect(names).not.toContain(phase)
-    }
-    // Every pair is closed on the journal's clock and never runs backwards.
-    for (const span of spans) {
-      expect(typeof span.start).toBe('number')
-      expect(typeof span.end).toBe('number')
-      expect(span.end as number).toBeGreaterThanOrEqual(span.start)
-    }
-    // The first record of a session waits for nothing: a measured zero, not a miss.
-    const queueWait = spans.find((span) => span.phase === 'queue-wait')
-    expect(queueWait).toBeDefined()
-    expect(second?.step).toBe(2)
-    // No prompt text reaches a timing record.
-    expect(JSON.stringify(first)).not.toContain('bench')
   })
 
   it('keeps an unfinished pair visible as started when the turn stops mid-step', async () => {
@@ -1586,8 +1647,12 @@ describe('step phase timing', { timeout: 300_000 }, () => {
         (record) => record.kind === 'agent/step-phases' && record.step === 1,
       )
       const spans = (phases?.phases ?? []) as Array<{ phase: string; start: number; end?: number }>
-      const beforeSpan = spans.find((span) => span.phase === 'listener:agent/pre-step:before')
-      const afterSpan = spans.find((span) => span.phase === 'listener:agent/pre-step:after')
+      const beforeSpan = spans.find(
+        (span) => span.phase === 'listener:agent/pre-step:workflows:before',
+      )
+      const afterSpan = spans.find(
+        (span) => span.phase === 'listener:agent/pre-step:workflows:after',
+      )
       expect(beforeSpan?.end).toBeDefined()
       expect(afterSpan?.start).toBeDefined()
       expect(beforeSpan?.end as number).toBeLessThanOrEqual(nextStarted)

@@ -84,6 +84,16 @@ export const EN: Record<string, string> = {
   'phases.boundary.recorder': 'work inside the recorder, from its entry to its return',
   'phases.boundary.fingerprint':
     'the implementation fingerprint taken before the recorder, from entry to return',
+  'phases.boundary.turn-start-to-first-step':
+    'from turn/start until the turn’s first step/start, showing overall local preparation',
+  'phases.boundary.tool-permission': 'DSH resolving tool permissions for the step',
+  'phases.boundary.tools-resolve': 'DSH resolving the step’s tools with tools.resolve()',
+  'phases.boundary.prompt-assembly':
+    'DSH assembling the step’s system prompt with systemPrompt.assemble()',
+  'phases.boundary.after-recorder':
+    'from the Workflows recorder returning until DSH starts the step (step/start)',
+  'phases.boundary.request-to-first-chunk':
+    'from the model request until the first response chunk arrives; external model and transport time stays separate from local preparation',
   'phases.boundary.before': 'the listener’s own work before it delegates with next()',
   'phases.boundary.after': 'the listener’s own work after next() returned, until it exits',
   'phases.boundary.unknown': 'no documented boundary for this phase name',

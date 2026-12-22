@@ -6638,7 +6638,7 @@ export function apply(ctx, config = {}, observers) {
                 beforeOperation = undefined;
             }
             const result = await next();
-            const afterOperation = trace?.begin(listenerAfterPhase('agent/pre-step'));
+            const afterOperation = trace?.begin(listenerAfterPhase('agent/pre-step', 'workflows'));
             try {
                 return result;
             }
@@ -6676,7 +6676,7 @@ export function apply(ctx, config = {}, observers) {
                 // Close the previous step's pairs before this one starts measuring.
                 flushStepPhases(activeWorkspace, sessionId);
                 trace = beginStepPhases(sessionId, payload.turn, payload.step);
-                beforeOperation = trace.begin(listenerBeforePhase('agent/pre-step'));
+                beforeOperation = trace.begin(listenerBeforePhase('agent/pre-step', 'workflows'));
                 const previousTurn = turns.get(sessionId);
                 turns.set(sessionId, payload.turn);
                 const incomingText = lastUserText(payload.messages);
@@ -6939,7 +6939,8 @@ export function apply(ctx, config = {}, observers) {
                     const intentTurn = payload.turn;
                     const intentSignal = payload.signal;
                     const intentGeneration = sessionGeneration(sessionId);
-                    backgroundTask(activeWorkspace, 'intent', async () => {
+                    const intentTrace = trace;
+                    const intentWork = async () => {
                         const intentAborted = () => pluginDisposed ||
                             intentGeneration !== sessionGeneration(sessionId) ||
                             intentSignal?.aborted === true ||
@@ -7216,6 +7217,16 @@ export function apply(ctx, config = {}, observers) {
                         finally {
                             await releaseIntentAdmission();
                         }
+                    };
+                    backgroundTask(activeWorkspace, 'intent', async () => {
+                        const operation = intentTrace?.begin('intent');
+                        try {
+                            await intentWork();
+                        }
+                        finally {
+                            if (operation !== undefined)
+                                intentTrace?.end(operation);
+                        }
                     });
                 }
                 const seededFork = session.header.isSeeded === true;
@@ -7334,7 +7345,7 @@ export function apply(ctx, config = {}, observers) {
         catch (error) {
             // A phase cut off by a throw is measured work, not an unfinished step:
             // close the pairs the failure left open before the flush reads them.
-            for (const phase of ['intent', 'shared-wait', 'shared-hold'])
+            for (const phase of ['shared-wait', 'shared-hold'])
                 trace?.end(phase);
             // An observer never fails a step, but its failure stays visible.
             publishListenerError(workspace, error);
@@ -20128,6 +20139,18 @@ export function apply(ctx, config = {}, observers) {
         journal,
         healthFor,
         lastEventAtFor: (session) => sessionEventAt.get(session),
+        readDshSessionEvents: async (session) => {
+            const query = optionalService('sessionQuery');
+            if (query === undefined)
+                return [];
+            try {
+                const snapshot = await query.readSession(session);
+                return Array.isArray(snapshot.events) ? snapshot.events : [];
+            }
+            catch {
+                return [];
+            }
+        },
         triggers: [],
         triggersFor: () => definitionsRegistry.triggers(),
         installedDefinitionsFor: () => definitionsRegistry.definitions(),

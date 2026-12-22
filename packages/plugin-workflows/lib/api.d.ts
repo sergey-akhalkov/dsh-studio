@@ -61,6 +61,8 @@ export interface WorkflowApiServices {
     readonly healthFor: (workspace: string) => WorkflowHealth;
     /** The requesting session's own last observed event time, if any. */
     readonly lastEventAtFor?: (session: string) => number | undefined;
+    /** Read the compatible DSH host's session events for DSH-owned phase marks. */
+    readonly readDshSessionEvents?: (session: string) => Promise<readonly unknown[]>;
     readonly triggers: readonly Trigger[];
     /** The merged trigger catalog once the registry is available. */
     readonly triggersFor?: () => readonly InstalledTrigger[];

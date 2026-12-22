@@ -61,23 +61,51 @@ and the Workflows view shows them under **Step preparation**. One record per ste
 is written when the next step starts or the turn stops, so the list of surviving
 events keeps its order and a running turn stays readable. Every mark shares the
 journal clock; a phase with a start and an end is measured, a mark with no end is
-shown as `Not measured`, and a measured zero stays `0 ms`. Prompt text is never
-part of a timing record.
+shown as `Not measured`, and a measured zero stays `0 ms`. The reader also merges
+bounded DSH session marks from a compatible host: `step/phase` start and end
+marks are paired by `executionId` within the same turn and step, an already-paired
+`step/phases` record is accepted too, and only allow-listed timing fields reach
+the view. Unknown phases, stray fields, prompt text, and cross-step end marks are
+dropped. Prompt text is never part of a timing record.
 
-| Phase                     | Interval                                                                                              |
-| ------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `queue-wait`              | the event was observed until its record started: time spent behind earlier events of the same session |
-| `history-seeding`         | reading the authenticated run history to restore the session's trigger identities                     |
-| `history-verification`    | verifying the authenticated run history for a tool admission, before shared access                    |
-| `shared-wait`             | from requesting the workspace's shared admission access until it was acquired                         |
-| `shared-hold`             | from acquiring shared admission access until releasing it (other admissions wait for this interval)   |
-| `intent`                  | classifying the step's intent and preparing its runs                                                  |
-| `fingerprint`             | the implementation fingerprint taken before the recorder, entry to return                             |
-| `recorder`                | the recorder's own work, from `record()` entry to its return                                          |
-| `listener:<event>:before` | the listener's own work before it delegates with `next()`                                             |
-| `listener:<event>:after`  | the listener's own work after `next()` returned, until it exits                                       |
+| Phase                                | Interval                                                                                              |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `queue-wait`                         | the event was observed until its record started: time spent behind earlier events of the same session |
+| `history-seeding`                    | reading the authenticated run history to restore the session's trigger identities                     |
+| `history-verification`               | verifying the authenticated run history for a tool admission, before shared access                    |
+| `shared-wait`                        | from requesting the workspace's shared admission access until it was acquired                         |
+| `shared-hold`                        | from acquiring shared admission access until releasing it (other admissions wait for this interval)   |
+| `intent`                             | classifying the step's intent and preparing its runs                                                  |
+| `fingerprint`                        | the implementation fingerprint taken before the recorder, entry to return                             |
+| `recorder`                           | the recorder's own work, from `record()` entry to its return                                          |
+| `listener:<event>:<listener>:before` | that listener's own work before it delegates with `next()`                                            |
+| `listener:<event>:<listener>:after`  | that listener's own work after `next()` returned, until it exits                                      |
+| `turn-start-to-first-step`           | DSH `turn/start` to the turn's first `step/start`                                                     |
+| `tool-permission`                    | DSH resolving tool permissions for the step                                                           |
+| `tools-resolve`                      | DSH `tools.resolve()` for the step                                                                    |
+| `prompt-assembly`                    | DSH `systemPrompt.assemble()` for the step                                                            |
+| `after-recorder`                     | DSH recorder return to `step/start`                                                                   |
+| `request-to-first-chunk`             | DSH model request to first response chunk, external model and transport latency kept separate         |
 
-An unfinished pair marks the step `interrupted`; a journal written before phase
-timing has no such record, so the section reports no measured step instead of
-inventing one. Reading the section is a plain GET of the existing journal and
-starts, steers, or delays nothing.
+Workflows records its own listener pair as
+`listener:agent/pre-step:workflows:before|after`; legacy records with the older
+`listener:agent/pre-step:before|after` names remain readable. Other listeners'
+before/after pairs are owned by DSH event dispatch, which must emit a distinct
+listener identity per registration. Background intent handling starts and ends
+on its originating step's trace without delaying pre-step; if the step closes
+first, it stays an unfinished "Not measured" span. An unfinished pair marks the
+step `interrupted`; a journal written before phase timing has no such record, so
+the section reports no measured step instead of inventing one. Reading the
+section is a plain GET of the existing journals and starts, steers, or delays
+nothing.
+
+## Responsiveness bench
+
+`scripts/manual/bench-session-responsiveness.mjs` keeps each history size as its
+own group. A compatible DSH build supplies captured client/server samples with
+`--dsh-measurements <json>` for the five DSH intervals at `small` and `large`;
+old or incompatible builds keep them `unavailable`. Acceptance checks p95
+independently per size against 100 ms for each button, 1 s for Open-to-ready, and
+5 s for `turn/start` to first `step/start`; any exceeding group fails acceptance
+and unmeasured intervals leave it incomplete. `request-to-first-chunk` is
+reported separately as external model latency.

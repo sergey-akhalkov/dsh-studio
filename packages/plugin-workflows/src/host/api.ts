@@ -12,7 +12,12 @@ import type { WorkflowHealth } from './health.js'
 import type { Journal, TriggerEvaluationRecord } from './journal.js'
 import type { WorkflowsMutationReceipt, WorkflowsMutationScope } from './mutation-receipts.js'
 import { parseMutationReceipt, type WorkflowsMutationReceiptView } from './mutation-status.js'
-import { type PhaseSpan, sanitizePhaseSpans } from './phases.js'
+import {
+  type DshMeasuredStep,
+  measureDshPhases,
+  type PhaseSpan,
+  sanitizePhaseSpans,
+} from './phases.js'
 import { type AuthenticatedRunLookup, type RunView, sessionRuns } from './projection.js'
 import type { WorkflowReceipt } from './receipts.js'
 import { redactPayload, redactValue } from './redact.js'
@@ -83,6 +88,8 @@ export interface WorkflowApiServices {
   readonly healthFor: (workspace: string) => WorkflowHealth
   /** The requesting session's own last observed event time, if any. */
   readonly lastEventAtFor?: (session: string) => number | undefined
+  /** Read the compatible DSH host's session events for DSH-owned phase marks. */
+  readonly readDshSessionEvents?: (session: string) => Promise<readonly unknown[]>
   readonly triggers: readonly Trigger[]
   /** The merged trigger catalog once the registry is available. */
   readonly triggersFor?: () => readonly InstalledTrigger[]
@@ -183,9 +190,10 @@ export interface PhaseStepEntry {
 }
 
 /**
- * The newest measured steps of one session. The journal is the only source, so
- * the read starts no work and creates no second timing log; a record without
- * pairs is a legacy or interrupted sample the surface renders as unmeasured.
+ * The newest measured steps of one session, merged from the Workflows journal
+ * and the compatible DSH host's session marks. Both sources are read-only; a
+ * step present in both keeps the pairs of each and a missing mark stays
+ * unmeasured instead of inventing a duration.
  */
 async function measuredSteps(
   services: WorkflowApiServices,
@@ -195,8 +203,16 @@ async function measuredSteps(
   // One pass over the session's existing journal: the route never re-reads the
   // whole file per page and never writes a timing record of its own.
   const page = await services.journal.read(workspace, session, 0, Number.MAX_SAFE_INTEGER)
-  const steps: Array<PhaseStepEntry & { readonly order: number; readonly placeholder?: boolean }> =
-    []
+  type WorkingEntry = PhaseStepEntry & { readonly order: number; readonly placeholder?: boolean }
+  const steps: WorkingEntry[] = []
+  let dshSteps: readonly DshMeasuredStep[] = []
+  if (services.readDshSessionEvents !== undefined) {
+    try {
+      dshSteps = measureDshPhases(await services.readDshSessionEvents(session))
+    } catch {
+      dshSteps = []
+    }
+  }
   const measured = new Set<string>()
   let order = 0
   for (const record of page.records) {
@@ -244,7 +260,7 @@ async function measuredSteps(
   // Keep the newest phase record for a step and drop only the pre-step
   // placeholders it supersedes, including a phase record with no marks.
   const seen = new Set<string>()
-  const deduped = [...steps].reverse().filter((entry) => {
+  const deduped: WorkingEntry[] = [...steps].reverse().filter((entry) => {
     if (entry.turn === undefined || entry.step === undefined) return true
     const key = `${String(entry.turn)}:${String(entry.step)}`
     if (entry.placeholder === true && measured.has(key)) return false
@@ -252,7 +268,44 @@ async function measuredSteps(
     seen.add(key)
     return true
   })
-  return deduped
+  const merged = [...deduped]
+  const byStep = new Map<string, WorkingEntry>()
+  for (const entry of merged) {
+    if (entry.turn !== undefined && entry.step !== undefined) {
+      byStep.set(`${String(entry.turn)}:${String(entry.step)}`, entry)
+    }
+  }
+  for (const dshStep of dshSteps) {
+    const key = `${String(dshStep.turn)}:${String(dshStep.step)}`
+    const existing = byStep.get(key)
+    if (existing === undefined) {
+      order += 1
+      const added: WorkingEntry = {
+        turn: dshStep.turn,
+        step: dshStep.step,
+        at: dshStep.at,
+        interrupted: false,
+        legacy: dshStep.phases.length === 0,
+        phases: sanitizePhaseSpans(dshStep.phases),
+        order,
+      }
+      merged.push(added)
+      byStep.set(key, added)
+      continue
+    }
+    const phases = sanitizePhaseSpans([...existing.phases, ...dshStep.phases])
+    const updated: WorkingEntry = {
+      ...existing,
+      at: Math.max(existing.at, dshStep.at),
+      phases,
+      legacy: phases.length === 0,
+    }
+    const index = merged.indexOf(existing)
+    if (index !== -1) merged[index] = updated
+    byStep.set(key, updated)
+  }
+  return merged
+    .sort((left, right) => right.at - left.at || right.order - left.order)
     .slice(0, MAX_PHASE_STEPS)
     .map(({ order: _order, placeholder: _placeholder, ...entry }) => entry)
 }
