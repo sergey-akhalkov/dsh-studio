@@ -76,6 +76,25 @@ describe('release workflow', () => {
     })
   })
 
+  it('installs the pinned pnpm dependencies before the gate runs either release script', () => {
+    const steps = jobs.gate?.steps ?? []
+    const pnpmIndex = steps.findIndex((step) => step.uses === 'pnpm/action-setup@v4')
+    const nodeIndex = steps.findIndex((step) => step.uses === 'actions/setup-node@v4')
+    const installIndex = steps.findIndex(
+      (step) => step.run?.trim() === 'pnpm install --frozen-lockfile',
+    )
+    const checkIndex = steps.findIndex((step) => step.id === 'check')
+    expect(pnpmIndex).toBeGreaterThanOrEqual(0)
+    expect(steps[pnpmIndex]?.with?.version).toBe('11.28.5')
+    expect(steps[nodeIndex]?.with).toMatchObject({ 'node-version': 24, cache: 'pnpm' })
+    expect(nodeIndex).toBeGreaterThan(pnpmIndex)
+    expect(installIndex).toBeGreaterThan(nodeIndex)
+    expect(checkIndex).toBeGreaterThan(installIndex)
+    const run = steps[checkIndex]?.run ?? ''
+    expect(run).toContain('scripts/check-automated-release.ts')
+    expect(run).toContain('scripts/release-recover.ts')
+  })
+
   it('classifies automated trailers and preserves manual notes paths in the release job', () => {
     const run = runOf('release', 'gh release create')
     expect(run).toContain('AUTOMATED')
