@@ -1576,6 +1576,7 @@ describe('release reconciliation', () => {
       phase: 'closing_issues',
       workflowRun: { id: 5, conclusion: 'success' },
     })
+    // Inspect newest attempts first so a skipped rerun cannot hide an earlier close-issues failure.
     expect(
       stub.gh.calls
         .filter((call) => call.args[0] === 'run' && call.args[1] === 'view')
