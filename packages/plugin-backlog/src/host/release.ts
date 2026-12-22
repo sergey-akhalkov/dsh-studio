@@ -158,11 +158,25 @@ export interface GitHubReleaseEntry {
   readonly published_at: string | null
 }
 
+/** A tag name `git check-ref-format refs/tags/<name>` accepts. */
+function validGitTagName(tagName: string): boolean {
+  if (tagName === '' || /\s/u.test(tagName)) return false
+  for (const character of tagName) {
+    const code = character.codePointAt(0) ?? 0
+    if (code < 0x20 || code === 0x7f || '~^:?*[\\'.includes(character)) return false
+  }
+  if (tagName.startsWith('/') || tagName.endsWith('/') || tagName.endsWith('.')) return false
+  if (tagName.includes('//') || tagName.includes('..') || tagName.includes('@{')) return false
+  return tagName
+    .split('/')
+    .every((component) => !component.startsWith('.') && !component.endsWith('.lock'))
+}
+
 function isGitHubReleaseEntry(entry: unknown): entry is GitHubReleaseEntry {
   if (
     !isRecord(entry) ||
     typeof entry.tag_name !== 'string' ||
-    entry.tag_name.trim() === '' ||
+    !validGitTagName(entry.tag_name) ||
     typeof entry.draft !== 'boolean' ||
     typeof entry.prerelease !== 'boolean' ||
     (typeof entry.published_at !== 'string' && entry.published_at !== null) ||
