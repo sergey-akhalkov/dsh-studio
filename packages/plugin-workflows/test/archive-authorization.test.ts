@@ -14,6 +14,7 @@ import { HostAuth } from '../src/host/host-auth.ts'
 import { runManagedBaseUpdate } from '../src/host/merge-authorization.ts'
 import type { WorkflowReceipt } from '../src/host/receipts.ts'
 import { issueAdoptionReceipt } from '../src/host/receipts.ts'
+import { FINDINGS_REPAIR_GUIDANCE } from '../src/host/review-guidance.ts'
 import { reviewInputTree } from '../src/host/review-snapshot.ts'
 
 /**
@@ -497,6 +498,94 @@ describe('agent archive conformance gate', () => {
       expect(stale.reason).toContain(
         'workflows(action: "start", definitionId: "integration-review"',
       )
+    }
+  })
+
+  it('keeps historical P1-only and mixed FINDINGS refused with the shared findings guidance', async () => {
+    const { workspace, integrationDigest, auth } = await conformanceWorkspace()
+    const decide = () => decideArchiveAuthorization(workspace, 'auth', { auth, definitions: [] })
+    const ordinaryP1 = {
+      severity: 'P1',
+      class: 'missing-test',
+      title: 'Missing test',
+      evidence: 'no test covers the new branch',
+      fix: 'add a focused test',
+    }
+    for (const conformance of [undefined, CONFORMANCE_ROWS]) {
+      await writeIntegrationConformance(workspace, integrationDigest, {
+        verdict: 'FINDINGS',
+        findings: [ordinaryP1],
+        conformance,
+      })
+      const historical = await decide()
+      expect(historical.kind).toBe('deny')
+      if (historical.kind === 'deny') {
+        expect(historical.reason).toContain('FINDINGS')
+        expect(historical.reason).toContain('only non-blocking P1 observations')
+        expect(historical.reason).toContain('no blocking conformance gap')
+        expect(historical.reason).toContain(FINDINGS_REPAIR_GUIDANCE)
+        expect(historical.reason).not.toContain('unresolved conformance obligation')
+        expect(historical.reason).not.toContain('repair the findings')
+        expect(historical.reason).toContain('fresh integration review')
+        expect(historical.reason).toContain(
+          'workflows(action: "start", definitionId: "integration-review"',
+        )
+      }
+    }
+    await writeIntegrationConformance(workspace, integrationDigest, {
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'api-contract',
+          title: 'Broken contract',
+          evidence: 'the response shape contradicts the declared type',
+          fix: 'restore the declared shape',
+        },
+        ordinaryP1,
+      ],
+      conformance: CONFORMANCE_ROWS,
+    })
+    const mixedP0 = await decide()
+    expect(mixedP0.kind).toBe('deny')
+    if (mixedP0.kind === 'deny') {
+      expect(mixedP0.reason).toContain('FINDINGS')
+      expect(mixedP0.reason).toContain('reproduced P0 blockers')
+      expect(mixedP0.reason).toContain(FINDINGS_REPAIR_GUIDANCE)
+      expect(mixedP0.reason).not.toContain('with only non-blocking P1 observations')
+      expect(mixedP0.reason).toContain('fresh integration review')
+    }
+    await writeIntegrationConformance(workspace, integrationDigest, {
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P1',
+          class: 'spec-conformance',
+          title: 'Scenario gap',
+          evidence: 'the scenario fails',
+          fix: 'implement it',
+          conformanceId: 'workflows::alpha::one',
+        },
+        ordinaryP1,
+      ],
+      conformance: [
+        CONFORMANCE_ROWS[0],
+        {
+          id: 'workflows::alpha::one',
+          status: 'gap',
+          evidence: 'the scenario fails; probe reproduces it',
+        },
+      ],
+    })
+    const mixedGap = await decide()
+    expect(mixedGap.kind).toBe('deny')
+    if (mixedGap.kind === 'deny') {
+      expect(mixedGap.reason).toContain('FINDINGS')
+      expect(mixedGap.reason).toContain('blocking conformance gaps')
+      expect(mixedGap.reason).toContain(FINDINGS_REPAIR_GUIDANCE)
+      expect(mixedGap.reason).toContain('defer only non-blocking P1 observations')
+      expect(mixedGap.reason).not.toContain('with only non-blocking P1 observations')
+      expect(mixedGap.reason).toContain('fresh integration review')
     }
   })
 
