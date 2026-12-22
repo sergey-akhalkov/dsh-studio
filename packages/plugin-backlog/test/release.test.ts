@@ -372,6 +372,47 @@ describe('release window planning', () => {
     expect(fixture.runner.calls).toEqual([])
   })
 
+  it('reports a competing release pull request on an empty window while keeping no_changes', async () => {
+    const competing = scenarioFixture({
+      headEqualsTag: true,
+      open: [{ number: 52, headRefName: 'automation/release/1.2.4' }],
+    })
+    const reported = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: competing.git,
+      gh: competing.gh,
+      runner: competing.runner,
+      token: 'token',
+    })
+    expect(reported.decision).toBe('no_changes')
+    expect(reported.classification).toBe('empty')
+    expect(reported.version).toBeUndefined()
+    expect(reported.deferred).toBe(true)
+    expect(reported.competingReleasePullRequest).toBe(52)
+    expect(reported.reason).toContain('#52')
+    expect(reported.reason).toContain('defers publication')
+    expect(competing.runner.calls).toEqual([])
+
+    const ordinary = scenarioFixture({
+      headEqualsTag: true,
+      open: [{ number: 60, headRefName: 'automation/impl/beta' }],
+    })
+    const pending = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: ordinary.git,
+      gh: ordinary.gh,
+      runner: ordinary.runner,
+      token: 'token',
+    })
+    expect(pending.decision).toBe('no_changes')
+    expect(pending.deferred).toBe(false)
+    expect(pending.competingReleasePullRequest).toBeUndefined()
+  })
+
   it('selects a patch for documentation and internal-test changes', async () => {
     const fixture = scenarioFixture({
       commits: [

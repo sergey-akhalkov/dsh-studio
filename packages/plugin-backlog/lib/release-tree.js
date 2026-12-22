@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { commandInvocation } from './command.js';
+import { commandInvocation, RELEASE_TIMEOUT_MS, withTimeout, } from './command.js';
 import { releaseNotesPath } from './release-notes.js';
 /**
  * The prepared release tree: one checkout at the planned head, one shared
@@ -430,6 +430,7 @@ function failed(input, notesPath, reason, unexpected = [], owned = {}) {
  */
 export async function prepareReleaseTree(input) {
     const version = input.version.trim();
+    const runner = withTimeout(input.runner, RELEASE_TIMEOUT_MS);
     const options = {
         cwd: input.root,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -460,12 +461,12 @@ export async function prepareReleaseTree(input) {
     }
     if (!existsSync(join(input.root, 'node_modules'))) {
         const install = commandInvocation('pnpm', ['install', '--frozen-lockfile']);
-        const installed = await input.runner.run(install.command, install.args, options);
+        const installed = await runner.run(install.command, install.args, options);
         if (installed.exitCode !== 0) {
             return failed(input, notesPath, `the fresh checkout dependencies could not be installed: ${firstLine(installed.stderr)}`);
         }
     }
-    const prepared = await input.runner.run(process.execPath, [join(input.root, 'scripts', 'release-prepare.ts'), '--version', version], options);
+    const prepared = await runner.run(process.execPath, [join(input.root, 'scripts', 'release-prepare.ts'), '--version', version], options);
     const ownedAfterFailure = async (notesText) => {
         const status = await input.git
             .run('git', ['status', '--porcelain', '-z'], options)

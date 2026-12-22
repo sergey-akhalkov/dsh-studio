@@ -379,7 +379,8 @@ coordinates them and drafts the English summary. The Host owns every decision an
   commits, ordinary merged pull requests, automation implementations, archived proposals, changed
   files, documentation, and internal tests, excludes local unpublished commits and unmerged pull
   requests, and returns the proposed version, eligible completed issues, blockers, and any competing
-  release pull request. It creates no commit, push, tag, release, or issue comment, paginates GitHub
+  release pull request, including on an empty window where the decision stays `no_changes`. It
+  creates no commit, push, tag, release, or issue comment, paginates GitHub
   releases, pull requests, and issue labels, and fails closed on unreadable or incomplete reads.
 - **Version policy and exclusive initiation.** Compatible maintenance, documentation, and internal
   tests produce a patch; a minor covers either a substantive new capability/ADDED requirement or an
@@ -416,7 +417,11 @@ coordinates them and drafts the English summary. The Host owns every decision an
   `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
   `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and `pnpm issues:close`. The last
   command is a dry run against the planned baseline tag whose issue set must equal the canonical
-  planned set. Any failed stage stops the gate without creating a commit. Only approved outputs are
+  planned set. Preparation and every gate command launch under the 30-minute release command
+  timeout bound (`RELEASE_TIMEOUT_MS`) instead of the two-minute default, covering a full
+  `pnpm validate` pass at the configured pool (measured test phase 794 s and whole pass 1026.5 s)
+  while preserving the caller abort signal and the checkout lock heartbeat. Any failed or timed-out
+  stage stops the gate without creating a commit. Only approved outputs are
   staged by explicit path; the Host checks the staged diff, `git diff --exit-code`, and
   `git diff --cached --check`, then creates one commit whose sole parent is the planned head and
   whose message is `release: X.Y.Z` with the required trailers `Backlog-Release: X.Y.Z`,

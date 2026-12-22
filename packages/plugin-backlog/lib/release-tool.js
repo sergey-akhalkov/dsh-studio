@@ -1,5 +1,5 @@
 import { samePath } from './checkout.js';
-import { defaultCommandRunner } from './command.js';
+import { releaseCommandRunner } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv } from './github.js';
 import { planReleaseWindow } from './release.js';
@@ -127,7 +127,7 @@ async function resolveRepository(input) {
 }
 export function buildReleaseTool(deps) {
     const readConfig = deps.readConfig ?? readBacklogConfig;
-    const runner = deps.runner ?? defaultCommandRunner;
+    const runner = deps.runner ?? releaseCommandRunner;
     const now = deps.now ?? Date.now;
     return {
         name: 'backlog_release',

@@ -1,6 +1,11 @@
 import { readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { type CommandRunner, commandInvocation } from './command.js'
+import {
+  type CommandRunner,
+  commandInvocation,
+  RELEASE_TIMEOUT_MS,
+  withTimeout,
+} from './command.js'
 import type { BacklogConfig } from './config.js'
 import { appTokenEnv } from './github.js'
 import { planReleaseWindow, type ReleaseWindowPlan } from './release.js'
@@ -101,23 +106,28 @@ export async function runReleaseGate(input: {
   readonly signal?: AbortSignal
 }): Promise<ReleaseGateResult> {
   const stages: ReleaseGateStage[] = []
+  const runner = withTimeout(input.runner, RELEASE_TIMEOUT_MS)
   for (const step of RELEASE_GATE_COMMANDS) {
     const args =
       step.name === 'pnpm issues:close' && input.baselineTag !== undefined
         ? [...step.args, '--from', input.baselineTag]
         : step.args
     const invocation = commandInvocation('pnpm', args)
-    const result = await input.runner.run(invocation.command, invocation.args, {
+    const result = await runner.run(invocation.command, invocation.args, {
       cwd: input.root,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
+    const detail =
+      result.timedOut === true
+        ? 'timed out at the command time bound'
+        : result.stderr.trim() === '' && result.stdout.trim() === ''
+          ? undefined
+          : firstLine(result.stderr || result.stdout).slice(0, 300)
     const stage: ReleaseGateStage = {
       name: step.name,
       ok: result.exitCode === 0,
       exitCode: result.exitCode,
-      ...(result.stderr.trim() === '' && result.stdout.trim() === ''
-        ? {}
-        : { detail: firstLine(result.stderr || result.stdout).slice(0, 300) }),
+      ...(detail === undefined ? {} : { detail }),
     }
     stages.push(stage)
     if (!stage.ok) {

@@ -67,6 +67,7 @@ The planner SHALL use the previous published stable GitHub Release tag and a pin
 - **WHEN** the remote main commit equals the previous release tag target
 - **THEN** the planner returns `no_changes`
 - **AND** no version bump or publication occurs
+- **AND** an open competing release pull request is still reported in the plan without changing the decision
 
 #### Scenario: Published work includes multiple contribution paths
 
@@ -106,8 +107,8 @@ The existing `backlog_implementation release` action and `backlog_release plan` 
 
 #### Scenario: An existing release pull request is pending
 
-- **WHEN** daily release planning finds an open competing release pull request
-- **THEN** the task defers publication until the competing release is resolved
+- **WHEN** daily release planning finds an open competing release pull request, including when the release window is empty
+- **THEN** the plan reports that pull request and the task defers publication until the competing release is resolved
 
 ### Requirement: Deterministic semantic version selection
 
@@ -232,13 +233,25 @@ Release preparation SHALL use the dedicated automation checkout and existing che
 
 ### Requirement: Complete local release gate
 
-The Host SHALL prepare one version across all packages using the repository release procedure. Before publication it SHALL pass the complete local release gate, generated-output checks, review checks, composition and installer validation, isolated dogfood, and issue-close preview. It SHALL reject unexpected file changes and bind successful validation to the prepared commit.
+The Host SHALL prepare one version across all packages using the repository release procedure. Before publication it SHALL pass the complete local release gate, generated-output checks, review checks, composition and installer validation, isolated dogfood, and issue-close preview. Release preparation and every gate command SHALL use a long wall-clock timeout that covers a full validation pass at the configured test pool rather than the two-minute default, while preserving caller cancellation and reporting a genuinely timed-out process as a failed stage. The Host SHALL reject unexpected file changes and bind successful validation to the prepared commit.
 
 #### Scenario: All release checks pass
 
 - **WHEN** the prepared tree passes the complete gate and contains only approved release changes
 - **THEN** the Host creates one release commit whose sole parent is the planned remote head
 - **AND** the validated tree is bound to that commit
+
+#### Scenario: Full validation exceeds the default command timeout
+
+- **WHEN** the prepared tree passes the complete gate and `pnpm validate` runs longer than two minutes
+- **THEN** the command runs under the long release timeout bound and can finish successfully
+- **AND** the Host creates the release commit with the validated tree
+
+#### Scenario: A gate process is genuinely hung
+
+- **WHEN** a release preparation or gate process is killed at the long release timeout bound
+- **THEN** the process result is reported as a failed stage
+- **AND** no release commit is created and its prepared tree is cleaned up
 
 #### Scenario: Local validation fails
 

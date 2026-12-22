@@ -15,7 +15,7 @@
 - [x] 2.1 Implement the shared release planner in `packages/plugin-backlog/src/host/release.ts` using the previous published stable release and pinned `origin/main` head. Verify tag ancestry, root and setup version consistency, and empty-window behavior.
 - [x] 2.2 Include direct commits, ordinary merged pull requests, and automation changes from the complete release range. Verify unpublished local commits and open implementation pull requests are excluded.
 - [x] 2.3 Refactor `backlog_implementation release` to use the shared planner. Verify both planning actions produce identical results for the same repository state.
-- [x] 2.4 Reject `backlog_implementation open-release` while daily releases are enabled and defer daily initiation for an existing competing release pull request. Verify the existing owner-controlled path remains usable when daily releases are disabled.
+- [x] 2.4 Reject `backlog_implementation open-release` while daily releases are enabled and defer daily initiation for an existing competing release pull request, including on an empty window where the decision remains `no_changes`. Verify the existing owner-controlled path remains usable when daily releases are disabled.
 - [x] 2.5 Extract and extend deterministic version classification for patch, minor, and blocked breaking changes. Verify classification precedence, empty templates, explicit feature declarations, compatibility concerns, and documentation-only and internal-test-only patch releases.
 - [x] 2.6 Extract the canonical archived-proposal issue collector into `scripts/lib/` and expose machine-readable release-window output through the repository scripts. Verify deduplication and exclusion of reference-only mentions.
 - [x] 2.7 Reuse the collector in `scripts/release-prepare.ts`, `scripts/close-issues.ts`, and the Host planner. Verify identical issue selection across all consumers and enforce eligibility for `wontfix` and `invalid`.
@@ -37,7 +37,7 @@
 ## 4. Local release gate and guarded release commit
 
 - [x] 4.1 Integrate release preparation with the existing automation checkout lock and clean-tree preflight. Verify occupied checkouts, unrelated changes, and active reviews defer preparation without modifying the owner's working copy.
-- [x] 4.2 Implement the complete release preparation gate using `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`, `pnpm validate:installer`, `pnpm dogfood`, and `pnpm gen:check`. Verify each failed stage prevents publication.
+- [x] 4.2 Implement the complete release preparation gate using `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`, `pnpm validate:installer`, `pnpm dogfood`, and `pnpm gen:check` under the long release command timeout bound that covers a full validation pass while preserving cancellation and lock heartbeat. Verify each failed or timed-out stage prevents publication.
 - [x] 4.3 Run the issue-close dry run against the planned release range and compare its result with the canonical issue set. Verify a discrepancy prevents commit acceptance.
 - [x] 4.4 Stage only approved release outputs, inspect the staged diff, and verify remaining tracked drift with `git diff --exit-code`. Verify unexpected staged, unstaged, and untracked files are rejected.
 - [x] 4.5 Create one release commit containing the version, release baseline, and planned head metadata. Verify its sole parent and tree match the validated plan.
@@ -81,11 +81,11 @@
 - [x] 7.3 Run the repository generation and build checks on the integrated revision and verify committed generated outputs match their sources without unrelated drift.
 - [x] 7.4 Run one full `pnpm check` on the pinned integration revision with the configured worker pool, followed by `pnpm gen:check`, repository validation, review checks, composition validation, and installer validation. Verify every gate passes.
 - [x] 7.5 Run an isolated end-to-end acceptance using a throwaway Harness home and automation checkout. Verify installation remains inactive, explicit bootstrap creates one release task, and the read-only plan performs no publication.
-- [x] 7.6 Exercise the complete release pipeline in an isolated test repository with GitHub App authentication. Verify one prepared fast-forward commit, the intended release SHA, published notes, Pages completion, and eligible issue closure.
+- [x] 7.6 Exercise the complete release pipeline in an isolated test repository with GitHub App authentication. Verify one prepared fast-forward commit, the intended release SHA, published notes, Pages completion, eligible issue closure, and that preparation and full validation are launched with the long release timeout bound.
 - [x] 7.7 Exercise documentation-only patch, compatible feature minor, breaking-change block, empty window, open implementation pull request, and competing release pull request scenarios. Verify each expected decision.
 - [x] 7.8 Exercise concurrent main updates, interrupted push, failed CI, partial publication, incomplete closeout, repeated monitoring, and scheduler restart. Verify recovery preserves release identity and produces at most one escalation per incident.
 - [x] 7.9 Verify the release kill switch before and after push, confirm rollback preserves release history, and confirm the owner's working copy and live Desktop profile remain unchanged.
-- [x] 7.10 Verify the first-run activation procedure through a read-only plan on the designated environment and confirm no automatic release is initiated during acceptance.
+- [x] 7.10 Verify the first-run activation procedure through a read-only plan on the designated environment, confirm no automatic release is initiated during acceptance, and verify an empty-window plan still reports an open competing release pull request.
 
 ## Workflow follow-up
 

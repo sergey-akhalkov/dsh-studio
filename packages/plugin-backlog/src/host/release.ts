@@ -406,6 +406,59 @@ function parsePullRequests(value: unknown, what: string): PullRequestEntry[] {
   return entries
 }
 
+function normalizePullRequest(entry: unknown): unknown {
+  if (!isRecord(entry)) return entry
+  const head = isRecord(entry.head) ? entry.head : undefined
+  const base = isRecord(entry.base) ? entry.base : undefined
+  const author = isRecord(entry.user) ? entry.user : undefined
+  const headRepo = head !== undefined && isRecord(head.repo) ? head.repo : undefined
+  const owner = headRepo !== undefined && isRecord(headRepo.owner) ? headRepo.owner : undefined
+  return {
+    number: entry.number,
+    headRefName: head?.ref,
+    baseRefName: base?.ref,
+    title: entry.title,
+    body: entry.body,
+    ...(typeof entry.merge_commit_sha === 'string' && entry.merge_commit_sha !== ''
+      ? { mergeCommit: { oid: entry.merge_commit_sha } }
+      : {}),
+    ...(author === undefined ? {} : { author: { login: author.login, id: author.id } }),
+    ...(owner === undefined ? {} : { headRepositoryOwner: { login: owner.login } }),
+  }
+}
+
+async function competingReleasePullRequest(input: {
+  readonly gh: CommandRunner
+  readonly root: string
+  readonly tokenOptions: {
+    readonly cwd: string
+    readonly env?: NodeJS.ProcessEnv
+    readonly signal?: AbortSignal
+  }
+}): Promise<number | undefined> {
+  const openList = (
+    await paginatedGhApi({
+      gh: input.gh,
+      root: input.root,
+      tokenOptions: input.tokenOptions,
+      endpoint: 'repos/{owner}/{repo}/pulls?state=open&per_page=100',
+      what: 'the open pull requests',
+    })
+  ).map(normalizePullRequest)
+  for (const entry of openList) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.number !== 'number' ||
+      typeof entry.headRefName !== 'string'
+    ) {
+      fail('the open pull requests returned a malformed pull request entry')
+    }
+    if (!entry.headRefName.startsWith(RELEASE_PREFIX)) continue
+    return entry.number
+  }
+  return undefined
+}
+
 /** The issues one pull request body names with a standalone `Refs` line. */
 export function attributedIssues(body: string): number[] {
   const found = new Set<number>()
@@ -636,10 +689,24 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     })
   }
   if (head === baseline.commit) {
+    if (input.gh !== undefined) {
+      const competing = await competingReleasePullRequest({
+        gh: input.gh,
+        root: input.root,
+        tokenOptions,
+      })
+      if (competing !== undefined) state.competingReleasePullRequest = competing
+    }
+    const competing = state.competingReleasePullRequest
     return finishPlan(state, {
       decision: 'no_changes',
       classification: 'empty',
-      reason: `origin/${TARGET_BRANCH} equals the published release ${baseline.tag}; no unpublished change is eligible`,
+      reason:
+        `origin/${TARGET_BRANCH} equals the published release ${baseline.tag}; no unpublished change is eligible` +
+        (competing === undefined
+          ? ''
+          : `; the open release pull request #${String(competing)} defers publication`),
+      ...(competing === undefined ? {} : { deferred: true }),
     })
   }
   if (headVersion !== baseline.version) {
@@ -702,26 +769,6 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
 
   let mergedPullRequests: PullRequestEntry[] = []
   if (input.gh !== undefined) {
-    const normalizePullRequest = (entry: unknown): unknown => {
-      if (!isRecord(entry)) return entry
-      const head = isRecord(entry.head) ? entry.head : undefined
-      const base = isRecord(entry.base) ? entry.base : undefined
-      const author = isRecord(entry.user) ? entry.user : undefined
-      const headRepo = head !== undefined && isRecord(head.repo) ? head.repo : undefined
-      const owner = headRepo !== undefined && isRecord(headRepo.owner) ? headRepo.owner : undefined
-      return {
-        number: entry.number,
-        headRefName: head?.ref,
-        baseRefName: base?.ref,
-        title: entry.title,
-        body: entry.body,
-        ...(typeof entry.merge_commit_sha === 'string' && entry.merge_commit_sha !== ''
-          ? { mergeCommit: { oid: entry.merge_commit_sha } }
-          : {}),
-        ...(author === undefined ? {} : { author: { login: author.login, id: author.id } }),
-        ...(owner === undefined ? {} : { headRepositoryOwner: { login: owner.login } }),
-      }
-    }
     const mergedParsed = (
       await paginatedGhApi({
         gh: input.gh,
@@ -734,27 +781,12 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
       .filter((entry) => !isRecord(entry) || entry.merged_at !== null)
       .map(normalizePullRequest)
     mergedPullRequests = parsePullRequests(mergedParsed, 'the merged pull requests')
-    const openList = (
-      await paginatedGhApi({
-        gh: input.gh,
-        root: input.root,
-        tokenOptions,
-        endpoint: 'repos/{owner}/{repo}/pulls?state=open&per_page=100',
-        what: 'the open pull requests',
-      })
-    ).map(normalizePullRequest)
-    for (const entry of openList) {
-      if (
-        !isRecord(entry) ||
-        typeof entry.number !== 'number' ||
-        typeof entry.headRefName !== 'string'
-      ) {
-        fail('the open pull requests returned a malformed pull request entry')
-      }
-      if (!entry.headRefName.startsWith(RELEASE_PREFIX)) continue
-      state.competingReleasePullRequest = entry.number
-      break
-    }
+    const competing = await competingReleasePullRequest({
+      gh: input.gh,
+      root: input.root,
+      tokenOptions,
+    })
+    if (competing !== undefined) state.competingReleasePullRequest = competing
   }
   const confirmedAutomation = (entry: PullRequestEntry): boolean => {
     if (!entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)) return false
