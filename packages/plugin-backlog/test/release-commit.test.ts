@@ -1,7 +1,14 @@
+import { spawnSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import type { CommandResult, CommandRunner } from '../src/host/command.ts'
+import {
+  type CommandResult,
+  type CommandRunner,
+  defaultCommandRunner,
+} from '../src/host/command.ts'
 import {
   compareCloseoutPreview,
   parseCloseoutPreview,
@@ -239,6 +246,88 @@ describe('guarded release commit', () => {
       '-m',
       releaseCommitMessage({ version: '1.2.4', baselineTag: 'v1.2.3', head: HEAD }),
     ])
+  })
+
+  it('refuses already-staged index changes before the first git add', async () => {
+    const { git, calls } = await stageFixture({
+      prepared: statusOf([
+        [' M', 'package.json'],
+        ['MM', 'pnpm-lock.yaml'],
+        [' M', 'packages/plugin-x/package.json'],
+        [' M', 'packages/setup/package.json'],
+        ['??', NOTES],
+      ]),
+    })
+    const result = await stageAndCommitRelease({
+      root: '/automation',
+      git,
+      appIdentity: IDENTITY,
+      head: HEAD,
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+    })
+    expect(result.ok).toBe(false)
+    expect(result.ok ? '' : result.reason).toContain('already carries staged changes')
+    expect(calls.some((call) => call.args[0] === 'add' || call.args[0] === 'commit')).toBe(false)
+  })
+
+  it('refuses MM state before staging and preserves the foreign staged lockfile', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-release-commit-'))
+    try {
+      const git = (...args: string[]): string => {
+        const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' })
+        if (result.status !== 0) {
+          throw new Error(`git ${args.join(' ')} failed: ${String(result.stderr)}`)
+        }
+        return result.stdout.trim()
+      }
+      git('init', '-q', '-b', 'main')
+      git('config', 'user.email', 'fixture@example.com')
+      git('config', 'user.name', 'fixture')
+      const manifest = (version: string, name: string) =>
+        `${JSON.stringify({ name, version }, null, 2)}\n`
+      await mkdir(join(root, 'packages', 'plugin-x'), { recursive: true })
+      await mkdir(join(root, 'packages', 'setup'), { recursive: true })
+      await mkdir(join(root, 'docs', 'release-notes'), { recursive: true })
+      await writeFile(join(root, 'package.json'), manifest('1.2.3', 'fixture'), 'utf8')
+      await writeFile(
+        join(root, 'packages', 'plugin-x', 'package.json'),
+        manifest('1.2.3', '@dsh-studio/plugin-x'),
+        'utf8',
+      )
+      await writeFile(
+        join(root, 'packages', 'setup', 'package.json'),
+        manifest('1.2.3', 'setup'),
+        'utf8',
+      )
+      await writeFile(join(root, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n', 'utf8')
+      git('add', '-A')
+      git('commit', '-q', '-m', 'chore: seed')
+      const head = git('rev-parse', 'HEAD')
+      await writeFile(join(root, 'package.json'), manifest('1.2.4', 'fixture'), 'utf8')
+      await writeFile(join(root, 'docs', 'release-notes', 'v1.2.4.md'), '# Notes\n', 'utf8')
+      const ownLockfile = "lockfileVersion: '9.0'\n# version transform\n"
+      const foreignLockfile = "lockfileVersion: '9.0'\n# foreign staged edit\n"
+      await writeFile(join(root, 'pnpm-lock.yaml'), foreignLockfile, 'utf8')
+      git('add', 'pnpm-lock.yaml')
+      await writeFile(join(root, 'pnpm-lock.yaml'), ownLockfile, 'utf8')
+      expect(git('status', '--porcelain')).toContain('MM pnpm-lock.yaml')
+      const result = await stageAndCommitRelease({
+        root,
+        git: defaultCommandRunner,
+        appIdentity: IDENTITY,
+        head,
+        version: '1.2.4',
+        baselineTag: 'v1.2.3',
+      })
+      expect(result.ok).toBe(false)
+      expect(result.ok ? '' : result.reason).toContain('already carries staged changes')
+      expect(git('rev-parse', 'HEAD')).toBe(head)
+      expect(git('show', ':pnpm-lock.yaml')).toBe(foreignLockfile.trim())
+      expect(await readFile(join(root, 'pnpm-lock.yaml'), 'utf8')).toBe(ownLockfile)
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
   })
 
   it('refuses an unexpected staged, unstaged, or untracked file without committing', async () => {

@@ -1240,6 +1240,111 @@ describe('isolated release preparation preflight', () => {
     ).toMatchObject({ version: '1.2.3' })
   })
 
+  it('refuses notes replaced during tree formation and preserves the foreign text', async () => {
+    const { root, head } = await isolatedAutomationRepo()
+    const runner = isolatedRunner(async (cwd, version) => {
+      for (const file of [
+        join(cwd, 'package.json'),
+        join(cwd, 'packages', 'plugin-x', 'package.json'),
+        join(cwd, 'packages', 'setup', 'package.json'),
+      ]) {
+        const manifest = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
+        await writeFile(file, `${JSON.stringify({ ...manifest, version }, null, 2)}\n`, 'utf8')
+      }
+      return undefined
+    })
+    const notesFile = join(root, 'docs', 'release-notes', 'v1.2.4.md')
+    const foreign = '# Foreign notes replacement\n\nKeep these bytes.\n'
+    const git: CommandRunner = {
+      async run(command, args, options) {
+        const result = await defaultCommandRunner.run(command, args, options)
+        if (result.exitCode === 0 && command === 'git' && args[0] === 'read-tree') {
+          await writeFile(notesFile, foreign, 'utf8')
+        }
+        return result
+      },
+    }
+    const result = await prepareRelease({
+      root,
+      git,
+      runner,
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'notes-tree-race',
+      summary: 'A compatible patch release.',
+      now: Date.parse('2026-12-14T06:15:00.000Z'),
+      lockWaitMs: 0,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.phase).toBe('failed')
+    expect(result.reason).toContain('differs from the confirmed release content')
+    expect(await readFile(notesFile, 'utf8')).toBe(foreign)
+    expect(gitOutput(root, ['rev-parse', 'HEAD'])).toBe(head)
+    expect(gitOutput(root, ['status', '--porcelain'])).toBe('?? docs/release-notes/v1.2.4.md')
+  })
+
+  it('preserves a foreign staged lockfile when commit staging refuses an MM state', async () => {
+    const { root, head } = await isolatedAutomationRepo()
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      appAccountId: 4242,
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const ownLockfile = FIXTURE_LOCKFILE.replace('specifier: 1.2.3', 'specifier: 1.2.4')
+    const foreignLockfile = `${FIXTURE_LOCKFILE}# foreign staged lockfile\n`
+    const prepare = isolatedRunner(async (cwd, version) => {
+      for (const file of [
+        join(cwd, 'package.json'),
+        join(cwd, 'packages', 'plugin-x', 'package.json'),
+        join(cwd, 'packages', 'setup', 'package.json'),
+      ]) {
+        const manifest = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>
+        await writeFile(file, `${JSON.stringify({ ...manifest, version }, null, 2)}\n`, 'utf8')
+      }
+      await writeFile(join(cwd, 'pnpm-lock.yaml'), ownLockfile, 'utf8')
+      return undefined
+    })
+    let stagedForeign = false
+    const runner: CommandRunner = {
+      async run(command, args, options) {
+        if (!stagedForeign && args.join(' ').includes('build')) {
+          stagedForeign = true
+          const lockfilePath = join(root, 'pnpm-lock.yaml')
+          await writeFile(lockfilePath, foreignLockfile, 'utf8')
+          gitOutput(root, ['add', 'pnpm-lock.yaml'])
+          await writeFile(lockfilePath, ownLockfile, 'utf8')
+        }
+        return prepare.run(command, args, options)
+      },
+    }
+    const result = await prepareRelease({
+      root,
+      git: defaultCommandRunner,
+      runner,
+      config: enabledConfig(root),
+      reviews: { live: () => Promise.resolve([]) },
+      repository: 'owner/repo',
+      runId: 'foreign-staged-lockfile',
+      summary: 'A compatible patch release.',
+      now: Date.parse('2026-12-14T06:15:00.000Z'),
+      lockWaitMs: 0,
+    })
+    expect(stagedForeign).toBe(true)
+    expect(result.ok).toBe(false)
+    expect(result.phase).toBe('failed')
+    expect(result.reason).toContain('already carries staged changes')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      lastErrorStage: 'commit',
+    })
+    expect(gitOutput(root, ['rev-parse', 'HEAD'])).toBe(head)
+    expect(gitOutput(root, ['show', ':pnpm-lock.yaml'])).toBe(foreignLockfile.trim())
+    expect(await readFile(join(root, 'pnpm-lock.yaml'), 'utf8')).toBe(FIXTURE_LOCKFILE)
+    expect(gitOutput(root, ['status', '--porcelain'])).toBe('MM pnpm-lock.yaml')
+  })
+
   it('cleans its prepared tree and creates no commit when full validation times out', async () => {
     const { root, head } = await isolatedAutomationRepo()
     await writeIdentity(root, {
