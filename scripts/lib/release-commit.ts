@@ -220,6 +220,36 @@ export type ReleaseGitCommand = (
   args: readonly string[],
 ) => ReleaseGitCommandResult
 
+export interface BaselineTagState {
+  readonly exists: boolean
+  readonly ancestor?: boolean
+}
+
+/**
+ * Resolve the Release-Base tag and check whether its commit is an ancestor of
+ * the release head, shared by normal publication and recovery validation.
+ */
+export function inspectBaselineTag(input: {
+  readonly command: ReleaseGitCommand
+  readonly baselineTag: string
+  readonly descendant: string
+}): BaselineTagState {
+  const tag = input.command('git', [
+    'rev-parse',
+    '--verify',
+    '--quiet',
+    `refs/tags/${input.baselineTag}^{commit}`,
+  ])
+  if (tag.status !== 0) return { exists: false }
+  const ancestor = input.command('git', [
+    'merge-base',
+    '--is-ancestor',
+    tag.stdout.trim(),
+    input.descendant,
+  ])
+  return { exists: true, ancestor: ancestor.status === 0 }
+}
+
 export type CanonicalCompletedIssuesRead =
   | { readonly ok: true; readonly issues: readonly number[] }
   | { readonly ok: false; readonly reason: string }

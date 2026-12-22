@@ -170,6 +170,7 @@ jobs:
       release_sha: ${{ steps.check.outputs.release_sha }}
       resume_stage: ${{ steps.check.outputs.resume_stage }}
       resume: ${{ steps.check.outputs.resume }}
+      closeout_completed: ${{ steps.check.outputs.closeout_completed }}
     steps:
       - name: Check out the pushed commit with its tags
         uses: actions/checkout@v4
@@ -326,10 +327,12 @@ jobs:
     needs: [gate, release]
     if: |
       always() && needs.gate.result == 'success' && (
-        needs.release.result == 'success' || needs.gate.outputs.resume_stage == 'close-issues'
+        needs.release.result == 'success' ||
+        (needs.gate.outputs.resume_stage == 'close-issues' && needs.gate.outputs.closeout_completed != 'true')
       )
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       issues: write
     steps:
