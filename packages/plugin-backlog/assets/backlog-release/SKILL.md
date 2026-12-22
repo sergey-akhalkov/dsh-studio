@@ -73,7 +73,8 @@ notes file.
 6. **Publish.** Call `backlog_release(action: "publish", runId)` with the run id holding the lock. The
    Host rechecks the enabled flag, the prepared commit, its sole parent and tree, remote `main`,
    the matching push repository, and the confirmed absence of the target tag and GitHub Release
-   (including drafts); uncertain availability checks refuse without pushing. It pushes only that
+   from the complete repository Releases list (including drafts); uncertain or incomplete
+   availability checks refuse without pushing. It pushes only that
    commit to `refs/heads/main` through
    the GitHub App HTTPS push environment. It never pushes tags, never forces an update, and never
    uses owner credentials. When the job is disabled after preparation, publication is refused and

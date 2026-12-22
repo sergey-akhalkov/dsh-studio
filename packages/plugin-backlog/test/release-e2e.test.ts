@@ -189,6 +189,33 @@ function ghStub(input: GhScenario) {
       const fail = (stderr: string): Promise<CommandResult> =>
         Promise.resolve({ exitCode: 1, stdout: '', stderr })
       if (command !== 'gh') return fail('unexpected')
+      if (args[0] === 'api') {
+        const endpoint = args.at(-1) ?? ''
+        if (endpoint.includes('/releases')) {
+          return ok(
+            JSON.stringify(
+              input.release === 'present'
+                ? [
+                    {
+                      tag_name: 'v1.2.4',
+                      draft: false,
+                      prerelease: false,
+                      published_at: '2026-12-14T06:15:00Z',
+                    },
+                  ]
+                : [
+                    {
+                      tag_name: 'v1.2.3',
+                      draft: false,
+                      prerelease: false,
+                      published_at: '2026-12-01T00:00:00Z',
+                    },
+                  ],
+            ),
+          )
+        }
+        return fail(`unexpected gh api ${endpoint}`)
+      }
       if (args[0] === 'release' && args[1] === 'view') {
         return input.release === 'present'
           ? ok(

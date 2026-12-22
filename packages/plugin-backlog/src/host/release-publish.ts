@@ -3,6 +3,7 @@ import type { CommandRunner } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
 import { appTokenEnv } from './github.js'
 import { appPushUrl, pushEnvironment } from './implementation.js'
+import { paginatedGhApi } from './release.js'
 import { releaseJobEnabled } from './release-gate.js'
 import {
   type ReleasePhase,
@@ -148,6 +149,7 @@ function githubRepositoryOf(url: string): string | undefined {
 async function githubReleaseExists(input: {
   readonly gh: CommandRunner | undefined
   readonly root: string
+  readonly repository: string
   readonly token: string
   readonly version: string
   readonly signal?: AbortSignal
@@ -165,57 +167,49 @@ async function githubReleaseExists(input: {
     }
   }
   const tagName = `v${input.version}`
-  const viewed = await input.gh.run(
-    'gh',
-    ['release', 'view', tagName, '--json', 'tagName,url,isDraft'],
-    {
-      cwd: input.root,
-      env: appTokenEnv(input.token),
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    },
-  )
-  if (viewed.timedOut === true) {
+  let entries: unknown[]
+  try {
+    entries = await paginatedGhApi({
+      gh: input.gh,
+      root: input.root,
+      tokenOptions: {
+        cwd: input.root,
+        env: appTokenEnv(input.token),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      },
+      endpoint: `repos/${input.repository}/releases?per_page=100`,
+      what: 'the repository releases',
+    })
+  } catch (error) {
     return {
       ok: false,
       exists: false,
-      reason: `the GitHub Release ${tagName} lookup timed out`,
+      reason: error instanceof Error ? error.message : String(error),
     }
   }
-  if (viewed.exitCode === 0) {
-    try {
-      const parsed: unknown = JSON.parse(viewed.stdout)
-      if (
-        typeof parsed === 'object' &&
-        parsed !== null &&
-        !Array.isArray(parsed) &&
-        (parsed as { tagName?: unknown }).tagName === tagName &&
-        typeof (parsed as { isDraft?: unknown }).isDraft === 'boolean'
-      ) {
-        return (parsed as { isDraft: boolean }).isDraft
-          ? { ok: true, exists: true, draft: true }
-          : { ok: true, exists: true }
+  let exists = false
+  let draft = false
+  for (const entry of entries) {
+    if (
+      typeof entry !== 'object' ||
+      entry === null ||
+      Array.isArray(entry) ||
+      typeof (entry as { tag_name?: unknown }).tag_name !== 'string' ||
+      typeof (entry as { draft?: unknown }).draft !== 'boolean'
+    ) {
+      return {
+        ok: false,
+        exists: false,
+        reason: `the repository releases for ${input.repository} returned a malformed release entry`,
       }
-    } catch {
-      // An unreadable response is uncertain and blocks publication below.
     }
-    return {
-      ok: false,
-      exists: false,
-      reason: `the GitHub Release ${tagName} returned an unreadable response`,
-    }
+    const release = entry as { tag_name: string; draft: boolean }
+    if (release.tag_name !== tagName) continue
+    exists = true
+    if (release.draft) draft = true
   }
-  const output = `${viewed.stderr}\n${viewed.stdout}`
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .filter((line) => line !== '')
-  if (viewed.exitCode === 1 && output.length === 1 && output[0] === 'release not found') {
-    return { ok: true, exists: false }
-  }
-  return {
-    ok: false,
-    exists: false,
-    reason: `the GitHub Release ${tagName} could not be checked: ${firstLine(viewed.stderr) || `exit ${String(viewed.exitCode)}`}`,
-  }
+  if (!exists) return { ok: true, exists: false }
+  return draft ? { ok: true, exists: true, draft: true } : { ok: true, exists: true }
 }
 
 /** Reconcile an attempted fast-forward push against remote `main`. */
@@ -737,6 +731,7 @@ export async function publishPreparedRelease(
     const release = await githubReleaseExists({
       gh: input.gh,
       root: input.root,
+      repository: destination,
       token: input.token,
       version,
       ...(input.signal === undefined ? {} : { signal: input.signal }),

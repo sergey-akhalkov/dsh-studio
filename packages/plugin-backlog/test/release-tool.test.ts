@@ -225,7 +225,18 @@ function publishStub(): Stub {
   let remote = HEAD
   return new Stub((command, args) => {
     if (command === 'gh') {
-      if (args[0] === 'release' && args[1] === 'view') return failed('release not found')
+      if (args[0] === 'api' && (args.at(-1) ?? '').includes('/releases')) {
+        return ok(
+          JSON.stringify([
+            {
+              tag_name: 'v1.2.3',
+              draft: false,
+              prerelease: false,
+              published_at: '2026-12-01T00:00:00Z',
+            },
+          ]),
+        )
+      }
       return failed(`unexpected gh ${args.join(' ')}`)
     }
     if (command !== 'git') return failed(`unexpected ${command}`)

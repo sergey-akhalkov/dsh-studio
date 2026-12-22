@@ -120,6 +120,18 @@ function fixture(input: Scenario = {}) {
   })
   const gh = new Stub((command, args) => {
     if (command !== 'gh') return failed(`unexpected ${command}`)
+    if (args[0] === 'api' && (args.at(-1) ?? '').includes('/releases')) {
+      return ok(
+        JSON.stringify([
+          {
+            tag_name: 'v1.2.3',
+            draft: false,
+            prerelease: false,
+            published_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      )
+    }
     if (args[0] === 'release' && args[1] === 'view') {
       if (input.release === undefined) return failed(input.releaseError ?? 'release not found')
       return ok(
