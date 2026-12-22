@@ -10,6 +10,7 @@ import {
 import { defaultGit, type GitRunner } from './git.js'
 import { verifyIntegrationCoverage } from './merge-authorization.js'
 import { localRecordError } from './projection.js'
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import { integrationConformanceLedgerDetail, readExpectedConformance } from './spec-conformance.js'
 
 /**
@@ -36,6 +37,29 @@ export function integrationRecordPath(change: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function findingsRefusalDetail(record: Record<string, unknown>): string {
+  const findings = Array.isArray(record.findings) ? record.findings : []
+  const rows = Array.isArray(record.conformance) ? record.conformance : []
+  const conformanceGap =
+    rows.some((row) => isRecord(row) && row.status !== 'met') ||
+    findings.some(
+      (finding) =>
+        isRecord(finding) &&
+        (finding.class === 'spec-conformance' ||
+          (typeof finding.conformanceId === 'string' && finding.conformanceId.trim() !== '') ||
+          finding.blockingConformance === true),
+    )
+  const p0 = findings.some((finding) => isRecord(finding) && finding.severity === 'P0')
+  if (!conformanceGap && !p0) {
+    return `the current integration-review verdict is FINDINGS with only non-blocking P1 observations and no blocking conformance gap; it remains unapproved until a fresh integration review; ${FINDINGS_REPAIR_GUIDANCE}`
+  }
+  const blockers = [
+    ...(p0 ? ['reproduced P0 blockers'] : []),
+    ...(conformanceGap ? ['blocking conformance gaps'] : []),
+  ].join(' and ')
+  return `the current integration-review verdict is FINDINGS with ${blockers}; ${FINDINGS_REPAIR_GUIDANCE}; run a fresh integration review`
 }
 
 export async function integrationConformanceStatus(
@@ -102,7 +126,7 @@ export async function integrationConformanceStatus(
       ok: false,
       detail:
         parsed.verdict === 'FINDINGS'
-          ? 'the current integration-review verdict is FINDINGS with an unresolved conformance obligation; repair the findings and run a fresh integration review'
+          ? findingsRefusalDetail(parsed)
           : `the current integration-review verdict is ${String(parsed.verdict)}, not PASS; run a fresh integration review`,
     }
   }
