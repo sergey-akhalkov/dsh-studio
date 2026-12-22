@@ -74,6 +74,7 @@ describe('release workflow', () => {
       baseline_tag: '${{ steps.check.outputs.baseline_tag }}',
       release_sha: '${{ steps.check.outputs.release_sha }}',
       resume_stage: '${{ steps.check.outputs.resume_stage }}',
+      closeout_completed: '${{ steps.check.outputs.closeout_completed }}',
     })
   })
 
@@ -130,6 +131,7 @@ describe('release workflow', () => {
     expect(jobs['close-issues']?.needs).toEqual(['gate', 'release'])
     expect(jobs['close-issues']?.if).toContain("needs.release.result == 'success'")
     expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.resume_stage == 'close-issues'")
+    expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.closeout_completed != 'true'")
     for (const job of ['publish', 'release', 'close-issues']) {
       const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v4')
       expect(checkout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
@@ -226,7 +228,11 @@ describe('release workflow', () => {
   })
 
   it('closes issues for the computed tag after the Release', () => {
-    expect(jobs['close-issues']?.permissions).toEqual({ contents: 'read', issues: 'write' })
+    expect(jobs['close-issues']?.permissions).toEqual({
+      actions: 'read',
+      contents: 'read',
+      issues: 'write',
+    })
     const checkout = jobs['close-issues']?.steps?.find(
       (step) => step.uses === 'actions/checkout@v4',
     )

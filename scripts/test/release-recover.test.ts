@@ -26,6 +26,9 @@ interface FixtureInput {
   readonly release?: boolean
   readonly draft?: boolean
   readonly onMain?: boolean
+  readonly baselineAncestor?: boolean
+  readonly runs?: readonly unknown[]
+  readonly recoveryRuns?: readonly unknown[]
   readonly issues?: Readonly<Record<number, unknown>>
   readonly log?: string
   readonly pushActors?: readonly string[]
@@ -57,7 +60,12 @@ function fixture(input: FixtureInput = {}): Command {
         return { status: 0, stdout: `${SHA} ${PARENT}\n`, stderr: '' }
       }
       if (args[0] === 'merge-base') {
-        return input.onMain === false
+        if (args[3] === 'origin/main') {
+          return input.onMain === false
+            ? { status: 1, stdout: '', stderr: '' }
+            : { status: 0, stdout: '', stderr: '' }
+        }
+        return input.baselineAncestor === false
           ? { status: 1, stdout: '', stderr: '' }
           : { status: 0, stdout: '', stderr: '' }
       }
@@ -95,6 +103,12 @@ function fixture(input: FixtureInput = {}): Command {
           ? { status: 1, stdout: '', stderr: 'missing' }
           : { status: 0, stdout: content, stderr: '' }
       }
+    }
+    if (command === 'gh' && args[0] === 'run' && args[1] === 'list') {
+      const eventIndex = args.indexOf('--event')
+      const event = eventIndex >= 0 ? args[eventIndex + 1] : undefined
+      const runs = event === 'push' ? (input.runs ?? []) : (input.recoveryRuns ?? [])
+      return { status: 0, stdout: JSON.stringify(runs), stderr: '' }
     }
     if (command === 'gh' && args[0] === 'release' && args[1] === 'view') {
       return input.release === true
@@ -455,5 +469,172 @@ describe('verified release recovery', () => {
     })
     expect(result.code).toBe(1)
     expect(result.errors.join(' ')).toMatch(/no original push run confirms/u)
+  })
+
+  it('refuses automated recovery when the Release-Base tag is outside Release-Head history', () => {
+    const result = check({
+      sha: SHA,
+      stage: 'release',
+      command: fixture({ baselineAncestor: false }),
+    })
+    expect(result.code).toBe(1)
+    expect(result.outputs).toEqual({})
+    expect(result.errors.join(' ')).toMatch(/does not point into the history/u)
+  })
+
+  it('requires automated metadata from an automated original sender regardless of subject', () => {
+    const result = check({
+      sha: SHA,
+      stage: 'publish',
+      command: fixture({
+        message: 'chore: update packages\n',
+        tags: { 'v1.2.3': BASE },
+        pushActors: ['release[bot]'],
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+        },
+      }),
+    })
+    expect(result.code).toBe(1)
+    expect(result.outputs).toEqual({})
+    expect(result.errors.join(' ')).toMatch(/automated sender changed the release version/u)
+    const missingNotes = check({
+      sha: SHA,
+      stage: 'publish',
+      command: fixture({
+        tags: { 'v1.2.3': BASE },
+        pushActors: ['release[bot]'],
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+        },
+      }),
+    })
+    expect(missingNotes.code).toBe(1)
+    expect(missingNotes.outputs).toEqual({})
+    expect(missingNotes.errors.join(' ')).toMatch(/notes file .* is missing/u)
+  })
+
+  it('skips closeout recovery when workflow evidence confirms the closeout stage completed', () => {
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const proposalText = '# Proposal\n\nFixes #7\n'
+    const files = {
+      'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+      'package.json': JSON.stringify({ version: '1.2.4' }),
+      'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+      [`parent:${proposal}`]: proposalText,
+      [proposal]: proposalText,
+    }
+    const issues = {
+      7: {
+        number: 7,
+        state: 'OPEN',
+        labels: [],
+        comments: [{ body: '<!-- dsh-studio:closed-by=v1.2.4 -->' }],
+      },
+    }
+    const reopened = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: fixture({
+        release: true,
+        log: `${proposal}\n`,
+        files,
+        issues,
+        runs: [
+          {
+            databaseId: 5,
+            status: 'completed',
+            conclusion: 'success',
+            headSha: SHA,
+            event: 'push',
+            displayTitle: 'release',
+            name: 'release',
+          },
+        ],
+      }),
+    })
+    expect(reopened.code).toBe(0)
+    expect(reopened.outputs).toMatchObject({
+      resume_stage: 'close-issues',
+      closeout_issues: '',
+      closeout_completed: 'true',
+    })
+    expect(reopened.reason).toMatch(/already completed/u)
+    const recovered = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: fixture({
+        release: true,
+        log: `${proposal}\n`,
+        files,
+        issues,
+        runs: [
+          {
+            databaseId: 5,
+            status: 'completed',
+            conclusion: 'failure',
+            headSha: SHA,
+            event: 'push',
+            displayTitle: 'release',
+            name: 'release',
+          },
+        ],
+        recoveryRuns: [
+          {
+            databaseId: 8,
+            status: 'completed',
+            conclusion: 'success',
+            displayTitle: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            name: 'release',
+          },
+        ],
+      }),
+    })
+    expect(recovered.code).toBe(0)
+    expect(recovered.outputs).toMatchObject({ closeout_issues: '', closeout_completed: 'true' })
+  })
+
+  it('still resumes closeout for a commented open issue without confirmed completion', () => {
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const proposalText = '# Proposal\n\nFixes #7\n'
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: fixture({
+        release: true,
+        log: `${proposal}\n`,
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+          'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+          [`parent:${proposal}`]: proposalText,
+          [proposal]: proposalText,
+        },
+        issues: {
+          7: {
+            number: 7,
+            state: 'OPEN',
+            labels: [],
+            comments: [{ body: '<!-- dsh-studio:closed-by=v1.2.4 -->' }],
+          },
+        },
+        runs: [
+          {
+            databaseId: 5,
+            status: 'completed',
+            conclusion: 'failure',
+            headSha: SHA,
+            event: 'push',
+            displayTitle: 'release',
+            name: 'release',
+          },
+        ],
+      }),
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toMatchObject({ closeout_issues: '7', closeout_completed: 'false' })
   })
 })

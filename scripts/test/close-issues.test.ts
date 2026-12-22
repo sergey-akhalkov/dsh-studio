@@ -11,6 +11,8 @@ import {
   planFromChanges,
 } from '../lib/release-window.ts'
 
+const SHA = 'd4'.repeat(20)
+
 const cleanups: Array<() => Promise<void>> = []
 
 afterEach(async () => {
@@ -260,6 +262,8 @@ describe('close-issues apply', () => {
     const calls: string[][] = []
     const command: Command = (name, args) => {
       calls.push([name, ...args])
+      if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
         return ok(
           JSON.stringify({
@@ -334,6 +338,27 @@ describe('close-issues apply', () => {
       const calls: string[][] = []
       const command: Command = (name, args) => {
         calls.push([name, ...args])
+        if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+        if (name === 'gh' && args[0] === 'run' && args[1] === 'list') {
+          const event = args[args.indexOf('--event') + 1]
+          return ok(
+            JSON.stringify(
+              event === 'push'
+                ? [
+                    {
+                      databaseId: 5,
+                      status: 'completed',
+                      conclusion: 'failure',
+                      headSha: SHA,
+                      event: 'push',
+                      displayTitle: 'release',
+                      name: 'release',
+                    },
+                  ]
+                : [],
+            ),
+          )
+        }
         if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
           return ok(
             JSON.stringify({
@@ -370,8 +395,69 @@ describe('close-issues apply', () => {
       expect(comments()).toHaveLength(1)
       expect(issue.comments).toHaveLength(1)
       expect(issue.state).toBe('CLOSED')
+      expect(calls.some((call) => call[1] === 'run' && call[2] === 'list')).toBe(true)
     },
   )
+
+  it('skips the entire closeout when workflow evidence confirms completion', () => {
+    const plan = planFromChanges([
+      {
+        name: 'demo',
+        date: '2026-11-24',
+        changePath: 'openspec/changes/archive/2026-11-24-demo',
+        fixes: [7],
+      },
+    ])
+    const issue: FakeIssue = {
+      state: 'OPEN',
+      labels: [],
+      comments: [{ body: '<!-- dsh-studio:closed-by=v2.0.0 -->' }],
+      url: 'https://github.com/o/r/issues/7',
+    }
+    const calls: string[][] = []
+    const command: Command = (name, args) => {
+      calls.push([name, ...args])
+      if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            tagName: args[2],
+            isDraft: false,
+            url: `https://github.com/o/r/releases/tag/${String(args[2])}`,
+          }),
+        )
+      }
+      if (name === 'gh' && args[0] === 'run' && args[1] === 'list') {
+        const event = args[args.indexOf('--event') + 1]
+        return ok(
+          JSON.stringify(
+            event === 'push'
+              ? [
+                  {
+                    databaseId: 5,
+                    status: 'completed',
+                    conclusion: 'success',
+                    headSha: SHA,
+                    event: 'push',
+                    displayTitle: 'release',
+                    name: 'release',
+                  },
+                ]
+              : [],
+          ),
+        )
+      }
+      if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+        return ok(JSON.stringify(issue))
+      }
+      return ok('')
+    }
+    const lines: string[] = []
+    applyPlan(plan, 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('OPEN')
+    expect(calls.some((call) => call[1] === 'issue')).toBe(false)
+    expect(lines).toEqual(['v2.0.0: skipped, closeout already completed'])
+  })
 
   it.each([
     ['missing labels', '{"state":"OPEN","comments":[],"url":"https://github.com/o/r/issues/7"}'],
@@ -399,6 +485,8 @@ describe('close-issues apply', () => {
     const calls: string[][] = []
     const command: Command = (name, args) => {
       calls.push([name, ...args])
+      if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
         return ok(
           JSON.stringify({

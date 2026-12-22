@@ -14,6 +14,7 @@ import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { confirmedCloseoutCompletion } from './lib/release-closeout.ts'
 import {
   archivedChanges,
   decisionLabel,
@@ -213,6 +214,23 @@ export function applyPlan(
   out: (line: string) => void,
 ): void {
   verifyPublishedRelease(tag, command)
+  const target = command('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${tag}^{commit}`])
+  const sha = target.status === 0 ? target.stdout.trim() : ''
+  if (!/^[0-9a-f]{40}$/u.test(sha)) {
+    throw new Error(`the release tag ${tag} does not resolve to a commit; no issue was changed`)
+  }
+  const repository =
+    process.env['GITHUB_REPOSITORY']?.trim() || process.env['GH_REPO']?.trim() || ''
+  const completion = confirmedCloseoutCompletion({ command, repository, sha })
+  if (!completion.ok) {
+    throw new Error(
+      `the closeout completion for ${tag} could not be confirmed; no issue was changed: ${completion.reason}`,
+    )
+  }
+  if (completion.completed) {
+    out(`${tag}: skipped, closeout already completed`)
+    return
+  }
   const markers = commentMarkers(tag)
   for (const entry of plan) {
     const snapshot = readIssue(entry.issue, command)

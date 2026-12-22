@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { valid as validSemver } from 'semver'
 import {
+  inspectBaselineTag,
   isAutomatedSender,
   parseReleaseCommitMessage,
   readCanonicalCompletedIssues,
@@ -145,16 +146,11 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
     }
     if (classified.kind === 'automated') {
       const { trailers } = classified
-      const baseline = command('git', [
-        'rev-parse',
-        '--verify',
-        '--quiet',
-        `refs/tags/${trailers.baselineTag}^{commit}`,
-      ])
-      const ancestor =
-        baseline.status === 0
-          ? command('git', ['merge-base', '--is-ancestor', baseline.stdout.trim(), parent ?? sha])
-          : undefined
+      const baseline = inspectBaselineTag({
+        command,
+        baselineTag: trailers.baselineTag,
+        descendant: parent ?? sha,
+      })
       const completed = readCanonicalCompletedIssues({
         command,
         baselineTag: trailers.baselineTag,
@@ -171,8 +167,8 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         message: message.stdout,
         version,
         parentVersion: previousVersion,
-        baselineTagExists: baseline.status === 0,
-        ...(ancestor === undefined ? {} : { baselineAncestor: ancestor.status === 0 }),
+        baselineTagExists: baseline.exists,
+        ...(baseline.ancestor === undefined ? {} : { baselineAncestor: baseline.ancestor }),
         soleParent,
         ...(parent === undefined ? {} : { parentCommit: parent }),
         notesContent: notes.status === 0 ? notes.stdout : undefined,
