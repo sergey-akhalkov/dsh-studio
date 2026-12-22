@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { appTokenEnv } from './github.js';
 import { ensureReleaseIncident, incidentMarker, releaseIdentityOf, } from './release-incident.js';
 import { releaseMonitorDecision } from './release-monitor.js';
-import { readReleaseState, updateReleaseState, writeReleaseReport, } from './release-state.js';
+import { readReleaseState, releaseRunIdProblem, updateReleaseState, writeReleaseReport, } from './release-state.js';
 /**
  * Read-only reconciliation of a release against remote evidence, and the
  * durable status update built on it.
@@ -600,6 +600,12 @@ export async function observeRelease(input) {
 }
 /** Reconcile one release, persist its phase and report, and ensure one incident if needed. */
 export async function statusRelease(input) {
+    const requestedRunId = input.runId?.trim();
+    if (requestedRunId !== undefined && requestedRunId !== '') {
+        const runIdProblem = releaseRunIdProblem(requestedRunId, 'status');
+        if (runIdProblem !== undefined)
+            fail(runIdProblem);
+    }
     const nowMs = input.now ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
     let settled;
@@ -706,7 +712,7 @@ export async function statusRelease(input) {
                 finalState = saved;
         }
     }
-    const reportRunId = `${input.runId?.trim() || current.runId}-status`;
+    const reportRunId = `${requestedRunId || current.runId}-status`;
     await writeReleaseReport(input.root, reportRunId, {
         action: 'status',
         phase: finalState.phase,

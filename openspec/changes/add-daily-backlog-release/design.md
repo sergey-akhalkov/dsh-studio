@@ -193,6 +193,8 @@ The complete gate runs against the prepared release tree using the configured te
 
 Allow only expected package version changes, approved generated outputs, and the release notes file. Inspect the staged changes, verify that `git diff --exit-code` reports no remaining tracked drift, and reject unexpected untracked files.
 
+Failed preparation rolls back only content confirmed as its own: manifests must match the exact version transform of `H`, notes must match what the Host wrote, and generated outputs are bound to the content captured after `release:prepare`. Cleanup restores confirmed own index and worktree changes relative to `H`, deletes only confirmed own untracked files, and preserves detected foreign edits in approved paths for reconciliation and refusal.
+
 Create a release commit with the following metadata:
 
 ```text
@@ -238,6 +240,8 @@ The Host verifies the expected release target, workflow outcome, and eligible is
 Store local release state at `.dsh/backlog/release/state.json` and per-run reports under `.dsh/backlog/release/reports/`.
 
 Record the schema version, scheduled occurrence, release baseline, planned head, selected version, prepared commit, expected issues, current phase, workflow reference, timestamps, and escalation reference.
+
+Bound run ids to 128 safe characters and validate each derived report name before acquiring the checkout lock, minting a token, or changing a release phase, so an unusable run id cannot leave a pending publication intent or overwrite existing state.
 
 Use atomic state replacement and serialize state updates between the release task and monitor. Never persist authentication material.
 

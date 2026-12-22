@@ -1,28 +1,23 @@
-import { existsSync } from 'node:fs'
-import { rm } from 'node:fs/promises'
+import { readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { type CommandRunner, commandInvocation } from './command.js'
 import type { BacklogConfig } from './config.js'
 import { appTokenEnv } from './github.js'
 import { planReleaseWindow, type ReleaseWindowPlan } from './release.js'
 import { stageAndCommitRelease } from './release-commit.js'
-import {
-  releaseEvidence,
-  releaseNotesPath,
-  renderReleaseNotes,
-  validateReleaseNotes,
-} from './release-notes.js'
+import { releaseEvidence, renderReleaseNotes, validateReleaseNotes } from './release-notes.js'
 import {
   initialReleaseState,
   occurrenceOf,
   type ReleasePhase,
   type ReleaseState,
   type ReleaseStateBaseline,
+  releaseRunIdProblem,
   updateReleaseState,
   writeReleaseReport,
 } from './release-state.js'
 import { statusRelease } from './release-status.js'
-import { approvedReleaseOutputs, parseStatus, prepareReleaseTree } from './release-tree.js'
+import { parseStatus, prepareReleaseTree, releaseContentDigest } from './release-tree.js'
 import {
   acquireCheckoutLock,
   holdCheckoutLock,
@@ -359,33 +354,51 @@ async function cleanupPreparedTree(input: {
   readonly root: string
   readonly git: CommandRunner
   readonly head: string
-  readonly version: string
-  readonly notesPath: string
-  readonly notesExisted: boolean
+  readonly owned: Readonly<Record<string, string>>
   readonly signal?: AbortSignal
 }): Promise<void> {
   const options = {
     cwd: input.root,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   }
+  if (Object.keys(input.owned).length === 0) return
   const status = await input.git
     .run('git', ['status', '--porcelain', '-z'], options)
     .catch(() => undefined)
   if (status === undefined || status.exitCode !== 0) return
-  const approved = approvedReleaseOutputs(input.version, input.root)
   for (const entry of parseStatus(status.stdout)) {
-    const own = entry.path === input.notesPath || approved(entry.path)
-    if (!own) continue
-    if (entry.status === '??' || (entry.path === input.notesPath && !input.notesExisted)) {
-      await rm(join(input.root, ...entry.path.split('/')), { force: true }).catch(() => undefined)
+    const expected = input.owned[entry.path]
+    if (expected === undefined) continue
+    const file = join(input.root, ...entry.path.split('/'))
+    const worktree = await readFile(file).catch(() => undefined)
+    if (worktree === undefined || releaseContentDigest(worktree) !== expected) continue
+    if (entry.status === '??') {
+      await rm(file, { force: true }).catch(() => undefined)
+      continue
+    }
+    const staged = entry.status[0] !== ' ' && entry.status[0] !== '?'
+    if (staged) {
+      const index = await input.git
+        .run('git', ['show', `:${entry.path}`], options)
+        .catch(() => undefined)
+      if (
+        index === undefined ||
+        index.exitCode !== 0 ||
+        releaseContentDigest(index.stdout) !== expected
+      ) {
+        continue
+      }
+      await input.git
+        .run(
+          'git',
+          ['restore', `--source=${input.head}`, '--staged', '--worktree', '--', entry.path],
+          options,
+        )
+        .catch(() => undefined)
       continue
     }
     await input.git
-      .run(
-        'git',
-        ['restore', `--source=${input.head}`, '--staged', '--worktree', '--', entry.path],
-        options,
-      )
+      .run('git', ['restore', `--source=${input.head}`, '--worktree', '--', entry.path], options)
       .catch(() => undefined)
   }
 }
@@ -401,6 +414,8 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
   const runId = input.runId.trim()
   if (runId === '')
     return { ok: false, reason: 'prepare needs the runId that holds the checkout lock' }
+  const runIdProblem = releaseRunIdProblem(runId, 'prepare')
+  if (runIdProblem !== undefined) return { ok: false, reason: runIdProblem }
   if (!releaseJobEnabled(input.config)) {
     return {
       ok: false,
@@ -454,10 +469,8 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
   let previous: ReleaseState | undefined
   let attemptState: ReleaseState | undefined
   let treeStarted = false
-  let notesPath = ''
-  let notesExisted = false
+  let owned: Readonly<Record<string, string>> = {}
   let plannedHead = ''
-  let releaseVersion = ''
   try {
     const reviews = input.reviews
     if (reviews === undefined || typeof reviews.live !== 'function') {
@@ -636,7 +649,6 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
       fail('the target repository could not be resolved for the release notes')
     }
     const version = plan.version
-    releaseVersion = version
     const baselineTag = plan.baseline.tag
     const evidence = releaseEvidence(plan, repository)
     let notes: string
@@ -658,8 +670,6 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
         fail(`the rendered release notes are invalid: ${problems.join('; ')}`)
       }
     }
-    notesPath = releaseNotesPath(version)
-    notesExisted = existsSync(join(input.root, ...notesPath.split('/')))
     plannedHead = plan.head
     const ownershipBeforePrepare = await checkoutOwnership()
     if (!ownershipBeforePrepare.owned) {
@@ -721,6 +731,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
       notes,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
+    owned = prepared.owned
     treeStarted = true
     if (!prepared.ok || prepared.tree === undefined) {
       if ((await checkoutOwnership()).owned) {
@@ -728,9 +739,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
           root: input.root,
           git: input.git,
           head: plan.head,
-          version,
-          notesPath,
-          notesExisted,
+          owned,
           ...(input.signal === undefined ? {} : { signal: input.signal }),
         })
       }
@@ -772,9 +781,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
           root: input.root,
           git: input.git,
           head: plan.head,
-          version,
-          notesPath,
-          notesExisted,
+          owned,
           ...(input.signal === undefined ? {} : { signal: input.signal }),
         })
       }
@@ -838,9 +845,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
           root: input.root,
           git: input.git,
           head: plan.head,
-          version,
-          notesPath,
-          notesExisted,
+          owned,
           ...(input.signal === undefined ? {} : { signal: input.signal }),
         })
       }
@@ -914,9 +919,7 @@ export async function prepareRelease(input: PrepareReleaseInput): Promise<Prepar
         root: input.root,
         git: input.git,
         head: plannedHead,
-        version: releaseVersion,
-        notesPath,
-        notesExisted,
+        owned,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
       })
     }

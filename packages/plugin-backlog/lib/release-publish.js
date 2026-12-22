@@ -3,7 +3,7 @@ import { readBacklogConfig } from './config.js';
 import { appTokenEnv } from './github.js';
 import { appPushUrl, pushEnvironment } from './implementation.js';
 import { releaseJobEnabled } from './release-gate.js';
-import { readReleaseState, updateReleaseState, writeReleaseReport, } from './release-state.js';
+import { readReleaseState, releaseRunIdProblem, updateReleaseState, writeReleaseReport, } from './release-state.js';
 import { acquireCheckoutLock, holdCheckoutLock, readTaskBinding, releaseCheckoutLock, verifyCheckoutLock, } from './state.js';
 /**
  * Guarded publication of one prepared release commit through the GitHub App
@@ -267,6 +267,9 @@ export async function publishPreparedRelease(input) {
     const runId = input.runId.trim();
     if (runId === '')
         return { ok: false, reason: 'publish needs the runId that holds the checkout lock' };
+    const runIdProblem = releaseRunIdProblem(runId, 'publish');
+    if (runIdProblem !== undefined)
+        return { ok: false, reason: runIdProblem };
     const jobId = typeof input.jobId === 'string' ? input.jobId : '';
     const readConfigAt = (root) => input.readConfig !== undefined
         ? input.readConfig(root)

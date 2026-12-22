@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -8,6 +8,7 @@ import { publishPreparedRelease as publishPreparedReleaseWithDeps } from '../src
 import {
   initialReleaseState,
   readReleaseState,
+  releaseReportFile,
   updateReleaseState,
 } from '../src/host/release-state.ts'
 import { readCheckoutLock, releaseCheckoutLock, writeTaskBinding } from '../src/host/state.ts'
@@ -607,5 +608,42 @@ describe('guarded release publication', () => {
       escalation: { marker: 'marker', issue: 99 },
       lastErrorStage: 'ci',
     })
+  })
+
+  it('rejects a run id over 128 characters before changing prepared state and accepts 128', async () => {
+    const root = await tempRoot()
+    await preparedRoot(root)
+    const { git, calls } = gitStub()
+    const rejected = await publishPreparedRelease({
+      root,
+      git,
+      token: 'app-token',
+      config: configAt(root, true),
+      runId: 'a'.repeat(129),
+      now: NOW,
+    })
+    expect(rejected).toMatchObject({ ok: false })
+    expect(rejected.ok ? '' : rejected.reason).toMatch(/128/u)
+    expect(pushCalls(calls)).toEqual([])
+    expect(await readReleaseState(root)).toMatchObject({ phase: 'prepared' })
+
+    const maxRoot = await tempRoot()
+    await preparedRoot(maxRoot)
+    const max = 'a'.repeat(128)
+    const accepted = gitStub({ push: ok() })
+    const published = await publishPreparedRelease({
+      root: maxRoot,
+      git: accepted.git,
+      token: 'app-token',
+      config: configAt(maxRoot, true),
+      runId: max,
+      now: NOW,
+    })
+    expect(published).toMatchObject({ ok: true, accepted: true, phase: 'ci_pending' })
+    expect(pushCalls(accepted.calls)).toHaveLength(1)
+    expect(await readReleaseState(maxRoot)).toMatchObject({ phase: 'ci_pending' })
+    expect(await readFile(releaseReportFile(maxRoot, `${max}-publish`), 'utf8')).toContain(
+      'ci_pending',
+    )
   })
 })

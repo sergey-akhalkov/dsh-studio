@@ -9,6 +9,7 @@ import {
   RELEASE_STATE_PATH,
   readReleaseState,
   releaseReportFile,
+  releaseRunIdProblem,
   releaseStateFile,
   updateReleaseState,
   writeReleaseReport,
@@ -152,6 +153,26 @@ describe('durable release state', () => {
     const longRun = 'a'.repeat(121)
     expect(releaseReportFile(root, longRun)).toContain(`${longRun}.json`)
     expect(releaseReportFile(root, `${longRun}-publish`)).toContain(`${longRun}-publish.json`)
+  })
+
+  it('bounds run ids at 128 characters and validates their derived report names', async () => {
+    const root = await tempRoot()
+    const max = 'a'.repeat(128)
+    const tooLong = 'a'.repeat(129)
+    expect(releaseRunIdProblem(max, 'prepare')).toBeUndefined()
+    expect(releaseRunIdProblem(max, 'publish')).toBeUndefined()
+    expect(releaseRunIdProblem(max, 'status')).toBeUndefined()
+    expect(releaseRunIdProblem(tooLong, 'prepare')).toMatch(/128/u)
+    expect(releaseRunIdProblem(tooLong, 'publish')).toMatch(/128/u)
+    expect(releaseRunIdProblem(tooLong, 'status')).toMatch(/128/u)
+    expect(releaseReportFile(root, max)).toContain(`${max}.json`)
+    expect(releaseReportFile(root, `${max}-publish`)).toContain(`${max}-publish.json`)
+    expect(() => releaseReportFile(root, `${tooLong}-publish`)).toThrow(/report name/u)
+    await expect(updateReleaseState(root, () => stateFixture({ runId: tooLong }))).rejects.toThrow(
+      /unusable runId/u,
+    )
+    const saved = await updateReleaseState(root, () => stateFixture({ runId: max }))
+    expect(saved?.runId).toBe(max)
   })
 
   it('derives the UTC occurrence from the scheduled instant', () => {

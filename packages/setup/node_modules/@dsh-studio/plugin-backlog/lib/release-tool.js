@@ -5,7 +5,7 @@ import { appTokenEnv } from './github.js';
 import { planReleaseWindow } from './release.js';
 import { prepareRelease, releaseJobEnabled } from './release-gate.js';
 import { publishPreparedRelease } from './release-publish.js';
-import { initialReleaseState, occurrenceOf, updateReleaseState } from './release-state.js';
+import { initialReleaseState, occurrenceOf, releaseRunIdProblem, updateReleaseState, } from './release-state.js';
 import { statusRelease } from './release-status.js';
 import { parseBacklogTaskMarker, registryIdOf } from './schedule.js';
 import { readTaskBinding } from './state.js';
@@ -141,7 +141,7 @@ export function buildReleaseTool(deps) {
             },
             runId: {
                 type: 'string',
-                description: 'The run that holds the checkout lock (prepare, publish, status).',
+                description: 'The run that holds the checkout lock (prepare, publish, status); at most 128 characters.',
             },
             summary: {
                 type: 'string',
@@ -250,6 +250,9 @@ export function buildReleaseTool(deps) {
                 const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
                 if (runId === '')
                     fail('prepare needs the runId that holds the checkout lock');
+                const runIdProblem = releaseRunIdProblem(runId, 'prepare');
+                if (runIdProblem !== undefined)
+                    fail(runIdProblem);
                 const token = await deps.token(root, signal);
                 const repository = await resolveRepository({
                     root,
@@ -287,6 +290,9 @@ export function buildReleaseTool(deps) {
                 const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
                 if (runId === '')
                     fail('publish needs the runId that holds the checkout lock');
+                const runIdProblem = releaseRunIdProblem(runId, 'publish');
+                if (runIdProblem !== undefined)
+                    fail(runIdProblem);
                 const token = await deps.token(root, signal);
                 return publishPreparedRelease({
                     root,
@@ -302,6 +308,11 @@ export function buildReleaseTool(deps) {
                 });
             }
             const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
+            if (runId !== '') {
+                const runIdProblem = releaseRunIdProblem(runId, 'status');
+                if (runIdProblem !== undefined)
+                    fail(runIdProblem);
+            }
             const token = await deps.token(root, signal);
             const repository = await resolveRepository({
                 root,
