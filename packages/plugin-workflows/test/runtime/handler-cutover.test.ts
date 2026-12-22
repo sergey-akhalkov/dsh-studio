@@ -45,6 +45,7 @@ function fakeHost(workspace: string) {
   const listeners = new Map<string, Listener[]>()
   const disposers: Array<() => void> = []
   const steers: unknown[] = []
+  const removedMessages: unknown[] = []
   const tools = new Map<string, unknown>()
   const add = (name: string, listener: Listener): (() => void) => {
     const list = listeners.get(name) ?? []
@@ -61,7 +62,12 @@ function fakeHost(workspace: string) {
       steers.push(message)
     },
     inject: () => {},
-    inbox: { remove: () => true },
+    inbox: {
+      remove: (id: unknown) => {
+        removedMessages.push(id)
+        return true
+      },
+    },
   }
   const ctx = {
     get(name: string): unknown {
@@ -115,6 +121,7 @@ function fakeHost(workspace: string) {
     agent,
     listeners,
     steers,
+    removedMessages,
     emit,
     dispose(): void {
       for (const cleanup of disposers.splice(0).reverse()) cleanup()
@@ -424,6 +431,85 @@ describe('handler zero-latency cutover', () => {
       }
     } finally {
       vi.useRealTimers()
+      host.dispose()
+    }
+  })
+
+  it('revokes a pending close steer and its watchdog when the turn stops', async () => {
+    const realSetTimeout = globalThis.setTimeout
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const stop = new AbortController()
+    try {
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'work' }] }],
+          signal: stop.signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      try {
+        const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
+        turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
+        const pending = host.steers.at(-1) as { id?: string; content?: Array<{ text?: string }> }
+        expect(pending.content?.[0]?.text).toContain('being prepared')
+        expect(pending.id).toBeTypeOf('string')
+        stop.abort()
+        expect(host.removedMessages).toContain(pending.id)
+        await vi.advanceTimersByTimeAsync(31_000)
+      } finally {
+        vi.useRealTimers()
+      }
+      await new Promise((resolve) => realSetTimeout(resolve, 50))
+      const journalText = await readFile(
+        join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl'),
+        'utf8',
+      ).catch(() => '')
+      expect(journalText).not.toContain('agent/turn-close-timeout')
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('revokes pending close messages and cancels timeout on disposal', async () => {
+    const realSetTimeout = globalThis.setTimeout
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    try {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      try {
+        const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
+        turnStopping?.({
+          agent: host.agent,
+          turn: 1,
+          signal: new AbortController().signal,
+        })
+        const pending = host.steers.at(-1) as { id?: string }
+        expect(pending.id).toBeTypeOf('string')
+        host.dispose()
+        expect(host.removedMessages).toContain(pending.id)
+        await vi.advanceTimersByTimeAsync(31_000)
+      } finally {
+        vi.useRealTimers()
+      }
+      await new Promise((resolve) => realSetTimeout(resolve, 50))
+      const journalText = await readFile(
+        join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl'),
+        'utf8',
+      ).catch(() => '')
+      expect(journalText).not.toContain('agent/turn-close-timeout')
+    } finally {
       host.dispose()
     }
   })

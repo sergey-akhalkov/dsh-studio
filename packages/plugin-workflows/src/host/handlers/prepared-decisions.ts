@@ -19,6 +19,10 @@ interface Entry<V> extends DecisionRevision {
   readonly value: V
 }
 
+interface Pending extends DecisionRevision {
+  readonly token: number
+}
+
 const MAX_PREPARED_DECISIONS = 256
 
 /**
@@ -29,7 +33,8 @@ const MAX_PREPARED_DECISIONS = 256
  */
 export class PreparedDecisionCache<V> {
   private readonly entries = new Map<string, Entry<V>>()
-  private readonly preparing = new Map<string, DecisionRevision>()
+  private readonly preparing = new Map<string, Pending>()
+  private nextToken = 0
 
   lookup(key: string, current: DecisionRevision): PreparedDecisionLookup<V> {
     const entry = this.entries.get(key)
@@ -53,13 +58,40 @@ export class PreparedDecisionCache<V> {
 
   /** Start one preparation per key; a different revision cannot start while one runs. */
   begin(key: string, revision: DecisionRevision): boolean {
-    if (this.preparing.has(key)) return false
-    this.preparing.set(key, revision)
-    return true
+    return this.claim(key, revision) !== undefined
+  }
+
+  /** Start one preparation per key and return the ownership token for its cleanup. */
+  claim(key: string, revision: DecisionRevision): number | undefined {
+    if (this.preparing.has(key)) return undefined
+    return this.supersede(key, revision)
+  }
+
+  /** Replace any in-flight preparation for a genuinely invalidated revision. */
+  supersede(key: string, revision: DecisionRevision): number {
+    this.nextToken += 1
+    const token = this.nextToken
+    this.preparing.set(key, { ...revision, token })
+    return token
+  }
+
+  owns(key: string, token: number): boolean {
+    return this.preparing.get(key)?.token === token
   }
 
   /** Publish only if the evaluation is for the current lifecycle of this key. */
-  publish(key: string, revision: DecisionRevision, value: V): boolean {
+  publish(key: string, revision: DecisionRevision, value: V, token?: number): boolean {
+    if (token !== undefined) {
+      const pending = this.preparing.get(key)
+      if (
+        pending === undefined ||
+        pending.token !== token ||
+        pending.generation !== revision.generation ||
+        pending.revision !== revision.revision
+      ) {
+        return false
+      }
+    }
     const existing = this.entries.get(key)
     if (existing !== undefined && existing.generation > revision.generation) return false
     if (this.entries.size >= MAX_PREPARED_DECISIONS && !this.entries.has(key)) {
@@ -70,7 +102,8 @@ export class PreparedDecisionCache<V> {
     return true
   }
 
-  finish(key: string): void {
+  finish(key: string, token?: number): void {
+    if (token !== undefined && this.preparing.get(key)?.token !== token) return
     this.preparing.delete(key)
   }
 

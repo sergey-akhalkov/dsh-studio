@@ -3412,6 +3412,38 @@ export function apply(
       readonly attempt: number | undefined
     }
   >()
+  /** Delivered Workflows gate messages, revocable on stop, disposal or session replacement. */
+  const deliveredGateMessages = new Map<
+    string,
+    {
+      readonly agent: Agent
+      readonly sessionId: string
+      readonly turn: number
+      readonly generation: number
+    }
+  >()
+  const revokeGateMessage = (id: string): void => {
+    const delivered = deliveredGateMessages.get(id)
+    gateContinuations.delete(id)
+    if (delivered === undefined) return
+    deliveredGateMessages.delete(id)
+    try {
+      delivered.agent.inbox.remove(id as never)
+    } catch {
+      // A disposed agent owns no inbox any more.
+    }
+  }
+  const revokeGateMessagesFor = (
+    predicate: (entry: {
+      readonly sessionId: string
+      readonly turn: number
+      readonly generation: number
+    }) => boolean,
+  ): void => {
+    for (const [id, entry] of [...deliveredGateMessages]) {
+      if (predicate(entry)) revokeGateMessage(id)
+    }
+  }
   const closeStepEpochKey = (workspace: string, sessionId: string, turn: number): string =>
     `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`
   const takeGateContinuation = (
@@ -3553,7 +3585,7 @@ export function apply(
     if (verify !== undefined) {
       const codeWrite = lastCodeWriteAt(calls, workspace)
       const lastWriteAt = current?.turn === turn ? current?.lastWriteAt : undefined
-      const writeAt = lastWriteAt ?? codeWrite?.at
+      const writeAt = lastWriteAt ?? codeWrite
       if (writeAt !== undefined) {
         const lastCheckAt = current?.lastCheckAt
         const fulfilled = lastCheckAt !== undefined && lastCheckAt >= writeAt
@@ -3626,7 +3658,10 @@ export function apply(
         if (pluginDisposed) return
         let release: (() => Promise<void>) | undefined
         try {
-          release = await acquireAdmission(obligation.workspace, {})
+          release = await acquireAdmission(obligation.workspace, {
+            session: obligation.session,
+            turn: obligation.turn,
+          })
         } catch {
           continue
         }
@@ -5666,6 +5701,8 @@ export function apply(
   }
   ctx.effect(() => () => {
     pluginDisposed = true
+    cancelAllClosePreparations()
+    revokeGateMessagesFor(() => true)
     if (timeoutDrainTimer !== undefined) {
       clearInterval(timeoutDrainTimer)
       timeoutDrainTimer = undefined
@@ -7825,10 +7862,17 @@ export function apply(
     stoppedTurnKeys.add(stopKey)
     const separator = stopKey.indexOf('\u0000')
     const stoppedSessionId = separator < 0 ? stopKey : stopKey.slice(0, separator)
+    const stoppedTurn = separator < 0 ? undefined : Number(stopKey.slice(separator + 1))
     const stoppedWorkspace = sessionWorkspaces.get(stoppedSessionId)
     if (stoppedWorkspace !== undefined) heavyTasks.fence(stoppedWorkspace)
     revokePreparedProtected({ session: stoppedSessionId }, 'the user stopped the turn')
     cancelSessionMutations(stoppedSessionId, 'the user stopped the turn')
+    if (stoppedTurn !== undefined && Number.isFinite(stoppedTurn)) {
+      cancelClosePreparationForTurn(stoppedSessionId, stoppedTurn)
+      revokeGateMessagesFor(
+        (entry) => entry.sessionId === stoppedSessionId && entry.turn === stoppedTurn,
+      )
+    }
     const waiters = stopWaiters.get(stopKey)
     if (waiters === undefined) return
     stopWaiters.delete(stopKey)
@@ -8186,15 +8230,26 @@ export function apply(
           const pendingRetryKey = ownPendingRetryKey(sessionId, payload.turn)
           const retryingOwnPendingRefusal =
             previousTurn === payload.turn && ownPendingRetryTurns.has(pendingRetryKey)
+          const pendingGeneration = sessionGeneration(sessionId)
+          const continuation = takeGateContinuation(
+            payload.messages as readonly unknown[],
+            activeWorkspace,
+            sessionId,
+            payload.turn,
+            pendingGeneration,
+          )
+          const activePreparation =
+            continuation === undefined
+              ? undefined
+              : closePreparations.get(
+                  `${workspaceStoreKey(activeWorkspace)}\u0000${sessionId}\u0000${String(payload.turn)}\u0000${String(pendingGeneration)}`,
+                )
           const syntheticPendingStep =
             retryingOwnPendingRefusal ||
-            takeGateContinuation(
-              payload.messages as readonly unknown[],
-              activeWorkspace,
-              sessionId,
-              payload.turn,
-              sessionGeneration(sessionId),
-            ) !== undefined
+            (continuation !== undefined &&
+              activePreparation !== undefined &&
+              activePreparation.attempt === continuation.attempt &&
+              activePreparation.generation === pendingGeneration)
           if (retryingOwnPendingRefusal) ownPendingRetryTurns.delete(pendingRetryKey)
           if (syntheticPendingStep) {
             syntheticCloseTurns.add(closeStepEpochKey(activeWorkspace, sessionId, payload.turn))
@@ -9953,6 +10008,8 @@ export function apply(
       // and an in-flight advance must not win the race. The session generation
       // keeps the invalidation after a recreated agent clears the fence.
       endedSessionIds.add(String(agent.session.id))
+      cancelClosePreparationsForSession(String(agent.session.id))
+      revokeGateMessagesFor((entry) => entry.sessionId === String(agent.session.id))
       bumpSessionGeneration(String(agent.session.id))
       revokePreparedProtected({ session: String(agent.session.id) }, 'the session was disposed')
       cancelSessionMutations(String(agent.session.id), 'the session was disposed')
@@ -21198,21 +21255,77 @@ export function apply(
   }
 
   const preparedTurnCloses = new PreparedDecisionCache<readonly string[]>()
-  const preparingTurnCloses = new Map<
-    string,
-    {
-      readonly attempt: number
-      readonly deadline: number
-      phase: string
-      processedChanges: number
-      totalChanges: number
-      queueWaitMs: number
+  type ClosePreparationState =
+    | 'idle'
+    | 'preparing'
+    | 'ready'
+    | 'failed'
+    | 'cancelled'
+    | 'superseded'
+  interface TurnClosePreparation {
+    readonly baseKey: string
+    readonly workspace: string
+    readonly sessionId: string
+    readonly turn: number
+    readonly generation: number
+    readonly attempt: number
+    readonly startedAt: number
+    readonly deadline: number
+    readonly revision: string
+    readonly controller: AbortController
+    readonly token: number
+    state: ClosePreparationState
+    phase: string
+    processedChanges: number
+    totalChanges: number
+    queueWaitMs: number
+    timedOut: boolean
+    watchdog?: ReturnType<typeof setTimeout>
+  }
+  const closePreparations = new Map<string, TurnClosePreparation>()
+  const rememberClosePreparation = (prepared: TurnClosePreparation): void => {
+    closePreparations.delete(prepared.baseKey)
+    closePreparations.set(prepared.baseKey, prepared)
+    if (closePreparations.size <= 512) return
+    for (const [key, candidate] of [...closePreparations]) {
+      if (candidate.state === 'preparing') continue
+      closePreparations.delete(key)
+      if (closePreparations.size <= 512) break
     }
-  >()
-  const closeTerminalOutcomes = new Map<
-    string,
-    { readonly generation: number; readonly revision: string; readonly warned: boolean }
-  >()
+  }
+  const retireClosePreparation = (
+    prepared: TurnClosePreparation,
+    state: 'cancelled' | 'superseded' | 'failed',
+  ): void => {
+    if (prepared.state !== 'preparing' && prepared.state !== 'ready') return
+    prepared.state = state
+    prepared.controller.abort()
+    if (prepared.watchdog !== undefined) {
+      clearTimeout(prepared.watchdog)
+      prepared.watchdog = undefined
+    }
+    if (closePreparations.get(prepared.baseKey) === prepared) {
+      preparedTurnCloses.delete(prepared.baseKey)
+    }
+    preparedTurnCloses.finish(prepared.baseKey, prepared.token)
+  }
+  function cancelClosePreparationForTurn(sessionId: string, turn: number): void {
+    for (const prepared of [...closePreparations.values()]) {
+      if (prepared.sessionId !== sessionId || prepared.turn !== turn) continue
+      retireClosePreparation(prepared, 'cancelled')
+    }
+  }
+  function cancelClosePreparationsForSession(sessionId: string): void {
+    for (const prepared of [...closePreparations.values()]) {
+      if (prepared.sessionId !== sessionId) continue
+      retireClosePreparation(prepared, 'cancelled')
+    }
+  }
+  function cancelAllClosePreparations(): void {
+    for (const prepared of [...closePreparations.values()]) {
+      retireClosePreparation(prepared, 'cancelled')
+    }
+  }
   let closeAttempts = 0
   const TURN_CLOSE_PREPARATION_TIMEOUT_MS = 30_000
   const closeRequestGenerations = new Map<string, number>()
@@ -21237,7 +21350,7 @@ export function apply(
       readonly sessionId: string
       readonly turn: number
       readonly generation: number
-      readonly kind: 'pending' | 'timeout'
+      readonly kind?: 'pending' | 'timeout'
       readonly attempt: number | undefined
     },
   ): void => {
@@ -21245,12 +21358,7 @@ export function apply(
     const gateMessages = new Set<string>()
     const revoke = (): void => {
       for (const id of gateMessages) {
-        gateContinuations.delete(id)
-        try {
-          agent.inbox.remove(id as never)
-        } catch {
-          // A disposed agent owns no inbox any more.
-        }
+        revokeGateMessage(id)
       }
       gateMessages.clear()
     }
@@ -21265,14 +21373,28 @@ export function apply(
       }
       agent.steer(message as never)
       gateMessages.add(message.id)
-      if (continuation !== undefined) {
+      if (deliveredGateMessages.size >= 1024) {
+        const oldest = deliveredGateMessages.keys().next().value
+        if (oldest !== undefined) revokeGateMessage(oldest)
+      }
+      deliveredGateMessages.set(message.id, {
+        agent,
+        sessionId: continuation?.sessionId ?? '',
+        turn: continuation?.turn ?? -1,
+        generation: continuation?.generation ?? -1,
+      })
+      if (continuation?.kind !== undefined) {
         if (gateContinuations.size >= 1024) {
           const oldest = gateContinuations.keys().next().value
           if (oldest !== undefined) gateContinuations.delete(oldest)
         }
         gateContinuations.set(message.id, {
-          ...continuation,
           workspace: workspaceStoreKey(continuation.workspace),
+          sessionId: continuation.sessionId,
+          turn: continuation.turn,
+          generation: continuation.generation,
+          kind: continuation.kind,
+          attempt: continuation.attempt,
         })
       }
     }
@@ -21347,29 +21469,79 @@ export function apply(
             disposed: pluginDisposed,
           })
           if (steers !== undefined) {
-            deliverTurnCloseSteers(payload.agent, stopSignal, steers)
+            if (closePreparations.get(baseKey)?.state === 'ready') {
+              closePreparations.delete(baseKey)
+            }
+            deliverTurnCloseSteers(payload.agent, stopSignal, steers, {
+              workspace,
+              sessionId,
+              turn,
+              generation,
+              attempt: closePreparations.get(baseKey)?.attempt,
+            })
             return true
           }
+          const current = closePreparations.get(baseKey)
+          if (current?.state === 'ready') retireClosePreparation(current, 'cancelled')
           return false
         }
-        const terminal = closeTerminalOutcomes.get(baseKey)
+        const existingPreparation = closePreparations.get(baseKey)
         if (
-          terminal !== undefined &&
-          terminal.generation === generation &&
-          terminal.revision === externalRevision
+          existingPreparation?.state === 'failed' &&
+          existingPreparation.generation === generation &&
+          existingPreparation.revision === externalRevision
         ) {
           return
         }
         if (consumePreparedClose(closeRevision)) return
-        if (!preparingTurnCloses.has(baseKey)) {
+        let retainedDeadline: number | undefined
+        let preparation = closePreparations.get(baseKey)
+        if (preparation !== undefined) {
+          if (
+            preparation.generation === generation &&
+            preparation.revision === externalRevision &&
+            preparation.state === 'preparing'
+          ) {
+            // An unchanged retry joins the one current attempt and its deadline.
+          } else if (preparation.state === 'cancelled') {
+            return
+          } else {
+            if (
+              preparation.generation === generation &&
+              (preparation.state === 'preparing' ||
+                preparation.state === 'ready' ||
+                preparation.state === 'superseded')
+            ) {
+              retainedDeadline = preparation.deadline
+            }
+            retireClosePreparation(
+              preparation,
+              preparation.generation === generation ? 'superseded' : 'cancelled',
+            )
+            preparation = undefined
+          }
+        }
+        if (preparation === undefined || preparation.state !== 'preparing') {
           closeAttempts += 1
           const attempt = closeAttempts
           const startedAt = Date.now()
+          const deadline = retainedDeadline ?? startedAt + TURN_CLOSE_PREPARATION_TIMEOUT_MS
           const boundaryState = recordTicketStateFor(sessionId)
           const requiredBoundary = boundaryState.issued
-          const prepared = {
+          const token = preparedTurnCloses.supersede(baseKey, closeRevision)
+          const prepared: TurnClosePreparation = {
+            baseKey,
+            workspace,
+            sessionId,
+            turn,
+            generation,
+            controller: new AbortController(),
+            token,
+            state: 'preparing',
+            revision: externalRevision,
+            startedAt,
             attempt,
-            deadline: startedAt + TURN_CLOSE_PREPARATION_TIMEOUT_MS,
+            deadline,
             phase: boundaryState.completed >= requiredBoundary ? 'gate-evaluation' : 'record-wait',
             processedChanges: 0,
             totalChanges:
@@ -21378,32 +21550,39 @@ export function apply(
               involvedChangesBySession.get(`${workspace}\u0000${sessionId}`)?.size ??
               0,
             queueWaitMs: 0,
+            timedOut: false,
           }
-          preparingTurnCloses.set(baseKey, prepared)
+          rememberClosePreparation(prepared)
           let timedOut = false
-          const stoppedNow = (): boolean =>
+          const turnStopped = (): boolean =>
             pluginDisposed ||
             stopSignal?.aborted === true ||
             turnCancelled(sessionId, turn) ||
             generation !== sessionGeneration(sessionId)
+          const stoppedNow = (): boolean =>
+            turnStopped() ||
+            timedOut ||
+            prepared.controller.signal.aborted ||
+            closePreparations.get(baseKey) !== prepared
           const expire = (): void => {
             if (timedOut || pluginDisposed) return
-            if (preparingTurnCloses.get(baseKey)?.attempt !== attempt) return
+            if (closePreparations.get(baseKey) !== prepared || prepared.state !== 'preparing') {
+              return
+            }
+            if (turnStopped()) {
+              retireClosePreparation(prepared, 'cancelled')
+              return
+            }
+            if (closeExternalRevision(workspace, sessionId, turn) !== externalRevision) {
+              retireClosePreparation(prepared, 'superseded')
+              return
+            }
             timedOut = true
+            prepared.timedOut = true
+            retireClosePreparation(prepared, 'failed')
             const elapsedMs = Date.now() - startedAt
             const reason = `close preparation timed out after 30 seconds (${prepared.phase})`
             const warning = `workflows close preparation timeout: turn ${String(turn)} still unresolved after 30s at phase ${prepared.phase}; processed ${String(prepared.processedChanges)}/${String(prepared.totalChanges)} involved changes; queue wait ${String(prepared.queueWaitMs)}ms; ${reason}. Unresolved obligations remain open; review and checkpoint work is not approved.`
-            preparingTurnCloses.delete(baseKey)
-            preparedTurnCloses.finish(baseKey)
-            closeTerminalOutcomes.set(baseKey, {
-              generation,
-              revision: externalRevision,
-              warned: true,
-            })
-            if (closeTerminalOutcomes.size > 256) {
-              const oldest = closeTerminalOutcomes.keys().next().value
-              if (oldest !== undefined) closeTerminalOutcomes.delete(oldest)
-            }
             healthFor(workspace).setCloseWarning({
               session: sessionId,
               turn,
@@ -21435,7 +21614,7 @@ export function apply(
               warningHealth.setJournalWritable(false)
               warningHealth.recordError(new Error(result.error))
             })
-            if (!stoppedNow()) {
+            if (!turnStopped()) {
               captureTimeoutObligations(workspace, sessionId, turn)
               deliverTurnCloseSteers(payload.agent, stopSignal, [warning], {
                 workspace,
@@ -21447,10 +21626,10 @@ export function apply(
               })
             }
           }
-          const watchdog = setTimeout(expire, TURN_CLOSE_PREPARATION_TIMEOUT_MS)
-          watchdog.unref?.()
+          prepared.watchdog = setTimeout(expire, Math.max(0, deadline - Date.now()))
+          prepared.watchdog.unref?.()
           backgroundTask(workspace, 'turn-close', async () => {
-            const stopped = (): boolean => stoppedNow() || timedOut
+            const stopped = stoppedNow
             try {
               if (stopped()) return
               if (boundaryState.completed < requiredBoundary) {
@@ -21458,8 +21637,8 @@ export function apply(
                 await waitForRecordBoundary(
                   sessionId,
                   requiredBoundary,
-                  Math.max(0, prepared.deadline - Date.now()),
-                  stopSignal,
+                  Math.max(0, deadline - Date.now()),
+                  prepared.controller.signal,
                 )
                 prepared.queueWaitMs = Math.max(0, journal.time() - startedAt)
                 if (stopped()) return
@@ -21472,7 +21651,7 @@ export function apply(
                   if (!stopped()) collected.push(text)
                 },
                 generation,
-                () => timedOut || Date.now() >= prepared.deadline,
+                () => stopped() || Date.now() >= deadline,
                 (update) => {
                   if (stopped()) return
                   if (update.phase !== undefined) prepared.phase = update.phase
@@ -21484,20 +21663,29 @@ export function apply(
                   }
                 },
               )
-              if (timedOut || stoppedNow()) return
+              if (stopped()) return
               const finalExternal = closeExternalRevision(workspace, sessionId, turn)
-              if (finalExternal !== externalRevision) return
-              preparedTurnCloses.publish(
+              if (finalExternal !== externalRevision) {
+                if (closePreparations.get(baseKey) === prepared && prepared.state === 'preparing') {
+                  retireClosePreparation(prepared, 'superseded')
+                }
+                return
+              }
+              const published = preparedTurnCloses.publish(
                 baseKey,
                 { generation, revision: finalExternal },
                 collected,
+                token,
               )
-            } finally {
-              clearTimeout(watchdog)
-              if (preparingTurnCloses.get(baseKey)?.attempt === attempt) {
-                preparingTurnCloses.delete(baseKey)
-                if (!timedOut) preparedTurnCloses.finish(baseKey)
+              if (published && closePreparations.get(baseKey) === prepared) {
+                if (prepared.state === 'preparing') prepared.state = 'ready'
               }
+            } finally {
+              if (prepared.watchdog !== undefined) {
+                clearTimeout(prepared.watchdog)
+                prepared.watchdog = undefined
+              }
+              preparedTurnCloses.finish(baseKey, token)
             }
           })
         }
@@ -21511,7 +21699,10 @@ export function apply(
             turn,
             generation,
             kind: 'pending',
-            attempt: preparingTurnCloses.get(baseKey)?.attempt,
+            attempt:
+              closePreparations.get(baseKey)?.state === 'preparing'
+                ? closePreparations.get(baseKey)?.attempt
+                : undefined,
           })
           delivery.spend()
         }

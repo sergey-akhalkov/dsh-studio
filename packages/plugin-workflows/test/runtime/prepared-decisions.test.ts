@@ -43,6 +43,25 @@ describe('prepared decision publication', () => {
       value: 299,
     })
   })
+
+  it('keeps a superseded attempt from publishing or clearing its successor', () => {
+    const cache = new PreparedDecisionCache<string>()
+    const older = { generation: 1, revision: 'rev-1' }
+    const newer = { generation: 1, revision: 'rev-2' }
+    const first = cache.claim('close', older)
+    expect(first).toBeTypeOf('number')
+    expect(cache.claim('close', older)).toBeUndefined()
+    const second = cache.supersede('close', newer)
+    expect(second).not.toBe(first)
+    expect(cache.owns('close', first ?? -1)).toBe(false)
+    expect(cache.owns('close', second)).toBe(true)
+    expect(cache.publish('close', older, 'stale', first)).toBe(false)
+    cache.finish('close', first)
+    expect(cache.lookup('close', newer)).toEqual({ status: 'preparing' })
+    expect(cache.publish('close', newer, 'current', second)).toBe(true)
+    cache.finish('close', second)
+    expect(cache.lookup('close', newer)).toEqual({ status: 'ready', value: 'current' })
+  })
 })
 
 describe('zeroLatencyPreparedHandlers feature flag', () => {
