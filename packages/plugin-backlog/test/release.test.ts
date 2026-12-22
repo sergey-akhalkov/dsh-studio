@@ -1,8 +1,13 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { CommandResult, CommandRunner } from '../src/host/command.ts'
+import {
+  type CommandResult,
+  type CommandRunner,
+  defaultCommandRunner,
+} from '../src/host/command.ts'
 import {
   classifyChangeText,
   declaredClassification,
@@ -79,7 +84,9 @@ interface Scenario {
   readonly headEqualsTag?: boolean
   readonly ancestor?: boolean
   readonly commits?: ReadonlyArray<{ sha: string; subject: string; body?: string }>
+  readonly parents?: Readonly<Record<string, readonly string[]>>
   readonly revLists?: Readonly<Record<string, readonly string[]>>
+  readonly failRevLists?: readonly string[]
   readonly archived?: readonly ArchivedFixture[]
   readonly files?: readonly string[]
   readonly releases?: readonly unknown[]
@@ -178,7 +185,19 @@ function scenarioFixture(input: Scenario): {
     }
     if (sub === 'diff') return ok(input.files?.map((file) => `${file}\n`).join('') ?? '')
     if (sub === 'rev-list') {
-      const commits = input.revLists?.[args[1] ?? ''] ?? []
+      if (input.failRevLists?.includes(args[1] ?? '')) return failed('fatal: history read failed')
+      if (args[1] === '--parents') {
+        const sha = args.at(-1) ?? ''
+        const parents = input.parents?.[sha]
+        if (parents === undefined) return failed(`unknown commit ${sha}`)
+        return ok(`${[sha, ...parents].join(' ')}\n`)
+      }
+      const revision = args[1] ?? ''
+      const merge = /^(.+)\^2$/u.exec(revision)?.[1]
+      if (merge !== undefined && (input.parents?.[merge]?.length ?? 0) < 2) {
+        return failed(`fatal: ambiguous argument '${revision}': unknown revision`)
+      }
+      const commits = input.revLists?.[revision] ?? []
       return ok(commits.map((commit) => `${commit}\n`).join(''))
     }
     return failed(`unexpected git ${sub ?? ''}`)
@@ -574,6 +593,7 @@ describe('release window planning', () => {
         },
       ],
       files: ['packages/plugin-dependencies/dependencies.yml', 'pnpm-lock.yaml'],
+      parents: { [dependency]: [TAG_COMMIT] },
     })
     const plan = await planReleaseWindow({
       appLogin: 'app/dsh-agent',
@@ -614,6 +634,7 @@ describe('release window planning', () => {
           body: '',
         },
       ],
+      parents: { [dependencyMerge]: [TAG_COMMIT, dependencyBranch] },
       revLists: { [`${dependencyMerge}^2`]: [dependencyBranch] },
     })
     const onlyPlan = await planReleaseWindow({
@@ -674,6 +695,7 @@ describe('release window planning', () => {
           specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- a requirement\n' },
         },
       ],
+      parents: { [dependencyMerge]: [TAG_COMMIT, dependencyBranch] },
       revLists: { [`${dependencyMerge}^2`]: [dependencyBranch] },
       files: ['packages/plugin-dependencies/dependencies.yml', 'pnpm-lock.yaml'],
     })
@@ -704,6 +726,191 @@ describe('release window planning', () => {
     ])
   })
 
+  it('plans a patch for a real single-parent squash merge of a dependency pull request', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'backlog-release-squash-'))
+    cleanups.push(async () => {
+      await rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    })
+    const gitRun = (cwd: string, args: readonly string[]): string => {
+      const result = spawnSync('git', [...args], { cwd, encoding: 'utf8' })
+      if (result.status !== 0) {
+        throw new Error(`git ${args.join(' ')} failed: ${String(result.stderr)}`)
+      }
+      return result.stdout.trim()
+    }
+    const remote = join(base, 'remote.git')
+    const seed = join(base, 'seed')
+    const root = join(base, 'automation')
+    await mkdir(remote, { recursive: true })
+    await mkdir(seed, { recursive: true })
+    gitRun(remote, ['init', '--bare', '-q'])
+    gitRun(seed, ['init', '-q', '-b', 'main'])
+    gitRun(seed, ['config', 'user.email', 'fixture@example.com'])
+    gitRun(seed, ['config', 'user.name', 'fixture'])
+    const manifest = (version: string): string =>
+      `${JSON.stringify({ name: 'fixture', version }, null, 2)}\n`
+    await writeFile(join(seed, 'package.json'), manifest('6.1.0'), 'utf8')
+    await mkdir(join(seed, 'packages', 'setup'), { recursive: true })
+    await writeFile(join(seed, 'packages', 'setup', 'package.json'), manifest('6.1.0'), 'utf8')
+    await mkdir(join(seed, 'packages', 'plugin-dependencies'), { recursive: true })
+    await writeFile(
+      join(seed, 'packages', 'plugin-dependencies', 'dependencies.yml'),
+      'rows: []\n',
+      'utf8',
+    )
+    await writeFile(join(seed, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n", 'utf8')
+    gitRun(seed, ['add', '-A'])
+    gitRun(seed, ['commit', '-q', '-m', 'chore: seed baseline'])
+    gitRun(seed, ['tag', 'v6.1.0'])
+    gitRun(seed, ['remote', 'add', 'origin', remote])
+    gitRun(seed, ['push', '-q', 'origin', 'main', '--tags'])
+    gitRun(base, ['clone', '-q', '-b', 'main', remote, root])
+    gitRun(root, ['config', 'user.email', 'fixture@example.com'])
+    gitRun(root, ['config', 'user.name', 'fixture'])
+    const subject = 'chore(deps): update plugin dependencies — 2026-12-14'
+    await writeFile(
+      join(root, 'packages', 'plugin-dependencies', 'dependencies.yml'),
+      'rows: [updated]\n',
+      'utf8',
+    )
+    await writeFile(join(root, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\nupdated: true\n", 'utf8')
+    gitRun(root, ['add', '-A'])
+    gitRun(root, ['commit', '-q', '-m', subject])
+    gitRun(root, ['push', '-q', 'origin', 'main'])
+    const squash = gitRun(root, ['rev-parse', 'HEAD'])
+    expect(gitRun(root, ['rev-list', '--parents', '-n', '1', squash]).split(/\s+/u)).toHaveLength(2)
+
+    const gh = new Stub((command, args) => {
+      if (command !== 'gh') return failed(`unexpected command ${command}`)
+      if (args[0] === 'repo' && args[1] === 'view') {
+        return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
+      }
+      if (args[0] === 'api') {
+        const endpoint = args.at(-1) ?? ''
+        if (endpoint.includes('/releases')) {
+          return ok(
+            JSON.stringify([
+              [
+                {
+                  tag_name: 'v6.1.0',
+                  draft: false,
+                  prerelease: false,
+                  published_at: '2026-12-01T00:00:00Z',
+                },
+              ],
+            ]),
+          )
+        }
+        if (endpoint.includes('/pulls?state=closed')) {
+          return ok(
+            JSON.stringify([
+              [
+                {
+                  number: 42,
+                  title: subject,
+                  body: '',
+                  merged_at: '2026-12-14T00:00:00Z',
+                  merge_commit_sha: squash,
+                  head: {
+                    ref: 'automation/dependencies/2026-12-14',
+                    repo: { owner: { login: 'owner' } },
+                  },
+                  base: { ref: 'main' },
+                  user: { login: 'app/dsh-agent', id: 4242 },
+                },
+              ],
+            ]),
+          )
+        }
+        if (endpoint.includes('/pulls?state=open')) return ok(JSON.stringify([[]]))
+        return failed(`unexpected gh api ${endpoint}`)
+      }
+      return failed(`unexpected gh ${args[0] ?? ''}`)
+    })
+    const runner = new Stub((command, args) => {
+      if (command !== process.execPath || args[0] !== join(root, 'scripts', 'release-window.ts')) {
+        return failed(`unexpected command ${command}`)
+      }
+      return ok(JSON.stringify({ from: 'v6.1.0', to: squash, changes: [], issues: [] }))
+    })
+    const plan = await planReleaseWindow({
+      root,
+      git: defaultCommandRunner,
+      gh,
+      runner,
+      token: 'token',
+    })
+    expect(plan.decision, plan.reason).toBe('planned')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.bump).toBe('patch')
+    expect(plan.version).toBe('6.1.1')
+    expect(plan.head).toBe(squash)
+    expect(plan.dependencyOnly).toBe(true)
+    expect(plan.commits).toEqual([{ sha: squash, subject, path: 'pull-request' }])
+  })
+
+  it('blocks when a dependency merge parent history cannot be read', async () => {
+    const dependencyMerge = 'b8'.repeat(20)
+    const fixture = scenarioFixture({
+      commits: [{ sha: dependencyMerge, subject: 'Merge dependency update' }],
+      merged: [
+        {
+          number: 46,
+          headRefName: 'automation/dependencies/2026-12-14',
+          mergeCommit: { oid: dependencyMerge },
+          title: 'Update dependencies',
+          body: '',
+        },
+      ],
+      parents: { [dependencyMerge]: [TAG_COMMIT] },
+      failRevLists: ['--parents'],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.reason).toContain(
+      `the dependency merge ${dependencyMerge} could not be resolved to its parents`,
+    )
+  })
+
+  it('blocks when a two-parent dependency merge branch commits cannot be read', async () => {
+    const dependencyMerge = 'b9'.repeat(20)
+    const dependencyBranch = 'ba'.repeat(20)
+    const fixture = scenarioFixture({
+      commits: [{ sha: dependencyMerge, subject: 'Merge dependency update' }],
+      merged: [
+        {
+          number: 47,
+          headRefName: 'automation/dependencies/2026-12-14',
+          mergeCommit: { oid: dependencyMerge },
+          title: 'Update dependencies',
+          body: '',
+        },
+      ],
+      parents: { [dependencyMerge]: [TAG_COMMIT, dependencyBranch] },
+      failRevLists: [`${dependencyMerge}^2`],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.reason).toContain(
+      `the dependency merge ${dependencyMerge} could not be resolved to its branch commits`,
+    )
+  })
   it('treats an empty capability template as maintenance', async () => {
     const fixture = scenarioFixture({
       commits: DIRECT_COMMIT,
@@ -954,6 +1161,7 @@ describe('release window planning', () => {
           body: 'BREAKING CHANGE: minimum runtime raised',
         },
       ],
+      parents: { [dependencyMerge]: [TAG_COMMIT, dependencyCommit] },
       revLists: { [`${dependencyMerge}^2`]: [dependencyCommit] },
       merged: [
         {

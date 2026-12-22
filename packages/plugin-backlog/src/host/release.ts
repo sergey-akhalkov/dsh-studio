@@ -974,9 +974,28 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     const merge = entry.mergeCommit
     dependencyShas.add(merge)
     dependencyCommitOwners.set(merge, entry)
-    // A dependency PR merged with --merge brings its own branch commits into
-    // the unreleased window; record the merge and its branch commits as
-    // compatible maintenance contributions of that pull request.
+    // A two-parent dependency merge brings its own branch commits into the
+    // unreleased window; a single-parent squash merge carries its change in
+    // the commit itself. Record the merge and its branch commits, when any,
+    // as compatible maintenance contributions of that pull request.
+    const inspected = await input.git.run(
+      'git',
+      ['rev-list', '--parents', '-n', '1', merge],
+      options,
+    )
+    if (inspected.exitCode !== 0) {
+      return finishPlan(state, {
+        decision: 'blocked',
+        classification: 'maintenance',
+        reason: `the dependency merge ${merge} could not be resolved to its parents; the release window cannot be classified`,
+      })
+    }
+    const parents = inspected.stdout
+      .trim()
+      .split(/\s+/u)
+      .slice(1)
+      .filter((sha) => sha !== '')
+    if (parents.length < 2) continue
     const branch = await input.git.run(
       'git',
       ['rev-list', `${merge}^2`, '--not', `${merge}^1`],
