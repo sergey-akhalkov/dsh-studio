@@ -176,6 +176,11 @@ Each automated release SHALL include a tracked `docs/release-notes/v<V>.md` file
 - **WHEN** proposed release notes omit an eligible completed issue
 - **THEN** the Host rejects or corrects the notes before accepting the release tree
 
+#### Scenario: Summary is not substantive English
+
+- **WHEN** prepared notes carry only HTML entities or invisible text, or a non-English sentence whose Latin words are only product names
+- **THEN** the Host rejects the notes before preparation
+
 ### Requirement: Isolated release preparation
 
 Release preparation SHALL use the dedicated automation checkout and existing checkout lock for HEAD and index mutations. It SHALL start from the pinned remote head, require a clean checkout, preserve the owner's working copy, and defer builds that would interrupt an active review.

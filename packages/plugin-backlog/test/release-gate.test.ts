@@ -469,6 +469,25 @@ describe('isolated release preparation preflight', () => {
       false,
     )
     expect(await readReleaseState(root)).toBeUndefined()
+    for (const summary of ['&nbsp; &nbsp;', 'Исправлен экспорт CSV в Microsoft Excel Online.']) {
+      const rejected = await prepareRelease({
+        root,
+        git,
+        gh: git,
+        runner,
+        token: 'token',
+        config: enabledConfig(root),
+        reviews: { live: () => Promise.resolve([]) },
+        repository: 'owner/repo',
+        runId: 'release-run',
+        summary,
+        lockWaitMs: 0,
+      })
+      expect(rejected.ok).toBe(false)
+      expect(rejected.reason).toContain('rendered release notes are invalid')
+      expect(rejected.reason).toContain('meaningful English summary')
+      expect(await readReleaseState(root)).toBeUndefined()
+    }
   })
 
   it.each([
