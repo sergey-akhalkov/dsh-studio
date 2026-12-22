@@ -54,6 +54,37 @@ OpenSpec review records. Secrets are redacted before a record is stored or
 served, and record links are served only from allowed record directories inside
 the session workspace.
 
+## Diagnostics, counters, and close warning
+
+Every journal record stays within 4,096 UTF-8 bytes. Oversized trigger-heavy records
+first aggregate equivalent evaluations into one retained row with a positive
+`count` (absent means one); if the record still does not fit, it keeps
+`truncated: true`, an exact `omittedCount` (including multiplicities) and
+`omittedMatched`, preferring run-linked evaluations and errors. Retained run links
+keep their exact identity; omitted summaries never manufacture a trigger, a
+definition or a run link.
+
+The trigger read API and the Workflows view weight counters by `count`, treating
+absent counts as one. Per-definition counts may carry `incomplete: true` when
+omissions prevent exact attribution, and the session's omitted diagnostics are
+shown separately from definition and group totals so they are not assigned to a
+definition or double counted. A matched evaluation recorded only in the omitted
+summary still makes the session healthy without creating a definition counter.
+Historical version-one records without these fields remain readable unchanged.
+
+A close preparation that reaches its 30-second deadline publishes a bounded,
+session-scoped `closeWarning` with the affected turn, phase, elapsed duration,
+processed and total changes, queue wait and termination reason. The status line
+shows a warning badge and its details name the outstanding mandatory reviews and
+turn-bound obligations; the warning is diagnostic only and cannot represent a
+review verdict, approval or completed obligation. It leaves the listener state
+`healthy` or `waiting` rather than `listener-down`, and `journal-readonly` is
+reported only from actual journal append or probe failures. The warning survives
+synthetic close retries while the host retains it, clears when the host clears
+it, and never crosses sessions; the historical journal records and unfulfilled
+turn-bound outcomes stay readable after recovery. A successful journal append or
+probe restores `journalWritable` without a plugin reload.
+
 ## Step preparation timing
 
 `agent/step-phases` journal records carry the paired marks of one recorded step,

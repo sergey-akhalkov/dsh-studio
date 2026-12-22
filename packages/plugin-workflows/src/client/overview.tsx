@@ -67,7 +67,11 @@ export function triggerCountsFor(
   triggers: readonly TriggerView[],
   definitionId: string,
 ): TriggerCounts | undefined {
-  return triggers.find((trigger) => trigger.id === definitionEvaluationId(definitionId))?.counts
+  const found = triggers.find((trigger) => trigger.id === definitionEvaluationId(definitionId))
+  if (found?.counts === undefined) return undefined
+  return found.incomplete === true || found.counts.incomplete === true
+    ? { ...found.counts, incomplete: true }
+    : found.counts
 }
 
 export interface WorkflowBucket {
@@ -86,13 +90,15 @@ function sumFirings(workflows: readonly WorkflowBucket[]): TriggerCounts | undef
   if (workflows.length === 0) return undefined
   let matched = 0
   let total = 0
+  let incomplete = false
   for (const workflow of workflows) {
     // A partial sum would understate the group; show no counter instead.
     if (workflow.firings === undefined) return undefined
     matched += workflow.firings.matched
     total += workflow.firings.total
+    if (workflow.firings.incomplete === true) incomplete = true
   }
-  return { matched, total }
+  return { matched, total, ...(incomplete ? { incomplete: true } : {}) }
 }
 
 /**
@@ -296,18 +302,30 @@ export function DefinitionHistory(props: {
             <span className="dsh-wf-subject">{event.subject}</span>
             <span className="dsh-wf-summary">{event.summary}</span>
             {event.truncated ? <Tag tone="warning">{t('events.truncated')}</Tag> : null}
+            {(event.omittedCount ?? 0) > 0 ? (
+              <span
+                className="dsh-wf-muted"
+                data-omitted-count={String(event.omittedCount)}
+                data-omitted-matched={String(event.omittedMatched ?? 0)}
+              >
+                {`${t('events.omitted')}: ${String(event.omittedCount)} · ${t('events.omittedMatched')}: ${String(event.omittedMatched ?? 0)}`}
+              </span>
+            ) : null}
           </div>
           <ul className="dsh-wf-evaluations" aria-label={t('events.evaluations')}>
-            {evaluations.map((evaluation) => {
+            {evaluations.map((evaluation, evaluationIndex) => {
               const runId =
                 evaluation.runId === undefined ? undefined : projectedRunId(evaluation.runId)
+              const count = evaluation.count ?? 1
               return (
                 <li
-                  key={evaluation.id}
+                  key={`${evaluation.id}:${String(evaluationIndex)}`}
                   data-trigger={evaluation.id}
                   data-matched={evaluation.matched ? 'true' : 'false'}
+                  data-count={String(count)}
                 >
                   <span className="dsh-wf-trigger">{evaluation.id}</span>
+                  {count > 1 ? <Tag tone="quiet">{`×${String(count)}`}</Tag> : null}
                   <span className="dsh-wf-reason">{reasonLabel(evaluation.reason, t)}</span>
                   {evaluation.path === undefined ? null : (
                     <span className="dsh-wf-muted">{`${t('triggers.filter')}: ${evaluation.path}`}</span>
@@ -417,17 +435,32 @@ export function WorkflowOverview(props: {
   readonly stats?: RunStatsView
   readonly latestRuns?: Readonly<Record<string, RunView>>
   readonly runs: readonly RunView[]
+  /** The triggers route's session-level omitted diagnostics, separate from definition totals. */
+  readonly omittedCount?: number
+  readonly omittedMatched?: number
   readonly t: Translate
   readonly now?: number
   onOpen(definitionId: string): void
 }): ReactNode {
   const { t } = props
+  const omitted =
+    (props.omittedCount ?? 0) > 0 ? (
+      <p
+        className="dsh-wf-muted"
+        data-section="omitted-diagnostics"
+        data-omitted-count={String(props.omittedCount)}
+        data-omitted-matched={String(props.omittedMatched ?? 0)}
+      >
+        {`${t('overview.omitted')}: ${String(props.omittedCount)} · ${t('overview.omittedMatched')}: ${String(props.omittedMatched ?? 0)}`}
+      </p>
+    ) : null
   if (props.definitions.length === 0) {
     return (
       <div className="dsh-wf-overview" data-section="workflow-overview">
         <p className="dsh-wf-muted" data-state="empty">
           {t('overview.empty')}
         </p>
+        {omitted}
         <EngineGateCards t={t} />
       </div>
     )
@@ -438,6 +471,7 @@ export function WorkflowOverview(props: {
   const unbound = groups.filter((group) => group.workflows.length === 0)
   return (
     <div className="dsh-wf-overview" data-section="workflow-overview">
+      {omitted}
       {bound.map((group) => {
         const label = group.kind === '' ? t('overview.unknownKind') : group.kind
         return (
@@ -449,8 +483,11 @@ export function WorkflowOverview(props: {
             <div className="dsh-wf-group-head">
               <h3 className="dsh-wf-group-title">{label}</h3>
               {group.firings === undefined ? null : (
-                <Tag tone="quiet">
-                  {`${String(group.firings.matched)} / ${String(group.firings.total)} ${t('overview.firings')}`}
+                <Tag
+                  tone="quiet"
+                  {...(group.firings.incomplete === true ? { 'data-incomplete': 'true' } : {})}
+                >
+                  {`${String(group.firings.matched)} / ${String(group.firings.total)} ${t('overview.firings')}${group.firings.incomplete === true ? ` · ${t('overview.incomplete')}` : ''}`}
                 </Tag>
               )}
             </div>
@@ -839,7 +876,7 @@ export function WorkflowPage(props: {
               value={
                 counts === undefined
                   ? t('workflow.countsUnavailable')
-                  : `${String(counts.matched)} / ${String(counts.total)} ${t('overview.firings')}`
+                  : `${String(counts.matched)} / ${String(counts.total)} ${t('overview.firings')}${counts.incomplete === true ? ` · ${t('overview.incomplete')}` : ''}`
               }
             />
           </dl>

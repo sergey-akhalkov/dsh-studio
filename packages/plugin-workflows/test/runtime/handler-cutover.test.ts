@@ -180,7 +180,7 @@ describe('turn close prepared decision boundaries', () => {
 })
 
 describe('handler zero-latency cutover', () => {
-  it('waits for a fast background close decision instead of steering a retry', async () => {
+  it('returns the bounded pending diagnostic immediately without waiting', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     apply(host.ctx as never)
@@ -192,11 +192,8 @@ describe('handler zero-latency cutover', () => {
         turn: 1,
         signal: new AbortController().signal,
       })
-      expect(returned).toBeInstanceOf(Promise)
-      await returned
-      expect(steerTexts(host.steers)).not.toContain(
-        'workflows state is being prepared; retry close',
-      )
+      expect(returned).toBeUndefined()
+      expect(steerTexts(host.steers)).toContain('workflows state is being prepared; retry close')
     } finally {
       host.dispose()
     }
@@ -219,6 +216,7 @@ describe('handler zero-latency cutover', () => {
         },
         async () => ({ kind: 'continue' }),
       )
+      stop.abort()
       const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
       expect(turnStopping).toBeDefined()
       const returned = turnStopping?.({
@@ -226,9 +224,7 @@ describe('handler zero-latency cutover', () => {
         turn: 1,
         signal: undefined,
       })
-      expect(returned).toBeInstanceOf(Promise)
-      stop.abort()
-      await returned
+      expect(returned).toBeUndefined()
       expect(steerTexts(host.steers)).toEqual([])
     } finally {
       host.dispose()
@@ -253,8 +249,7 @@ describe('handler zero-latency cutover', () => {
         signal: new AbortController().signal,
       }
       const returned = turnStopping?.(payload)
-      expect(returned).toBeInstanceOf(Promise)
-      await returned
+      expect(returned).toBeUndefined()
       const span = spans.filter((entry) => entry.handler === 'agent/turn-stopping').at(-1)
       expect(span).toMatchObject({ ownWorkMs: 0, budgetMs: 15, exceeded: false })
     } finally {

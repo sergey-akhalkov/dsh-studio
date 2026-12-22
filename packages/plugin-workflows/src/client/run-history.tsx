@@ -7,7 +7,13 @@ import {
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ReactNode } from 'react'
-import { formatTime, type HealthView, type RunView, type Translate } from './panel.tsx'
+import {
+  type CloseWarning,
+  formatTime,
+  type HealthView,
+  type RunView,
+  type Translate,
+} from './panel.tsx'
 
 /**
  * The session run history: the status line and the newest-first run rows.
@@ -55,6 +61,24 @@ export function durationText(startedAt: number, endedAt: number | undefined): st
   return `${String(hours)}h ${String(minutes % 60)}m`
 }
 
+/** The close preparation warning only for its own session. */
+export function closeWarningOf(health: HealthView): CloseWarning | undefined {
+  const warning = health.closeWarning
+  return warning === undefined || warning.session !== health.session ? undefined : warning
+}
+
+function waitText(ms: number): string {
+  const bounded = Math.max(0, ms)
+  return bounded < 1000 ? `${String(Math.round(bounded))} ms` : `${(bounded / 1000).toFixed(2)} s`
+}
+
+/** The compact warning badge shown on the status line; details stay on demand. */
+export function closeWarningSummary(health: HealthView, t: Translate): string | undefined {
+  const warning = closeWarningOf(health)
+  if (warning === undefined) return undefined
+  return `${t('health.closeWarning')} · ${t('health.closeWarning.turn')} ${String(warning.turn)} · ${warning.phase} · ${waitText(warning.elapsedMs)}`
+}
+
 /** The listener facts behind the status line, available on demand. */
 export function statusDetails(health: HealthView, t: Translate): string {
   const parts = [
@@ -64,6 +88,12 @@ export function statusDetails(health: HealthView, t: Translate): string {
     `${t('health.lastCheck')}: ${formatTime(health.lastCheckAt, t)}`,
   ]
   if (health.lastError !== undefined) parts.push(`${t('health.lastError')}: ${health.lastError}`)
+  const warning = closeWarningOf(health)
+  if (warning !== undefined) {
+    parts.push(
+      `${t('health.closeWarning')}: ${t('health.closeWarning.turn')} ${String(warning.turn)} · ${t('health.closeWarning.phase')} ${warning.phase} · ${t('health.closeWarning.elapsed')} ${waitText(warning.elapsedMs)} · ${t('health.closeWarning.changes')} ${String(warning.processedChanges)} / ${String(warning.totalChanges)} · ${t('health.closeWarning.queueWait')} ${waitText(warning.queueWaitMs)} · ${t('health.closeWarning.reason')} ${warning.reason} · ${t('health.closeWarning.outstanding')}`,
+    )
+  }
   return parts.join(' · ')
 }
 
@@ -75,10 +105,16 @@ export function StatusLine(props: {
   readonly onRefresh?: () => void
 }): ReactNode {
   const { health, t } = props
+  const warning = closeWarningSummary(health, t)
   return (
     <div className="dsh-wf-status" data-state={health.state}>
       <StateDot state={healthDot(health.state)} />
       <span className="dsh-wf-status-text">{t(`health.${health.state}`)}</span>
+      {warning === undefined ? null : (
+        <Tag tone="warning" data-warning="close-preparation-timeout">
+          {warning}
+        </Tag>
+      )}
       <Tooltip label={statusDetails(health, t)}>
         <Button type="button" variant="ghost" size="sm">
           {t('status.details')}

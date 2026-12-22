@@ -1507,6 +1507,8 @@ function fakeHost(
       // test asks for the decision; wait for preparation and ask again, dropping
       // only the synthetic pending steer from this probe.
       let outcome: unknown
+      let sawPending = false
+      let quietAfterPending = 0
       for (let attempt = 0; attempt < 6000; attempt += 1) {
         const steerStart = steers.length
         outcome = await dispatch()
@@ -1520,15 +1522,25 @@ function fakeHost(
           .slice(steerStart)
           .some((message) => JSON.stringify(message).includes('workflows state is being prepared'))
         const transient = reason.includes('workflows state is being prepared')
-        if (!transient && !addedPendingSteer) {
-          return outcome
-        }
         for (let index = steers.length - 1; index >= steerStart; index -= 1) {
           if (JSON.stringify(steers[index]).includes('workflows state is being prepared')) {
             steers.splice(index, 1)
           }
         }
-        await new Promise((resolve) => setTimeout(resolve, 5))
+        if (addedPendingSteer) {
+          sawPending = true
+          quietAfterPending = 0
+        } else if (transient) {
+          quietAfterPending = 0
+        } else if (!sawPending) {
+          return outcome
+        } else if (steers.length > steerStart) {
+          return outcome
+        } else {
+          quietAfterPending += 1
+          if (quietAfterPending > 300) return outcome
+        }
+        await new Promise((resolve) => setTimeout(resolve, addedPendingSteer ? 500 : 10))
       }
       return outcome
     },

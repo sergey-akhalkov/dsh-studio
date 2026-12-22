@@ -41,12 +41,14 @@ import { heldSerialTail, taskLanes, unfinishedPreambleTasks } from './tasks.js'
 export interface ReviewDelivery {
   remaining(): number
   spend(): void
+  /** Lower the effective cap of an already-started turn budget. */
+  tighten(maxBlocks: number): void
 }
 
 /** One session's per-turn review-refusal delivery count, held by the listener. */
 export interface ReviewDeliveryState {
   readonly turn: number
-  readonly cap: number
+  cap: number
   used: number
 }
 
@@ -71,6 +73,11 @@ export function reviewDeliveryFor(
     remaining: () => {
       const state = stored()
       return state === undefined ? maxBlocks : Math.max(0, state.cap - state.used)
+    },
+    tighten: (nextMaxBlocks) => {
+      const state = stored()
+      if (state === undefined) return
+      state.cap = Math.min(state.cap, nextMaxBlocks)
     },
     spend: () => {
       const state = stored()

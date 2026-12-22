@@ -441,6 +441,7 @@ describe('uncapped review turn close', () => {
     let used = 0
     return {
       remaining: () => Math.max(0, cap - used),
+      tighten: () => undefined,
       spend: () => {
         used += 1
       },

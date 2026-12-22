@@ -347,6 +347,131 @@ describe('overview grouping and joins', () => {
     // No host statistics is a truthful line, never an inferred bucket.
     expect(label(undefined, translate)).toBe('overview.statsUnavailable')
   })
+
+  it('weights counters, labels incomplete attribution and shows omitted diagnostics separately', () => {
+    const module = loadModule()
+    const triggers = [
+      {
+        id: 'openspec-tasks-checked',
+        event: 'fs.change',
+        mode: 'shadow',
+        dedupe: 'path+content-hash',
+        counts: { matched: 9, total: 20 },
+      },
+      {
+        id: 'definition:change-intake',
+        event: 'tool.pre-execute',
+        source: 'workflow-definition',
+        counts: { matched: 5, total: 7 },
+      },
+      {
+        id: 'definition:task-review',
+        event: 'fs.change',
+        source: 'workflow-definition',
+        counts: { matched: 2, total: 4, incomplete: true },
+      },
+      {
+        id: 'definition:retro',
+        event: 'turn.stopping',
+        source: 'workflow-definition',
+        counts: { matched: 1, total: 2 },
+      },
+      {
+        id: 'definition:verify',
+        event: 'turn.stopping',
+        source: 'workflow-definition',
+        counts: { matched: 1, total: 1, incomplete: true },
+      },
+    ]
+    const groups = (
+      module.groupByTrigger as (
+        definitions: readonly Record<string, unknown>[],
+        entries: readonly Record<string, unknown>[],
+      ) => Array<{ kind: string; firings?: Record<string, unknown> }>
+    )(DEFINITIONS, triggers)
+    // Five matches retained with count 5 plus two ordinary misses arrive as 5 / 7.
+    expect(groups.find((group) => group.kind === 'tool.pre-execute')?.firings).toEqual({
+      matched: 5,
+      total: 7,
+    })
+    expect(groups.find((group) => group.kind === 'fs.change')?.firings).toEqual({
+      matched: 2,
+      total: 4,
+      incomplete: true,
+    })
+    // A group mixing complete and incomplete definitions never claims exact totals.
+    expect(groups.find((group) => group.kind === 'turn.stopping')?.firings).toEqual({
+      matched: 2,
+      total: 3,
+      incomplete: true,
+    })
+    const WorkflowOverview = module.WorkflowOverview as (props: Record<string, unknown>) => unknown
+    const overview = WorkflowOverview({
+      definitions: DEFINITIONS,
+      triggers,
+      runs: [],
+      omittedCount: 4,
+      omittedMatched: 1,
+      t: translate,
+      now: NOW,
+      onOpen: () => {},
+    })
+    const body = text(overview)
+    expect(body).toContain('5 / 7 overview.firings')
+    expect(body).toContain('2 / 4 overview.firings · overview.incomplete')
+    expect(body).toContain('2 / 3 overview.firings · overview.incomplete')
+    expect(body).toContain('overview.omitted: 4 · overview.omittedMatched: 1')
+    const rendered = elements(overview)
+    const omitted = rendered.find(
+      (element) => element.props['data-section'] === 'omitted-diagnostics',
+    )
+    expect(omitted?.props['data-omitted-count']).toBe('4')
+    expect(omitted?.props['data-omitted-matched']).toBe('1')
+    // Unattributed omitted outcomes create no definition row or counter.
+    const rows = rendered.filter((element) => element.props['data-workflow'] !== undefined)
+    expect(rows.map((row) => row.props['data-workflow'])).toEqual([
+      'change-intake',
+      'task-review',
+      'retro',
+      'verify',
+      'intent-only',
+    ])
+    const noOmissions = WorkflowOverview({
+      definitions: DEFINITIONS,
+      triggers,
+      runs: [],
+      t: translate,
+      now: NOW,
+      onOpen: () => {},
+    })
+    expect(text(noOmissions)).not.toContain('overview.omitted')
+
+    const WorkflowPage = module.WorkflowPage as (props: Record<string, unknown>) => unknown
+    const page = (trigger: Record<string, unknown>, definitionId: string): string =>
+      text(
+        WorkflowPage({
+          definitionId,
+          phase: 'ready',
+          document: DEFINITIONS.find((entry) => entry.id === definitionId),
+          trigger,
+          runs: { items: [] },
+          events: { items: [] },
+          t: translate,
+          now: NOW,
+          onBack: () => {},
+          onOpenRun: () => {},
+          onLoadRuns: () => {},
+          onLoadHistory: () => {},
+          onRetry: () => {},
+        }),
+      )
+    expect(page(triggers[2] as Record<string, unknown>, 'task-review')).toContain(
+      '2 / 4 overview.firings · overview.incomplete',
+    )
+    const complete = page(triggers[1] as Record<string, unknown>, 'change-intake')
+    expect(complete).toContain('5 / 7 overview.firings')
+    expect(complete).not.toContain('overview.incomplete')
+  })
 })
 
 describe('definition-scoped evaluation history', () => {
@@ -430,6 +555,140 @@ describe('definition-scoped evaluation history', () => {
       onOpenRun: () => {},
     })
     expect(text(empty)).toBe('workflow.noHistory')
+  })
+
+  it('shows multiplicity and keeps each retained run link once with unlinked omitted summaries', () => {
+    const module = loadModule()
+    const historyEvents = module.historyEvents as (
+      events: readonly Record<string, unknown>[],
+      definitionId: string,
+    ) => Array<Record<string, unknown>>
+    const DefinitionHistory = module.DefinitionHistory as (
+      props: Record<string, unknown>,
+    ) => unknown
+    const compacted = {
+      ...event,
+      at: 10,
+      truncated: true,
+      omittedCount: 4,
+      omittedMatched: 2,
+      triggers: [
+        {
+          id: 'definition:change-intake',
+          matched: true,
+          reason: 'run-created',
+          runId: 'run-1',
+          count: 5,
+        },
+        {
+          id: 'definition:task-review',
+          matched: true,
+          reason: 'run-created',
+          runId: 'run-other',
+        },
+        {
+          id: 'definition:change-intake',
+          matched: true,
+          reason: 'run-created',
+          runId: 'run-2',
+        },
+        { id: 'definition:change-intake', matched: false, reason: 'run-suppressed' },
+        {
+          id: 'definition:change-intake',
+          matched: false,
+          reason: 'filter-mismatch',
+          count: 3,
+        },
+      ],
+    }
+    const summaryOnly = {
+      ...event,
+      at: 11,
+      triggers: [],
+      truncated: true,
+      omittedCount: 3,
+      omittedMatched: 1,
+    }
+    const scoped = historyEvents([compacted, summaryOnly], 'change-intake')
+    expect(scoped).toHaveLength(1)
+    expect(scoped[0]?.triggers).toHaveLength(4)
+    const opened: string[] = []
+    const tree = DefinitionHistory({
+      events: [compacted, summaryOnly],
+      definitionId: 'change-intake',
+      t: translate,
+      onOpenRun: (runId: string) => opened.push(runId),
+    })
+    const rendered = elements(tree)
+    const links = rendered.filter(
+      (element) => element.type === 'button' && element.props['data-run'] !== undefined,
+    )
+    expect(links.map((link) => link.props['data-run'])).toEqual([
+      'workflow:run-1',
+      'workflow:run-2',
+    ])
+    for (const link of links) (link.props.onClick as () => void)()
+    expect(opened).toEqual(['workflow:run-1', 'workflow:run-2'])
+    const body = text(tree)
+    expect(body).toContain('run-created')
+    expect(body).toContain('×5')
+    expect(body).toContain('×3')
+    expect(body).toContain('run-suppressed')
+    expect(body).not.toContain('run-other')
+    expect(body).toContain('events.omitted: 4 · events.omittedMatched: 2')
+    const rows = rendered.filter(
+      (element) =>
+        element.type === 'li' && element.props['data-trigger'] === 'definition:change-intake',
+    )
+    expect(rows.map((row) => row.props['data-count'])).toEqual(['5', '1', '1', '3'])
+    expect(rendered.some((element) => element.props['data-omitted-count'] === '4')).toBe(true)
+
+    // A record whose only outcomes are omitted has no definition row and no link.
+    const onlySummary = DefinitionHistory({
+      events: [summaryOnly],
+      definitionId: 'change-intake',
+      t: translate,
+      onOpenRun: () => {
+        throw new Error('an omitted summary must never open a run')
+      },
+    })
+    expect(text(onlySummary)).toBe('workflow.noHistory')
+    expect(elements(onlySummary).some((element) => element.props['data-run'] !== undefined)).toBe(
+      false,
+    )
+
+    // Historical records without multiplicity fields render once with no omission line.
+    const historical = {
+      ...event,
+      triggers: [
+        {
+          id: 'definition:change-intake',
+          matched: true,
+          reason: 'run-created',
+          runId: 'run-legacy',
+        },
+      ],
+    }
+    const historicalTree = DefinitionHistory({
+      events: [historical],
+      definitionId: 'change-intake',
+      t: translate,
+      onOpenRun: () => {},
+    })
+    const historicalBody = text(historicalTree)
+    expect(historicalBody).toContain('run-created')
+    expect(historicalBody).not.toContain('×')
+    expect(historicalBody).not.toContain('events.omitted')
+    const historicalRows = elements(historicalTree).filter(
+      (element) =>
+        element.type === 'li' && element.props['data-trigger'] === 'definition:change-intake',
+    )
+    expect(historicalRows.map((row) => row.props['data-count'])).toEqual(['1'])
+    expect(
+      elements(historicalTree).filter(
+        (element) => element.type === 'button' && element.props['data-run'] !== undefined,
+      ),
+    ).toHaveLength(1)
   })
 })
 

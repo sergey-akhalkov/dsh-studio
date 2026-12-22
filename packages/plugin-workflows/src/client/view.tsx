@@ -38,6 +38,7 @@ import {
   requestJson,
   runsUrl,
   type Translate,
+  type TriggerCatalogView,
   type TriggerView,
   triggersUrl,
   updatePageState,
@@ -147,6 +148,9 @@ export interface Loaded {
   readonly latestRuns?: Readonly<Record<string, RunView>>
   /** The newest measured step phase breakdowns of the session. */
   readonly phases?: readonly PhaseStepView[]
+  /** The triggers route's additive session-level omitted diagnostics. */
+  readonly omittedCount?: number
+  readonly omittedMatched?: number
 }
 
 export type Segment = 'workflows' | 'runs'
@@ -260,9 +264,17 @@ export async function readDefinitions(session: string): Promise<readonly Definit
 }
 
 /** The trigger catalog plus the per-definition entries with their counts. */
-export async function readTriggers(session: string): Promise<readonly TriggerView[]> {
-  const body = await requestJson<{ triggers?: TriggerView[] }>(triggersUrl(session))
-  return Array.isArray(body.triggers) ? body.triggers : []
+export async function readTriggers(session: string): Promise<TriggerCatalogView> {
+  const body = await requestJson<{
+    triggers?: TriggerView[]
+    omittedCount?: number
+    omittedMatched?: number
+  }>(triggersUrl(session))
+  return {
+    triggers: Array.isArray(body.triggers) ? body.triggers : [],
+    ...(typeof body.omittedCount === 'number' ? { omittedCount: body.omittedCount } : {}),
+    ...(typeof body.omittedMatched === 'number' ? { omittedMatched: body.omittedMatched } : {}),
+  }
 }
 
 /** The additive per-definition run statistics; absent on a host without them. */
@@ -485,6 +497,10 @@ export function WorkflowsLoaded(props: WorkflowsLoadedProps): ReactNode {
           triggers={loaded.triggers}
           {...(loaded.stats === undefined ? {} : { stats: loaded.stats })}
           {...(props.latestRuns === undefined ? {} : { latestRuns: props.latestRuns })}
+          {...(loaded.omittedCount === undefined ? {} : { omittedCount: loaded.omittedCount })}
+          {...(loaded.omittedMatched === undefined
+            ? {}
+            : { omittedMatched: loaded.omittedMatched })}
           runs={loaded.runs.items}
           t={t}
           {...(props.now === undefined ? {} : { now: props.now })}
@@ -791,8 +807,9 @@ export function WorkflowsView(props: {
       readRunStats(sessionId),
       readPhases(sessionId),
     ]).then(
-      async ([health, runs, definitions, triggers, stats, phases]) => {
+      async ([health, runs, definitions, catalog, stats, phases]) => {
         if (isStaleGeneration(generation, loadId.current)) return
+        const triggers = catalog.triggers
         const latestResult = await readLatestRuns(
           sessionId,
           definitions.map((definition) => definition.id),
@@ -818,6 +835,10 @@ export function WorkflowsView(props: {
             triggers,
             latestRuns,
             phases,
+            ...(catalog.omittedCount === undefined ? {} : { omittedCount: catalog.omittedCount }),
+            ...(catalog.omittedMatched === undefined
+              ? {}
+              : { omittedMatched: catalog.omittedMatched }),
             ...(stats === undefined ? {} : { stats }),
           },
           ...(latestResult.failed.length === 0

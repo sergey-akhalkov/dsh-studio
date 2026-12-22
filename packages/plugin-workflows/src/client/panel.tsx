@@ -20,6 +20,8 @@ export interface TriggerEvaluation {
   readonly filter?: string
   readonly runId?: string
   readonly detail?: string
+  /** Positive multiplicity of equivalent evaluations aggregated into this row; absent is one. */
+  readonly count?: number
 }
 
 export interface JournalEvent {
@@ -36,6 +38,10 @@ export interface JournalEvent {
   readonly bytes: number
   readonly truncated: boolean
   readonly triggers?: readonly TriggerEvaluation[]
+  /** Original evaluations omitted from this bounded record, including multiplicities. */
+  readonly omittedCount?: number
+  /** Matched evaluations among the omitted ones. */
+  readonly omittedMatched?: number
 }
 
 /** One paired phase mark; a missing `end` is an unfinished, unmeasured phase. */
@@ -59,6 +65,15 @@ export interface PhaseStepView {
 export interface TriggerCounts {
   readonly matched: number
   readonly total: number
+  /** Set when omitted evaluations prevent exact attribution to this trigger. */
+  readonly incomplete?: boolean
+}
+
+/** The triggers route's catalog and its additive session-level omission counters. */
+export interface TriggerCatalogView {
+  readonly triggers: readonly TriggerView[]
+  readonly omittedCount?: number
+  readonly omittedMatched?: number
 }
 
 export interface TriggerView {
@@ -70,10 +85,24 @@ export interface TriggerView {
   readonly last?: { readonly at: number; readonly matched: boolean; readonly reason: string }
   /** The trigger route's additive session counts; absent on a host without them. */
   readonly counts?: TriggerCounts
+  /** Present when omitted evaluations prevent exact attribution to this trigger. */
+  readonly incomplete?: boolean
   /** `workflow-definition` marks the per-definition trigger entries. */
   readonly source?: string
   /** The contributing plugin package name for a contributed trigger. */
   readonly plugin?: string
+}
+
+/** The bounded session-scoped warning of a close preparation that timed out. */
+export interface CloseWarning {
+  readonly session: string
+  readonly turn: number
+  readonly phase: string
+  readonly elapsedMs: number
+  readonly processedChanges: number
+  readonly totalChanges: number
+  readonly queueWaitMs: number
+  readonly reason: string
 }
 
 export interface HealthView {
@@ -86,6 +115,8 @@ export interface HealthView {
   readonly lastErrorAt?: number
   readonly lastError?: string
   readonly session: string
+  /** Absent when no close preparation timed out; never hides listener or storage state. */
+  readonly closeWarning?: CloseWarning
   /** The bounded read-only continuous execution projection, when the host has one. */
   readonly execution?: ExecutionProjectionView
 }

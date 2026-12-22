@@ -1237,6 +1237,132 @@ describe('Workflows session view interaction', () => {
     expect(tracker.violations).toEqual([])
   })
 
+  it('keeps the close warning through a refresh, clears it on recovery, and retains compacted history', async () => {
+    const runtime = createRuntime()
+    const module = runtime.load() as {
+      WorkflowsView?: (props: Record<string, unknown>) => unknown
+    }
+    const warning = {
+      session: 'session-1',
+      turn: 4,
+      phase: 'evaluating',
+      elapsedMs: 30_000,
+      processedChanges: 15,
+      totalChanges: 18,
+      queueWaitMs: 1_200,
+      reason: 'timeout',
+    }
+    const compacted = {
+      v: 1,
+      at: NOW,
+      session: 'session-1',
+      kind: 'turn.stopping',
+      subject: 'turn 4',
+      summary: 'the turn is stopping',
+      bytes: 120,
+      truncated: true,
+      omittedCount: 3,
+      omittedMatched: 1,
+      triggers: [
+        {
+          id: 'definition:change-intake',
+          matched: true,
+          reason: 'run-created',
+          runId: 'run-w',
+          count: 5,
+        },
+      ],
+    }
+    let warned = true
+    const tracker = installFetch((url) => {
+      if (url.includes('/api/workflows/health')) {
+        return json({ ...HEALTH, ...(warned ? { closeWarning: warning } : {}) })
+      }
+      if (url.includes('/api/workflows/mutation-receipts')) {
+        return json({ session: 'session-1', receipts: [] })
+      }
+      if (url.includes('/api/workflows/phases')) return json({ session: 'session-1', steps: [] })
+      if (url.includes('/api/workflows/definitions')) {
+        return url.includes('id=')
+          ? json({ definition: DEFINITION, revision: null, source: 'shipped' })
+          : json({ definitions: [DEFINITION] })
+      }
+      if (url.includes('/api/workflows/triggers')) {
+        return json({
+          triggers: [
+            {
+              id: 'definition:change-intake',
+              event: 'turn.stopping',
+              filter: {},
+              mode: 'active',
+              dedupe: 'turn',
+              source: 'workflow-definition',
+              counts: { matched: 5, total: 7 },
+            },
+          ],
+          ...(warned ? { omittedCount: 3, omittedMatched: 1 } : {}),
+        })
+      }
+      if (url.includes('/api/workflows/runs') && url.includes('stats=1')) return json(STATS)
+      if (url.includes('/api/workflows/events')) return json({ events: [compacted] })
+      if (url.includes('definition=change-intake')) return json({ runs: [RUNS[0]] })
+      if (url.includes('/api/workflows/runs')) return json({ runs: RUNS })
+      throw new Error(`unexpected request ${url}`)
+    })
+    const view = module.WorkflowsView
+    if (view === undefined) throw new Error('WorkflowsView is not exported')
+    const render = (): unknown => view({ sessionId: 'session-1', t: (key: string) => key })
+    let tree = await runtime.settle(render)
+    let body = renderText(tree)
+    expect(body).toContain('health.closeWarning')
+    expect(body).toContain('health.closeWarning.turn 4')
+    expect(body).toContain('health.healthy')
+    expect(body).not.toContain('health.listener-down')
+    expect(body).not.toContain('health.journal-readonly')
+    expect(body).toContain('5 / 7 overview.firings')
+    expect(body).toContain('overview.omitted: 3 · overview.omittedMatched: 1')
+    expect(
+      renderElements(tree).filter(
+        (element) => element.props['data-warning'] === 'close-preparation-timeout',
+      ),
+    ).toHaveLength(1)
+    // A synthetic retry refreshes the session: the same warning survives once.
+    ;(button(tree, 'state.refresh')?.props.onClick as (() => void) | undefined)?.()
+    tree = await runtime.settle(render)
+    body = renderText(tree)
+    expect(body).toContain('health.closeWarning')
+    expect(body).toContain('health.healthy')
+    expect(
+      renderElements(tree).filter(
+        (element) => element.props['data-warning'] === 'close-preparation-timeout',
+      ),
+    ).toHaveLength(1)
+    expect(body).not.toContain('health.listener-down')
+    // The host clears the warning on recovery; the view clears it with the host.
+    warned = false
+    ;(button(tree, 'state.refresh')?.props.onClick as (() => void) | undefined)?.()
+    tree = await runtime.settle(render)
+    body = renderText(tree)
+    expect(body).not.toContain('health.closeWarning')
+    expect(body).toContain('health.healthy')
+    expect(
+      renderElements(tree).some((element) => element.props['data-warning'] !== undefined),
+    ).toBe(false)
+    // Historical compacted diagnostics remain readable after recovery.
+    ;(workflowButton(tree, 'change-intake')?.props.onClick as (() => void) | undefined)?.()
+    tree = await runtime.settle(render)
+    body = renderText(tree)
+    expect(body).toContain('Intake a new OpenSpec change.')
+    expect(body).toContain('run-created')
+    expect(body).toContain('×5')
+    expect(body).toContain('events.omitted: 3 · events.omittedMatched: 1')
+    const historyLinks = renderElements(tree).filter(
+      (element) => element.type === 'button' && element.props['data-run'] === 'workflow:run-w',
+    )
+    expect(historyLinks).toHaveLength(1)
+    expect(tracker.violations).toEqual([])
+  })
+
   it('orders delegate and review runs newest first in the runs feed', async () => {
     const runtime = createRuntime()
     const module = runtime.load() as {

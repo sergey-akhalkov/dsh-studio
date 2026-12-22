@@ -121,7 +121,7 @@ async function writeLargeRunStore(workspace: string): Promise<number> {
 }
 
 describe('turn close synchronous budget', () => {
-  it('keeps own-work synchronous and falls back under a held admission lock with 2,149 runs of metadata', async () => {
+  it('returns immediately under a held admission lock with 2,149 runs of metadata', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
     const runCount = await writeLargeRunStore(workspace)
@@ -140,10 +140,9 @@ describe('turn close synchronous budget', () => {
         turn: 1,
         signal: new AbortController().signal,
       })
-      expect(returned).toBeInstanceOf(Promise)
-      await returned
+      expect(returned).toBeUndefined()
       const elapsed = performance.now() - startedAt
-      expect(elapsed).toBeLessThan(6_500)
+      expect(elapsed).toBeLessThan(100)
       const span = spans.filter((entry) => entry.handler === 'agent/turn-stopping').at(-1)
       expect(span?.budgetMs).toBe(15)
       expect(span?.exceeded).toBe(false)

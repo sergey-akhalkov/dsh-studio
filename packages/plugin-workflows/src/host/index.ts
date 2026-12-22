@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -12,7 +12,7 @@ import type {
 } from '@deepseek-ai/dsh-subagent'
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
-import { AdmissionLockError, acquireFileLock, fileLockPath } from './admission-lock.js'
+import { AdmissionLockError, acquireFileLock } from './admission-lock.js'
 import { adoptChange, verifyAdoptionEvidence } from './adoption.js'
 import { registerWorkflowRoutes } from './api.js'
 import { installDefinition, loadApprovedDefinitions } from './approval-store.js'
@@ -3397,6 +3397,7 @@ export function apply(
   }
   const recordedTurnStopPayloads = new WeakSet<object>()
   const pendingCloseStepEpochs = new Map<string, number>()
+  const syntheticCloseTurns = new Set<string>()
   const closeStepEpochKey = (workspace: string, sessionId: string, turn: number): string =>
     `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`
   /** Load the host key; a failed load is reported and retried on the next call. */
@@ -6178,7 +6179,10 @@ export function apply(
     if (!result.ok) {
       healthFor(workspace).setJournalWritable(false)
       healthFor(workspace).recordError(result.error)
-    } else notifyJournalAppended(workspace, bounded, rows)
+    } else {
+      healthFor(workspace).setJournalWritable(true)
+      notifyJournalAppended(workspace, bounded, rows)
+    }
   }
 
   const recordNow = async (
@@ -6306,6 +6310,7 @@ export function apply(
       sessionEventAt.set(input.session, bounded.at)
       void journal.append(workspace, bounded).then((result) => {
         if (result.ok) {
+          health.setJournalWritable(true)
           notifyJournalAppended(workspace, bounded, evaluations)
           return
         }
@@ -6629,14 +6634,25 @@ export function apply(
       const conditionalOnlyDefinitions = workspaceDefinitions.filter(
         (definition) => definition.trigger.condition !== undefined,
       )
-      for (const definitionEvent of definitionEventsOf(input, event, workspace)) {
+      const sourceDefinitionEvents = definitionEventsOf(input, event, workspace)
+      for (const definitionEvent of sourceDefinitionEvents) {
+        const applicableConditionals = conditionalOnlyDefinitions.filter((definition) =>
+          triggerEventMatches(definition, definitionEvent),
+        )
         for (const [changeIndex, currentChange] of evaluationChanges.entries()) {
+          const candidates = changeIndex === 0 ? workspaceDefinitions : applicableConditionals
+          if (candidates.length === 0) continue
           // Condition and settlement preparation may run Git and hash review
           // trees; release workspace admission for it, then re-establish the
           // fresh hold before the trigger decision starts or settles a run.
           await releaseForPreparation()
-          const conditionDecision = await conditionsFor(definitionEvent, currentChange)
-          const candidates = changeIndex === 0 ? workspaceDefinitions : conditionalOnlyDefinitions
+          const conditionDecision = candidates.some(
+            (definition) =>
+              definition.trigger.condition !== undefined &&
+              triggerEventMatches(definition, definitionEvent),
+          )
+            ? await conditionsFor(definitionEvent, currentChange)
+            : { conditions: new Map<string, boolean>() }
           // A settled whole-scope unit starts no reviewer. Gather the settlement
           // only for active review definitions this event already matches, then
           // suppress the definition for the event and record why; an ordinary
@@ -7249,6 +7265,14 @@ export function apply(
           }
         }
       }
+      const seenDefinitionRows = new Set<string>()
+      const dedupedDefinitionRows = definitionRows.filter((row) => {
+        const key = `${row.id}\u0000${String(row.matched)}\u0000${row.reason}\u0000${row.runId ?? ''}`
+        if (seenDefinitionRows.has(key)) return false
+        seenDefinitionRows.add(key)
+        return true
+      })
+      definitionRows.splice(0, definitionRows.length, ...dedupedDefinitionRows)
       if (pendingWholeScopeDue.length > 0) {
         // Whole-scope digests can walk Git trees; compute and record these due
         // rows only after the trigger decision has released admission.
@@ -7315,6 +7339,7 @@ export function apply(
       sessionEventAt.set(input.session, bounded.at)
       void journal.append(workspace, bounded).then((result) => {
         if (result.ok) {
+          health.setJournalWritable(true)
           notifyJournalAppended(workspace, bounded, evaluations)
           return
         }
@@ -7471,6 +7496,7 @@ export function apply(
         })
         const result = await journal.append(workspace, bounded)
         if (result.ok) {
+          healthFor(workspace).setJournalWritable(true)
           notifyJournalAppended(workspace, bounded, [])
           return
         }
@@ -7728,7 +7754,9 @@ export function apply(
           const syntheticPendingStep =
             retryingOwnPendingRefusal ||
             (previousTurn === payload.turn &&
-              (incomingText === undefined || incomingText === PENDING_CLOSE_STEER))
+              (incomingText === undefined ||
+                incomingText === PENDING_CLOSE_STEER ||
+                incomingText?.startsWith('workflows close preparation timeout:') === true))
           if (retryingOwnPendingRefusal) ownPendingRetryTurns.delete(pendingRetryKey)
           if (syntheticPendingStep) {
             const stepEpochKey = closeStepEpochKey(activeWorkspace, sessionId, payload.turn)
@@ -7736,6 +7764,9 @@ export function apply(
               stepEpochKey,
               (pendingCloseStepEpochs.get(stepEpochKey) ?? 0) + 1,
             )
+            syntheticCloseTurns.add(stepEpochKey)
+          } else {
+            syntheticCloseTurns.delete(closeStepEpochKey(activeWorkspace, sessionId, payload.turn))
           }
           if (!syntheticPendingStep) bumpExternalActivity(activeWorkspace, sessionId)
           recoveredTurns.delete(sessionId)
@@ -8408,6 +8439,11 @@ export function apply(
             undefined,
             `turn:${String(payload.turn)}`,
           )
+        }
+        if (
+          syntheticCloseTurns.has(closeStepEpochKey(workspace, String(session.id), payload.turn))
+        ) {
+          return
         }
         void record(
           workspace,
@@ -13421,6 +13457,7 @@ export function apply(
     const sameUnit = (run: WorkflowRun): boolean =>
       reviewKeyOfContext(input.step, run.context) === input.reviewKey
     if (input.step.review?.scope !== 'task') {
+      if (live.length === 0) return {}
       // A whole-scope admission reuses a live run only when it is bound to the
       // digest the current inputs produce; an older-digest run is not coverage.
       const requestedDigest = await currentWholeScopeDigest(
@@ -19247,8 +19284,11 @@ export function apply(
       // One per-turn delivery budget across every review-refusal steer site. A
       // review refusal that reaches the bound stops holding the turn but never
       // settles the run; the first site that actually submits fixes the cap.
-      const reviewDelivery = (maxBlocks: number): ReviewDelivery =>
-        reviewDeliveryFor(reviewRefusals, sessionId, payload.turn, maxBlocks)
+      const reviewDelivery = (maxBlocks: number): ReviewDelivery => {
+        const delivery = reviewDeliveryFor(reviewRefusals, sessionId, payload.turn, maxBlocks)
+        delivery.tighten(maxBlocks)
+        return delivery
+      }
       // The engine dispatches every due lane unit itself: a code fix leaves
       // tasks.md unchanged, so no fs.change creates a run and a due unit must
       // not wait for a tick. Each start uses the trigger's own start path with
@@ -20661,10 +20701,22 @@ export function apply(
   }
 
   const preparedTurnCloses = new PreparedDecisionCache<readonly string[]>()
-  const preparingTurnCloses = new Set<string>()
-  const closePreparationWaiters = new Map<string, Set<() => void>>()
-  const TURN_CLOSE_PREPARATION_WAIT_MS = 5_000
-  const TURN_CLOSE_LOCKED_WAIT_MS = 1_600
+  const preparingTurnCloses = new Map<
+    string,
+    {
+      readonly attempt: number
+      readonly deadline: number
+      phase: string
+      processedChanges: number
+      totalChanges: number
+      readonly queueWaitMs: number
+    }
+  >()
+  const closeTerminalOutcomes = new Map<
+    string,
+    { readonly generation: number; readonly revision: string; readonly warned: boolean }
+  >()
+  let closeAttempts = 0
   const TURN_CLOSE_PREPARATION_TIMEOUT_MS = 30_000
   const closeRequestGenerations = new Map<string, number>()
   const closeExternalRevision = (workspace: string, sessionId: string, turn: number): string => {
@@ -20710,46 +20762,6 @@ export function apply(
     }
     if (stopSignal?.aborted === true || pluginDisposed) revoke()
   }
-  const waitForTurnClosePreparation = (workspace: string, baseKey: string): Promise<void> =>
-    new Promise<void>((resolve) => {
-      let settled = false
-      let firstTimer: ReturnType<typeof setTimeout> | undefined
-      let secondTimer: ReturnType<typeof setTimeout> | undefined
-      const wake = (): void => {
-        if (settled) return
-        settled = true
-        if (firstTimer !== undefined) clearTimeout(firstTimer)
-        if (secondTimer !== undefined) clearTimeout(secondTimer)
-        const waiters = closePreparationWaiters.get(baseKey)
-        waiters?.delete(wake)
-        if (waiters !== undefined && waiters.size === 0) closePreparationWaiters.delete(baseKey)
-        resolve()
-      }
-      firstTimer = setTimeout(() => {
-        firstTimer = undefined
-        if (settled) return
-        const key = workspaceStoreKey(workspace)
-        if (
-          (localAdmissionHolds.get(key) ?? 0) === 0 &&
-          existsSync(fileLockPath(workspace, 'admission'))
-        ) {
-          wake()
-          return
-        }
-        secondTimer = setTimeout(wake, TURN_CLOSE_PREPARATION_WAIT_MS - TURN_CLOSE_LOCKED_WAIT_MS)
-        secondTimer.unref?.()
-      }, TURN_CLOSE_LOCKED_WAIT_MS)
-      firstTimer.unref?.()
-      const waiters = closePreparationWaiters.get(baseKey) ?? new Set<() => void>()
-      waiters.add(wake)
-      closePreparationWaiters.set(baseKey, waiters)
-    })
-  const wakeTurnCloseWaiters = (baseKey: string): void => {
-    const waiters = closePreparationWaiters.get(baseKey)
-    if (waiters === undefined) return
-    closePreparationWaiters.delete(baseKey)
-    for (const wake of [...waiters]) wake()
-  }
   listenEngine(() =>
     measuredOn('agent/turn-stopping', (payload) => {
       try {
@@ -20764,28 +20776,16 @@ export function apply(
           if (workspace !== undefined) stopManagedExecution(workspace, sessionId)
         }
         if (stopSignal?.aborted === true) markTurnStopped()
-        else {
-          stopSignal?.addEventListener('abort', markTurnStopped, { once: true })
-        }
+        else stopSignal?.addEventListener('abort', markTurnStopped, { once: true })
         if (stopSignal?.aborted === true) {
-          if (workspace !== undefined) {
-            const generation = sessionGeneration(sessionId)
-            const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`
-            if (preparingTurnCloses.has(baseKey)) {
-              return {
-                reason: 'workflows state is being prepared; retry close',
-              } as unknown as undefined
-            }
-          }
           return
         }
         if (workspace === undefined) return
+        if (turnCancelled(sessionId, turn)) return
         const generation = sessionGeneration(sessionId)
         const requestKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`
         const requestGeneration = closeRequestGenerations.get(requestKey)
         if (requestGeneration !== undefined && requestGeneration !== generation) {
-          // A retried close from an older session lifetime must not prepare or
-          // advance the recreated session's runs.
           closeRequestGenerations.delete(requestKey)
           return
         }
@@ -20824,36 +20824,75 @@ export function apply(
           }
           return false
         }
-        if (consumePreparedClose()) return
-        if (preparedTurnCloses.begin(baseKey, closeRevision)) {
-          preparingTurnCloses.add(baseKey)
+        const terminal = closeTerminalOutcomes.get(baseKey)
+        if (
+          terminal !== undefined &&
+          terminal.generation === generation &&
+          terminal.revision === externalRevision
+        ) {
+          return
+        }
+        if (consumePreparedClose(closeRevision)) return
+        if (!preparingTurnCloses.has(baseKey)) {
+          closeAttempts += 1
+          const attempt = closeAttempts
+          const startedAt = Date.now()
+          const prepared = {
+            attempt,
+            deadline: startedAt + TURN_CLOSE_PREPARATION_TIMEOUT_MS,
+            phase: closeRecord === undefined ? 'gate-evaluation' : 'record-wait',
+            processedChanges: 0,
+            totalChanges:
+              involvedChangesBySession.get(`${workspaceStoreKey(workspace)}\u0000${sessionId}`)
+                ?.size ??
+              involvedChangesBySession.get(`${workspace}\u0000${sessionId}`)?.size ??
+              0,
+            queueWaitMs: 0,
+          }
+          preparingTurnCloses.set(baseKey, prepared)
+          let timedOut = false
+          const stoppedNow = (): boolean =>
+            pluginDisposed ||
+            stopSignal?.aborted === true ||
+            turnCancelled(sessionId, turn) ||
+            generation !== sessionGeneration(sessionId)
+          const expire = (): void => {
+            if (timedOut || pluginDisposed) return
+            if (preparingTurnCloses.get(baseKey)?.attempt !== attempt) return
+            timedOut = true
+            const elapsedMs = Date.now() - startedAt
+            const reason = `close preparation timed out after 30 seconds (${prepared.phase})`
+            const warning = `workflows close preparation timeout: turn ${String(turn)} still unresolved after 30s at phase ${prepared.phase}; processed ${String(prepared.processedChanges)}/${String(prepared.totalChanges)} involved changes; queue wait ${String(prepared.queueWaitMs)}ms; ${reason}. Unresolved obligations remain open; review and checkpoint work is not approved.`
+            preparingTurnCloses.delete(baseKey)
+            preparedTurnCloses.finish(baseKey)
+            closeTerminalOutcomes.set(baseKey, {
+              generation,
+              revision: externalRevision,
+              warned: true,
+            })
+            if (closeTerminalOutcomes.size > 256) {
+              const oldest = closeTerminalOutcomes.keys().next().value
+              if (oldest !== undefined) closeTerminalOutcomes.delete(oldest)
+            }
+            healthFor(workspace).setCloseWarning({
+              session: sessionId,
+              turn,
+              phase: prepared.phase,
+              elapsedMs,
+              processedChanges: prepared.processedChanges,
+              totalChanges: prepared.totalChanges,
+              queueWaitMs: prepared.queueWaitMs,
+              reason,
+            })
+            if (!stoppedNow()) deliverTurnCloseSteers(payload.agent, stopSignal, [warning])
+          }
+          const watchdog = setTimeout(expire, TURN_CLOSE_PREPARATION_TIMEOUT_MS)
+          watchdog.unref?.()
           backgroundTask(workspace, 'turn-close', async () => {
-            let timedOut = false
-            const deadline = Date.now() + TURN_CLOSE_PREPARATION_TIMEOUT_MS
-            const expired = (): boolean => timedOut || Date.now() >= deadline
-            const watchdog = setTimeout(() => {
-              timedOut = true
-              if (!preparingTurnCloses.has(baseKey)) return
-              preparingTurnCloses.delete(baseKey)
-              preparedTurnCloses.finish(baseKey)
-              wakeTurnCloseWaiters(baseKey)
-            }, TURN_CLOSE_PREPARATION_TIMEOUT_MS)
-            watchdog.unref?.()
+            const stopped = (): boolean => stoppedNow() || timedOut
             try {
-              const stopped = (): boolean =>
-                pluginDisposed ||
-                stopSignal?.aborted === true ||
-                turnCancelled(sessionId, turn) ||
-                generation !== sessionGeneration(sessionId)
-              if (stopped() || expired()) return
-              // The observer's close record can create the integration run this
-              // evaluation must advance. This is the background evaluation, never
-              // a handler, so waiting for the preceding record cannot delay DSH;
-              // the record itself never waits for this evaluation.
-              if (closeRecord !== undefined) {
-                await closeRecord.catch(() => undefined)
-                if (stopped() || expired()) return
-              }
+              if (stopped()) return
+              prepared.phase = 'gate-evaluation'
               const collected: string[] = []
               await evaluateTurnCloseRules(
                 payload,
@@ -20861,10 +20900,11 @@ export function apply(
                   if (!stopped()) collected.push(text)
                 },
                 generation,
-                expired,
+                () => timedOut || Date.now() >= prepared.deadline,
               )
+              if (timedOut || stoppedNow()) return
               const finalExternal = closeExternalRevision(workspace, sessionId, turn)
-              if (timedOut || expired() || stopped() || finalExternal !== externalRevision) return
+              if (finalExternal !== externalRevision) return
               preparedTurnCloses.publish(
                 baseKey,
                 { generation, revision: finalExternal },
@@ -20872,38 +20912,21 @@ export function apply(
               )
             } finally {
               clearTimeout(watchdog)
-              if (!timedOut) {
+              if (preparingTurnCloses.get(baseKey)?.attempt === attempt) {
                 preparingTurnCloses.delete(baseKey)
-                preparedTurnCloses.finish(baseKey)
-                wakeTurnCloseWaiters(baseKey)
+                if (!timedOut) preparedTurnCloses.finish(baseKey)
               }
             }
           })
         }
-        // Never silently allow a close while its decision is unresolved; the
-        // background decision gets a bounded wait before the legacy retry
-        // steer is used. The synthetic step is fenced out of external activity
-        // so a fallback steer cannot invalidate the decision it is waiting for.
-        return waitForTurnClosePreparation(workspace, baseKey).then(() => {
-          if (
-            stopSignal?.aborted === true ||
-            pluginDisposed ||
-            turnCancelled(sessionId, turn) ||
-            generation !== sessionGeneration(sessionId)
-          ) {
-            return
-          }
-          const currentRevision = {
-            generation,
-            revision: closeExternalRevision(workspace, sessionId, turn),
-          }
-          if (currentRevision.revision !== closeRevision.revision) {
-            deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER])
-            return
-          }
-          if (consumePreparedClose(currentRevision)) return
+        const bound =
+          definitionsRegistry.installed('task-review')?.definition.settings.maxBlocks ?? 3
+        const delivery = reviewDeliveryFor(reviewRefusals, sessionId, turn, bound)
+        if (delivery.remaining() > 0) {
           deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER])
-        })
+          delivery.spend()
+        }
+        return
       } catch (error) {
         publishListenerError(workspaceFor(services, payload.agent.session), error)
       }
@@ -21494,28 +21517,8 @@ export function apply(
           }
         }
         if (!revisionVerified) {
-          // D3: the store kept moving across refreshes, so read it once
-          // authoritatively while the shared hold is held.
-          if (cancelled()) {
-            await release()
-            throw stoppedReview()
-          }
-          const listing = await listAuthenticatedRunsReporting(workspace, auth, {
-            stopped: cancelled,
-          }).catch(() => undefined)
-          if (cancelled()) {
-            await release()
-            throw stoppedReview()
-          }
-          if (listing === undefined || !listing.complete) {
-            await release()
-            throw incompleteHistory()
-          }
-          preparedHistory = {
-            runs: [...listing.runs],
-            complete: true,
-            ...(listing.revision === undefined ? {} : { revision: listing.revision }),
-          }
+          await release()
+          throw incompleteHistory()
         }
         try {
           if (reviewStep === undefined) {

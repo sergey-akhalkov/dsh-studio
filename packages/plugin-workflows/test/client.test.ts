@@ -159,7 +159,11 @@ interface LoadedModule {
   ) => Promise<Record<string, unknown>>
   readRunStats?: (session: string) => Promise<Record<string, unknown> | undefined>
   readDefinitions?: (session: string) => Promise<readonly Record<string, unknown>[]>
-  readTriggers?: (session: string) => Promise<readonly Record<string, unknown>[]>
+  readTriggers?: (session: string) => Promise<{
+    triggers: readonly Record<string, unknown>[]
+    omittedCount?: number
+    omittedMatched?: number
+  }>
   VIEW_CSS?: string
   eventsUrl?: (session: string, cursor?: string) => string
   runsUrl?: (
@@ -663,6 +667,89 @@ describe('Workflows Client half', () => {
     ).toContain('state.refreshing')
   })
 
+  it('shows a session close warning beside a still-healthy state and exposes its details', () => {
+    const module = loadModule()
+    const warning = {
+      session: 'session-1',
+      turn: 3,
+      phase: 'evaluating',
+      elapsedMs: 30_000,
+      processedChanges: 15,
+      totalChanges: 18,
+      queueWaitMs: 1_500,
+      reason: 'timeout',
+    }
+    const warned = health({ state: 'healthy', closeWarning: warning })
+    const details = module.statusDetails?.(warned, translate) ?? ''
+    expect(details).toContain('health.closeWarning')
+    expect(details).toContain('health.closeWarning.turn 3')
+    expect(details).toContain('health.closeWarning.phase evaluating')
+    expect(details).toContain('health.closeWarning.elapsed 30.00 s')
+    expect(details).toContain('health.closeWarning.changes 15 / 18')
+    expect(details).toContain('health.closeWarning.queueWait 1.50 s')
+    expect(details).toContain('health.closeWarning.reason timeout')
+    expect(details).toContain('health.closeWarning.outstanding')
+    const rendered = renderTree(module.StatusLine?.({ health: warned, t: translate }))
+    const body = childText(rendered)
+    expect(body).toContain('health.healthy')
+    expect(body).toContain('health.closeWarning')
+    expect(body).toContain('health.closeWarning.turn 3')
+    expect(body).toContain('evaluating')
+    expect(body).toContain('30.00 s')
+    expect(body).not.toContain('health.listener-down')
+    expect(body).not.toContain('health.journal-readonly')
+    expect(elements(rendered).some((element) => element.props['data-state'] === 'healthy')).toBe(
+      true,
+    )
+    expect(
+      elements(rendered).some(
+        (element) => element.props['data-warning'] === 'close-preparation-timeout',
+      ),
+    ).toBe(true)
+    expect(
+      elements(rendered).some((element) =>
+        String(element.props.label).includes('health.closeWarning.outstanding'),
+      ),
+    ).toBe(true)
+    // A timeout together with a real storage failure shows both and keeps its state.
+    const both = health({
+      state: 'journal-readonly',
+      journalWritable: false,
+      lastError: 'EACCES',
+      closeWarning: warning,
+    })
+    const bothBody = childText(renderTree(module.StatusLine?.({ health: both, t: translate })))
+    expect(bothBody).toContain('health.journal-readonly')
+    expect(bothBody).toContain('health.closeWarning')
+    const bothDetails = module.statusDetails?.(both, translate) ?? ''
+    expect(bothDetails).toContain('health.lastError: EACCES')
+    expect(bothDetails).toContain('health.closeWarning')
+    // The warning survives a synthetic retry (a refresh) on healthy or waiting states.
+    for (const state of ['waiting', 'healthy'] as const) {
+      const tree = renderTree(
+        module.StatusLine?.({ health: health({ state, closeWarning: warning }), t: translate }),
+      )
+      expect(childText(tree)).toContain(`health.${state}`)
+      expect(childText(tree)).toContain('health.closeWarning')
+    }
+    // It clears when the host clears the warning.
+    const cleared = health({ state: 'healthy' })
+    expect(
+      childText(renderTree(module.StatusLine?.({ health: cleared, t: translate }))),
+    ).not.toContain('health.closeWarning')
+    // Another session's warning never reaches this status line or its details.
+    const foreign = health({
+      state: 'healthy',
+      closeWarning: { ...warning, session: 'session-2' },
+    })
+    expect(module.statusDetails?.(foreign, translate)).not.toContain('health.closeWarning')
+    const foreignTree = renderTree(module.StatusLine?.({ health: foreign, t: translate }))
+    expect(childText(foreignTree)).not.toContain('health.closeWarning')
+    expect(
+      elements(foreignTree).some((element) => element.props['data-warning'] !== undefined),
+    ).toBe(false)
+  })
+
   it('renders the trigger catalog with filters and last evaluations', () => {
     const module = loadModule()
     const triggers = [
@@ -1135,7 +1222,10 @@ describe('Workflows Client half', () => {
     }) as typeof fetch
     try {
       expect(await module.readDefinitions?.('s')).toHaveLength(1)
-      expect(await module.readTriggers?.('s')).toHaveLength(1)
+      const catalog = await module.readTriggers?.('s')
+      expect(catalog?.triggers).toHaveLength(1)
+      expect(catalog?.omittedCount).toBeUndefined()
+      expect(catalog?.omittedMatched).toBeUndefined()
       expect(await module.readRunStats?.('s')).toBeUndefined()
       const document = await module.readDefinitionDocument?.('s', 'change-intake')
       expect(document?.id).toBe('change-intake')
@@ -1150,6 +1240,41 @@ describe('Workflows Client half', () => {
       expect(events?.items).toHaveLength(1)
       expect(urls.some((url) => url.includes('stats=1'))).toBe(true)
       expect(urls.some((url) => url.includes('definition=change-intake'))).toBe(true)
+    } finally {
+      globalThis.fetch = original
+    }
+  })
+
+  it('reads session omission counters tolerantly from the triggers route', async () => {
+    const module = loadModule()
+    const original = globalThis.fetch
+    const response = (body: unknown): Response =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    let body: unknown = {
+      triggers: [
+        {
+          id: 'definition:change-intake',
+          counts: { matched: 5, total: 7, incomplete: true },
+        },
+      ],
+    }
+    globalThis.fetch = (async () => response(body)) as typeof fetch
+    try {
+      const legacy = await module.readTriggers?.('s')
+      expect(legacy).toEqual({
+        triggers: [
+          {
+            id: 'definition:change-intake',
+            counts: { matched: 5, total: 7, incomplete: true },
+          },
+        ],
+      })
+      body = { triggers: [], omittedCount: 4, omittedMatched: 2 }
+      const compacted = await module.readTriggers?.('s')
+      expect(compacted).toEqual({ triggers: [], omittedCount: 4, omittedMatched: 2 })
     } finally {
       globalThis.fetch = original
     }
@@ -1190,6 +1315,24 @@ describe('Workflows Client half', () => {
     }
     for (const state of ['listener-down', 'journal-readonly', 'waiting', 'healthy']) {
       renderTree(module.StatusLine?.({ health: health({ state }), t: strict }))
+    }
+    const warning = {
+      session: 'session-1',
+      turn: 3,
+      phase: 'evaluating',
+      elapsedMs: 30_000,
+      processedChanges: 15,
+      totalChanges: 18,
+      queueWaitMs: 1_500,
+      reason: 'timeout',
+    }
+    for (const state of ['waiting', 'healthy', 'listener-down', 'journal-readonly']) {
+      renderTree(
+        module.StatusLine?.({
+          health: health({ state, closeWarning: warning }),
+          t: strict,
+        }),
+      )
     }
     for (const status of ['running', 'done', 'failed', 'unknown']) {
       renderTree(module.RunList?.({ runs: [runView({ status })], t: strict, now: NOW }))
@@ -1246,6 +1389,36 @@ describe('Workflows Client half', () => {
         onOpenRun: () => {},
       }),
     )
+    renderTree(
+      module.DefinitionHistory?.({
+        events: [
+          {
+            v: 1,
+            at: 2,
+            session: 'session-1',
+            kind: 'turn.stopping',
+            subject: 'turn 3',
+            summary: 'the turn is stopping',
+            bytes: 3,
+            truncated: true,
+            omittedCount: 2,
+            omittedMatched: 1,
+            triggers: [
+              {
+                id: 'definition:change-intake',
+                matched: true,
+                reason: 'run-created',
+                runId: 'run-1',
+                count: 5,
+              },
+            ],
+          },
+        ],
+        definitionId: 'change-intake',
+        t: strict,
+        onOpenRun: () => {},
+      }),
+    )
     for (const row of [definition, { ...definition, description: '', steps: [] }]) {
       renderTree(
         module.WorkflowOverview?.({
@@ -1286,6 +1459,23 @@ describe('Workflows Client half', () => {
         onOpen: () => {},
       }),
     )
+    renderTree(
+      module.WorkflowOverview?.({
+        definitions: [definition],
+        triggers: [
+          {
+            ...triggers[0],
+            counts: { matched: 5, total: 7, incomplete: true },
+          },
+        ],
+        runs: [],
+        omittedCount: 2,
+        omittedMatched: 1,
+        t: strict,
+        now: NOW,
+        onOpen: () => {},
+      }),
+    )
     for (const phase of ['loading', 'error', 'ready']) {
       renderTree(
         module.WorkflowPage?.({
@@ -1306,6 +1496,26 @@ describe('Workflows Client half', () => {
         }),
       )
     }
+    renderTree(
+      module.WorkflowPage?.({
+        definitionId: 'change-intake',
+        phase: 'ready',
+        document: definition,
+        trigger: {
+          ...triggers[0],
+          counts: { matched: 5, total: 7, incomplete: true },
+        },
+        runs: { items: [] },
+        events: { items: [] },
+        t: strict,
+        now: NOW,
+        onBack: () => {},
+        onOpenRun: () => {},
+        onLoadRuns: () => {},
+        onLoadHistory: () => {},
+        onRetry: () => {},
+      }),
+    )
     renderTree(
       module.WorkflowPage?.({
         definitionId: 'change-intake',
@@ -1378,6 +1588,55 @@ describe('Workflows loaded view', () => {
       elements(failedRefresh).some(
         (element) => element.type === 'button' && childText(element) === 'state.retry',
       ),
+    ).toBe(true)
+  })
+
+  it('shows session omissions, incomplete group totals and the close warning when loaded', () => {
+    const module = loadModule()
+    const warnedLoaded = {
+      ...loaded,
+      health: health({
+        state: 'healthy',
+        closeWarning: {
+          session: 'session-1',
+          turn: 4,
+          phase: 'evaluating',
+          elapsedMs: 30_000,
+          processedChanges: 15,
+          totalChanges: 18,
+          queueWaitMs: 1_500,
+          reason: 'timeout',
+        },
+      }),
+      triggers: [
+        {
+          ...triggers[0],
+          counts: { matched: 5, total: 7, incomplete: true },
+        },
+      ],
+      omittedCount: 4,
+      omittedMatched: 2,
+    }
+    const tree = renderTree(
+      module.WorkflowsLoaded?.({
+        loaded: warnedLoaded,
+        t: translate,
+        sessionId: 'session-1',
+        now: NOW,
+      }),
+    )
+    const body = childText(tree)
+    expect(body).toContain('5 / 7 overview.firings · overview.incomplete')
+    expect(body).toContain('overview.omitted: 4 · overview.omittedMatched: 2')
+    expect(body).toContain('health.closeWarning')
+    expect(body).toContain('health.closeWarning.turn 4')
+    expect(body).toContain('health.healthy')
+    const treeElements = elements(tree)
+    expect(
+      treeElements.some((element) => element.props['data-warning'] === 'close-preparation-timeout'),
+    ).toBe(true)
+    expect(
+      treeElements.some((element) => element.props['data-section'] === 'omitted-diagnostics'),
     ).toBe(true)
   })
 
