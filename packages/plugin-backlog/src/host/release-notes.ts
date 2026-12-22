@@ -114,12 +114,108 @@ export function listedCommits(evidence: ReleaseNotesEvidence): ReleaseNotesEvide
 /** Markdown characters that could change links, code, HTML, or table structure. */
 const MARKDOWN_SYNTAX = /[`~[\]<>\\|]/u
 const MARKDOWN_CONTROL = /[`~[\]<>\\|]/gu
+const INVISIBLE =
+  /\p{Cc}|\p{Cf}|\u034F|\u115F|\u1160|\u17B4|\u17B5|[\u180B-\u180F]|\u3164|[\uFE00-\uFE0F]|\uFEFF|\uFFA0/gu
+
+/** Common HTML entities whose rendered characters matter to visible prose. */
+const NAMED_ENTITIES: Readonly<Record<string, string>> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: '\u00A0',
+  ensp: '\u2002',
+  emsp: '\u2003',
+  thinsp: '\u2009',
+  nonbreakingspace: '\u00A0',
+  zwnj: '\u200C',
+  zwj: '\u200D',
+  lrm: '\u200E',
+  rlm: '\u200F',
+  shy: '\u00AD',
+  mdash: '\u2014',
+  ndash: '\u2013',
+  hellip: '\u2026',
+  bull: '\u2022',
+  middot: '\u00B7',
+  times: '\u00D7',
+  divide: '\u00F7',
+  copy: '\u00A9',
+  reg: '\u00AE',
+  trade: '\u2122',
+  deg: '\u00B0',
+  lsquo: '\u2018',
+  rsquo: '\u2019',
+  ldquo: '\u201C',
+  rdquo: '\u201D',
+  laquo: '\u00AB',
+  raquo: '\u00BB',
+  colon: ':',
+  comma: ',',
+  period: '.',
+  excl: '!',
+  quest: '?',
+  sol: '/',
+  bsol: '\\',
+  lpar: '(',
+  rpar: ')',
+  lsqb: '[',
+  rsqb: ']',
+  lcub: '{',
+  rcub: '}',
+  num: '#',
+  percnt: '%',
+  plus: '+',
+  equals: '=',
+  lowbar: '_',
+  verbar: '|',
+  grave: '`',
+  tilde: '~',
+  ast: '*',
+  commat: '@',
+}
+
+function codePoint(value: number, fallback: string): string {
+  if (
+    !Number.isInteger(value) ||
+    value <= 0 ||
+    value > 0x10ffff ||
+    (value >= 0xd800 && value <= 0xdfff)
+  ) {
+    return fallback
+  }
+  return String.fromCodePoint(value)
+}
+
+function decodeEntities(text: string): string {
+  return text.replace(
+    /&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]*));/gu,
+    (match, decimal: string | undefined, hex: string | undefined, name: string | undefined) => {
+      if (decimal !== undefined) return codePoint(Number.parseInt(decimal, 10), match)
+      if (hex !== undefined) return codePoint(Number.parseInt(hex, 16), match)
+      if (name !== undefined) return NAMED_ENTITIES[name.toLowerCase()] ?? match
+      return match
+    },
+  )
+}
+
+/** The visible prose a Markdown renderer shows after HTML entities and invisible characters are resolved. */
+function visibleText(text: string): string {
+  return decodeEntities(text)
+    .replace(/<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu, ' ')
+    .replace(INVISIBLE, '')
+    .replace(/\s+/gu, ' ')
+    .trim()
+}
 
 /** Render one plain text line: links, URLs, and structural Markdown are removed. */
 function plainText(text: string): string {
   return text
+    .replace(/<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu, ' ')
     .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
     .replace(/https?:\/\/\S+/gu, ' ')
+    .replace(INVISIBLE, '')
     .replace(MARKDOWN_CONTROL, ' ')
 }
 
@@ -145,8 +241,8 @@ function summaryLines(draft: string): string[] {
         .replace(/\s+/gu, ' ')
         .trim(),
     )
+    .filter((line) => visibleText(line) !== '')
     .map((line) => line.slice(0, MAX_SUMMARY_LINE_LENGTH))
-    .filter((line) => line !== '')
     .slice(0, MAX_SUMMARY_LINES)
 }
 
@@ -224,16 +320,175 @@ function isPlainSummaryLine(line: string): boolean {
   return !MARKDOWN_SYNTAX.test(text) && !/^(?:#{1,6}\s|>|[-+*]\s|\d+[.)]\s)/u.test(text)
 }
 
+/** Frequent English prose words; product names and technical tokens are not evidence of English. */
+const ENGLISH_WORDS = new Set(
+  `
+  a able about above accept accepted accepts accepting access accessibility according account across
+  action actions active activity actual actually add added adding addition additional adds address
+  addressed after again against agent agents all allow allowed allowing allows almost alone along
+  already also alternative although always am among amount an and another answer any anything
+  append applied applies apply approach appropriate archive archived are area around array as ask
+  asked at attempt attempts available avoid avoided avoiding away back based basic be because
+  become been before begin behavior behaviour being below best better between beyond both break
+  breaking bring brought bug bugs build building builds built but by call called calling calls can
+  cannot case cases catch caught cause caused certain change changed changes changing check checked
+  checking checks choice choose chose chosen clean cleanup clear cleared close closed closes closing
+  code codes combine combined comes coming command commands commit committed committing commits
+  common compare compatibility compatible complete completed completes completing component
+  components config configuration configurations confirm confirmed conflict conflicts connect
+  connected consider consistent contain contains content context continue continued continues
+  contract control copy core correct corrected correcting correction correctly could count cover
+  covered covering create created creates creating creation current currently custom damage data
+  date day days deal decide decision decisions default defaults defer deferred deferring define
+  defined definition delete deleted dependencies dependency depend dependent describe described
+  describes design designed detail details detect detected determine developer developers
+  development did differ difference different directory disabled disables disabling discard
+  discarded display displayed displaying doc docs document documentation documented documenting does
+  doesn't doing done down draft drafted drafting drafts drop dropped dropping due during each early
+  edge edit edited editing effect effective either else empty enable enabled enables enabling end
+  ends ensure ensured ensures ensuring enter entire entry environment environments error errors
+  escape escaped especially even event events ever every example exclude excluded excludes
+  excluding existing exit expect expected explicit extend extended extending extends external
+  extra fail failed failing fails failure failures fall fallback fast feature features fetch
+  fetched fewer field fields file files fill filter filtered filtering filters final finally find
+  fine finish first fix fixed fixes fixing flow focus follow followed following for force forced
+  form format formatted formatting forward found free from full fully function functions further
+  future gate gates general generate generated generates generating get gets getting give given
+  global go goes going good got grant granted grants group grouped grouping groups guard guarded
+  guards had handle handled handles handling happen has have haven't having head header help her
+  here hers herself high him himself his history hold host hosts hot how however i id idea if
+  ignore ignored ignores ignoring implement implementation implemented implementing implements
+  import imported importing imports improve improved improves improving in include included
+  includes including increase increased increases increasing increment independent index indicate
+  info information initial initially input insert inserted inside install installed installing
+  instance instead integration integrations interface internal internally into introduce
+  introduced introduces introducing invalid is isn't issue issued issues it it's item items its
+  itself job jobs join joined just keep kept keeping key keys kind known label labels language
+  large last late later latest layer lead leave left length less let level library life like limit
+  limited limiting limits line lines link linked linking list listed lists little live load loaded
+  loading local lock locked locking long look loop low made main maintain maintained maintainer
+  maintainers maintaining maintains major make makes making man manage managed management manager
+  many mark marked match matched matches matching material matter may maybe me mean means measure
+  mechanism media meet member members memory merge merged merges merging message messages method
+  methods might migration migrations minor minute miss missing mode model models modern modernize
+  modernized modernizing modify modified modifies module modules more most move moved moves moving
+  much multiple must my name named names naming need needed needs never new newer next no none nor
+  normal not note noted notes noting nothing notice now number numbers object of off offer offset
+  old on once one only open opened opening opens operate operation operations option optional
+  options or order ordered ordering orders organize original other otherwise our ours ourselves out
+  outer output outputs over overall override overridden own owned owner owners owning package
+  packages page pages parallel parse parsed parser parsers parsing part parts pass passed passes
+  passing password path paths pattern patterns pending per perform performance perhaps period
+  persist persisted persisting persists place plan planned planning plans platform platforms
+  please plugin plugins point policy poll pool poor port position possible post preserve preserved
+  preserves preserving prevent prevented preventing prevents previous primary print printed
+  private probably problem problems process processed processes processing produce produced product
+  products program progress project projects prompt proper property protect protected provide
+  provided provides providing public publish published publishes publishing pull purpose push
+  pushed pushes pushing put query question queue quick quickly raise range rate reach read readable
+  reading ready real reason receive received recent recognize record recorded recording records
+  recover recovered recovering recovers reduce reduced reduces reducing refer reference references
+  refactor refactored refactoring refactors refresh refreshed refreshing refuse refused refuses
+  refusing regarding register registered registering reject rejected rejecting rejects relate
+  related relative release released releases releasing relevant remain remaining remove removed
+  removes removing rename renamed renaming render rendered rendering renders reorder repeat
+  replaced replaces replacing report reported reporting reports repository request requested
+  requesting requests require required requires requiring reset resolved resource resources respect
+  respond response rest restore restored restores restoring restrict restricted result results
+  resume resumed resumes resuming retain retained retaining return returned returning returns reuse
+  reusable review reviewed reviewing reviews revert reverted rewrite rewrote rewritten right run
+  running runs safe safety same sample sanitize sanitized sanitizing save saved saves saving say
+  schedule scheduled schedules scheduling schema schemas script scripts search second section
+  sections security see seem select selected selecting selection send sent separate sequence
+  serialize serialized server servers service services session sessions set sets setting settings
+  several shall share shared shares short should show showed showing shown shows side sign signal
+  simple simpler simply since single site size skip skipped skipping skips small so some something
+  sometimes soon sort sorted sorting source sources special specific split stable stack stage
+  stages standalone standard start started starting starts state states status stay step steps still
+  stop stopped stopping stops storage store stored stores storing straightforward strategy strict
+  string strong structure structured structures style subject submit submitted subscribe success
+  successful successfully such summary summaries support supported supporting supports sure switch
+  switched switching symbol syntax system systems table tags take taken takes taking task tasks
+  tell temporary terminal test tested testing tests text than thank that that's the their theirs
+  them themselves then there there's these they they're they've thing things think this those
+  though thought three through throw threw thrown time times title titles to today together too
+  tool tools top total track tracked tracking trait transition translate treat trigger triggered
+  triggers true try trying turn type types under underlying understand unexpected unfortunately
+  unified unique unit unless unsafe unstable until up update updated updates updating upgrade
+  upgraded upgrades upgrading upload upward usage use used useful user users uses using usual
+  usually valid validate validated validates validating value values variable variables verify
+  verified verifies verifying version versions via view visible visit wait waited waiting want
+  warning warnings was wasn't way we we've weak web week weight well were weren't what when where
+  whether which while who whole whom whose why will window windows with within without won't word
+  wording words work worked working works would wouldn't write writes writing written wrong wrote
+  yes yet you you're your yours yourself zero
+  authentication authenticate authenticated encrypt encrypted encryption decrypt decrypted decryption
+  login logins logout signin signout token tokens credentials credential certificate certificates
+  export exports exported exporting importer importers download downloads downloaded downloading
+  upload uploads uploaded uploading folder folders widget widgets layout layouts panel panels dialog
+  dialogs modal modals tab tabs button buttons menu menus toolbar toolbars header headers footer
+  footers sidebar sidebars icon icons image images chart charts graph graphs column columns row rows
+  cell cells card cards grid grids font fonts color colors theme themes dark light preview previews
+  previewed previewing notification notifications alert alerts banner banners scroll scrolling
+  scrollable drag dragged dragging tap tapped hover hovered focus focused focusing keyboard shortcut
+  shortcuts mouse pointer pointers cursor cursors client clients browser browsers desktop mobile
+  device devices screen screens database databases cache caches cached workflow workflows pipeline
+  pipelines automation automate automates automated automating deploy deployed deploying deployment
+  deployments retry retries retried retrying timeout timeouts cancel cancels canceled cancelled
+  cancelling abort aborted aborting pause paused pausing reload reloaded reloading restart restarted
+  restarting sync synced syncing synchronize synchronized synchronizing log logs logged logging audit
+  audits audited debugging debug regression regressions crash crashes crashed crashing leak leaks
+  leaked deadlock deadlocks hang hangs hung freeze freezes froze frozen stale duplicate duplicates
+  duplicated deduplicate deduplicated incorrect broken breakage robust reliable gracefully automatic
+  automatically manual manually implicit advanced complex nested recursive recursion sequential
+  incremental partial partially incomplete encode encoded encoding decode decoded decoding normalize
+  normalized normalizing trim trimmed trimming rebase rebased rebasing stash stashed branch branches
+  branched tag tags tagged tagging clone cloned cloning checkout checkouts repo repos approve
+  approved approves approving approval approvals comment comments commented commenting template
+  templates guide guides examples sentence sentences heading headings paragraph paragraphs
+  deprecated deprecate deprecates deprecating obsolete expose exposed exposes exposing hide hides
+  hidden hiding align aligns aligned aligning position positions positioned resize resized resizing
+  rotate rotated rotating zoom zoomed zooming toggle toggles toggled toggling expand expands expanded
+  expanding collapse collapses collapsed collapsing rollback rollbacks ship ships shipped shipping
+  bump bumps bumped bumping startup speed speedup speedups latency throughput memory cpu disk network
+  responses tests test docs docs
+  `
+    .split(/\s+/u)
+    .filter((word) => word !== ''),
+)
+
 function meaningfulEnglishSummary(summary: readonly string[]): boolean {
-  const text = summary.join(' ')
-  const latinLetters = text.match(/[A-Za-z]/gu)?.length ?? 0
-  const letters = text.match(/\p{L}/gu)?.length ?? 0
-  if (latinLetters === 0 || latinLetters <= letters - latinLetters) return false
-  const words = text.match(/[A-Za-z][A-Za-z'-]*/gu) ?? []
-  const englishWords = words.filter(
-    (word) => word.length >= 2 && /[a-z]/u.test(word) && !/^[A-Z]+$/u.test(word),
-  )
-  return englishWords.length >= 2
+  const text = visibleText(summary.join(' '))
+  let foreignLetters = 0
+  let proseLetters = 0
+  let proseWords = 0
+  let commonWords = 0
+  let properTokens = 0
+  let previousEnd = 0
+  for (const match of text.matchAll(/[\p{L}]+(?:['’][\p{L}]+)*/gu)) {
+    const word = match[0]
+    const start = match.index ?? 0
+    const before = text.slice(previousEnd, start)
+    const sentenceStart = previousEnd === 0 || /[.!?;:]\s*$/u.test(before)
+    previousEnd = start + word.length
+    if (!/^\p{Script=Latin}+(?:['’]\p{Script=Latin}+)*$/u.test(word)) {
+      foreignLetters += word.replace(/[^\p{L}]/gu, '').length
+      continue
+    }
+    const letters = word.replace(/[^\p{L}]/gu, '')
+    const startsUpper = /^\p{Lu}/u.test(word)
+    const allUpper = word.length >= 2 && letters === letters.toUpperCase() && /[A-Z]/u.test(letters)
+    if (allUpper || (startsUpper && !sentenceStart && word.length > 1)) {
+      properTokens += 1
+      continue
+    }
+    proseWords += 1
+    proseLetters += letters.length
+    if (ENGLISH_WORDS.has(word.toLowerCase().replace(/’/gu, "'"))) commonWords += 1
+  }
+  if (proseWords === 0 || commonWords === 0) return false
+  if (foreignLetters > 0) return commonWords >= 2 && proseLetters > foreignLetters
+  return commonWords >= 2 || (properTokens > 0 && commonWords * 2 >= proseWords)
 }
 
 function sectionLines(lines: readonly string[], heading: string): string[] | undefined {

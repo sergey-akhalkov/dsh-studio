@@ -232,6 +232,40 @@ describe('release notes', () => {
     )
   })
 
+  it('rejects entity-only, invisible, and non-English summaries with product tokens', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    for (const summary of [
+      '&nbsp; &nbsp;',
+      '&#160;&#xA0;&ensp;&zwnj;',
+      '\u200B\u200D\u2060\uFEFF',
+      'Исправлен экспорт CSV в Microsoft Excel Online.',
+      '&#1048;&#1089;&#1087;&#1088;&#1072;&#1074;&#1083;&#1077;&#1085; &#1101;&#1082;&#1089;&#1087;&#1086;&#1088;&#1090; CSV &#1074; Microsoft Excel Online.',
+    ]) {
+      expect(validateReleaseNotes(notes.replace('A patch release.', summary), evidence)).toContain(
+        'the notes omit a meaningful English summary',
+      )
+      expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toContain(
+        'the notes omit a meaningful English summary',
+      )
+    }
+    const blank = renderReleaseNotes(evidence, '&nbsp; &nbsp;')
+    expect(blank).not.toContain('&nbsp;')
+  })
+
+  it('accepts substantive English summaries that name products and technical tokens', () => {
+    const evidence = evidenceFixture()
+    for (const summary of [
+      'Fixed export.',
+      'Fixed CSV export in Microsoft Excel Online.',
+      'Updated Microsoft Excel.',
+      'Improved login flow for Microsoft Excel Online.',
+      'Improved GitHub App authentication for Microsoft Excel Online.',
+      'Added support for Slack and Zoom.',
+    ]) {
+      expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toEqual([])
+    }
+  })
   it('rejects summary Markdown that opens a code fence or defines an extraneous link', () => {
     const evidence = evidenceFixture()
     const notes = renderReleaseNotes(evidence, 'Fixed CSV export.')
