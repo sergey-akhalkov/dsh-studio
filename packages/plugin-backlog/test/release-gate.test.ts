@@ -576,16 +576,18 @@ describe('isolated release preparation preflight', () => {
           if (endpoint.includes('/releases')) {
             return ok(
               JSON.stringify([
-                {
-                  tag_name: 'v1.2.3',
-                  draft: false,
-                  prerelease: false,
-                  published_at: '2026-01-01T00:00:00Z',
-                },
+                [
+                  {
+                    tag_name: 'v1.2.3',
+                    draft: false,
+                    prerelease: false,
+                    published_at: '2026-01-01T00:00:00Z',
+                  },
+                ],
               ]),
             )
           }
-          if (endpoint.includes('/pulls?')) return ok('[]')
+          if (endpoint.includes('/pulls?')) return ok('[[]]')
           if (/\/issues\/\d+$/u.test(endpoint)) {
             return ok(JSON.stringify({ number: Number(endpoint.split('/').pop()), labels: [] }))
           }
@@ -938,16 +940,18 @@ describe('isolated release preparation preflight', () => {
         if (endpoint.includes('/releases')) {
           return ok(
             JSON.stringify([
-              {
-                tag_name: 'v1.2.3',
-                draft: false,
-                prerelease: false,
-                published_at: '2026-12-01T00:00:00Z',
-              },
+              [
+                {
+                  tag_name: 'v1.2.3',
+                  draft: false,
+                  prerelease: false,
+                  published_at: '2026-12-01T00:00:00Z',
+                },
+              ],
             ]),
           )
         }
-        if (endpoint.includes('/pulls?')) return ok('[]')
+        if (endpoint.includes('/pulls?')) return ok('[[]]')
         if (/\/issues\/\d+$/u.test(endpoint)) {
           return ok(JSON.stringify({ number: Number(endpoint.split('/').pop()), labels: [] }))
         }
@@ -1418,12 +1422,8 @@ describe('isolated release preparation preflight', () => {
     await writeTaskBinding(root, { checkout: root, jobs: { release: 'task-1' } })
     let remote = state?.head ?? ''
     const gh = new Stub((command, args) => {
-      if (
-        command === 'gh' &&
-        args[0] === 'api' &&
-        (args.at(-1) ?? '').includes('/releases')
-      ) {
-        return ok('[]')
+      if (command === 'gh' && args[0] === 'api' && (args.at(-1) ?? '').includes('/releases')) {
+        return ok('[[]]')
       }
       if (command === 'gh' && args[0] === 'release' && args[1] === 'view') {
         return failed('release not found')

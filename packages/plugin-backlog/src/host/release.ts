@@ -121,18 +121,7 @@ function parseJson(text: string, what: string): unknown {
   }
 }
 
-/** Flatten the page arrays `gh api --paginate --slurp` prints into one list. */
-function flattenedPages(parsed: unknown, what: string): unknown[] {
-  if (!Array.isArray(parsed)) fail(`${what} did not return a list`)
-  const entries: unknown[] = []
-  for (const page of parsed) {
-    if (Array.isArray(page)) entries.push(...page)
-    else entries.push(page)
-  }
-  return entries
-}
-
-export async function paginatedGhApi(input: {
+interface PaginatedGhInput {
   readonly gh: CommandRunner
   readonly root: string
   readonly tokenOptions: {
@@ -142,7 +131,63 @@ export async function paginatedGhApi(input: {
   }
   readonly endpoint: string
   readonly what: string
-}): Promise<unknown[]> {
+}
+
+/** Every page `gh api --paginate --slurp` prints must be an array; no page means no proof. */
+function pageArrays(parsed: unknown, what: string): unknown[][] {
+  if (!Array.isArray(parsed)) fail(`${what} did not return a list`)
+  if (parsed.length === 0) fail(`${what} did not return a list of pages`)
+  const pages: unknown[][] = []
+  for (const page of parsed) {
+    if (!Array.isArray(page)) fail(`${what} returned a malformed page`)
+    pages.push(page)
+  }
+  return pages
+}
+
+/** Flatten the page arrays `gh api --paginate --slurp` prints into one list. */
+function flattenedPages(parsed: unknown, what: string): unknown[] {
+  return pageArrays(parsed, what).flat()
+}
+
+/** A complete GitHub Release record as the Releases list prints it. */
+export interface GitHubReleaseEntry {
+  readonly tag_name: string
+  readonly draft: boolean
+  readonly prerelease: boolean
+  readonly published_at: string | null
+}
+
+function isGitHubReleaseEntry(entry: unknown): entry is GitHubReleaseEntry {
+  if (
+    !isRecord(entry) ||
+    typeof entry.tag_name !== 'string' ||
+    entry.tag_name.trim() === '' ||
+    typeof entry.draft !== 'boolean' ||
+    typeof entry.prerelease !== 'boolean' ||
+    (typeof entry.published_at !== 'string' && entry.published_at !== null) ||
+    (entry.name !== undefined && entry.name !== null && typeof entry.name !== 'string')
+  ) {
+    return false
+  }
+  return true
+}
+
+function parseReleasePages(parsed: unknown, what: string): GitHubReleaseEntry[] {
+  const releases: GitHubReleaseEntry[] = []
+  for (const page of pageArrays(parsed, what)) {
+    for (const entry of page) {
+      if (!isGitHubReleaseEntry(entry)) fail(`${what} returned a malformed release entry`)
+      releases.push(entry)
+    }
+  }
+  return releases
+}
+
+async function paginatedGh<T>(
+  input: PaginatedGhInput,
+  parse: (parsed: unknown, what: string) => T,
+): Promise<T> {
   const result = await input.gh.run(
     'gh',
     ['api', '--paginate', '--slurp', input.endpoint],
@@ -152,7 +197,15 @@ export async function paginatedGhApi(input: {
   if (result.exitCode !== 0) {
     fail(`${input.what} could not be read: ${firstLine(result.stderr)}`)
   }
-  return flattenedPages(parseJson(result.stdout, input.what), input.what)
+  return parse(parseJson(result.stdout, input.what), input.what)
+}
+
+export function paginatedGhApi(input: PaginatedGhInput): Promise<unknown[]> {
+  return paginatedGh(input, flattenedPages)
+}
+
+export function paginatedReleases(input: PaginatedGhInput): Promise<GitHubReleaseEntry[]> {
+  return paginatedGh(input, parseReleasePages)
 }
 
 /** The next version for a bump; a prerelease releases its own core version on a patch batch. */
@@ -610,7 +663,7 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
       if (version !== undefined) applicableTags.push({ tag: `v${version}`, version })
     }
   } else {
-    const parsed = await paginatedGhApi({
+    const parsed = await paginatedReleases({
       gh: input.gh,
       root: input.root,
       tokenOptions,
@@ -619,16 +672,13 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     })
     const published: Array<{ tag: string; version: string; publishedAt: string }> = []
     for (const entry of parsed) {
-      if (!isRecord(entry) || typeof entry.tag_name !== 'string') {
-        fail('the published releases returned a malformed release entry')
-      }
-      if (entry.draft === true || entry.prerelease === true) continue
+      if (entry.draft || entry.prerelease) continue
       const version = STABLE_TAG.exec(entry.tag_name)?.[1]
       if (version === undefined) continue
       published.push({
         tag: entry.tag_name,
         version,
-        publishedAt: typeof entry.published_at === 'string' ? entry.published_at : '',
+        publishedAt: entry.published_at ?? '',
       })
     }
     published.sort((left, right) => right.publishedAt.localeCompare(left.publishedAt))

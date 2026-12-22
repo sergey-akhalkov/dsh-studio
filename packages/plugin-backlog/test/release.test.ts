@@ -207,7 +207,7 @@ function scenarioFixture(input: Scenario): {
             published_at: record['publishedAt'],
           }
         })
-        return ok(JSON.stringify(releases))
+        return ok(JSON.stringify([releases]))
       }
       if (endpoint.includes('/pulls?')) {
         const merged = endpoint.includes('state=closed')
@@ -224,7 +224,7 @@ function scenarioFixture(input: Scenario): {
             : entry
         const entries = merged ? (input.merged ?? []) : (input.open ?? [])
         return ok(
-          JSON.stringify(
+          JSON.stringify([
             entries.map(normalize).map((entry) => {
               const record = entry as Record<string, unknown>
               const author = (record['author'] ?? {}) as Record<string, unknown>
@@ -246,7 +246,7 @@ function scenarioFixture(input: Scenario): {
                 user: { login: author['login'], id: author['id'] },
               }
             }),
-          ),
+          ]),
         )
       }
       const issueMatch = /\/issues\/(\d+)$/u.exec(endpoint)
@@ -1353,10 +1353,49 @@ describe('release window planning', () => {
 
   it.each([
     ['releases', { releasesRaw: '{"not":"a list"}' }, /published releases did not return a list/u],
+    ['empty releases pages', { releasesRaw: '[]' }, /did not return a list of pages/u],
+    ['empty open pull request pages', { openRaw: '[]' }, /did not return a list of pages/u],
+    [
+      'mixed release page shape',
+      {
+        releasesRaw: JSON.stringify([
+          [],
+          { tag_name: 'v1.2.3', draft: false, prerelease: false, published_at: null },
+        ]),
+      },
+      /returned a malformed page/u,
+    ],
+    [
+      'empty release tag name',
+      {
+        releasesRaw: JSON.stringify([
+          [{ tag_name: '', draft: false, prerelease: false, published_at: null }],
+        ]),
+      },
+      /returned a malformed release entry/u,
+    ],
+    [
+      'release entry missing draft',
+      {
+        releasesRaw: JSON.stringify([
+          [{ tag_name: 'v1.2.3', prerelease: false, published_at: null }],
+        ]),
+      },
+      /returned a malformed release entry/u,
+    ],
+    [
+      'release entry with invalid published_at',
+      {
+        releasesRaw: JSON.stringify([
+          [{ tag_name: 'v1.2.3', draft: false, prerelease: false, published_at: 7 }],
+        ]),
+      },
+      /returned a malformed release entry/u,
+    ],
     ['merged pull requests', { mergedRaw: '{"not":"a list"}' }, /did not return a list/u],
     ['open pull requests', { openRaw: '{"not":"a list"}' }, /did not return a list/u],
     ['issue labels', { issuesRaw: '{"not":"a list"}' }, /returned a malformed issue entry/u],
-  ])('fails closed when the %s response is not a list', async (_label, raw, expected) => {
+  ])('fails closed when the %s response is not a complete list', async (_label, raw, expected) => {
     const fixture = scenarioFixture({
       commits: DIRECT_COMMIT,
       archived: [

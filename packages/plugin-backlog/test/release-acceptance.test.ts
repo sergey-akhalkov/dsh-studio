@@ -129,16 +129,18 @@ function planStub(): CommandRunner {
           if (endpoint.includes('/releases')) {
             return ok(
               JSON.stringify([
-                {
-                  tag_name: 'v1.2.3',
-                  draft: false,
-                  prerelease: false,
-                  published_at: '2026-12-01T00:00:00Z',
-                },
+                [
+                  {
+                    tag_name: 'v1.2.3',
+                    draft: false,
+                    prerelease: false,
+                    published_at: '2026-12-01T00:00:00Z',
+                  },
+                ],
               ]),
             )
           }
-          if (endpoint.includes('/pulls?')) return ok('[]')
+          if (endpoint.includes('/pulls?')) return ok('[[]]')
           if (/\/issues\/\d+$/u.test(endpoint)) {
             return ok(JSON.stringify({ number: Number(endpoint.split('/').pop()), labels: [] }))
           }
@@ -194,12 +196,14 @@ function publishStub(): { readonly runner: CommandRunner; readonly pushes: () =>
           return Promise.resolve(
             ok(
               JSON.stringify([
-                {
-                  tag_name: 'v1.2.3',
-                  draft: false,
-                  prerelease: false,
-                  published_at: '2026-12-01T00:00:00Z',
-                },
+                [
+                  {
+                    tag_name: 'v1.2.3',
+                    draft: false,
+                    prerelease: false,
+                    published_at: '2026-12-01T00:00:00Z',
+                  },
+                ],
               ]),
             ),
           )
