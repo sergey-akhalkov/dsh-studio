@@ -4064,6 +4064,69 @@ describe('integration review worktree binding', () => {
       })
     })
 
+    it('accepts a focused re-review that normalizes an unknown or missing class for a linked gap', async () => {
+      const gapRow = {
+        id: ALPHA_SCENARIO,
+        status: 'gap' as const,
+        evidence: 'src/alpha.ts skips the scenario; the probe reproduces the gap',
+      }
+      for (const findingClass of ['unrecognized', undefined] as const) {
+        const root = await workspace()
+        roots.push(root)
+        const reviewCwd = await snapshotDir()
+        const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+        await writeIntegrationPrior(root, {
+          verdict: 'FINDINGS',
+          findings: [
+            {
+              severity: 'P1',
+              class: 'spec-conformance',
+              title: 'Scenario gap',
+              evidence: 'src/alpha.ts skips the scenario; the probe reproduces the gap',
+              fix: 'implement the scenario',
+              conformanceId: ALPHA_SCENARIO,
+            },
+          ],
+          overrides: { conformance: [metRows[0], gapRow] },
+        })
+        const { outcome } = await integrationAttempt(
+          root,
+          { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+          {
+            text: fenced({
+              digest,
+              verdict: 'FINDINGS',
+              previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+              findings: [
+                {
+                  severity: 'P1',
+                  ...(findingClass === undefined ? {} : { class: findingClass }),
+                  title: 'Scenario gap',
+                  evidence: 'src/alpha.ts skips the scenario; the probe reproduces the gap',
+                  fix: 'implement the scenario',
+                  previousId: 'f1',
+                  conformanceId: ALPHA_SCENARIO,
+                },
+              ],
+              conformance: [metRows[0], gapRow],
+            }),
+            runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+          },
+        )
+        expect(outcome.result, String(findingClass)).toMatchObject({
+          kind: 'verdict',
+          verdict: 'FINDINGS',
+          findings: [
+            expect.objectContaining({
+              previousId: 'f1',
+              class: 'other',
+              conformanceId: ALPHA_SCENARIO,
+            }),
+          ],
+        })
+      }
+    })
+
     it('excludes a stored overlong conformance record from focused context', async () => {
       const root = await workspace()
       roots.push(root)

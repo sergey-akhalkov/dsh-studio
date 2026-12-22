@@ -735,7 +735,10 @@ export function parseReviewVerdict(text, expectedDigest, prior, expectedConforma
                         };
                     }
                 }
-                if (priorEntry.class === 'spec-conformance' && finding.class !== 'spec-conformance') {
+                // A preserved conformanceId keeps the gap row linked and blocking regardless of normalized class.
+                if (priorEntry.conformanceId === undefined &&
+                    priorEntry.class === 'spec-conformance' &&
+                    finding.class !== 'spec-conformance') {
                     return {
                         ok: false,
                         error: `prior finding "${id}" is a blocking spec-conformance finding, but its linked finding changed class; preserve the blocking conformance class`,
