@@ -513,4 +513,47 @@ describe('handler zero-latency cutover', () => {
       host.dispose()
     }
   })
+
+  it('replaces a stale preparation on genuine activity without waiting for the old attempt', async () => {
+    const realSetTimeout = globalThis.setTimeout
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+    try {
+      const stop = new AbortController()
+      const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
+      turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
+      expect(steerTexts(host.steers)).toEqual(['workflows state is being prepared; retry close'])
+      await new Promise((resolve) => realSetTimeout(resolve, 100))
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: 'genuine-read',
+          name: 'read',
+          arguments: { file_path: 'notes.md' },
+        },
+        { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      )
+      turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
+      expect(steerTexts(host.steers)).toHaveLength(2)
+    } finally {
+      await release().catch(() => undefined)
+    }
+    try {
+      await new Promise((resolve) => realSetTimeout(resolve, 1200))
+      const steersBefore = host.steers.length
+      const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
+      turnStopping?.({
+        agent: host.agent,
+        turn: 1,
+        signal: new AbortController().signal,
+      })
+      // The replacement attempt, not the superseded one, became the ready decision.
+      expect(host.steers.length).toBe(steersBefore)
+    } finally {
+      host.dispose()
+    }
+  })
 })
