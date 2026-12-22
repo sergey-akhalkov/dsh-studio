@@ -299,6 +299,30 @@ describe('working-principles plugin', () => {
     expect(guidance).not.toContain('Default to one active change.')
   })
 
+  it('explains switching the session into the harness worktree on any project', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers } = createContext()
+    plugin.apply(ctx)
+    const provider = providers[0]
+    const candidate = (await provider?.list())?.find((entry) => entry.name === 'working-principles')
+    if (provider === undefined || candidate === undefined) return
+
+    const definition = await provider.get(candidate, {})
+    const guidance = collapse(definition?.content ?? '')
+    expect(guidance).toContain(
+      'Create or enter it with the harness `enter_worktree` tool before the first edit',
+    )
+    expect(guidance).toContain(
+      'without an existing name it creates the branch and worktree and switches into it',
+    )
+    expect(guidance).toContain('handoff worktree is entered by name')
+    expect(guidance).toContain("moves the session's working directory")
+    expect(guidance).toContain('Environment panel follow the worktree')
+    expect(guidance).toContain(
+      'Shell `workdir` or `git -C` changes only one command and leaves the session and Environment panel in the old checkout.',
+    )
+  })
+
   it('returns nothing for a name it does not ship', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()

@@ -40,7 +40,7 @@ policy renderings (operational, reversible, disabled) measures 6,300 bytes, or 1
 tokens, so the contract sits inside that ceiling. Raise the budget only as a deliberate decision,
 because it is paid on every step of every session.
 
-The three skills cost only their catalog descriptions. `working-principles` is 15,483 bytes,
+The three skills cost only their catalog descriptions. `working-principles` is 15,904 bytes,
 `verify-change` is 5,079 bytes, and `instruction-budget` is 2,241 bytes, and all load only when
 invoked.
 
@@ -116,6 +116,15 @@ anything.
 The rule deliberately names no command or mode: plan mode is the user's control, not a Harness feature
 the contract can switch on, so the contract must not pretend otherwise. The clause is small (about 200
 bytes) because it joins the always-on section, whose size is checked by the plugin's budget test.
+
+## Worktree switching
+
+The contract requires code changes to happen in a fresh sibling Git worktree entered through the
+Harness `enter_worktree` tool before the first edit. The tool creates and enters a new worktree or
+enters an existing handoff worktree by name, and it moves the session's working directory so tool
+paths, hooks, and the Environment panel follow the checkout on every project that installs the
+setup. Shell `workdir` or `git -C` changes only that command and leaves the session and panel in the
+old checkout; the rationale skill explains this behavior.
 
 ## Checkpoints
 

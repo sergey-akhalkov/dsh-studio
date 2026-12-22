@@ -333,14 +333,16 @@ describe('always-on contract budget', () => {
     expect(contract).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
   })
 
-  it('forbids heuristic authority and requires a fresh sibling worktree for code changes', () => {
+  it('forbids heuristic authority and requires harness worktree switching for code changes', () => {
     expect(contract).toContain(
       'No heuristics, keyword/substring matching, or guessed intent as authority',
     )
     expect(contract).toContain('scope, permission, routing, or state')
     expect(contract).toContain('require explicit structured input or verified evidence')
     expect(contract).toContain('Code changes: fresh sibling Git worktree from main')
-    expect(contract).toContain('switch before first edit')
+    expect(contract).toContain('create/enter via `enter_worktree` before first edit')
+    expect(contract).toContain('cwd/Environment follow')
+    expect(contract).toContain('`workdir`/`git -C` does not switch')
     expect(contract).toContain('never edit main')
   })
 

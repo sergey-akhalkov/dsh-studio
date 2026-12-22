@@ -50,9 +50,13 @@ unrecognized request pending for the owner's decision instead of manufacturing a
 or policy.
 
 Any task that changes code runs only in its own fresh sibling Git worktree on a branch from the
-current main. Switch into that worktree before the first edit and keep edits, builds, generated
-output, checks, and commits there. Never edit code in the main checkout; a read-only task may use the
-current checkout.
+current main. Create or enter it with the harness `enter_worktree` tool before the first edit:
+without an existing name it creates the branch and worktree and switches into it, while an existing
+handoff worktree is entered by name. `enter_worktree` moves the session's working directory, so
+relative paths, tools, hooks, and the Environment panel follow the worktree. Shell `workdir` or
+`git -C` changes only one command and leaves the session and Environment panel in the old checkout.
+Keep edits, builds, generated output, checks, and commits there. Never edit code in the main
+checkout; a read-only task may use the current checkout.
 
 ## Laser focus
 

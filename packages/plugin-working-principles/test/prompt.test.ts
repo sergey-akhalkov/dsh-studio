@@ -171,7 +171,9 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(assembled).toContain('scope, permission, routing, or state')
     expect(assembled).toContain('require explicit structured input or verified evidence')
     expect(assembled).toContain('Code changes: fresh sibling Git worktree from main')
-    expect(assembled).toContain('switch before first edit')
+    expect(assembled).toContain('create/enter via `enter_worktree` before first edit')
+    expect(assembled).toContain('cwd/Environment follow')
+    expect(assembled).toContain('`workdir`/`git -C` does not switch')
     expect(assembled).toContain('never edit main')
   })
 
