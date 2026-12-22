@@ -76,44 +76,59 @@ function runAttempt(entry) {
             : NaN;
     return Number.isSafeInteger(value) && value >= 1 ? value : 1;
 }
-function closeoutJobSucceeded(payload) {
+function closeoutJobOutcome(payload) {
     const jobs = Array.isArray(payload)
         ? payload
         : isRecord(payload) && Array.isArray(payload.jobs)
             ? payload.jobs
             : undefined;
     if (jobs === undefined)
-        return false;
+        return undefined;
     return jobs.some((job) => isRecord(job) &&
         job.name === 'close-issues' &&
         job.conclusion === 'success' &&
-        (job.status === undefined || job.status === 'completed'));
+        (job.status === undefined || job.status === 'completed'))
+        ? 'success'
+        : 'none';
 }
-/** Confirm the original push run's close-issues job succeeded in any attempt. */
-async function pushRunCloseoutConfirmed(input) {
+/** Read one run's close-issues job outcome across every attempt, newest first. */
+async function runCloseoutEvidence(input) {
     if (input.run === undefined)
-        return false;
+        return { status: 'not_completed' };
     const id = runNumericId(input.run);
-    if (id === undefined)
-        return false;
+    if (id === undefined) {
+        return { status: 'unavailable', reason: 'a release workflow run has no readable run id' };
+    }
     const latestAttempt = runAttempt(input.run);
+    let unavailable;
     for (let attempt = latestAttempt; attempt >= 1; attempt -= 1) {
         const args = ['run', 'view', String(id)];
         if (latestAttempt > 1)
             args.push('--attempt', String(attempt));
         args.push('--json', 'jobs');
         const viewed = await input.gh.run('gh', args, input.options);
-        if (viewed.exitCode !== 0)
+        if (viewed.exitCode !== 0 || viewed.timedOut === true) {
+            unavailable ??= `the close-issues job evidence for run ${String(id)} attempt ${String(attempt)} could not be read${viewed.timedOut === true ? ' (timed out)' : ''}: ${firstLine(viewed.stderr) || `exit ${String(viewed.exitCode)}`}`;
             continue;
+        }
+        let parsed;
         try {
-            if (closeoutJobSucceeded(JSON.parse(viewed.stdout)))
-                return true;
+            parsed = JSON.parse(viewed.stdout);
         }
         catch {
-            // An unreadable job list cannot confirm the closeout job succeeded.
+            unavailable ??= `the close-issues job evidence for run ${String(id)} attempt ${String(attempt)} returned unreadable JSON`;
+            continue;
+        }
+        const outcome = closeoutJobOutcome(parsed);
+        if (outcome === 'success')
+            return { status: 'confirmed' };
+        if (outcome === undefined) {
+            unavailable ??= `the close-issues job evidence for run ${String(id)} attempt ${String(attempt)} returned no job list`;
         }
     }
-    return false;
+    return unavailable === undefined
+        ? { status: 'not_completed' }
+        : { status: 'unavailable', reason: unavailable };
 }
 /** Whether one workflow run is ordered after another; unreadable order never confirms a recovery. */
 function runLaterThan(candidate, original) {
@@ -515,14 +530,14 @@ export async function observeRelease(input) {
             }
         }
     }
-    const pushCloseoutConfirmed = await pushRunCloseoutConfirmed({
+    let closeoutEvidence = await runCloseoutEvidence({
         gh: input.gh,
         options: ghOptions,
         run: originalPushRun,
     });
-    let recoveryCloseoutConfirmed = false;
     let chosenRecovery;
-    if (commit !== undefined && (workflowRun?.conclusion !== 'success' || !pushCloseoutConfirmed)) {
+    if (commit !== undefined &&
+        (workflowRun?.conclusion !== 'success' || closeoutEvidence.status !== 'confirmed')) {
         const recovery = await input.gh.run('gh', [
             'run',
             'list',
@@ -535,7 +550,12 @@ export async function observeRelease(input) {
             '--json',
             'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt,attempt',
         ], ghOptions);
-        if (recovery.exitCode === 0) {
+        if (recovery.exitCode !== 0) {
+            if (closeoutEvidence.status !== 'confirmed' && !uncertain.includes('workflow')) {
+                uncertain.push('workflow');
+            }
+        }
+        else {
             try {
                 const parsed = JSON.parse(recovery.stdout);
                 if (Array.isArray(parsed)) {
@@ -554,23 +574,42 @@ export async function observeRelease(input) {
                             continue;
                         if (originalPushRun !== undefined && !runLaterThan(entry, originalPushRun))
                             continue;
-                        if (match[2] === 'close-issues')
-                            recoveryCloseoutConfirmed = true;
                         if (chosenRecovery === undefined || runLaterThan(entry, chosenRecovery)) {
                             chosenRecovery = entry;
                             workflowRun = recovered;
                         }
+                        if (closeoutEvidence.status !== 'confirmed') {
+                            const proof = await runCloseoutEvidence({
+                                gh: input.gh,
+                                options: ghOptions,
+                                run: entry,
+                            });
+                            if (proof.status === 'confirmed')
+                                closeoutEvidence = proof;
+                            else if (closeoutEvidence.status === 'not_completed' &&
+                                proof.status === 'unavailable') {
+                                closeoutEvidence = proof;
+                            }
+                        }
                     }
+                }
+                else if (closeoutEvidence.status !== 'confirmed' && !uncertain.includes('workflow')) {
+                    uncertain.push('workflow');
                 }
             }
             catch {
-                // An unreadable recovery list cannot confirm a later success.
+                if (closeoutEvidence.status !== 'confirmed' && !uncertain.includes('workflow')) {
+                    uncertain.push('workflow');
+                }
             }
         }
     }
-    // Closeout is proved only by the close-issues job of the original push run
-    // or a verified close-issues recovery dispatch for the original SHA.
-    const closeoutConfirmed = pushCloseoutConfirmed || recoveryCloseoutConfirmed;
+    if (closeoutEvidence.status === 'unavailable' && !uncertain.includes('workflow')) {
+        uncertain.push('workflow');
+    }
+    // Closeout is proved only by a close-issues job success in the original push
+    // run or a verified later recovery dispatch for the original SHA.
+    const closeoutConfirmed = closeoutEvidence.status === 'confirmed';
     const persistedFailureRun = state.workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(state.workflowRun.conclusion)
         ? state.workflowRun
         : undefined;
@@ -721,7 +760,7 @@ export async function observeRelease(input) {
         const alreadyCompleted = state.phase === 'completed' || closeoutConfirmed;
         const workflowSuccessConfirmed = workflowForState?.conclusion === 'success' &&
             (workflowForState.status === undefined || workflowForState.status === 'completed');
-        const ciConfirmed = workflowForState === undefined || workflowSuccessConfirmed;
+        const ciConfirmed = workflowSuccessConfirmed;
         const closeoutUnconfirmed = workflowSuccessConfirmed && !closeoutConfirmed;
         const phase = alreadyCompleted
             ? 'completed'
