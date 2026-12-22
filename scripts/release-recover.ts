@@ -309,6 +309,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
     }
     const outputs: Record<string, string> = {
       automated: automated ? 'true' : 'false',
+      ...(automated ? { baseline_tag: baselineTag } : {}),
       version,
       previous_version: previousVersion,
       release_sha: sha,

@@ -205,6 +205,7 @@ export function checkAutomatedRelease(options: CheckOptions = {}): CheckOutput {
         code: 0,
         outputs: {
           automated: 'true',
+          baseline_tag: trailers.baselineTag,
           version: trailers.version,
           previous_version: previousVersion,
           release_sha: sha,

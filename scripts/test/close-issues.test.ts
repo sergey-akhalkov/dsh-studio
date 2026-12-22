@@ -136,6 +136,30 @@ describe('close-issues planner', () => {
     expect(lines).toEqual(['#9 mid'])
   })
 
+  it('uses the verified baseline across an intermediate tag without a published Release', async () => {
+    const root = await gitRepo()
+    git(root, ['tag', 'v1.2.3'])
+    await commitArchive(root, '2026-11-20-fix-7', '# Proposal\n\nFixes #7\n')
+    // v1.3.0 is an intermediate tag that has no published stable GitHub Release.
+    git(root, ['tag', 'v1.3.0'])
+    await writeFile(join(root, 'README.md'), '# released 1.2.4\n', 'utf8')
+    git(root, ['add', '-A'])
+    git(root, ['commit', '-q', '-m', 'release v1.2.4'])
+    git(root, ['tag', 'v1.2.4'])
+
+    const fallback: string[] = []
+    expect(main(['--version', 'v1.2.4'], { root, out: (line) => fallback.push(line) })).toBe(0)
+    expect(fallback).toEqual(['no issues to close'])
+
+    const verified: string[] = []
+    const code = main(['--version', 'v1.2.4', '--from', 'v1.2.3'], {
+      root,
+      out: (line) => verified.push(line),
+    })
+    expect(code).toBe(0)
+    expect(verified).toEqual(['#7 fix-7'])
+  })
+
   it('plans the fixture window with the earliest change winning and a Refs-only change ignored', () => {
     const plan = planFromChanges([
       {
