@@ -109,6 +109,7 @@ async function publishPass(workspace: string, digest: string, tree: string): Pro
       digest,
       worktreeDigest,
       findings: [],
+      conformance: [],
       time: '2026-11-19T09:00:00.000Z',
       target: { provider: 'codex-subagent' },
     })}\n`,

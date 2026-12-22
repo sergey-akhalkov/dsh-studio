@@ -1558,6 +1558,7 @@ describe('integration review conflict coverage', () => {
         digest,
         verdict: 'PASS',
         findings: [],
+        conformance: [],
         reviewedHead: 'a'.repeat(40),
         target: { provider: 'codex-subagent' },
         time: '2026-01-01T00:00:00.000Z',
