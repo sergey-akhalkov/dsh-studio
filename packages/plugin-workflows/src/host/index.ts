@@ -3621,6 +3621,8 @@ export function apply(
   const capturedTimeoutObligations = new Map<string, TimeoutObligation[]>()
   /** Obligations frozen by an actually expired close preparation. */
   const expiredTimeoutObligations = new Map<string, TimeoutObligation[]>()
+  /** Turns that already received their one terminal timeout diagnostic. */
+  const timeoutWarningsDelivered = new Set<string>()
   interface CloseTurnFacts {
     readonly turn: number
     readonly toolCalls: number
@@ -3695,7 +3697,7 @@ export function apply(
     const turnKey = timeoutTurnKey(workspace, sessionId, turn)
     // Once the deadline expired, later activity in the open turn may satisfy or
     // invalidate the frozen obligations but must not replace or drop them.
-    if (expiredTimeoutObligations.has(turnKey)) return
+    if (!expired && expiredTimeoutObligations.has(turnKey)) return
     const definitions = definitionsByWorkspace.get(workspace) ?? []
     const definitionOf = (id: string): Definition | undefined =>
       definitions.find((entry) => entry.id === id) ?? definitionsRegistry.installed(id)?.definition
@@ -3801,7 +3803,11 @@ export function apply(
     }
     if (expired) {
       capturedTimeoutObligations.delete(turnKey)
-      if (obligations.length > 0) expiredTimeoutObligations.set(turnKey, obligations)
+      const merged = new Map(
+        (expiredTimeoutObligations.get(turnKey) ?? []).map((entry) => [entry.dedupeKey, entry]),
+      )
+      for (const obligation of obligations) merged.set(obligation.dedupeKey, obligation)
+      if (merged.size > 0) expiredTimeoutObligations.set(turnKey, [...merged.values()])
       else expiredTimeoutObligations.delete(turnKey)
       return
     }
@@ -23918,14 +23924,22 @@ export function apply(
             })
             if (!turnStopped()) {
               captureTimeoutObligations(workspace, sessionId, turn, true)
-              deliverTurnCloseSteers(payload.agent, stopSignal, [warning], {
-                workspace,
-                sessionId,
-                turn,
-                generation,
-                kind: 'timeout',
-                attempt,
-              })
+              const warningKey = timeoutTurnKey(workspace, sessionId, turn)
+              if (!timeoutWarningsDelivered.has(warningKey)) {
+                timeoutWarningsDelivered.add(warningKey)
+                if (timeoutWarningsDelivered.size > 1024) {
+                  const oldest = timeoutWarningsDelivered.values().next().value
+                  if (oldest !== undefined) timeoutWarningsDelivered.delete(oldest)
+                }
+                deliverTurnCloseSteers(payload.agent, stopSignal, [warning], {
+                  workspace,
+                  sessionId,
+                  turn,
+                  generation,
+                  kind: 'timeout',
+                  attempt,
+                })
+              }
               // An established refusal is sealed independently of the
               // optional refresh and the unfinished attempt; deliver it now
               // with the shared budget charged at actual submission.

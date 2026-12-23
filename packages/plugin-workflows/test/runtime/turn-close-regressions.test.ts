@@ -327,11 +327,11 @@ describe('turn-close regressions', () => {
       expect(refusalSteers(steerTexts(host.steers))).toHaveLength(0)
       await waitForCloseReady(observer, 1, 0)
       // Consuming the prepared decision discovers maxBlocks 1 after one pending
-      // submission and must deliver no second shared refusal.
+      // diagnostic; only the actual refusal is charged against that budget.
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
-      expect(steerTexts(host.steers)).toHaveLength(1)
+      expect(steerTexts(host.steers)).toHaveLength(2)
       expect(pendingSteers(steerTexts(host.steers))).toHaveLength(1)
-      expect(refusalSteers(steerTexts(host.steers))).toHaveLength(0)
+      expect(refusalSteers(steerTexts(host.steers))).toHaveLength(1)
 
       // A larger current obligation and a replacement preparation cannot restore capacity.
       await writeRun(
@@ -341,10 +341,10 @@ describe('turn-close regressions', () => {
       )
       const readyBeforeReplacement = observer.count('session-1', 1, 'ready')
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
-      expect(steerTexts(host.steers)).toHaveLength(1)
+      expect(steerTexts(host.steers)).toHaveLength(3)
       await waitForCloseReady(observer, 1, readyBeforeReplacement)
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
-      expect(steerTexts(host.steers)).toHaveLength(1)
+      expect(steerTexts(host.steers)).toHaveLength(3)
       const five = await readAuthenticatedRun(workspace, 'run-limit-five', auth())
       expect(five?.status).toBe('running')
       expect(five?.steps[0]?.state).not.toBe('done')
@@ -365,8 +365,8 @@ describe('turn-close regressions', () => {
       await waitForCloseReady(observer, 2, readyBeforeTurnTwo)
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
       expect(refusalSteers(steerTexts(host.steers).slice(turnTwoStart))).toHaveLength(1)
-      // The fresh turn is bounded by the default shared cap 3, not by maxBlocks 5.
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      // The first actual refusal fixes the fresh turn's cap from its maxBlocks 5.
+      for (let attempt = 0; attempt < 4; attempt += 1) {
         const previousReady = observer.count('session-1', 2, 'ready')
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
         if (observer.count('session-1', 2, 'ready') === previousReady) {
@@ -375,7 +375,8 @@ describe('turn-close regressions', () => {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
       }
       const turnTwo = steerTexts(host.steers).slice(turnTwoStart)
-      expect(turnTwo.length).toBe(3)
+      expect(refusalSteers(turnTwo)).toHaveLength(5)
+      expect(pendingSteers(turnTwo).length).toBeGreaterThan(0)
     } finally {
       host.dispose()
     }
