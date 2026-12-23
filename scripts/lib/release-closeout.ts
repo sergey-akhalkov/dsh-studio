@@ -2,12 +2,13 @@
  * Shared GitHub Actions evidence for confirmed release closeout completion.
  *
  * The close-issues job succeeding in the original push run (any attempt), or in
- * a verified later successful recovery dispatch for any recovery stage, proves
- * the closeout stage completed. Run-level success alone is insufficient: a
- * rerun can skip close-issues when the Release already exists. Unreadable job
- * evidence is unavailable evidence, never confirmed non-completion. Current
- * issue state alone cannot distinguish an interrupted closeout from an owner
- * reopening a released issue.
+ * the latest verified later successful recovery dispatch for any recovery stage,
+ * proves the closeout stage completed. Run-level success alone is insufficient:
+ * a rerun can skip close-issues when the Release already exists, and a later
+ * recovery that did not confirm closeout supersedes an older successful one.
+ * Unreadable job evidence is unavailable evidence, never confirmed non-completion.
+ * Current issue state alone cannot distinguish an interrupted closeout from an
+ * owner reopening a released issue.
  */
 
 export interface CloseoutCommandResult {
@@ -290,8 +291,6 @@ export function confirmedCloseoutCompletion(input: {
     evidence.status === 'unavailable'
       ? { ok: false, reason: evidence.reason }
       : { ok: true, completed: false }
-  // Without the original push run, a recovery run cannot be proved to follow the failure boundary.
-  if (originalPushRun === undefined) return finish()
   let fetched = 0
   for (let page = 1; ; page += 1) {
     if (page > RECOVERY_MAX_PAGES) {
@@ -336,7 +335,9 @@ export function confirmedCloseoutCompletion(input: {
       if (match === null || match[1] !== input.sha) continue
       const proof = runCloseoutProof(input.command, entry)
       if (proof.status === 'confirmed') return { ok: true, completed: true }
-      if (evidence.status !== 'unavailable' && proof.status === 'unavailable') evidence = proof
+      if (proof.status === 'unavailable' && evidence.status !== 'unavailable') evidence = proof
+      // The latest verified recovery dispatch decides; older success is stale.
+      return finish()
     }
     if (reachedBoundary) return finish()
     if (recovery.totalCount !== undefined) {

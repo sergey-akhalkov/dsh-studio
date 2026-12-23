@@ -1449,6 +1449,64 @@ describe('release reconciliation', () => {
     expect(await readReleaseState(root)).toMatchObject({ phase: 'completed' })
   })
 
+  it('keeps closeout unconfirmed when the latest recovery skipped closeout after an older successful recovery', async () => {
+    const root = await tempRoot()
+    const advanced = 'f6'.repeat(20)
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const stub = fixture({
+      remoteMain: advanced,
+      tag: COMMIT,
+      presentOnMain: true,
+      log: `${COMMIT}\u001f${message}\u001e\n`,
+      diffLog: `${proposal}\n`,
+      files: { [`${HEAD}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
+      release: {},
+      runs: [],
+      recoveryRuns: [
+        {
+          databaseId: 11,
+          status: 'completed',
+          conclusion: 'success',
+          url: 'https://github.com/owner/repo/actions/runs/11',
+          name: 'release',
+          headSha: advanced,
+          displayTitle: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+        },
+        {
+          databaseId: 8,
+          status: 'completed',
+          conclusion: 'success',
+          url: 'https://github.com/owner/repo/actions/runs/8',
+          name: 'release',
+          headSha: advanced,
+          displayTitle: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+        },
+      ],
+      jobs: {
+        '11:1': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+        '8:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+      },
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.found).toBe(true)
+    expect(result.phase).toBe('closing_issues')
+    expect(result.decision?.decision).not.toBe('none')
+    expect(result.observation.recoveryStage).toBe('close-issues')
+    expect(result.observation.issues).toMatchObject({ open: [7], closed: 0 })
+    expect(result.observation.workflowRun).toMatchObject({ id: 11, conclusion: 'success' })
+    expect(await readReleaseState(root)).toMatchObject({ phase: 'closing_issues' })
+  })
   it('keeps an unfinished closeout in closing_issues when local state is missing and the workflow is still running', async () => {
     const root = await tempRoot()
     const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
