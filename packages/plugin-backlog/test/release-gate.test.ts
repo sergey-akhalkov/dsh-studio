@@ -591,6 +591,8 @@ describe('isolated release preparation preflight', () => {
     const entityUrl = 'e6'.repeat(20)
     const entityTab = 'f7'.repeat(20)
     const entityDirect = 'a7'.repeat(20)
+    const refTitle = 'b8'.repeat(20)
+    const refDirect = 'c9'.repeat(20)
     const git = new Stub((command, args) => {
       if (command === process.execPath) {
         return ok(JSON.stringify({ from: 'v1.2.3', to: head, changes: [], issues: [] }))
@@ -660,6 +662,16 @@ describe('isolated release preparation preflight', () => {
                         base: { ref: 'main' },
                         user: { login: 'owner', id: 1 },
                       },
+                      {
+                        number: 46,
+                        title: 'Fix export for other/project#99',
+                        body: '',
+                        merged_at: '2026-01-02T00:00:00Z',
+                        merge_commit_sha: refTitle,
+                        head: { ref: 'feature', repo: { owner: { login: 'owner' } } },
+                        base: { ref: 'main' },
+                        user: { login: 'owner', id: 1 },
+                      },
                     ],
                   ])
                 : '[[]]',
@@ -721,7 +733,9 @@ describe('isolated release preparation preflight', () => {
             `${entityTitle}\u001f Merge pull request #43 from owner/feature\u001e\n` +
             `${entityUrl}\u001f Merge pull request #44 from owner/feature\u001e\n` +
             `${entityTab}\u001f Merge pull request #45 from owner/feature\u001e\n` +
-            `${entityDirect}\u001f Fix &amp;lt;tag&amp;gt; encoding\u001e\n`,
+            `${entityDirect}\u001f Fix &amp;lt;tag&amp;gt; encoding\u001e\n` +
+            `${refTitle}\u001f Merge pull request #46 from owner/feature\u001e\n` +
+            `${refDirect}\u001f docs: refs #91\u001e\n`,
         )
       }
       if (args[0] === 'diff') return ok('')
@@ -765,9 +779,13 @@ describe('isolated release preparation preflight', () => {
     expect(evidence.issues).toEqual([7])
     const canonical = renderReleaseNotes(evidence, 'A patch release.')
     expect(canonical).toContain(
-      '## Completed issues\n\n- [#7](https://github.com/owner/repo/issues/7)\n\n## Changes\n\n- #42\n- #43 Fix decoding\n- #44\n- #45 Fixed CSV export.\n\n## Direct commits',
+      '## Completed issues\n\n- [#7](https://github.com/owner/repo/issues/7)\n\n## Changes\n\n- #42\n- #43 Fix decoding\n- #44\n- #45 Fixed CSV export.\n- #46 Fix export for\n\n## Direct commits',
     )
+    expect(canonical).toContain(`- \`${refDirect.slice(0, 12)}\` docs: refs\n`)
     expect(canonical).not.toContain('/issues/8')
+    expect(canonical).not.toContain('other/project')
+    expect(canonical).not.toContain('#99')
+    expect(canonical).not.toContain('#91')
     expect(canonical).not.toMatch(/&(?:amp|nbsp|colon|lt);/u)
     expect(canonical).toContain(`- \`${emphasized.slice(0, 12)}\`\n`)
     expect(canonical).toContain(`- \`${invisible.slice(0, 12)}\`\n`)
@@ -795,6 +813,11 @@ describe('isolated release preparation preflight', () => {
       canonical.replace(
         `- \`${direct.slice(0, 12)}\` fix: read fixtures/issues/123.json`,
         `- \`${direct.slice(0, 12)}\` **Fix export**`,
+      ),
+      canonical.replace('- #42', '- #42 Fix export for other/project#99'),
+      canonical.replace(
+        `- \`${direct.slice(0, 12)}\` fix: read fixtures/issues/123.json`,
+        `- \`${direct.slice(0, 12)}\` docs: refs #91`,
       ),
       ...[
         'Fixed export.\n---',
@@ -909,7 +932,7 @@ describe('isolated release preparation preflight', () => {
       const renderedNotes = renderReleaseNotes(evidence, summary)
       expect(renderedNotes).toContain(`\n\n${cleaned}\n\n`)
       expect(renderedNotes).toContain(
-        '## Changes\n\n- #42\n- #43 Fix decoding\n- #44\n- #45 Fixed CSV export.\n\n## Direct commits',
+        '## Changes\n\n- #42\n- #43 Fix decoding\n- #44\n- #45 Fixed CSV export.\n- #46 Fix export for\n\n## Direct commits',
       )
     }
     expect(git.calls.some((call) => call.args[0] === 'rev-parse' && call.args[1] === 'HEAD')).toBe(

@@ -155,7 +155,7 @@ describe('release notes', () => {
     })
     const notes = renderReleaseNotes(evidence, 'A patch release.')
     expect(notes).not.toContain('<!--')
-    expect(notes).toContain('- #43 Fix ## Changes - #9')
+    expect(notes).toContain('- #43 Fix ## Changes -')
     expect(notes).toContain(`- \`${DIRECT.slice(0, 12)}\` docs: note`)
     expect(validateReleaseNotes(notes, evidence)).toEqual([])
   })
@@ -825,6 +825,68 @@ describe('release notes', () => {
       expect(validateReleaseNotes(crafted, withIssues)).toContain(
         'the notes carry a link in the summary',
       )
+    }
+  })
+  it('strips shortened GitHub issue references from inventory and accepts canonical entries', () => {
+    const evidence = evidenceFixture({
+      issues: [],
+      excludedIssues: [],
+      changes: [],
+      pullRequests: [
+        { number: 42, title: 'Fix export for other/project#99', automation: false },
+        { number: 43, title: '_https://example.com_', automation: false },
+        { number: 44, title: 'GH-77', automation: false },
+      ],
+      commits: [
+        { sha: DIRECT, subject: 'docs: refs #91', path: 'direct' },
+        { sha: ORDINARY, subject: '__www.example.com__', path: 'direct' },
+        { sha: AUTOMATION, subject: '#88', path: 'direct' },
+      ],
+    })
+    const notes = renderReleaseNotes(evidence, 'Fixed export.')
+    expect(notes).toContain(
+      '## Changes\n\n- #42 Fix export for\n- #43\n- #44\n\n## Direct commits\n\n' +
+        `- \`${DIRECT.slice(0, 12)}\` docs: refs\n- \`${ORDINARY.slice(0, 12)}\`\n- \`${AUTOMATION.slice(0, 12)}\`\n`,
+    )
+    expect(notes).not.toMatch(/#99|#91|#88|#77|other\/project|GH-|example\.com/u)
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+    const expectations = {
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      head: HEAD,
+      repository: REPOSITORY,
+      issues: [],
+    }
+    expect(validateReleaseNotesDocument(notes, expectations)).toEqual([])
+    const adjacent = evidenceFixture({
+      issues: [],
+      excludedIssues: [],
+      changes: [],
+      pullRequests: [{ number: 45, title: 'other/project#1#2', automation: false }],
+      commits: [{ sha: DIRECT, subject: 'other/project&#35;3 #4#5', path: 'direct' }],
+    })
+    const adjacentNotes = renderReleaseNotes(adjacent, 'Fixed export.')
+    expect(adjacentNotes).toContain(
+      `## Changes\n\n- #45\n\n## Direct commits\n\n- \`${DIRECT.slice(0, 12)}\`\n`,
+    )
+    expect(validateReleaseNotes(adjacentNotes, adjacent)).toEqual([])
+    expect(validateReleaseNotesDocument(adjacentNotes, expectations)).toEqual([])
+    for (const [canonical, injected, problem] of [
+      [
+        '- #42 Fix export for',
+        '- #42 Fix export for other/project#99',
+        'the changes section carries an unexpected line',
+      ],
+      [
+        `- \`${DIRECT.slice(0, 12)}\` docs: refs`,
+        `- \`${DIRECT.slice(0, 12)}\` docs: refs #91`,
+        'the direct-commits section carries an unexpected line',
+      ],
+    ] as const) {
+      const mutated = notes.replace(canonical, injected)
+      expect(mutated).not.toBe(notes)
+      expect(validateReleaseNotesDocument(mutated, expectations)).toContain(problem)
+      expect(validateReleaseNotes(mutated, evidence)).toContain(problem)
     }
   })
   it('rejects inherited object property names as HTML entities', () => {
