@@ -401,6 +401,7 @@ describe('release notes', () => {
       'Updated Microsoft Excel.',
       'Process Explorer update.',
       'Open WebUI support.',
+      'Updates Publisher support.',
     ]) {
       expect(validateReleaseNotes(notes.replace('A patch release.', summary), evidence)).toContain(
         'the notes omit a meaningful English summary',
@@ -417,23 +418,39 @@ describe('release notes', () => {
       'Fixed export.',
       'Fixed CSV export in Microsoft Excel Online.',
       'Updated Microsoft Excel export handling.',
-      'Updating Windows Server works.',
-      'Updating Microsoft Excel works.',
       'Windows Server update fixes export.',
       'The Windows Server installer works.',
       'Our Windows Server tests succeeded.',
-      'Added Windows Server support.',
       'Improved login flow for Microsoft Excel Online.',
       'Improved GitHub App authentication for Microsoft Excel Online.',
       'Added support for Slack and Zoom.',
+      'A patch release.',
+    ]) {
+      expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toEqual([])
+    }
+  })
+  it('rejects terse title-case product sentences under the deterministic product-run boundary', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    for (const summary of [
+      'Updating Windows Server works.',
+      'Updating Microsoft Excel works.',
+      'Added Windows Server support.',
       'Installing Windows Defender works.',
       'Installing Microsoft Excel failed.',
       'The GitHub App works.',
       'Our Windows Server works.',
       'Restore Windows Server support.',
-      'A patch release.',
+      'Enable Windows Server support.',
+      'Fix Microsoft Excel export.',
+      'Updates Publisher support.',
     ]) {
-      expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toEqual([])
+      expect(validateReleaseNotes(notes.replace('A patch release.', summary), evidence)).toContain(
+        'the notes omit a meaningful English summary',
+      )
+      expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toContain(
+        'the notes omit a meaningful English summary',
+      )
     }
   })
   it('rejects product-only titles whose first word is common English prose', () => {
