@@ -180,7 +180,7 @@ Preparation SHALL pin excluded issue numbers in the automated release commit met
 
 ### Requirement: Prepared release notes
 
-Each automated release SHALL include tracked `docs/release-notes/v<V>.md` with a substantive English summary, eligible completed-issue links, and a comparison link. The skill SHALL supply only plain-text summary text; the Host SHALL be the sole generator of document structure and links, strip or reject summary Markdown, HTML, links, and autolinks, and validate the entire document against the canonical rendering for the planned evidence.
+Each automated release SHALL include tracked `docs/release-notes/v<V>.md` with a substantive English summary, eligible completed-issue links, and a comparison link. The skill SHALL supply only plain-text summary text. The Host SHALL be the sole generator of document structure and links, strip or reject summary Markdown, HTML, links, and autolinks, and validate the entire document against the canonical rendering for the planned evidence.
 
 #### Scenario: Preparing notes from mixed changes
 
@@ -192,12 +192,6 @@ Each automated release SHALL include tracked `docs/release-notes/v<V>.md` with a
 
 - **WHEN** proposed release notes omit an eligible completed issue
 - **THEN** the Host rejects or corrects the notes before accepting the release tree
-
-#### Scenario: Summary is not substantive English
-
-- **WHEN** prepared notes carry only HTML entities including unresolved named entities, invisible text, a non-English sentence whose Latin words are only product names, or a single common English word beside product names such as `Windows Server`
-- **THEN** the Host rejects the notes before preparation
-- **AND** CI refuses publication of a commit carrying such notes
 
 #### Scenario: Notes hide or add issue links
 
@@ -211,12 +205,61 @@ Each automated release SHALL include tracked `docs/release-notes/v<V>.md` with a
 - **THEN** the Host rejects the notes before preparation
 - **AND** CI refuses publication of a commit carrying such notes
 
+### Requirement: Product-name runs in release summaries
+
+The Host and CI SHALL exclude every maximal sequence of two or more consecutive capitalized Latin words separated only by whitespace from the prose count. All-uppercase abbreviations SHALL break such runs. No leading verb or function word SHALL be exempt from exclusion. An isolated capitalized word SHALL count as prose regardless of its position in the sentence.
+
+#### Scenario: A product-name run begins with a verb or function word
+
+- **WHEN** a summary contains `Added Windows Server`, `Open WebUI`, `The Windows Server`, or `Our Windows Server`
+- **THEN** the Host and CI exclude every word in the respective run from the prose count
+- **AND** the first word remains excluded even at the beginning of a sentence
+
+#### Scenario: An abbreviation interrupts a product-name run
+
+- **WHEN** a summary contains `Fixed CSV export.`
+- **THEN** `CSV` does not form a product-name run with `Fixed`
+- **AND** the Host and CI count `Fixed` and `export` as common English prose words
+
+### Requirement: Substantive English release summaries
+
+The Host and CI SHALL resolve known HTML entities and ignore HTML, Markdown syntax, URLs, invisible text, and unresolved entity names when evaluating visible prose. A summary SHALL pass the substantive English prose check if and only if the words outside product-name runs include at least two common English words and at least one lowercase non-function word.
+
+#### Scenario: Summary is not substantive English
+
+- **WHEN** prepared notes carry only HTML entities that yield no substantive prose, unresolved named entities, invisible text, product names, or a non-English sentence whose Latin words are only product names
+- **THEN** the Host rejects the notes before preparation
+- **AND** CI refuses publication and recovery of a commit carrying such notes
+
+#### Scenario: Product names leave only one common English word
+
+- **WHEN** the summary is `Windows Server update.`, `Process Explorer update.`, `Open WebUI support.`, `Updates Publisher support.`, or `Advanced Installer update.`
+- **THEN** fewer than two common English words remain outside product-name runs
+- **AND** the Host and CI reject the summary
+
+#### Scenario: A leading verb directly precedes a product name
+
+- **WHEN** the summary is `Added Windows Server support.`, `Updating Windows Server works.`, `Enable Windows Server support.`, `Fix Microsoft Excel export.`, or `Restore Windows Server support.`
+- **THEN** the leading verb belongs to the product-name run
+- **AND** the Host and CI reject the summary because only one common English word remains outside the run
+
+#### Scenario: Common English words lack lowercase substantive content
+
+- **WHEN** the summary contains at least two common English words outside product-name runs but no lowercase non-function word outside those runs
+- **THEN** the Host and CI reject the summary
+
+#### Scenario: Summary contains sufficient English prose outside product-name runs
+
+- **WHEN** the summary is `Windows Server update fixes export.`, `The Windows Server installer works.`, `Our Windows Server tests succeeded.`, or `Fixed export.`
+- **THEN** at least two common English words and at least one lowercase non-function word remain outside product-name runs
+- **AND** the Host and CI accept the summary as substantive English prose
+
 #### Scenario: Summary draft carries Markdown or automatic links
 
 - **WHEN** a summary draft carries block Markdown, HTML, or automatic links and no other prohibited content
-- **THEN** the Host strips the markup and URLs and renders only plain-text English prose
-- **AND** CI accepts the canonical plain-text notes while refusing a tracked document carrying the markup or links
-
+- **THEN** the Host strips the markup and URLs and evaluates the remaining visible plain text against the substantive English prose requirement
+- **AND** the Host rejects the draft if the remaining prose fails that requirement
+- **AND** CI accepts the canonical plain-text notes when the remaining prose passes and refuses a tracked document carrying the markup or links
 #### Scenario: Canonical notes are accepted
 
 - **WHEN** the Host renders the planned evidence and English summary into the canonical notes document
