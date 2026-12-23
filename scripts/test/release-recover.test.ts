@@ -123,7 +123,16 @@ function fixture(input: FixtureInput = {}): Command {
       }
     }
     if (command === 'gh' && args[0] === 'api' && args[1]?.includes('/statuses?') === true) {
-      return { status: 0, stdout: JSON.stringify(input.statuses ?? []), stderr: '' }
+      const endpoint = args[1]
+      const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1))
+      const page = Number(query.get('page') ?? '1')
+      const perPage = Number(query.get('per_page') ?? '100')
+      const statuses = input.statuses ?? []
+      return {
+        status: 0,
+        stdout: JSON.stringify(statuses.slice((page - 1) * perPage, page * perPage)),
+        stderr: '',
+      }
     }
     if (
       command === 'gh' &&

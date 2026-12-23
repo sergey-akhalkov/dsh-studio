@@ -43,6 +43,8 @@ const FAILED_CONCLUSIONS = new Set([
 const RECOVERY_TITLE = /^release recovery ([0-9a-f]{40}) (release|close-issues|publish)$/u
 const RECOVERY_PAGE_SIZE = 100
 const RECOVERY_MAX_PAGES = 1000
+const STATUS_PAGE_SIZE = 100
+const STATUS_MAX_PAGES = 1000
 const CLOSEOUT_CONTEXT = 'dsh-studio/closeout'
 
 function fail(message: string): never {
@@ -316,45 +318,64 @@ async function readCloseoutCommitStatus(input: {
   readonly commit: string
 }): Promise<CloseoutStatus> {
   const repository = input.repository !== '' ? input.repository : '{owner}/{repo}'
-  const endpoint = `repos/${repository}/commits/${input.commit}/statuses?per_page=100`
-  const listed = await input.gh.run('gh', ['api', endpoint], input.options)
-  if (listed.exitCode !== 0 || listed.timedOut === true) {
-    return {
-      kind: 'unavailable',
-      reason: `the closeout commit statuses for ${input.commit} could not be read${listed.timedOut === true ? ' (timed out)' : ''}: ${firstLine(listed.stderr) || `exit ${String(listed.exitCode)}`}`,
+  let failureCreatedAt: string | undefined
+  for (let page = 1; ; page += 1) {
+    if (page > STATUS_MAX_PAGES) {
+      return {
+        kind: 'unavailable',
+        reason: `the closeout commit statuses for ${input.commit} exceeded ${String(STATUS_MAX_PAGES * STATUS_PAGE_SIZE)} statuses before a closeout success could be ruled out`,
+      }
     }
-  }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(listed.stdout) as unknown
-  } catch {
-    return {
-      kind: 'unavailable',
-      reason: `the closeout commit statuses for ${input.commit} returned unreadable JSON`,
+    const endpoint = `repos/${repository}/commits/${input.commit}/statuses?per_page=${String(STATUS_PAGE_SIZE)}&page=${String(page)}`
+    const listed = await input.gh.run('gh', ['api', endpoint], input.options)
+    if (listed.exitCode !== 0 || listed.timedOut === true) {
+      return {
+        kind: 'unavailable',
+        reason: `the closeout commit statuses for ${input.commit} could not be read${listed.timedOut === true ? ' (timed out)' : ''}: ${firstLine(listed.stderr) || `exit ${String(listed.exitCode)}`}`,
+      }
     }
-  }
-  if (!Array.isArray(parsed)) {
-    return {
-      kind: 'unavailable',
-      reason: `the closeout commit statuses for ${input.commit} returned no status list`,
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(listed.stdout) as unknown
+    } catch {
+      return {
+        kind: 'unavailable',
+        reason: `the closeout commit statuses for ${input.commit} returned unreadable JSON`,
+      }
     }
-  }
-  for (const entry of parsed) {
-    if (!isRecord(entry) || entry.context !== CLOSEOUT_CONTEXT) continue
-    if (entry.state === 'success') return { kind: 'success' }
-    if (entry.state === 'failure') {
-      const raw = entry.created_at ?? entry.createdAt
-      if (typeof raw !== 'string' || Number.isNaN(Date.parse(raw))) {
+    if (!Array.isArray(parsed)) {
+      return {
+        kind: 'unavailable',
+        reason: `the closeout commit statuses for ${input.commit} returned no status list`,
+      }
+    }
+    for (const entry of parsed) {
+      if (!isRecord(entry)) {
         return {
           kind: 'unavailable',
-          reason: `the closeout commit statuses for ${input.commit} returned a closeout failure without a readable timestamp`,
+          reason: `the closeout commit statuses for ${input.commit} returned a malformed status entry`,
         }
       }
-      return { kind: 'failure', createdAt: raw }
+      if (entry.context !== CLOSEOUT_CONTEXT) continue
+      // Success is irreversible: keep scanning older pages for it past newer failures.
+      if (entry.state === 'success') return { kind: 'success' }
+      if (entry.state === 'failure') {
+        const raw = entry.created_at ?? entry.createdAt
+        if (typeof raw !== 'string' || Number.isNaN(Date.parse(raw))) {
+          return {
+            kind: 'unavailable',
+            reason: `the closeout commit statuses for ${input.commit} returned a closeout failure without a readable timestamp`,
+          }
+        }
+        failureCreatedAt ??= raw
+      }
     }
-    return { kind: 'none' }
+    if (parsed.length < STATUS_PAGE_SIZE) {
+      return failureCreatedAt === undefined
+        ? { kind: 'none' }
+        : { kind: 'failure', createdAt: failureCreatedAt }
+    }
   }
-  return { kind: 'none' }
 }
 
 async function readRecoveryPage(input: {
@@ -1063,7 +1084,13 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
   const tagAtCommit = tag.exists && tag.conflict === undefined && tag.target === commit
 
   // A confirmed failure escalates even while recovery history is unreadable.
-  if (uncertain.length > 0 && failureRun === undefined) {
+  // A persisted closeout success survives an unreadable push-run list, while
+  // tag, Release and ancestry consistency checks below still run.
+  if (
+    uncertain.length > 0 &&
+    failureRun === undefined &&
+    !(statusCloseoutConfirmed && uncertain.every((item) => item === 'workflow'))
+  ) {
     return {
       found: true,
       phase: state.phase,

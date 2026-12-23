@@ -60,6 +60,14 @@ function recoveryHistoryApi(
   )
 }
 
+function statusesApi(args: readonly string[], statuses: readonly unknown[] = []): CommandResult {
+  const endpoint = args[1] ?? ''
+  const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1))
+  const page = Number(query.get('page') ?? '1')
+  const perPage = Number(query.get('per_page') ?? '100')
+  return ok(JSON.stringify(statuses.slice((page - 1) * perPage, page * perPage)))
+}
+
 function emptyRecoveryHistoryApi(): CommandResult {
   return recoveryHistoryApi([], [], 0)
 }
@@ -141,7 +149,7 @@ function recoveryCloseoutCommand(input: RecoveryCloseoutInput): {
   const command: Command = (name, args) => {
     calls.push([name, ...args])
     if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
-    if (name === 'gh' && isStatusesApi(args)) return ok(JSON.stringify(input.statuses ?? []))
+    if (name === 'gh' && isStatusesApi(args)) return statusesApi(args, input.statuses ?? [])
     if (name === 'gh' && isRecoveryHistoryApi(args)) {
       const endpoint = args[1] ?? ''
       const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1))
@@ -1195,6 +1203,14 @@ describe('close-issues apply', () => {
     })
   }
 
+  function otherContextStatuses(count: number): Array<Record<string, unknown>> {
+    return Array.from({ length: count }, (_, index) => ({
+      context: `ci/other-${String(index)}`,
+      state: 'success',
+      created_at: new Date(Date.parse('2026-12-14T06:20:00.000Z') + index * 1000).toISOString(),
+    }))
+  }
+
   const closeoutRecoveryRun = {
     id: 8,
     status: 'completed',
@@ -1432,6 +1448,167 @@ describe('close-issues apply', () => {
     expect(issue.state).toBe('CLOSED')
     expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'comment')).toHaveLength(0)
     expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'close')).toHaveLength(1)
+  })
+
+  it('confirms closeout from a persisted success status on page 2 behind 100 newer other-context statuses', () => {
+    const issue = reopenedIssue()
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'close-issues',
+      issue,
+      pushRun: false,
+      recoveryRun: false,
+      statuses: [
+        ...otherContextStatuses(100),
+        {
+          context: 'dsh-studio/closeout',
+          state: 'success',
+          created_at: '2026-12-14T06:14:00.000Z',
+        },
+      ],
+    })
+    const lines: string[] = []
+    applyPlan(reopeningPlan(), 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('OPEN')
+    expect(calls.some((call) => call[1] === 'issue')).toBe(false)
+    expect(calls.some((call) => call[1] === 'run')).toBe(false)
+    expect(lines).toEqual(['v2.0.0: skipped, closeout already completed'])
+    expect(calls.filter((call) => call[0] === 'gh' && isStatusesApi(call.slice(1)))).toHaveLength(2)
+  })
+
+  it('uses a persisted failure status on page 2 behind 100 newer other-context statuses as the closeout boundary', () => {
+    const issue = reopenedIssue()
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'close-issues',
+      issue,
+      pushRun: false,
+      statuses: [
+        ...otherContextStatuses(100),
+        {
+          context: 'dsh-studio/closeout',
+          state: 'failure',
+          created_at: '2026-12-14T06:13:00.000Z',
+        },
+      ],
+      recoveryRuns: [
+        {
+          id: 8,
+          status: 'completed',
+          conclusion: 'success',
+          created_at: '2026-12-14T06:10:00.000Z',
+          display_title: `release recovery ${SHA} close-issues`,
+          event: 'workflow_dispatch',
+          head_sha: SHA,
+          name: 'release',
+          run_attempt: 1,
+        },
+      ],
+      jobOutcomes: { '8:1': 'success' },
+    })
+    applyPlan(reopeningPlan(), 'v2.0.0', command, () => undefined)
+    expect(issue.state).toBe('CLOSED')
+    expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'comment')).toHaveLength(0)
+    expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'close')).toHaveLength(1)
+    expect(calls.filter((call) => call[0] === 'gh' && isStatusesApi(call.slice(1)))).toHaveLength(2)
+  })
+
+  it('keeps closeout completed when a persisted success is followed by a newer failure status and reopened issue', () => {
+    const issue = reopenedIssue()
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'close-issues',
+      issue,
+      pushRun: false,
+      recoveryRun: false,
+      statuses: [
+        {
+          context: 'dsh-studio/closeout',
+          state: 'failure',
+          created_at: '2026-12-14T06:35:00.000Z',
+        },
+        {
+          context: 'dsh-studio/closeout',
+          state: 'success',
+          created_at: '2026-12-14T06:25:00.000Z',
+        },
+        {
+          context: 'dsh-studio/closeout',
+          state: 'failure',
+          created_at: '2026-12-14T06:15:00.000Z',
+        },
+      ],
+    })
+    const lines: string[] = []
+    applyPlan(reopeningPlan(), 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('OPEN')
+    expect(calls.some((call) => call[1] === 'issue')).toBe(false)
+    expect(lines).toEqual(['v2.0.0: skipped, closeout already completed'])
+  })
+
+  it('does not re-close a reopened marked issue when a skipped latest recovery follows an older confirmed success without a boundary', () => {
+    const issue = reopenedIssue()
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'close-issues',
+      issue,
+      pushRun: false,
+      recoveryRuns: [
+        {
+          id: 11,
+          status: 'completed',
+          conclusion: 'success',
+          display_title: `release recovery ${SHA} close-issues`,
+          event: 'workflow_dispatch',
+          head_sha: SHA,
+          name: 'release',
+          run_attempt: 1,
+        },
+        {
+          id: 8,
+          status: 'completed',
+          conclusion: 'success',
+          display_title: `release recovery ${SHA} close-issues`,
+          event: 'workflow_dispatch',
+          head_sha: SHA,
+          name: 'release',
+          run_attempt: 1,
+        },
+      ],
+      jobOutcomes: { '11:1': 'skipped', '8:1': 'success' },
+    })
+    const lines: string[] = []
+    applyPlan(reopeningPlan(), 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('OPEN')
+    expect(
+      calls.some((call) => call[1] === 'issue' && (call[2] === 'comment' || call[2] === 'close')),
+    ).toBe(false)
+    expect(lines).toEqual(['#7: skipped, closeout history is ambiguous'])
+  })
+
+  it('finishes a genuinely interrupted closeout after its marker comment without a second comment', () => {
+    const issue = reopenedIssue()
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'close-issues',
+      issue,
+      pushRun: false,
+      recoveryRuns: [
+        {
+          id: 11,
+          status: 'completed',
+          conclusion: 'success',
+          display_title: `release recovery ${SHA} close-issues`,
+          event: 'workflow_dispatch',
+          head_sha: SHA,
+          name: 'release',
+          run_attempt: 1,
+        },
+      ],
+      jobOutcomes: { '11:1': 'skipped' },
+    })
+    const lines: string[] = []
+    applyPlan(reopeningPlan(), 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('CLOSED')
+    expect(issue.comments).toHaveLength(1)
+    expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'comment')).toHaveLength(0)
+    expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'close')).toHaveLength(1)
+    expect(lines).toEqual(['#7: closed as completed'])
   })
 
   it('refuses a --to after the release tag without commenting or closing issues', async () => {

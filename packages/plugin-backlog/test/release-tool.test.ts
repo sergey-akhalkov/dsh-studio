@@ -117,7 +117,11 @@ function planStub(extra?: {
           return ok(JSON.stringify({ number: Number(endpoint.split('/').pop()), labels: [] }))
         }
         if (endpoint.includes('/statuses?')) {
-          return ok(JSON.stringify(extra?.statuses ?? []))
+          const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1))
+          const page = Number(query.get('page') ?? '1')
+          const perPage = Number(query.get('per_page') ?? '100')
+          const statuses = extra?.statuses ?? []
+          return ok(JSON.stringify(statuses.slice((page - 1) * perPage, page * perPage)))
         }
         if (endpoint.includes('/actions/workflows/release.yml/runs?')) {
           const recoveryRuns = extra?.recoveryRuns ?? []
@@ -1280,6 +1284,105 @@ describe('backlog_release Host tool', () => {
     expect(result.plan.version).toBe('7.10.2')
     expect(result.plan.blockers).toEqual([])
     expect(result.plan.recovery).toBeUndefined()
+    expect(
+      stub.calls.some(
+        (call) =>
+          call.command === 'gh' &&
+          call.args[0] === 'issue' &&
+          ['comment', 'close', 'edit', 'create'].includes(call.args[1] ?? ''),
+      ),
+    ).toBe(false)
+  })
+
+  it('plans 7.10.2 after a persisted success status on page 2 confirms closeout with missing state, vanished push, and a skipped latest recovery', async () => {
+    const root = await tempRoot()
+    const advanced = 'a1'.repeat(20)
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const message = `release: 7.10.1\n\nBacklog-Release: 7.10.1\nRelease-Base: v7.10.0\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+    const newerStatuses = Array.from({ length: 100 }, (_, index) => ({
+      context: `ci/other-${String(index)}`,
+      state: 'success',
+      created_at: new Date(NOW + index * 1000).toISOString(),
+    }))
+    const stub = planStub({
+      version: '7.10.1',
+      logSubject: 'fix: update',
+      tags: { 'v7.10.0': BASE },
+      accepted: {
+        sha: COMMIT,
+        version: '7.10.1',
+        message,
+        diffLog: `${proposal}\n`,
+        files: {
+          [`${HEAD}:${proposal}`]: '# Proposal\n\nFixes #7\n',
+          [`${HEAD}:openspec/changes/archive/2026-11-24-alpha/design.md`]: '# Design\n',
+          [`${HEAD}:openspec/changes/archive/2026-11-24-alpha/tasks.md`]: '- [x] 1.1 Done\n',
+        },
+      },
+      statuses: [
+        ...newerStatuses,
+        {
+          context: 'dsh-studio/closeout',
+          state: 'success',
+          created_at: new Date(NOW - 2 * 60_000).toISOString(),
+        },
+      ],
+      releaseView: () =>
+        ok(
+          JSON.stringify({
+            tagName: 'v7.10.1',
+            url: 'https://github.com/owner/repo/releases/tag/v7.10.1',
+            isDraft: false,
+          }),
+        ),
+      tagTarget: () => COMMIT,
+      runList: () => ok('[]'),
+      recoveryRuns: [
+        {
+          databaseId: 12,
+          status: 'completed',
+          conclusion: 'success',
+          createdAt: new Date(NOW).toISOString(),
+          url: 'https://github.com/owner/repo/actions/runs/12',
+          name: 'release',
+          headSha: advanced,
+          displayTitle: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+        },
+      ],
+      runView: () =>
+        ok(
+          JSON.stringify({
+            jobs: [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+          }),
+        ),
+      issueView: () => ok(JSON.stringify({ number: 7, state: 'OPEN', labels: [] })),
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const tool = toolFor(root, stub, config)
+    const result = (await tool.execute({ action: 'plan' }, EXEC)) as {
+      plan: {
+        decision: string
+        version?: string
+        blockers: string[]
+        recovery?: unknown
+      }
+    }
+    expect(result.plan.decision).toBe('planned')
+    expect(result.plan.version).toBe('7.10.2')
+    expect(result.plan.blockers).toEqual([])
+    expect(result.plan.recovery).toBeUndefined()
+    expect(
+      stub.calls.filter(
+        (call) =>
+          call.command === 'gh' &&
+          call.args[0] === 'api' &&
+          (call.args[1] ?? '').includes('/statuses?'),
+      ),
+    ).toHaveLength(2)
     expect(
       stub.calls.some(
         (call) =>
