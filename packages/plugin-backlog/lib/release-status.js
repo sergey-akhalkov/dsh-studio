@@ -740,7 +740,6 @@ export async function observeRelease(input) {
     // Closeout is proved only by a close-issues job success in the original push
     // run or a verified later recovery dispatch for the original SHA.
     const closeoutConfirmed = closeoutEvidence.status === 'confirmed';
-    const recoveryHistoryUnresolved = recoveryHistoryUnavailable !== undefined && !closeoutConfirmed;
     const persistedFailureRun = state.workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(state.workflowRun.conclusion)
         ? state.workflowRun
         : undefined;
@@ -756,7 +755,8 @@ export async function observeRelease(input) {
             (chosenRecovery !== undefined ? undefined : (persistedFailureRun ?? attemptFailureRun)));
     const workflowForState = failureRun ?? workflowRun ?? state.workflowRun;
     const tagAtCommit = tag.exists && tag.conflict === undefined && tag.target === commit;
-    if (uncertain.length > 0 && (failureRun === undefined || recoveryHistoryUnresolved)) {
+    // A confirmed failure escalates even while recovery history is unreadable.
+    if (uncertain.length > 0 && failureRun === undefined) {
         return {
             found: true,
             phase: state.phase,
