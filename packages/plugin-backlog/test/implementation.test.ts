@@ -5398,6 +5398,8 @@ function releaseSharedStub(input: {
     readonly proposal: string
     readonly specs?: Readonly<Record<string, string>>
     readonly fixes?: readonly number[]
+    readonly design?: string
+    readonly tasks?: string
   }>
   readonly merged?: readonly unknown[]
   readonly open?: readonly unknown[]
@@ -5680,14 +5682,16 @@ function releaseSharedStub(input: {
               : preparedVersion
         return ok(JSON.stringify({ version }))
       }
-      if (path.endsWith('/design.md')) return ok('# Design\n')
-      if (path.endsWith('/tasks.md')) return ok('- [x] 1.1 Done\n')
       for (const entry of archived) {
         if (path === `${entry.directory}/proposal.md`) return ok(entry.proposal)
+        if (path === `${entry.directory}/design.md`) return ok(entry.design ?? '# Design\n')
+        if (path === `${entry.directory}/tasks.md`) return ok(entry.tasks ?? '- [x] 1.1 Done\n')
         for (const [name, body] of Object.entries(entry.specs ?? {})) {
           if (path === `${entry.directory}/${name}`) return ok(body)
         }
       }
+      if (path.endsWith('/design.md')) return ok('# Design\n')
+      if (path.endsWith('/tasks.md')) return ok('- [x] 1.1 Done\n')
       return failed('no such path')
     }
     if (command === 'git' && args[0] === 'log') {
@@ -5910,6 +5914,68 @@ describe('release planning', () => {
     expect(stopped.action).toBe('stop')
     expect(stopped.major).toContain('removed requirement')
   })
+
+  it.each([
+    [
+      'a multiline compatibility concern in a commit body',
+      {
+        commits: [
+          {
+            sha: RELEASE_DIRECT.sha,
+            subject: 'feat: extend CLI',
+            body: 'Unresolved compatibility concern:\nLegacy clients will fail.',
+          },
+        ],
+      },
+      'Legacy clients will fail.',
+    ],
+    [
+      'a multiline Markdown compatibility concern in an archived proposal',
+      {
+        commits: [RELEASE_DIRECT],
+        archived: [
+          {
+            directory: 'openspec/changes/archive/2026-12-22-alpha',
+            proposal:
+              '# Proposal\n\n## What Changes\n\n- **Unresolved compatibility concern:**\n  Legacy clients will fail.\n',
+            specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- the new API\n' },
+          },
+        ],
+      },
+      'Legacy clients will fail.',
+    ],
+    [
+      'a breaking declaration in an archived design',
+      {
+        commits: [RELEASE_DIRECT],
+        archived: [
+          {
+            directory: 'openspec/changes/archive/2026-12-22-alpha',
+            proposal: '# Proposal\n\n## What Changes\n\n- the new export API\n',
+            design:
+              '# Design\n\n## Risks / Trade-offs\n\n- **BREAKING CHANGE:** The legacy export API has been removed.\n',
+            specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- the new API\n' },
+          },
+        ],
+      },
+      'alpha declares a breaking change',
+    ],
+  ] as const)(
+    'stops shipped backlog_implementation release on %s',
+    async (_label, input, expected) => {
+      const root = await tempRoot()
+      const stub = releaseSharedStub(input)
+      const tool = implementationTool(root, { git: stub, gh: stub, openspec: stub })
+      const result = (await tool.execute({ action: 'release' }, EXEC)) as {
+        action: string
+        reason: string
+        classification: string
+      }
+      expect(result.action).toBe('stop')
+      expect(result.classification).toBe('breaking')
+      expect(result.reason).toContain(expected)
+    },
+  )
 
   it('excludes open implementation pull requests and defers for a competing release pull request', async () => {
     const root = await tempRoot()

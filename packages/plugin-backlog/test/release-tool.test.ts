@@ -66,6 +66,13 @@ function planStub(extra?: {
   readonly repoView?: () => CommandResult
   readonly logSubject?: string
   readonly logBody?: string
+  readonly archived?: ReadonlyArray<{
+    readonly directory: string
+    readonly proposal: string
+    readonly design?: string
+    readonly tasks?: string
+    readonly specs?: Readonly<Record<string, string>>
+  }>
   readonly incidentIssues?: Array<Record<string, unknown>>
   readonly tagTarget?: () => string | undefined
   readonly recoveryRuns?: readonly Readonly<Record<string, unknown>>[]
@@ -204,6 +211,14 @@ function planStub(extra?: {
         return ok(extra.accepted.files[spec] ?? '')
       }
       const path = spec.slice(spec.indexOf(':') + 1)
+      for (const entry of extra?.archived ?? []) {
+        if (path === `${entry.directory}/proposal.md`) return ok(entry.proposal)
+        if (path === `${entry.directory}/design.md`) return ok(entry.design ?? '# Design\n')
+        if (path === `${entry.directory}/tasks.md`) return ok(entry.tasks ?? '- [x] 1.1 Done\n')
+        for (const [name, body] of Object.entries(entry.specs ?? {})) {
+          if (path === `${entry.directory}/${name}`) return ok(body)
+        }
+      }
       if (path === 'package.json' || path === 'packages/setup/package.json') {
         return ok(JSON.stringify({ version: '1.2.3' }))
       }
@@ -211,6 +226,9 @@ function planStub(extra?: {
     }
     if (args[0] === 'log') {
       if (args.includes('--diff-filter=A')) {
+        if (extra?.archived !== undefined) {
+          return ok(extra.archived.map((entry) => `\n${entry.directory}/proposal.md\n`).join(''))
+        }
         return ok(
           extra?.accepted !== undefined &&
             args.some(
@@ -232,7 +250,18 @@ function planStub(extra?: {
       return ok(`${HEAD}\x1f${extra.logSubject}\x1e\n`)
     }
     if (args[0] === 'diff') return ok('docs/releasing.md\n')
-    if (args[0] === 'ls-tree') return ok('')
+    if (args[0] === 'ls-tree') {
+      const prefix = args.at(-1) ?? ''
+      return ok(
+        (extra?.archived ?? [])
+          .flatMap((entry) =>
+            Object.keys(entry.specs ?? {}).map((name) => `${entry.directory}/${name}`),
+          )
+          .filter((path) => path.startsWith(prefix))
+          .map((path) => `${path}\n`)
+          .join(''),
+      )
+    }
     if (args[0] === 'tag') return ok('v1.2.3\n')
     return failed(`unexpected git ${args.join(' ')}`)
   })
@@ -776,6 +805,82 @@ describe('backlog_release Host tool', () => {
     expect(state?.escalation?.issue).toBe(55)
     expect(incidentIssues).toHaveLength(1)
     expect(String(incidentIssues[0]?.body)).toContain('release-incident')
+  })
+
+  it.each([
+    [
+      'an archived proposal',
+      {
+        logSubject: 'feat: extend CLI',
+        archived: [
+          {
+            directory: 'openspec/changes/archive/2026-12-22-alpha',
+            proposal:
+              '# Proposal\n\n## What Changes\n\n- **Unresolved compatibility concern:**\n  Legacy clients will fail.\n',
+            specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- the new API\n' },
+          },
+        ],
+      },
+    ],
+    [
+      'a commit body',
+      {
+        logSubject: 'feat: extend CLI',
+        logBody: 'Unresolved compatibility concern:\nLegacy clients will fail.',
+      },
+    ],
+  ] as const)(
+    'blocks a multiline compatibility concern in %s through shipped backlog_release plan',
+    async (_label, extra) => {
+      const root = await tempRoot()
+      const stub = planStub(extra)
+      const config = parseBacklogConfig(
+        JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+        root,
+      )
+      const tool = toolFor(root, stub, config)
+      const result = (await tool.execute({ action: 'plan' }, EXEC)) as {
+        plan: {
+          decision: string
+          classification: string
+          bump?: string
+          version?: string
+          blockers: string[]
+        }
+      }
+      expect(result.plan.decision).toBe('blocked')
+      expect(result.plan.classification).toBe('breaking')
+      expect(result.plan.bump).toBeUndefined()
+      expect(result.plan.version).toBeUndefined()
+      expect(result.plan.blockers.join(' ')).toContain('Legacy clients will fail.')
+    },
+  )
+
+  it('blocks a breaking declaration in archived design.md through shipped backlog_release plan', async () => {
+    const root = await tempRoot()
+    const stub = planStub({
+      logSubject: 'feat: extend CLI',
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-alpha',
+          proposal: '# Proposal\n\n## What Changes\n\n- the new export API\n',
+          design:
+            '# Design\n\n## Risks / Trade-offs\n\n- **BREAKING CHANGE:** The legacy export API has been removed.\n',
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- the new API\n' },
+        },
+      ],
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const tool = toolFor(root, stub, config)
+    const result = (await tool.execute({ action: 'plan' }, EXEC)) as {
+      plan: { decision: string; classification: string; blockers: string[] }
+    }
+    expect(result.plan.decision).toBe('blocked')
+    expect(result.plan.classification).toBe('breaking')
+    expect(result.plan.blockers.join(' ')).toContain('alpha declares a breaking change')
   })
 
   it('ignores a quoted task marker in an ordinary planning message', async () => {
