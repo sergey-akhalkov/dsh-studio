@@ -472,63 +472,86 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** Workspace package names from the planned head H, before preparation can mutate the tree. */
-async function plannedWorkspacePackageNames(
-  input: { readonly root: string; readonly git: CommandRunner; readonly head: string },
+interface PlannedManifest {
+  readonly path: string
+  readonly manifest: Record<string, unknown>
+}
+
+type PlannedManifests =
+  | { readonly ok: true; readonly entries: readonly PlannedManifest[] }
+  | { readonly ok: false; readonly problem: string }
+
+/** Every tracked manifest at H, read before preparation can mutate the tree. */
+async function plannedManifests(
+  input: { readonly git: CommandRunner; readonly head: string },
   options: { readonly cwd: string; readonly signal?: AbortSignal },
-): Promise<ReadonlySet<string>> {
-  const packageDirs = await readdir(join(input.root, 'packages'), { withFileTypes: true }).catch(
-    () => [],
+): Promise<PlannedManifests> {
+  const listed = await input.git.run(
+    'git',
+    ['ls-tree', '-r', '-z', '--name-only', input.head, '--', 'package.json', 'packages'],
+    options,
   )
-  const names = new Set<string>()
-  for (const entry of packageDirs) {
-    if (!entry.isDirectory() || entry.name === 'setup') continue
-    const shown = await input.git.run(
-      'git',
-      ['show', `${input.head}:packages/${entry.name}/package.json`],
-      options,
-    )
-    if (shown.exitCode !== 0) continue
-    try {
-      const parsed: unknown = JSON.parse(shown.stdout)
-      if (isRecord(parsed) && typeof parsed.name === 'string') names.add(parsed.name)
-    } catch {
-      // A missing or unreadable manifest is reported by the version check.
+  if (listed.exitCode !== 0) {
+    return {
+      ok: false,
+      problem: `the tracked manifests at ${input.head} could not be listed: ${firstLine(listed.stderr)}`,
     }
+  }
+  const paths = listed.stdout
+    .split('\0')
+    .filter((path) => /^(?:package\.json|packages\/[^/]+\/package\.json)$/u.test(path))
+  const entries: PlannedManifest[] = []
+  for (const path of paths) {
+    const shown = await input.git.run('git', ['show', `${input.head}:${path}`], options)
+    if (shown.exitCode !== 0) {
+      return {
+        ok: false,
+        problem: `the manifest ${path} at ${input.head} could not be read: ${firstLine(shown.stderr)}`,
+      }
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(shown.stdout)
+    } catch {
+      return { ok: false, problem: `the manifest ${path} at ${input.head} is not valid JSON` }
+    }
+    if (!isRecord(parsed)) {
+      return { ok: false, problem: `the manifest ${path} at ${input.head} is not an object` }
+    }
+    if (path !== 'package.json' && (typeof parsed.name !== 'string' || parsed.name.length === 0)) {
+      return { ok: false, problem: `the manifest ${path} at ${input.head} has no package name` }
+    }
+    entries.push({ path, manifest: parsed })
+  }
+  return { ok: true, entries }
+}
+
+/** The confirmed workspace package names from H. */
+function plannedWorkspacePackageNames(manifests: readonly PlannedManifest[]): ReadonlySet<string> {
+  const names = new Set<string>()
+  for (const { path, manifest } of manifests) {
+    const match = /^packages\/([^/]+)\/package\.json$/u.exec(path)
+    if (match?.[1] === undefined || match[1] === 'setup') continue
+    if (typeof manifest.name === 'string') names.add(manifest.name)
   }
   return names
 }
 
 /** Plugin manifests of the planned head H, selected as the generator selects packages. */
-async function plannedRuntimePlugins(
-  input: { readonly root: string; readonly git: CommandRunner; readonly head: string },
-  options: { readonly cwd: string; readonly signal?: AbortSignal },
-): Promise<RuntimePlugin[]> {
-  const packagesRoot = join(input.root, 'packages')
-  const listed = await readdir(packagesRoot, { withFileTypes: true }).catch(() => [])
-  const entries = listed
-    .filter((entry) => entry.isDirectory() && entry.name !== 'setup')
-    .sort((left, right) => left.name.localeCompare(right.name))
+function plannedRuntimePlugins(
+  root: string,
+  manifests: readonly PlannedManifest[],
+): RuntimePlugin[] {
+  const packagesRoot = join(root, 'packages')
   const plugins: RuntimePlugin[] = []
-  for (const entry of entries) {
-    const shown = await input.git.run(
-      'git',
-      ['show', `${input.head}:packages/${entry.name}/package.json`],
-      options,
-    )
-    if (shown.exitCode !== 0) continue
-    let manifest: unknown
-    try {
-      manifest = JSON.parse(shown.stdout)
-    } catch {
-      continue
-    }
-    if (!isRecord(manifest)) continue
+  for (const { path, manifest } of manifests) {
+    const match = /^packages\/([^/]+)\/package\.json$/u.exec(path)
+    if (match?.[1] === undefined || match[1] === 'setup') continue
     const dsh = manifest.dsh
     if (!isRecord(dsh) || dsh.bundle === undefined) continue
-    plugins.push({ dir: join(packagesRoot, entry.name), manifest })
+    plugins.push({ dir: join(packagesRoot, match[1]), manifest })
   }
-  return plugins
+  return plugins.sort((left, right) => left.dir.localeCompare(right.dir))
 }
 
 type ExpectedText =
@@ -791,7 +814,9 @@ export async function prepareReleaseTree(
       'the automation checkout has uncommitted changes; release preparation needs a clean checkout',
     )
   }
-  const workspaceNames = await plannedWorkspacePackageNames(input, options)
+  const manifests = await plannedManifests(input, options)
+  if (!manifests.ok) return failed(input, notesPath, manifests.problem)
+  const workspaceNames = plannedWorkspacePackageNames(manifests.entries)
 
   if (!existsSync(join(input.root, 'node_modules'))) {
     const install = commandInvocation('pnpm', ['install', '--frozen-lockfile'])
@@ -804,7 +829,7 @@ export async function prepareReleaseTree(
       )
     }
   }
-  const plannedPlugins = await plannedRuntimePlugins(input, options)
+  const plannedPlugins = plannedRuntimePlugins(input.root, manifests.entries)
   const runtime = runtimeDependencyOutputs(input.root, plannedPlugins)
   const approved = approvedOutputsFor(approvedReleasePaths(input.root, version), runtime)
   const ownedAfterFailure = async (

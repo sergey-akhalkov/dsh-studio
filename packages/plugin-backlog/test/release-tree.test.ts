@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -204,6 +204,7 @@ interface TreeScenario {
   readonly headManifests?: Readonly<Record<string, Record<string, unknown>>>
   readonly baseLockfile?: string
   readonly missingHeadPaths?: readonly string[]
+  readonly failingHeadPaths?: readonly string[]
 }
 
 function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
@@ -214,6 +215,20 @@ function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
       return args.includes('-z')
         ? ok(input.status ?? statusOf(DEFAULT_STATUS))
         : ok(input.clean ?? '')
+    }
+    if (args[0] === 'ls-tree') {
+      const paths = ['package.json']
+      try {
+        for (const entry of readdirSync(join(fixtureRoot, 'packages'), { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue
+          const path = `packages/${entry.name}/package.json`
+          if (input.missingHeadPaths?.includes(path) === true) continue
+          if (existsSync(join(fixtureRoot, ...path.split('/')))) paths.push(path)
+        }
+      } catch {
+        // A workspace without packages still has its root manifest.
+      }
+      return ok(`${paths.join('\0')}\0`)
     }
     if (args[0] === 'show' && (args[1] ?? '').startsWith(`${TREE}:`)) {
       const path = (args[1] ?? '').slice(TREE.length + 1)
@@ -227,6 +242,7 @@ function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
       const spec = args[1] ?? ''
       const path = spec.slice(spec.indexOf(':') + 1)
       if (input.missingHeadPaths?.includes(path) === true) return failed('missing')
+      if (input.failingHeadPaths?.includes(path) === true) return failed('unreadable')
       if (input.headManifests?.[path] !== undefined) {
         return ok(`${JSON.stringify(input.headManifests[path], null, 2)}\n`)
       }
@@ -736,6 +752,56 @@ describe('prepared release tree', () => {
     )
     expect(await readFile(lockfileFile, 'utf8')).toBe(partialLockfile)
     expect(await readFile(foreignFile, 'utf8')).toBe(foreign)
+  })
+
+  it('aborts before preparation when a tracked package manifest at H cannot be read', async () => {
+    const root = await workspace()
+    const foreignPath = 'packages/plugin-backlog/package.json'
+    await writeManifest(root, foreignPath, '6.1.1', undefined, '@dsh-studio/plugin-backlog')
+    const headRoot = {
+      name: 'dsh-studio',
+      version: '6.1.0',
+      dependencies: { '@dsh-studio/plugin-backlog': '6.1.0' },
+    }
+    const foreignRoot = `${JSON.stringify({ ...headRoot, version: '6.1.1' }, null, 2)}\n`
+    const rootManifestFile = join(root, 'package.json')
+    await writeFile(rootManifestFile, foreignRoot, 'utf8')
+    const fixture = treeFixture({
+      headManifests: {
+        'package.json': headRoot,
+        'packages/plugin-backlog/package.json': {
+          name: '@dsh-studio/plugin-backlog',
+          version: '6.1.0',
+        },
+      },
+      failingHeadPaths: [foreignPath],
+      status: statusOf([
+        [' M', 'package.json'],
+        [' M', 'packages/plugin-x/package.json'],
+        [' M', 'packages/plugin-backlog/package.json'],
+        [' M', 'packages/setup/package.json'],
+        ['??', 'docs/release-notes/v6.1.1.md'],
+      ]),
+    })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain(foreignPath)
+    expect(tree.reason).toContain('could not be read')
+    expect(fixture.runner.calls).toEqual([])
+    expect(tree.owned).toEqual({})
+    expect(
+      fixture.git.calls.some((call) => call.args[0] === 'status' && call.args.includes('-z')),
+    ).toBe(false)
+    expect(fixture.git.calls.some((call) => call.args[0] === 'write-tree')).toBe(false)
+    expect(await readFile(rootManifestFile, 'utf8')).toBe(foreignRoot)
+    expect(existsSync(join(root, 'docs/release-notes/v6.1.1.md'))).toBe(false)
   })
 
   it('refuses plugin-hindsight declaration-source output before tree formation', async () => {
