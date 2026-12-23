@@ -3,14 +3,14 @@
   "change": "review-changes-before-merge",
   "scope": "task",
   "taskId": "6b789aca4480f937",
-  "digest": "959adad982fe8be725fdc0490b1383dff38191986b1416cfe1b02dffa8ca9512",
-  "worktreeDigest": "bfab0ff27237367d46e03f1860ced663133c0107f1e05688e19daa1e9da4b71f",
+  "digest": "739ae8681274f4480244ecc8b33b777065e23da13b81d911f173b6e1dd8b51e6",
+  "worktreeDigest": "ae66cf17c4319511aeb6a08cafe1151a855896b302533d8a1c695348a28d2dbc",
   "verdict": "PASS",
   "findings": [],
   "target": {
     "provider": "spawn",
-    "model": "gpt-6.3-astra",
-    "reasoningEffort": "xhigh"
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
   },
-  "time": "2026-12-23T16:28:41.377Z"
+  "time": "2026-12-23T22:30:52.565Z"
 }
