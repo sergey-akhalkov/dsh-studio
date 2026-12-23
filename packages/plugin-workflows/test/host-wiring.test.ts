@@ -265,6 +265,81 @@ describe('managed merge host services', () => {
     }
   })
 
+  it('records review-required before aborting an actual managed merge conflict', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: workspace, encoding: 'utf8' }).trim()
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(join(workspace, 'conflict.txt'), 'base\n', 'utf8')
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '- [ ] 1.1 Task\n',
+      'utf8',
+    )
+    git('add', '-A')
+    git('commit', '-m', 'base')
+    git('branch', 'automation/impl/auth')
+    git('checkout', 'automation/impl/auth')
+    await writeFile(join(workspace, 'conflict.txt'), 'branch side\n', 'utf8')
+    git('add', '-A')
+    git('commit', '-m', 'branch edit')
+    const branchHead = git('rev-parse', 'HEAD')
+    git('checkout', 'main')
+    await writeFile(join(workspace, 'conflict.txt'), 'main side\n', 'utf8')
+    git('add', '-A')
+    git('commit', '-m', 'main edit')
+    const baseHead = git('rev-parse', 'HEAD')
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const gate = (host.ctx.get as (name: string) => unknown)('workflowsMergeGate') as {
+      authorize: (input: unknown) => Promise<{ ok: boolean }>
+    }
+    const original = gate.authorize
+    gate.authorize = async () => ({ ok: true })
+    try {
+      const payload = {
+        agent: host.agent,
+        callId: 'call-managed-conflict',
+        name: 'pwsh',
+        arguments: { command: 'git merge automation/impl/auth' },
+      }
+      expect(
+        await host.emit('tools/pre-execute', payload, async () => ({ kind: 'continue' })),
+      ).toEqual({ kind: 'continue' })
+      const result = await host.emit(
+        'tools/execute',
+        { ...payload, signal: new AbortController().signal },
+        async () => ({ isError: false }),
+      )
+      expect(result).toMatchObject({ isError: true })
+    } finally {
+      gate.authorize = original
+    }
+    expect(() => git('rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
+    const { readMergeState } = await import('../src/host/merge-authorization.ts')
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: {
+        state: 'review-required',
+        baseRef: 'main',
+        baseHead,
+        branchHead,
+        conflictAt: { baseHead, branchHead },
+      },
+    })
+    const restarted = fakeHost(workspace)
+    apply(restarted.ctx as never)
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'review-required', conflictAt: { baseHead, branchHead } },
+    })
+  })
+
   it('refuses a managed merge when its initial classification changes before execution', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
@@ -18925,6 +19000,15 @@ describe('lane root guard and liveness', { timeout: 120_000 }, () => {
     expect(afterRestart.detail).toContain('not included in branch')
     execFileSync('git', ['merge', '--ff-only', laneHead], { cwd: workspace, stdio: 'ignore' })
     expect(await hostIntegrationReadiness(restarted)).toMatchObject({ ready: true })
+    // Losing the handoff file after the worker settled and its reservation was
+    // released still leaves the recorded lane assignment unfinished.
+    await rm(join(workspace, '.dsh', 'workflows', 'lane-handoff', 'auth.json'), {
+      force: true,
+    })
+    const afterLoss = await engineGateHost(workspace, options, config)
+    const lost = await hostIntegrationReadiness(afterLoss)
+    expect(lost.ready).toBe(false)
+    expect(lost.detail).toContain('delivered no head')
   })
 
   it('keeps readiness blocked for a late commit and its resumed follow-up until both merge', async () => {

@@ -311,6 +311,8 @@ async function readStateJson<T>(file: string): Promise<T | undefined> {
 /** One pull-request review as GitHub reports it: the CLI may report a string id. */
 export interface OwnerReview {
   readonly id: number | string
+  /** The GraphQL review node id when GitHub reports the REST numeric id as `id`. */
+  readonly nodeId?: string
   readonly login: string
   readonly state: string
   readonly commitId: string
@@ -1818,12 +1820,16 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     )
   }
   let preparedRevision = input.sha
-  // The lock is this run's authority over the checkout's refs: verify it again
-  // immediately before each ref write, at the exact revision the selection
-  // verified, never at a freshly read HEAD.
+  let guardCheckout: string | undefined
+  // The lock stays in the shared root; once the dedicated worktree exists, its
+  // branch and prepared revision are checked at that worktree, never at the
+  // shared checkout's unrelated HEAD.
   const guardRefs = async (action: string): Promise<void> => {
     const refused = await checkoutRefusal({
       root: input.root,
+      ...(guardCheckout === undefined
+        ? {}
+        : { checkout: guardCheckout, expectedBranch: implementationBranch(input.change) }),
       runId: input.runId,
       git: input.git,
       job: PUBLICATION_JOB,
@@ -1870,8 +1876,9 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     guard: guardRefs,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
-  if (isDirect) preparedRevision = baseRevision
   if (isDirect) {
+    guardCheckout = workspace
+    preparedRevision = baseRevision
     const workspaceOptions = {
       cwd: workspace,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -5167,8 +5174,14 @@ async function confirmArchiveHead(
       if (!isRecord(entry)) continue
       const author = isRecord(entry.author) ? entry.author.login : undefined
       const commit = isRecord(entry.commit) ? entry.commit.oid : undefined
+      const rawId =
+        typeof entry.id === 'number' || typeof entry.id === 'string'
+          ? entry.id
+          : typeof entry.node_id === 'string'
+            ? entry.node_id
+            : undefined
       if (
-        (typeof entry.id !== 'number' && typeof entry.id !== 'string') ||
+        rawId === undefined ||
         typeof author !== 'string' ||
         typeof entry.state !== 'string' ||
         typeof commit !== 'string' ||
@@ -5176,8 +5189,15 @@ async function confirmArchiveHead(
       ) {
         continue
       }
+      const nodeId =
+        typeof entry.node_id === 'string'
+          ? entry.node_id
+          : typeof entry.id === 'string' && !/^\d+$/u.test(entry.id)
+            ? entry.id
+            : undefined
       reviews.push({
-        id: entry.id,
+        id: rawId,
+        ...(nodeId === undefined ? {} : { nodeId }),
         login: author,
         state: entry.state,
         commitId: commit,
@@ -5188,9 +5208,14 @@ async function confirmArchiveHead(
   }
   // The saved approval is a specific review identity: a dismissed review is
   // never replaced by an older APPROVED review still present in the history.
+  const savedIds = new Set([
+    String(approval.reviewId),
+    ...(approval.nodeId === undefined ? [] : [String(approval.nodeId)]),
+  ])
   const saved = reviews.find(
     (review) =>
-      String(review.id) === String(approval.reviewId) &&
+      (savedIds.has(String(review.id)) ||
+        (review.nodeId !== undefined && savedIds.has(String(review.nodeId)))) &&
       review.login === identity.ownerLogin &&
       !isAppLogin(review.login, identity.appLogin) &&
       review.state === 'APPROVED' &&

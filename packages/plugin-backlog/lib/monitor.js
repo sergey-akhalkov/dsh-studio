@@ -527,7 +527,9 @@ function decideEntry(entry, input) {
     const remarks = outstandingRemarks(entry, input.identity);
     const archive = kind.kind === 'implementation' ? entry.monitor?.archive : undefined;
     const conflictObligation = kind.kind === 'implementation' && entry.integrationStatus?.state === 'review-required';
-    const remarksDeferred = conflictObligation && entry.localConflictResolution !== 'resolved';
+    const conflictDetected = kind.kind === 'implementation' &&
+        (conflictObligation || entry.pullRequest.mergeable === 'CONFLICTING');
+    const remarksDeferred = conflictDetected && entry.localConflictResolution !== 'resolved';
     const base = {
         number: entry.pullRequest.number,
         kind: kind.kind,
@@ -595,6 +597,26 @@ function decideEntry(entry, input) {
             action: 'unarchive',
             reasons: [
                 'an unconfirmed owner remark blocks the archive merge; restore the change and reply before another archive cycle',
+            ],
+            ignored,
+        };
+    }
+    if (conflictObligation && entry.localConflictResolution === 'resolved') {
+        if (archive !== undefined) {
+            return {
+                ...base,
+                action: 'unarchive',
+                reasons: [
+                    'the archived branch carries a completed local conflict resolution; restore the active change, keep the conflict obligation, and publish the resolution by an ordinary push',
+                ],
+                ignored,
+            };
+        }
+        return {
+            ...base,
+            action: 'update',
+            reasons: [
+                'the recorded conflict has a confirmed completed local resolution that is not published yet; the ordinary update push publishes it and requires a fresh integration PASS',
             ],
             ignored,
         };
@@ -714,16 +736,12 @@ function decideEntry(entry, input) {
         }
     }
     if (archive === undefined && (presentation === undefined || presentation.headSha !== head)) {
-        if (presentation !== undefined &&
-            kind.kind !== 'dependency' &&
-            (!green || entry.receipt !== 'match')) {
+        if (presentation !== undefined && kind.kind !== 'dependency' && !green) {
             return {
                 ...base,
                 action: 'wait',
                 reasons: [
-                    !green
-                        ? 'the changed head has no green check set yet; revalidate before a new presentation'
-                        : 'the changed head has no current verified receipt; revalidate before a new presentation',
+                    'the changed head has no green check set yet; revalidate before a new presentation',
                 ],
                 ignored,
             };
@@ -1271,6 +1289,7 @@ async function readReviews(api, repository, token, pullRequest, signal) {
         }
         reviews.push({
             id: entry.id,
+            ...(typeof entry.node_id === 'string' ? { nodeId: entry.node_id } : {}),
             login: user.login,
             account: {
                 login: user.login,
@@ -1773,6 +1792,7 @@ async function recordApplyCompleted(input) {
 function approvalRecordOf(review, identity) {
     return {
         reviewId: review.id,
+        ...(review.nodeId === undefined ? {} : { nodeId: review.nodeId }),
         commitSha: review.commitId,
         approvedAt: review.submittedAt,
         reviewerLogin: identity.ownerLogin,

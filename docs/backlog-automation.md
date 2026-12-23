@@ -749,8 +749,11 @@ attempted base and branch pair and is not cleared by a CI result change.
 An archived branch with a post-archive conflict or implementation edit is restored through the
 unarchive path: only the archive commit's own spec sync is reversed (three-way against the current
 spec, preserving independently edited neighboring context), intervening base changes and
-conflict evidence are preserved, and new approvals, fresh covering integration PASS, new archive,
-and approval of the resulting head are required.
+conflict evidence are preserved, and new presentations and owner approval are required. A verified
+clean chain of the standard archive (H2), exact automatic base merge (H3), and verified unarchive
+(H4) preserves the existing integration PASS with zero additional integration rounds; any
+implementation or plan edit, or resolved conflict, still requires a fresh covering integration
+PASS before the new archive and approval of the resulting head.
 
 Immediately before `gh pr merge` of an implementation pull request the monitor re-reads the live
 PR source and base heads, checks the local branch and fetched base, and calls

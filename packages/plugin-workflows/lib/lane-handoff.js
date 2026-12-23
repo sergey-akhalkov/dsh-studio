@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
 import { workspaceFilePresence } from './evidence.js';
 import { laneRootReservations, markLaneRootHandoffOwner } from './lane-roots.js';
+import { retiredLaneAssignments } from './retired-roots.js';
 /**
  * The durable lane handoff beside the review store. A dispatched worker lane is
  * recorded when its worker starts; its delivered head is recorded from the
@@ -136,6 +137,14 @@ export async function readLaneHandoffWithReservations(workspace, change) {
         const covered = read.entries.some((entry) => entry.lane === lane &&
             (entry.reservation === reservation.callId || entry.assignment === reservation.callId));
         if (!covered)
+            missing.add(lane);
+    }
+    const retired = await retiredLaneAssignments(workspace, change);
+    if (!retired.ok)
+        return retired;
+    for (const lane of retired.lanes) {
+        const delivered = read.entries.some((entry) => entry.lane === lane && entry.head !== undefined);
+        if (!delivered)
             missing.add(lane);
     }
     if (missing.size === 0)

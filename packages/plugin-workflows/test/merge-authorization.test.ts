@@ -1076,6 +1076,69 @@ Added body.
     expect(baseHead).toBeTruthy()
     expect(archivedHead).toBeTruthy()
   })
+
+  it('preserves a PASS across the verified archive, automatic base update, and unarchive chain', async () => {
+    const root = await repository()
+    await write(root, 'openspec/specs/workflows/spec.md', MAIN_SPEC)
+    await plan(root)
+    await approval(root)
+    await write(root, 'openspec/changes/auth/specs/workflows/spec.md', DELTA)
+    const reviewed = await commit(root, 'reviewed change')
+    await specPass(root)
+    await integrationPass(root, reviewed)
+    git(root, 'branch', 'work', reviewed)
+    await write(root, 'base.txt', 'base\n')
+    const baseHead = await commit(root, 'base advance')
+    git(root, 'checkout', 'work')
+    await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
+    git(root, 'mv', 'openspec/changes/auth', 'openspec/changes/archive/2026-01-01-auth')
+    await write(root, 'openspec/specs/workflows/spec.md', EXPECTED)
+    const archived = await commit(root, 'standard archive')
+    git(root, 'merge', '--no-ff', '--no-edit', baseHead)
+    const combined = git(root, 'rev-parse', 'HEAD')
+    git(root, 'mv', 'openspec/changes/archive/2026-01-01-auth', 'openspec/changes/auth')
+    await write(root, 'openspec/specs/workflows/spec.md', MAIN_SPEC)
+    const restored = await commit(root, 'restore change')
+    expect(
+      await verifyIntegrationCoverage({
+        workspace: root,
+        change: 'auth',
+        baseRef: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: true, cleanTransition: true })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
+    expect(archived).not.toBe(reviewed)
+    expect(combined).not.toBe(archived)
+    expect(restored).not.toBe(combined)
+    await write(root, 'base.txt', 'changed after restoration\n')
+    await commit(root, 'unreviewed implementation edit')
+    expect(
+      await verifyIntegrationCoverage({
+        workspace: root,
+        change: 'auth',
+        baseRef: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false })
+  })
 })
 
 describe('managed merge authorization', () => {

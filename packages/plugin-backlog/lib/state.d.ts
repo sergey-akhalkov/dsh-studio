@@ -221,6 +221,8 @@ export declare function readPresentation(root: string, pullRequest: number): Pro
 export interface ApprovalRecord {
     /** The GitHub review id: the REST API numbers it, the CLI may report a string. */
     readonly reviewId: number | string;
+    /** The GraphQL review node id of the same review, when both are known. */
+    readonly nodeId?: string;
     readonly commitSha: string;
     readonly approvedAt: string;
 }

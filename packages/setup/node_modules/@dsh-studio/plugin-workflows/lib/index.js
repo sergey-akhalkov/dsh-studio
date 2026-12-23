@@ -37,12 +37,13 @@ import { WorkflowHealth } from './health.js';
 import { HostAuth } from './host-auth.js';
 import { advanceIntake } from './intake.js';
 import { integrationConformanceStatus, integrationFreshReviewRemedy, } from './integration-conformance.js';
+import { integrationConformanceRecordError } from './spec-conformance.js';
 import { evaluateIntegrationReadiness, integrationLiveFallbackRefusal, settledTaskUnitKey, } from './integration-readiness.js';
 import { involvementSnapshot, mergeInvolvement, readInvolvement, readInvolvementResult, } from './involvement.js';
 import { Journal, MAX_RECORD_BYTES, workflowsDirectory, } from './journal.js';
 import { readLaneHandoffWithReservations, recordLaneDelivery, recordLaneDispatch, recordProvisionalLaneDispatch, rollbackProvisionalLaneDispatch, } from './lane-handoff.js';
 import { bindLaneRootLaunchCall, LaneRootStoreError, laneRootOfChild, laneRootReservationOfChild, laneRootReservations, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
-import { authorizeMerge, conflictObligationStatus, mergeStateStatusOf, readMergeState, reconcileConflictObligation, runManagedBaseUpdate, verifyCleanIntegrationCoverage, verifyIntegrationCoverage, } from './merge-authorization.js';
+import { authorizeMerge, conflictObligationStatus, mergeStateStatusOf, readMergeState, reconcileConflictObligation, runManagedBaseUpdate, verifyCleanIntegrationCoverage, verifyIntegrationCoverage, writeMergeState, } from './merge-authorization.js';
 import { WorkflowMutationQueue, } from './mutation-receipts.js';
 import { writeProgressNote } from './notes.js';
 import { bindingAcceptsProvider, checkpointGateIssue, checkpointRecordDigest, parityLoadIssues, portableTaskReview, readCheckpointRecord, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
@@ -12412,8 +12413,18 @@ export function apply(ctx, config = {}, observers) {
                             runGit: defaultGit,
                             ...(input.signal === undefined ? {} : { signal: input.signal }),
                         }).catch(() => ({ ok: false }));
-                        return clean.ok;
+                        if (!clean.ok)
+                            return false;
                     }
+                }
+                if (verdict === 'PASS') {
+                    const ledgerError = await integrationConformanceRecordError({
+                        workspace: input.workspace,
+                        change: name,
+                        record: record,
+                    }).catch(() => 'the integration conformance ledger could not be verified');
+                    if (ledgerError !== undefined)
+                        return false;
                 }
             }
             // The record must cover exactly this unit: stale section coverage is a
@@ -15053,10 +15064,42 @@ export function apply(ctx, config = {}, observers) {
                     }
                     if (mergeError !== undefined) {
                         const pendingOnError = await readPendingMergeHead();
+                        const conflictAt = {
+                            baseHead: pinnedBase,
+                            branchHead: pinnedBranch,
+                        };
+                        const recordObligation = async () => {
+                            const recorded = await writeMergeState(workspace, managed.change, {
+                                version: 1,
+                                baseRef: managed.base,
+                                baseHead: pinnedBase,
+                                branchHead: pinnedBranch,
+                                state: 'review-required',
+                                conflictAt,
+                            });
+                            if (!recorded.ok) {
+                                throw new Error(`RESULT_UNVERIFIED: the merge conflict could not be recorded (${recorded.reason}); the merge state was left untouched`);
+                            }
+                        };
                         // Never abort a foreign or unreadable merge state; only the merge
                         // this operation started (MERGE_HEAD === pinnedBranch) is ours.
+                        // The confirmed or uncertain recovery obligation is persisted first.
                         if (!pendingOnError.readable) {
+                            const recorded = await writeMergeState(workspace, managed.change, {
+                                version: 1,
+                                baseRef: managed.base,
+                                baseHead: pinnedBase,
+                                branchHead: pinnedBranch,
+                                state: 'review-required',
+                                conflictAt,
+                            }).catch(() => ({ ok: false, reason: 'the merge state write failed' }));
+                            if (!recorded.ok) {
+                                throw new Error(`RESULT_UNVERIFIED: the target worktree merge state is unreadable and the recovery obligation could not be recorded (${recorded.reason}); no merge state was aborted`);
+                            }
                             throw new Error('RESULT_UNVERIFIED: the target worktree merge state could not be read after a failed merge; no merge state was aborted');
+                        }
+                        if (pendingOnError.head !== undefined) {
+                            await recordObligation();
                         }
                         if (pendingOnError.head !== undefined && pendingOnError.head !== pinnedBranch) {
                             throw new Error('RESULT_UNVERIFIED: the target worktree has a foreign unfinished merge; it was left untouched');

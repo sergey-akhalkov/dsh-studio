@@ -5778,6 +5778,66 @@ describe('monitor write actions', () => {
     expect((await readMonitorRecord(current.root, 5))?.archive).toBeUndefined()
   })
 
+  it('re-presents a green new implementation head before its first receipt exists', () => {
+    const readyStatus = {
+      readiness: { ready: true, state: 'ready' as const, detail: '', remedy: '' },
+      state: 'ready' as const,
+    }
+    const decision = plan({
+      pullRequest: {
+        ...entry().pullRequest,
+        headRefName: 'automation/impl/auth',
+        headRefOid: NEXT,
+      },
+      presentation: { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 },
+      receipt: 'missing',
+      integrationStatus: readyStatus,
+      approval: { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT },
+    })
+    expect(decision?.action).toBe('present')
+  })
+
+  it('defers remarks and publishes a completed conflict resolution regardless of mergeable', () => {
+    const readyStatus = {
+      readiness: { ready: true, state: 'ready' as const, detail: '', remedy: '' },
+      state: 'ready' as const,
+    }
+    const implementation = {
+      ...entry().pullRequest,
+      headRefName: 'automation/impl/auth',
+    }
+    const remarkEntry = plan({
+      pullRequest: { ...implementation, mergeable: 'CONFLICTING' },
+      integrationStatus: readyStatus,
+      comments: [
+        {
+          id: 77,
+          login: 'owner',
+          createdAt: '2026-01-01T02:00:00.000Z',
+          body: 'please fix this before merging',
+        },
+      ],
+    })
+    expect(remarkEntry?.action).toBe('update')
+    expect(remarkEntry?.remarksDeferred).toBe(true)
+    expect(remarkEntry?.remarks?.length).toBe(1)
+    const obligation = { baseHead: NEXT, branchHead: HEAD }
+    for (const mergeable of ['UNKNOWN', 'MERGEABLE', 'CONFLICTING']) {
+      const resolved = plan({
+        pullRequest: { ...implementation, mergeable },
+        integrationStatus: {
+          ...readyStatus,
+          state: 'review-required' as const,
+          conflictAt: obligation,
+        },
+        integration: false,
+        receipt: 'missing',
+        localConflictResolution: 'resolved',
+      })
+      expect(resolved?.action).toBe('update')
+    }
+  })
+
   it('escalates once and posts no second comment', async () => {
     const { root, api, tool } = await harness({
       checks: [{ name: 'ci', status: 'completed', conclusion: 'failure' }],

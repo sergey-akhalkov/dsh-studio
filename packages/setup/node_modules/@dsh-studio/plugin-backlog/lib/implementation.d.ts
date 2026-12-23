@@ -168,6 +168,8 @@ export declare function integrationStatusContractError(value: unknown): string |
 /** One pull-request review as GitHub reports it: the CLI may report a string id. */
 export interface OwnerReview {
     readonly id: number | string;
+    /** The GraphQL review node id when GitHub reports the REST numeric id as `id`. */
+    readonly nodeId?: string;
     readonly login: string;
     readonly state: string;
     readonly commitId: string;

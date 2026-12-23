@@ -173,6 +173,7 @@ import {
   integrationConformanceStatus,
   integrationFreshReviewRemedy,
 } from './integration-conformance.js'
+import { integrationConformanceRecordError } from './spec-conformance.js'
 import {
   evaluateIntegrationReadiness,
   integrationLiveFallbackRefusal,
@@ -227,6 +228,7 @@ import {
   runManagedBaseUpdate,
   verifyCleanIntegrationCoverage,
   verifyIntegrationCoverage,
+  writeMergeState,
   type WorkflowsMergeGateService,
 } from './merge-authorization.js'
 import {
@@ -15207,8 +15209,16 @@ export function apply(
               runGit: defaultGit,
               ...(input.signal === undefined ? {} : { signal: input.signal }),
             }).catch(() => ({ ok: false as const }))
-            return clean.ok
+            if (!clean.ok) return false
           }
+        }
+        if (verdict === 'PASS') {
+          const ledgerError = await integrationConformanceRecordError({
+            workspace: input.workspace,
+            change: name,
+            record: record as unknown as Readonly<Record<string, unknown>>,
+          }).catch(() => 'the integration conformance ledger could not be verified')
+          if (ledgerError !== undefined) return false
         }
       }
       // The record must cover exactly this unit: stale section coverage is a
@@ -18299,12 +18309,48 @@ export function apply(
           }
           if (mergeError !== undefined) {
             const pendingOnError = await readPendingMergeHead()
+            const conflictAt: MergeConflictIdentity = {
+              baseHead: pinnedBase,
+              branchHead: pinnedBranch,
+            }
+            const recordObligation = async (): Promise<void> => {
+              const recorded = await writeMergeState(workspace, managed.change, {
+                version: 1,
+                baseRef: managed.base,
+                baseHead: pinnedBase,
+                branchHead: pinnedBranch,
+                state: 'review-required',
+                conflictAt,
+              })
+              if (!recorded.ok) {
+                throw new Error(
+                  `RESULT_UNVERIFIED: the merge conflict could not be recorded (${recorded.reason}); the merge state was left untouched`,
+                )
+              }
+            }
             // Never abort a foreign or unreadable merge state; only the merge
             // this operation started (MERGE_HEAD === pinnedBranch) is ours.
+            // The confirmed or uncertain recovery obligation is persisted first.
             if (!pendingOnError.readable) {
+              const recorded = await writeMergeState(workspace, managed.change, {
+                version: 1,
+                baseRef: managed.base,
+                baseHead: pinnedBase,
+                branchHead: pinnedBranch,
+                state: 'review-required',
+                conflictAt,
+              }).catch(() => ({ ok: false as const, reason: 'the merge state write failed' }))
+              if (!recorded.ok) {
+                throw new Error(
+                  `RESULT_UNVERIFIED: the target worktree merge state is unreadable and the recovery obligation could not be recorded (${recorded.reason}); no merge state was aborted`,
+                )
+              }
               throw new Error(
                 'RESULT_UNVERIFIED: the target worktree merge state could not be read after a failed merge; no merge state was aborted',
               )
+            }
+            if (pendingOnError.head !== undefined) {
+              await recordObligation()
             }
             if (pendingOnError.head !== undefined && pendingOnError.head !== pinnedBranch) {
               throw new Error(
