@@ -1467,7 +1467,18 @@ export async function verifyCleanIntegrationCoverage(input: {
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   if (digestError !== undefined) return { ok: false, detail: digestError }
-  if (sequence.archived !== undefined) return { ok: true }
+  if (sequence.archived !== undefined) {
+    const conformance = await archivedConformanceError({
+      workspace,
+      change,
+      reviewedHead,
+      record,
+      runGit,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (conformance !== undefined) return { ok: false, detail: conformance }
+    return { ok: true }
+  }
   const head = await resolveCommit(workspace, 'HEAD', runGit, input.signal)
   if (head !== branchHead) {
     return {
