@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { commandInvocation, defaultCommandRunner, RELEASE_TIMEOUT_MS } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
+import { planReleaseWindow } from '../src/host/release.ts'
 import { prepareRelease, RELEASE_GATE_STEPS, runReleaseGate } from '../src/host/release-gate.ts'
 import { releaseEvidence, renderReleaseNotes } from '../src/host/release-notes.ts'
 import { publishPreparedRelease } from '../src/host/release-publish.ts'
@@ -2178,7 +2179,25 @@ describe('isolated release preparation preflight', () => {
     let createdBody = ''
     const gh = new Stub((command, args) => {
       if (command !== 'gh') return failed(`unexpected ${command}`)
+      if (args[0] === 'repo' && args[1] === 'view') {
+        return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
+      }
       if (args[0] === 'release' && args[1] === 'view') return failed('release not found')
+      if (args[0] === 'api' && (args.at(-1) ?? '').includes('/releases?')) {
+        return ok(
+          JSON.stringify([
+            [
+              {
+                tag_name: 'v1.2.3',
+                draft: false,
+                prerelease: false,
+                published_at: '2026-12-01T00:00:00Z',
+              },
+            ],
+          ]),
+        )
+      }
+      if (args[0] === 'api' && (args.at(-1) ?? '').includes('/pulls?')) return ok('[[]]')
       if (args[0] === 'api' && (args.at(-1) ?? '').includes('/actions/workflows/release.yml/runs?'))
         return ok(JSON.stringify({ total_count: 0, workflow_runs: [] }))
       if (args[0] === 'run' && args[1] === 'list') return ok('[]')
@@ -2232,6 +2251,17 @@ describe('isolated release preparation preflight', () => {
       phase: 'failed',
       lastErrorStage: 'push',
     })
+    const repeated = await statusRelease({
+      root,
+      git: defaultCommandRunner,
+      gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: oldNow + 120_000,
+    })
+    expect(repeated.phase).toBe('failed')
+    expect(repeated.reason).toBe(observed.reason)
+    expect(repeated.observation.incident).toBeUndefined()
     const runner = isolatedRunner(async (cwd, version) => {
       for (const file of [
         join(cwd, 'package.json'),
@@ -2243,10 +2273,21 @@ describe('isolated release preparation preflight', () => {
       }
       return undefined
     })
+    const plan = await planReleaseWindow({
+      root,
+      git: defaultCommandRunner,
+      gh,
+      token: 'token',
+      runner,
+    })
+    expect(plan.decision).toBe('planned')
+    expect(plan.recovery).toBeUndefined()
+    expect(plan.version).toBe('1.2.4')
     const prepared = await prepareRelease({
       root,
       git: defaultCommandRunner,
       runner,
+      gh,
       token: 'token',
       config: enabledConfig(root),
       reviews: { live: () => Promise.resolve([]) },
