@@ -195,6 +195,9 @@ function cleanupToFixedPoint(text, step) {
 function normalizeControlWhitespace(text) {
     return text.replace(WHITESPACE_CONTROL, ' ');
 }
+function stripShortIssueReferences(text) {
+    return cleanupToFixedPoint(text, (current) => current.replace(SHORT_ISSUE_REFERENCES, ' '));
+}
 function issueLinksIn(text) {
     const links = [];
     for (const match of text.matchAll(GITHUB_ISSUE_LINK)) {
@@ -247,7 +250,7 @@ function stripSummaryPrefixes(text) {
     }
 }
 function canonicalSummaryLine(line) {
-    const cleaned = stripSummaryPrefixes(plainText(line.trim())).replace(SHORT_ISSUE_REFERENCES, ' ');
+    const cleaned = stripShortIssueReferences(stripSummaryPrefixes(plainText(line.trim())));
     if (cleaned === '' || /^#{1,6}(?:\s|$)/u.test(cleaned) || isMarkdownRule(cleaned)) {
         return '';
     }
@@ -275,10 +278,10 @@ function summaryLines(draft) {
  * newline, an HTML comment, or a link, but it can never add structure.
  */
 function oneLine(text) {
-    return plainText(text
+    return stripShortIssueReferences(plainText(text
         .replace(/<!--[\s\S]*?-->/gu, '')
         .replace(/<!--|-->/gu, '')
-        .replace(/\s+/gu, ' '))
+        .replace(/\s+/gu, ' ')))
         .replace(/\s+/gu, ' ')
         .trim()
         .slice(0, MAX_SUMMARY_LINE_LENGTH)

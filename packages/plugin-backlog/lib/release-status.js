@@ -80,12 +80,15 @@ function runAttempt(entry) {
             : NaN;
     return Number.isSafeInteger(value) && value >= 1 ? value : 1;
 }
-function closeoutJobOutcome(payload) {
-    const jobs = Array.isArray(payload)
+function jobsOf(payload) {
+    return Array.isArray(payload)
         ? payload
         : isRecord(payload) && Array.isArray(payload.jobs)
             ? payload.jobs
             : undefined;
+}
+function closeoutJobOutcome(payload) {
+    const jobs = jobsOf(payload);
     if (jobs === undefined)
         return undefined;
     return jobs.some((job) => isRecord(job) &&
@@ -94,6 +97,20 @@ function closeoutJobOutcome(payload) {
         (job.status === undefined || job.status === 'completed'))
         ? 'success'
         : 'none';
+}
+function attemptFailureDetected(payload) {
+    if (isRecord(payload) &&
+        typeof payload.conclusion === 'string' &&
+        FAILED_CONCLUSIONS.has(payload.conclusion)) {
+        return true;
+    }
+    const jobs = jobsOf(payload);
+    if (jobs === undefined)
+        return false;
+    return jobs.some((job) => isRecord(job) &&
+        typeof job.conclusion === 'string' &&
+        FAILED_CONCLUSIONS.has(job.conclusion) &&
+        (job.status === undefined || job.status === 'completed'));
 }
 /** Read one run's close-issues job outcome across every attempt, newest first. */
 async function runCloseoutEvidence(input) {
@@ -105,11 +122,12 @@ async function runCloseoutEvidence(input) {
     }
     const latestAttempt = runAttempt(input.run);
     let unavailable;
+    let failureObserved = false;
     for (let attempt = latestAttempt; attempt >= 1; attempt -= 1) {
         const args = ['run', 'view', String(id)];
         if (latestAttempt > 1)
             args.push('--attempt', String(attempt));
-        args.push('--json', 'jobs');
+        args.push('--json', 'status,conclusion,jobs');
         const viewed = await input.gh.run('gh', args, input.options);
         if (viewed.exitCode !== 0 || viewed.timedOut === true) {
             unavailable ??= `the close-issues job evidence for run ${String(id)} attempt ${String(attempt)} could not be read${viewed.timedOut === true ? ' (timed out)' : ''}: ${firstLine(viewed.stderr) || `exit ${String(viewed.exitCode)}`}`;
@@ -123,6 +141,8 @@ async function runCloseoutEvidence(input) {
             unavailable ??= `the close-issues job evidence for run ${String(id)} attempt ${String(attempt)} returned unreadable JSON`;
             continue;
         }
+        if (attemptFailureDetected(parsed))
+            failureObserved = true;
         const outcome = closeoutJobOutcome(parsed);
         if (outcome === 'success')
             return { status: 'confirmed' };
@@ -131,8 +151,12 @@ async function runCloseoutEvidence(input) {
         }
     }
     return unavailable === undefined
-        ? { status: 'not_completed' }
-        : { status: 'unavailable', reason: unavailable };
+        ? { status: 'not_completed', ...(failureObserved ? { failureObserved: true } : {}) }
+        : {
+            status: 'unavailable',
+            reason: unavailable,
+            ...(failureObserved ? { failureObserved: true } : {}),
+        };
 }
 /** Whether one workflow run is ordered after another; unreadable order never confirms a recovery. */
 function runLaterThan(candidate, original) {
@@ -606,11 +630,15 @@ export async function observeRelease(input) {
             }
         }
     }
-    let closeoutEvidence = await runCloseoutEvidence({
+    const pushWorkflowRun = workflowRun;
+    const originalCloseoutEvidence = await runCloseoutEvidence({
         gh: input.gh,
         options: ghOptions,
         run: originalPushRun,
     });
+    const originalAttemptFailed = originalCloseoutEvidence.status !== 'confirmed' &&
+        originalCloseoutEvidence.failureObserved === true;
+    let closeoutEvidence = originalCloseoutEvidence;
     let chosenRecovery;
     let recoveryHistoryUnavailable;
     if (commit !== undefined &&
@@ -716,15 +744,16 @@ export async function observeRelease(input) {
     const persistedFailureRun = state.workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(state.workflowRun.conclusion)
         ? state.workflowRun
         : undefined;
-    const freshSuccess = workflowRun?.conclusion === 'success' &&
-        (workflowRun.status === undefined || workflowRun.status === 'completed');
+    const attemptFailureRun = originalAttemptFailed && pushWorkflowRun !== undefined
+        ? { ...pushWorkflowRun, conclusion: 'failure' }
+        : undefined;
+    const observedFailureRun = workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(workflowRun.conclusion)
+        ? workflowRun
+        : undefined;
     const failureRun = state.phase === 'completed' || closeoutConfirmed
         ? undefined
-        : workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(workflowRun.conclusion)
-            ? workflowRun
-            : !freshSuccess && persistedFailureRun !== undefined
-                ? persistedFailureRun
-                : undefined;
+        : (observedFailureRun ??
+            (chosenRecovery !== undefined ? undefined : (persistedFailureRun ?? attemptFailureRun)));
     const workflowForState = failureRun ?? workflowRun ?? state.workflowRun;
     const tagAtCommit = tag.exists && tag.conflict === undefined && tag.target === commit;
     if (uncertain.length > 0 && (failureRun === undefined || recoveryHistoryUnresolved)) {
@@ -902,8 +931,27 @@ export async function observeRelease(input) {
     }
     const accepted = tagAtCommit || contains;
     if (!accepted) {
+        if (state.phase === 'failed' && commit !== undefined && workflowForState === undefined) {
+            const reason = state.lastError ??
+                `the release commit ${commit.slice(0, 12)} was rejected and never published; a new plan is required`;
+            const next = withObservedPhase(state, 'failed', nowIso, {
+                ...(state.lastErrorStage === undefined ? {} : { lastErrorStage: state.lastErrorStage }),
+                ...(state.lastError === undefined ? {} : { lastError: state.lastError }),
+            });
+            return {
+                found: true,
+                phase: 'failed',
+                reason,
+                head: remoteMain,
+                tag,
+                release,
+                uncertain,
+                state: next,
+            };
+        }
         if ((state.phase === 'push_pending' || state.phase === 'prepared') &&
-            state.head !== remoteMain) {
+            state.head !== remoteMain &&
+            workflowForState === undefined) {
             const reason = `remote main advanced to ${remoteMain.slice(0, 12)} without the prepared release commit ${commit?.slice(0, 12) ?? 'unknown'}; the stale release attempt is retired and a new plan is required`;
             const next = withObservedPhase(state, 'failed', nowIso, {
                 workflowRun: workflowForState,
