@@ -1,3 +1,4 @@
+import { markdownProseLines } from './release-markdown.js';
 /**
  * Tracked release notes for an automated release.
  *
@@ -76,6 +77,10 @@ export function listedCommits(evidence) {
 const MARKDOWN_SYNTAX = /[`~[\]<>\\|*_]/u;
 const MARKDOWN_CONTROL = /[`~[\]<>\\|]/gu;
 const MARKDOWN_EMPHASIS = /[*_]/gu;
+const HTML_TAG = /<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu;
+const MARKDOWN_LINK = /\[([^\]]*)\]\([^)]*\)/gu;
+const UNRESOLVED_ENTITY = /&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);/gu;
+const WHITESPACE_CONTROL = /[\t\r\n\f\v]/gu;
 /** Automatic links that GitHub Markdown turns into anchors without explicit link syntax. */
 const SUMMARY_LINK = /(?:\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\bgithub\.com\/|\bmailto:|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/iu;
 const SUMMARY_LINKS = /(?:\b[a-z][a-z0-9+.-]*:\/\/[^\s<>]+|\bwww\.[^\s<>]+|\bgithub\.com\/[^\s<>]+|\bmailto:[^\s<>]+|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/giu;
@@ -162,6 +167,31 @@ function decodeEntities(text) {
         return match;
     });
 }
+/** Decode nested entities until stable; every successful decode shortens the text. */
+function decodeEntitiesToFixedPoint(text) {
+    let current = text;
+    for (let pass = 0; pass < text.length; pass += 1) {
+        const next = decodeEntities(current);
+        if (next === current)
+            return current;
+        current = next;
+    }
+    return current;
+}
+function cleanupToFixedPoint(text, step) {
+    let current = text;
+    // Every changing pass either shortens the text or normalizes a same-length separator once.
+    for (let pass = 0; pass <= text.length * 4 + 8; pass += 1) {
+        const next = step(current);
+        if (next === current)
+            return current;
+        current = next;
+    }
+    return current;
+}
+function normalizeControlWhitespace(text) {
+    return text.replace(WHITESPACE_CONTROL, ' ');
+}
 function issueLinksIn(text) {
     const links = [];
     for (const match of text.matchAll(GITHUB_ISSUE_LINK)) {
@@ -177,22 +207,24 @@ function issueLinksIn(text) {
 }
 /** The visible prose a Markdown renderer shows after HTML entities and invisible characters are resolved. */
 function visibleText(text) {
-    return decodeEntities(text)
-        .replace(/&(?:#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);/gu, ' ')
-        .replace(/<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu, ' ')
+    return cleanupToFixedPoint(text, (current) => normalizeControlWhitespace(decodeEntitiesToFixedPoint(current))
+        .replace(UNRESOLVED_ENTITY, ' ')
+        .replace(HTML_TAG, ' ')
         .replace(INVISIBLE, '')
         .replace(/\s+/gu, ' ')
-        .trim();
+        .trim());
 }
 /** Render one plain text line: entities and invisibles resolve before links, URLs, and structural Markdown are removed. */
 function plainText(text) {
-    return decodeEntities(text)
+    return cleanupToFixedPoint(text, (current) => normalizeControlWhitespace(decodeEntitiesToFixedPoint(current))
         .replace(INVISIBLE, '')
-        .replace(/<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu, ' ')
-        .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
+        .replace(HTML_TAG, ' ')
+        .replace(MARKDOWN_LINK, '$1')
         .replace(MARKDOWN_EMPHASIS, '')
         .replace(SUMMARY_LINKS, ' ')
-        .replace(MARKDOWN_CONTROL, ' ');
+        .replace(MARKDOWN_CONTROL, ' ')
+        .replace(/\s+/gu, ' ')
+        .trim());
 }
 /** Markdown setext, thematic-break, and table rules that can turn or split prose into structure. */
 function isMarkdownRule(line) {
@@ -224,8 +256,7 @@ function canonicalSummaryLine(line) {
  * note's identity, links, and sections are generated from the evidence only.
  */
 function summaryLines(draft) {
-    return draft
-        .split(/\r?\n/u)
+    return markdownProseLines(draft)
         .map((line) => line.trim())
         .filter((line) => line !== '' &&
         !/^#{1,6}(?:\s|$)/u.test(line) &&
