@@ -85,7 +85,11 @@ export declare function laneRootReservationOfChild(workspace: string, child: str
  * reservation must exist, and a launch already bound to another call cannot be
  * rebound.
  */
-export declare function bindLaneRootLaunchCall(workspace: string, callId: string, session: string, launchCallId: string, store?: string): Promise<void>;
+export declare function bindLaneRootLaunchCall(workspace: string, callId: string, session: string, launchCallId: string, store?: string, options?: {
+    readonly allowTakeover?: boolean;
+    readonly expectedLaunchCallId?: string;
+    readonly lockAttempts?: number;
+}): Promise<void>;
 /** Mark one confirmed reservation as the current owner of its change lane. */
 export declare function markLaneRootHandoffOwner(workspace: string, change: string, lane: string, reservation: string): Promise<void>;
 /** All durable root reservations in this repository's shared store. */

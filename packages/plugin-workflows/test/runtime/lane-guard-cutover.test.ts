@@ -202,30 +202,53 @@ describe('worker-tag lane guard cutover', () => {
       content: [{ type: 'text', text: (first as { reason?: string }).reason ?? '' }],
     })
     let allowed: unknown
-    const allowedCallId = 'call-lane-retried'
+    let allowedCallId = ''
+    let nextCalls = 0
+    const next = async (): Promise<{ readonly kind: 'continue' }> => {
+      nextCalls += 1
+      return { kind: 'continue' }
+    }
     const deadline = Date.now() + 10_000
     for (let attempt = 0; attempt < 80 && Date.now() < deadline; attempt += 1) {
+      const callId = `call-lane-retried-${String(attempt)}`
       const result = await host.emit(
         'tools/pre-execute',
         {
           agent: host.agent,
-          callId: allowedCallId,
+          callId,
           name: 'subagent',
           arguments: args,
         },
-        async () => ({ kind: 'continue' }),
+        next,
       )
       if ((result as { kind?: string } | undefined)?.kind === 'continue') {
         allowed = result
+        allowedCallId = callId
         break
       }
       const reason = (result as { reason?: string } | undefined)?.reason ?? ''
       expect(reason).toContain('workflows state is being prepared')
+      expect(reason).not.toContain('already bound')
       expect(reason).not.toContain('already reserved')
       expect(reason).not.toContain('cannot start in that root')
       await new Promise((resolve) => setTimeout(resolve, 10))
     }
     expect(allowed).toEqual({ kind: 'continue' })
+    expect(allowedCallId).not.toBe('')
+    expect(nextCalls).toBe(1)
+    const afterAdmission = await host.emit(
+      'tools/pre-execute',
+      {
+        agent: host.agent,
+        callId: 'call-lane-after-admission',
+        name: 'subagent',
+        arguments: args,
+      },
+      next,
+    )
+    expect(afterAdmission).toMatchObject({ kind: 'deny' })
+    expect((afterAdmission as { readonly reason?: string }).reason).toContain('already admitted')
+    expect(nextCalls).toBe(1)
     const common = realpathSync(join(repo, '.git'))
     const reservations = JSON.parse(
       await readFile(join(common, '.dsh', 'lane-roots.json'), 'utf8'),

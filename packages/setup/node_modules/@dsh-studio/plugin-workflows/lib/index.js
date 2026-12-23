@@ -16126,6 +16126,23 @@ export function apply(ctx, config = {}, observers) {
                             reason: `lane root guard: the root reservation could not be verified or committed (${reason}); nothing was sent.`,
                         };
                     }
+                    if (prepared.bindFailure !== undefined) {
+                        // The failed binding belongs to an earlier refused retry. A new
+                        // call may start its own background binding attempt.
+                        const fresh = {
+                            kind: prepared.kind,
+                            ...(prepared.reason === undefined ? {} : { reason: prepared.reason }),
+                            resumeKey: prepared.resumeKey,
+                            bindingCallId: actualCallId,
+                        };
+                        sendMessageLaneGuards.set(key, fresh);
+                        prepareSendMessageLaunchBinding(activeWorkspace, sessionId, generation, key, prepared.resumeKey, resumed, actualCallId);
+                        rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows state is being prepared; retry the call');
+                        return {
+                            kind: 'deny',
+                            reason: 'workflows state is being prepared; retry the call',
+                        };
+                    }
                     if (prepared.boundCallId === actualCallId) {
                         sendMessageLaneGuards.delete(key);
                         pendingLaneResumes.set(prepared.resumeKey, {
@@ -16135,20 +16152,77 @@ export function apply(ctx, config = {}, observers) {
                         return await next();
                     }
                     if (prepared.boundCallId !== undefined) {
-                        return {
-                            kind: 'deny',
-                            reason: `lane root guard: the resumed writer launch is already bound to call "${prepared.boundCallId}"; nothing was sent.`,
-                        };
+                        // The saved reservation binding belongs to a call that never
+                        // received next(): the new retry atomically takes it over.
+                        if (prepared.claimingCallId !== undefined) {
+                            rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows state is being prepared; retry the call');
+                            return {
+                                kind: 'deny',
+                                reason: 'workflows state is being prepared; retry the call',
+                            };
+                        }
+                        sendMessageLaneGuards.set(key, {
+                            ...prepared,
+                            claimingCallId: actualCallId,
+                        });
+                        try {
+                            await bindLaneRootLaunchCall(activeWorkspace, resumed.callId, resumed.session, actualCallId, resumed.store, {
+                                allowTakeover: true,
+                                expectedLaunchCallId: prepared.boundCallId,
+                                lockAttempts: 1,
+                            });
+                        }
+                        catch (error) {
+                            if (pluginDisposed || sessionGeneration(sessionId) !== generation) {
+                                return { kind: 'deny', reason: 'workflows state is being prepared; retry the call' };
+                            }
+                            const current = sendMessageLaneGuards.get(key);
+                            if (current?.claimingCallId === actualCallId) {
+                                const restored = {
+                                    kind: current.kind,
+                                    ...(current.reason === undefined ? {} : { reason: current.reason }),
+                                    ...(current.resumeKey === undefined ? {} : { resumeKey: current.resumeKey }),
+                                    ...(current.boundCallId === undefined ? {} : { boundCallId: current.boundCallId }),
+                                    ...(current.bindingCallId === undefined ? {} : { bindingCallId: current.bindingCallId }),
+                                    ...(current.bindFailure === undefined ? {} : { bindFailure: current.bindFailure }),
+                                };
+                                sendMessageLaneGuards.set(key, restored);
+                            }
+                            const reason = error instanceof Error ? error.message : String(error);
+                            if (error instanceof LaneRootStoreError &&
+                                reason.includes('the lane root lock is held')) {
+                                rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows state is being prepared; retry the call');
+                                return {
+                                    kind: 'deny',
+                                    reason: 'workflows state is being prepared; retry the call',
+                                };
+                            }
+                            return {
+                                kind: 'deny',
+                                reason: `lane root guard: the root reservation could not be verified or committed (${reason}); nothing was sent.`,
+                            };
+                        }
+                        if (pluginDisposed || sessionGeneration(sessionId) !== generation) {
+                            return { kind: 'deny', reason: 'workflows state is being prepared; retry the call' };
+                        }
+                        if (sendMessageLaneGuards.get(key)?.claimingCallId !== actualCallId) {
+                            rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows state is being prepared; retry the call');
+                            return {
+                                kind: 'deny',
+                                reason: 'workflows state is being prepared; retry the call',
+                            };
+                        }
+                        sendMessageLaneGuards.delete(key);
+                        pendingLaneResumes.set(prepared.resumeKey, {
+                            ...resumed,
+                            requestedCallId: actualCallId,
+                        });
+                        return await next();
                     }
                     if (prepared.bindingCallId === undefined) {
                         sendMessageLaneGuards.set(key, {
                             ...prepared,
                             bindingCallId: actualCallId,
-                            ...(prepared.bindFailure?.callId === actualCallId
-                                ? {}
-                                : prepared.bindFailure === undefined
-                                    ? {}
-                                    : { bindFailure: prepared.bindFailure }),
                         });
                         prepareSendMessageLaunchBinding(activeWorkspace, sessionId, generation, key, prepared.resumeKey, resumed, actualCallId);
                     }
@@ -16308,10 +16382,72 @@ export function apply(ctx, config = {}, observers) {
                             return await next();
                         }
                         if (prepared.launchCallId !== undefined) {
-                            return {
-                                kind: 'deny',
-                                reason: `lane root guard: the prepared lane launch is already bound to call "${prepared.launchCallId}"; nothing was started.`,
-                            };
+                            // The saved binding belongs to a retry that never reached
+                            // next(): this new call atomically takes over the unfinished
+                            // reservation binding before it may be admitted.
+                            if (prepared.claimingCallId !== undefined) {
+                                rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
+                                return {
+                                    kind: 'deny',
+                                    reason: 'workflows state is being prepared; retry the call',
+                                };
+                            }
+                            storeWorkerLaneGuard(key, { ...prepared, claimingCallId: callId });
+                            const reservationId = pending.reservationCallId ?? pending.callId;
+                            try {
+                                await bindLaneRootLaunchCall(workspace, reservationId, session, callId, pending.store, {
+                                    allowTakeover: true,
+                                    expectedLaunchCallId: prepared.launchCallId,
+                                    lockAttempts: 1,
+                                });
+                            }
+                            catch (error) {
+                                if (pluginDisposed || sessionGeneration(session) !== generation) {
+                                    return { kind: 'deny', reason: 'workflows state is being prepared; retry the call' };
+                                }
+                                const current = workerLaneGuards.get(key);
+                                if (current?.claimingCallId === callId) {
+                                    const { claimingCallId: _claimed, ...restored } = current;
+                                    storeWorkerLaneGuard(key, restored);
+                                }
+                                const reason = error instanceof Error ? error.message : String(error);
+                                if (error instanceof LaneRootStoreError &&
+                                    reason.includes('the lane root lock is held')) {
+                                    rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
+                                    return {
+                                        kind: 'deny',
+                                        reason: 'workflows state is being prepared; retry the call',
+                                    };
+                                }
+                                return {
+                                    kind: 'deny',
+                                    reason: `lane root guard: the root reservation could not be verified or committed (${reason}); the write start was not launched.`,
+                                };
+                            }
+                            if (pluginDisposed || sessionGeneration(session) !== generation) {
+                                return { kind: 'deny', reason: 'workflows state is being prepared; retry the call' };
+                            }
+                            if (workerLaneGuards.get(key)?.claimingCallId !== callId) {
+                                rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
+                                return {
+                                    kind: 'deny',
+                                    reason: 'workflows state is being prepared; retry the call',
+                                };
+                            }
+                            workerLaneStartTargets.delete(key);
+                            workerLaneGuards.delete(key);
+                            const queue = pendingLaneStarts.get(session) ?? [];
+                            pendingLaneStarts.set(session, queue.map((entry) => entry.operationKey === key
+                                ? {
+                                    ...entry,
+                                    callId,
+                                    ...(reservationId === callId
+                                        ? {}
+                                        : { reservationCallId: reservationId }),
+                                    admitted: true,
+                                }
+                                : entry));
+                            return await next();
                         }
                         // The binding is confirmed only in the background; the handler
                         // returns PENDING immediately and never waits on a file lock.
