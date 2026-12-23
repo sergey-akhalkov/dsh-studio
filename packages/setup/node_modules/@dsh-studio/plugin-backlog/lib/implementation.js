@@ -1,5 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { samePath } from './checkout.js';
 import { DEFAULT_CLAIM_TTL_MS, renewClaim } from './claim.js';
@@ -3071,57 +3073,61 @@ function specSynchronizationMatches(base, delta, actual) {
     return specOutsideRequirements(base) === specOutsideRequirements(actual);
 }
 /** The added and removed lines of one spec diff, without hunk positions or context. */
-async function specDiffLines(input) {
-    const args = input.cached === true
-        ? ['diff', '--cached', '--no-color', '--unified=0', '--', input.path]
-        : ['diff', input.from, input.to, '--no-color', '--unified=0', '--', input.path];
-    const result = await input.git.run('git', args, {
-        cwd: input.workspace,
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-    });
-    if (result.exitCode !== 0)
-        return undefined;
-    return result.stdout
-        .split(/\r?\n/u)
-        .filter((line) => (line.startsWith('+') && !line.startsWith('+++')) ||
-        (line.startsWith('-') && !line.startsWith('---')))
-        .join('\n');
-}
 /**
- * Whether the parent-to-restored spec diff is exactly the reverse of the
- * archive's H1 -> H2 transition. Independent edits inside the same requirement
- * stay outside both diffs and are preserved.
+ * Whether the restored spec is exactly the result of reverse-applying the
+ * H1 -> H2 archive transition onto the parent state. A three-way merge keeps
+ * the independent context of neighboring scenarios instead of matching only
+ * added and removed lines.
  */
 async function reverseSpecTransitionMatches(input) {
-    const expected = await specDiffLines({
+    const signal = input.signal === undefined ? {} : { signal: input.signal };
+    const original = await gitFileAt({
         git: input.git,
         workspace: input.workspace,
-        from: input.h2,
-        to: input.h1,
+        revision: input.h1,
         path: input.path,
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...signal,
     });
-    if (expected === undefined)
+    const archived = await gitFileAt({
+        git: input.git,
+        workspace: input.workspace,
+        revision: input.h2,
+        path: input.path,
+        ...signal,
+    });
+    const before = await gitFileAt({
+        git: input.git,
+        workspace: input.workspace,
+        revision: input.parent,
+        path: input.path,
+        ...signal,
+    });
+    if (original === undefined || archived === undefined || before === undefined)
         return false;
-    const actual = input.cached === true
-        ? await specDiffLines({
-            git: input.git,
-            workspace: input.workspace,
-            from: input.parent,
-            to: input.restored,
-            path: input.path,
-            cached: true,
-            ...(input.signal === undefined ? {} : { signal: input.signal }),
-        })
-        : await specDiffLines({
-            git: input.git,
-            workspace: input.workspace,
-            from: input.parent,
-            to: input.restored,
-            path: input.path,
-            ...(input.signal === undefined ? {} : { signal: input.signal }),
-        });
-    return actual !== undefined && actual === expected;
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-unarchive-spec-'));
+    try {
+        const ours = join(directory, 'parent');
+        const base = join(directory, 'archived');
+        const theirs = join(directory, 'original');
+        await writeFile(ours, before, 'utf8');
+        await writeFile(base, archived, 'utf8');
+        await writeFile(theirs, original, 'utf8');
+        try {
+            const merged = execFileSync('git', ['merge-file', '-p', ours, base, theirs], {
+                cwd: input.workspace,
+                encoding: 'utf8',
+                windowsHide: true,
+                ...(input.signal === undefined ? {} : { signal: input.signal }),
+            });
+            return merged === input.actual;
+        }
+        catch {
+            return false;
+        }
+    }
+    finally {
+        await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+    }
 }
 /** The change's delta specs at H1, one per capability. */
 async function archiveDeltas(input) {
@@ -3583,17 +3589,19 @@ async function verifyRestorationCommit(input) {
             }
             continue;
         }
-        const reversed = await reverseSpecTransitionMatches({
-            git: input.git,
-            workspace: input.workspace,
-            h1: input.h1,
-            h2: input.h2,
-            path: specPath,
-            parent: `${input.head}^`,
-            restored: input.head,
-            ...signal,
-        });
-        if (current === undefined || !reversed) {
+        const reversed = current === undefined
+            ? false
+            : await reverseSpecTransitionMatches({
+                git: input.git,
+                workspace: input.workspace,
+                h1: input.h1,
+                h2: input.h2,
+                path: specPath,
+                parent: `${input.head}^`,
+                actual: current,
+                ...signal,
+            });
+        if (!reversed) {
             return {
                 ok: false,
                 reason: `the restored main spec ${specPath} at ${input.head} does not reverse only the verified archive synchronization; the archive record is preserved`,
@@ -4691,18 +4699,19 @@ export async function unarchiveChange(input) {
             }
             continue;
         }
-        const reversed = await reverseSpecTransitionMatches({
-            git: input.git,
-            workspace,
-            h1: archive.h1,
-            h2: archive.h2,
-            path: specPath,
-            parent: baseHead,
-            restored: 'index',
-            cached: true,
-            ...signal,
-        });
-        if (currentSpec === undefined || !reversed) {
+        const reversed = currentSpec === undefined
+            ? false
+            : await reverseSpecTransitionMatches({
+                git: input.git,
+                workspace,
+                h1: archive.h1,
+                h2: archive.h2,
+                path: specPath,
+                parent: baseHead,
+                actual: currentSpec,
+                ...signal,
+            });
+        if (!reversed) {
             return {
                 ok: false,
                 reason: `the restored main spec ${specPath} does not reverse only the verified archive synchronization; the archive record is preserved`,

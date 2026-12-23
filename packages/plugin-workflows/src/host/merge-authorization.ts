@@ -1,4 +1,5 @@
-import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { CHANGE_NAME } from './command-parse.js'
 import {
@@ -1211,6 +1212,146 @@ export function mergeStateStatusOf(merge: MergeStateRead | undefined): {
  * its plan stay the evidence; a clean base update may legitimately change owned
  * paths, while any self implementation edit or plan edit refuses coverage.
  */
+interface CleanTransitionSequence {
+  readonly ok: boolean
+  readonly detail?: string
+  readonly archived?: {
+    readonly h1: string
+    readonly h2: string
+    readonly archivedPath: string
+  }
+}
+
+/**
+ * Verify one ordered sequence of clean transitions from the reviewed head:
+ * exact automatic base merges, standard archive commits, and context-preserving
+ * unarchive commits. Any other commit or changed plan artifact refuses.
+ */
+async function verifyCleanTransitionSequence(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly reviewedHead: string
+  readonly head: string
+  readonly baseHead: string
+  readonly runGit: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<CleanTransitionSequence> {
+  const { workspace, change, reviewedHead, head, baseHead, runGit, signal } = input
+  const range = await firstParentCommits(workspace, reviewedHead, head, runGit, signal)
+  if (range === undefined || range.length === 0 || range.length > 20) {
+    return {
+      ok: false,
+      detail:
+        'the commits after the reviewed revision are not a verified clean transition; run a fresh integration review',
+    }
+  }
+  let previous = reviewedHead
+  let archived: { h1: string; h2: string; archivedPath: string } | undefined
+  for (const commit of range) {
+    const identity = await commitIdentity(workspace, commit, runGit, signal)
+    if (identity === undefined) {
+      return { ok: false, detail: 'a commit after the reviewed revision cannot be read' }
+    }
+    const [first, second] = identity.parents
+    if (identity.parents.length === 2) {
+      if (first !== previous || second === undefined) {
+        return {
+          ok: false,
+          detail: 'a commit after the reviewed revision is not a clean merge of the base',
+        }
+      }
+      const expected = await automaticMergeTree(workspace, first, second, runGit, signal)
+      if (expected === undefined || expected !== identity.tree) {
+        return {
+          ok: false,
+          detail:
+            'a commit after the reviewed revision introduced edits that are not the automatic base merge',
+        }
+      }
+      const fromBase = await isAncestor(workspace, second, baseHead, runGit, signal)
+      if (fromBase !== true) {
+        return {
+          ok: false,
+          detail:
+            'a commit after the reviewed revision merges a branch that is not contained in the target base',
+        }
+      }
+      previous = commit
+      continue
+    }
+    if (identity.parents.length !== 1 || first !== previous) {
+      return {
+        ok: false,
+        detail: 'the branch carries an unreviewed change after the integration PASS',
+      }
+    }
+    if (archived === undefined) {
+      const changedPlan = await changedChangeArtifacts(
+        workspace,
+        change,
+        reviewedHead,
+        previous,
+        runGit,
+        signal,
+      )
+      if (changedPlan === undefined) {
+        return {
+          ok: false,
+          detail: 'the reviewed change artifacts cannot be compared with the archive transition',
+        }
+      }
+      if (changedPlan.length > 0) {
+        return {
+          ok: false,
+          detail: `the change plan or artifacts changed after the reviewed revision: ${changedPlan.slice(0, 3).join(', ')}`,
+        }
+      }
+      const transition = await verifyArchiveTransition({
+        workspace,
+        change,
+        reviewedHead: previous,
+        archivedHead: commit,
+        runGit,
+        ...(signal === undefined ? {} : { signal }),
+      })
+      if (!transition.ok) {
+        return {
+          ok: false,
+          detail: `the branch carries an unreviewed change after the integration PASS: ${transition.reason}`,
+        }
+      }
+      archived = { h1: previous, h2: commit, archivedPath: transition.archivedPath }
+    } else {
+      const restored = await verifyUnarchiveCommit({
+        workspace,
+        change,
+        h1: archived.h1,
+        h2: archived.h2,
+        archivedPath: archived.archivedPath,
+        parent: previous,
+        head: commit,
+        runGit,
+        ...(signal === undefined ? {} : { signal }),
+      })
+      if (!restored.ok) {
+        return {
+          ok: false,
+          detail: restored.detail ?? 'the restoration commit is not a clean unarchive',
+        }
+      }
+      archived = undefined
+    }
+    previous = commit
+  }
+  if (previous !== head) {
+    return {
+      ok: false,
+      detail: 'the reviewed revision transition does not reach the proposed branch head',
+    }
+  }
+  return { ok: true, ...(archived === undefined ? {} : { archived }) }
+}
+
 export async function verifyCleanIntegrationCoverage(input: {
   readonly workspace: string
   readonly change: string
@@ -1270,152 +1411,41 @@ export async function verifyCleanIntegrationCoverage(input: {
   if (baseHead === undefined) {
     return { ok: false, detail: 'the target base of the clean base update cannot be resolved' }
   }
-  const range = await firstParentCommits(workspace, reviewedHead, branchHead, runGit, input.signal)
-  if (range === undefined || range.length === 0 || range.length > 20) {
-    return {
-      ok: false,
-      detail:
-        'the commits after the reviewed revision are not a verified clean base update; run a fresh integration review',
-    }
-  }
-  const firstCommit = range[0] as string
-  const firstIdentity = await commitIdentity(workspace, firstCommit, runGit, input.signal)
-  let archivedTransition: ArchiveTransition | undefined
-  if (
-    firstIdentity !== undefined &&
-    firstIdentity.parents.length === 1 &&
-    firstIdentity.parents[0] === reviewedHead
-  ) {
-    const transition = await verifyArchiveTransition({
-      workspace,
-      change,
-      reviewedHead,
-      archivedHead: firstCommit,
-      runGit,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    })
-    if (transition.ok) archivedTransition = transition
-  }
-  if (archivedTransition !== undefined) {
-    if (range.length < 2) {
-      return {
-        ok: false,
-        detail:
-          'the archive transition has no verified restoration commit; run a fresh integration review',
-      }
-    }
-    let previous = firstCommit
-    for (const commit of range.slice(1, -1)) {
-      const identity = await commitIdentity(workspace, commit, runGit, input.signal)
-      const [first, second] = identity?.parents ?? []
-      if (
-        identity === undefined ||
-        identity.parents.length !== 2 ||
-        first !== previous ||
-        second === undefined
-      ) {
-        return {
-          ok: false,
-          detail:
-            'a commit between the archive and restoration is not an exact automatic base merge; run a fresh integration review',
-        }
-      }
-      const expected = await automaticMergeTree(workspace, first, second, runGit, input.signal)
-      if (expected === undefined || expected !== identity.tree) {
-        return {
-          ok: false,
-          detail:
-            'a commit between the archive and restoration is not an exact automatic base merge; run a fresh integration review',
-        }
-      }
-      const fromBase = await isAncestor(workspace, second, baseHead, runGit, input.signal)
-      if (fromBase !== true) {
-        return {
-          ok: false,
-          detail:
-            'a base update after the archive merges a branch that is not contained in the target base; run a fresh integration review',
-        }
-      }
-      previous = commit
-    }
-    const restored = await verifyUnarchiveCommit({
-      workspace,
-      change,
-      h1: reviewedHead,
-      h2: firstCommit,
-      archivedPath: archivedTransition.archivedPath,
-      parent: previous,
-      head: range[range.length - 1] as string,
-      runGit,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    })
-    if (!restored.ok) {
-      return {
-        ok: false,
-        detail: `${restored.detail ?? 'the restoration commit is not a clean unarchive'}; run a fresh integration review`,
-      }
-    }
-  } else {
-    let previous = reviewedHead
-    for (const commit of range) {
-      const identity = await commitIdentity(workspace, commit, runGit, input.signal)
-      const [first, second] = identity?.parents ?? []
-      if (
-        identity === undefined ||
-        identity.parents.length !== 2 ||
-        first !== previous ||
-        second === undefined
-      ) {
-        return {
-          ok: false,
-          detail:
-            'the branch carries an unreviewed change after the integration PASS; run a fresh integration review',
-        }
-      }
-      const expected = await automaticMergeTree(workspace, first, second, runGit, input.signal)
-      if (expected === undefined || expected !== identity.tree) {
-        return {
-          ok: false,
-          detail:
-            'a commit after the integration PASS is not an exact automatic base merge; run a fresh integration review',
-        }
-      }
-      const fromBase = await isAncestor(workspace, second, baseHead, runGit, input.signal)
-      if (fromBase !== true) {
-        return {
-          ok: false,
-          detail:
-            'a commit after the integration PASS merges a branch that is not contained in the target base; run a fresh integration review',
-        }
-      }
-      previous = commit
-    }
-    if (previous !== branchHead) {
-      return {
-        ok: false,
-        detail:
-          'the reviewed revision transition does not reach the proposed branch head; run a fresh integration review',
-      }
-    }
-  }
-  const changedPlan = await changedChangeArtifacts(
+  const sequence = await verifyCleanTransitionSequence({
     workspace,
     change,
     reviewedHead,
-    branchHead,
+    head: branchHead,
+    baseHead,
     runGit,
-    input.signal,
-  )
-  if (changedPlan === undefined) {
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (!sequence.ok) {
     return {
       ok: false,
-      detail: 'the reviewed change artifacts cannot be compared with the branch head',
+      detail: `${sequence.detail ?? 'the clean transition cannot be verified'}; run a fresh integration review`,
     }
   }
-  if (changedPlan.length > 0) {
-    return {
-      ok: false,
-      detail: `the change plan or artifacts changed after the reviewed revision: ${changedPlan.slice(0, 3).join(', ')}`,
+  if (sequence.archived === undefined) {
+    const changedPlan = await changedChangeArtifacts(
+      workspace,
+      change,
+      reviewedHead,
+      branchHead,
+      runGit,
+      input.signal,
+    )
+    if (changedPlan === undefined) {
+      return {
+        ok: false,
+        detail: 'the reviewed change artifacts cannot be compared with the branch head',
+      }
+    }
+    if (changedPlan.length > 0) {
+      return {
+        ok: false,
+        detail: `the change plan or artifacts changed after the reviewed revision: ${changedPlan.slice(0, 3).join(', ')}`,
+      }
     }
   }
   const digestError = await reviewedDigestError({
@@ -1427,6 +1457,7 @@ export async function verifyCleanIntegrationCoverage(input: {
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   if (digestError !== undefined) return { ok: false, detail: digestError }
+  if (sequence.archived !== undefined) return { ok: true }
   const head = await resolveCommit(workspace, 'HEAD', runGit, input.signal)
   if (head !== branchHead) {
     return {
@@ -1446,32 +1477,69 @@ export async function verifyCleanIntegrationCoverage(input: {
   return { ok: true }
 }
 
-async function specDiffLines(
+async function gitTextAt(
   workspace: string,
-  from: string,
-  to: string,
+  revision: string,
   path: string,
   runGit: GitRunner,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   try {
-    const raw = (
-      await runGit(
-        ['diff', from, to, '--no-color', '--unified=0', '--', path],
-        workspace,
-        signal,
-      )
-    ).toString('utf8')
-    return raw
-      .split(/\r?\n/u)
-      .filter(
-        (line) =>
-          (line.startsWith('+') && !line.startsWith('+++')) ||
-          (line.startsWith('-') && !line.startsWith('---')),
-      )
-      .join('\n')
+    return (await runGit(['show', `${revision}:${path}`], workspace, signal)).toString('utf8')
   } catch {
     return undefined
+  }
+}
+
+/** Apply only the reverse of the H1 -> H2 archive sync onto the parent state. */
+async function inverseArchiveSpecResult(input: {
+  readonly workspace: string
+  readonly h1: string
+  readonly h2: string
+  readonly parent: string
+  readonly path: string
+  readonly runGit: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<string | undefined> {
+  const original = await gitTextAt(
+    input.workspace,
+    input.h1,
+    input.path,
+    input.runGit,
+    input.signal,
+  )
+  const archived = await gitTextAt(
+    input.workspace,
+    input.h2,
+    input.path,
+    input.runGit,
+    input.signal,
+  )
+  const before = await gitTextAt(
+    input.workspace,
+    input.parent,
+    input.path,
+    input.runGit,
+    input.signal,
+  )
+  if (original === undefined || archived === undefined || before === undefined) return undefined
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-unarchive-spec-'))
+  try {
+    const ours = join(directory, 'parent')
+    const base = join(directory, 'archived')
+    const theirs = join(directory, 'original')
+    await writeFile(ours, before, 'utf8')
+    await writeFile(base, archived, 'utf8')
+    await writeFile(theirs, original, 'utf8')
+    try {
+      return (
+        await input.runGit(['merge-file', '-p', ours, base, theirs], input.workspace, input.signal)
+      ).toString('utf8')
+    } catch {
+      return undefined
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 
@@ -1504,10 +1572,7 @@ async function verifyUnarchiveCommit(input: {
   }
   const before = blobMapOf(h1Tree)
   const after = blobMapOf(headTree)
-  if (
-    before.size !== after.size ||
-    [...before].some(([path, blob]) => after.get(path) !== blob)
-  ) {
+  if (before.size !== after.size || [...before].some(([path, blob]) => after.get(path) !== blob)) {
     return { ok: false, detail: 'the restored active change differs from the archived source' }
   }
   const h1SpecsList = await treeBlobs(workspace, h1, ['openspec/specs'], runGit, signal)
@@ -1537,12 +1602,20 @@ async function verifyUnarchiveCommit(input: {
     if (!headSpecs.has(specPath)) {
       return { ok: false, detail: `the restored main spec ${specPath} is missing` }
     }
-    const expected = await specDiffLines(workspace, h2, h1, specPath, runGit, signal)
-    const actual = await specDiffLines(workspace, parent, head, specPath, runGit, signal)
+    const expected = await inverseArchiveSpecResult({
+      workspace,
+      h1,
+      h2,
+      parent,
+      path: specPath,
+      runGit,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    const actual = await gitTextAt(workspace, head, specPath, runGit, signal)
     if (expected === undefined || actual === undefined || expected !== actual) {
       return {
         ok: false,
-        detail: `the restored main spec ${specPath} does not reverse only the archive synchronization`,
+        detail: `the restored main spec ${specPath} does not preserve the parent context while reversing the archive synchronization`,
       }
     }
   }
@@ -2000,80 +2073,18 @@ async function archivedCoverage(
   runGit: GitRunner,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
-  const range = await firstParentCommits(
-    input.workspace,
-    input.reviewedHead,
-    input.head,
+  const sequence = await verifyCleanTransitionSequence({
+    workspace: input.workspace,
+    change: input.change,
+    reviewedHead: input.reviewedHead,
+    head: input.head,
+    baseHead: input.baseHead,
     runGit,
-    signal,
-  )
-  if (range === undefined) return 'the archived candidate history cannot be read'
-  if (range.length === 0 || range.length > 20) {
+    ...(signal === undefined ? {} : { signal }),
+  })
+  if (!sequence.ok) return sequence.detail
+  if (sequence.archived === undefined) {
     return 'the archived candidate is not a verified standard archive of the reviewed revision'
   }
-  let previous = input.reviewedHead
-  let archived = false
-  for (const commit of range) {
-    const identity = await commitIdentity(input.workspace, commit, runGit, signal)
-    if (identity === undefined) return 'the archived candidate history cannot be read'
-    const [first, second] = identity.parents
-    if (!archived) {
-      if (identity.parents.length === 1 && first === previous) {
-        const changedPlan = await changedChangeArtifacts(
-          input.workspace,
-          input.change,
-          input.reviewedHead,
-          previous,
-          runGit,
-          signal,
-        )
-        if (changedPlan === undefined) {
-          return 'the reviewed change artifacts cannot be compared with the archive transition'
-        }
-        if (changedPlan.length > 0) {
-          return `the change plan or artifacts changed after the reviewed revision: ${changedPlan.slice(0, 3).join(', ')}`
-        }
-        const transition = await verifyArchiveTransition({
-          workspace: input.workspace,
-          change: input.change,
-          reviewedHead: previous,
-          archivedHead: commit,
-          runGit,
-          ...(signal === undefined ? {} : { signal }),
-        })
-        if (!transition.ok) return transition.reason
-        archived = true
-        previous = commit
-        continue
-      }
-      if (identity.parents.length !== 2 || first !== previous || second === undefined) {
-        return 'the archived candidate has an unreviewed commit before the archive'
-      }
-      const expected = await automaticMergeTree(input.workspace, first, second, runGit, signal)
-      if (expected === undefined || expected !== identity.tree) {
-        return 'a commit before the archive introduced edits that are not the automatic base merge'
-      }
-      const fromBase = await isAncestor(input.workspace, second, input.baseHead, runGit, signal)
-      if (fromBase !== true) {
-        return 'a commit before the archive merges a branch that is not contained in the target base'
-      }
-      previous = commit
-      continue
-    }
-    if (identity.parents.length !== 2 || first !== previous || second === undefined) {
-      return 'a commit after the archive is not a clean merge of the base'
-    }
-    const expected = await automaticMergeTree(input.workspace, first, second, runGit, signal)
-    if (expected === undefined || expected !== identity.tree) {
-      return 'a commit after the archive introduced edits that are not the automatic base merge'
-    }
-    const fromBase = await isAncestor(input.workspace, second, input.baseHead, runGit, signal)
-    if (fromBase !== true) {
-      return 'a commit after the archive merges a branch that is not contained in the target base'
-    }
-    previous = commit
-  }
-  return archived
-    ? undefined
-    : 'the archived candidate is not a verified standard archive of the reviewed revision'
+  return undefined
 }

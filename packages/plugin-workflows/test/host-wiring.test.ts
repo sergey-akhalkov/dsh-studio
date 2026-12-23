@@ -267,12 +267,15 @@ describe('managed merge host services', () => {
 
   it('records review-required before aborting an actual managed merge conflict', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
-    const workspace = await tempWorkspace()
-    const git = (...args: string[]): string =>
-      execFileSync('git', args, { cwd: workspace, encoding: 'utf8' }).trim()
-    git('init', '-b', 'main')
-    git('config', 'user.email', 'test@example.com')
-    git('config', 'user.name', 'Test')
+    const baseDir = await tempWorkspace()
+    const workspace = join(baseDir, 'target')
+    const source = join(baseDir, 'source')
+    await mkdir(workspace, { recursive: true })
+    const git = (cwd: string, ...args: string[]): string =>
+      execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(workspace, 'init', '-b', 'main')
+    git(workspace, 'config', 'user.email', 'test@example.com')
+    git(workspace, 'config', 'user.name', 'Test')
     await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
     await writeFile(join(workspace, 'conflict.txt'), 'base\n', 'utf8')
     await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
@@ -281,19 +284,17 @@ describe('managed merge host services', () => {
       '- [ ] 1.1 Task\n',
       'utf8',
     )
-    git('add', '-A')
-    git('commit', '-m', 'base')
-    git('branch', 'automation/impl/auth')
-    git('checkout', 'automation/impl/auth')
-    await writeFile(join(workspace, 'conflict.txt'), 'branch side\n', 'utf8')
-    git('add', '-A')
-    git('commit', '-m', 'branch edit')
-    const branchHead = git('rev-parse', 'HEAD')
-    git('checkout', 'main')
+    git(workspace, 'add', '-A')
+    git(workspace, 'commit', '-m', 'base')
+    git(workspace, 'worktree', 'add', '-b', 'automation/impl/auth', source, 'main')
+    await writeFile(join(source, 'conflict.txt'), 'branch side\n', 'utf8')
+    git(source, 'add', '-A')
+    git(source, 'commit', '-m', 'branch edit')
+    const branchHead = git(source, 'rev-parse', 'HEAD')
     await writeFile(join(workspace, 'conflict.txt'), 'main side\n', 'utf8')
-    git('add', '-A')
-    git('commit', '-m', 'main edit')
-    const baseHead = git('rev-parse', 'HEAD')
+    git(workspace, 'add', '-A')
+    git(workspace, 'commit', '-m', 'main edit')
+    const baseHead = git(workspace, 'rev-parse', 'HEAD')
     const host = fakeHost(workspace)
     apply(host.ctx as never)
     const gate = (host.ctx.get as (name: string) => unknown)('workflowsMergeGate') as {
@@ -320,9 +321,9 @@ describe('managed merge host services', () => {
     } finally {
       gate.authorize = original
     }
-    expect(() => git('rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
+    expect(() => git(workspace, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
     const { readMergeState } = await import('../src/host/merge-authorization.ts')
-    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+    const obligation = {
       ok: true,
       state: {
         state: 'review-required',
@@ -331,13 +332,40 @@ describe('managed merge host services', () => {
         branchHead,
         conflictAt: { baseHead, branchHead },
       },
-    })
+    }
+    expect(await readMergeState(source, 'auth')).toMatchObject(obligation)
+    expect(await readMergeState(workspace, 'auth')).toEqual({ ok: true })
     const restarted = fakeHost(workspace)
     apply(restarted.ctx as never)
-    expect(await readMergeState(workspace, 'auth')).toMatchObject({
-      ok: true,
-      state: { state: 'review-required', conflictAt: { baseHead, branchHead } },
-    })
+    expect(await readMergeState(source, 'auth')).toMatchObject(obligation)
+    const statusService = (restarted.ctx.get as (name: string) => unknown)(
+      'workflowsReviewStatus',
+    ) as
+      | {
+          integrationStatus?: (
+            workspace: string,
+            change: string,
+          ) => Promise<{ state?: string } | undefined>
+        }
+      | undefined
+    if (statusService?.integrationStatus !== undefined) {
+      expect(await statusService.integrationStatus(source, 'auth')).toMatchObject({
+        state: 'review-required',
+      })
+    }
+    const restartedGate = (restarted.ctx.get as (name: string) => unknown)(
+      'workflowsMergeGate',
+    ) as {
+      authorize: (input: unknown) => Promise<{ ok: boolean }>
+    }
+    expect(
+      await restartedGate.authorize({
+        workspace: source,
+        change: 'auth',
+        branch: 'automation/impl/auth',
+        base: 'main',
+      }),
+    ).toMatchObject({ ok: false })
   })
 
   it('refuses a managed merge when its initial classification changes before execution', async () => {
@@ -18997,17 +19025,21 @@ describe('lane root guard and liveness', { timeout: 120_000 }, () => {
     const afterRestart = await hostIntegrationReadiness(restarted)
     expect(afterRestart.ready).toBe(false)
     expect(afterRestart.detail).toContain('not included in branch')
-    execFileSync('git', ['merge', '--ff-only', laneHead], { cwd: workspace, stdio: 'ignore' })
-    expect(await hostIntegrationReadiness(restarted)).toMatchObject({ ready: true })
-    // Losing the handoff file after the worker settled and its reservation was
-    // released still leaves the recorded lane assignment unfinished.
-    await rm(join(workspace, '.dsh', 'workflows', 'lane-handoff', 'auth.json'), {
-      force: true,
-    })
+    // Wait for the settled worker's reservation release, then lose the handoff
+    // before the lane commit is merged: the durable retired assignment still
+    // blocks readiness after a host restart.
+    await waitFor(async () => (await laneRootReservations(workspace)).length === 0)
+    const handoffPath = join(workspace, '.dsh', 'workflows', 'lane-handoff', 'auth.json')
+    const handoffText = await readFile(handoffPath, 'utf8')
+    await rm(handoffPath, { force: true })
     const afterLoss = await engineGateHost(workspace, options, config)
     const lost = await hostIntegrationReadiness(afterLoss)
     expect(lost.ready).toBe(false)
     expect(lost.detail).toContain('delivered no head')
+    await writeFile(handoffPath, handoffText, 'utf8')
+    execFileSync('git', ['merge', '--ff-only', laneHead], { cwd: workspace, stdio: 'ignore' })
+    const mergedRestart = await engineGateHost(workspace, options, config)
+    expect(await hostIntegrationReadiness(mergedRestart)).toMatchObject({ ready: true })
   })
 
   it('keeps readiness blocked for a late commit and its resumed follow-up until both merge', async () => {

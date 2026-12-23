@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path'
 import { CHANGE_NAME } from './command-parse.js'
 import { workspaceFilePresence } from './evidence.js'
 import type { IntegrationLaneDelivery } from './integration-readiness.js'
-import { laneRootReservations, markLaneRootHandoffOwner } from './lane-roots.js'
+import { laneRootReservations, laneRootStoreRoot, markLaneRootHandoffOwner } from './lane-roots.js'
 import { retiredLaneAssignments } from './retired-roots.js'
 
 /**
@@ -187,7 +187,7 @@ export async function readLaneHandoffWithReservations(
     )
     if (!covered) missing.add(lane)
   }
-  const retired = await retiredLaneAssignments(workspace, change)
+  const retired = await retiredLaneAssignments(await laneRootStoreRoot(workspace), change)
   if (!retired.ok) return retired
   for (const lane of retired.lanes) {
     const delivered = read.entries.some((entry) => entry.lane === lane && entry.head !== undefined)
