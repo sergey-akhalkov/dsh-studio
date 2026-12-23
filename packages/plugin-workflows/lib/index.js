@@ -8403,7 +8403,6 @@ export function apply(ctx, config = {}, observers) {
                 mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1);
             }
             if (!ownedCalls.has(String(exec.callId))) {
-                mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1);
                 bumpExternalActivity(workspace, String(session.id));
             }
             const resultBaseline = implementationBaseline.get(String(session.id));
