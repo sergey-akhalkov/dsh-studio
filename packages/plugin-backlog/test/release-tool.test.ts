@@ -68,6 +68,7 @@ function planStub(extra?: {
   readonly logBody?: string
   readonly incidentIssues?: Array<Record<string, unknown>>
   readonly tagTarget?: () => string | undefined
+  readonly recoveryRuns?: readonly Readonly<Record<string, unknown>>[]
   readonly accepted?: {
     readonly sha: string
     readonly version: string
@@ -105,7 +106,13 @@ function planStub(extra?: {
           return ok(JSON.stringify({ number: Number(endpoint.split('/').pop()), labels: [] }))
         }
         if (endpoint.includes('/actions/workflows/release.yml/runs?')) {
-          return ok(JSON.stringify({ total_count: 0, workflow_runs: [] }))
+          const recoveryRuns = extra?.recoveryRuns ?? []
+          return ok(
+            JSON.stringify({
+              total_count: recoveryRuns.length,
+              workflow_runs: recoveryRuns,
+            }),
+          )
         }
         return failed(`unexpected gh api ${endpoint}`)
       }
@@ -854,6 +861,97 @@ describe('backlog_release Host tool', () => {
     expect(state?.preparedTree).toBe(TREE)
     expect(state?.workflowRun?.id).toBe(99)
     expect(state?.expectedIssues).toEqual([7])
+  })
+
+  it('keeps a failed release plan blocked when only an earlier recovery run remains in history', async () => {
+    const root = await tempRoot()
+    const failedAt = new Date(NOW - 2 * 60_000).toISOString()
+    const recoveredAt = new Date(NOW - 3 * 60_000).toISOString()
+    await updateReleaseState(root, () => ({
+      ...initialReleaseState({
+        repository: 'owner/repo',
+        occurrence: '2026-12-14',
+        runId: 'run-1',
+        baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+        head: HEAD,
+        version: '1.2.4',
+        expectedIssues: [7],
+        phase: 'failed',
+        now: NOW - 120_000,
+      }),
+      preparedCommit: COMMIT,
+      preparedTree: TREE,
+      workflowRun: {
+        id: 10,
+        status: 'completed',
+        conclusion: 'failure',
+        createdAt: failedAt,
+        url: 'https://github.com/owner/repo/actions/runs/10',
+        name: 'release',
+      },
+      lastErrorStage: 'ci',
+      lastError:
+        'the release workflow concluded failure (https://github.com/owner/repo/actions/runs/10)',
+    }))
+    const stub = planStub({
+      logSubject: 'docs: describe the release',
+      releaseView: () =>
+        ok(
+          JSON.stringify({
+            tagName: 'v1.2.4',
+            url: 'https://github.com/owner/repo/releases/tag/v1.2.4',
+            isDraft: false,
+          }),
+        ),
+      tagTarget: () => COMMIT,
+      recoveryRuns: [
+        {
+          id: 8,
+          status: 'completed',
+          conclusion: 'success',
+          created_at: recoveredAt,
+          html_url: 'https://github.com/owner/repo/actions/runs/8',
+          name: 'release',
+          head_sha: HEAD,
+          display_title: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+          run_attempt: 1,
+        },
+      ],
+      runView: () =>
+        ok(
+          JSON.stringify({
+            jobs: [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+          }),
+        ),
+      issueView: () => ok(JSON.stringify({ number: 7, state: 'CLOSED', labels: [] })),
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const tool = toolFor(root, stub, config)
+    const result = (await tool.execute({ action: 'plan' }, EXEC)) as {
+      plan: {
+        decision: string
+        version?: string
+        blockers: string[]
+        recovery?: { phase?: string; incident?: string; recoveryStage?: string }
+      }
+    }
+    expect(result.plan.decision).toBe('blocked')
+    expect(result.plan.version).toBeUndefined()
+    expect(result.plan.blockers.join(' ')).toContain('previous release')
+    expect(result.plan.recovery).toMatchObject({
+      phase: 'failed',
+      incident: 'ci-failed',
+      recoveryStage: 'close-issues',
+    })
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      workflowRun: { id: 10, conclusion: 'failure', createdAt: failedAt },
+      lastErrorStage: 'ci',
+    })
   })
 
   it('recovers an accepted release from remote evidence when a scheduled plan is blocked after lost state', async () => {

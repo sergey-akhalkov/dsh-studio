@@ -2026,6 +2026,90 @@ describe('release reconciliation', () => {
     })
   })
 
+  it('keeps a saved confirmed push failure when a stale recovery run is the only remaining evidence', async () => {
+    const root = await tempRoot()
+    const advanced = 'f6'.repeat(20)
+    const failedAt = new Date(NOW - 2 * 60_000).toISOString()
+    const recoveredAt = new Date(NOW - 3 * 60_000).toISOString()
+    await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))
+    const runs: Array<Record<string, unknown>> = [
+      {
+        databaseId: 10,
+        status: 'completed',
+        conclusion: 'failure',
+        createdAt: failedAt,
+        url: 'https://github.com/owner/repo/actions/runs/10',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+    ]
+    const stub = fixture({
+      remoteMain: advanced,
+      tag: COMMIT,
+      release: {},
+      runs,
+      recoveryRuns: [
+        {
+          databaseId: 8,
+          status: 'completed',
+          conclusion: 'success',
+          createdAt: recoveredAt,
+          url: 'https://github.com/owner/repo/actions/runs/8',
+          name: 'release',
+          headSha: advanced,
+          displayTitle: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+        },
+      ],
+      jobs: {
+        '8:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+      },
+      issues: { 7: { number: 7, state: 'CLOSED', labels: [] } },
+    })
+    const first = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(first.phase).toBe('failed')
+    expect(first.decision?.decision).toBe('escalate')
+    expect(first.incident?.status).toBe('created')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      workflowRun: { id: 10, conclusion: 'failure', createdAt: failedAt },
+      lastErrorStage: 'ci',
+    })
+    runs.length = 0
+    const second = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW + 60_000,
+    })
+    expect(second.phase).toBe('failed')
+    expect(second.decision?.decision).toBe('escalate')
+    expect(second.incident?.status).toBe('unchanged')
+    expect(second.observation.workflowRun).toMatchObject({
+      id: 10,
+      conclusion: 'failure',
+      createdAt: failedAt,
+    })
+    expect(second.observation.recoveryStage).toBe('close-issues')
+    expect(stub.counts().createCalls).toBe(1)
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      workflowRun: { id: 10, conclusion: 'failure', createdAt: failedAt },
+      lastErrorStage: 'ci',
+    })
+  })
+
   it('records and escalates a confirmed CI failure when recovery history is unavailable before the tag', async () => {
     const root = await tempRoot()
     await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))

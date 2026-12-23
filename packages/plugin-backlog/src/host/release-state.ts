@@ -49,6 +49,7 @@ export interface ReleaseWorkflowRun {
   readonly name?: string
   readonly status?: string
   readonly conclusion?: string | null
+  readonly createdAt?: string
 }
 
 export interface ReleaseEscalation {
@@ -602,6 +603,9 @@ function validateState(raw: unknown, file: string): ReleaseState {
             ...(typeof raw.workflowRun.conclusion === 'string' ||
             raw.workflowRun.conclusion === null
               ? { conclusion: raw.workflowRun.conclusion }
+              : {}),
+            ...(typeof raw.workflowRun.createdAt === 'string'
+              ? { createdAt: raw.workflowRun.createdAt }
               : {}),
           },
         }
