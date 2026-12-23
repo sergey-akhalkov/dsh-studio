@@ -156,10 +156,13 @@ const CONFORMANCE_SPEC = [
   '### Requirement: Tail requirement\nImplemented.\n',
 ].join('\n')
 
-async function conformanceRows(root: string): Promise<Record<string, unknown>[]> {
+async function conformanceRows(
+  root: string,
+  expectedCount = 115,
+): Promise<Record<string, unknown>[]> {
   const derived = await readExpectedConformance(join(root, 'openspec', 'changes', 'auth'))
   if (!derived.ok) throw new Error(derived.error)
-  expect(derived.expected.ids).toHaveLength(115)
+  expect(derived.expected.ids).toHaveLength(expectedCount)
   return derived.expected.ids.map((id) => ({
     id,
     status: 'met',
@@ -1047,7 +1050,8 @@ Added body.
     await write(root, 'openspec/changes/auth/specs/workflows/spec.md', DELTA)
     const reviewed = await commit(root, 'reviewed change')
     await specPass(root)
-    await integrationPass(root, reviewed)
+    const rows = await conformanceRows(root, 2)
+    await integrationPass(root, reviewed, { conformance: rows })
     git(root, 'branch', 'work', reviewed)
     await write(root, 'base.txt', 'base\n')
     const baseHead = await commit(root, 'base advance')
@@ -1085,7 +1089,8 @@ Added body.
     await write(root, 'openspec/changes/auth/specs/workflows/spec.md', DELTA)
     const reviewed = await commit(root, 'reviewed change')
     await specPass(root)
-    await integrationPass(root, reviewed)
+    const rows = await conformanceRows(root, 2)
+    await integrationPass(root, reviewed, { conformance: rows })
     git(root, 'branch', 'work', reviewed)
     await write(root, 'base.txt', 'base\n')
     const baseHead = await commit(root, 'base advance')
