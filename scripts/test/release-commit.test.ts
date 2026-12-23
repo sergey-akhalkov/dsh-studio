@@ -598,6 +598,144 @@ describe('release commit message parsing', () => {
       expect(result.outputs).toEqual({})
     }
   })
+
+  const canonicalNotes = `# dsh-studio 1.2.4\n\nFixed export.\n\n## Direct commits\n\n- \`${PARENT.slice(0, 12)}\` fix: read fixtures/issues/123.json\n\n## Comparison\n\n[v1.2.3...${PARENT.slice(0, 12)}](https://github.com/owner/repo/compare/v1.2.3...${PARENT})\n`
+  const baseInput = {
+    trailers: { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT },
+    message: messageFor(),
+    version: '1.2.4',
+    parentVersion: '1.2.3',
+    baselineTagExists: true,
+    soleParent: true,
+    parentCommit: PARENT,
+    repository: 'owner/repo',
+    completedIssues: [] as number[],
+  }
+  const runNotes = (notes: string) =>
+    check({
+      command: fixture({
+        message: messageFor(),
+        tags: { 'v1.2.3': BASE },
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+          'docs/release-notes/v1.2.4.md': notes,
+        },
+      }),
+    })
+
+  it('publishes canonical file-path commit subjects and rejects genuine foreign issue links', () => {
+    expect(validateAutomatedReleaseCommit({ ...baseInput, notesContent: canonicalNotes })).toEqual(
+      [],
+    )
+    const published = runNotes(canonicalNotes)
+    expect(published.code).toBe(0)
+    expect(published.outputs.publish).toBe('true')
+    const pathSummary = canonicalNotes.replace(
+      'Fixed export.',
+      'Fixed export. See fixtures/issues/123.json.',
+    )
+    expect(validateAutomatedReleaseCommit({ ...baseInput, notesContent: pathSummary })).toEqual([])
+    const summaryPublished = runNotes(pathSummary)
+    expect(summaryPublished.code).toBe(0)
+    expect(summaryPublished.outputs.publish).toBe('true')
+    for (const summary of [
+      'Fixed export. See https://github.com/owner/repo/issues/9.',
+      'Fixed export. See https://github.com/other/repo/issues/9.',
+      'Fixed export. See github.com/owner/repo/issues/9.',
+    ]) {
+      const notes = canonicalNotes.replace('Fixed export.', summary)
+      expect(
+        validateAutomatedReleaseCommit({ ...baseInput, notesContent: notes }).length,
+      ).toBeGreaterThan(0)
+      const rejected = runNotes(notes)
+      expect(rejected.code).toBe(1)
+      expect(rejected.outputs).toEqual({})
+    }
+    const withIssueSection = canonicalNotes.replace(
+      '## Direct commits',
+      '## Completed issues\n\n- [#9](https://github.com/other/repo/issues/9)\n\n## Direct commits',
+    )
+    expect(
+      validateAutomatedReleaseCommit({ ...baseInput, notesContent: withIssueSection }).length,
+    ).toBeGreaterThan(0)
+    expect(runNotes(withIssueSection).code).toBe(1)
+  })
+
+  it('rejects prototype entity names and entity-encoded URLs in prepared notes', () => {
+    for (const summary of [
+      '&constructor;',
+      '&CONSTRUCTOR;',
+      '&toString;',
+      'Fixed export. See www&period;example.com',
+      'Fixed export. See https&colon;//github.com/owner/project/issues&sol;999.',
+    ]) {
+      const notes = NOTES.replace('A patch release.', summary)
+      expect(
+        validateAutomatedReleaseCommit({ ...baseInput, notesContent: notes }).length,
+      ).toBeGreaterThan(0)
+      const rejected = runNotes(notes)
+      expect(rejected.code).toBe(1)
+      expect(rejected.outputs).toEqual({})
+    }
+    const entityInventory = canonicalNotes.replace(
+      'fix: read fixtures/issues/123.json',
+      'Fix export via www&period;example.com',
+    )
+    expect(
+      validateAutomatedReleaseCommit({ ...baseInput, notesContent: entityInventory }).length,
+    ).toBeGreaterThan(0)
+    expect(runNotes(entityInventory).code).toBe(1)
+  })
+
+  it('enforces section bodies, blank-line separators, and empty-release issue absence', () => {
+    for (const notes of [
+      canonicalNotes.replace('## Direct commits', '## Completed issues\n\n## Direct commits'),
+      canonicalNotes.replace('\n\n## Comparison', '\n## Comparison'),
+      canonicalNotes.replace('## Direct commits', '## Changes\n\n## Direct commits'),
+      canonicalNotes.replace(
+        `- \`${PARENT.slice(0, 12)}\` fix: read fixtures/issues/123.json\n\n`,
+        '',
+      ),
+    ]) {
+      expect(notes).not.toBe(canonicalNotes)
+      expect(
+        validateAutomatedReleaseCommit({ ...baseInput, notesContent: notes }).length,
+      ).toBeGreaterThan(0)
+      const rejected = runNotes(notes)
+      expect(rejected.code).toBe(1)
+      expect(rejected.outputs).toEqual({})
+    }
+  })
+
+  it('rejects Markdown emphasis in canonical inventory text while accepting sanitized entries', () => {
+    const directEntry = `- \`${PARENT.slice(0, 12)}\` fix: read fixtures/issues/123.json`
+    const emphasized = canonicalNotes.replace(
+      directEntry,
+      `- \`${PARENT.slice(0, 12)}\` **Fix export** for _CSV_`,
+    )
+    expect(
+      validateAutomatedReleaseCommit({ ...baseInput, notesContent: emphasized }).length,
+    ).toBeGreaterThan(0)
+    const rejected = runNotes(emphasized)
+    expect(rejected.code).toBe(1)
+    expect(rejected.outputs).toEqual({})
+    const withChanges = emphasized.replace(
+      '## Direct commits',
+      '## Changes\n\n- #42 **Fix export**\n\n## Direct commits',
+    )
+    expect(
+      validateAutomatedReleaseCommit({ ...baseInput, notesContent: withChanges }).length,
+    ).toBeGreaterThan(0)
+    expect(runNotes(withChanges).code).toBe(1)
+    const sanitized = canonicalNotes
+      .replace(directEntry, `- \`${PARENT.slice(0, 12)}\` Fix export for CSV`)
+      .replace('## Direct commits', '## Changes\n\n- #42 Fix export\n\n## Direct commits')
+    expect(validateAutomatedReleaseCommit({ ...baseInput, notesContent: sanitized })).toEqual([])
+    const accepted = runNotes(sanitized)
+    expect(accepted.code).toBe(0)
+    expect(accepted.outputs.publish).toBe('true')
+  })
 })
 
 function check(options: Parameters<typeof checkAutomatedRelease>[0] = {}) {

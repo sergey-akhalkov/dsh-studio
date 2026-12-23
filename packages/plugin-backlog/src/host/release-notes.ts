@@ -117,9 +117,12 @@ const MARKDOWN_CONTROL = /[`~[\]<>\\|]/gu
 const MARKDOWN_EMPHASIS = /[*_]/gu
 /** Automatic links that GitHub Markdown turns into anchors without explicit link syntax. */
 const SUMMARY_LINK =
-  /(?:\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\bmailto:|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/iu
+  /(?:\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\bgithub\.com\/|\bmailto:|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/iu
 const SUMMARY_LINKS =
-  /(?:\b[a-z][a-z0-9+.-]*:\/\/[^\s<>]+|\bwww\.[^\s<>]+|\bmailto:[^\s<>]+|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/giu
+  /(?:\b[a-z][a-z0-9+.-]*:\/\/[^\s<>]+|\bwww\.[^\s<>]+|\bgithub\.com\/[^\s<>]+|\bmailto:[^\s<>]+|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/giu
+/** Real GitHub issue links, never repository paths such as fixtures/issues/123.json. */
+const GITHUB_ISSUE_LINK =
+  /(?:https?:\/\/(?:www\.)?|www\.|(?<![\w./-]))github\.com\/([^/\s)>`]+)\/([^/\s)>`]+)\/issues\/(\d+)(?!\w)/giu
 const INVISIBLE =
   /\p{Cc}|\p{Cf}|\u034F|\u115F|\u1160|\u17B4|\u17B5|[\u180B-\u180F]|\u3164|[\uFE00-\uFE0F]|\uFEFF|\uFFA0/gu
 
@@ -200,10 +203,31 @@ function decodeEntities(text: string): string {
     (match, decimal: string | undefined, hex: string | undefined, name: string | undefined) => {
       if (decimal !== undefined) return codePoint(Number.parseInt(decimal, 10), match)
       if (hex !== undefined) return codePoint(Number.parseInt(hex, 16), match)
-      if (name !== undefined) return NAMED_ENTITIES[name.toLowerCase()] ?? match
+      if (name !== undefined) {
+        const key = name.toLowerCase()
+        return Object.hasOwn(NAMED_ENTITIES, key) ? (NAMED_ENTITIES[key] ?? match) : match
+      }
       return match
     },
   )
+}
+
+interface IssueLink {
+  readonly repository: string
+  readonly number: number
+}
+
+function issueLinksIn(text: string): IssueLink[] {
+  const links: IssueLink[] = []
+  for (const match of text.matchAll(GITHUB_ISSUE_LINK)) {
+    const number = Number(match[3])
+    if (!Number.isSafeInteger(number)) continue
+    links.push({
+      repository: `${match[1] ?? ''}/${match[2] ?? ''}`,
+      number,
+    })
+  }
+  return links
 }
 
 /** The visible prose a Markdown renderer shows after HTML entities and invisible characters are resolved. */
@@ -216,9 +240,9 @@ function visibleText(text: string): string {
     .trim()
 }
 
-/** Render one plain text line: links, URLs, and structural Markdown are removed. */
+/** Render one plain text line: entities and HTML resolve, then links, URLs, and structural Markdown are removed. */
 function plainText(text: string): string {
-  return text
+  return decodeEntities(text)
     .replace(/<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu, ' ')
     .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
     .replace(SUMMARY_LINKS, ' ')
@@ -280,12 +304,12 @@ function summaryLines(draft: string): string[] {
  * newline, an HTML comment, or a link, but it can never add structure.
  */
 function oneLine(text: string): string {
-  return text
-    .replace(/<!--[\s\S]*?-->/gu, '')
-    .replace(/<!--|-->/gu, '')
-    .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
-    .replace(SUMMARY_LINKS, ' ')
-    .replace(MARKDOWN_CONTROL, ' ')
+  return plainText(
+    text
+      .replace(/<!--[\s\S]*?-->/gu, '')
+      .replace(/<!--|-->/gu, '')
+      .replace(/\s+/gu, ' '),
+  )
     .replace(/\s+/gu, ' ')
     .trim()
     .slice(0, MAX_SUMMARY_LINE_LENGTH)
@@ -677,9 +701,9 @@ function validateExpectedIssueLinks(
       }
       continue
     }
-    const referenced = /\/issues\/(\d+)/iu.exec(line)?.[1]
-    if (referenced !== undefined && !wanted.has(Number(referenced))) {
-      problems.push(`the notes link an unexpected issue #${referenced}`)
+    const referenced = issueLinksIn(line)[0]
+    if (referenced !== undefined && !wanted.has(referenced.number)) {
+      problems.push(`the notes link an unexpected issue #${String(referenced.number)}`)
     } else {
       problems.push('the completed-issues section carries an unexpected line')
     }
@@ -691,18 +715,16 @@ function validateExpectedIssueLinks(
   }
   for (const line of lines) {
     if (isCanonicalWanted(line)) continue
-    for (const match of line.matchAll(
-      /https?:\/\/github\.com\/([^/\s)>`]+)\/([^/\s)>`]+)\/issues\/(\d+)/giu,
-    )) {
-      const linkRepository = `${match[1] ?? ''}/${match[2] ?? ''}`
-      const issue = Number(match[3])
+    for (const link of issueLinksIn(line)) {
       if (
-        (repository !== undefined && repository !== '' && linkRepository !== repository) ||
-        !wanted.has(issue)
+        (repository !== undefined && repository !== '' && link.repository !== repository) ||
+        !wanted.has(link.number)
       ) {
-        problems.push(`the notes link an unexpected issue #${match[3] ?? ''}`)
+        problems.push(`the notes link an unexpected issue #${String(link.number)}`)
       } else {
-        problems.push(`the notes link issue #${match[3] ?? ''} outside the completed-issues list`)
+        problems.push(
+          `the notes link issue #${String(link.number)} outside the completed-issues list`,
+        )
       }
     }
   }
@@ -711,7 +733,7 @@ function validateExpectedIssueLinks(
     if (count === 0) problems.push(`the notes omit the eligible issue #${String(issue)}`)
     else if (count > 1) problems.push(`the notes link issue #${String(issue)} more than once`)
   }
-  if (wanted.size === 0 && /github\.com\/[^)\s]+\/issues\/\d+/iu.test(normalized)) {
+  if (wanted.size === 0 && issueLinksIn(normalized).length > 0) {
     problems.push('the notes link an issue although the release completed none')
   }
 }
@@ -776,6 +798,16 @@ function validateSectionBody(
   problems: string[],
 ): void {
   if (heading === '## Completed issues') {
+    if (expected.issues !== undefined && expected.issues.length === 0) {
+      problems.push(
+        'the notes carry a completed-issues section although the release completed none',
+      )
+      return
+    }
+    if (body.length === 0) {
+      problems.push('the completed-issues section carries no issue links')
+      return
+    }
     const seen = new Set<number>()
     for (const line of body) {
       const issue = canonicalIssueNumber(line, expected.repository)
@@ -789,6 +821,10 @@ function validateSectionBody(
     return
   }
   if (heading === '## Changes') {
+    if (body.length === 0) {
+      problems.push('the changes section carries no entries')
+      return
+    }
     for (const line of body) {
       if (!isCanonicalChangeLine(line) && !isCanonicalPullRequestLine(line)) {
         problems.push('the changes section carries an unexpected line')
@@ -797,6 +833,10 @@ function validateSectionBody(
     return
   }
   if (heading === '## Direct commits') {
+    if (body.length === 0) {
+      problems.push('the direct-commits section carries no entries')
+      return
+    }
     for (const line of body) {
       if (!isCanonicalDirectLine(line)) {
         problems.push('the direct-commits section carries an unexpected line')
@@ -863,7 +903,7 @@ export function validateReleaseNotesDocument(
   for (const line of lines) {
     if (KNOWN_HEADINGS.includes(line as (typeof KNOWN_HEADINGS)[number])) continue
     if (canonicalIssueNumber(line, expected.repository) !== undefined) continue
-    if (/\/issues\/\d+/iu.test(line) || /github\.com\/[^)\s]+\/issues\/\d+/iu.test(line)) {
+    if (issueLinksIn(line).length > 0) {
       problems.push('the notes link an issue outside the completed-issues list')
     }
   }
@@ -871,7 +911,7 @@ export function validateReleaseNotesDocument(
   if (rawSummary.some((line) => line.trim() !== '' && !isPlainSummaryLine(line))) {
     problems.push('the notes carry Markdown structure in the summary')
   }
-  if (rawSummary.some((line) => SUMMARY_LINK.test(line))) {
+  if (rawSummary.some((line) => SUMMARY_LINK.test(visibleText(line)))) {
     problems.push('the notes carry a link in the summary')
   }
   if (!meaningfulEnglishSummary(summaryLines(rawSummary.join('\n')))) {
@@ -937,6 +977,7 @@ export function validateReleaseNotesDocument(
     }
     if (known !== undefined) validateSectionBody(known, body, expected, problems)
     if (lines[index] === '') index += 1
+    else problems.push(layoutProblem)
   }
   if (!seenHeadings.includes('## Comparison')) {
     problems.push('the tracked release notes omit the comparison section')
