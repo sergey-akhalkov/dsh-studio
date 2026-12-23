@@ -113,6 +113,20 @@ describe('always-on contract budget', () => {
     )
   })
 
+  it('requires overlapping heavy commands with independent work and reviews', () => {
+    expect(contract).toContain('Overlap heavy commands with independent work/reviews; never idle.')
+    const skill = readFileSync(
+      join(packageDir, 'assets', 'working-principles', 'SKILL.md'),
+      'utf8',
+    ).replace(/\s+/g, ' ')
+    expect(skill).toContain('While a heavy build, gate or verification runs')
+    expect(skill).toContain('Never start or drive a live review on moving or uncommitted inputs')
+    expect(skill).toContain('or run a build/gen while a live review runs')
+    expect(skill).toContain(
+      'Before starting any heavy command, list the parallel work it can overlap',
+    )
+  })
+
   it('states the quiz rule for a user decision', () => {
     expect(contract).toContain('`ask_user_question`')
     expect(contract).toContain('(Recommended)')

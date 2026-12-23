@@ -5606,16 +5606,7 @@ export function apply(
     )
     return published ? prepared.candidate : undefined
   }
-  const reconcileRecoveredRun = async (
-    workspace: string,
-    run: WorkflowRun,
-  ): Promise<WorkflowRun | undefined> => {
-    const prepared = await prepareRecoveredRun(workspace, run)
-    if (prepared === undefined) return undefined
-    const auth = storedAuth ?? (await ensureAuth())
-    if (auth === undefined) return undefined
-    return await publishPreparedRecoveredRun(workspace, prepared, auth)
-  }  /**
+  /**
    * A recovered task review can owe its completion after startup: another lane's
    * approval arrives later, and the close skips another session's runs. This
    * reclaim re-verifies the pending steps on each close, session-independently
@@ -8674,17 +8665,18 @@ export function apply(
 
   type RecordApplyOutcome = 'applied' | 'skipped' | 'failed'
   /**
-   * Classify without running the event: observational and synthetic events
-   * stay in the short registration queue; significant applications take the
-   * per-session application FIFO so they cannot block ordinary tool results.
+   * Classify without running the event: only a tool result that no active
+   * trigger consumes stays in the short diagnostic fast lane. Every other
+   * observation (stops, pre-steps, file changes and trigger-bearing tool
+   * results) takes the per-session application FIFO so causal order is kept
+   * without blocking ordinary tool-result journal writes.
    */
   const eventNeedsApplicationQueue = async (
     workspace: string,
     input: JournalInput,
     event: ObservedEvent,
   ): Promise<boolean> => {
-    if (syntheticStopEvents.has(event)) return false
-    if (event.kind === 'fs.change') return true
+    if (event.kind !== 'tool.result') return true
     try {
       await loadDefinitions(workspace)
       const activeTriggerKinds = new Set(
@@ -8693,8 +8685,8 @@ export function apply(
           .map((definition) => definition.trigger.kind),
       )
       const definitionEvents = definitionEventsOf(input, event, workspace)
-      return !definitionEvents.every(
-        (definitionEvent) => !activeTriggerKinds.has(definitionEvent.kind),
+      return definitionEvents.some((definitionEvent) =>
+        activeTriggerKinds.has(definitionEvent.kind),
       )
     } catch {
       return true
@@ -15927,46 +15919,47 @@ export function apply(
       ...(enforceConflict ? { enforceConflict: true } : {}),
       ...(preparedConflictAt === undefined ? {} : { conflictAt: preparedConflictAt }),
     })
-    const publishReconciled = async (
-      reconciled: WorkflowRun,
-      expectedUpdatedAt: number,
-    ): Promise<WorkflowRun | undefined> => {
+    const completeRecoveredPublication = async (
+      published: WorkflowRun,
+      previous: WorkflowRun,
+    ): Promise<{ readonly run: WorkflowRun; readonly changed: boolean } | undefined> => {
+      const changed = JSON.stringify(published) !== JSON.stringify(previous)
+      if (!changed) return { run: published, changed: false }
       const coverageStep = coverageStepOf(input.definition)
       const reviewStep = input.definition.steps.find((entry) => entry.executor === 'review')
-      const review = reconciled.steps.find((entry) => entry.id === reviewStep?.id)
+      const review = published.steps.find((entry) => entry.id === reviewStep?.id)
       const coverage =
         coverageStep === undefined
           ? undefined
-          : reconciled.steps.find((entry) => entry.id === coverageStep.id)
+          : published.steps.find((entry) => entry.id === coverageStep.id)
       if (coverageStep !== undefined && review?.state === 'done' && coverage?.state === 'done') {
         const finalized = await finalizeCoverageSettlement(
           input.workspace,
-          reconciled,
+          published,
           input.definition,
           input.auth,
           {
-            expectedUpdatedAt,
+            expectedUpdatedAt: published.updatedAt,
             guard: () =>
               pluginDisposed ||
               stoppedNow() ||
-              endedRunIds.has(reconciled.id) ||
-              disposalFenced.has(reconciled.id),
+              endedRunIds.has(published.id) ||
+              disposalFenced.has(published.id),
             checkActive: async () => {
               const names = await activeChangeNames(input.workspace).catch(() => undefined)
               return names?.has(change) === true
             },
           },
         ).catch(() => undefined)
-        if (finalized !== undefined) return finalized
+        if (finalized !== undefined) {
+          return {
+            run: finalized,
+            changed: JSON.stringify(finalized) !== JSON.stringify(previous),
+          }
+        }
         if (stoppedNow() || pluginDisposed) return undefined
       }
-      const published = await writeCommit(
-        input.workspace,
-        reconciled,
-        input.auth,
-        stoppedNow,
-      ).catch(() => false)
-      return published ? reconciled : undefined
+      return { run: published, changed }
     }
     /** No candidate under admission: a live run created while we waited is the winner. */
     const createReviewed = async (
@@ -16021,39 +16014,63 @@ export function apply(
               sameConflictIdentity(reviewConflictOfRun(entry), preparedConflictAt)),
         )
         if (recoveredTarget !== undefined) {
-          await withRunLock(input.workspace, recoveredTarget.id, async () => {
-            if (stoppedNow()) {
-              decision = { kind: 'stopped' }
-              return
-            }
-            const current = await readAuthenticatedRun(
-              input.workspace,
-              recoveredTarget.id,
-              input.auth,
-            ).catch(() => undefined)
-            if (
-              current === undefined ||
-              current.status !== 'interrupted' ||
-              current.definition.id !== input.definition.id ||
-              current.session !== input.sessionId ||
-              current.context.name !== change ||
-              reviewKeyOfContext(step, current.context) !== reviewKey
-            ) {
-              return
-            }
-            const reconciled = await reconcileRecoveredRun(input.workspace, current)
-            if (reconciled === undefined || reconciled === current) return
-            if (stoppedNow()) {
-              decision = { kind: 'stopped' }
-              return
-            }
-            await ensureCheckedFactsCurrent()
-            const published = await publishReconciled(reconciled, current.updatedAt)
-            if (published === undefined) return
-            const blocking =
-              published.steps.find((entry) => entry.id === step.id)?.state === 'blocked'
-            if (!(input.explicit && blocking)) decision = { kind: 'live', run: published }
-          }).catch(() => undefined)
+          const preparedRecovery = await prepareOutside(() =>
+            prepareRecoveredRun(input.workspace, recoveredTarget, input.signal),
+          )
+          if (preparedRecovery !== undefined) {
+            await withRunLock(input.workspace, recoveredTarget.id, async () => {
+              if (stoppedNow()) {
+                decision = { kind: 'stopped' }
+                return
+              }
+              const current = await readAuthenticatedRun(
+                input.workspace,
+                recoveredTarget.id,
+                input.auth,
+              ).catch(() => undefined)
+              if (
+                current === undefined ||
+                current.status !== 'interrupted' ||
+                current.definition.id !== input.definition.id ||
+                current.session !== input.sessionId ||
+                current.context.name !== change ||
+                reviewKeyOfContext(step, current.context) !== reviewKey
+              ) {
+                return
+              }
+              await ensureCheckedFactsCurrent()
+              if (stoppedNow()) {
+                decision = { kind: 'stopped' }
+                return
+              }
+              const publishedRaw = await publishPreparedRecoveredRun(
+                input.workspace,
+                preparedRecovery,
+                input.auth,
+                () => stoppedNow(),
+              )
+              if (publishedRaw === undefined) {
+                if (!stoppedNow()) throw new ReviewInputsMovedError()
+                return
+              }
+              const completed = await completeRecoveredPublication(publishedRaw, current)
+              if (completed === undefined) return
+              if (completed.changed) {
+                const published = completed.run
+                const blocking =
+                  published.steps.find((entry) => entry.id === step.id)?.state === 'blocked'
+                if (!(input.explicit && blocking)) decision = { kind: 'live', run: published }
+              }
+            }).catch((error: unknown) => {
+              if (
+                error instanceof AdmissionLostError ||
+                error instanceof SelectionChangedError ||
+                error instanceof ReviewInputsMovedError
+              ) {
+                throw error
+              }
+            })
+          }
           if (decision !== undefined) return decision
         }
       }
@@ -16190,6 +16207,12 @@ export function apply(
         }
       })
     }
+    let preparedCandidateRecovery: PreparedRecoveredRun | undefined
+    if (candidate.status === 'interrupted') {
+      preparedCandidateRecovery = await prepareOutside(() =>
+        prepareRecoveredRun(input.workspace, candidate, input.signal),
+      )
+    }
     let candidateCoverage: { complete?: WorkflowRun; partial?: WorkflowRun } | undefined
     if (
       candidateSelection.kind === 'ok' &&
@@ -16279,15 +16302,26 @@ export function apply(
           decision = { kind: 'stopped' }
           return
         }
-        const reconciled = await reconcileRecoveredRun(input.workspace, current)
-        if (reconciled !== undefined && reconciled !== current) {
-          if (stoppedNow()) {
-            decision = { kind: 'stopped' }
-            return
-          }
-          await ensureCheckedFactsCurrent()
-          const published = await publishReconciled(reconciled, current.updatedAt)
-          if (published === undefined) return
+        if (preparedCandidateRecovery === undefined) throw new ReviewInputsMovedError()
+        await ensureCheckedFactsCurrent()
+        if (stoppedNow()) {
+          decision = { kind: 'stopped' }
+          return
+        }
+        const publishedRaw = await publishPreparedRecoveredRun(
+          input.workspace,
+          preparedCandidateRecovery,
+          input.auth,
+          () => stoppedNow(),
+        )
+        if (publishedRaw === undefined) {
+          if (!stoppedNow()) throw new ReviewInputsMovedError()
+          return
+        }
+        const completed = await completeRecoveredPublication(publishedRaw, current)
+        if (completed === undefined) return
+        if (completed.changed) {
+          const published = completed.run
           const blocking =
             published.steps.find((entry) => entry.id === step.id)?.state === 'blocked'
           if (!(input.explicit && blocking)) {

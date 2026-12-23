@@ -52,6 +52,13 @@ configured pool (`VITEST_MAX_WORKERS` unset); timing failures return to their su
 **Never build while a live review runs**: a dev-host reload interrupts (`host process ended`) and
 drops the gate. Batch fixes, build once, then review, and resume after reload.
 
+**Overlap heavy commands with independent work.** Before launching any build, check, gate or other
+heavy command, list the parallel work it can overlap; launch it in the background and immediately
+advance independent ready work — start due reviews on ready committed tasks, delegate independent
+checks, or prepare docs/bookkeeping. Never sit idle or just wait on the handle. Never start a live
+review on moving or uncommitted inputs, edit reviewed inputs during a review, or run a build/gen while
+a live review runs; observe background handles instead of polling.
+
 ## 3. Repository map: handwritten vs generated
 
 - **Handwritten**: plugin sources and metadata, `scripts/**`, `docs/**`, `README.md`, `dsh.json`,
