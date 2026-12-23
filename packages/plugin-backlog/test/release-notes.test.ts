@@ -745,6 +745,88 @@ describe('release notes', () => {
     }
   })
 
+  it('strips shortened GitHub issue references from summaries and keeps canonical notes valid', () => {
+    const evidence = evidenceFixture({ issues: [], excludedIssues: [] })
+    const notes = renderReleaseNotes(evidence, 'Fixed export for owner/other#123 and #99.')
+    expect(notes).not.toContain('owner/other#123')
+    expect(notes).not.toContain('#99')
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+    expect(
+      validateReleaseNotesDocument(notes, {
+        version: '6.1.1',
+        baselineTag: 'v6.1.0',
+        head: HEAD,
+        repository: REPOSITORY,
+        issues: [],
+      }),
+    ).toEqual([])
+    for (const reference of [
+      'owner/other#123',
+      `${REPOSITORY}#123`,
+      '#123',
+      'GH-123',
+      'gh-123',
+      'owner/other&#35;123',
+    ]) {
+      const rendered = renderReleaseNotes(evidence, `Fixed export for ${reference}.`)
+      const summary = rendered.slice(rendered.indexOf('\n\n') + 2, rendered.indexOf('\n\n## '))
+      expect(summary).toContain('Fixed export')
+      expect(summary).not.toMatch(/#\d|gh-\d|123|owner\/other/iu)
+      expect(validateReleaseNotes(rendered, evidence)).toEqual([])
+    }
+    const withIssues = evidenceFixture()
+    const referenced = renderReleaseNotes(
+      withIssues,
+      'Fixed export for sergey-akhalkov/dsh-studio#7 and GH-8.',
+    )
+    expect(referenced).toContain('- #41 An ordinary pull request')
+    expect(referenced.match(/\/issues\/7\)/gu)).toHaveLength(1)
+    expect(referenced).not.toContain('GH-8')
+    expect(validateReleaseNotes(referenced, withIssues)).toEqual([])
+  })
+
+  it('rejects shortened GitHub issue references left in tracked summaries', () => {
+    const evidence = evidenceFixture({ issues: [], excludedIssues: [] })
+    const notes = renderReleaseNotes(evidence, 'Fixed export.')
+    const expectations = {
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      head: HEAD,
+      repository: REPOSITORY,
+      issues: [],
+    }
+    for (const summary of [
+      'Fixed export for owner/other#123.',
+      'Fixed export for sergey-akhalkov/dsh-studio#99.',
+      'Fixed export for #99.',
+      'Fixed export for GH-99.',
+      'Fixed export for gh-99.',
+      'Fixed export for owner/other&#35;123.',
+    ]) {
+      const crafted = notes.replace('Fixed export.', summary)
+      expect(validateReleaseNotes(crafted, evidence)).toContain(
+        'the notes carry a link in the summary',
+      )
+      expect(validateReleaseNotesDocument(crafted, expectations)).toContain(
+        'the notes carry a link in the summary',
+      )
+    }
+    const withIssues = evidenceFixture()
+    const canonical = renderReleaseNotes(withIssues, 'Fixed export.')
+    expect(validateReleaseNotes(canonical, withIssues)).toEqual([])
+    for (const summary of [
+      'Fixed export for #7.',
+      'Fixed export for owner/other#7.',
+      'Fixed export for sergey-akhalkov/dsh-studio#7.',
+      'Fixed export for GH-8.',
+    ]) {
+      const crafted = canonical.replace('Fixed export.', summary)
+      expect(crafted).not.toBe(canonical)
+      expect(validateReleaseNotes(crafted, withIssues)).toContain(
+        'the notes carry a link in the summary',
+      )
+    }
+  })
   it('rejects inherited object property names as HTML entities', () => {
     const evidence = evidenceFixture()
     const notes = renderReleaseNotes(evidence, 'A patch release.')

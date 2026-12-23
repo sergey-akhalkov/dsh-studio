@@ -1118,6 +1118,55 @@ describe('release workflow commit gate', () => {
     expect(removed.outputs).toEqual({})
   })
 
+  it('rejects shortened GitHub issue references in summaries before publication and accepts rendered notes', () => {
+    const evidence = {
+      version: '1.2.4',
+      repository: 'owner/repo',
+      baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+      head: PARENT,
+      changes: [],
+      pullRequests: [{ number: 42, title: 'An ordinary pull request', automation: false }],
+      commits: [],
+      changedFiles: [],
+      filesTruncated: false,
+      issues: [],
+    }
+    const rendered = renderReleaseNotes(evidence, 'Fixed export for owner/other#123 and #99.')
+    expect(rendered).not.toContain('owner/other#123')
+    expect(rendered).not.toContain('#99')
+    expect(rendered).toContain('- #42 An ordinary pull request')
+    const base = {
+      trailers: { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT },
+      message: messageFor(),
+      version: '1.2.4',
+      parentVersion: '1.2.3',
+      baselineTagExists: true,
+      soleParent: true,
+      parentCommit: PARENT,
+      repository: 'owner/repo',
+      completedIssues: [],
+    }
+    expect(validateAutomatedReleaseCommit({ ...base, notesContent: rendered })).toEqual([])
+    const published = archivedCheck({ archived: {}, notes: rendered })
+    expect(published.code).toBe(0)
+    expect(published.outputs.publish).toBe('true')
+    const canonical = renderReleaseNotes(evidence, 'Fixed export.')
+    for (const summary of [
+      'Fixed export for owner/other#123.',
+      'Fixed export for owner/repo#99.',
+      'Fixed export for #99.',
+      'Fixed export for GH-99.',
+    ]) {
+      const crafted = canonical.replace('Fixed export.', summary)
+      expect(validateAutomatedReleaseCommit({ ...base, notesContent: crafted })).toContain(
+        'the notes carry a link in the summary',
+      )
+      const rejected = archivedCheck({ archived: {}, notes: crafted })
+      expect(rejected.code).toBe(1)
+      expect(rejected.outputs).toEqual({})
+      expect(rejected.errors.join(' ')).toContain('the notes carry a link in the summary')
+    }
+  })
   it('accepts exact issue links with exclusions pinned in the release commit metadata', () => {
     const rangeArchived = {
       'openspec/changes/archive/2026-11-24-alpha/proposal.md': '# Proposal\n\nFixes #7\n',
