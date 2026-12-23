@@ -125,6 +125,9 @@ const SUMMARY_LINK =
   /(?:\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\bgithub\.com\/|\bmailto:|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/iu
 const SUMMARY_LINKS =
   /(?:\b[a-z][a-z0-9+.-]*:\/\/[^\s<>]+|\bwww\.[^\s<>]+|\bgithub\.com\/[^\s<>]+|\bmailto:[^\s<>]+|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/giu
+/** Shortened GitHub issue references that GitHub turns into links without explicit syntax. */
+const SHORT_ISSUE_REFERENCE = /(?<![\w#])(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#|gh-|#)\d+(?!\w)/iu
+const SHORT_ISSUE_REFERENCES = /(?<![\w#])(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#|gh-|#)\d+(?!\w)/giu
 /** Real GitHub issue links, never repository paths such as fixtures/issues/123.json. */
 const GITHUB_ISSUE_LINK =
   /(?:https?:\/\/(?:www\.)?|www\.|(?<![\w./-]))github\.com\/([^/\s)>`]+)\/([^/\s)>`]+)\/issues\/(\d+)(?!\w)/giu
@@ -307,7 +310,7 @@ function stripSummaryPrefixes(text: string): string {
 }
 
 function canonicalSummaryLine(line: string): string {
-  const cleaned = stripSummaryPrefixes(plainText(line.trim()))
+  const cleaned = stripSummaryPrefixes(plainText(line.trim())).replace(SHORT_ISSUE_REFERENCES, ' ')
   if (cleaned === '' || /^#{1,6}(?:\s|$)/u.test(cleaned) || isMarkdownRule(cleaned)) {
     return ''
   }
@@ -934,7 +937,12 @@ export function validateReleaseNotesDocument(
   if (rawSummary.some((line) => line.trim() !== '' && !isPlainSummaryLine(line))) {
     problems.push('the notes carry Markdown structure in the summary')
   }
-  if (rawSummary.some((line) => SUMMARY_LINK.test(visibleText(line)))) {
+  if (
+    rawSummary.some((line) => {
+      const visible = visibleText(line)
+      return SUMMARY_LINK.test(visible) || SHORT_ISSUE_REFERENCE.test(visible)
+    })
+  ) {
     problems.push('the notes carry a link in the summary')
   }
   const actualSummary = rawSummary.filter((line) => line.trim() !== '')

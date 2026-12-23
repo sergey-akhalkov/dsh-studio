@@ -1082,6 +1082,39 @@ describe('verified release recovery', () => {
     }
   })
 
+  it('rejects shortened GitHub issue references in summaries during recovery and accepts rendered notes', () => {
+    const evidence = {
+      version: '1.2.4',
+      repository: 'owner/repo',
+      baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+      head: PARENT,
+      changes: [],
+      pullRequests: [{ number: 42, title: 'An ordinary pull request', automation: false }],
+      commits: [],
+      changedFiles: [],
+      filesTruncated: false,
+      issues: [],
+    }
+    const rendered = renderReleaseNotes(evidence, 'Fixed export for owner/other#123 and #99.')
+    expect(rendered).not.toContain('owner/other#123')
+    expect(rendered).not.toContain('#99')
+    expect(rendered).toContain('- #42 An ordinary pull request')
+    const accepted = recoverPublish(rendered)
+    expect(accepted.code).toBe(0)
+    expect(accepted.outputs).toMatchObject({ publish: 'true', resume: 'true' })
+    const canonical = renderReleaseNotes(evidence, 'Fixed export.')
+    for (const summary of [
+      'Fixed export for owner/other#123.',
+      'Fixed export for owner/repo#99.',
+      'Fixed export for #99.',
+      'Fixed export for GH-99.',
+    ]) {
+      const rejected = recoverPublish(canonical.replace('Fixed export.', summary))
+      expect(rejected.code).toBe(1)
+      expect(rejected.outputs).toEqual({})
+      expect(rejected.errors.join(' ')).toContain('the notes carry a link in the summary')
+    }
+  })
   it('rejects prototype entities and entity-encoded URLs during recovery', () => {
     for (const summary of [
       '&constructor;',
