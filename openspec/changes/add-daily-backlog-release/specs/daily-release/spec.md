@@ -223,7 +223,7 @@ The Host and CI SHALL exclude every maximal sequence of two or more consecutive 
 
 ### Requirement: Substantive English release summaries
 
-The Host and CI SHALL resolve known HTML entities and ignore HTML, Markdown syntax, URLs, invisible text, and unresolved entity names when evaluating visible prose. A summary SHALL pass the substantive English prose check if and only if the words outside product-name runs include at least two common English words and at least one lowercase non-function word.
+The Host and CI SHALL resolve known HTML entities and ignore HTML, Markdown syntax, URLs, invisible text, and unresolved entity names when evaluating visible prose. A summary SHALL pass the substantive English prose check if and only if the words outside product-name runs include at least two common English words, at least one of which is lowercase and not a function word. Non-Latin letters SHALL NOT add or remove counted English words.
 
 #### Scenario: Summary is not substantive English
 
@@ -245,8 +245,20 @@ The Host and CI SHALL resolve known HTML entities and ignore HTML, Markdown synt
 
 #### Scenario: Common English words lack lowercase substantive content
 
-- **WHEN** the summary contains at least two common English words outside product-name runs but no lowercase non-function word outside those runs
+- **WHEN** the summary is `Windows. Word. pnpm.` or otherwise contains common English words outside product-name runs but no lowercase common non-function word outside those runs
 - **THEN** the Host and CI reject the summary
+
+#### Scenario: Isolated capitalized words count regardless of sentence position
+
+- **WHEN** the summary is `CSV Export works.`, `Windows (CSV export).`, or `CSV export (Windows).`
+- **THEN** the Host and CI count every remaining isolated capitalized English word outside product-name runs as prose
+- **AND** the Host and CI accept the summary as substantive English prose
+
+#### Scenario: Foreign letters do not reduce valid English prose
+
+- **WHEN** the summary is `Fixed export for «КонсультантПлюс».`
+- **THEN** the Host and CI evaluate only the common English words and the lowercase common non-function word outside product-name runs
+- **AND** the Host and CI accept the summary as substantive English prose
 
 #### Scenario: Summary contains sufficient English prose outside product-name runs
 
