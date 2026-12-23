@@ -20,6 +20,11 @@ import { submitManagedReviewStarts } from '../../src/host/execution/reviews.ts'
 import { defaultGit } from '../../src/host/git.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
 import { apply } from '../../src/host/index.ts'
+import {
+  authorizeMerge,
+  readMergeState,
+  runManagedBaseUpdate,
+} from '../../src/host/merge-authorization.ts'
 import { readExpectedConformance } from '../../src/host/spec-conformance.ts'
 import { taskIdOf } from '../../src/host/tasks.ts'
 import {
@@ -352,8 +357,10 @@ async function prepareArchivedCandidate(
   worktree: string,
   change: string,
   files: Readonly<Record<string, string>>,
+  options?: { readonly cleanBaseUpdate?: { readonly root: string } },
 ): Promise<{
   readonly activeHead: string
+  readonly updatedHead?: string
   readonly archivedHead: string
   readonly archivedPath: string
 }> {
@@ -428,6 +435,21 @@ async function prepareArchivedCandidate(
       time: '2026-01-01T00:00:00.000Z',
     }),
   )
+  let updatedHead: string | undefined
+  if (options?.cleanBaseUpdate !== undefined) {
+    const root = options.cleanBaseUpdate.root
+    await write(root, `docs/base-${change}.md`, `${change} base advance\n`)
+    await commit(root, `${change} base advance`)
+    const updated = await runManagedBaseUpdate({
+      workspace: worktree,
+      change,
+      branch: `change/${change}`,
+      base: 'main',
+      runGit: defaultGit,
+    })
+    if (!updated.ok) throw new Error(updated.reason)
+    updatedHead = updated.head
+  }
   await mkdir(join(worktree, 'openspec', 'changes', 'archive'), { recursive: true })
   git(worktree, 'mv', `openspec/changes/${change}`, `openspec/changes/archive/2026-12-17-${change}`)
   try {
@@ -451,6 +473,7 @@ async function prepareArchivedCandidate(
   const archivedHead = await commit(worktree, `${change} archive`)
   return {
     activeHead,
+    ...(updatedHead === undefined ? {} : { updatedHead }),
     archivedHead,
     archivedPath: `openspec/changes/archive/2026-12-17-${change}`,
   }
@@ -830,14 +853,21 @@ describe('Host integration queue and Change Lead write admission', () => {
       assigned.assignment.canonicalWorkspace,
       'alpha',
       { 'src/alpha.ts': 'export const alpha = 1\n' },
+      { cleanBaseUpdate: { root } },
     )
+    expect(candidate.updatedHead).toBeDefined()
+    expect(candidate.updatedHead).not.toBe(candidate.activeHead)
+    expect(candidate.archivedHead).not.toBe(candidate.updatedHead)
+    expect(
+      git(assigned.assignment.canonicalWorkspace, 'rev-parse', `${candidate.archivedHead}^`),
+    ).toBe(candidate.updatedHead)
     expect(
       await execution.updateChangeLeadDelivery(assigned.assignment.canonicalWorkspace, {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
         milestone: 'prepared_for_verification',
-        baseRevision: base,
+        baseRevision: git(root, 'rev-parse', 'main'),
         implementationRevision: candidate.archivedHead,
         archivedRevision: candidate.archivedHead,
         archivedPath: candidate.archivedPath,
@@ -1474,6 +1504,17 @@ describe('Host integration queue and Change Lead write admission', () => {
     })
     expect(git(workspace.repo, 'rev-parse', targetBase)).toBe(advancedBase)
     expect(git(workspace.repo, 'status', '--porcelain')).toBe('')
+    expect(await readMergeState(betaAssigned.assignment.canonicalWorkspace, 'beta')).toMatchObject({
+      ok: true,
+      state: {
+        version: 1,
+        baseRef: targetBase,
+        baseHead: advancedBase,
+        branchHead: betaCandidate.archivedHead,
+        state: 'review-required',
+        conflictAt: { baseHead: advancedBase, branchHead: betaCandidate.archivedHead },
+      },
+    })
     const betaAfterConflict = await manager.getChangeLead(workspace.repo, 'beta')
     expect(betaAfterConflict).toMatchObject({
       state: 'active',
@@ -1531,5 +1572,30 @@ describe('Host integration queue and Change Lead write admission', () => {
     expect(betaAfterRestart?.delivery.outstanding).toEqual(
       expect.arrayContaining([expect.stringMatching(/^resolve-conflict:/u)]),
     )
+    expect(await readMergeState(betaAssigned.assignment.canonicalWorkspace, 'beta')).toMatchObject({
+      ok: true,
+      state: {
+        version: 1,
+        baseRef: targetBase,
+        baseHead: advancedBase,
+        branchHead: betaCandidate.archivedHead,
+        state: 'review-required',
+        conflictAt: { baseHead: advancedBase, branchHead: betaCandidate.archivedHead },
+      },
+    })
+    expect(
+      await authorizeMerge({
+        workspace: betaAssigned.assignment.canonicalWorkspace,
+        change: 'beta',
+        branch: betaAssigned.assignment.branch,
+        base: targetBase,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining(
+        'no current integration PASS covers the recorded conflict resolution',
+      ),
+    })
   }, 120_000)
 })

@@ -29,6 +29,7 @@ import {
 } from '../../src/host/execution/reviews.ts'
 import { defaultGit } from '../../src/host/git.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
+import { readMergeState } from '../../src/host/merge-authorization.ts'
 import { writeReceipt } from '../../src/host/receipts.ts'
 import { type ReviewRecord, writePortableApproval } from '../../src/host/review.ts'
 import type { ReviewLiveEntry } from '../../src/host/review-status.ts'
@@ -1566,6 +1567,17 @@ describe('root integration queue and frozen batches', () => {
     ])
     expect(git(root, 'rev-parse', 'main')).toBe(advancedBase)
     expect(git(root, 'status', '--porcelain')).toBe('')
+    expect(await readMergeState(auth.worktree, 'auth')).toMatchObject({
+      ok: true,
+      state: {
+        version: 1,
+        baseRef: 'main',
+        baseHead: advancedBase,
+        branchHead: auth.head,
+        state: 'review-required',
+        conflictAt: { baseHead: advancedBase, branchHead: auth.head },
+      },
+    })
 
     // The unaffected compatible candidate proceeds on the advanced target.
     const gammaAuthorize: unknown[] = []

@@ -564,8 +564,11 @@ export declare function verifyArchivedChangeLeadCandidate(input: {
     readonly workspace: string;
     readonly change: string;
     readonly changeLead: ChangeLeadBinding;
-    readonly reviewedHead: string;
+    /** Expected actual reviewed revision; omitted to read it from the record. */
+    readonly reviewedHead?: string;
     readonly archivedHead: string;
+    readonly baseHead?: string;
+    readonly baseRef?: string;
     readonly runGit?: GitRunner;
     readonly signal?: AbortSignal;
 }): Promise<ArchivedChangeLeadCandidateResult>;
