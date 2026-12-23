@@ -51,7 +51,7 @@
 - [x] 5.5 Update `docs/contributing.md` with change branches, lane assembly, same-worktree review and archive, managed merge authorization, conflict recovery, and the remaining manual-merge boundary. Run Biome on the page and verify the documented integration batch gate and operating guide agree.
 - [x] 5.6 Run `openspec validate review-changes-before-merge --strict`, `pnpm design:mockups:check review-changes-before-merge`, and the focused workflows and backlog regression suites. Verify all pass and the implementation introduces no additional capability or mockup requirement.
 - [x] 5.7 Run one full `pnpm check` on the pinned integration batch with the configured worker pool and no live reviews, then run `pnpm workflows:parity --check`, `pnpm gen:check`, `pnpm validate:repo`, and `git diff --exit-code`. Verify the batch is green and committed generated output has no drift.
-- [ ] 5.8 Verify the final implementation against every proposal goal, design decision, requirement, and scenario in both capability deltas; record code/test/check confirmations and fix every discrepancy before closing this task.
+- [x] 5.8 Verify the final implementation against every proposal goal, design decision, requirement, and scenario in both capability deltas; record code/test/check confirmations and fix every discrepancy before closing this task.
 
 ## Workflow follow-up
 
