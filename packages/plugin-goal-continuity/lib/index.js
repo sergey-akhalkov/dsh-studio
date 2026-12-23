@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import z from '@deepseek-ai/schemastery';
-import { LaneRootStoreError, laneRootOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
+import { LaneRootStoreError, laneRootOfChild, laneRootReservations, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
 import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf, retiredRootOfChild, } from './retired-roots.js';
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-goal-continuity';
@@ -8698,6 +8698,22 @@ function installLaneLifecycle(ctx, stateFor) {
     });
 }
 function installLaneRootGuard(ctx, stateFor) {
+    // A Workflows launch owns both its provisional handoff rollback and its
+    // reservation release; only a standalone goal-continuity launch releases here.
+    const releaseFailed = async (targetWorkspace, callId, session, store) => {
+        try {
+            const reservations = await laneRootReservations(targetWorkspace);
+            const owned = reservations.find((entry) => entry.callId === callId &&
+                entry.session === session &&
+                (entry.change !== undefined || entry.lane !== undefined));
+            if (owned !== undefined)
+                return;
+        }
+        catch {
+            // An unreadable store cannot prove ownership; attempt the release.
+        }
+        await releaseLaneRoot(targetWorkspace, callId, session, store).catch(() => undefined);
+    };
     ctx.on('tools/pre-execute', async (exec, next) => {
         try {
             const agent = exec.agent;
@@ -8900,7 +8916,7 @@ function installLaneRootGuard(ctx, stateFor) {
             // a child that a different session already bound.
             const started = [...state.laneRootChildren].some(([, reserved]) => reserved.callId === callId);
             if (pending !== undefined && !started) {
-                void releaseLaneRoot(workspaceFor(ctx, exec.agent), callId, String(exec.agent.session.id), pending?.store).catch(() => undefined);
+                void releaseFailed(workspaceFor(ctx, exec.agent), callId, String(exec.agent.session.id), pending.store);
             }
             for (const [key, resumed] of [...pendingLaneResumes]) {
                 // Only this sender's failed call releases its pending resume.
@@ -8908,7 +8924,7 @@ function installLaneRootGuard(ctx, stateFor) {
                     continue;
                 pendingLaneResumes.delete(key);
                 // Release under the recorded owner: a neighbour may have sent the message.
-                void releaseLaneRoot(workspaceFor(ctx, exec.agent), callId, resumed.session, resumed.store).catch(() => undefined);
+                void releaseFailed(workspaceFor(ctx, exec.agent), callId, resumed.session, resumed.store);
             }
         }
         catch {

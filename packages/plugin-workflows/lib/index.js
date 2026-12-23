@@ -40,8 +40,8 @@ import { integrationConformanceStatus, integrationFreshReviewRemedy, } from './i
 import { evaluateIntegrationReadiness, integrationLiveFallbackRefusal, settledTaskUnitKey, } from './integration-readiness.js';
 import { involvementSnapshot, mergeInvolvement, readInvolvement, readInvolvementResult, } from './involvement.js';
 import { Journal, MAX_RECORD_BYTES, workflowsDirectory, } from './journal.js';
-import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch, recordProvisionalLaneDispatch, rollbackProvisionalLaneDispatch, } from './lane-handoff.js';
-import { LaneRootStoreError, laneRootOfChild, laneRootReservationOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
+import { readLaneHandoffWithReservations, recordLaneDelivery, recordLaneDispatch, recordProvisionalLaneDispatch, rollbackProvisionalLaneDispatch, } from './lane-handoff.js';
+import { LaneRootStoreError, laneRootOfChild, laneRootReservationOfChild, laneRootReservations, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
 import { authorizeMerge, conflictObligationStatus, mergeStateStatusOf, readMergeState, reconcileConflictObligation, runManagedBaseUpdate, verifyCleanIntegrationCoverage, verifyIntegrationCoverage, } from './merge-authorization.js';
 import { WorkflowMutationQueue, } from './mutation-receipts.js';
 import { writeProgressNote } from './notes.js';
@@ -2360,7 +2360,7 @@ export function apply(ctx, config = {}, observers) {
                         newest.set(key, entry);
                     }
                 }
-                const handoff = await readLaneHandoff(input.workspace, input.change);
+                const handoff = await readLaneHandoffWithReservations(input.workspace, input.change);
                 if (!handoff.ok) {
                     return {
                         ok: false,
@@ -4846,7 +4846,7 @@ export function apply(ctx, config = {}, observers) {
             void markLaneRootLive(workspace, pending.reservationCallId ?? pending.callId, handle, session, pending.store).catch(() => undefined);
             if (pending.change !== '') {
                 const change = pending.change;
-                void recordLaneDispatch(workspace, change, pending.planTag ?? pending.laneKey, handle).then((written) => {
+                void recordLaneDispatch(workspace, change, pending.planTag ?? pending.laneKey, handle, pending.reservationCallId ?? pending.callId).then((written) => {
                     if (written.ok)
                         clearLaneDispatchFailure(workspace, change);
                     else
@@ -4855,6 +4855,52 @@ export function apply(ctx, config = {}, observers) {
                     rememberLaneDispatchFailure(workspace, change, `the lane handoff could not be written: ${error instanceof Error ? error.message : String(error)}`);
                 });
             }
+        }
+    };
+    const deliverLaneCommit = async (workspace, change, lane, root, assignment) => {
+        if (root === undefined)
+            return;
+        try {
+            const head = (await defaultGit(['rev-parse', 'HEAD'], root)).toString('utf8').trim();
+            if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
+                const written = await recordLaneDelivery(workspace, change, lane, head, assignment);
+                if (written.ok)
+                    clearLaneDispatchFailure(workspace, change);
+                else
+                    rememberLaneDispatchFailure(workspace, change, written.reason);
+            }
+        }
+        catch (error) {
+            rememberLaneDispatchFailure(workspace, change, `the lane delivery could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
+            // A lane whose head cannot be read stays unresolved in the handoff.
+        }
+    };
+    /**
+     * Finish a launch whose worker exited before its start response arrived:
+     * confirm the handoff and deliver its commit without restoring a live writer.
+     */
+    const settleCompletedLaneStart = async (workspace, session, pending, handle, root) => {
+        const reservation = pending.reservationCallId ?? pending.callId;
+        if (pending.mode === 'write' && pending.change !== '') {
+            const change = pending.change;
+            const lane = pending.planTag ?? pending.laneKey;
+            try {
+                const written = await recordLaneDispatch(workspace, change, lane, handle, reservation);
+                if (written.ok)
+                    clearLaneDispatchFailure(workspace, change);
+                else
+                    rememberLaneDispatchFailure(workspace, change, written.reason);
+            }
+            catch (error) {
+                rememberLaneDispatchFailure(workspace, change, `the lane handoff could not be written: ${error instanceof Error ? error.message : String(error)}`);
+            }
+            await deliverLaneCommit(workspace, change, lane, root ?? pending.root, handle);
+        }
+        if (pending.root === undefined)
+            return;
+        const saved = await rememberRetiredRoot(await laneRootStoreRoot(workspace), handle, pending.root, session);
+        if (saved) {
+            await releaseLaneRoot(workspace, reservation, session, pending.store).catch(() => undefined);
         }
     };
     /** Join a stored result text and a start event for one call. */
@@ -7513,6 +7559,7 @@ export function apply(ctx, config = {}, observers) {
                 const queue = pendingLaneStarts.get(sessionId) ?? [];
                 const failedPending = queue.find((entry) => entry.callId === callId);
                 let affected = failedPending !== undefined;
+                let handledFailure = failedPending !== undefined;
                 if (affected) {
                     const left = queue.filter((entry) => entry.callId !== callId);
                     if (left.length === 0)
@@ -7526,6 +7573,7 @@ export function apply(ctx, config = {}, observers) {
                             continue;
                         lanes.delete(key);
                         affected = true;
+                        handledFailure = true;
                     }
                     if (lanes.size === 0)
                         laneAssignments.get(sessionId)?.delete(change);
@@ -7547,6 +7595,7 @@ export function apply(ctx, config = {}, observers) {
                         continue;
                     }
                     pendingLaneResumes.delete(key);
+                    handledFailure = true;
                     void (async () => {
                         let rolledBack = true;
                         if (resumed.change !== undefined && resumed.lane !== undefined) {
@@ -7585,6 +7634,38 @@ export function apply(ctx, config = {}, observers) {
                         }
                     })().catch(() => undefined);
                 }
+                // A cold handler has no in-memory launch entry: recover the pending
+                // reservation by session and call id, roll back its provisional
+                // handoff, and release the root only after the rollback persisted.
+                if (!started && !handledFailure) {
+                    void (async () => {
+                        let residues;
+                        try {
+                            residues = await laneRootReservations(workspace);
+                        }
+                        catch {
+                            return;
+                        }
+                        for (const reservation of residues) {
+                            if (reservation.session !== sessionId ||
+                                reservation.callId !== callId ||
+                                reservation.status !== 'pending') {
+                                continue;
+                            }
+                            let rolledBack = true;
+                            if (reservation.change !== undefined) {
+                                const written = await rollbackProvisionalLaneDispatch(workspace, reservation.change, reservation.lane ?? reservation.laneKey, callId);
+                                rolledBack = written.ok;
+                                if (!written.ok) {
+                                    rememberLaneDispatchFailure(workspace, reservation.change, written.reason);
+                                }
+                            }
+                            if (rolledBack) {
+                                await releaseLaneRoot(workspace, callId, sessionId).catch(() => undefined);
+                            }
+                        }
+                    })().catch(() => undefined);
+                }
             }
             // A successful worker receipt names an activation, not the child
             // identity. Resolve it through this parent's catalog and require the
@@ -7610,21 +7691,15 @@ export function apply(ctx, config = {}, observers) {
                         laneStartResults.delete(key);
                         laneStartReceipts.delete(key);
                         if (pending.root !== undefined) {
-                            // The child ended before this response: keep its settled root before
-                            // the reservation goes away, or a resume would look rootless.
-                            const pendingRoot = pending.root;
-                            void (async () => {
-                                const retiredHandle = [...retiredHere].find((handle) => tokens.has(handle)) ??
-                                    [...tokens]
-                                        .map((token) => retiredLaneRunHandles.get(`${sessionId}\u0000${token}`))
-                                        .find((handle) => handle !== undefined);
-                                const saved = retiredHandle === undefined
-                                    ? false
-                                    : await rememberRetiredRoot(await laneRootStoreRoot(workspace), retiredHandle, pendingRoot, sessionId);
-                                if (saved) {
-                                    await releaseLaneRoot(workspace, pending.reservationCallId ?? callId, sessionId, pending.store).catch(() => undefined);
-                                }
-                            })().catch(() => undefined);
+                            // The child ended before this response: confirm and publish its
+                            // delivery and keep its settled root before releasing the reservation.
+                            const retiredHandle = [...retiredHere].find((handle) => tokens.has(handle)) ??
+                                [...tokens]
+                                    .map((token) => retiredLaneRunHandles.get(`${sessionId}\u0000${token}`))
+                                    .find((handle) => handle !== undefined);
+                            if (retiredHandle !== undefined) {
+                                void settleCompletedLaneStart(workspace, sessionId, pending, retiredHandle, pending.root).catch(() => undefined);
+                            }
                         }
                         return;
                     }
@@ -7671,20 +7746,9 @@ export function apply(ctx, config = {}, observers) {
                             laneStartResults.delete(key);
                             laneStartReceipts.delete(key);
                             if (current.root !== undefined) {
-                                // The child ended before this response: keep its settled root before
-                                // the reservation goes away, or a resume would look rootless.
-                                const retiredHandle = resolved ??
-                                    [...retiredHere].find((handle) => tokens.has(handle)) ??
-                                    [...tokens]
-                                        .map((token) => retiredLaneRunHandles.get(`${sessionId}\u0000${token}`))
-                                        .find((handle) => handle !== undefined);
-                                const storeRoot = await laneRootStoreRoot(workspace);
-                                const saved = retiredHandle === undefined
-                                    ? false
-                                    : await rememberRetiredRoot(storeRoot, retiredHandle, current.root, sessionId);
-                                if (saved) {
-                                    await releaseLaneRoot(workspace, current.reservationCallId ?? callId, sessionId, current.store).catch(() => undefined);
-                                }
+                                // The child ended before this response: confirm and publish its
+                                // delivery and keep its settled root before releasing the reservation.
+                                await settleCompletedLaneStart(workspace, sessionId, current, resolved, current.root);
                             }
                             return;
                         }
@@ -7698,13 +7762,9 @@ export function apply(ctx, config = {}, observers) {
                             else if (observed !== undefined &&
                                 retiredLaneChild(sessionId, observed.handle) &&
                                 current.root !== undefined) {
-                                // The child ended before this response: keep its settled root before
-                                // the reservation goes away, or a resume would look rootless.
-                                const storeRoot = await laneRootStoreRoot(workspace);
-                                const saved = await rememberRetiredRoot(storeRoot, observed.handle, current.root, sessionId);
-                                if (saved) {
-                                    await releaseLaneRoot(workspace, current.reservationCallId ?? callId, sessionId, current.store).catch(() => undefined);
-                                }
+                                // The child ended before this response: confirm and publish its
+                                // delivery and keep its settled root before releasing the reservation.
+                                await settleCompletedLaneStart(workspace, sessionId, current, observed.handle, current.root);
                             }
                             else {
                                 laneStartReceipts.set(key, resolved);
@@ -8065,7 +8125,7 @@ export function apply(ctx, config = {}, observers) {
                         const resumedWorkspace = workspaceFor(services, agent.session);
                         if (resumedWorkspace !== undefined) {
                             if (resumed.change !== undefined && resumed.lane !== undefined) {
-                                void recordLaneDispatch(resumedWorkspace, resumed.change, resumed.lane, handle).catch(() => undefined);
+                                void recordLaneDispatch(resumedWorkspace, resumed.change, resumed.lane, handle, resumed.callId).catch(() => undefined);
                             }
                             void (async () => {
                                 await forgetRetiredRoot(await laneRootStoreRoot(resumedWorkspace), handle, String(agent.session.id));
@@ -8182,34 +8242,14 @@ export function apply(ctx, config = {}, observers) {
                         void (async () => {
                             const ownerSession = String(agent.session.id);
                             const durable = await laneRootReservationOfChild(workspace, handle, ownerSession).catch(() => undefined);
-                            const deliver = async (change, lane, root, assignment) => {
-                                if (root === undefined)
-                                    return;
-                                try {
-                                    const head = (await defaultGit(['rev-parse', 'HEAD'], root))
-                                        .toString('utf8')
-                                        .trim();
-                                    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
-                                        const written = await recordLaneDelivery(workspace, change, lane, head, assignment);
-                                        if (written.ok)
-                                            clearLaneDispatchFailure(workspace, change);
-                                        else
-                                            rememberLaneDispatchFailure(workspace, change, written.reason);
-                                    }
-                                }
-                                catch (error) {
-                                    rememberLaneDispatchFailure(workspace, change, `the lane delivery could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
-                                    // A lane whose head cannot be read stays unresolved in the handoff.
-                                }
-                            };
                             if (exitingLanes.length > 0) {
-                                await Promise.all(exitingLanes.map((entry) => deliver(entry.change, entry.lane, entry.root ?? reserved?.root ?? durable?.root, entry.assignment)));
+                                await Promise.all(exitingLanes.map((entry) => deliverLaneCommit(workspace, entry.change, entry.lane, entry.root ?? reserved?.root ?? durable?.root, entry.assignment)));
                             }
                             else {
                                 const fallbackChange = reserved?.change ?? durable?.change;
                                 const fallbackLane = reserved?.lane ?? durable?.lane;
                                 if (fallbackChange !== undefined && fallbackLane !== undefined) {
-                                    await deliver(fallbackChange, fallbackLane, reserved?.root ?? durable?.root, handle);
+                                    await deliverLaneCommit(workspace, fallbackChange, fallbackLane, reserved?.root ?? durable?.root, handle);
                                 }
                             }
                             const durableRoot = reserved?.root ??
@@ -10198,7 +10238,7 @@ export function apply(ctx, config = {}, observers) {
                 remedy: 'repair the persisted lane handoff and retry',
             };
         }
-        const handoff = await readLaneHandoff(workspace, change);
+        const handoff = await readLaneHandoffWithReservations(workspace, change);
         if (!handoff.ok) {
             return {
                 ready: false,

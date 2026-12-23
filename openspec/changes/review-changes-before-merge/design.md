@@ -65,8 +65,10 @@ state until assembly is verified. For each dispatched lane, establish that its d
 is included in the assembled branch using Git ancestry. A lane implemented directly by the
 lead needs no separate merge. A missing handoff for a dispatched lane is unresolved work.
 
-A released worker reservation alone cannot prove that a lane merged. Reuse the lane identities
-from `lanes.ts`, the existing assignment and checkpoint state, and the backlog dispatch results.
+A released worker reservation alone cannot prove that a lane merged. An active write reservation
+for the change whose handoff record is missing still names an unresolved dispatched lane. Reuse
+the lane identities from `lanes.ts`, the existing assignment and checkpoint state, and the
+backlog dispatch results.
 Do not infer completion from an absent worktree or an arbitrary branch-name search.
 
 The integration review, archive, preparation of the merge, and authorization all use the same
@@ -476,9 +478,17 @@ dispatch.
 
 The rollback persists before the reservation is released, so a retry or a host restart reads the
 same restored or removed state. A stale failure, delivery, or rollback for an older assignment
-cannot overwrite or remove a newer provisional or confirmed entry. A failed rollback keeps the
-dispatch failure recorded and blocks merge authorization until repaired. Readiness still treats a
-genuinely pending or confirmed dispatch without a delivered head as unresolved work.
+cannot overwrite or remove a newer provisional or confirmed entry. A confirmation is bound to the
+current provisional reservation identifier: confirming a superseded launch preserves the newer
+record, and a repeated confirmation of the same launch keeps a head it already delivered. A worker
+that finishes before its launch response is confirmed and its commit published through the common
+delivery path without restoring a live assignment. A failed launch result handled by a cold host
+recovers the pending reservation by session and call id and runs the same conditional rollback
+before releasing the root. When Workflows owns the provisional handoff for a launch it owns that
+reservation's release; the standalone goal-continuity guard only releases reservations it owns.
+A failed rollback keeps the dispatch failure recorded and blocks merge authorization until repaired.
+Readiness still treats a genuinely pending or confirmed dispatch without a delivered head as
+unresolved work.
 
 ## Risk posture
 
