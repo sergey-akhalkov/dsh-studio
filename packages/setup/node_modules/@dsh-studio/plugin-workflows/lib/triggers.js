@@ -261,6 +261,14 @@ export function evaluateDefinitionTrigger(definition, event, context) {
                 filter: mismatch.filter,
             };
         }
+        if (context.suppressSyntheticRepeat?.(definition, event) === true) {
+            return {
+                ...base,
+                matched: false,
+                reason: 'dedupe',
+                ...(matched.capture === undefined ? {} : { capture: matched.capture }),
+            };
+        }
         if (trigger.condition !== undefined) {
             if (context.conditionError !== undefined) {
                 return { ...base, matched: false, reason: 'error', detail: context.conditionError };
@@ -323,6 +331,9 @@ export async function evaluateDefinitions(definitions, event, context) {
             ...(context.conditions === undefined ? {} : { conditions: context.conditions }),
             ...(context.conditionError === undefined ? {} : { conditionError: context.conditionError }),
             isDuplicate: context.isDuplicate,
+            ...(context.suppressSyntheticRepeat === undefined
+                ? {}
+                : { suppressSyntheticRepeat: context.suppressSyntheticRepeat }),
         });
         if (!row.matched) {
             rows.push(row);

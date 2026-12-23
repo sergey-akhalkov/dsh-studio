@@ -29,7 +29,10 @@ export interface HealthFile {
     readonly triggerCount: number;
     readonly lastErrorAt?: number;
     readonly lastError?: string;
+    /** The newest active warning, kept for health-file readers. */
     readonly closeWarning?: ClosePreparationWarning;
+    /** Every active session's warning; absent when none is active. */
+    readonly closeWarnings?: readonly ClosePreparationWarning[];
 }
 export type HealthState = 'listener-down' | 'journal-readonly' | 'waiting' | 'healthy';
 /** Everything one workspace's health writer needs. */
@@ -57,6 +60,7 @@ export declare function sanitizeCloseWarning(warning: ClosePreparationWarning): 
  */
 export declare class WorkflowHealth {
     private state;
+    private readonly closeWarnings;
     private readonly path;
     private readonly now;
     private readonly intervalMs;
@@ -77,16 +81,18 @@ export declare class WorkflowHealth {
     recordError(error: unknown): void;
     /** Publish the current bounded close-preparation warning. */
     setCloseWarning(warning: ClosePreparationWarning): void;
-    /** Clear the current close-preparation warning after recovery. */
-    clearCloseWarning(): void;
+    /** The active close-preparation warning for one session, if any. */
+    closeWarningFor(session: string): ClosePreparationWarning | undefined;
+    /** Clear one session's warning, or every warning when no session is named. */
+    clearCloseWarning(session?: string): void;
     /** Flip journal writability without throwing. */
     setJournalWritable(writable: boolean): void;
     /** Probe the journal directory and publish the result. Never rejects. */
     selfCheck(): Promise<void>;
     /** The state the view renders; a missing listener or stale heartbeat is down. */
     stateFor(hasMatchedEvent: boolean, sessionRunning: boolean): HealthState;
-    /** A copy of the published fields. */
-    snapshot(): HealthFile;
+    /** A copy of the published fields, optionally scoped to one session. */
+    snapshot(session?: string): HealthFile;
     /** Await every queued write; tests use this before reading the file. */
     flush(): Promise<void>;
     /** Stop the self-check. A pending write still settles. */

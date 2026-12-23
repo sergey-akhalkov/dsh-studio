@@ -16752,10 +16752,18 @@ window.__ModuleLoader__.load({
       if (trigger === void 0) return t("overview.unknownKind");
       return `${t("definitions.mode")}: ${trigger.mode ?? "\u2014"} \xB7 ${t("triggers.filter")}: ${matchText(trigger.match)}`;
     }
+    function readTriggerCounts(trigger) {
+      if (trigger?.counts === void 0) return void 0;
+      return trigger.incomplete === true || trigger.counts.incomplete === true ? { ...trigger.counts, incomplete: true } : trigger.counts;
+    }
     function triggerCountsFor(triggers, definitionId) {
       const found = triggers.find((trigger) => trigger.id === definitionEvaluationId(definitionId));
-      if (found?.counts === void 0) return void 0;
-      return found.incomplete === true || found.counts.incomplete === true ? { ...found.counts, incomplete: true } : found.counts;
+      return readTriggerCounts(found);
+    }
+    function firingsText(counts, t) {
+      const incomplete = counts.incomplete === true;
+      if (incomplete && counts.total === 0) return t("overview.incomplete");
+      return `${String(counts.matched)} / ${String(counts.total)} ${t("overview.firings")}${incomplete ? ` \xB7 ${t("overview.incomplete")}` : ""}`;
     }
     function sumFirings(workflows) {
       if (workflows.length === 0) return void 0;
@@ -17017,7 +17025,7 @@ window.__ModuleLoader__.load({
                     {
                       tone: "quiet",
                       ...group.firings.incomplete === true ? { "data-incomplete": "true" } : {},
-                      children: `${String(group.firings.matched)} / ${String(group.firings.total)} ${t("overview.firings")}${group.firings.incomplete === true ? ` \xB7 ${t("overview.incomplete")}` : ""}`
+                      children: firingsText(group.firings, t)
                     }
                   )
                 ] }),
@@ -17240,7 +17248,7 @@ window.__ModuleLoader__.load({
       const { definitionId, document: document2, t } = props;
       const [overlayRunId, setOverlayRunId] = (0, import_react10.useState)();
       const [canvasSelection, setCanvasSelection] = (0, import_react10.useState)();
-      const counts = props.trigger?.counts;
+      const counts = readTriggerCounts(props.trigger);
       const risk = document2?.risk ?? document2?.settings?.risk;
       const gateOwnership = document2?.gateOwnership ?? document2?.settings?.gateOwnership;
       const chain = architectureChain(document2?.steps, t);
@@ -17282,7 +17290,7 @@ window.__ModuleLoader__.load({
               Fact,
               {
                 label: t("workflow.firings"),
-                value: counts === void 0 ? t("workflow.countsUnavailable") : `${String(counts.matched)} / ${String(counts.total)} ${t("overview.firings")}${counts.incomplete === true ? ` \xB7 ${t("overview.incomplete")}` : ""}`
+                value: counts === void 0 ? t("workflow.countsUnavailable") : firingsText(counts, t)
               }
             )
           ] }),
@@ -18297,15 +18305,15 @@ window.__ModuleLoader__.load({
         if (resolved !== void 0 && !confirmedMissing) {
           if (runOrigin.current === "runs") {
             const current = stateRef.current;
-            const loaded = current.loaded;
-            if (loaded !== void 0 && !loaded.runs.items.some((run) => run.id === resolved.id)) {
+            const loaded2 = current.loaded;
+            if (loaded2 !== void 0 && !loaded2.runs.items.some((run) => run.id === resolved.id)) {
               setState({
                 ...current,
                 loaded: {
-                  ...loaded,
+                  ...loaded2,
                   runs: {
-                    ...loaded.runs,
-                    items: sortNewestFirst([...loaded.runs.items, resolved])
+                    ...loaded2.runs,
+                    items: sortNewestFirst([...loaded2.runs.items, resolved])
                   }
                 }
               });
@@ -18341,8 +18349,8 @@ window.__ModuleLoader__.load({
       };
       const mergeRuns = () => {
         if (stateRef.current.refreshing === true) return;
-        const loaded = state.loaded;
-        const next = loaded?.runs.next;
+        const loaded2 = state.loaded;
+        const next = loaded2?.runs.next;
         if (next === void 0) return;
         const key = `runs:${next}`;
         if (pendingPages.current.has(key)) return;
@@ -18457,19 +18465,22 @@ window.__ModuleLoader__.load({
           }
         );
       };
+      const loaded = state.loaded;
       let body;
       if (state.phase === "loading") {
         body = /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(LoadingLine, { t });
       } else if (state.phase === "error") {
         body = /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(ErrorLine, { message: state.message ?? "", t, onRetry: () => load("initial") });
+      } else if (loaded === void 0 || loaded.health.session !== sessionId) {
+        body = /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(LoadingLine, { t });
       } else {
         body = /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
           WorkflowsLoaded,
           {
-            loaded: state.loaded,
+            loaded,
             t,
             sessionId,
-            ...state.loaded.latestRuns === void 0 ? { latestRuns: {} } : { latestRuns: state.loaded.latestRuns },
+            ...loaded.latestRuns === void 0 ? { latestRuns: {} } : { latestRuns: loaded.latestRuns },
             segment,
             ...definitionId === void 0 ? {} : { definition: definitionId },
             workflow,

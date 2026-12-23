@@ -242,6 +242,8 @@ export interface DefinitionEvaluationContext {
    */
   readonly conditionError?: string
   readonly isDuplicate: (key: string, definition?: Definition) => boolean
+  /** A synthetic close repeat is suppressed before conditions or starters run. */
+  readonly suppressSyntheticRepeat?: (definition: Definition, event: DefinitionEvent) => boolean
 }
 
 function toolMatches(filter: string, event: DefinitionEvent): boolean {
@@ -380,6 +382,14 @@ export function evaluateDefinitionTrigger(
         filter: mismatch.filter,
       }
     }
+    if (context.suppressSyntheticRepeat?.(definition, event) === true) {
+      return {
+        ...base,
+        matched: false,
+        reason: 'dedupe',
+        ...(matched.capture === undefined ? {} : { capture: matched.capture }),
+      }
+    }
     if (trigger.condition !== undefined) {
       if (context.conditionError !== undefined) {
         return { ...base, matched: false, reason: 'error', detail: context.conditionError }
@@ -465,6 +475,9 @@ export async function evaluateDefinitions(
       ...(context.conditions === undefined ? {} : { conditions: context.conditions }),
       ...(context.conditionError === undefined ? {} : { conditionError: context.conditionError }),
       isDuplicate: context.isDuplicate,
+      ...(context.suppressSyntheticRepeat === undefined
+        ? {}
+        : { suppressSyntheticRepeat: context.suppressSyntheticRepeat }),
     })
     if (!row.matched) {
       rows.push(row)

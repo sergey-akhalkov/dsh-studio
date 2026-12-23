@@ -68,6 +68,7 @@ export function sanitizeCloseWarning(warning) {
  */
 export class WorkflowHealth {
     state;
+    closeWarnings = new Map();
     path;
     now;
     intervalMs;
@@ -129,15 +130,26 @@ export class WorkflowHealth {
     }
     /** Publish the current bounded close-preparation warning. */
     setCloseWarning(warning) {
-        this.state = { ...this.state, closeWarning: sanitizeCloseWarning(warning) };
+        const sanitized = sanitizeCloseWarning(warning);
+        this.closeWarnings.delete(sanitized.session);
+        this.closeWarnings.set(sanitized.session, sanitized);
         void this.persist();
     }
-    /** Clear the current close-preparation warning after recovery. */
-    clearCloseWarning() {
-        if (this.state.closeWarning === undefined)
+    /** The active close-preparation warning for one session, if any. */
+    closeWarningFor(session) {
+        const warning = this.closeWarnings.get(session);
+        return warning === undefined ? undefined : { ...warning };
+    }
+    /** Clear one session's warning, or every warning when no session is named. */
+    clearCloseWarning(session) {
+        if (session === undefined) {
+            if (this.closeWarnings.size === 0)
+                return;
+            this.closeWarnings.clear();
+        }
+        else if (!this.closeWarnings.delete(session)) {
             return;
-        const { closeWarning: _closeWarning, ...rest } = this.state;
-        this.state = rest;
+        }
         void this.persist();
     }
     /** Flip journal writability without throwing. */
@@ -170,13 +182,20 @@ export class WorkflowHealth {
         }
         return hasMatchedEvent ? 'healthy' : 'waiting';
     }
-    /** A copy of the published fields. */
-    snapshot() {
+    /** A copy of the published fields, optionally scoped to one session. */
+    snapshot(session) {
+        const warnings = session === undefined
+            ? [...this.closeWarnings.values()]
+            : [...(this.closeWarnings.has(session)
+                    ? [this.closeWarnings.get(session)]
+                    : [])];
+        const newest = warnings.at(-1);
         return {
             ...this.state,
-            ...(this.state.closeWarning === undefined
-                ? {}
-                : { closeWarning: { ...this.state.closeWarning } }),
+            ...(newest === undefined ? {} : { closeWarning: { ...newest } }),
+            ...(session === undefined && warnings.length > 0
+                ? { closeWarnings: warnings.map((warning) => ({ ...warning })) }
+                : {}),
         };
     }
     /** Await every queued write; tests use this before reading the file. */
@@ -190,7 +209,7 @@ export class WorkflowHealth {
         this.timer = undefined;
     }
     persist() {
-        const text = `${JSON.stringify(this.state)}\n`;
+        const text = `${JSON.stringify(this.snapshot())}\n`;
         this.chain = this.chain.then(() => this.write(this.path, text)).catch(() => undefined);
         return this.chain;
     }

@@ -286,6 +286,20 @@ function boundedMetadata(record, fits) {
  */
 export function capRecord(record, maxBytes = MAX_RECORD_BYTES) {
     const fits = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8') <= maxBytes;
+    const restoreMetadata = (value) => {
+        let restored = value;
+        if (restored.subject !== record.subject) {
+            const withSubject = { ...restored, subject: record.subject };
+            if (fits(withSubject))
+                restored = withSubject;
+        }
+        if (restored.summary !== record.summary) {
+            const withSummary = { ...restored, summary: record.summary };
+            if (fits(withSummary))
+                restored = withSummary;
+        }
+        return restored;
+    };
     if (fits(record))
         return { record, truncated: false };
     let candidate = { ...record, truncated: true };
@@ -371,7 +385,7 @@ export function capRecord(record, maxBytes = MAX_RECORD_BYTES) {
         }
         const bounded = rowFor(kept);
         if (fits(bounded))
-            return { record: bounded, truncated: true };
+            return { record: restoreMetadata(bounded), truncated: true };
         candidate = bounded;
     }
     return { record: boundedMetadata(candidate, fits), truncated: true };

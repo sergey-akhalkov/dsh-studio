@@ -99,6 +99,8 @@ export interface DefinitionEvaluationContext {
      */
     readonly conditionError?: string;
     readonly isDuplicate: (key: string, definition?: Definition) => boolean;
+    /** A synthetic close repeat is suppressed before conditions or starters run. */
+    readonly suppressSyntheticRepeat?: (definition: Definition, event: DefinitionEvent) => boolean;
 }
 /**
  * The de-duplication identity for one definition trigger and event. It always
