@@ -1142,7 +1142,7 @@ describe('isolated release preparation preflight', () => {
       if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return ok('main\n')
       if (args[0] === 'rev-parse' && args[1] === 'HEAD') return ok(`${head}\n`)
       if (args[0] === 'rev-parse' && args[1] === 'origin/main') return ok(`${head}\n`)
-      if (args[0] === 'rev-parse' && (args[1] ?? '').startsWith('refs/tags/'))
+      if (args[0] === 'rev-parse' && args.some((arg) => arg.startsWith('refs/tags/')))
         return ok(`${base}\n`)
       if (args[0] === 'fetch') return ok()
       if (args[0] === 'merge-base') return ok()

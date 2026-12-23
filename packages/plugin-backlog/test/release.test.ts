@@ -2098,7 +2098,7 @@ describe('release window planning', () => {
       token: 'token',
     })
     const logCall = fixture.git.calls.find(
-      (call) => call.args[0] === 'log' && !call.args.includes('--diff-filter=A'),
+      (call) => call.args[0] === 'log' && call.args.some((arg) => arg.startsWith('v6.1.0..')),
     )
     expect(logCall?.args).toContain(`v6.1.0..${HEAD}`)
     expect(plan.commits.map((commit) => commit.sha)).toEqual([DIRECT])
@@ -2378,6 +2378,7 @@ describe('release window planning', () => {
         if (command !== 'git') return failed(`unexpected command ${command}`)
         if (args[0] === 'fetch') return ok()
         if (args[0] === 'rev-parse' && args[1] === 'origin/main') return ok(`${fixture.head}\n`)
+        if (args[0] === 'log' && args[1] === 'origin/main') return ok('')
         const result = spawnSync('git', [...args], { cwd: fixture.root, encoding: 'utf8' })
         return {
           exitCode: result.status ?? 1,
