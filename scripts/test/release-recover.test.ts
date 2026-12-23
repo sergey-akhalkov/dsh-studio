@@ -39,6 +39,7 @@ interface FixtureInput {
       readonly stderr: string
     }
   }
+  readonly statuses?: readonly unknown[]
   readonly jobs?: Readonly<Record<string, readonly unknown[]>>
   readonly jobErrors?: Readonly<
     Record<
@@ -120,6 +121,9 @@ function fixture(input: FixtureInput = {}): Command {
           ? { status: 1, stdout: '', stderr: 'missing' }
           : { status: 0, stdout: content, stderr: '' }
       }
+    }
+    if (command === 'gh' && args[0] === 'api' && args[1]?.includes('/statuses?') === true) {
+      return { status: 0, stdout: JSON.stringify(input.statuses ?? []), stderr: '' }
     }
     if (
       command === 'gh' &&
@@ -1132,6 +1136,148 @@ describe('verified release recovery', () => {
     expect(result.code).toBe(0)
     expect(result.outputs).toMatchObject({ closeout_issues: '', closeout_completed: 'true' })
     expect(result.reason).toMatch(/already completed/u)
+  })
+
+  it('ignores a stale closeout recovery before a persisted commit-status failure boundary', () => {
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: recoveryCloseoutFixture(
+        [
+          {
+            id: 11,
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/owner/repo/actions/runs/11',
+            display_title: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            name: 'release',
+            head_sha: PARENT,
+            run_attempt: 1,
+            created_at: '2026-12-14T06:14:00.000Z',
+          },
+          {
+            id: 8,
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/owner/repo/actions/runs/8',
+            display_title: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            name: 'release',
+            head_sha: PARENT,
+            run_attempt: 1,
+            created_at: '2026-12-14T06:10:00.000Z',
+          },
+        ],
+        {
+          runs: [],
+          statuses: [
+            {
+              context: 'dsh-studio/closeout',
+              state: 'failure',
+              created_at: '2026-12-14T06:13:00.000Z',
+            },
+          ],
+          jobs: {
+            '11:1': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+            '8:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+          },
+        },
+      ),
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toMatchObject({ closeout_issues: '7', closeout_completed: 'false' })
+  })
+
+  it('confirms closeout after a persisted commit-status failure boundary when a later recovery skipped after an earlier success', () => {
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: recoveryCloseoutFixture(
+        [
+          {
+            id: 12,
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/owner/repo/actions/runs/12',
+            display_title: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            name: 'release',
+            head_sha: PARENT,
+            run_attempt: 1,
+            created_at: '2026-12-14T06:14:00.000Z',
+          },
+          {
+            id: 11,
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/owner/repo/actions/runs/11',
+            display_title: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            name: 'release',
+            head_sha: PARENT,
+            run_attempt: 1,
+            created_at: '2026-12-14T06:13:30.000Z',
+          },
+        ],
+        {
+          runs: [],
+          statuses: [
+            {
+              context: 'dsh-studio/closeout',
+              state: 'failure',
+              created_at: '2026-12-14T06:13:00.000Z',
+            },
+          ],
+          jobs: {
+            '11:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+            '12:1': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+          },
+        },
+      ),
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toMatchObject({ closeout_issues: '', closeout_completed: 'true' })
+    expect(result.reason).toMatch(/already completed/u)
+  })
+
+  it('confirms closeout from the newest persisted success commit status without reading run history', () => {
+    const calls: string[][] = []
+    const base = fixture({
+      release: true,
+      runs: [],
+      statuses: [
+        {
+          context: 'dsh-studio/closeout',
+          state: 'success',
+          created_at: '2026-12-14T06:14:00.000Z',
+        },
+        {
+          context: 'dsh-studio/closeout',
+          state: 'failure',
+          created_at: '2026-12-14T06:13:00.000Z',
+        },
+      ],
+    })
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: (command, args) => {
+        calls.push([command, ...args])
+        return base(command, args)
+      },
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toMatchObject({ closeout_issues: '', closeout_completed: 'true' })
+    expect(result.reason).toMatch(/already completed/u)
+    expect(
+      calls.some(
+        (call) =>
+          call[0] === 'gh' &&
+          call[1] === 'run' &&
+          (call[2] === 'list' || (call[1] === 'run' && call[2] === 'view')),
+      ),
+    ).toBe(false)
   })
 
   it('does not confirm closeout from a recovery dispatch for another stage', () => {

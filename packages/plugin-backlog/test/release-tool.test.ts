@@ -77,6 +77,8 @@ function planStub(extra?: {
   readonly tagTarget?: () => string | undefined
   readonly version?: string
   readonly recoveryRuns?: readonly Readonly<Record<string, unknown>>[]
+  readonly statuses?: readonly Readonly<Record<string, unknown>>[]
+  readonly tags?: Readonly<Record<string, string>>
   readonly accepted?: {
     readonly sha: string
     readonly version: string
@@ -113,6 +115,9 @@ function planStub(extra?: {
         }
         if (/\/issues\/\d+$/u.test(endpoint)) {
           return ok(JSON.stringify({ number: Number(endpoint.split('/').pop()), labels: [] }))
+        }
+        if (endpoint.includes('/statuses?')) {
+          return ok(JSON.stringify(extra?.statuses ?? []))
         }
         if (endpoint.includes('/actions/workflows/release.yml/runs?')) {
           const recoveryRuns = extra?.recoveryRuns ?? []
@@ -180,6 +185,9 @@ function planStub(extra?: {
     if (args[0] === 'rev-parse' && args[1] === 'origin/main') return ok(`${HEAD}\n`)
     if (args[0] === 'rev-parse' && args[1] === '--verify') {
       const ref = args.find((entry) => entry.startsWith('refs/tags/')) ?? ''
+      const refTag = /^refs\/tags\/([^^{]+)/u.exec(ref)?.[1]
+      const configuredTag = refTag === undefined ? undefined : extra?.tags?.[refTag]
+      if (configuredTag !== undefined) return ok(`${configuredTag}\n`)
       if (ref.startsWith('refs/tags/v1.2.3')) return ok(`${BASE}\n`)
       const tag = extra?.tagTarget?.()
       if (
@@ -674,6 +682,7 @@ describe('backlog_release Host tool', () => {
         return ok(JSON.stringify({ version: '1.2.4' }))
       }
       if (command === 'git') return ok()
+      if (command === 'gh' && args[0] === 'api') return ok('[]')
       if (command === 'gh' && args[0] === 'repo') {
         return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
       }
@@ -1182,6 +1191,103 @@ describe('backlog_release Host tool', () => {
     expect(result.plan.version).toBe('7.10.2')
     expect(result.plan.blockers).toEqual([])
     expect(result.plan.recovery).toBeUndefined()
+  })
+
+  it('plans 7.10.2 after a persisted status failure boundary confirms closeout past a skipped recovery without local state', async () => {
+    const root = await tempRoot()
+    const advanced = 'a1'.repeat(20)
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const message = `release: 7.10.1\n\nBacklog-Release: 7.10.1\nRelease-Base: v7.10.0\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+    const boundaryAt = new Date(NOW - 2 * 60_000).toISOString()
+    const stub = planStub({
+      version: '7.10.1',
+      logSubject: 'fix: update',
+      tags: { 'v7.10.0': BASE },
+      accepted: {
+        sha: COMMIT,
+        version: '7.10.1',
+        message,
+        diffLog: `${proposal}\n`,
+        files: {
+          [`${HEAD}:${proposal}`]: '# Proposal\n\nFixes #7\n',
+          [`${HEAD}:openspec/changes/archive/2026-11-24-alpha/design.md`]: '# Design\n',
+          [`${HEAD}:openspec/changes/archive/2026-11-24-alpha/tasks.md`]: '- [x] 1.1 Done\n',
+        },
+      },
+      statuses: [{ context: 'dsh-studio/closeout', state: 'failure', created_at: boundaryAt }],
+      releaseView: () =>
+        ok(
+          JSON.stringify({
+            tagName: 'v7.10.1',
+            url: 'https://github.com/owner/repo/releases/tag/v7.10.1',
+            isDraft: false,
+          }),
+        ),
+      tagTarget: () => COMMIT,
+      runList: () => ok('[]'),
+      recoveryRuns: [
+        {
+          databaseId: 12,
+          status: 'completed',
+          conclusion: 'success',
+          createdAt: new Date(NOW).toISOString(),
+          url: 'https://github.com/owner/repo/actions/runs/12',
+          name: 'release',
+          headSha: advanced,
+          displayTitle: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+        },
+        {
+          databaseId: 11,
+          status: 'completed',
+          conclusion: 'success',
+          createdAt: new Date(NOW - 60_000).toISOString(),
+          url: 'https://github.com/owner/repo/actions/runs/11',
+          name: 'release',
+          headSha: advanced,
+          displayTitle: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+        },
+      ],
+      runView: (args) =>
+        ok(
+          JSON.stringify({
+            jobs: [
+              {
+                name: 'close-issues',
+                status: 'completed',
+                conclusion: args[2] === '11' ? 'success' : 'skipped',
+              },
+            ],
+          }),
+        ),
+      issueView: () => ok(JSON.stringify({ number: 7, state: 'OPEN', labels: [] })),
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const tool = toolFor(root, stub, config)
+    const result = (await tool.execute({ action: 'plan' }, EXEC)) as {
+      plan: {
+        decision: string
+        version?: string
+        blockers: string[]
+        recovery?: unknown
+      }
+    }
+    expect(result.plan.decision).toBe('planned')
+    expect(result.plan.version).toBe('7.10.2')
+    expect(result.plan.blockers).toEqual([])
+    expect(result.plan.recovery).toBeUndefined()
+    expect(
+      stub.calls.some(
+        (call) =>
+          call.command === 'gh' &&
+          call.args[0] === 'issue' &&
+          ['comment', 'close', 'edit', 'create'].includes(call.args[1] ?? ''),
+      ),
+    ).toBe(false)
   })
 
   it('recovers an accepted release from remote evidence when a scheduled plan is blocked after lost state', async () => {

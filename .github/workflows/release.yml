@@ -162,6 +162,7 @@ jobs:
       actions: read
       contents: read
       issues: read
+      statuses: read
     outputs:
       version: ${{ steps.check.outputs.version }}
       publish: ${{ steps.check.outputs.publish }}
@@ -346,6 +347,7 @@ jobs:
       actions: read
       contents: read
       issues: write
+      statuses: write
     steps:
       # The window is previous tag .. tag, so the planner needs the tag history.
       - name: Check out the pushed commit with its tags
@@ -376,3 +378,19 @@ jobs:
           else
             node scripts/close-issues.ts --apply --version "v${{ needs.gate.outputs.version }}"
           fi
+
+      - name: Record closeout success status
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api -X POST "repos/$GH_REPO/statuses/${{ needs.gate.outputs.release_sha }}" -f state=success -f context=dsh-studio/closeout -f description="Issue closeout completed"
+
+      - name: Record closeout failure status
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api -X POST "repos/$GH_REPO/statuses/${{ needs.gate.outputs.release_sha }}" -f state=failure -f context=dsh-studio/closeout -f description="Issue closeout failed; recovery required"
