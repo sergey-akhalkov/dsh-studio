@@ -24,7 +24,11 @@ import {
 import { HostAuth } from '../host-auth.js'
 import { integrationConformanceStatus } from '../integration-conformance.js'
 import { archivedChangeReadiness, evaluateIntegrationReadiness } from '../integration-readiness.js'
-import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from '../lane-handoff.js'
+import {
+  readLaneHandoffWithReservations,
+  recordLaneDelivery,
+  recordLaneDispatch,
+} from '../lane-handoff.js'
 import {
   laneRootReservations,
   laneRootStoreRoot,
@@ -4251,7 +4255,7 @@ export async function assembleChangeLeadLanes(
   const read = await readSiblingHandoffs(input.workspace, input.change)
   if (!read.ok) return { ok: false, code: 'store_unreadable', reason: read.reason }
   const handoffRecords = read.handoffs
-  const delivered = await readLaneHandoff(input.workspace, input.change)
+  const delivered = await readLaneHandoffWithReservations(input.workspace, input.change)
   const assignmentByLane = new Map<string, string | undefined>()
   if (delivered.ok) {
     for (const delivery of delivered.deliveries) {
@@ -4756,7 +4760,7 @@ export async function verifyChangeLeadExitReadiness(input: {
   }
   const read = await readSiblingHandoffs(input.workspace, input.change)
   if (!read.ok) return { ok: false, code: 'UNVERIFIABLE', reason: read.reason }
-  const delivered = await readLaneHandoff(input.workspace, input.change)
+  const delivered = await readLaneHandoffWithReservations(input.workspace, input.change)
   if (!delivered.ok) return { ok: false, code: 'UNVERIFIABLE', reason: delivered.reason }
   const laneHeads = new Map<string, string | undefined>()
   for (const delivery of delivered.deliveries) laneHeads.set(delivery.lane, delivery.head)

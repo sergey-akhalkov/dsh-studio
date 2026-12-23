@@ -9,7 +9,7 @@ import { CHANGE_NAME } from '../command-parse.js';
 import { MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, verifyEvidence } from '../evidence.js';
 import { defaultGit, isAncestor, resolveCommit } from '../git.js';
 import { evaluateIntegrationReadiness, } from '../integration-readiness.js';
-import { readLaneHandoff } from '../lane-handoff.js';
+import { readLaneHandoffWithReservations } from '../lane-handoff.js';
 import { laneRootStoreRoot } from '../lane-roots.js';
 import { authorizeMerge, resolveChangeDirectory, verifyArchiveTransition, verifyMergeCommit, } from '../merge-authorization.js';
 import { numberedTasks } from '../tasks.js';
@@ -250,7 +250,7 @@ export async function verifyBoundaryEvidence(input) {
         deliveries = input.lanes;
     }
     else {
-        const handoff = await readLaneHandoff(workspace, change);
+        const handoff = await readLaneHandoffWithReservations(workspace, change);
         if (!handoff.ok) {
             return boundaryFailure(boundary, 'UNVERIFIABLE', handoff.reason, { head: headBefore });
         }

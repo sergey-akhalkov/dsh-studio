@@ -71,6 +71,8 @@ export declare function reserveLaneRootWhenFree(workspace: string, request: {
 export declare function laneRootStoreRoot(workspace: string): Promise<string>;
 /** The verified root a child holds in the durable store, if any. */
 /** The verified linked-worktree root a live child holds, if any. */ export declare function laneRootOfChild(workspace: string, child: string, session?: string): Promise<string | undefined>;
+/** All durable root reservations in this repository's shared store. */
+export declare function laneRootReservations(workspace: string): Promise<readonly LaneRootReservation[]>;
 export type WorktreeCheck = {
     readonly root: string;
 } | {

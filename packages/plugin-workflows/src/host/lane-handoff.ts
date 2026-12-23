@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path'
 import { CHANGE_NAME } from './command-parse.js'
 import { workspaceFilePresence } from './evidence.js'
 import type { IntegrationLaneDelivery } from './integration-readiness.js'
+import { laneRootReservations } from './lane-roots.js'
 
 /**
  * The durable lane handoff beside the review store. A dispatched worker lane is
@@ -20,6 +21,8 @@ interface LaneHandoffEntry {
   readonly head?: string
   /** The worker assignment that owns this dispatch; an older worker cannot deliver. */
   readonly assignment?: string
+  /** The launch reservation that confirmed this assignment; a stale confirmation cannot replace it. */
+  readonly reservation?: string
   /** Present while a launch is provisional; remembers the entry it displaced. */
   readonly provisional?: {
     readonly previous?: {
@@ -57,6 +60,7 @@ function validEntry(value: unknown): value is LaneHandoffEntry {
     return false
   }
   if (value.assignment !== undefined && !validOwner(value.assignment)) return false
+  if (value.reservation !== undefined && !validOwner(value.reservation)) return false
   if (value.provisional !== undefined) {
     // A provisional launch is unconfirmed: it owns a reservation id and can
     // never carry a delivered head beside that marker.
@@ -136,6 +140,43 @@ export async function readLaneHandoff(workspace: string, change: string): Promis
   }
 }
 
+/**
+ * Read the handoff and keep every active write reservation for this change
+ * visible as an unfinished dispatched lane. A missing handoff file cannot hide
+ * a retained worker reservation.
+ */
+export async function readLaneHandoffWithReservations(
+  workspace: string,
+  change: string,
+): Promise<LaneHandoffRead> {
+  const handoff = await readLaneHandoff(workspace, change)
+  if (!handoff.ok) return handoff
+  let reservations: Awaited<ReturnType<typeof laneRootReservations>>
+  try {
+    reservations = await laneRootReservations(workspace)
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `the lane root reservation store could not be read: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    }
+  }
+  const known = new Set(handoff.deliveries.map((entry) => entry.lane))
+  const missing = new Set<string>()
+  for (const reservation of reservations) {
+    if (reservation.change !== change) continue
+    const lane = reservation.lane ?? reservation.laneKey
+    if (lane === '' || known.has(lane)) continue
+    missing.add(lane)
+  }
+  if (missing.size === 0) return handoff
+  return {
+    ok: true,
+    deliveries: [...handoff.deliveries, ...[...missing].map((lane) => ({ lane }))],
+  }
+}
+
 const queues = new Map<string, Promise<unknown>>()
 
 function serialized<T>(key: string, run: () => Promise<T>): Promise<T> {
@@ -167,6 +208,7 @@ async function writeHandoff(
           lane: entry.lane,
           ...(entry.head === undefined ? {} : { head: entry.head }),
           ...(entry.assignment === undefined ? {} : { assignment: entry.assignment }),
+          ...(entry.reservation === undefined ? {} : { reservation: entry.reservation }),
           ...(entry.provisional === undefined
             ? {}
             : {
@@ -222,19 +264,59 @@ export async function recordLaneDispatch(
   change: string,
   lane: string,
   assignment?: string,
+  reservation?: string,
 ): Promise<LaneHandoffWrite> {
   if (!LANE_NAME.test(lane))
     return { ok: false, reason: `"${lane.slice(0, 60)}" is not a valid lane name` }
+  if (reservation !== undefined && !validOwner(reservation)) {
+    return {
+      ok: false,
+      reason: 'the lane reservation identity is not valid for the lane handoff store',
+    }
+  }
   const owner =
     assignment !== undefined && assignment.length <= 200 && LANE_NAME.test(assignment)
       ? assignment
       : undefined
-  const fresh: LaneHandoffEntry = { lane, ...(owner === undefined ? {} : { assignment: owner }) }
-  return await writeHandoff(workspace, change, (lanes) =>
-    lanes.some((entry) => entry.lane === lane)
-      ? lanes.map((entry) => (entry.lane === lane ? fresh : entry))
-      : [...lanes, fresh],
-  )
+  const fresh: LaneHandoffEntry = {
+    lane,
+    ...(owner === undefined ? {} : { assignment: owner }),
+    ...(reservation === undefined ? {} : { reservation }),
+  }
+  return await writeHandoff(workspace, change, (lanes) => {
+    const existing = lanes.find((entry) => entry.lane === lane)
+    if (
+      reservation !== undefined &&
+      existing?.provisional !== undefined &&
+      existing.assignment !== reservation
+    ) {
+      // A newer launch owns the provisional entry; this confirmation is stale.
+      return lanes
+    }
+    if (
+      reservation !== undefined &&
+      existing !== undefined &&
+      existing.provisional === undefined &&
+      existing.reservation !== undefined &&
+      existing.reservation !== reservation
+    ) {
+      // A newer launch already confirmed this lane; a delayed confirmation is stale.
+      return lanes
+    }
+    if (
+      reservation !== undefined &&
+      existing !== undefined &&
+      existing.provisional === undefined &&
+      existing.reservation === reservation &&
+      existing.assignment === owner
+    ) {
+      // Repeated confirmation of the same launch keeps a head it already delivered.
+      return lanes
+    }
+    return existing === undefined
+      ? [...lanes, fresh]
+      : lanes.map((entry) => (entry.lane === lane ? fresh : entry))
+  })
 }
 
 /**
@@ -265,8 +347,7 @@ export async function recordProvisionalLaneDispatch(
     const previous =
       existing?.provisional !== undefined
         ? existing.provisional.previous
-        : existing !== undefined &&
-            (existing.head !== undefined || existing.assignment !== undefined)
+        : existing !== undefined
           ? {
               ...(existing.head === undefined ? {} : { head: existing.head }),
               ...(existing.assignment === undefined ? {} : { assignment: existing.assignment }),
@@ -307,10 +388,7 @@ export async function rollbackProvisionalLaneDispatch(
       return lanes
     }
     const previous = existing.provisional.previous
-    if (
-      previous === undefined ||
-      (previous.head === undefined && previous.assignment === undefined)
-    ) {
+    if (previous === undefined) {
       return lanes.filter((entry) => entry.lane !== lane)
     }
     const restored: LaneHandoffEntry = {
@@ -346,6 +424,7 @@ export async function recordLaneDelivery(
         lane: entry.lane,
         head,
         ...(entry.assignment === undefined ? {} : { assignment: entry.assignment }),
+        ...(entry.reservation === undefined ? {} : { reservation: entry.reservation }),
       }
     })
   })

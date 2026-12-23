@@ -401,18 +401,38 @@ export async function reserveLaneRoot(
   return transaction(
     options.store ?? workspace,
     async (reservations, root) => {
-      const same = reservations.find(
-        (entry) =>
-          entry.root === input.root &&
-          entry.callId === input.callId &&
-          entry.session === input.session,
+      const sameCall = reservations.find(
+        (entry) => entry.callId === input.callId && entry.session === input.session,
       )
-      if (same !== undefined) return { ok: true, store: root }
-      const existing = reservations.find(
-        (entry) =>
-          entry.root === input.root &&
-          !(entry.callId === input.callId && entry.session === input.session),
-      )
+      if (sameCall !== undefined) {
+        if (sameCall.root === input.root && sameCall.laneKey === input.laneKey) {
+          // The Workflows guard links the shared reservation to its change and
+          // lane; keep that ownership visible to the other installed guard.
+          const change = sameCall.change ?? input.change
+          const lane = sameCall.lane ?? input.lane
+          if (change !== sameCall.change || lane !== sameCall.lane) {
+            await writeReservations(
+              root,
+              reservations.map((entry) =>
+                entry === sameCall
+                  ? {
+                      ...entry,
+                      ...(change === undefined ? {} : { change }),
+                      ...(lane === undefined ? {} : { lane }),
+                      updatedAt: Date.now(),
+                    }
+                  : entry,
+              ),
+            )
+          }
+          return { ok: true, store: root }
+        }
+        return {
+          ok: false,
+          reason: `the call already holds a reservation for root "${sameCall.root}" and lane "${sameCall.laneKey}"; release it before reserving another root`,
+        }
+      }
+      const existing = reservations.find((entry) => entry.root === input.root)
       if (existing !== undefined) {
         return {
           ok: false,
@@ -421,9 +441,7 @@ export async function reserveLaneRoot(
       }
       const now = Date.now()
       await writeReservations(root, [
-        ...reservations.filter(
-          (entry) => entry.callId !== input.callId || entry.session !== input.session,
-        ),
+        ...reservations,
         {
           ...input,
           status: 'pending',
@@ -532,6 +550,17 @@ export async function laneRootStoreRoot(workspace: string): Promise<string> {
         entry.status === 'live' &&
         (session === undefined || entry.session === session),
     )?.root
+  })
+  return found
+}
+
+/** All durable root reservations in this repository's shared store. */
+export async function laneRootReservations(
+  workspace: string,
+): Promise<readonly LaneRootReservation[]> {
+  let found: readonly LaneRootReservation[] = []
+  await transaction(workspace, async (reservations) => {
+    found = reservations.map((entry) => ({ ...entry }))
   })
   return found
 }

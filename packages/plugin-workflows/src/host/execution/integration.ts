@@ -14,7 +14,7 @@ import {
   evaluateIntegrationReadiness,
   type IntegrationLaneDelivery,
 } from '../integration-readiness.js'
-import { readLaneHandoff } from '../lane-handoff.js'
+import { readLaneHandoffWithReservations } from '../lane-handoff.js'
 import { laneRootStoreRoot } from '../lane-roots.js'
 import {
   authorizeMerge,
@@ -413,7 +413,7 @@ export async function verifyBoundaryEvidence(
   if (input.lanes !== undefined) {
     deliveries = input.lanes
   } else {
-    const handoff = await readLaneHandoff(workspace, change)
+    const handoff = await readLaneHandoffWithReservations(workspace, change)
     if (!handoff.ok) {
       return boundaryFailure(boundary, 'UNVERIFIABLE', handoff.reason, { head: headBefore })
     }

@@ -360,6 +360,20 @@ export async function reserveLaneRoot(workspace, input, options = {}) {
         const sameCall = reservations.find((entry) => entry.callId === input.callId && entry.session === input.session);
         if (sameCall !== undefined) {
             if (sameCall.root === input.root && sameCall.laneKey === input.laneKey) {
+                // The Workflows guard links the shared reservation to its change and
+                // lane; keep that ownership visible to the other installed guard.
+                const change = sameCall.change ?? input.change;
+                const lane = sameCall.lane ?? input.lane;
+                if (change !== sameCall.change || lane !== sameCall.lane) {
+                    await writeReservations(root, reservations.map((entry) => entry === sameCall
+                        ? {
+                            ...entry,
+                            ...(change === undefined ? {} : { change }),
+                            ...(lane === undefined ? {} : { lane }),
+                            updatedAt: Date.now(),
+                        }
+                        : entry));
+                }
                 return { ok: true, store: root };
             }
             return {

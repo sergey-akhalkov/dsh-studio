@@ -17,6 +17,7 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { apply as applyGoalContinuity } from '../../plugin-goal-continuity/src/host/index.ts'
 import {
   readLaneHandoff,
   recordLaneDelivery,
@@ -24,7 +25,7 @@ import {
 } from '../src/host/lane-handoff.ts'
 import { laneRootReservations, laneRootStoreRoot } from '../src/host/lane-roots.ts'
 import { rememberRetiredRoot } from '../src/host/retired-roots.ts'
-import { sectionRecordId } from '../src/host/tasks.ts'
+import { sectionRecordId, taskIdOf } from '../src/host/tasks.ts'
 
 const parityMock = vi.hoisted(() => ({
   active: false,
@@ -1530,6 +1531,7 @@ function fakeHost(
       if (typeof disposer === 'function') disposers.push(disposer)
       return () => {}
     },
+    inject(): void {},
   }
   const host = {
     ctx,
@@ -16078,6 +16080,56 @@ function gateShellResult(workspace: string): Record<string, unknown> {
 }
 
 /** One tagged worker start through the real pre-execute guard and lifecycle. */
+async function approvedGateWorkspace(): Promise<string> {
+  const workspace = await gitGateWorkspace(`# Tasks
+
+## 1. Engine (lane 1, owns \`src/engine/**\`)
+
+- [x] 1.1 Engine task
+`)
+  const git = (...args: string[]): void => {
+    execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
+  }
+  const taskId = taskIdOf('Engine task')
+  const reviews = join(workspace, 'openspec', 'changes', 'auth', 'reviews')
+  await mkdir(reviews, { recursive: true })
+  await writeFile(
+    join(reviews, `${taskId}.json`),
+    `${JSON.stringify({
+      rule: 'task-review',
+      change: 'auth',
+      scope: 'task',
+      taskId,
+      digest: 'a'.repeat(64),
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+    })}\n`,
+    'utf8',
+  )
+  git('add', '-A')
+  git('commit', '-m', 'task approval')
+  return workspace
+}
+
+async function hostIntegrationReadiness(
+  host: ReturnType<typeof fakeHost>,
+): Promise<{ readonly ready?: boolean; readonly detail?: string }> {
+  const service = (host.ctx.get as (name: string) => unknown)('workflowsReviewStatus') as
+    | {
+        integrationStatus: (
+          workspace: string,
+          change: string,
+        ) => Promise<{
+          readonly readiness?: { readonly ready?: boolean; readonly detail?: string }
+        }>
+      }
+    | undefined
+  if (service === undefined) throw new Error('the review status service was not provided')
+  return (await service.integrationStatus(host.workspace, 'auth')).readiness ?? {}
+}
+
 async function gateWorkerStart(
   host: ReturnType<typeof fakeHost>,
   args: Record<string, unknown>,
@@ -18090,6 +18142,277 @@ describe('lane root guard and liveness', { timeout: 120_000 }, () => {
     } finally {
       runStoreFaults.handoffRename = undefined
     }
+  })
+
+  it('keeps the reservation when both installed guards see a failed rollback write', async () => {
+    const workspace = await gitGateWorkspace('# Tasks\n\n## auth#1\n\n- [ ] 1.1 Engine task\n')
+    const host = await engineGateHost(
+      workspace,
+      { taskProgress: false, laneFanout: false },
+      { checkpointApplicability: { minToolCalls: 1000 } },
+    )
+    applyGoalContinuity(
+      host.ctx as never,
+      {
+        supervise: false,
+        checkpoint: { enabled: true, automation: false, periodic: false },
+      } as never,
+    )
+    try {
+      try {
+        execFileSync('git', ['worktree', 'add', '../wt-both-rollback', '-b', 'wt-both-rollback'], {
+          cwd: workspace,
+          stdio: 'ignore',
+        })
+      } catch {
+        // An existing sibling worktree is reused.
+      }
+      const args = {
+        description: 'lane-tag: auth#1. Take lane one.',
+        cwd: '../wt-both-rollback',
+      }
+      const callId = 'call-both-rollback'
+      expect(await gatePreExecute(host, args, callId)).toMatchObject({ kind: 'continue' })
+      await waitFor(async () => {
+        const read = await readLaneHandoff(workspace, 'auth')
+        const reservations = await laneRootReservations(workspace)
+        return (
+          read.ok &&
+          read.deliveries.some((entry) => entry.assignment === callId) &&
+          reservations.some((entry) => entry.callId === callId && entry.change === 'auth')
+        )
+      })
+      runStoreFaults.handoffRename = 'EIO'
+      await host.emit(
+        'tools/result',
+        { agent: host.agent, callId, name: 'subagent', arguments: args },
+        { isError: true, content: [{ type: 'text', text: 'the child could not start' }] },
+      )
+      await waitFor(async () =>
+        String((await hostIntegrationReadiness(host)).detail ?? '').includes(
+          'lane dispatch assignment could not be persisted',
+        ),
+      )
+      expect(await readLaneHandoff(workspace, 'auth')).toEqual({
+        ok: true,
+        deliveries: [{ lane: 'auth#1', assignment: callId }],
+      })
+      expect(
+        (await laneRootReservations(workspace)).some(
+          (entry) => entry.callId === callId && entry.change === 'auth' && entry.lane === 'auth#1',
+        ),
+      ).toBe(true)
+      runStoreFaults.handoffRename = undefined
+      const retry = await gatePreExecute(host, args, 'call-both-rollback-retry')
+      expect(retry).toMatchObject({ kind: 'deny' })
+      expect((retry as { reason?: string }).reason).toContain('already reserved')
+    } finally {
+      runStoreFaults.handoffRename = undefined
+    }
+  })
+
+  it('rolls back a pending launch reservation when its failed result arrives after restart', async () => {
+    const workspace = await gitGateWorkspace()
+    const options = { taskProgress: false, laneFanout: false }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-cold-error', '-b', 'wt-cold-error'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing sibling worktree is reused.
+    }
+    const args = { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-cold-error' }
+    const callId = 'call-cold-error'
+    expect(await gatePreExecute(host, args, callId)).toMatchObject({ kind: 'continue' })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      const reservations = await laneRootReservations(workspace)
+      return (
+        read.ok &&
+        read.deliveries.some((entry) => entry.assignment === callId) &&
+        reservations.some((entry) => entry.callId === callId)
+      )
+    })
+    const restarted = await engineGateHost(workspace, options, config)
+    await restarted.emit(
+      'tools/result',
+      { agent: restarted.agent, callId, name: 'subagent', arguments: args },
+      { isError: true, content: [{ type: 'text', text: 'the child could not start' }] },
+    )
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok &&
+        read.deliveries.length === 0 &&
+        (await laneRootReservations(workspace)).every((entry) => entry.callId !== callId)
+      )
+    })
+    const retry = await gatePreExecute(restarted, args, 'call-cold-error-retry')
+    expect(retry).toMatchObject({ kind: 'continue' })
+  })
+
+  it('keeps readiness false for a retained reservation when the handoff file is missing', async () => {
+    const workspace = await approvedGateWorkspace()
+    const options = { taskProgress: false, laneFanout: false }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    expect(await hostIntegrationReadiness(host)).toMatchObject({ ready: true })
+    try {
+      execFileSync(
+        'git',
+        ['worktree', 'add', '../wt-missing-handoff', '-b', 'wt-missing-handoff'],
+        { cwd: workspace, stdio: 'ignore' },
+      )
+    } catch {
+      // An existing sibling worktree is reused.
+    }
+    const args = {
+      description: 'lane-tag: auth#1. Take lane one.',
+      cwd: '../wt-missing-handoff',
+    }
+    const callId = 'call-missing-handoff'
+    expect(await gatePreExecute(host, args, callId)).toMatchObject({ kind: 'continue' })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return read.ok && read.deliveries.some((entry) => entry.assignment === callId)
+    })
+    await rm(join(workspace, '.dsh', 'workflows', 'lane-handoff', 'auth.json'), { force: true })
+    const missing = await hostIntegrationReadiness(host)
+    expect(missing.ready).toBe(false)
+    expect(missing.detail).toContain('delivered no head')
+    const restarted = await engineGateHost(workspace, options, config)
+    const afterRestart = await hostIntegrationReadiness(restarted)
+    expect(afterRestart.ready).toBe(false)
+    expect(afterRestart.detail).toContain('delivered no head')
+  })
+
+  it('refuses integration until a completed worker commit is merged, also after restart', async () => {
+    const workspace = await approvedGateWorkspace()
+    const options = { taskProgress: false, laneFanout: false }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    expect(await hostIntegrationReadiness(host)).toMatchObject({ ready: true })
+    const root = join(workspace, '..', 'wt-e2e-ready')
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-e2e-ready', '-b', 'wt-e2e-ready'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing sibling worktree is reused.
+    }
+    const args = { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-e2e-ready' }
+    const started = await gateWorkerStart(host, args, {
+      callId: 'call-e2e',
+      child: 'child-e2e',
+    })
+    expect((started.held as { kind?: string }).kind).toBe('continue')
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return read.ok && read.deliveries.some((entry) => entry.assignment === 'child-e2e')
+    })
+    expect((await hostIntegrationReadiness(host)).ready).toBe(false)
+    await mkdir(join(root, 'src'), { recursive: true })
+    await writeFile(join(root, 'src', 'lane-e2e.ts'), 'export const lane = 1\n', 'utf8')
+    execFileSync('git', ['add', 'src/lane-e2e.ts'], { cwd: root, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'lane commit'], { cwd: root, stdio: 'ignore' })
+    const laneHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf8',
+    }).trim()
+    host.emitAgent('subagent/end', {
+      runId: 'run-call-e2e',
+      provider: 'spawn',
+      id: 'child-e2e',
+      local: true,
+      stopReason: 'completed',
+    })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok &&
+        read.deliveries.some((entry) => entry.head === laneHead && entry.assignment === 'child-e2e')
+      )
+    })
+    const finished = await hostIntegrationReadiness(host)
+    expect(finished.ready).toBe(false)
+    expect(finished.detail).toContain('not included in branch')
+    const restarted = await engineGateHost(workspace, options, config)
+    const afterRestart = await hostIntegrationReadiness(restarted)
+    expect(afterRestart.ready).toBe(false)
+    expect(afterRestart.detail).toContain('not included in branch')
+    execFileSync('git', ['merge', '--ff-only', laneHead], { cwd: workspace, stdio: 'ignore' })
+    expect(await hostIntegrationReadiness(restarted)).toMatchObject({ ready: true })
+  })
+
+  it('keeps readiness blocked for a commit delivered after its worker exited, until merged', async () => {
+    const workspace = await approvedGateWorkspace()
+    const options = { taskProgress: false, laneFanout: false }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    expect(await hostIntegrationReadiness(host)).toMatchObject({ ready: true })
+    const root = join(workspace, '..', 'wt-late-ready')
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-late-ready', '-b', 'wt-late-ready'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing worktree is reused.
+    }
+    await mkdir(join(root, 'src'), { recursive: true })
+    await writeFile(join(root, 'src', 'late-ready.ts'), 'export const late = 1\n', 'utf8')
+    execFileSync('git', ['add', 'src/late-ready.ts'], { cwd: root, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'late worker commit'], { cwd: root, stdio: 'ignore' })
+    const laneHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf8',
+    }).trim()
+    const args = { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-late-ready' }
+    expect(await gatePreExecute(host, args, 'call-late-ready')).toMatchObject({ kind: 'continue' })
+    const sessionId = String((host.agent.session as { readonly id?: unknown }).id)
+    host.addChild('child-late-ready', root)
+    host.emitAgent('subagent/start', {
+      runId: 'run-late-ready',
+      provider: 'spawn',
+      id: 'child-late-ready',
+      parentSessionId: sessionId,
+      local: true,
+    })
+    host.emitAgent('subagent/end', {
+      id: 'child-late-ready',
+      runId: 'run-late-ready',
+      stopReason: 'completed',
+    })
+    await host.emit(
+      'tools/result',
+      { agent: host.agent, callId: 'call-late-ready', name: 'subagent', arguments: args },
+      { isError: false, content: [{ type: 'text', text: 'started child-late-ready' }] },
+    )
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok &&
+        read.deliveries.some(
+          (entry) =>
+            entry.lane === 'auth#1' &&
+            entry.head === laneHead &&
+            entry.assignment === 'child-late-ready',
+        )
+      )
+    })
+    const pending = await hostIntegrationReadiness(host)
+    expect(pending.ready).toBe(false)
+    expect(pending.detail).toContain('not included in branch')
+    const restarted = await engineGateHost(workspace, options, config)
+    const afterRestart = await hostIntegrationReadiness(restarted)
+    expect(afterRestart.ready).toBe(false)
+    expect(afterRestart.detail).toContain('not included in branch')
+    execFileSync('git', ['merge', '--ff-only', laneHead], { cwd: workspace, stdio: 'ignore' })
+    expect(await hostIntegrationReadiness(restarted)).toMatchObject({ ready: true })
   })
 })
 
@@ -22174,7 +22497,7 @@ describe('review-round tag-to-worker replay', () => {
 })
 
 describe('review-round exit ordering', () => {
-  it('leaves a lane unassigned when a result arrives after its child exits', {
+  it("publishes a completed worker's commit without restoring an active assignment", {
     timeout: 120_000,
   }, async () => {
     const workspace = await gitGateWorkspace()
@@ -22197,6 +22520,14 @@ describe('review-round exit ordering', () => {
     } catch {
       // An existing sibling is reused.
     }
+    const lateRoot = join(workspace, '..', 'wt-late-result')
+    await writeFile(join(lateRoot, 'late.txt'), 'late\n', 'utf8')
+    execFileSync('git', ['add', 'late.txt'], { cwd: lateRoot, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'late commit'], { cwd: lateRoot, stdio: 'ignore' })
+    const lateHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: lateRoot,
+      encoding: 'utf8',
+    }).trim()
     const started = await gatePreExecute(
       host,
       { description: 'lane-tag: auth#1. Take one.', cwd: '../wt-late-result' },
@@ -22226,6 +22557,22 @@ describe('review-round exit ordering', () => {
       },
       { isError: false, content: [{ type: 'text', text: 'started child-late-result' }] },
     )
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok &&
+        read.deliveries.some(
+          (entry) =>
+            entry.lane === 'auth#1' &&
+            entry.head === lateHead &&
+            entry.assignment === 'child-late-result',
+        )
+      )
+    })
+    expect(await readLaneHandoff(workspace, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: lateHead, assignment: 'child-late-result' }],
+    })
     await gateWrite(host, 'openspec/changes/auth/proposal.md')
     await gateWrite(host, 'src/engine.ts')
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
