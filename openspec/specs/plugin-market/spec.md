@@ -149,22 +149,28 @@ the manual removal and reinstall migration.
 
 ### Requirement: GitHub Release publication
 
-A release tag `v<version>` that passes the release gate SHALL publish a GitHub Release for that tag
-whose notes GitHub generates from repository history. For the first release under the
-`dsh-studio` identity, the body SHALL also include the tracked
-`docs/release-notes/v2.0.0.md` migration note. A tag whose validation or Pages deployment fails
-MUST publish no Release, and a workflow rerun for a tag whose Release already exists MUST leave
-that Release and its notes unchanged.
+A release tag `v<version>` that passes the release gate SHALL publish a GitHub Release for that tag.
+For an automated release, the body SHALL match the tracked prepared notes consumed through the
+release notes file. For a manual release, the body SHALL contain notes GitHub generates from
+repository history. For the first release under the `dsh-studio` identity, the body SHALL also
+include the tracked `docs/release-notes/v2.0.0.md` migration note. A tag whose validation or Pages
+deployment fails MUST publish no Release, and a workflow rerun for a tag whose Release already
+exists MUST leave that Release and its notes unchanged.
 
 #### Scenario: Successful release
 
-- **WHEN** validation and the Pages deployment succeed for tag `v<version>`
-- **THEN** a GitHub Release for `v<version>` exists with generated notes
+- **WHEN** validation and the Pages deployment succeed for an automated release tag `v<version>`
+- **THEN** a GitHub Release for `v<version>` exists whose body matches the prepared tracked notes
+
+#### Scenario: Successful manual release
+
+- **WHEN** validation and the Pages deployment succeed for a manual release tag `v<version>` without prepared notes
+- **THEN** a GitHub Release for `v<version>` exists with notes generated from repository history
 
 #### Scenario: First release includes the migration note
 
 - **WHEN** tag `v2.0.0` passes validation and the Pages deployment
-- **THEN** the Release body contains the generated notes and the tracked `docs/release-notes/v2.0.0.md` migration note
+- **THEN** the Release body contains the applicable prepared or generated notes and the tracked `docs/release-notes/v2.0.0.md` migration note
 
 #### Scenario: Failed validation
 
