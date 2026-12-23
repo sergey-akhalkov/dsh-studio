@@ -17532,8 +17532,26 @@ describe('lane root guard and liveness', { timeout: 120_000 }, () => {
       cwd: '../wt-live',
     })
     expect(live.held).toMatchObject({ kind: 'continue' })
+    // Each turn starts a fresh shared close allowance; a real pre-step and
+    // implementation write make the lane gate applicable on the new turn.
+    const startTurn = async (turn: number): Promise<void> => {
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      await gateWrite(host, 'openspec/changes/auth/proposal.md')
+    }
     const beforeLive = host.steers.length
-    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    await startTurn(2)
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
     const liveText = steerSince(beforeLive)
     expect(liveText).not.toContain('1. Engine (lane 1')
     expect(liveText).toContain('2. Docs (lane 2')
@@ -17545,7 +17563,8 @@ describe('lane root guard and liveness', { timeout: 120_000 }, () => {
       stopReason: 'completed',
     })
     const beforeExit = host.steers.length
-    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    await startTurn(3)
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
     expect(steerSince(beforeExit)).toContain('1. Engine (lane 1')
   })
 
@@ -18694,6 +18713,12 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     const runs = await import('../src/host/runs.ts')
     const { HostAuth } = await import('../src/host/host-auth.ts')
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    await waitFor(async () => {
+      const current = (await runs.listAuthenticatedRuns(dir, auth)).filter(
+        (entry) => entry.definition.id === 'task-review',
+      )
+      return current.length === 8 && current.every((lane) => lane.status === 'blocked')
+    }, 10_000)
     const all = await runs.listAuthenticatedRuns(dir, auth)
     const lanes = all.filter((entry) => entry.definition.id === 'task-review')
     expect(lanes).toHaveLength(8)
