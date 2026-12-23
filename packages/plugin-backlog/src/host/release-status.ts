@@ -153,12 +153,16 @@ function runAttempt(entry: Record<string, unknown>): number {
   return Number.isSafeInteger(value) && value >= 1 ? value : 1
 }
 
-function closeoutJobOutcome(payload: unknown): 'success' | 'none' | undefined {
-  const jobs = Array.isArray(payload)
+function jobsOf(payload: unknown): readonly unknown[] | undefined {
+  return Array.isArray(payload)
     ? payload
     : isRecord(payload) && Array.isArray(payload.jobs)
       ? payload.jobs
       : undefined
+}
+
+function closeoutJobOutcome(payload: unknown): 'success' | 'none' | undefined {
+  const jobs = jobsOf(payload)
   if (jobs === undefined) return undefined
   return jobs.some(
     (job) =>
@@ -171,10 +175,33 @@ function closeoutJobOutcome(payload: unknown): 'success' | 'none' | undefined {
     : 'none'
 }
 
+function attemptFailureDetected(payload: unknown): boolean {
+  if (
+    isRecord(payload) &&
+    typeof payload.conclusion === 'string' &&
+    FAILED_CONCLUSIONS.has(payload.conclusion)
+  ) {
+    return true
+  }
+  const jobs = jobsOf(payload)
+  if (jobs === undefined) return false
+  return jobs.some(
+    (job) =>
+      isRecord(job) &&
+      typeof job.conclusion === 'string' &&
+      FAILED_CONCLUSIONS.has(job.conclusion) &&
+      (job.status === undefined || job.status === 'completed'),
+  )
+}
+
 type CloseoutEvidence =
   | { readonly status: 'confirmed' }
-  | { readonly status: 'not_completed' }
-  | { readonly status: 'unavailable'; readonly reason: string }
+  | { readonly status: 'not_completed'; readonly failureObserved?: boolean }
+  | {
+      readonly status: 'unavailable'
+      readonly reason: string
+      readonly failureObserved?: boolean
+    }
 
 /** Read one run's close-issues job outcome across every attempt, newest first. */
 async function runCloseoutEvidence(input: {
@@ -189,10 +216,11 @@ async function runCloseoutEvidence(input: {
   }
   const latestAttempt = runAttempt(input.run)
   let unavailable: string | undefined
+  let failureObserved = false
   for (let attempt = latestAttempt; attempt >= 1; attempt -= 1) {
     const args = ['run', 'view', String(id)]
     if (latestAttempt > 1) args.push('--attempt', String(attempt))
-    args.push('--json', 'jobs')
+    args.push('--json', 'status,conclusion,jobs')
     const viewed = await input.gh.run('gh', args, input.options)
     if (viewed.exitCode !== 0 || viewed.timedOut === true) {
       unavailable ??= `the close-issues job evidence for run ${String(id)} attempt ${String(attempt)} could not be read${viewed.timedOut === true ? ' (timed out)' : ''}: ${firstLine(viewed.stderr) || `exit ${String(viewed.exitCode)}`}`
@@ -205,6 +233,7 @@ async function runCloseoutEvidence(input: {
       unavailable ??= `the close-issues job evidence for run ${String(id)} attempt ${String(attempt)} returned unreadable JSON`
       continue
     }
+    if (attemptFailureDetected(parsed)) failureObserved = true
     const outcome = closeoutJobOutcome(parsed)
     if (outcome === 'success') return { status: 'confirmed' }
     if (outcome === undefined) {
@@ -212,8 +241,12 @@ async function runCloseoutEvidence(input: {
     }
   }
   return unavailable === undefined
-    ? { status: 'not_completed' }
-    : { status: 'unavailable', reason: unavailable }
+    ? { status: 'not_completed', ...(failureObserved ? { failureObserved: true } : {}) }
+    : {
+        status: 'unavailable',
+        reason: unavailable,
+        ...(failureObserved ? { failureObserved: true } : {}),
+      }
 }
 
 /** Whether one workflow run is ordered after another; unreadable order never confirms a recovery. */
@@ -777,11 +810,16 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       }
     }
   }
-  let closeoutEvidence = await runCloseoutEvidence({
+  const pushWorkflowRun = workflowRun
+  const originalCloseoutEvidence = await runCloseoutEvidence({
     gh: input.gh,
     options: ghOptions,
     run: originalPushRun,
   })
+  const originalAttemptFailed =
+    originalCloseoutEvidence.status !== 'confirmed' &&
+    originalCloseoutEvidence.failureObserved === true
+  let closeoutEvidence = originalCloseoutEvidence
   let chosenRecovery: Record<string, unknown> | undefined
   let recoveryHistoryUnavailable: string | undefined
   if (
@@ -886,17 +924,19 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     state.workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(state.workflowRun.conclusion)
       ? state.workflowRun
       : undefined
-  const freshSuccess =
-    workflowRun?.conclusion === 'success' &&
-    (workflowRun.status === undefined || workflowRun.status === 'completed')
+  const attemptFailureRun =
+    originalAttemptFailed && pushWorkflowRun !== undefined
+      ? { ...pushWorkflowRun, conclusion: 'failure' }
+      : undefined
+  const observedFailureRun =
+    workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(workflowRun.conclusion)
+      ? workflowRun
+      : undefined
   const failureRun =
     state.phase === 'completed' || closeoutConfirmed
       ? undefined
-      : workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(workflowRun.conclusion)
-        ? workflowRun
-        : !freshSuccess && persistedFailureRun !== undefined
-          ? persistedFailureRun
-          : undefined
+      : (observedFailureRun ??
+        (chosenRecovery !== undefined ? undefined : (persistedFailureRun ?? attemptFailureRun)))
   const workflowForState = failureRun ?? workflowRun ?? state.workflowRun
   const tagAtCommit = tag.exists && tag.conflict === undefined && tag.target === commit
 
