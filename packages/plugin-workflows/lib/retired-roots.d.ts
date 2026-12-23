@@ -27,6 +27,17 @@ export type RetiredRootLookup = {
 };
 /** The root a settled child held, from the durable store. */
 export declare function retiredRootOf(workspace: string, child: string, session: string): Promise<RetiredRootLookup>;
+/**
+ * Lanes whose settled workers were recorded for a change. A lost handoff file
+ * still cannot hide these completed assignments from readiness.
+ */
+export declare function retiredLaneAssignments(workspace: string, change: string): Promise<{
+    readonly ok: true;
+    readonly lanes: readonly string[];
+} | {
+    readonly ok: false;
+    readonly reason: string;
+}>;
 /** Record that a child settled in a checkout; false means the record is missing. */
 export declare function rememberRetiredRoot(workspace: string, child: string, root: string, session: string, link?: {
     readonly change?: string;

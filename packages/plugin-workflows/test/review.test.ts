@@ -3756,7 +3756,8 @@ describe('integration review worktree binding', () => {
         }),
       })
       expect(fullGap.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'FINDINGS' })
-      // A claimed PASS with the same gap or a P1 spec-conformance finding is invalid output.
+      // A claimed PASS with the same gap or a P1 spec-conformance finding is
+      // published as the FINDINGS verdict its findings and ledger prove.
       const claimedPassWithGap = await integrationAttempt(root, fullPrepared, {
         text: fenced({
           digest,
@@ -3766,8 +3767,10 @@ describe('integration review worktree binding', () => {
         }),
       })
       expect(claimedPassWithGap.outcome.result).toMatchObject({
-        kind: 'failure',
-        failureClass: 'invalid-output',
+        kind: 'verdict',
+        verdict: 'FINDINGS',
+        findings: [gapFinding],
+        conformance: [metRows[0], gapRow],
       })
       const claimedPassSpecConformance = await integrationAttempt(root, fullPrepared, {
         text: fenced({
@@ -3778,9 +3781,53 @@ describe('integration review worktree binding', () => {
         }),
       })
       expect(claimedPassSpecConformance.outcome.result).toMatchObject({
-        kind: 'failure',
-        failureClass: 'invalid-output',
+        kind: 'verdict',
+        verdict: 'FINDINGS',
+        findings: [
+          {
+            severity: 'P1',
+            class: 'spec-conformance',
+            title: gapFinding.title,
+            evidence: gapFinding.evidence,
+            fix: gapFinding.fix,
+          },
+        ],
+        conformance: metRows,
       })
+      const definition = integrationDefinition()
+      const integrationStep = definition.steps[0]
+      if (integrationStep === undefined) throw new Error('integration step missing')
+      const published = await runReviewStep({
+        run: integrationRun(root),
+        definition,
+        step: integrationStep,
+        reviewer: reviewer(),
+        runner: {
+          run: async () => ({
+            childId: 'child-1',
+            completed: true,
+            text: fenced({
+              digest,
+              verdict: 'PASS',
+              findings: [gapFinding],
+              conformance: [metRows[0], gapRow],
+            }),
+          }),
+        },
+        context: { workspace: root, values: { name: 'auth' } },
+        change: 'auth',
+        prepared: fullPrepared,
+        timeoutMs: 5_000,
+        session: 'session-1',
+        now: 3_000,
+      })
+      expect(published.record).toMatchObject({
+        verdict: 'FINDINGS',
+        findings: [gapFinding],
+        conformance: [metRows[0], gapRow],
+      })
+      expect(published.record?.failureClass).toBeUndefined()
+      expect(published.run.steps[0]?.state).not.toBe('failed')
 
       // Focused round: prior all-met ledger, new tree.
       await writeIntegrationPrior(root, {
@@ -3827,7 +3874,7 @@ describe('integration review worktree binding', () => {
         kind: 'failure',
         failureClass: 'invalid-output',
       })
-      // A claimed focused PASS with a P1 conformance gap is invalid output.
+      // A claimed focused PASS with a P1 conformance gap is published as FINDINGS.
       const focusedClaimedPass = await integrationAttempt(root, fullPrepared, {
         text: fenced({
           digest,
@@ -3839,8 +3886,10 @@ describe('integration review worktree binding', () => {
         runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
       })
       expect(focusedClaimedPass.outcome.result).toMatchObject({
-        kind: 'failure',
-        failureClass: 'invalid-output',
+        kind: 'verdict',
+        verdict: 'FINDINGS',
+        findings: [gapFinding],
+        conformance: [metRows[0], gapRow],
       })
     })
 

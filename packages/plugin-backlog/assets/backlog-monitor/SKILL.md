@@ -111,10 +111,12 @@ run each planned action once.
 4. A remark after the archive commit but before the merge, a revoked H1 approval, or a post-archive
    conflict, base merge, or implementation edit that requires renewed review, makes
    `action: "unarchive"` restore the change under `openspec/changes/<name>/`, pushes a new head, and
-   requires a new approval; the old approval applies to nothing and a fresh integration `PASS` is
-   required before a new archive. Restoration reverses only the archive commit's own spec sync,
-   preserves intervening base changes and the durable conflict evidence, and needs applicable new
-   approvals, checks, archive, and approval of the resulting head. A remark the owner approved
+   requires a new approval; the old approval applies to nothing. Restoration reverses only the archive
+   commit's own spec sync, preserves intervening base changes and the durable conflict evidence, and
+   needs applicable new approvals, checks, archive, and approval of the resulting head. A verified
+   clean chain of the standard archive, exact automatic base merge, and verified unarchive preserves
+   the existing integration `PASS` with zero additional integration rounds; an implementation or plan
+   edit, or resolved conflict, still requires a fresh covering integration `PASS`. A remark the owner approved
    afterwards still restores first: the order is the restore, the re-run reviews, and a new approval
    cycle.
 
@@ -141,7 +143,10 @@ run each planned action once.
    force-pushing, requiring a fresh integration `PASS` covering the recorded resolution even when the
    content digest is unchanged. A base merge or implementation edit after H1 invalidates the archive
    authorization; a later unarchive reverses only the archive commit's spec sync, never the base
-   merge's changes or conflict evidence.
+   merge's changes or conflict evidence. The exact verified clean archive → automatic base merge →
+   unarchive chain preserves the standing integration `PASS` with zero additional integration rounds;
+   new owner approval is still required on the restored head, and any implementation or plan edit or
+   conflict resolution requires a fresh integration round.
 - Immediately before `gh pr merge` for an implementation pull request, re-read the live PR source and
   base heads and call `workflowsMergeGate.authorize` with the exact change workspace, change, branch,
   and base (and retain `--match-head-commit`). A denial, unavailable service, or moved head issues zero

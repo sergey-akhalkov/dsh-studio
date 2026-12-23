@@ -961,8 +961,9 @@ decision. It verifies current task/spec/lane readiness, task and whole-spec prer
 committed reviewed inputs (including verified clean automatic base merges, even when they change
 owned paths), archive transitions, conflict coverage, an automatic merge result for the exact
 pair, and re-reads both heads before returning `{ ok: true }`. A clean verified merge, base
-update, or standard archive preserves the PASS; any unreviewed commit or unverified transition
-requires a fresh round. Base updates go through `workflowsMergeGate.baseUpdate` (which delegates to
+update, standard archive, or exact verified archive → automatic base merge → unarchive chain
+preserves the PASS; any unreviewed commit, implementation/plan edit, resolved conflict, or
+unverified transition requires a fresh round. Base updates go through `workflowsMergeGate.baseUpdate` (which delegates to
 the durable managed base-update path and records `review-required` before aborting a real
 conflict without moving the branch). A confirmed conflict replaces any prior conflict identity.
 Recovery aborts only its own confirmed attempt whose readable `MERGE_HEAD` equals the pinned base

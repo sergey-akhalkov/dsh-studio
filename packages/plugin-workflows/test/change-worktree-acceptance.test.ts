@@ -38,8 +38,10 @@ function fenced(value: unknown): string {
 
 describe('change worktree acceptance', () => {
   it('runs two independent exit reviews concurrently with separate local evidence', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'workflows-change-acceptance-'))
-    roots.push(root)
+    const parent = await mkdtemp(join(tmpdir(), 'workflows-change-acceptance-'))
+    roots.push(parent)
+    const root = join(parent, 'repo')
+    await mkdir(root, { recursive: true })
     git(root, 'init', '-b', 'main')
     git(root, 'config', 'user.email', 'test@example.com')
     git(root, 'config', 'user.name', 'Test')
@@ -102,6 +104,15 @@ describe('change worktree acceptance', () => {
       )
     }
 
+    const starts = new Map<string, number>()
+    let releaseFirst: (() => void) | undefined
+    let firstStarted: (() => void) | undefined
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const firstSeen = new Promise<void>((resolve) => {
+      firstStarted = resolve
+    })
     const runs = await Promise.all(
       changes.map(async (change, index) => {
         const worktree = worktrees[index] as string
@@ -144,11 +155,21 @@ describe('change worktree acceptance', () => {
             model: 'gpt-5.1-codex',
           },
           runner: {
-            run: async () => ({
-              childId: `child-${change}`,
-              completed: true,
-              text: fenced({ digest, verdict: 'PASS', findings: [], conformance: [] }),
-            }),
+            run: async () => {
+              starts.set(change, (starts.get(change) ?? 0) + 1)
+              if (change === changes[0]) {
+                firstStarted?.()
+                await firstGate
+              } else {
+                await firstSeen
+                releaseFirst?.()
+              }
+              return {
+                childId: `child-${change}`,
+                completed: true,
+                text: fenced({ digest, verdict: 'PASS', findings: [], conformance: [] }),
+              }
+            },
           },
           context: { workspace: worktree, values: { name: change }, runGit: defaultGit },
           change,
@@ -159,6 +180,7 @@ describe('change worktree acceptance', () => {
         })
       }),
     )
+    expect(changes.map((change) => starts.get(change))).toEqual([1, 1])
     for (const [index, change] of changes.entries()) {
       const worktree = worktrees[index] as string
       expect(runs[index]?.record).toMatchObject({

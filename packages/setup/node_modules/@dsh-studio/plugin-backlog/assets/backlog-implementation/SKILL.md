@@ -120,8 +120,11 @@ A remark after the archive commit cancels the pending merge; a base merge or imp
 after H1 also invalidates the archive authorization. The monitor's `unarchive` step restores the
 change under `openspec/changes/<name>/`, reverses the archive commit's main-spec synchronization,
 the affected reviews re-run, the conflict obligation and intervening base changes are preserved,
-and a new owner approval, fresh covering integration `PASS`, and new archive of the resulting head
-are required. Never amend or force-push; every update is an ordinary commit, and the monitor
+and a new owner approval and new archive of the resulting head are required. A verified clean chain
+of the standard archive, exact automatic base merge, and verified unarchive preserves the existing
+integration `PASS` with zero additional integration rounds; any implementation or plan edit, or
+resolved conflict, still requires a fresh covering integration `PASS`. Never amend or force-push;
+every update is an ordinary commit, and the monitor
 obtains `workflowsMergeGate.authorize` for the live source/base pair immediately before merging
 the implementation pull request.
 

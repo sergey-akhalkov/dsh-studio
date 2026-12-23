@@ -1278,45 +1278,124 @@ export async function verifyCleanIntegrationCoverage(input: {
         'the commits after the reviewed revision are not a verified clean base update; run a fresh integration review',
     }
   }
-  let previous = reviewedHead
-  for (const commit of range) {
-    const identity = await commitIdentity(workspace, commit, runGit, input.signal)
-    const [first, second] = identity?.parents ?? []
-    if (
-      identity === undefined ||
-      identity.parents.length !== 2 ||
-      first !== previous ||
-      second === undefined
-    ) {
-      return {
-        ok: false,
-        detail:
-          'the branch carries an unreviewed change after the integration PASS; run a fresh integration review',
-      }
-    }
-    const expected = await automaticMergeTree(workspace, first, second, runGit, input.signal)
-    if (expected === undefined || expected !== identity.tree) {
-      return {
-        ok: false,
-        detail:
-          'a commit after the integration PASS is not an exact automatic base merge; run a fresh integration review',
-      }
-    }
-    const fromBase = await isAncestor(workspace, second, baseHead, runGit, input.signal)
-    if (fromBase !== true) {
-      return {
-        ok: false,
-        detail:
-          'a commit after the integration PASS merges a branch that is not contained in the target base; run a fresh integration review',
-      }
-    }
-    previous = commit
+  const firstCommit = range[0] as string
+  const firstIdentity = await commitIdentity(workspace, firstCommit, runGit, input.signal)
+  let archivedTransition: ArchiveTransition | undefined
+  if (
+    firstIdentity !== undefined &&
+    firstIdentity.parents.length === 1 &&
+    firstIdentity.parents[0] === reviewedHead
+  ) {
+    const transition = await verifyArchiveTransition({
+      workspace,
+      change,
+      reviewedHead,
+      archivedHead: firstCommit,
+      runGit,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (transition.ok) archivedTransition = transition
   }
-  if (previous !== branchHead) {
-    return {
-      ok: false,
-      detail:
-        'the reviewed revision transition does not reach the proposed branch head; run a fresh integration review',
+  if (archivedTransition !== undefined) {
+    if (range.length < 2) {
+      return {
+        ok: false,
+        detail:
+          'the archive transition has no verified restoration commit; run a fresh integration review',
+      }
+    }
+    let previous = firstCommit
+    for (const commit of range.slice(1, -1)) {
+      const identity = await commitIdentity(workspace, commit, runGit, input.signal)
+      const [first, second] = identity?.parents ?? []
+      if (
+        identity === undefined ||
+        identity.parents.length !== 2 ||
+        first !== previous ||
+        second === undefined
+      ) {
+        return {
+          ok: false,
+          detail:
+            'a commit between the archive and restoration is not an exact automatic base merge; run a fresh integration review',
+        }
+      }
+      const expected = await automaticMergeTree(workspace, first, second, runGit, input.signal)
+      if (expected === undefined || expected !== identity.tree) {
+        return {
+          ok: false,
+          detail:
+            'a commit between the archive and restoration is not an exact automatic base merge; run a fresh integration review',
+        }
+      }
+      const fromBase = await isAncestor(workspace, second, baseHead, runGit, input.signal)
+      if (fromBase !== true) {
+        return {
+          ok: false,
+          detail:
+            'a base update after the archive merges a branch that is not contained in the target base; run a fresh integration review',
+        }
+      }
+      previous = commit
+    }
+    const restored = await verifyUnarchiveCommit({
+      workspace,
+      change,
+      h1: reviewedHead,
+      h2: firstCommit,
+      archivedPath: archivedTransition.archivedPath,
+      parent: previous,
+      head: range[range.length - 1] as string,
+      runGit,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (!restored.ok) {
+      return {
+        ok: false,
+        detail: `${restored.detail ?? 'the restoration commit is not a clean unarchive'}; run a fresh integration review`,
+      }
+    }
+  } else {
+    let previous = reviewedHead
+    for (const commit of range) {
+      const identity = await commitIdentity(workspace, commit, runGit, input.signal)
+      const [first, second] = identity?.parents ?? []
+      if (
+        identity === undefined ||
+        identity.parents.length !== 2 ||
+        first !== previous ||
+        second === undefined
+      ) {
+        return {
+          ok: false,
+          detail:
+            'the branch carries an unreviewed change after the integration PASS; run a fresh integration review',
+        }
+      }
+      const expected = await automaticMergeTree(workspace, first, second, runGit, input.signal)
+      if (expected === undefined || expected !== identity.tree) {
+        return {
+          ok: false,
+          detail:
+            'a commit after the integration PASS is not an exact automatic base merge; run a fresh integration review',
+        }
+      }
+      const fromBase = await isAncestor(workspace, second, baseHead, runGit, input.signal)
+      if (fromBase !== true) {
+        return {
+          ok: false,
+          detail:
+            'a commit after the integration PASS merges a branch that is not contained in the target base; run a fresh integration review',
+        }
+      }
+      previous = commit
+    }
+    if (previous !== branchHead) {
+      return {
+        ok: false,
+        detail:
+          'the reviewed revision transition does not reach the proposed branch head; run a fresh integration review',
+      }
     }
   }
   const changedPlan = await changedChangeArtifacts(
@@ -1362,6 +1441,123 @@ export async function verifyCleanIntegrationCoverage(input: {
       ok: false,
       detail:
         'the worktree no longer matches the verified clean base update; commit or discard local edits and run a fresh integration review',
+    }
+  }
+  return { ok: true }
+}
+
+async function specDiffLines(
+  workspace: string,
+  from: string,
+  to: string,
+  path: string,
+  runGit: GitRunner,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  try {
+    const raw = (
+      await runGit(
+        ['diff', from, to, '--no-color', '--unified=0', '--', path],
+        workspace,
+        signal,
+      )
+    ).toString('utf8')
+    return raw
+      .split(/\r?\n/u)
+      .filter(
+        (line) =>
+          (line.startsWith('+') && !line.startsWith('+++')) ||
+          (line.startsWith('-') && !line.startsWith('---')),
+      )
+      .join('\n')
+  } catch {
+    return undefined
+  }
+}
+
+/** Verify the clean unarchive commit restores exactly the archived change transform. */
+async function verifyUnarchiveCommit(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly h1: string
+  readonly h2: string
+  readonly archivedPath: string
+  readonly parent: string
+  readonly head: string
+  readonly runGit: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<{ readonly ok: boolean; readonly detail?: string }> {
+  const { workspace, change, h1, h2, archivedPath, parent, head, runGit, signal } = input
+  const identity = await commitIdentity(workspace, head, runGit, signal)
+  if (identity === undefined || identity.parents.length !== 1 || identity.parents[0] !== parent) {
+    return { ok: false, detail: 'the restoration is not a single-parent unarchive commit' }
+  }
+  const active = `openspec/changes/${change}`
+  const h1Tree = await treeBlobs(workspace, h1, [active], runGit, signal)
+  const headTree = await treeBlobs(workspace, head, [active], runGit, signal)
+  const restoredArchived = await treeBlobs(workspace, head, [archivedPath], runGit, signal)
+  if (h1Tree === undefined || headTree === undefined || restoredArchived === undefined) {
+    return { ok: false, detail: 'the unarchive trees cannot be read' }
+  }
+  if (restoredArchived.length > 0) {
+    return { ok: false, detail: 'the restored head still carries the archived change directory' }
+  }
+  const before = blobMapOf(h1Tree)
+  const after = blobMapOf(headTree)
+  if (
+    before.size !== after.size ||
+    [...before].some(([path, blob]) => after.get(path) !== blob)
+  ) {
+    return { ok: false, detail: 'the restored active change differs from the archived source' }
+  }
+  const h1SpecsList = await treeBlobs(workspace, h1, ['openspec/specs'], runGit, signal)
+  const headSpecsList = await treeBlobs(workspace, head, ['openspec/specs'], runGit, signal)
+  const deltaList = await treeBlobs(workspace, h1, [`${active}/specs`], runGit, signal)
+  if (h1SpecsList === undefined || headSpecsList === undefined || deltaList === undefined) {
+    return { ok: false, detail: 'the restoration specs cannot be read' }
+  }
+  const h1Specs = blobMapOf(h1SpecsList)
+  const headSpecs = blobMapOf(headSpecsList)
+  const allowedSpecs = new Set<string>()
+  for (const entry of deltaList) {
+    const capability = /^openspec\/changes\/[^/]+\/specs\/([^/]+)\/spec\.md$/u.exec(entry.path)?.[1]
+    if (capability === undefined) continue
+    const specPath = `openspec/specs/${capability}/spec.md`
+    allowedSpecs.add(specPath)
+    const original = h1Specs.get(specPath)
+    if (original === undefined) {
+      if (headSpecs.has(specPath)) {
+        return {
+          ok: false,
+          detail: `the restored main spec ${specPath} should not exist before the archive created it`,
+        }
+      }
+      continue
+    }
+    if (!headSpecs.has(specPath)) {
+      return { ok: false, detail: `the restored main spec ${specPath} is missing` }
+    }
+    const expected = await specDiffLines(workspace, h2, h1, specPath, runGit, signal)
+    const actual = await specDiffLines(workspace, parent, head, specPath, runGit, signal)
+    if (expected === undefined || actual === undefined || expected !== actual) {
+      return {
+        ok: false,
+        detail: `the restored main spec ${specPath} does not reverse only the archive synchronization`,
+      }
+    }
+  }
+  const changes = await commitChanges(workspace, parent, head, runGit, signal)
+  if (changes === undefined) return { ok: false, detail: 'the restoration diff cannot be read' }
+  for (const entry of changes) {
+    if (
+      !under(active, entry.path) &&
+      !under(archivedPath, entry.path) &&
+      !allowedSpecs.has(entry.path)
+    ) {
+      return {
+        ok: false,
+        detail: `the restoration changes an unexpected path "${entry.path}"`,
+      }
     }
   }
   return { ok: true }
