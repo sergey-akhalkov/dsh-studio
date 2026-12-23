@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { type ChildProcess, execFile, spawn } from 'node:child_process'
 
 /**
  * The bounded command seam for `git`, `gh`, and `openspec`. Arguments are
@@ -75,48 +75,188 @@ export function commandInvocation(
   }
 }
 
+function processExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function taskkill(pid: number): Promise<void> {
+  return new Promise((resolve) => {
+    try {
+      execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () =>
+        resolve(),
+      )
+    } catch {
+      resolve()
+    }
+  })
+}
+
+async function killTree(pid: number, child: ChildProcess): Promise<void> {
+  if (process.platform === 'win32') {
+    // A stale Windows PID may be reused; never taskkill one after its root exited.
+    if (child.exitCode !== null || child.signalCode !== null) return
+    // shortcut: taskkill /T reaches descendants only while the root lives; move to
+    // a Job Object if a command can detach or exit before its children.
+    while (processExists(pid)) {
+      await taskkill(pid)
+      if (!processExists(pid)) return
+      try {
+        child.kill('SIGKILL')
+      } catch {}
+      await sleep(25)
+    }
+    return
+  }
+  const killGroup = (): void => {
+    try {
+      process.kill(-pid, 'SIGKILL')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return
+      try {
+        child.kill('SIGKILL')
+      } catch {}
+    }
+  }
+  killGroup()
+  while (processExists(-pid)) {
+    killGroup()
+    await sleep(25)
+  }
+}
+
 /** The real runner: no shell, bounded time and output, errors reported as exit codes. */
 export const defaultCommandRunner: CommandRunner = {
   run(command, args, options = {}) {
+    if (options.signal?.aborted === true) {
+      return Promise.resolve({ exitCode: 1, stdout: '', stderr: '' })
+    }
     // A `cmd.exe /c` shim carries one pre-quoted command line; Node must pass
     // it verbatim or cmd receives the quotes as literal characters. Every other
     // program keeps Node's normal argument quoting.
     const windowsShim = process.platform === 'win32' && /(?:^|[\\/])cmd(?:\.exe)?$/iu.test(command)
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
     return new Promise((resolve) => {
-      execFile(
-        command,
-        [...args],
-        {
-          ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-          ...(options.env === undefined ? {} : { env: options.env }),
-          ...(options.signal === undefined ? {} : { signal: options.signal }),
-          ...(windowsShim ? { windowsVerbatimArguments: true } : {}),
-          windowsHide: true,
-          maxBuffer: MAX_OUTPUT_BYTES,
-          timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-          encoding: 'utf8',
-        },
-        (error, stdout, stderr) => {
-          const code = error === null ? 0 : typeof error.code === 'number' ? error.code : 1
-          const syscall =
-            error === null ? undefined : (error as { readonly syscall?: unknown }).syscall
-          // A spawn-syscall failure happens before the child exists; a numeric
-          // exit, timeout, abort, or lost response never proves non-dispatch.
-          const notDispatched =
-            error !== null &&
-            error.killed !== true &&
-            typeof error.code === 'string' &&
-            typeof syscall === 'string' &&
-            /^spawn\b/u.test(syscall)
-          resolve({
-            exitCode: code,
-            stdout: typeof stdout === 'string' ? stdout : '',
-            stderr: typeof stderr === 'string' ? stderr : '',
-            ...(error !== null && error.killed === true ? { timedOut: true } : {}),
-            ...(notDispatched ? { notDispatched: true } : {}),
-          })
-        },
-      )
+      const child = spawn(command, [...args], {
+        ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+        ...(options.env === undefined ? {} : { env: options.env }),
+        ...(windowsShim ? { windowsVerbatimArguments: true } : {}),
+        ...(process.platform === 'win32' ? {} : { detached: true }),
+        windowsHide: true,
+      })
+      let stdout = ''
+      let stderr = ''
+      let stdoutBytes = 0
+      let stderrBytes = 0
+      let settled = false
+      let terminating: 'timeout' | 'abort' | 'overflow' | undefined
+      let timedOut = false
+      let timer: NodeJS.Timeout | undefined
+
+      const finish = (
+        exitCode: number,
+        extra: { readonly timedOut?: boolean; readonly notDispatched?: boolean } = {},
+      ): void => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) clearTimeout(timer)
+        options.signal?.removeEventListener('abort', onAbort)
+        resolve({
+          exitCode,
+          stdout,
+          stderr,
+          ...(extra.timedOut === true ? { timedOut: true } : {}),
+          ...(extra.notDispatched === true ? { notDispatched: true } : {}),
+        })
+      }
+
+      const terminate = (reason: 'timeout' | 'abort' | 'overflow'): void => {
+        if (settled || terminating !== undefined) return
+        terminating = reason
+        if (reason === 'timeout') timedOut = true
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        options.signal?.removeEventListener('abort', onAbort)
+        const pid = child.pid
+        if (pid === undefined) {
+          finish(1, { timedOut })
+          return
+        }
+        // The root must stay alive until the tree kill starts, or its Windows children escape it.
+        void killTree(pid, child).then(() => {
+          child.stdout?.destroy()
+          child.stderr?.destroy()
+          finish(1, { timedOut })
+        })
+      }
+
+      const onAbort = (): void => {
+        terminate('abort')
+      }
+
+      const appendOutput = (stream: 'stdout' | 'stderr', chunk: string): void => {
+        if (terminating !== undefined || settled) return
+        const length = Buffer.byteLength(chunk, 'utf8')
+        const used = stream === 'stdout' ? stdoutBytes : stderrBytes
+        if (used + length > MAX_OUTPUT_BYTES) {
+          const remaining = Math.max(0, MAX_OUTPUT_BYTES - used)
+          const truncated = Buffer.from(chunk, 'utf8').subarray(0, remaining).toString('utf8')
+          if (stream === 'stdout') {
+            stdout += truncated
+            stdoutBytes += remaining
+          } else {
+            stderr += truncated
+            stderrBytes += remaining
+          }
+          terminate('overflow')
+          return
+        }
+        if (stream === 'stdout') {
+          stdout += chunk
+          stdoutBytes += length
+        } else {
+          stderr += chunk
+          stderrBytes += length
+        }
+      }
+
+      child.stdout?.setEncoding('utf8')
+      child.stderr?.setEncoding('utf8')
+      child.stdout?.on('data', (chunk: string) => appendOutput('stdout', chunk))
+      child.stderr?.on('data', (chunk: string) => appendOutput('stderr', chunk))
+
+      child.on('error', (error: NodeJS.ErrnoException & { readonly killed?: boolean }) => {
+        if (terminating !== undefined || settled) return
+        const syscall = (error as { readonly syscall?: unknown }).syscall
+        // A spawn-syscall failure happens before the child exists; a numeric
+        // exit, timeout, abort, or lost response never proves non-dispatch.
+        const notDispatched =
+          error.killed !== true &&
+          typeof error.code === 'string' &&
+          typeof syscall === 'string' &&
+          /^spawn\b/u.test(syscall)
+        finish(1, { notDispatched })
+      })
+
+      child.on('close', (code: number | null) => {
+        if (terminating !== undefined) return
+        finish(code ?? 1)
+      })
+
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => terminate('timeout'), timeoutMs)
+      }
+      options.signal?.addEventListener('abort', onAbort, { once: true })
     })
   },
 }
