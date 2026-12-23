@@ -600,13 +600,13 @@ The automation SHALL persist recoverable release state under `.dsh/backlog/relea
 
 ### Requirement: Persisted closeout status
 
-The release workflow SHALL persist the closeout outcome for the original release SHA as a GitHub commit status with context `dsh-studio/closeout`, recording failure when the `close-issues` job fails and success when it completes. Host and CI SHALL read the newest status for that context as authoritative completion evidence: success keeps a completed release completed when an eligible issue is reopened, even if later recoveries skip closeout.
+The release workflow SHALL persist the closeout outcome for the original release SHA as a GitHub commit status with context `dsh-studio/closeout`, recording failure when the `close-issues` job fails and success when it completes. Host and CI SHALL read all pages of the status history for that context: any recorded success SHALL make completion irreversible and keep a completed release completed when an eligible issue is reopened, even if later failure statuses or skipped recoveries follow.
 
 #### Scenario: Persisted closeout success survives a vanished push run
 
 - **WHEN** a failed original push run recorded a closeout failure boundary
 - **AND** a later recovery completed closeout and recorded success
-- **AND** an even later recovery skipped closeout and an eligible released issue was reopened
+- **AND** an even later recovery or original-job rerun failed or skipped closeout and an eligible released issue was reopened
 - **AND** the original failed push run is no longer listed
 - **THEN** Host and CI keep the release completed
 - **AND** they do not close or comment on the reopened issue again
@@ -614,7 +614,33 @@ The release workflow SHALL persist the closeout outcome for the original release
 
 ### Requirement: Closeout failure boundary ordering
 
-A failed closeout status SHALL restrict accepted recovery evidence to runs strictly after the recorded boundary even when the original failed push run is no longer listed. Without a visible original run or persisted boundary, ambiguous older recovery successes SHALL NOT authorize closing reopened issues.
+Until a success status is recorded, the newest failed closeout status SHALL supply the boundary and restrict accepted recovery evidence to runs strictly after it even when the original failed push run is no longer listed.
+
+#### Scenario: A recorded success is irreversible
+
+- **WHEN** an older recovery completed closeout and recorded success
+- **AND** a later rerun of the original closeout job or a later recovery failed or skipped closeout
+- **AND** local state is missing and an eligible released issue is reopened
+- **THEN** Host and CI keep the release completed
+- **AND** they do not close or comment on the reopened issue again
+- **AND** the next daily release is not blocked
+
+### Requirement: Ambiguous recovery history
+
+Without a visible original run or persisted status boundary, the newest verified recovery dispatch decides. An older confirmed success followed only by skipped closeout SHALL be treated as ambiguous and SHALL NOT re-close an already released or reopened issue, while a genuinely interrupted closeout after its marked comment may still close without a second comment.
+
+#### Scenario: Ambiguous history does not re-close a reopened issue
+
+- **WHEN** no push run or persisted status boundary is visible
+- **AND** an older recovery confirmed closeout and a newer recovery skipped closeout
+- **AND** an eligible released issue is open again with its release marker
+- **THEN** closeout does not call issue close or post another comment
+
+#### Scenario: Interrupted closeout finishes after its comment
+
+- **WHEN** closeout posted its marked comment and stopped before closing an eligible issue
+- **AND** no confirmed older recovery success makes the history ambiguous
+- **THEN** resumed closeout closes the issue without posting a second comment
 
 #### Scenario: A persisted failure boundary rejects stale recovery success
 
