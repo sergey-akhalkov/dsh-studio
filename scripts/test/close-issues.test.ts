@@ -35,6 +35,31 @@ function ok(stdout: string): CommandResult {
   return { status: 0, stdout, stderr: '' }
 }
 
+function isRecoveryHistoryApi(args: readonly string[]): boolean {
+  return args[0] === 'api' && (args[1] ?? '').includes('/actions/workflows/release.yml/runs?')
+}
+
+function recoveryHistoryApi(
+  args: readonly string[],
+  runs: readonly unknown[],
+  totalCount = runs.length,
+): CommandResult {
+  const endpoint = args[1] ?? ''
+  const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1))
+  const page = Number(query.get('page') ?? '1')
+  const perPage = Number(query.get('per_page') ?? '100')
+  return ok(
+    JSON.stringify({
+      total_count: totalCount,
+      workflow_runs: runs.slice((page - 1) * perPage, page * perPage),
+    }),
+  )
+}
+
+function emptyRecoveryHistoryApi(): CommandResult {
+  return recoveryHistoryApi([], [], 0)
+}
+
 function git(cwd: string, args: string[]): string {
   const result = spawnSync('git', args, { cwd, encoding: 'utf8' })
   if (result.status !== 0) {
@@ -92,6 +117,9 @@ interface RecoveryCloseoutInput {
   readonly issue: FakeIssue
   readonly recoveryConclusion?: string
   readonly recoveryRun?: boolean
+  readonly recoveryRuns?: readonly unknown[]
+  readonly recoveryTotalCount?: number
+  readonly recoveryPageError?: { readonly page: number; readonly result: CommandResult }
   readonly pushAttempt?: number
   readonly pushConclusion?: string
   readonly jobErrors?: Readonly<Record<string, CommandResult>>
@@ -105,6 +133,28 @@ function recoveryCloseoutCommand(input: RecoveryCloseoutInput): {
   const command: Command = (name, args) => {
     calls.push([name, ...args])
     if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+    if (name === 'gh' && isRecoveryHistoryApi(args)) {
+      const endpoint = args[1] ?? ''
+      const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1))
+      const page = Number(query.get('page') ?? '1')
+      if (input.recoveryPageError?.page === page) return input.recoveryPageError.result
+      const runs =
+        input.recoveryRuns ??
+        (input.recoveryRun === false
+          ? []
+          : [
+              {
+                databaseId: 8,
+                status: 'completed',
+                conclusion: 'success',
+                displayTitle: `release recovery ${SHA} ${input.stage}`,
+                event: 'workflow_dispatch',
+                headSha: SHA,
+                name: 'release',
+              },
+            ])
+      return recoveryHistoryApi(args, runs, input.recoveryTotalCount)
+    }
     if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
       return ok(
         JSON.stringify({
@@ -114,6 +164,7 @@ function recoveryCloseoutCommand(input: RecoveryCloseoutInput): {
         }),
       )
     }
+    if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
     if (name === 'gh' && args[0] === 'run' && args[1] === 'list') {
       const event = args[args.indexOf('--event') + 1]
       if (event === 'push') {
@@ -440,6 +491,7 @@ describe('close-issues apply', () => {
     const command: Command = (name, args) => {
       calls.push([name, ...args])
       if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
         return ok(
@@ -503,6 +555,7 @@ describe('close-issues apply', () => {
     const command: Command = (name, args) => {
       calls.push([name, ...args])
       if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
         return ok(
@@ -579,6 +632,7 @@ describe('close-issues apply', () => {
       const command: Command = (name, args) => {
         calls.push([name, ...args])
         if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+        if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
         if (name === 'gh' && args[0] === 'run' && args[1] === 'list') {
           const event = args[args.indexOf('--event') + 1]
           return ok(
@@ -674,6 +728,7 @@ describe('close-issues apply', () => {
           }),
         )
       }
+      if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') {
         const event = args[args.indexOf('--event') + 1]
         return ok(
@@ -739,6 +794,7 @@ describe('close-issues apply', () => {
           }),
         )
       }
+      if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') {
         const event = args[args.indexOf('--event') + 1]
         return ok(
@@ -815,6 +871,7 @@ describe('close-issues apply', () => {
     const command: Command = (name, args) => {
       calls.push([name, ...args])
       if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
         return ok(
@@ -1017,6 +1074,105 @@ describe('close-issues apply', () => {
     ).toEqual(['2', '1'])
   })
 
+  function unrelatedRecoveryRuns(count: number): Array<Record<string, unknown>> {
+    return Array.from({ length: count }, (_, index) => {
+      const sequence = count - index
+      const id = 1000 + sequence
+      return {
+        id,
+        status: 'completed',
+        conclusion: 'success',
+        html_url: `https://github.com/o/r/actions/runs/${String(id)}`,
+        name: 'release',
+        display_title: 'release validation',
+        event: 'workflow_dispatch',
+        head_sha: SHA,
+        created_at: new Date(
+          Date.parse('2026-12-14T06:15:00.000Z') + sequence * 1000,
+        ).toISOString(),
+      }
+    })
+  }
+
+  const closeoutRecoveryRun = {
+    id: 8,
+    status: 'completed',
+    conclusion: 'success',
+    html_url: 'https://github.com/o/r/actions/runs/8',
+    display_title: `release recovery ${SHA} publish`,
+    event: 'workflow_dispatch',
+    head_sha: SHA,
+    name: 'release',
+    run_attempt: 1,
+  }
+
+  function reopeningPlan(): ReturnType<typeof planFromChanges> {
+    return planFromChanges([
+      {
+        name: 'demo',
+        date: '2026-11-24',
+        changePath: 'openspec/changes/archive/2026-11-24-demo',
+        fixes: [7],
+      },
+    ])
+  }
+
+  function reopenedIssue(): FakeIssue {
+    return {
+      state: 'OPEN',
+      labels: [],
+      comments: [{ body: '<!-- dsh-studio:closed-by=v2.0.0 -->' }],
+      url: 'https://github.com/o/r/issues/7',
+    }
+  }
+
+  it('skips closeout after fifty-plus later workflow runs spanning pages', () => {
+    const issue = reopenedIssue()
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'publish',
+      issue,
+      recoveryRuns: [...unrelatedRecoveryRuns(105), closeoutRecoveryRun],
+    })
+    const lines: string[] = []
+    applyPlan(reopeningPlan(), 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('OPEN')
+    expect(calls.some((call) => call[1] === 'issue')).toBe(false)
+    expect(lines).toEqual(['v2.0.0: skipped, closeout already completed'])
+    expect(
+      calls.filter((call) => call[0] === 'gh' && isRecoveryHistoryApi(call.slice(1))),
+    ).toHaveLength(2)
+  })
+
+  it.each([
+    ['truncated', { recoveryTotalCount: 250 }],
+    [
+      'unavailable',
+      {
+        recoveryTotalCount: 250,
+        recoveryPageError: {
+          page: 2,
+          result: { status: 1, stdout: '', stderr: 'HTTP 503: recovery history unavailable' },
+        },
+      },
+    ],
+  ] as const)(
+    'refuses closeout without issue mutations when recovery history is %s before proof',
+    (_label, recovery) => {
+      const issue = reopenedIssue()
+      const { command, calls } = recoveryCloseoutCommand({
+        stage: 'publish',
+        issue,
+        recoveryRuns: unrelatedRecoveryRuns(100),
+        ...recovery,
+      })
+      expect(() => applyPlan(reopeningPlan(), 'v2.0.0', command, () => undefined)).toThrow(
+        /closeout completion .* could not be confirmed/u,
+      )
+      expect(issue.state).toBe('OPEN')
+      expect(calls.some((call) => call[1] === 'issue')).toBe(false)
+    },
+  )
+
   it('refuses a --to after the release tag without commenting or closing issues', async () => {
     const root = await gitRepo()
     await commitArchive(root, '2026-11-01-old', '# Proposal\n')
@@ -1068,6 +1224,7 @@ describe('close-issues apply', () => {
           }),
         )
       }
+      if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {
         return ok(
@@ -1116,6 +1273,7 @@ describe('close-issues apply', () => {
           }),
         )
       }
+      if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {
         return ok(

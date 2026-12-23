@@ -215,6 +215,9 @@ function ghStub(input: GhScenario) {
           )
         }
         if (endpoint.includes('/pulls?')) return ok('[[]]')
+        if (endpoint.includes('/actions/workflows/release.yml/runs?')) {
+          return ok(JSON.stringify({ total_count: 0, workflow_runs: [] }))
+        }
         return fail(`unexpected gh api ${endpoint}`)
       }
       if (args[0] === 'release' && args[1] === 'view') {

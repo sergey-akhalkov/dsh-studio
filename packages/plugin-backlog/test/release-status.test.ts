@@ -70,6 +70,8 @@ interface Scenario {
   readonly run?: Readonly<Record<string, unknown>> | null | undefined
   readonly runs?: readonly Readonly<Record<string, unknown>>[]
   readonly recoveryRuns?: readonly Readonly<Record<string, unknown>>[]
+  readonly recoveryTotalCount?: number
+  readonly recoveryPageError?: { readonly page: number; readonly result: CommandResult }
   readonly jobs?: Readonly<Record<string, readonly Readonly<Record<string, unknown>>[]>>
   readonly jobErrors?: Readonly<Record<string, CommandResult>>
   readonly issues?: Readonly<Record<number, unknown>>
@@ -149,6 +151,22 @@ function fixture(input: Scenario = {}) {
         }),
       )
     }
+    if (args[0] === 'api' && (args.at(-1) ?? '').includes('/actions/workflows/release.yml/runs?')) {
+      const endpoint = args.at(-1) ?? ''
+      const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1))
+      const page = Number(query.get('page') ?? '1')
+      const perPage = Number(query.get('per_page') ?? '100')
+      if (input.recoveryPageError?.page === page) return input.recoveryPageError.result
+      const all =
+        input.recoveryRuns ??
+        (input.runs ?? []).filter((entry) => entry.event === 'workflow_dispatch')
+      return ok(
+        JSON.stringify({
+          total_count: input.recoveryTotalCount ?? all.length,
+          workflow_runs: all.slice((page - 1) * perPage, page * perPage),
+        }),
+      )
+    }
     if (args[0] === 'run' && args[1] === 'list') {
       const event = args.includes('--event') ? args[args.indexOf('--event') + 1] : undefined
       const commit = args.includes('--commit') ? args[args.indexOf('--commit') + 1] : undefined
@@ -221,6 +239,24 @@ function fixture(input: Scenario = {}) {
       remoteMainNow = value
     },
   }
+}
+
+function unrelatedRecoveryRuns(count: number): Array<Record<string, unknown>> {
+  return Array.from({ length: count }, (_, index) => {
+    const sequence = count - index
+    const id = 1000 + sequence
+    return {
+      id,
+      status: 'completed',
+      conclusion: 'success',
+      html_url: `https://github.com/owner/repo/actions/runs/${String(id)}`,
+      name: 'release',
+      display_title: 'release validation',
+      event: 'workflow_dispatch',
+      head_sha: OTHER,
+      created_at: new Date(NOW + sequence * 1000).toISOString(),
+    }
+  })
 }
 
 function stateFixture(overrides: Partial<ReturnType<typeof initialReleaseState>> = {}) {
@@ -2022,6 +2058,174 @@ describe('release reconciliation', () => {
     expect(result.observation.uncertain).toContain('workflow')
     expect(result.reason).toContain('could not be confirmed')
     expect(await readReleaseState(root)).toMatchObject({ phase: 'published' })
+  })
+
+  it('keeps confirmed closeout across fifty-plus later workflow runs spanning pages', async () => {
+    const root = await tempRoot()
+    const advanced = 'f6'.repeat(20)
+    await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))
+    const stub = fixture({
+      remoteMain: advanced,
+      tag: COMMIT,
+      release: {},
+      run: {
+        databaseId: 5,
+        status: 'completed',
+        conclusion: 'failure',
+        url: 'https://github.com/owner/repo/actions/runs/5',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+      recoveryRuns: [
+        ...unrelatedRecoveryRuns(105),
+        {
+          id: 8,
+          status: 'completed',
+          conclusion: 'success',
+          html_url: 'https://github.com/owner/repo/actions/runs/8',
+          name: 'release',
+          head_sha: advanced,
+          display_title: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+          run_attempt: 1,
+        },
+      ],
+      jobs: {
+        '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+        '8:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+      },
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.phase).toBe('completed')
+    expect(result.decision?.decision).toBe('none')
+    expect(result.observation.recoveryStage).toBeUndefined()
+    expect(result.observation.workflowRun).toMatchObject({ id: 8, conclusion: 'success' })
+    expect(result.observation.issues).toMatchObject({ open: [7], closed: 0 })
+    expect(await readReleaseState(root)).toMatchObject({ phase: 'completed' })
+    expect(
+      stub.gh.calls.filter(
+        (call) =>
+          call.args[0] === 'api' &&
+          (call.args[1] ?? '').includes('/actions/workflows/release.yml/runs?'),
+      ),
+    ).toHaveLength(2)
+  })
+
+  it.each([
+    ['truncated', { recoveryTotalCount: 250 }],
+    [
+      'unavailable',
+      {
+        recoveryTotalCount: 250,
+        recoveryPageError: {
+          page: 2,
+          result: { exitCode: 1, stdout: '', stderr: 'HTTP 503: recovery history unavailable' },
+        },
+      },
+    ],
+  ] as const)(
+    'keeps the last confirmed phase and no closeout recovery stage when recovery history is %s before proof',
+    async (_label, recovery) => {
+      const root = await tempRoot()
+      await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))
+      const stub = fixture({
+        remoteMain: COMMIT,
+        tag: COMMIT,
+        release: {},
+        run: {
+          databaseId: 5,
+          status: 'completed',
+          conclusion: 'failure',
+          url: 'https://github.com/owner/repo/actions/runs/5',
+          name: 'release',
+          headSha: COMMIT,
+          event: 'push',
+          displayTitle: 'release',
+        },
+        recoveryRuns: unrelatedRecoveryRuns(100),
+        jobs: {
+          '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+        },
+        issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+        ...recovery,
+      })
+      const result = await statusRelease({
+        root,
+        git: stub.git,
+        gh: stub.gh,
+        token: 'token',
+        repository: 'owner/repo',
+        now: NOW,
+      })
+      expect(result.phase).toBe('ci_pending')
+      expect(result.observation.recoveryStage).toBeUndefined()
+      expect(result.observation.uncertain).toContain('workflow')
+      expect(result.reason).toContain('could not be confirmed')
+      expect(await readReleaseState(root)).toMatchObject({ phase: 'ci_pending' })
+    },
+  )
+
+  it('stops recovery history paging at the original release run', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))
+    const olderDispatch = {
+      id: 4,
+      status: 'completed',
+      conclusion: 'success',
+      html_url: 'https://github.com/owner/repo/actions/runs/4',
+      name: 'release',
+      display_title: 'validation before the release',
+      event: 'workflow_dispatch',
+      head_sha: OTHER,
+    }
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      release: {},
+      run: {
+        databaseId: 5,
+        status: 'completed',
+        conclusion: 'failure',
+        url: 'https://github.com/owner/repo/actions/runs/5',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+      recoveryRuns: [...unrelatedRecoveryRuns(105), olderDispatch],
+      recoveryTotalCount: 500,
+      jobs: {
+        '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+      },
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.phase).toBe('failed')
+    expect(result.observation.recoveryStage).toBe('close-issues')
+    expect(
+      stub.gh.calls.filter(
+        (call) =>
+          call.args[0] === 'api' &&
+          (call.args[1] ?? '').includes('/actions/workflows/release.yml/runs?'),
+      ),
+    ).toHaveLength(2)
   })
 
   it('does not report completed from closed issues when the workflow run history is missing', async () => {

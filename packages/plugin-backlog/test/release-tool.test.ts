@@ -104,6 +104,9 @@ function planStub(extra?: {
         if (/\/issues\/\d+$/u.test(endpoint)) {
           return ok(JSON.stringify({ number: Number(endpoint.split('/').pop()), labels: [] }))
         }
+        if (endpoint.includes('/actions/workflows/release.yml/runs?')) {
+          return ok(JSON.stringify({ total_count: 0, workflow_runs: [] }))
+        }
         return failed(`unexpected gh api ${endpoint}`)
       }
       if (args[0] === 'release' && args[1] === 'list') {
@@ -141,6 +144,7 @@ function planStub(extra?: {
         extra?.incidentIssues?.push(issue)
         return ok(`${issue.url}\n`)
       }
+
       if (args[0] === 'run' && args[1] === 'list') {
         return extra?.runList?.() ?? ok('[]')
       }

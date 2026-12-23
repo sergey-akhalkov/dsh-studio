@@ -25,6 +25,8 @@ export type CloseoutCompletion =
 const RECOVERY_TITLE = /^release recovery ([0-9a-f]{40}) (release|close-issues|publish)$/u
 const RUN_FIELDS =
   'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt,attempt'
+const RECOVERY_PAGE_SIZE = 100
+const RECOVERY_MAX_PAGES = 1000
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -35,20 +37,21 @@ function detailOf(result: CloseoutCommandResult): string {
 }
 
 function runNumericId(entry: Record<string, unknown>): number | undefined {
-  const id = entry.databaseId
+  const id = entry.databaseId ?? entry.id
   const value =
     typeof id === 'number' ? id : typeof id === 'string' && /^\d+$/u.test(id) ? Number(id) : NaN
   return Number.isSafeInteger(value) && value >= 0 ? value : undefined
 }
 
 function runCreatedAt(entry: Record<string, unknown>): number | undefined {
-  if (typeof entry.createdAt !== 'string') return undefined
-  const at = Date.parse(entry.createdAt)
+  const raw = entry.createdAt ?? entry.created_at
+  if (typeof raw !== 'string') return undefined
+  const at = Date.parse(raw)
   return Number.isNaN(at) ? undefined : at
 }
 
 function runAttempt(entry: Record<string, unknown>): number {
-  const raw = entry.attempt
+  const raw = entry.attempt ?? entry.run_attempt
   const value =
     typeof raw === 'number'
       ? raw
@@ -133,8 +136,47 @@ function runLaterThan(
   return false
 }
 
+function runAtOrBefore(
+  candidate: Record<string, unknown>,
+  original: Record<string, unknown>,
+): boolean {
+  const candidateId = runNumericId(candidate)
+  const originalId = runNumericId(original)
+  if (candidateId !== undefined && originalId !== undefined) return candidateId <= originalId
+  const candidateAt = runCreatedAt(candidate)
+  const originalAt = runCreatedAt(original)
+  if (candidateAt !== undefined && originalAt !== undefined) return candidateAt <= originalAt
+  return false
+}
+
+function normalizeRecoveryRun(entry: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...entry,
+    ...(entry.id !== undefined && entry.databaseId === undefined ? { databaseId: entry.id } : {}),
+    ...(typeof entry.html_url === 'string' && entry.url === undefined
+      ? { url: entry.html_url }
+      : {}),
+    ...(typeof entry.display_title === 'string' && entry.displayTitle === undefined
+      ? { displayTitle: entry.display_title }
+      : {}),
+    ...(typeof entry.head_sha === 'string' && entry.headSha === undefined
+      ? { headSha: entry.head_sha }
+      : {}),
+    ...(typeof entry.created_at === 'string' && entry.createdAt === undefined
+      ? { createdAt: entry.created_at }
+      : {}),
+    ...(entry.run_attempt !== undefined && entry.attempt === undefined
+      ? { attempt: entry.run_attempt }
+      : {}),
+  }
+}
+
 type RunsRead =
   | { readonly ok: true; readonly runs: unknown[] }
+  | { readonly ok: false; readonly reason: string }
+
+type RecoveryPageRead =
+  | { readonly ok: true; readonly runs: unknown[]; readonly totalCount?: number }
   | { readonly ok: false; readonly reason: string }
 
 function readRuns(input: {
@@ -173,6 +215,53 @@ function readRuns(input: {
   }
 }
 
+function readRecoveryPage(input: {
+  readonly command: CloseoutCommand
+  readonly repository: string
+  readonly sha: string
+  readonly page: number
+}): RecoveryPageRead {
+  const repository = input.repository !== '' ? input.repository : '{owner}/{repo}'
+  const endpoint = `repos/${repository}/actions/workflows/release.yml/runs?event=workflow_dispatch&per_page=${String(RECOVERY_PAGE_SIZE)}&page=${String(input.page)}`
+  const result = input.command('gh', ['api', endpoint])
+  if (result.status !== 0) {
+    return {
+      ok: false,
+      reason: `the release workflow workflow_dispatch runs for ${input.sha} could not be read: ${detailOf(result)}`,
+    }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(result.stdout)
+  } catch {
+    return {
+      ok: false,
+      reason: `the release workflow workflow_dispatch runs for ${input.sha} returned unreadable JSON`,
+    }
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.workflow_runs)) {
+    return {
+      ok: false,
+      reason: `the release workflow workflow_dispatch runs for ${input.sha} returned no run list`,
+    }
+  }
+  const total = parsed.total_count
+  if (
+    total !== undefined &&
+    (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0)
+  ) {
+    return {
+      ok: false,
+      reason: `the release workflow workflow_dispatch runs for ${input.sha} returned an invalid total count`,
+    }
+  }
+  return {
+    ok: true,
+    runs: parsed.workflow_runs,
+    ...(total === undefined ? {} : { totalCount: total }),
+  }
+}
+
 /** Check whether closeout already completed for the original release SHA. */
 export function confirmedCloseoutCompletion(input: {
   readonly command: CloseoutCommand
@@ -197,31 +286,73 @@ export function confirmedCloseoutCompletion(input: {
   }
   let evidence = runCloseoutProof(input.command, originalPushRun)
   if (evidence.status === 'confirmed') return { ok: true, completed: true }
-  const recovery = readRuns({
-    command: input.command,
-    repository: input.repository,
-    sha: input.sha,
-    event: 'workflow_dispatch',
-    limit: 50,
-  })
-  if (!recovery.ok) return recovery
-  for (const entry of recovery.runs) {
-    if (
-      !isRecord(entry) ||
-      entry.event !== 'workflow_dispatch' ||
-      entry.status !== 'completed' ||
-      entry.conclusion !== 'success' ||
-      typeof entry.displayTitle !== 'string'
-    ) {
-      continue
+  const finish = (): CloseoutCompletion =>
+    evidence.status === 'unavailable'
+      ? { ok: false, reason: evidence.reason }
+      : { ok: true, completed: false }
+  let fetched = 0
+  for (let page = 1; ; page += 1) {
+    if (page > RECOVERY_MAX_PAGES) {
+      return {
+        ok: false,
+        reason: `the release workflow workflow_dispatch history for ${input.sha} exceeded ${String(RECOVERY_MAX_PAGES * RECOVERY_PAGE_SIZE)} runs before reaching the release boundary or closeout proof`,
+      }
     }
-    const match = RECOVERY_TITLE.exec(entry.displayTitle.trim())
-    if (match === null || match[1] !== input.sha) continue
-    if (originalPushRun !== undefined && !runLaterThan(entry, originalPushRun)) continue
-    const proof = runCloseoutProof(input.command, entry)
-    if (proof.status === 'confirmed') return { ok: true, completed: true }
-    if (evidence.status !== 'unavailable' && proof.status === 'unavailable') evidence = proof
+    const recovery = readRecoveryPage({
+      command: input.command,
+      repository: input.repository,
+      sha: input.sha,
+      page,
+    })
+    if (!recovery.ok) return recovery
+    fetched += recovery.runs.length
+    let reachedBoundary = false
+    for (const raw of recovery.runs) {
+      if (!isRecord(raw)) {
+        return {
+          ok: false,
+          reason: `the release workflow workflow_dispatch history for ${input.sha} returned a malformed run entry`,
+        }
+      }
+      const entry = normalizeRecoveryRun(raw)
+      if (originalPushRun !== undefined) {
+        if (runAtOrBefore(entry, originalPushRun)) {
+          reachedBoundary = true
+          break
+        }
+        if (!runLaterThan(entry, originalPushRun)) continue
+      }
+      if (
+        entry.event !== 'workflow_dispatch' ||
+        entry.status !== 'completed' ||
+        entry.conclusion !== 'success' ||
+        typeof entry.displayTitle !== 'string'
+      ) {
+        continue
+      }
+      const match = RECOVERY_TITLE.exec(entry.displayTitle.trim())
+      if (match === null || match[1] !== input.sha) continue
+      const proof = runCloseoutProof(input.command, entry)
+      if (proof.status === 'confirmed') return { ok: true, completed: true }
+      if (evidence.status !== 'unavailable' && proof.status === 'unavailable') evidence = proof
+    }
+    if (reachedBoundary) return finish()
+    if (recovery.totalCount !== undefined) {
+      if (fetched > recovery.totalCount) {
+        return {
+          ok: false,
+          reason: `the release workflow workflow_dispatch history for ${input.sha} returned more runs than its total count`,
+        }
+      }
+      if (fetched === recovery.totalCount) return finish()
+      if (recovery.runs.length < RECOVERY_PAGE_SIZE) {
+        return {
+          ok: false,
+          reason: `the release workflow workflow_dispatch history for ${input.sha} is truncated at ${String(fetched)} of ${String(recovery.totalCount)} runs before closeout proof`,
+        }
+      }
+    } else if (recovery.runs.length < RECOVERY_PAGE_SIZE) {
+      return finish()
+    }
   }
-  if (evidence.status === 'unavailable') return { ok: false, reason: evidence.reason }
-  return { ok: true, completed: false }
 }
