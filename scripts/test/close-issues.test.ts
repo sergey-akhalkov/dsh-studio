@@ -113,7 +113,7 @@ interface FakeIssue {
 }
 
 interface RecoveryCloseoutInput {
-  readonly stage: 'publish' | 'release'
+  readonly stage: 'publish' | 'release' | 'close-issues'
   readonly issue: FakeIssue
   readonly recoveryConclusion?: string
   readonly recoveryRun?: boolean
