@@ -18314,7 +18314,7 @@ export function apply(
               branchHead: pinnedBranch,
             }
             const recordObligation = async (): Promise<void> => {
-              const recorded = await writeMergeState(workspace, managed.change, {
+              const recorded = await writeMergeState(managed.changeWorkspace, managed.change, {
                 version: 1,
                 baseRef: managed.base,
                 baseHead: pinnedBase,
@@ -18332,7 +18332,7 @@ export function apply(
             // this operation started (MERGE_HEAD === pinnedBranch) is ours.
             // The confirmed or uncertain recovery obligation is persisted first.
             if (!pendingOnError.readable) {
-              const recorded = await writeMergeState(workspace, managed.change, {
+              const recorded = await writeMergeState(managed.changeWorkspace, managed.change, {
                 version: 1,
                 baseRef: managed.base,
                 baseHead: pinnedBase,

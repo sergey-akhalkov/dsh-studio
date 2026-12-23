@@ -1081,7 +1081,7 @@ Added body.
     expect(archivedHead).toBeTruthy()
   })
 
-  it('preserves a PASS across the verified archive, automatic base update, and unarchive chain', async () => {
+  it('preserves a PASS across clean base update, archive, base update, unarchive, and re-archive to H5', async () => {
     const root = await repository()
     await write(root, 'openspec/specs/workflows/spec.md', MAIN_SPEC)
     await plan(root)
@@ -1092,14 +1092,36 @@ Added body.
     const rows = await conformanceRows(root, 2)
     await integrationPass(root, reviewed, { conformance: rows })
     git(root, 'branch', 'work', reviewed)
-    await write(root, 'base.txt', 'base\n')
-    const baseHead = await commit(root, 'base advance')
+    await write(root, 'base-1.txt', 'first base advance\n')
+    const firstBase = await commit(root, 'first base advance')
     git(root, 'checkout', 'work')
+    expect(
+      await runManagedBaseUpdate({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: true, transition: 'updated' })
+    const cleanBase = git(root, 'rev-parse', 'HEAD')
     await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
     git(root, 'mv', 'openspec/changes/auth', 'openspec/changes/archive/2026-01-01-auth')
     await write(root, 'openspec/specs/workflows/spec.md', EXPECTED)
     const archived = await commit(root, 'standard archive')
-    git(root, 'merge', '--no-ff', '--no-edit', baseHead)
+    git(root, 'checkout', 'main')
+    await write(root, 'base-2.txt', 'second base advance\n')
+    await commit(root, 'second base advance')
+    git(root, 'checkout', 'work')
+    expect(
+      await runManagedBaseUpdate({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: true, transition: 'updated' })
     const combined = git(root, 'rev-parse', 'HEAD')
     git(root, 'mv', 'openspec/changes/archive/2026-01-01-auth', 'openspec/changes/auth')
     await write(root, 'openspec/specs/workflows/spec.md', MAIN_SPEC)
@@ -1121,10 +1143,34 @@ Added body.
         runGit: defaultGit,
       }),
     ).toEqual({ ok: true })
-    expect(archived).not.toBe(reviewed)
+    await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
+    git(root, 'mv', 'openspec/changes/auth', 'openspec/changes/archive/2026-01-02-auth')
+    await write(root, 'openspec/specs/workflows/spec.md', EXPECTED)
+    const rearchived = await commit(root, 'standard re-archive after fresh owner approval')
+    expect(
+      await verifyIntegrationCoverage({
+        workspace: root,
+        change: 'auth',
+        baseRef: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: true, cleanTransition: true })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
+    expect(cleanBase).not.toBe(reviewed)
+    expect(archived).not.toBe(cleanBase)
     expect(combined).not.toBe(archived)
     expect(restored).not.toBe(combined)
-    await write(root, 'base.txt', 'changed after restoration\n')
+    expect(rearchived).not.toBe(restored)
+    expect(firstBase).toBeTruthy()
+    await write(root, 'base-2.txt', 'changed after re-archive\n')
     await commit(root, 'unreviewed implementation edit')
     expect(
       await verifyIntegrationCoverage({
@@ -1143,6 +1189,51 @@ Added body.
         runGit: defaultGit,
       }),
     ).toMatchObject({ ok: false })
+  })
+
+  it('rejects restoration that reverses a sibling scenario instead of the archived change', async () => {
+    const header = '# workflows Specification\n\n## Purpose\nTest.\n\n## Requirements\n'
+    const gate = (alpha: string, beta: string): string =>
+      `### Requirement: Gate\n\nWhole body.\n\n#### Scenario: Alpha\n\n- **WHEN** alpha\n- **THEN** ${alpha}\n\n#### Scenario: Beta\n\n- **WHEN** beta\n- **THEN** ${beta}\n`
+    const original = `${header}\n${gate('denied', 'denied')}`
+    const delta = `## MODIFIED Requirements\n\n${gate('allowed', 'denied')}`
+    const archivedSpec = `${header}\n${gate('allowed', 'denied')}`
+    const parentSpec = `${header}\n${gate('allowed', 'allowed')}`
+    const correctSpec = `${header}\n${gate('denied', 'allowed')}`
+    const wrongSpec = archivedSpec
+    async function scenario(correct: boolean): Promise<{ ok: boolean }> {
+      const root = await repository()
+      await write(root, 'openspec/specs/workflows/spec.md', original)
+      await plan(root)
+      await approval(root)
+      await write(root, 'openspec/changes/auth/specs/workflows/spec.md', delta)
+      const reviewed = await commit(root, 'reviewed sibling scenarios')
+      await specPass(root)
+      await integrationPass(root, reviewed)
+      git(root, 'branch', 'work', reviewed)
+      git(root, 'checkout', 'work')
+      await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
+      git(root, 'mv', 'openspec/changes/auth', 'openspec/changes/archive/2026-01-01-auth')
+      await write(root, 'openspec/specs/workflows/spec.md', archivedSpec)
+      await commit(root, 'standard archive')
+      git(root, 'checkout', 'main')
+      await write(root, 'openspec/specs/workflows/spec.md', parentSpec)
+      await commit(root, 'base independently edits sibling')
+      git(root, 'checkout', 'work')
+      git(root, 'merge', '--no-ff', '--no-edit', 'main')
+      git(root, 'mv', 'openspec/changes/archive/2026-01-01-auth', 'openspec/changes/auth')
+      await write(root, 'openspec/specs/workflows/spec.md', correct ? correctSpec : wrongSpec)
+      await commit(root, correct ? 'correct restoration' : 'reversed sibling restoration')
+      return await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      })
+    }
+    expect(await scenario(true)).toEqual({ ok: true })
+    expect(await scenario(false)).toMatchObject({ ok: false })
   })
 })
 

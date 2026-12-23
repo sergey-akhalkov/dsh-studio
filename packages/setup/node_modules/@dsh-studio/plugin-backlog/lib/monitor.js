@@ -612,14 +612,16 @@ function decideEntry(entry, input) {
                 ignored,
             };
         }
-        return {
-            ...base,
-            action: 'update',
-            reasons: [
-                'the recorded conflict has a confirmed completed local resolution that is not published yet; the ordinary update push publishes it and requires a fresh integration PASS',
-            ],
-            ignored,
-        };
+        if (entry.localBranchHead !== head) {
+            return {
+                ...base,
+                action: 'update',
+                reasons: [
+                    'the recorded conflict has a confirmed completed local resolution that is not published yet; the ordinary update push publishes it and requires a fresh integration PASS',
+                ],
+                ignored,
+            };
+        }
     }
     if (entry.pullRequest.mergeable === 'CONFLICTING') {
         const status = entry.integrationStatus;
@@ -663,17 +665,7 @@ function decideEntry(entry, input) {
                     };
                 }
                 if (head === attemptHead) {
-                    if (entry.localConflictResolution === 'resolved') {
-                        if (archive !== undefined) {
-                            return {
-                                ...base,
-                                action: 'unarchive',
-                                reasons: [
-                                    'the archived branch carries a completed local conflict resolution; restore the active change, keep the conflict obligation, and publish the resolution by an ordinary push',
-                                ],
-                                ignored,
-                            };
-                        }
+                    if (entry.localConflictResolution === 'resolved' && entry.localBranchHead !== head) {
                         return {
                             ...base,
                             action: 'update',
@@ -1636,11 +1628,9 @@ async function readEntry(deps, root, repository, token, pullRequest, identity, s
                 integrationError =
                     integrationError ?? 'the workflows integrationStatus service is unavailable';
             }
-            if (integrationStatus?.state === 'review-required' &&
-                integrationStatus.conflictAt !== undefined) {
-                localConflictResolution = await conflictResolutionOf(deps.git, changeWorkspace, integrationStatus.conflictAt, signal);
-            }
-            if (monitor?.archive !== undefined) {
+            if (monitor?.archive !== undefined ||
+                (integrationStatus?.state === 'review-required' &&
+                    integrationStatus.conflictAt !== undefined)) {
                 const local = await deps.git
                     .run('git', ['rev-parse', 'HEAD'], {
                     cwd: changeWorkspace,
@@ -1650,6 +1640,10 @@ async function readEntry(deps, root, repository, token, pullRequest, identity, s
                 const localHead = local?.stdout.trim() ?? '';
                 if (local?.exitCode === 0 && COMMIT.test(localHead))
                     localBranchHead = localHead;
+            }
+            if (integrationStatus?.state === 'review-required' &&
+                integrationStatus.conflictAt !== undefined) {
+                localConflictResolution = await conflictResolutionOf(deps.git, changeWorkspace, integrationStatus.conflictAt, signal);
             }
         }
     }

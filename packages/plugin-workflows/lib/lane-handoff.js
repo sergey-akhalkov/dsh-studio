@@ -2,7 +2,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
 import { workspaceFilePresence } from './evidence.js';
-import { laneRootReservations, markLaneRootHandoffOwner } from './lane-roots.js';
+import { laneRootReservations, laneRootStoreRoot, markLaneRootHandoffOwner } from './lane-roots.js';
 import { retiredLaneAssignments } from './retired-roots.js';
 /**
  * The durable lane handoff beside the review store. A dispatched worker lane is
@@ -139,7 +139,7 @@ export async function readLaneHandoffWithReservations(workspace, change) {
         if (!covered)
             missing.add(lane);
     }
-    const retired = await retiredLaneAssignments(workspace, change);
+    const retired = await retiredLaneAssignments(await laneRootStoreRoot(workspace), change);
     if (!retired.ok)
         return retired;
     for (const lane of retired.lanes) {

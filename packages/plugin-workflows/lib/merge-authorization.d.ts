@@ -228,12 +228,6 @@ export declare function mergeStateStatusOf(merge: MergeStateRead | undefined): {
     readonly detail?: string;
     readonly remedy?: string;
 };
-/**
- * Verify that an integration PASS still covers the current branch through
- * commits that are only exact automatic base merges. The reviewed commit and
- * its plan stay the evidence; a clean base update may legitimately change owned
- * paths, while any self implementation edit or plan edit refuses coverage.
- */
 export declare function verifyCleanIntegrationCoverage(input: {
     readonly workspace: string;
     readonly change: string;

@@ -524,9 +524,6 @@ export function parseReviewVerdict(text, expectedDigest, prior, expectedConforma
     if (verdict !== 'PASS' && verdict !== 'FINDINGS') {
         return { ok: false, error: 'the verdict must be "PASS" or "FINDINGS"' };
     }
-    // A claimed PASS over a valid blocking conformance finding is published as
-    // the FINDINGS verdict its findings and ledger already prove.
-    let effectiveVerdict = verdict;
     const rawFindings = value.findings;
     if (!Array.isArray(rawFindings)) {
         return { ok: false, error: 'the verdict findings must be a list' };
@@ -762,7 +759,10 @@ export function parseReviewVerdict(text, expectedDigest, prior, expectedConforma
                     priorEntry.conformanceId !== undefined ||
                     priorEntry.blockingConformance === true);
             if (verdict === 'PASS' && priorBlocking) {
-                effectiveVerdict = 'FINDINGS';
+                return {
+                    ok: false,
+                    error: 'verdict PASS cannot leave a prior blocking conformance gap open; report it as FINDINGS',
+                };
             }
         }
     }
@@ -829,20 +829,11 @@ export function parseReviewVerdict(text, expectedDigest, prior, expectedConforma
                 error: `the verdict omits expected conformance ID(s) ${missing.join(', ')}; every expected requirement and scenario needs exactly one row`,
             };
         }
-        const ledgerError = conformanceLedgerError(conformance, findings, effectiveVerdict);
-        if (ledgerError !== undefined) {
-            if (verdict === 'PASS' &&
-                effectiveVerdict === 'PASS' &&
-                findings.length > 0 &&
-                conformanceLedgerError(conformance, findings, 'FINDINGS') === undefined) {
-                effectiveVerdict = 'FINDINGS';
-            }
-            else {
-                return { ok: false, error: ledgerError };
-            }
-        }
+        const ledgerError = conformanceLedgerError(conformance, findings, verdict);
+        if (ledgerError !== undefined)
+            return { ok: false, error: ledgerError };
     }
-    if (effectiveVerdict === 'PASS' && findings.length > 0) {
+    if (verdict === 'PASS' && findings.length > 0) {
         // A PASS may list the remaining P1 observations; a P0 finding is a failure
         // and must make the verdict FINDINGS instead.
         if (!findings.every((finding) => finding.severity === 'P1')) {
@@ -852,16 +843,18 @@ export function parseReviewVerdict(text, expectedDigest, prior, expectedConforma
             };
         }
     }
-    if (effectiveVerdict === 'PASS' &&
-        findings.some((finding) => finding.class === 'spec-conformance')) {
-        effectiveVerdict = 'FINDINGS';
+    if (verdict === 'PASS' && findings.some((finding) => finding.class === 'spec-conformance')) {
+        return {
+            ok: false,
+            error: 'verdict PASS cannot carry a spec-conformance finding; report the conformance gap as FINDINGS',
+        };
     }
-    if (effectiveVerdict === 'FINDINGS' && findings.length === 0) {
+    if (verdict === 'FINDINGS' && findings.length === 0) {
         return { ok: false, error: 'verdict FINDINGS requires at least one P0/P1 finding' };
     }
     return {
         ok: true,
-        verdict: effectiveVerdict,
+        verdict,
         findings,
         ...(previous === undefined ? {} : { previous }),
         ...(conformance === undefined ? {} : { conformance }),

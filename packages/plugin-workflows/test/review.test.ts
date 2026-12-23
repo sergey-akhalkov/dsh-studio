@@ -2976,6 +2976,10 @@ describe('integration review worktree binding', () => {
     // Git output ends every line with a newline: 32,768 bytes is the exact bound.
     const exactBytes = `+${'x'.repeat(32 * 1024 - 2)}\n`
     const overflowBytes = `+${'x'.repeat(32 * 1024 - 1)}\n`
+    const exactPaths = Array.from(
+      { length: 200 },
+      (_unused, index) => `M\tsrc/file${String(index)}.ts`,
+    ).join('\n')
     const overflowPaths = Array.from(
       { length: 201 },
       (_unused, index) => `M\tsrc/file${String(index)}.ts`,
@@ -2991,6 +2995,12 @@ describe('integration review worktree binding', () => {
       {
         name: 'a FINDINGS baseline',
         prior: { verdict: 'FINDINGS', findings: [testFinding()] },
+        focused: true,
+      },
+      {
+        name: 'the exact 200-path bound',
+        prior: { verdict: 'FINDINGS', findings: [testFinding({ title: 'Boundary observation' })] },
+        git: { statuses: exactPaths, patch: '+small change\n' },
         focused: true,
       },
       {
@@ -3087,6 +3097,10 @@ describe('integration review worktree binding', () => {
       if (!testCase.focused) {
         expect(prompt, testCase.name).not.toContain('## Previous findings')
         expect(prompt, testCase.name).not.toContain('also return `previous`')
+      }
+      if (testCase.name === 'the exact 200-path bound') {
+        expect(prompt).toContain('Boundary observation')
+        expect(prompt).toContain('src/file199.ts')
       }
     }
   })
@@ -3840,8 +3854,7 @@ describe('integration review worktree binding', () => {
         }),
       })
       expect(fullGap.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'FINDINGS' })
-      // A claimed PASS with the same gap or a P1 spec-conformance finding is
-      // published as the FINDINGS verdict its findings and ledger prove.
+      // A claimed PASS with the same gap or a P1 spec-conformance finding is invalid output.
       const claimedPassWithGap = await integrationAttempt(root, fullPrepared, {
         text: fenced({
           digest,
@@ -3851,10 +3864,8 @@ describe('integration review worktree binding', () => {
         }),
       })
       expect(claimedPassWithGap.outcome.result).toMatchObject({
-        kind: 'verdict',
-        verdict: 'FINDINGS',
-        findings: [gapFinding],
-        conformance: [metRows[0], gapRow],
+        kind: 'failure',
+        failureClass: 'invalid-output',
       })
       const claimedPassSpecConformance = await integrationAttempt(root, fullPrepared, {
         text: fenced({
@@ -3865,18 +3876,8 @@ describe('integration review worktree binding', () => {
         }),
       })
       expect(claimedPassSpecConformance.outcome.result).toMatchObject({
-        kind: 'verdict',
-        verdict: 'FINDINGS',
-        findings: [
-          {
-            severity: 'P1',
-            class: 'spec-conformance',
-            title: gapFinding.title,
-            evidence: gapFinding.evidence,
-            fix: gapFinding.fix,
-          },
-        ],
-        conformance: metRows,
+        kind: 'failure',
+        failureClass: 'invalid-output',
       })
       const definition = integrationDefinition()
       const integrationStep = definition.steps[0]
@@ -3906,12 +3907,9 @@ describe('integration review worktree binding', () => {
         now: 3_000,
       })
       expect(published.record).toMatchObject({
-        verdict: 'FINDINGS',
-        findings: [gapFinding],
-        conformance: [metRows[0], gapRow],
+        verdict: 'ERROR',
+        failureClass: 'invalid-output',
       })
-      expect(published.record?.failureClass).toBeUndefined()
-      expect(published.run.steps[0]?.state).not.toBe('failed')
 
       // Focused round: prior all-met ledger, new tree.
       await writeIntegrationPrior(root, {
@@ -3958,7 +3956,7 @@ describe('integration review worktree binding', () => {
         kind: 'failure',
         failureClass: 'invalid-output',
       })
-      // A claimed focused PASS with a P1 conformance gap is published as FINDINGS.
+      // A claimed focused PASS with a P1 conformance gap is invalid output.
       const focusedClaimedPass = await integrationAttempt(root, fullPrepared, {
         text: fenced({
           digest,
@@ -3970,10 +3968,8 @@ describe('integration review worktree binding', () => {
         runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
       })
       expect(focusedClaimedPass.outcome.result).toMatchObject({
-        kind: 'verdict',
-        verdict: 'FINDINGS',
-        findings: [gapFinding],
-        conformance: [metRows[0], gapRow],
+        kind: 'failure',
+        failureClass: 'invalid-output',
       })
     })
 
@@ -4205,6 +4201,89 @@ describe('integration review worktree binding', () => {
       expect(prompt).not.toContain('## Prior conformance ledger')
       expect(prompt).not.toContain('x'.repeat(100))
       expect(outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
+    })
+  })
+
+  it('keeps captured integration revision evidence immutable when HEAD moves during the review', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    await mkdir(join(root, 'src'), { recursive: true })
+    await writeFile(join(root, 'src', 'engine.ts'), 'export const engine = 1\n', 'utf8')
+    await writeFile(join(root, '.gitignore'), '.dsh/\n', 'utf8')
+    git('add', '-A')
+    git('commit', '-m', 'captured')
+    const capturedHead = git('rev-parse', 'HEAD')
+    const baseHead = 'b'.repeat(40)
+    const conflict = { baseHead, branchHead: 'c'.repeat(40) }
+    const prepared: IntegrationPrepared = {
+      specDigest: INTEGRATION_PLAN,
+      tree: TREE_AFTER,
+      reviewCwd: root,
+      reviewedHead: capturedHead,
+      baseRef: 'main',
+      baseHead,
+      resolutionRevision: { head: capturedHead, conflictAt: conflict },
+    }
+    const definition = integrationDefinition()
+    const step = definition.steps[0]
+    if (step === undefined) throw new Error('integration step missing')
+    const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+    const result = await runReviewStep({
+      run: integrationRun(root),
+      definition,
+      step,
+      reviewer: reviewer(),
+      runner: {
+        run: async () => {
+          await writeFile(join(root, 'src', 'engine.ts'), 'export const engine = 2\n', 'utf8')
+          git('add', '-A')
+          git('commit', '-m', 'moved during review')
+          return {
+            childId: 'child-1',
+            completed: true,
+            text: fenced({
+              digest,
+              verdict: 'PASS',
+              findings: [],
+              conformance: [],
+            }),
+          }
+        },
+      },
+      context: { workspace: root, values: { name: 'auth' } },
+      change: 'auth',
+      prepared: { ...prepared, liveGuard: async () => undefined },
+      runGit: defaultGit,
+      timeoutMs: 5_000,
+      session: 'session-1',
+      now: 3_000,
+    })
+    expect(git('rev-parse', 'HEAD')).not.toBe(capturedHead)
+    const stored = JSON.parse(
+      await readFile(
+        join(
+          root,
+          '.dsh',
+          'workflows',
+          'records',
+          'integration-review',
+          'auth',
+          'integration.json',
+        ),
+        'utf8',
+      ),
+    ) as Record<string, unknown>
+    expect(stored).toMatchObject({
+      verdict: 'PASS',
+      reviewedHead: capturedHead,
+      baseRef: 'main',
+      baseHead,
+      resolutionRevision: { head: capturedHead, conflictAt: conflict },
     })
   })
 })

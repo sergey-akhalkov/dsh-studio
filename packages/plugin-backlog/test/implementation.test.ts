@@ -2746,6 +2746,7 @@ describe('archive path', () => {
       if (command === 'git' && args[0] === 'rev-parse') {
         if (state.phase === 'prepare') return ok(`${H1}\n`)
         if (state.phase === 'commit') return ok(`${state.committed ? H2 : H1}\n`)
+        if (!state.restored && options.parentSpec !== undefined) return ok(`${'e'.repeat(40)}\n`)
         return ok(`${state.restored ? H3 : H2}\n`)
       }
       if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
@@ -2802,7 +2803,7 @@ describe('archive path', () => {
           if (revision === H1) return ok(options.mainSpecBefore)
           if (revision === H2) return ok(options.mainSpecAfter ?? options.mainSpecBefore)
           if (revision === H3) return ok(options.restoredSpec ?? options.mainSpecBefore)
-          if (revision === `${H3}^`) {
+          if (revision === `${H3}^` || revision === 'e'.repeat(40)) {
             return ok(options.parentSpec ?? options.mainSpecAfter ?? options.mainSpecBefore)
           }
         }
@@ -4526,6 +4527,7 @@ describe('archive path', () => {
       changeFiles: { 'proposal.md': 'Fixes #7\n', 'specs/core/spec.md': delta },
       mainSpecBefore: before,
       mainSpecAfter: after,
+      parentSpec: baseEdited,
       onApply: () => {
         writeFileSync(join(workspace, 'openspec', 'specs', 'core', 'spec.md'), restoredSpec, 'utf8')
       },
