@@ -23,6 +23,8 @@ const STABLE_TAG = /^v(\d+\.\d+\.\d+)$/u
 const SHA = /^[0-9a-f]{40}$/u
 const CHANGE_NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u
 const ARCHIVED_PROPOSAL = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u
+const ISO_DATE_TIME =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u
 
 /** Labels that exclude a completed issue from the eligible set. Keep in step with `scripts/lib/release-window.ts`. */
 const DECISION_LABELS = ['wontfix', 'invalid'] as const
@@ -187,6 +189,31 @@ function validGitTagName(tagName: string): boolean {
     .every((component) => !component.startsWith('.') && !component.endsWith('.lock'))
 }
 
+/** A GitHub Release timestamp is a real ISO 8601 date-time, or null for an unpublished draft. */
+function validPublishedAt(value: unknown): value is string | null {
+  if (value === null) return true
+  if (typeof value !== 'string') return false
+  const match = ISO_DATE_TIME.exec(value)
+  if (match === null) return false
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+  const monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > (monthDays[month - 1] ?? 0) ||
+    Number(match[4]) > 23 ||
+    Number(match[5]) > 59 ||
+    Number(match[6]) > 59
+  ) {
+    return false
+  }
+  return !Number.isNaN(Date.parse(value))
+}
+
 function isGitHubReleaseEntry(entry: unknown): entry is GitHubReleaseEntry {
   if (
     !isRecord(entry) ||
@@ -194,7 +221,7 @@ function isGitHubReleaseEntry(entry: unknown): entry is GitHubReleaseEntry {
     !validGitTagName(entry.tag_name) ||
     typeof entry.draft !== 'boolean' ||
     typeof entry.prerelease !== 'boolean' ||
-    (typeof entry.published_at !== 'string' && entry.published_at !== null) ||
+    !validPublishedAt(entry.published_at) ||
     (entry.name !== undefined && entry.name !== null && typeof entry.name !== 'string')
   ) {
     return false

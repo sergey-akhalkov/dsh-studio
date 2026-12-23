@@ -1033,6 +1033,49 @@ describe('guarded release publication', () => {
     },
   )
 
+  it.each([
+    ['unparseable', 'not-a-date'],
+    ['empty', ''],
+    ['impossible date', '2026-02-30T00:00:00Z'],
+  ])(
+    'blocks a Release list with an invalid published_at (%s) without pushing',
+    async (_label, publishedAt) => {
+      const root = await tempRoot()
+      await preparedRoot(root)
+      const before = await readReleaseState(root)
+      const { git, calls } = gitStub({ push: ok() })
+      const releases = JSON.stringify([
+        [
+          {
+            tag_name: 'v1.2.3',
+            draft: false,
+            prerelease: false,
+            published_at: publishedAt,
+          },
+        ],
+      ])
+      const result = await publishPreparedRelease({
+        root,
+        git,
+        gh: {
+          run: (_command, args) =>
+            Promise.resolve(
+              args.at(-1)?.includes('/pulls?') === true ? ok(JSON.stringify([[]])) : ok(releases),
+            ),
+        },
+        token: 'app-token',
+        config: configAt(root, true),
+        runId: 'run-1',
+        now: NOW,
+      })
+      expect(result).toMatchObject({ ok: false, phase: 'prepared' })
+      expect(result.reason).toContain('could not be ruled out')
+      expect(pushCalls(calls)).toEqual([])
+      expect(await readReleaseState(root)).toEqual(before)
+      expect(await readCheckoutLock(root)).toBeUndefined()
+    },
+  )
+
   it('fetches remote ancestry before confirming a push to a descendant commit', async () => {
     const root = await tempRoot()
     await preparedRoot(root)

@@ -2445,6 +2445,24 @@ describe('release window planning', () => {
       },
       /returned a malformed release entry/u,
     ],
+    [
+      'release entry with an unparseable published_at',
+      {
+        releasesRaw: JSON.stringify([
+          [{ tag_name: 'v1.2.3', draft: false, prerelease: false, published_at: 'not-a-date' }],
+        ]),
+      },
+      /returned a malformed release entry/u,
+    ],
+    [
+      'release entry with an empty published_at',
+      {
+        releasesRaw: JSON.stringify([
+          [{ tag_name: 'v1.2.3', draft: false, prerelease: false, published_at: '' }],
+        ]),
+      },
+      /returned a malformed release entry/u,
+    ],
     ['merged pull requests', { mergedRaw: '{"not":"a list"}' }, /did not return a list/u],
     ['open pull requests', { openRaw: '{"not":"a list"}' }, /did not return a list/u],
     ['issue labels', { issuesRaw: '{"not":"a list"}' }, /returned a malformed issue entry/u],
