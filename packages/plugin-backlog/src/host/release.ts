@@ -324,12 +324,15 @@ function negatedBreaking(text: string): boolean {
 /** Whether text carries an explicit non-negated BREAKING declaration. */
 function hasBreakingDeclaration(text: string): boolean {
   const lines = withoutComments(text).split(/\r?\n/u)
-  const continuation = (index: number, initial: string): string => {
+  const continuation = (index: number, initial: string, listIndent?: number): string => {
     let combined = initial
     if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '') return combined
     for (const next of lines.slice(index + 1)) {
       const trimmed = next.trim()
       if (trimmed === '' || /^#/u.test(trimmed)) break
+      const sibling = listIndent === undefined ? null : /^(\s*)(?:[-*+]|\d+[.)])\s+/u.exec(next)
+      if (sibling !== null && listIndent !== undefined && (sibling[1] ?? '').length <= listIndent)
+        break
       combined += ` ${trimmed.replace(/^(?:[-*+]|\d+[.)])\s+/u, '')}`
       if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '') break
     }
@@ -337,22 +340,25 @@ function hasBreakingDeclaration(text: string): boolean {
   }
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? ''
+    const listMarker = /^(\s*)(?:[-*+]|\d+[.)])\s+/u.exec(line)
+    const listIndent = listMarker === null ? undefined : (listMarker[1] ?? '').length
     for (const match of line.matchAll(/\*\*([^*]+?)\*\*/gu)) {
       const label = (match[1] ?? '').trim()
       if (!/\bbreaking\b/iu.test(label)) continue
       const start = match.index ?? 0
       const prefix = line.slice(0, start).trimEnd()
       if (/\b(?:no|not(?:\s+a)?|non[- ]?)$/iu.test(prefix)) continue
-      const trailing = continuation(index, line.slice(start + match[0].length))
+      const trailing = continuation(index, line.slice(start + match[0].length), listIndent)
       if (negatedBreaking(label) || negatedBreaking(trailing)) continue
       return true
     }
     const plain =
-      /^\s*(?:[-*]\s+)?BREAKING(?:\s+CHANGE|[ -]CHANGE)?\s*(?:\([^)]*\))?\s*[:—–-]\s*(.*)$/iu.exec(
+      /^(\s*)((?:[-*]\s+)?)BREAKING(?:\s+CHANGE|[ -]CHANGE)?\s*(?:\([^)]*\))?\s*[:—–-]\s*(.*)$/iu.exec(
         line,
       )
     if (plain !== null) {
-      const remainder = continuation(index, plain[1] ?? '')
+      const plainIndent = (plain[2] ?? '') === '' ? undefined : (plain[1] ?? '').length
+      const remainder = continuation(index, plain[3] ?? '', plainIndent)
       if (!negatedBreaking(remainder)) return true
     }
   }

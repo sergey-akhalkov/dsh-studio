@@ -1300,6 +1300,33 @@ describe('release window planning', () => {
     expect(plan.blockers.join(' ')).toContain('alpha declares a breaking change')
   })
 
+  it('plans maintenance when an empty commented BREAKING item is followed by a sibling docs item', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-docs',
+          proposal:
+            '# Proposal\n\n## What Changes\n\n- **BREAKING**: <!-- none -->\n- Update the installation guide.\n',
+          specs: {},
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision, plan.reason).toBe('planned')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.bump).toBe('patch')
+    expect(plan.version).toBe('6.1.1')
+  })
+
   it('plans a feature when the BREAKING declaration is an empty None template with ADDED Requirements', async () => {
     const fixture = scenarioFixture({
       commits: DIRECT_COMMIT,
@@ -2555,6 +2582,27 @@ describe('release version classification', () => {
     ).toBe('breaking')
     expect(declaredClassification('feat: extend CLI', 'BREAKING CHANGE:\n- None.')).toBe('feature')
     expect(classifyChangeText('**BREAKING**:\n- Remove the old API\n')).toEqual({
+      addsCapability: false,
+      breaking: true,
+    })
+  })
+
+  it('does not treat a sibling list item as the description of an empty BREAKING declaration', () => {
+    expect(
+      classifyChangeText(
+        '## What Changes\n\n- **BREAKING**: <!-- none -->\n- Update the installation guide.\n',
+      ),
+    ).toEqual({ addsCapability: false })
+    expect(
+      classifyChangeText('## What Changes\n\n- **BREAKING**: <!-- none -->\n- Update the guide.\n'),
+    ).toEqual({ addsCapability: false })
+    expect(classifyChangeText('- **BREAKING**:\n- Remove the old API\n')).toEqual({
+      addsCapability: false,
+    })
+    expect(
+      classifyChangeText('- **BREAKING**: replace the legacy API\n- Update the guide.\n'),
+    ).toEqual({ addsCapability: false, breaking: true })
+    expect(classifyChangeText('- **BREAKING**: <!-- none -->\n  - Remove the old API\n')).toEqual({
       addsCapability: false,
       breaking: true,
     })
