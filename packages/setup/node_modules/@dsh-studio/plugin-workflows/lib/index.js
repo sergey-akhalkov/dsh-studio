@@ -4749,9 +4749,11 @@ export function apply(ctx, config = {}, observers) {
                                         if (definition !== undefined && reviewStep !== undefined && changeName !== undefined) {
                                             const recordId = typeof run.context.taskId === 'string' ? run.context.taskId : undefined;
                                             const record = await readUnitReviewRecord(workspace, definition, reviewStep, changeName, recordId).catch(() => undefined);
-                                            // A stale but published proof must be reconciled on a
-                                            // later pass, never overwritten with a synthetic interrupt.
-                                            if (record !== undefined)
+                                            // A non-PASS proof must be reconciled on a later pass,
+                                            // never overwritten with a synthetic interrupt. A PASS
+                                            // proof publishes interrupted state so an explicit start
+                                            // can reconcile it from the authoritative record.
+                                            if (record !== undefined && record.verdict !== 'PASS')
                                                 return true;
                                         }
                                         const replacement = setRunStatus(current, 'interrupted', journal.time(), INTERRUPTED_REASON);

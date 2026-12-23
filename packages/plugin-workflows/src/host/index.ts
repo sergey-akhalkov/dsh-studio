@@ -6096,9 +6096,11 @@ export function apply(
                           changeName,
                           recordId,
                         ).catch(() => undefined)
-                        // A stale but published proof must be reconciled on a
-                        // later pass, never overwritten with a synthetic interrupt.
-                        if (record !== undefined) return true
+                        // A non-PASS proof must be reconciled on a later pass,
+                        // never overwritten with a synthetic interrupt. A PASS
+                        // proof publishes interrupted state so an explicit start
+                        // can reconcile it from the authoritative record.
+                        if (record !== undefined && record.verdict !== 'PASS') return true
                       }
                       const replacement = setRunStatus(
                         current,
