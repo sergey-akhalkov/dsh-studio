@@ -598,6 +598,9 @@ describe('isolated release preparation preflight', () => {
       if (command === 'gh') {
         if (args[0] === 'api') {
           const endpoint = args.at(-1) ?? ''
+          if (endpoint.includes('/actions/workflows/release.yml/runs?')) {
+            return ok(JSON.stringify({ total_count: 0, workflow_runs: [] }))
+          }
           if (endpoint.includes('/releases')) {
             return ok(
               JSON.stringify([
@@ -985,6 +988,12 @@ describe('isolated release preparation preflight', () => {
           }),
         )
       }
+      if (
+        args[0] === 'api' &&
+        (args.at(-1) ?? '').includes('/actions/workflows/release.yml/runs?')
+      ) {
+        return ok(JSON.stringify({ total_count: 0, workflow_runs: [] }))
+      }
       if (args[0] === 'run' && args[1] === 'list') {
         const event = args[args.indexOf('--event') + 1]
         return ok(
@@ -1117,6 +1126,8 @@ describe('isolated release preparation preflight', () => {
           }),
         )
       }
+      if (args[0] === 'api' && (args.at(-1) ?? '').includes('/actions/workflows/release.yml/runs?'))
+        return ok(JSON.stringify({ total_count: 0, workflow_runs: [] }))
       if (args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (args[0] === 'issue' && args[1] === 'view') {
         return ok(JSON.stringify({ number: 3, state: 'OPEN', labels: [] }))
@@ -1168,6 +1179,9 @@ describe('isolated release preparation preflight', () => {
       if (command !== 'gh') return failed(`unexpected ${command}`)
       if (args[0] === 'api') {
         const endpoint = args.at(-1) ?? ''
+        if (endpoint.includes('/actions/workflows/release.yml/runs?')) {
+          return ok(JSON.stringify({ total_count: 0, workflow_runs: [] }))
+        }
         if (endpoint.includes('/releases')) {
           return ok(
             JSON.stringify([
@@ -2165,6 +2179,8 @@ describe('isolated release preparation preflight', () => {
     const gh = new Stub((command, args) => {
       if (command !== 'gh') return failed(`unexpected ${command}`)
       if (args[0] === 'release' && args[1] === 'view') return failed('release not found')
+      if (args[0] === 'api' && (args.at(-1) ?? '').includes('/actions/workflows/release.yml/runs?'))
+        return ok(JSON.stringify({ total_count: 0, workflow_runs: [] }))
       if (args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (args[0] === 'api') {
         return ok(

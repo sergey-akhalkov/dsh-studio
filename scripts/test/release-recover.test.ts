@@ -30,6 +30,15 @@ interface FixtureInput {
   readonly baselineAncestor?: boolean
   readonly runs?: readonly unknown[]
   readonly recoveryRuns?: readonly unknown[]
+  readonly recoveryTotalCount?: number
+  readonly recoveryPageError?: {
+    readonly page: number
+    readonly result: {
+      readonly status: number | null
+      readonly stdout: string
+      readonly stderr: string
+    }
+  }
   readonly jobs?: Readonly<Record<string, readonly unknown[]>>
   readonly jobErrors?: Readonly<
     Record<
@@ -112,6 +121,26 @@ function fixture(input: FixtureInput = {}): Command {
           : { status: 0, stdout: content, stderr: '' }
       }
     }
+    if (
+      command === 'gh' &&
+      args[0] === 'api' &&
+      args[1]?.includes('/actions/workflows/release.yml/runs?') === true
+    ) {
+      const endpoint = args[1]
+      const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1))
+      const page = Number(query.get('page') ?? '1')
+      const perPage = Number(query.get('per_page') ?? '100')
+      if (input.recoveryPageError?.page === page) return input.recoveryPageError.result
+      const runs = input.recoveryRuns ?? []
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          total_count: input.recoveryTotalCount ?? runs.length,
+          workflow_runs: runs.slice((page - 1) * perPage, page * perPage),
+        }),
+        stderr: '',
+      }
+    }
     if (command === 'gh' && args[0] === 'run' && args[1] === 'list') {
       const eventIndex = args.indexOf('--event')
       const event = eventIndex >= 0 ? args[eventIndex + 1] : undefined
@@ -173,6 +202,73 @@ function fixture(input: FixtureInput = {}): Command {
 
 function check(input: Parameters<typeof recoverRelease>[0]) {
   return recoverRelease({ repository: 'owner/repo', ...input })
+}
+
+function unrelatedRecoveryRuns(count: number): Array<Record<string, unknown>> {
+  return Array.from({ length: count }, (_, index) => {
+    const sequence = count - index
+    const id = 1000 + sequence
+    return {
+      id,
+      status: 'completed',
+      conclusion: 'success',
+      html_url: `https://github.com/owner/repo/actions/runs/${String(id)}`,
+      name: 'release',
+      display_title: 'release validation',
+      event: 'workflow_dispatch',
+      head_sha: PARENT,
+      created_at: new Date(Date.parse('2026-12-14T06:15:00.000Z') + sequence * 1000).toISOString(),
+    }
+  })
+}
+
+function recoveryCloseoutFixture(
+  recoveryRuns: readonly unknown[],
+  extra: Partial<FixtureInput> = {},
+) {
+  const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+  const proposalText = '# Proposal\n\nFixes #7\n'
+  return fixture({
+    release: true,
+    log: `${proposal}\n`,
+    files: {
+      'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+      'package.json': JSON.stringify({ version: '1.2.4' }),
+      'docs/release-notes/v1.2.4.md': notesWithIssues([7]),
+      [`parent:${proposal}`]: proposalText,
+      [proposal]: proposalText,
+    },
+    runs: [
+      {
+        databaseId: 5,
+        status: 'completed',
+        conclusion: 'failure',
+        headSha: SHA,
+        event: 'push',
+        displayTitle: 'release',
+        name: 'release',
+      },
+    ],
+    recoveryRuns,
+    jobs: {
+      '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+      '8:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+    },
+    issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    ...extra,
+  })
+}
+
+const closeoutRecoveryRun = {
+  id: 8,
+  status: 'completed',
+  conclusion: 'success',
+  html_url: 'https://github.com/owner/repo/actions/runs/8',
+  display_title: `release recovery ${SHA} close-issues`,
+  event: 'workflow_dispatch',
+  name: 'release',
+  head_sha: PARENT,
+  run_attempt: 1,
 }
 
 describe('verified release recovery', () => {
@@ -987,6 +1083,80 @@ describe('verified release recovery', () => {
       }
     },
   )
+
+  it('confirms closeout after fifty-plus later workflow runs spanning pages', () => {
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: recoveryCloseoutFixture([...unrelatedRecoveryRuns(105), closeoutRecoveryRun]),
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toMatchObject({ closeout_issues: '', closeout_completed: 'true' })
+    expect(result.reason).toMatch(/already completed/u)
+  })
+
+  it.each([
+    ['truncated', { recoveryTotalCount: 250 }],
+    [
+      'unavailable',
+      {
+        recoveryTotalCount: 250,
+        recoveryPageError: {
+          page: 2,
+          result: { status: 1, stdout: '', stderr: 'HTTP 503: recovery history unavailable' },
+        },
+      },
+    ],
+  ] as const)(
+    'fails closed when recovery history is %s before closeout proof',
+    (_label, recovery) => {
+      const result = check({
+        sha: SHA,
+        stage: 'close-issues',
+        command: recoveryCloseoutFixture(unrelatedRecoveryRuns(100), recovery),
+      })
+      expect(result.code).toBe(1)
+      expect(result.outputs).toEqual({})
+      expect(result.errors.join(' ')).toMatch(/closeout completion .* could not be confirmed/u)
+    },
+  )
+
+  it('stops recovery history paging at the original release run', () => {
+    const calls: string[][] = []
+    const base = recoveryCloseoutFixture(
+      [
+        ...unrelatedRecoveryRuns(105),
+        {
+          id: 4,
+          status: 'completed',
+          conclusion: 'success',
+          display_title: 'validation before the release',
+          event: 'workflow_dispatch',
+          name: 'release',
+          head_sha: PARENT,
+        },
+      ],
+      { recoveryTotalCount: 500 },
+    )
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: (command, args) => {
+        calls.push([command, ...args])
+        return base(command, args)
+      },
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toMatchObject({ closeout_issues: '7', closeout_completed: 'false' })
+    expect(
+      calls.filter(
+        (call) =>
+          call[0] === 'gh' &&
+          call[1] === 'api' &&
+          (call[2] ?? '').includes('/actions/workflows/release.yml/runs?'),
+      ),
+    ).toHaveLength(2)
+  })
 
   it('fails closed when the close-issues job history is unreadable and no other proof exists', () => {
     const result = check({
