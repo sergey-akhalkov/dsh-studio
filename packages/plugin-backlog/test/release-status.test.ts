@@ -2026,6 +2026,67 @@ describe('release reconciliation', () => {
     })
   })
 
+  it('records and escalates a confirmed CI failure when recovery history is unavailable before the tag', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))
+    const stub = fixture({
+      remoteMain: COMMIT,
+      run: {
+        databaseId: 5,
+        status: 'completed',
+        conclusion: 'failure',
+        url: 'https://github.com/owner/repo/actions/runs/5',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+      jobs: {
+        '5:1': [{ name: 'publish', status: 'completed', conclusion: 'failure' }],
+      },
+      recoveryPageError: {
+        page: 1,
+        result: { exitCode: 1, stdout: '', stderr: 'HTTP 503: recovery history unavailable' },
+      },
+    })
+    const observation = await observeRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(observation.phase).toBe('failed')
+    expect(observation.recoveryStage).toBe('publish')
+    expect(observation.workflowRun).toMatchObject({ id: 5, conclusion: 'failure' })
+    expect(observation.uncertain).toContain('workflow')
+    expect(observation.state).toMatchObject({
+      phase: 'failed',
+      workflowRun: { id: 5, conclusion: 'failure' },
+      lastErrorStage: 'ci',
+    })
+    if (observation.state === undefined) throw new Error('expected an observed release state')
+    expect(releaseMonitorDecision(observation.state, NOW)).toMatchObject({ decision: 'escalate' })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.phase).toBe('failed')
+    expect(result.observation.recoveryStage).toBe('publish')
+    expect(result.decision?.decision).toBe('escalate')
+    expect(result.incident?.status).toBe('created')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      workflowRun: { id: 5, conclusion: 'failure' },
+      lastErrorStage: 'ci',
+    })
+  })
+
   it('persists and escalates a confirmed CI failure while the Release view is uncertain', async () => {
     const root = await tempRoot()
     await updateReleaseState(root, () =>
@@ -2380,7 +2441,7 @@ describe('release reconciliation', () => {
       },
     ],
   ] as const)(
-    'keeps the last confirmed phase and no closeout recovery stage when recovery history is %s before proof',
+    'records a confirmed CI failure and its closeout recovery stage when recovery history is %s before proof',
     async (_label, recovery) => {
       const root = await tempRoot()
       await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))
@@ -2413,13 +2474,63 @@ describe('release reconciliation', () => {
         repository: 'owner/repo',
         now: NOW,
       })
-      expect(result.phase).toBe('ci_pending')
-      expect(result.observation.recoveryStage).toBeUndefined()
+      expect(result.phase).toBe('failed')
+      expect(result.observation.recoveryStage).toBe('close-issues')
+      expect(result.observation.workflowRun).toMatchObject({ id: 5, conclusion: 'failure' })
       expect(result.observation.uncertain).toContain('workflow')
-      expect(result.reason).toContain('could not be confirmed')
-      expect(await readReleaseState(root)).toMatchObject({ phase: 'ci_pending' })
+      expect(result.reason).toContain('concluded failure')
+      expect(result.decision?.decision).toBe('escalate')
+      expect(result.incident?.status).toBe('created')
+      expect(await readReleaseState(root)).toMatchObject({
+        phase: 'failed',
+        workflowRun: { id: 5, conclusion: 'failure' },
+        lastErrorStage: 'ci',
+      })
     },
   )
+
+  it('keeps the last confirmed phase and no closeout recovery stage when recovery history is unavailable before closeout proof', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => stateFixture({ phase: 'published' }))
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      release: {},
+      run: {
+        databaseId: 5,
+        status: 'completed',
+        conclusion: 'success',
+        url: 'https://github.com/owner/repo/actions/runs/5',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+      jobs: {
+        '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+      },
+      issues: { 7: { number: 7, state: 'CLOSED', labels: [] } },
+      recoveryPageError: {
+        page: 1,
+        result: { exitCode: 1, stdout: '', stderr: 'HTTP 503: recovery history unavailable' },
+      },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.phase).toBe('published')
+    expect(result.observation.recoveryStage).toBeUndefined()
+    expect(result.observation.uncertain).toContain('workflow')
+    expect(result.reason).toContain('could not be confirmed')
+    expect(result.decision?.decision).toBe('observe')
+    expect(result.incident).toBeUndefined()
+    expect(await readReleaseState(root)).toMatchObject({ phase: 'published' })
+  })
 
   it('stops recovery history paging at the original release run', async () => {
     const root = await tempRoot()
