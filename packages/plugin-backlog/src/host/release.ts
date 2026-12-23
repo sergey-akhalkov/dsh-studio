@@ -318,10 +318,18 @@ export function proposalSummary(text: string): string {
 
 /** Explicit unresolved compatibility concerns recorded in commit or proposal text. */
 function compatibilityConcerns(text: string): string[] {
+  const rawLines = text.split(/\r?\n/u)
+  const lines = markdownProseLines(text)
+  const continuation = declarationContinuation(rawLines, lines)
   const concerns: string[] = []
-  for (const line of markdownProseLines(text)) {
-    const match = /^(?:unresolved\s+)?compatibility concern:\s*(.+)$/iu.exec(declarationLine(line))
-    if (match?.[1] !== undefined && match[1].trim() !== '') concerns.push(match[1].trim())
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? ''
+    const match = /^(?:unresolved\s+)?compatibility concern:\s*(.*)$/iu.exec(declarationLine(line))
+    if (match === null) continue
+    const listMarker = LIST_MARKER.exec(line)
+    const listIndent = listMarker === null ? undefined : (listMarker[1] ?? '').length
+    const concern = continuation(index, match[1] ?? '', listIndent).trim()
+    if (concern !== '') concerns.push(concern)
   }
   return concerns
 }
@@ -367,11 +375,12 @@ function declarationLine(line: string): string {
   return declarationProse(line.replace(LIST_MARKER, ''))
 }
 
-/** Whether text carries an explicit non-negated BREAKING declaration. */
-function hasBreakingDeclaration(text: string): boolean {
-  const rawLines = text.split(/\r?\n/u)
-  const lines = markdownProseLines(text)
-  const continuation = (index: number, initial: string, listIndent?: number): string => {
+/** Extends an empty declaration with prose from the following lines of the same list item. */
+function declarationContinuation(
+  rawLines: readonly string[],
+  lines: readonly string[],
+): (index: number, initial: string, listIndent?: number) => string {
+  return (index, initial, listIndent) => {
     let combined = initial
     if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '') return combined
     for (let nextIndex = index + 1; nextIndex < lines.length; nextIndex += 1) {
@@ -391,6 +400,13 @@ function hasBreakingDeclaration(text: string): boolean {
     }
     return combined
   }
+}
+
+/** Whether text carries an explicit non-negated BREAKING declaration. */
+function hasBreakingDeclaration(text: string): boolean {
+  const rawLines = text.split(/\r?\n/u)
+  const lines = markdownProseLines(text)
+  const continuation = declarationContinuation(rawLines, lines)
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? ''
     const listMarker = LIST_MARKER.exec(line)
@@ -1176,6 +1192,7 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   for (const directory of [...archived].sort()) {
     const proposal = await readRevisionFile(input.git, head, `${directory}/proposal.md`, options)
     recordedConcerns.push(...compatibilityConcerns(proposal))
+    const supportingTexts: string[] = []
     for (const artifact of ['design.md', 'tasks.md']) {
       const shownArtifact = await input.git.run(
         'git',
@@ -1190,6 +1207,7 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
         })
       }
       recordedConcerns.push(...compatibilityConcerns(shownArtifact.stdout))
+      supportingTexts.push(shownArtifact.stdout)
     }
     const listed = await input.git.run(
       'git',
@@ -1229,7 +1247,7 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     // Each delta is classified on its own, and removal wins unconditionally
     // over an addition in another delta: no joined text can hide a removal.
     let addsCapability = false
-    let breaking = false
+    let breaking = supportingTexts.some((text) => hasBreakingDeclaration(text))
     let removal: string | undefined
     for (const text of [proposal, ...deltaTexts.values()]) {
       const classified = classifyChangeText(text)

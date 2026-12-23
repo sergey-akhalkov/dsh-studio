@@ -1746,6 +1746,117 @@ describe('release window planning', () => {
 
   it.each([
     [
+      'wrapped continuation',
+      '- **Unresolved compatibility concern:**\n  Legacy clients will fail.\n',
+    ],
+    [
+      'blank-line continuation',
+      '- **Unresolved compatibility concern:**\n\n  Legacy clients will fail.\n',
+    ],
+  ])(
+    'blocks a multiline Markdown compatibility concern in an archived proposal through public planning (%s)',
+    async (_label, declaration) => {
+      const fixture = scenarioFixture({
+        commits: [{ sha: DIRECT, subject: 'feat: extend CLI' }],
+        archived: [
+          {
+            directory: 'openspec/changes/archive/2026-12-22-alpha',
+            proposal: `# Proposal\n\n## What Changes\n\n${declaration}`,
+            specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- the new API\n' },
+          },
+        ],
+      })
+      const plan = await planReleaseWindow({
+        appLogin: 'app/dsh-agent',
+        appAccountId: 4242,
+        root: ROOT,
+        git: fixture.git,
+        gh: fixture.gh,
+        runner: fixture.runner,
+        token: 'token',
+      })
+      expect(plan.decision, plan.reason).toBe('blocked')
+      expect(plan.classification).toBe('breaking')
+      expect(plan.bump).toBeUndefined()
+      expect(plan.version).toBeUndefined()
+      expect(plan.blockers.join(' ')).toContain('Legacy clients will fail.')
+    },
+  )
+
+  it.each([
+    ['unmarked continuation', 'Unresolved compatibility concern:\nLegacy clients will fail.'],
+    [
+      'wrapped Markdown list item',
+      '- **Unresolved compatibility concern:**\n  Legacy clients will fail.',
+    ],
+  ])(
+    'blocks a multiline compatibility concern in a commit body through public planning (%s)',
+    async (_label, body) => {
+      const fixture = scenarioFixture({
+        commits: [{ sha: DIRECT, subject: 'feat: extend CLI', body }],
+      })
+      const plan = await planReleaseWindow({
+        appLogin: 'app/dsh-agent',
+        appAccountId: 4242,
+        root: ROOT,
+        git: fixture.git,
+        gh: fixture.gh,
+        runner: fixture.runner,
+        token: 'token',
+      })
+      expect(plan.decision, plan.reason).toBe('blocked')
+      expect(plan.classification).toBe('breaking')
+      expect(plan.bump).toBeUndefined()
+      expect(plan.version).toBeUndefined()
+      expect(plan.reason).toContain('Legacy clients will fail.')
+    },
+  )
+
+  it.each([
+    [
+      'a sibling list item',
+      '# Proposal\n\n## What Changes\n\n- **Unresolved compatibility concern:**\n- Update the installation guide.\n',
+    ],
+    [
+      'a heading',
+      '# Proposal\n\n## What Changes\n\nUnresolved compatibility concern:\n## Notes\nLegacy clients will fail.\n',
+    ],
+    [
+      'an HTML comment',
+      '# Proposal\n\n## What Changes\n\nUnresolved compatibility concern:\n<!-- none -->\nLegacy clients will fail.\n',
+    ],
+    [
+      'a fenced block',
+      '# Proposal\n\n## What Changes\n\nUnresolved compatibility concern:\n~~~text\nLegacy clients will fail.\n~~~\n',
+    ],
+  ])('does not continue an empty compatibility concern across %s', async (_label, proposal) => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-docs',
+          proposal,
+          specs: { 'specs/core/spec.md': '## MODIFIED Requirements\n\n- requirement changed\n' },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision, plan.reason).toBe('planned')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.bump).toBe('patch')
+    expect(plan.version).toBe('6.1.1')
+  })
+
+  it.each([
+    [
       'an archived proposal',
       {
         proposal:
@@ -1834,6 +1945,98 @@ describe('release window planning', () => {
     expect(plan.version).toBeUndefined()
     expect(plan.reason).toContain('real clients would fail')
     expect(plan.reason).not.toContain('old clients would fail')
+  })
+
+  it.each([
+    [
+      'design.md',
+      {
+        design:
+          '# Design\n\n## Risks / Trade-offs\n\n- **BREAKING CHANGE:** The legacy export API has been removed.\n',
+      },
+    ],
+    [
+      'tasks.md',
+      {
+        tasks: '# Tasks\n\n- **BREAKING CHANGE:** The legacy export API has been removed.\n',
+      },
+    ],
+  ] as const)(
+    'blocks an explicit breaking declaration in archived %s through public planning',
+    async (_label, extra) => {
+      const fixture = scenarioFixture({
+        commits: DIRECT_COMMIT,
+        archived: [
+          {
+            directory: 'openspec/changes/archive/2026-12-22-alpha',
+            proposal: '# Proposal\n\n## What Changes\n\n- the new export API\n',
+            specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- the new API\n' },
+            ...extra,
+          },
+        ],
+      })
+      const plan = await planReleaseWindow({
+        appLogin: 'app/dsh-agent',
+        appAccountId: 4242,
+        root: ROOT,
+        git: fixture.git,
+        gh: fixture.gh,
+        runner: fixture.runner,
+        token: 'token',
+      })
+      expect(plan.decision, plan.reason).toBe('blocked')
+      expect(plan.classification).toBe('breaking')
+      expect(plan.bump).toBeUndefined()
+      expect(plan.version).toBeUndefined()
+      expect(plan.blockers.join(' ')).toContain('alpha declares a breaking change')
+    },
+  )
+
+  it.each([
+    [
+      'a negated design declaration',
+      { design: '# Design\n\n## Risks / Trade-offs\n\n- **BREAKING CHANGE:** None.\n' },
+    ],
+    [
+      'a fenced design example',
+      {
+        design:
+          '# Design\n\n## Risks / Trade-offs\n\n~~~text\n- **BREAKING CHANGE:** The legacy export API has been removed.\n~~~\n',
+      },
+    ],
+    ['a negated tasks declaration', { tasks: '# Tasks\n\n- **BREAKING CHANGE:** None.\n' }],
+    [
+      'a fenced tasks example',
+      {
+        tasks:
+          '# Tasks\n\n~~~text\n- **BREAKING CHANGE:** The legacy export API has been removed.\n~~~\n',
+      },
+    ],
+  ] as const)('does not block on %s in archived supporting artifacts', async (_label, extra) => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-alpha',
+          proposal: '# Proposal\n\n## What Changes\n\n- the new export API\n',
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- the new API\n' },
+          ...extra,
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision, plan.reason).toBe('planned')
+    expect(plan.classification).toBe('feature')
+    expect(plan.bump).toBe('minor')
+    expect(plan.version).toBe('6.2.0')
   })
 
   it('ignores an empty None capability template when classifying a maintenance window', async () => {
