@@ -469,184 +469,42 @@ const FUNCTION_WORDS = new Set(`
   `
     .split(/\s+/u)
     .filter((word) => word !== ''));
-/** Closed-class determiners, pronouns, and auxiliaries that can introduce a product name. */
-const SENTENCE_LEADING_FUNCTION_WORDS = new Set(`
-  a an the this that these those your his her its our their whose which what whatever whichever whoever whomever
-  some any all both each every either neither no none much many more most few fewer fewest little less least several such another other others own
-  i me myself we us ourselves you yourself yourselves he him himself she hers herself it itself they them themselves who whom
-  be am is are was were been being have has had having do does did doing done will would shall should can could may might must ought
-  `
-    .split(/\s+/u)
-    .filter((word) => word !== ''));
-/**
- * Inflected release-change verbs that can introduce a product name
- * (`Added Windows Server`, `Updating Microsoft Excel`). Base forms that can
- * start product names (`Open WebUI`, `Process Explorer`) are deliberately
- * absent; `restore` stays for the imperative `Restore Windows Server support.`
- * Base `update` is absent so `Update Manager update.` stays product-only.
- */
-const SENTENCE_LEADING_VERBS = new Set(`
-  adds added adding
-  allows allowed allowing
-  applies applied applying
-  archives archived archiving
-  avoids avoided avoiding
-  bumps bumped bumping
-  cancels canceled cancelled canceling cancelling
-  changes changed changing
-  checks checked checking
-  cleans cleaned cleaning
-  closes closed closing
-  configures configured configuring
-  corrects corrected correcting
-  creates created creating
-  decodes decoded decoding
-  defers deferred deferring
-  deletes deleted deleting
-  detects detected detecting
-  disables disabled disabling
-  downloads downloaded downloading
-  drops dropped dropping
-  enables enabled enabling
-  encodes encoded encoding
-  ensures ensured ensuring
-  excludes excluded excluding
-  exports exported exporting
-  extends extended extending
-  fetches fetched fetching
-  filters filtered filtering
-  finishes finished finishing
-  fixes fixed fixing
-  formats formatted formatting
-  generates generated generating
-  handles handled handling
-  hides hidden hiding hid
-  ignores ignored ignoring
-  implements implemented implementing
-  imports imported importing
-  improves improved improving
-  includes included including
-  increases increased increasing
-  installs installed installing
-  introduces introduced introducing
-  invalidates invalidated invalidating
-  limits limited limiting
-  loads loaded loading
-  locks locked locking
-  logs logged logging
-  makes made making
-  manages managed managing
-  marks marked marking
-  matches matched matching
-  merges merged merging
-  migrates migrated migrating
-  modernizes modernized modernizing
-  moves moved moving
-  normalizes normalized normalizing
-  opens opened opening
-  optimizes optimized optimizing
-  organizes organized organizing
-  parses parsed parsing
-  prevents prevented preventing
-  prints printed printing
-  processes processed processing
-  protects protected protecting
-  provides provided providing
-  publishes published publishing
-  pushes pushed pushing
-  records recorded recording
-  recovers recovered recovering
-  reduces reduced reducing
-  refactors refactored refactoring
-  refreshes refreshed refreshing
-  registers registered registering
-  rejects rejected rejecting
-  releases released releasing
-  removes removed removing
-  renames renamed renaming
-  renders rendered rendering
-  reorders reordered reordering
-  replaces replaced replacing
-  reports reported reporting
-  requests requested requesting
-  requires required requiring
-  resets resetting
-  resolves resolved resolving
-  restarts restarted restarting
-  restore restores restored restoring
-  restricts restricted restricting
-  resumes resumed resuming
-  retains retained retaining
-  returns returned returning
-  reuses reused reusing
-  reverts reverted reverting
-  reviews reviewed reviewing
-  rewrites rewrote rewritten rewriting
-  runs running ran
-  sanitizes sanitized sanitizing
-  saves saved saving
-  schedules scheduled scheduling
-  serializes serialized serializing
-  sets setting
-  shares shared sharing
-  shows showed shown showing
-  skips skipped skipping
-  sorts sorted sorting
-  splits splitting
-  starts started starting
-  stops stopped stopping
-  stores stored storing
-  submits submitted submitting
-  supports supported supporting
-  switches switched switching
-  syncs synced syncing
-  takes took taken taking
-  tests tested testing
-  tracks tracked tracking
-  translates translated translating
-  trims trimmed trimming
-  triggers triggered triggering
-  tries tried trying
-  updates updated updating
-  upgrades upgraded upgrading
-  uploads uploaded uploading
-  uses used using
-  validates validated validating
-  verifies verified verifying
-  writes wrote written writing
-  `
-    .split(/\s+/u)
-    .filter((word) => word !== ''));
-/**
- * A sentence-leading closed-class word or release-change verb can introduce a
- * product name (`The Windows Server`, `Added Windows Server`) without being
- * part of the product span itself.
- */
-function sentenceLeadingProse(word) {
-    const lower = word.toLowerCase().replace(/’/gu, "'");
-    return SENTENCE_LEADING_FUNCTION_WORDS.has(lower) || SENTENCE_LEADING_VERBS.has(lower);
+function latinLetters(word) {
+    return word.replace(/[^\p{L}]/gu, '');
 }
+function isLatinWord(word) {
+    return /^\p{Script=Latin}+(?:['’]\p{Script=Latin}+)*$/u.test(word);
+}
+function isAllUppercase(word) {
+    const letters = latinLetters(word);
+    return word.length >= 2 && letters === letters.toUpperCase() && /[A-Z]/u.test(letters);
+}
+/** A Latin word that starts with a capital letter and is not an ALL-UPPERCASE acronym. */
+function titleCaseLatinWord(word) {
+    return isLatinWord(word) && /^\p{Lu}/u.test(word) && !isAllUppercase(word);
+}
+/**
+ * A summary is meaningful English when at least two common English words and
+ * one lowercase substantive word remain after product-name runs are removed.
+ * Every maximal run of two or more consecutive Title-Case Latin words is a
+ * product name, including a sentence-leading word in that run: conservatively,
+ * `The GitHub App works.` therefore leaves one common word and is rejected,
+ * while `Fixed export.` and `A patch release.` still count as prose.
+ */
 function meaningfulEnglishSummary(summary) {
     const text = visibleText(summary.join(' '));
     const words = [...text.matchAll(/[\p{L}]+(?:['’][\p{L}]+)*/gu)];
     const productWords = new Set();
-    const capitalizedLatin = (word) => /^\p{Lu}\p{Script=Latin}*(?:['’]\p{Script=Latin}+)*$/u.test(word);
     for (let start = 0; start < words.length;) {
         let end = start + 1;
         while (end < words.length &&
-            capitalizedLatin(words[end - 1]?.[0] ?? '') &&
-            capitalizedLatin(words[end]?.[0] ?? '') &&
+            titleCaseLatinWord(words[end - 1]?.[0] ?? '') &&
+            titleCaseLatinWord(words[end]?.[0] ?? '') &&
             /^\s+$/u.test(text.slice((words[end - 1]?.index ?? 0) + (words[end - 1]?.[0].length ?? 0), words[end]?.index ?? 0))) {
             end += 1;
         }
         if (end - start >= 2) {
-            let productStart = start;
-            const lead = words[productStart]?.[0] ?? '';
-            const leadStart = words[productStart]?.index ?? 0;
-            const sentenceStart = start === 0 || /[.!?;:]\s*$/u.test(text.slice(0, leadStart));
-            if (sentenceStart && sentenceLeadingProse(lead))
-                productStart += 1;
-            for (let index = productStart; index < end; index += 1)
+            for (let index = start; index < end; index += 1)
                 productWords.add(index);
         }
         start = end;
@@ -664,14 +522,13 @@ function meaningfulEnglishSummary(summary) {
         previousEnd = start + word.length;
         if (productWords.has(index))
             continue;
-        if (!/^\p{Script=Latin}+(?:['’]\p{Script=Latin}+)*$/u.test(word)) {
-            foreignLetters += word.replace(/[^\p{L}]/gu, '').length;
+        if (!isLatinWord(word)) {
+            foreignLetters += latinLetters(word).length;
             continue;
         }
-        const letters = word.replace(/[^\p{L}]/gu, '');
+        const letters = latinLetters(word);
         const startsUpper = /^\p{Lu}/u.test(word);
-        const allUpper = word.length >= 2 && letters === letters.toUpperCase() && /[A-Z]/u.test(letters);
-        if (allUpper || (startsUpper && !sentenceStart && word.length > 1)) {
+        if (isAllUppercase(word) || (startsUpper && !sentenceStart && word.length > 1)) {
             continue;
         }
         proseLetters += letters.length;
