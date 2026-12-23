@@ -1609,6 +1609,65 @@ describe('bounded diagnostic records', () => {
     expect(weightedMatched(first) + (first.omittedMatched ?? 0)).toBe(42)
   })
 
+  it('restores the subject and summary when omitting evaluations frees space at 42 and 76 rows', () => {
+    const runRows = (count: number): TriggerEvaluationRecord[] =>
+      Array.from({ length: count }, (_, index) => ({
+        id: `definition:spec-review-${'r'.repeat(24)}-${String(index)}`,
+        matched: true,
+        reason: 'run-created',
+        runId: `run-spec-${'x'.repeat(20)}-${String(index)}`,
+      }))
+    const errorRows = (count: number): TriggerEvaluationRecord[] =>
+      Array.from({ length: count }, (_, index) => ({
+        id: `definition:task-review-${'e'.repeat(24)}-${String(index)}`,
+        matched: false,
+        reason: 'error',
+      }))
+    const ordinaryRows = (count: number): TriggerEvaluationRecord[] =>
+      Array.from({ length: count }, (_, index) => ({
+        id: `definition:ordinary-${'o'.repeat(24)}-${String(index)}`,
+        matched: false,
+        reason: 'event-mismatch',
+      }))
+    const matchedOrdinaryRows = Array.from({ length: 30 }, () => ({
+      id: `definition:retro-ordinary-${'m'.repeat(80)}`,
+      matched: true,
+      reason: 'would-fire',
+      detail: 'would '.repeat(50),
+    }))
+    const cases: Array<[number, TriggerEvaluationRecord[]]> = [
+      [42, [...runRows(3), ...errorRows(5), ...ordinaryRows(34)]],
+      [
+        76,
+        [...runRows(12), ...errorRows(8), ...ordinaryRows(26), ...matchedOrdinaryRows],
+      ],
+    ]
+    const journal = new Journal()
+    for (const [count, triggers] of cases) {
+      expect(triggers).toHaveLength(count)
+      const { record } = journal.record(
+        recordInput(triggers, {
+          kind: 'tools/result',
+          subject: 'read',
+          callId: 'call-1',
+          ok: true,
+          summary: 'read ok; output omitted',
+        }),
+      )
+      expect(recordBytes(record)).toBeLessThanOrEqual(MAX_RECORD_BYTES)
+      expect(record.subject).toBe('read')
+      if (record.summary !== 'read ok; output omitted') {
+        expect(
+          recordBytes({ ...record, summary: 'read ok; output omitted' }),
+        ).toBeGreaterThan(MAX_RECORD_BYTES)
+      }
+      expect(record.callId).toBe('call-1')
+      expect(record.ok).toBe(true)
+      expect(record.omittedCount ?? 0).toBeGreaterThan(0)
+      expect(record.truncated).toBe(true)
+    }
+  })
+
   it('keeps distinct run links exact and omits whole rows for 76 run-linked evaluations', () => {
     const triggers: TriggerEvaluationRecord[] = Array.from({ length: 76 }, (_, index) => ({
       id: `definition:run-${'r'.repeat(22)}-${String(index)}`,

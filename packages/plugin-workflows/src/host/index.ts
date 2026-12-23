@@ -8397,14 +8397,12 @@ export function apply(
             syntheticCloseTurns.delete(closeStepEpochKey(activeWorkspace, sessionId, payload.turn))
           }
           const warningHealth = healthFor(activeWorkspace)
-          const closeWarning = warningHealth.snapshot().closeWarning
+          const closeWarning = warningHealth.closeWarningFor(sessionId)
           if (
             closeWarning !== undefined &&
-            (closeWarning.session !== sessionId ||
-              closeWarning.turn !== payload.turn ||
-              !syntheticPendingStep)
+            (closeWarning.turn !== payload.turn || !syntheticPendingStep)
           ) {
-            warningHealth.clearCloseWarning()
+            warningHealth.clearCloseWarning(sessionId)
           }
           if (!syntheticPendingStep) bumpExternalActivity(activeWorkspace, sessionId)
           recoveredTurns.delete(sessionId)
@@ -21755,13 +21753,9 @@ export function apply(
           finalizeTimeoutObligations(workspace, sessionId, closePriorTurn)
         }
         const warningHealth = healthFor(workspace)
-        const existingWarning = warningHealth.snapshot().closeWarning
-        if (
-          existingWarning !== undefined &&
-          existingWarning.session === sessionId &&
-          existingWarning.turn !== turn
-        ) {
-          warningHealth.clearCloseWarning()
+        const existingWarning = warningHealth.closeWarningFor(sessionId)
+        if (existingWarning !== undefined && existingWarning.turn !== turn) {
+          warningHealth.clearCloseWarning(sessionId)
         }
         const generation = sessionGeneration(sessionId)
         const requestKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`

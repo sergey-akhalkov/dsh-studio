@@ -38,7 +38,10 @@ export interface HealthFile {
   readonly triggerCount: number
   readonly lastErrorAt?: number
   readonly lastError?: string
+  /** The newest active warning, kept for health-file readers. */
   readonly closeWarning?: ClosePreparationWarning
+  /** Every active session's warning; absent when none is active. */
+  readonly closeWarnings?: readonly ClosePreparationWarning[]
 }
 
 export type HealthState = 'listener-down' | 'journal-readonly' | 'waiting' | 'healthy'
@@ -117,7 +120,8 @@ export function sanitizeCloseWarning(warning: ClosePreparationWarning): ClosePre
  * throws into an event listener, and the self-check never rejects.
  */
 export class WorkflowHealth {
-  private state: HealthFile
+  private state: Omit<HealthFile, 'closeWarning' | 'closeWarnings'>
+  private readonly closeWarnings = new Map<string, ClosePreparationWarning>()
   private readonly path: string
   private readonly now: () => number
   private readonly intervalMs: number
@@ -183,15 +187,26 @@ export class WorkflowHealth {
 
   /** Publish the current bounded close-preparation warning. */
   setCloseWarning(warning: ClosePreparationWarning): void {
-    this.state = { ...this.state, closeWarning: sanitizeCloseWarning(warning) }
+    const sanitized = sanitizeCloseWarning(warning)
+    this.closeWarnings.delete(sanitized.session)
+    this.closeWarnings.set(sanitized.session, sanitized)
     void this.persist()
   }
 
-  /** Clear the current close-preparation warning after recovery. */
-  clearCloseWarning(): void {
-    if (this.state.closeWarning === undefined) return
-    const { closeWarning: _closeWarning, ...rest } = this.state
-    this.state = rest
+  /** The active close-preparation warning for one session, if any. */
+  closeWarningFor(session: string): ClosePreparationWarning | undefined {
+    const warning = this.closeWarnings.get(session)
+    return warning === undefined ? undefined : { ...warning }
+  }
+
+  /** Clear one session's warning, or every warning when no session is named. */
+  clearCloseWarning(session?: string): void {
+    if (session === undefined) {
+      if (this.closeWarnings.size === 0) return
+      this.closeWarnings.clear()
+    } else if (!this.closeWarnings.delete(session)) {
+      return
+    }
     void this.persist()
   }
 
@@ -227,13 +242,21 @@ export class WorkflowHealth {
     return hasMatchedEvent ? 'healthy' : 'waiting'
   }
 
-  /** A copy of the published fields. */
-  snapshot(): HealthFile {
+  /** A copy of the published fields, optionally scoped to one session. */
+  snapshot(session?: string): HealthFile {
+    const warnings =
+      session === undefined
+        ? [...this.closeWarnings.values()]
+        : [...(this.closeWarnings.has(session)
+            ? [this.closeWarnings.get(session) as ClosePreparationWarning]
+            : [])]
+    const newest = warnings.at(-1)
     return {
       ...this.state,
-      ...(this.state.closeWarning === undefined
-        ? {}
-        : { closeWarning: { ...this.state.closeWarning } }),
+      ...(newest === undefined ? {} : { closeWarning: { ...newest } }),
+      ...(session === undefined && warnings.length > 0
+        ? { closeWarnings: warnings.map((warning) => ({ ...warning })) }
+        : {}),
     }
   }
 
@@ -250,7 +273,7 @@ export class WorkflowHealth {
   }
 
   private persist(): Promise<void> {
-    const text = `${JSON.stringify(this.state)}\n`
+    const text = `${JSON.stringify(this.snapshot())}\n`
     this.chain = this.chain.then(() => this.write(this.path, text)).catch(() => undefined)
     return this.chain
   }

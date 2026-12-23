@@ -1363,6 +1363,164 @@ describe('Workflows session view interaction', () => {
     expect(tracker.violations).toEqual([])
   })
 
+  it('reads host-shaped incomplete counts on the overview and both definition pages', async () => {
+    const runtime = createRuntime()
+    const module = runtime.load() as {
+      WorkflowsView?: (props: Record<string, unknown>) => unknown
+    }
+    const taskReview = {
+      ...DEFINITION,
+      id: 'task-review',
+      name: 'Task review',
+      trigger: {
+        kind: 'fs.change',
+        match: { path: 'openspec/changes/**' },
+        mode: 'shadow',
+        dedupe: 'path+content-hash',
+      },
+    }
+    const definitions = [DEFINITION, taskReview]
+    // The host puts omitted diagnostics at the top level and `incomplete` next to counts.
+    const hostTriggers = {
+      session: 'session-1',
+      omittedCount: 4,
+      omittedMatched: 2,
+      triggers: [
+        {
+          id: 'definition:change-intake',
+          event: 'turn.stopping',
+          filter: {},
+          mode: 'active',
+          dedupe: 'turn',
+          source: 'workflow-definition',
+          incomplete: true,
+          counts: { matched: 5, total: 7 },
+        },
+        {
+          id: 'definition:task-review',
+          event: 'fs.change',
+          filter: {},
+          mode: 'shadow',
+          dedupe: 'path+content-hash',
+          source: 'workflow-definition',
+          incomplete: true,
+          counts: { matched: 0, total: 0 },
+        },
+      ],
+    }
+    const tracker = installFetch((url) => {
+      if (url.includes('/api/workflows/mutation-receipts')) {
+        return json({ session: 'session-1', receipts: [] })
+      }
+      if (url.includes('/api/workflows/health')) return json(HEALTH)
+      if (url.includes('/api/workflows/phases')) return json({ session: 'session-1', steps: [] })
+      if (url.includes('/api/workflows/definitions')) {
+        if (!url.includes('id=')) return json({ definitions })
+        const document = url.includes('id=task-review') ? taskReview : DEFINITION
+        return json({ definition: document, revision: null, source: 'shipped' })
+      }
+      if (url.includes('/api/workflows/triggers')) return json(hostTriggers)
+      if (url.includes('/api/workflows/runs') && url.includes('stats=1')) return json(STATS)
+      if (url.includes('/api/workflows/events')) return json(HISTORY)
+      if (url.includes('/api/workflows/runs')) return json({ runs: [] })
+      throw new Error(`unexpected request ${url}`)
+    })
+    const view = module.WorkflowsView
+    if (view === undefined) throw new Error('WorkflowsView is not exported')
+    const render = (): unknown => view({ sessionId: 'session-1', t: (key: string) => key })
+    let tree = await runtime.settle(render)
+    let body = renderText(tree)
+    expect(body).toContain('5 / 7 overview.firings · overview.incomplete')
+    expect(body).toContain('overview.omitted: 4 · overview.omittedMatched: 2')
+    expect(body).not.toContain('0 / 0 overview.firings')
+
+    ;(workflowButton(tree, 'change-intake')?.props.onClick as (() => void) | undefined)?.()
+    tree = await runtime.settle(render)
+    expect(renderText(tree)).toContain('5 / 7 overview.firings · overview.incomplete')
+
+    ;(button(tree, 'workflow.back')?.props.onClick as (() => void) | undefined)?.()
+    tree = runtime.commit(render)
+    ;(workflowButton(tree, 'task-review')?.props.onClick as (() => void) | undefined)?.()
+    tree = await runtime.settle(render)
+    body = renderText(tree)
+    expect(body).toContain('workflow.firings')
+    expect(body).toContain('overview.incomplete')
+    expect(body).not.toContain('0 / 0 overview.firings')
+    expect(tracker.violations).toEqual([])
+  })
+
+  it('shows no previous-session warning on the first commit after a session switch', async () => {
+    const runtime = createRuntime()
+    const module = runtime.load() as {
+      WorkflowsView?: (props: Record<string, unknown>) => unknown
+    }
+    const warning = {
+      session: 'session-1',
+      turn: 4,
+      phase: 'evaluating',
+      elapsedMs: 30_000,
+      processedChanges: 15,
+      totalChanges: 18,
+      queueWaitMs: 1_200,
+      reason: 'timeout',
+    }
+    const tracker = installFetch((url) => {
+      const other = url.includes('session=session-2')
+      if (url.includes('/api/workflows/health')) {
+        return json(
+          other ? { ...HEALTH, session: 'session-2' } : { ...HEALTH, closeWarning: warning },
+        )
+      }
+      if (url.includes('/api/workflows/mutation-receipts')) {
+        return json({ session: other ? 'session-2' : 'session-1', receipts: [] })
+      }
+      if (url.includes('/api/workflows/phases')) {
+        return json({ session: other ? 'session-2' : 'session-1', steps: [] })
+      }
+      if (url.includes('/api/workflows/definitions')) {
+        if (other) return json({ definitions: [] })
+        return url.includes('id=')
+          ? json({ definition: DEFINITION, revision: null, source: 'shipped' })
+          : json({ definitions: [DEFINITION] })
+      }
+      if (url.includes('/api/workflows/triggers')) {
+        return json(other ? { session: 'session-2', triggers: [] } : TRIGGERS)
+      }
+      if (url.includes('/api/workflows/runs') && url.includes('stats=1')) {
+        return json(other ? { session: 'session-2', stats: { definitions: {} } } : STATS)
+      }
+      if (url.includes('/api/workflows/runs')) {
+        return json(other ? { session: 'session-2', runs: [] } : { runs: RUNS })
+      }
+      throw new Error(`unexpected request ${url}`)
+    })
+    const view = module.WorkflowsView
+    if (view === undefined) throw new Error('WorkflowsView is not exported')
+    let session = 'session-1'
+    const render = (): unknown => view({ sessionId: session, t: (key: string) => key })
+    let tree = await runtime.settle(render)
+    expect(renderText(tree)).toContain('health.closeWarning')
+    expect(
+      renderElements(tree).filter(
+        (element) => element.props['data-warning'] === 'close-preparation-timeout',
+      ),
+    ).toHaveLength(1)
+
+    session = 'session-2'
+    // The first commit renders before the session reset effect runs.
+    tree = runtime.commit(render)
+    const first = renderText(tree)
+    expect(first).toContain('state.loading')
+    expect(first).not.toContain('health.closeWarning')
+    expect(
+      renderElements(tree).some((element) => element.props['data-warning'] !== undefined),
+    ).toBe(false)
+    tree = await runtime.settle(render)
+    expect(renderText(tree)).not.toContain('health.closeWarning')
+    expect(renderText(tree)).toContain('overview.empty')
+    expect(tracker.violations).toEqual([])
+  })
+
   it('orders delegate and review runs newest first in the runs feed', async () => {
     const runtime = createRuntime()
     const module = runtime.load() as {

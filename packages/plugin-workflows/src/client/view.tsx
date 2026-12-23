@@ -1245,20 +1245,24 @@ export function WorkflowsView(props: {
     )
   }
 
+  const loaded = state.loaded
   let body: ReactNode
   if (state.phase === 'loading') {
     body = <LoadingLine t={t} />
   } else if (state.phase === 'error') {
     body = <ErrorLine message={state.message ?? ''} t={t} onRetry={() => load('initial')} />
+  } else if (loaded === undefined || loaded.health.session !== sessionId) {
+    // A session switch renders before its reset effect; never show another session's data.
+    body = <LoadingLine t={t} />
   } else {
     body = (
       <WorkflowsLoaded
-        loaded={state.loaded as Loaded}
+        loaded={loaded}
         t={t}
         sessionId={sessionId}
-        {...((state.loaded as Loaded).latestRuns === undefined
+        {...(loaded.latestRuns === undefined
           ? { latestRuns: {} }
-          : { latestRuns: (state.loaded as Loaded).latestRuns })}
+          : { latestRuns: loaded.latestRuns })}
         segment={segment}
         {...(definitionId === undefined ? {} : { definition: definitionId })}
         workflow={workflow}

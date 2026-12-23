@@ -472,6 +472,89 @@ describe('overview grouping and joins', () => {
     expect(complete).toContain('5 / 7 overview.firings')
     expect(complete).not.toContain('overview.incomplete')
   })
+
+  it('reads the host top-level incomplete for groups and definition pages and never prints 0 / 0 as exact', () => {
+    const module = loadModule()
+    // The host attaches `incomplete` at the trigger's top level next to counts.
+    const hostTriggers: Array<Record<string, unknown>> = [
+      {
+        id: 'definition:change-intake',
+        event: 'tool.pre-execute',
+        source: 'workflow-definition',
+        incomplete: true,
+        counts: { matched: 5, total: 7 },
+      },
+      {
+        id: 'definition:task-review',
+        event: 'fs.change',
+        source: 'workflow-definition',
+        incomplete: true,
+        counts: { matched: 0, total: 0 },
+      },
+    ]
+    const definitions = DEFINITIONS.filter(
+      (entry) => entry.id === 'change-intake' || entry.id === 'task-review',
+    )
+    const groups = (
+      module.groupByTrigger as (
+        definitions: readonly Record<string, unknown>[],
+        entries: readonly Record<string, unknown>[],
+      ) => Array<{ kind: string; firings?: Record<string, unknown> }>
+    )(definitions, hostTriggers)
+    expect(groups.find((group) => group.kind === 'tool.pre-execute')?.firings).toEqual({
+      matched: 5,
+      total: 7,
+      incomplete: true,
+    })
+    expect(groups.find((group) => group.kind === 'fs.change')?.firings).toEqual({
+      matched: 0,
+      total: 0,
+      incomplete: true,
+    })
+    const WorkflowOverview = module.WorkflowOverview as (props: Record<string, unknown>) => unknown
+    const body = text(
+      WorkflowOverview({
+        definitions,
+        triggers: hostTriggers,
+        runs: [],
+        omittedCount: 4,
+        omittedMatched: 2,
+        t: translate,
+        now: NOW,
+        onOpen: () => {},
+      }),
+    )
+    expect(body).toContain('5 / 7 overview.firings · overview.incomplete')
+    expect(body).toContain('overview.omitted: 4 · overview.omittedMatched: 2')
+    expect(body).not.toContain('0 / 0 overview.firings')
+
+    const WorkflowPage = module.WorkflowPage as (props: Record<string, unknown>) => unknown
+    const page = (definitionId: string, trigger: Record<string, unknown>): string =>
+      text(
+        WorkflowPage({
+          definitionId,
+          phase: 'ready',
+          document: DEFINITIONS.find((entry) => entry.id === definitionId),
+          trigger,
+          runs: { items: [] },
+          events: { items: [] },
+          t: translate,
+          now: NOW,
+          onBack: () => {},
+          onOpenRun: () => {},
+          onLoadRuns: () => {},
+          onLoadHistory: () => {},
+          onRetry: () => {},
+        }),
+      )
+    expect(page('change-intake', hostTriggers[0] as Record<string, unknown>)).toContain(
+      '5 / 7 overview.firings · overview.incomplete',
+    )
+    const empty = page('task-review', hostTriggers[1] as Record<string, unknown>)
+    expect(empty).toContain('workflow.firings')
+    expect(empty).toContain('overview.incomplete')
+    expect(empty).not.toContain('0 / 0 overview.firings')
+  })
 })
 
 describe('definition-scoped evaluation history', () => {

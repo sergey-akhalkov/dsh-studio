@@ -62,16 +62,28 @@ export function triggerText(trigger: DefinitionTriggerView | undefined, t: Trans
   return `${t('definitions.mode')}: ${trigger.mode ?? '—'} · ${t('triggers.filter')}: ${matchText(trigger.match)}`
 }
 
+/** One trigger's own counts, with the host's top-level incomplete attribution folded in. */
+function readTriggerCounts(trigger: TriggerView | undefined): TriggerCounts | undefined {
+  if (trigger?.counts === undefined) return undefined
+  return trigger.incomplete === true || trigger.counts.incomplete === true
+    ? { ...trigger.counts, incomplete: true }
+    : trigger.counts
+}
+
 /** One definition's own evaluation counts, never a base catalog trigger's. */
 export function triggerCountsFor(
   triggers: readonly TriggerView[],
   definitionId: string,
 ): TriggerCounts | undefined {
   const found = triggers.find((trigger) => trigger.id === definitionEvaluationId(definitionId))
-  if (found?.counts === undefined) return undefined
-  return found.incomplete === true || found.counts.incomplete === true
-    ? { ...found.counts, incomplete: true }
-    : found.counts
+  return readTriggerCounts(found)
+}
+
+/** The firings label; an incomplete total with no retained rows is unknown, never 0 / 0. */
+export function firingsText(counts: TriggerCounts, t: Translate): string {
+  const incomplete = counts.incomplete === true
+  if (incomplete && counts.total === 0) return t('overview.incomplete')
+  return `${String(counts.matched)} / ${String(counts.total)} ${t('overview.firings')}${incomplete ? ` · ${t('overview.incomplete')}` : ''}`
 }
 
 export interface WorkflowBucket {
@@ -487,7 +499,7 @@ export function WorkflowOverview(props: {
                   tone="quiet"
                   {...(group.firings.incomplete === true ? { 'data-incomplete': 'true' } : {})}
                 >
-                  {`${String(group.firings.matched)} / ${String(group.firings.total)} ${t('overview.firings')}${group.firings.incomplete === true ? ` · ${t('overview.incomplete')}` : ''}`}
+                  {firingsText(group.firings, t)}
                 </Tag>
               )}
             </div>
@@ -817,7 +829,7 @@ export function WorkflowPage(props: {
   const { definitionId, document, t } = props
   const [overlayRunId, setOverlayRunId] = useState<string>()
   const [canvasSelection, setCanvasSelection] = useState<string>()
-  const counts = props.trigger?.counts
+  const counts = readTriggerCounts(props.trigger)
   const risk = document?.risk ?? document?.settings?.risk
   const gateOwnership = document?.gateOwnership ?? document?.settings?.gateOwnership
   const chain = architectureChain(document?.steps, t)
@@ -874,9 +886,7 @@ export function WorkflowPage(props: {
             <Fact
               label={t('workflow.firings')}
               value={
-                counts === undefined
-                  ? t('workflow.countsUnavailable')
-                  : `${String(counts.matched)} / ${String(counts.total)} ${t('overview.firings')}${counts.incomplete === true ? ` · ${t('overview.incomplete')}` : ''}`
+                counts === undefined ? t('workflow.countsUnavailable') : firingsText(counts, t)
               }
             />
           </dl>

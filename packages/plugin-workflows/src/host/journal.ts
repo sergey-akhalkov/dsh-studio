@@ -432,6 +432,18 @@ export function capRecord(
 ): { record: JournalRecord; truncated: boolean } {
   const fits = (value: JournalRecord): boolean =>
     Buffer.byteLength(JSON.stringify(value), 'utf8') <= maxBytes
+  const restoreMetadata = (value: JournalRecord): JournalRecord => {
+    let restored = value
+    if (restored.subject !== record.subject) {
+      const withSubject = { ...restored, subject: record.subject }
+      if (fits(withSubject)) restored = withSubject
+    }
+    if (restored.summary !== record.summary) {
+      const withSummary = { ...restored, summary: record.summary }
+      if (fits(withSummary)) restored = withSummary
+    }
+    return restored
+  }
   if (fits(record)) return { record, truncated: false }
   let candidate: JournalRecord = { ...record, truncated: true }
   const baseOmittedCount = positiveCount(record.omittedCount)
@@ -508,7 +520,7 @@ export function capRecord(
       if (fits(rowFor(next))) kept.push(index)
     }
     const bounded = rowFor(kept)
-    if (fits(bounded)) return { record: bounded, truncated: true }
+    if (fits(bounded)) return { record: restoreMetadata(bounded), truncated: true }
     candidate = bounded
   }
   return { record: boundedMetadata(candidate, fits), truncated: true }

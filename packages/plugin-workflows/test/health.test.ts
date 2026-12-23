@@ -251,6 +251,68 @@ describe('workflow health', () => {
     expect(test.health.stateFor(false, true)).toBe('waiting')
   })
 
+  it('keeps close warnings per session and clears only the named session', async () => {
+    const test = harness()
+    await test.health.start()
+    test.health.setJournalWritable(false)
+    test.health.setCloseWarning({
+      session: 'session-1',
+      turn: 1,
+      phase: 'review-preparation',
+      elapsedMs: 30_000,
+      processedChanges: 1,
+      totalChanges: 2,
+      queueWaitMs: 10,
+      reason: 'first timeout',
+    })
+    test.health.setCloseWarning({
+      session: 'session-2',
+      turn: 2,
+      phase: 'condition-evaluation',
+      elapsedMs: 31_000,
+      processedChanges: 3,
+      totalChanges: 4,
+      queueWaitMs: 20,
+      reason: 'second timeout',
+    })
+    await test.health.flush()
+    expect(test.health.closeWarningFor('session-1')).toMatchObject({
+      session: 'session-1',
+      turn: 1,
+    })
+    expect(test.health.closeWarningFor('session-2')).toMatchObject({
+      session: 'session-2',
+      turn: 2,
+    })
+    expect(test.health.snapshot().closeWarnings?.map((warning) => warning.session)).toEqual([
+      'session-1',
+      'session-2',
+    ])
+    expect(test.writes.at(-1)?.value.closeWarnings?.map((warning) => warning.session)).toEqual([
+      'session-1',
+      'session-2',
+    ])
+    expect(test.health.snapshot().journalWritable).toBe(false)
+
+    test.health.clearCloseWarning('session-1')
+    await test.health.flush()
+    expect(test.health.closeWarningFor('session-1')).toBeUndefined()
+    expect(test.health.closeWarningFor('session-2')).toMatchObject({
+      session: 'session-2',
+      turn: 2,
+    })
+    expect(test.health.snapshot().closeWarning?.session).toBe('session-2')
+    expect(test.writes.at(-1)?.value.closeWarning?.session).toBe('session-2')
+    expect(test.writes.at(-1)?.value.closeWarnings).toHaveLength(1)
+
+    test.health.clearCloseWarning('session-2')
+    await test.health.flush()
+    expect(test.health.snapshot()).not.toHaveProperty('closeWarning')
+    expect(test.health.snapshot()).not.toHaveProperty('closeWarnings')
+    expect(test.writes.at(-1)?.value).not.toHaveProperty('closeWarning')
+    expect(test.writes.at(-1)?.value).not.toHaveProperty('closeWarnings')
+  })
+
   it('restores writability after a successful probe or explicit append outcome', async () => {
     const test = harness()
     await test.health.start()

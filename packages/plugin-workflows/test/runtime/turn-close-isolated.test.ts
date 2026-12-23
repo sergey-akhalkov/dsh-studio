@@ -337,6 +337,7 @@ async function seedInvolvement(
 }
 
 function percentile(values: readonly number[], fraction: number): number {
+  // Nearest-rank: the smallest observed value with at least fraction of samples at or below it.
   const sorted = [...values].sort((left, right) => left - right)
   const index = Math.max(0, Math.ceil(sorted.length * fraction) - 1)
   return sorted[index] ?? 0
@@ -381,15 +382,15 @@ async function waitForState(
 async function callTurnStoppingSequentially(
   host: ReturnType<typeof fakeHost>,
   payload: unknown,
-): Promise<number[]> {
+): Promise<{ readonly elapsed: number[]; readonly result: unknown }> {
   const elapsed: number[] = []
+  let result: unknown
   for (const listener of [...(host.listeners.get('agent/turn-stopping') ?? [])]) {
     const startedAt = performance.now()
-    const result = listener(payload)
+    result = await listener(payload)
     elapsed.push(performance.now() - startedAt)
-    if (result instanceof Promise) await result
   }
-  return elapsed
+  return { elapsed, result }
 }
 
 describe('isolated turn-close Host lifecycle', () => {
@@ -430,7 +431,7 @@ describe('isolated turn-close Host lifecycle', () => {
       driveSession(host, 'session-a', 'call-write-a', { writePath: 'src/app.ts' }),
       driveSession(host, 'session-b', 'call-read-b'),
     ])
-    for (let index = 0; index < 4; index += 1) {
+    for (let index = 0; index < 14; index += 1) {
       await runToolCall(host, agentOf(host, 'session-a'), `call-read-a-${String(index)}`, 'read', {
         file_path: `notes-${String(index)}.md`,
       })
@@ -450,8 +451,9 @@ describe('isolated turn-close Host lifecycle', () => {
       for (const session of ['session-a', 'session-b'] as const) {
         const payload = { agent: agentOf(host, session), turn: 1, signal: signals[session].signal }
         const steersBefore = host.steers.length
-        const returned = await host.emit('agent/turn-stopping', payload)
-        expect(returned).toBeUndefined()
+        const initial = await callTurnStoppingSequentially(host, payload)
+        expect(initial.result).toBeUndefined()
+        closeReturns.push(...initial.elapsed)
         expect(
           host.steers
             .slice(steersBefore)
@@ -463,11 +465,10 @@ describe('isolated turn-close Host lifecycle', () => {
           (state) => state === 'started',
         ).length
         // Unchanged retries join the one in-flight attempt without starting another.
-        const closeListener = host.listeners.get('agent/turn-stopping')?.at(-1)
         for (let attempt = 0; attempt < 4; attempt += 1) {
-          const startedAt = performance.now()
-          expect(closeListener?.(payload)).toBeUndefined()
-          closeReturns.push(performance.now() - startedAt)
+          const retry = await callTurnStoppingSequentially(host, payload)
+          expect(retry.result).toBeUndefined()
+          closeReturns.push(...retry.elapsed)
         }
         expect(
           closeStatesObserved(closeEvents, session, 1).filter((state) => state === 'started'),
@@ -496,7 +497,9 @@ describe('isolated turn-close Host lifecycle', () => {
       turn: 1,
       signal: signals['session-a'].signal,
     }
-    closeReturns.push(...(await callTurnStoppingSequentially(host, retryPayload)))
+    const finalRetry = await callTurnStoppingSequentially(host, retryPayload)
+    expect(finalRetry.result).toBeUndefined()
+    closeReturns.push(...finalRetry.elapsed)
     await waitForState(closeEvents, 'session-a', 1, 'consumed')
     await sleep(150)
 
@@ -560,13 +563,43 @@ describe('isolated turn-close Host lifecycle', () => {
         values: values.map((value) => Math.round(value * 100) / 100),
       }
     })
-    // shortcut: shared Windows runners stall the event loop (observed 42 ms max), design targets are ordinary p95 2 ms / max 10 ms and close p95 5 ms / max 15 ms, asserted here with load-tolerant ceilings while handler-cutover-latency enforces the 10/15 ms handler budgets.
-    expect(percentile(ordinary, 0.95), JSON.stringify(detail)).toBeLessThanOrEqual(25)
-    expect(Math.max(...ordinary)).toBeLessThanOrEqual(100)
-    expect(percentile(closeOwn, 0.95)).toBeLessThanOrEqual(25)
-    expect(Math.max(...closeOwn)).toBeLessThanOrEqual(100)
-    expect(percentile(closeReturns, 0.95)).toBeLessThanOrEqual(25)
-    expect(Math.max(...closeReturns)).toBeLessThanOrEqual(100)
+    const closeValues = {
+      own: closeOwn.map((value) => Math.round(value * 100) / 100),
+      returns: closeReturns.map((value) => Math.round(value * 100) / 100),
+    }
+    // Every registered close listener is measured on each pass, so returns match handler spans.
+    expect(closeReturns).toHaveLength(closeOwn.length)
+    expect(percentile(ordinary, 0.95), JSON.stringify(detail)).toBeLessThanOrEqual(2)
+    expect(Math.max(...ordinary), JSON.stringify(detail)).toBeLessThanOrEqual(10)
+    expect(percentile(closeOwn, 0.95), JSON.stringify(closeValues)).toBeLessThanOrEqual(5)
+    expect(Math.max(...closeOwn), JSON.stringify(closeValues)).toBeLessThanOrEqual(15)
+    expect(percentile(closeReturns, 0.95), JSON.stringify(closeValues)).toBeLessThanOrEqual(5)
+    expect(Math.max(...closeReturns), JSON.stringify(closeValues)).toBeLessThanOrEqual(15)
+  })
+
+  it('measures every sequential turn-stopping listener including awaited async delay', async () => {
+    const host = fakeHost(workspace, [])
+    const order: string[] = []
+    host.ctx.on('agent/turn-stopping', () => {
+      order.push('first')
+    })
+    host.ctx.on('agent/turn-stopping', async () => {
+      order.push('delayed-start')
+      await sleep(30)
+      order.push('delayed-end')
+    })
+    host.ctx.on('agent/turn-stopping', () => {
+      order.push('last')
+      return 'last-result'
+    })
+
+    const { elapsed, result } = await callTurnStoppingSequentially(host, {})
+
+    expect(order).toEqual(['first', 'delayed-start', 'delayed-end', 'last'])
+    expect(result).toBe('last-result')
+    expect(elapsed).toHaveLength(3)
+    // The strict close maximum is 15 ms: an async delay must not hide behind a pre-await sample.
+    expect(elapsed[1]).toBeGreaterThan(15)
   })
 
   it('times out an 18-involved-change close under held admission with one warning and releases without reload', async () => {

@@ -1228,7 +1228,7 @@ describe('workflow statistics', () => {
     expect(event?.triggers?.some((entry) => entry.runId !== undefined)).toBe(false)
   })
 
-  it('serves the close warning only to its requesting session and keeps it visible during storage failure', async () => {
+  it('serves per-session close warnings during storage failure and recovers them independently', async () => {
     const value = await setup()
     value.health.setCloseWarning({
       session: 's1',
@@ -1239,6 +1239,16 @@ describe('workflow statistics', () => {
       totalChanges: 18,
       queueWaitMs: 1_250,
       reason: `preparation deadline reached token=synthetic-close-secret ${'r'.repeat(800)}`,
+    })
+    value.health.setCloseWarning({
+      session: 's2',
+      turn: 9,
+      phase: 'condition-evaluation',
+      elapsedMs: 31_000,
+      processedChanges: 2,
+      totalChanges: 5,
+      queueWaitMs: 40,
+      reason: 'second simultaneous timeout',
     })
     value.health.setJournalWritable(false)
     value.health.recordError(new Error(`storage failed ${'e'.repeat(800)}`))
@@ -1269,8 +1279,24 @@ describe('workflow statistics', () => {
     expect((one.body as { state: string }).state).toBe('journal-readonly')
 
     const two = await request(value, HEALTH_ROUTE, { session: 's2' })
-    expect(two.body).not.toHaveProperty('closeWarning')
-    expect((two.body as { journalWritable: boolean }).journalWritable).toBe(false)
+    expect(two.body).toMatchObject({
+      session: 's2',
+      journalWritable: false,
+      closeWarning: {
+        session: 's2',
+        turn: 9,
+        phase: 'condition-evaluation',
+        elapsedMs: 31_000,
+        processedChanges: 2,
+        totalChanges: 5,
+        queueWaitMs: 40,
+        reason: 'second simultaneous timeout',
+      },
+    })
+    expect((two.body as { state: string }).state).toBe('journal-readonly')
+    expect((await request(value, HEALTH_ROUTE, { session: 's1' })).body).toMatchObject({
+      closeWarning: { session: 's1', turn: 3 },
+    })
 
     value.services.healthFor(value.workspaceTwo).setCloseWarning({
       session: 's3',
@@ -1292,10 +1318,20 @@ describe('workflow statistics', () => {
       closeWarning: { session: 's1', turn: 3 },
     })
     value.health.setJournalWritable(true)
-    value.health.clearCloseWarning()
-    const cleared = await request(value, HEALTH_ROUTE, { session: 's1' })
-    expect(cleared.body).not.toHaveProperty('closeWarning')
-    expect((cleared.body as { journalWritable: boolean }).journalWritable).toBe(true)
+    value.health.clearCloseWarning('s1')
+    const clearedOne = await request(value, HEALTH_ROUTE, { session: 's1' })
+    expect(clearedOne.body).not.toHaveProperty('closeWarning')
+    expect((clearedOne.body as { journalWritable: boolean }).journalWritable).toBe(true)
+    const keptTwo = await request(value, HEALTH_ROUTE, { session: 's2' })
+    expect(keptTwo.body).toMatchObject({
+      session: 's2',
+      journalWritable: true,
+      closeWarning: { session: 's2', turn: 9 },
+    })
+    value.health.clearCloseWarning('s2')
+    const clearedTwo = await request(value, HEALTH_ROUTE, { session: 's2' })
+    expect(clearedTwo.body).not.toHaveProperty('closeWarning')
+    expect((clearedTwo.body as { journalWritable: boolean }).journalWritable).toBe(true)
   })
 
   it('derives the lifecycle for checkpoint rows', async () => {
