@@ -4,6 +4,7 @@ import { defaultCommandRunner } from './command.js';
 import { appTokenEnv, isAppAccount } from './github.js';
 import { IMPLEMENTATION_PREFIX, RELEASE_PREFIX, TARGET_BRANCH } from './implementation.js';
 import { markdownProseLines } from './release-markdown.js';
+import { observeRelease } from './release-status.js';
 import { readIdentity } from './state.js';
 /**
  * The daily release window and version decision.
@@ -191,8 +192,8 @@ function negatedBreaking(text) {
     if (normalized === '')
         return true;
     return (/^(?:none|n\/a|nothing)(?:\s*$|\s*[.;:,!—–-])/iu.test(normalized) ||
-        /^no\s+(?:breaking|changes?\b|incompatib)/iu.test(normalized) ||
-        /^not\s+(?:a\s+)?breaking\b/iu.test(normalized) ||
+        /^no\s+(?:breaking|incompatib)/iu.test(normalized) ||
+        /^not\s+(?:an?\s+)?(?:breaking|incompatible)\b/iu.test(normalized) ||
         /^non[- ]?breaking\b/iu.test(normalized));
 }
 /** Whether text carries an explicit non-negated BREAKING declaration. */
@@ -308,9 +309,22 @@ export function declaredClassification(subject, body) {
     return /^(?:feat|feature)(?:\([^)]*\))?:/iu.test(title) ? 'feature' : undefined;
 }
 function finishPlan(state, outcome) {
+    const recoveryBlocker = state.recoveryBlocker;
+    const blockers = [
+        ...new Set([
+            ...(outcome.blockers ?? []),
+            ...(recoveryBlocker === undefined ? [] : [recoveryBlocker]),
+        ]),
+    ];
+    const decision = recoveryBlocker === undefined ? outcome.decision : 'blocked';
+    const reason = recoveryBlocker === undefined
+        ? outcome.reason
+        : outcome.decision === 'blocked'
+            ? `${outcome.reason}; ${recoveryBlocker}`
+            : `${recoveryBlocker}; ${outcome.reason}`;
     return {
-        decision: outcome.decision,
-        reason: outcome.reason,
+        decision,
+        reason,
         classification: outcome.classification,
         head: state.head,
         ...(state.baseline === undefined ? {} : { baseline: state.baseline }),
@@ -321,15 +335,53 @@ function finishPlan(state, outcome) {
         filesTruncated: state.filesTruncated,
         issues: state.issues,
         excludedIssues: state.excludedIssues,
-        blockers: outcome.blockers ?? [],
+        blockers,
         deferred: outcome.deferred ?? false,
         ...(state.dependencyOnly === true ? { dependencyOnly: true } : {}),
         ...(state.competingReleasePullRequest === undefined
             ? {}
             : { competingReleasePullRequest: state.competingReleasePullRequest }),
-        ...(outcome.bump === undefined ? {} : { bump: outcome.bump }),
-        ...(outcome.version === undefined ? {} : { version: outcome.version }),
+        ...(decision === 'blocked'
+            ? {}
+            : {
+                ...(outcome.bump === undefined ? {} : { bump: outcome.bump }),
+                ...(outcome.version === undefined ? {} : { version: outcome.version }),
+            }),
+        ...(state.recovery === undefined ? {} : { recovery: state.recovery }),
     };
+}
+/** The previous release blocks a new plan while it is unfinished, failed, or inconsistent. */
+function priorReleaseRecovery(observation) {
+    if (!observation.found || observation.phase === 'none')
+        return undefined;
+    const phase = observation.phase;
+    if (phase === 'completed' || phase === 'no_changes' || phase === 'deferred')
+        return undefined;
+    const active = phase === 'prepared' ||
+        phase === 'push_pending' ||
+        phase === 'ci_pending' ||
+        phase === 'published' ||
+        phase === 'closing_issues';
+    if (!active && observation.recoveryStage === undefined && observation.incident === undefined) {
+        return undefined;
+    }
+    return {
+        phase,
+        reason: observation.reason,
+        ...(observation.recoveryStage === undefined
+            ? {}
+            : { recoveryStage: observation.recoveryStage }),
+        ...(observation.incident === undefined ? {} : { incident: observation.incident }),
+        ...(observation.state?.version === undefined || observation.state.version === ''
+            ? {}
+            : { version: observation.state.version }),
+        ...(observation.tag === undefined ? {} : { tag: observation.tag.name }),
+    };
+}
+function recoveryBlockerOf(recovery) {
+    const release = recovery.tag ?? (recovery.version === undefined ? '' : `v${recovery.version}`);
+    const stage = recovery.recoveryStage === undefined ? '' : ` (recovery stage: ${recovery.recoveryStage})`;
+    return `the previous release${release === '' ? '' : ` ${release}`} is unfinished in phase ${recovery.phase}${stage}: ${recovery.reason}; reconcile it with backlog_release status before preparing another release`;
 }
 /** One commit log record: `%H%x1f%s%x1e` or `%H%x1f%b%x1e`. */
 function logRecords(text) {
@@ -478,6 +530,22 @@ async function readRevisionFile(git, revision, what, options) {
         fail(`${what} at ${revision} could not be read: ${firstLine(shown.stderr)}`);
     return shown.stdout;
 }
+/** The manifest version a release tag carries, or undefined when the tag cannot prove it. */
+async function tagManifestVersion(git, tag, path, options) {
+    const shown = await git.run('git', ['show', `${tag}:${path}`], options);
+    if (shown.exitCode !== 0)
+        return undefined;
+    try {
+        const parsed = JSON.parse(shown.stdout);
+        if (!isRecord(parsed) || typeof parsed.version !== 'string')
+            return undefined;
+        const version = parsed.version.trim();
+        return version === '' ? undefined : version;
+    }
+    catch {
+        return undefined;
+    }
+}
 /**
  * The release plan for the pinned `origin/main` head.
  *
@@ -526,6 +594,20 @@ export async function planReleaseWindow(input) {
             fail('the repository identity could not be read; no implementation merge can be confirmed');
         }
         repositoryOwner = repositoryName.split('/')[0];
+    }
+    if (input.gh !== undefined && input.token !== undefined) {
+        const observation = await observeRelease({
+            root: input.root,
+            git: input.git,
+            gh: input.gh,
+            token: input.token,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+        const recovery = priorReleaseRecovery(observation);
+        if (recovery !== undefined) {
+            state.recovery = recovery;
+            state.recoveryBlocker = recoveryBlockerOf(recovery);
+        }
     }
     /** Every published stable release tag the checkout carries whose target is on `head` history. */
     const applicableTags = [];
@@ -585,13 +667,29 @@ export async function planReleaseWindow(input) {
         });
     }
     state.baseline = baseline;
-    const tagVersion = manifestVersion(await readRevisionFile(input.git, baseline.tag, 'package.json', options), `${baseline.tag} package.json`);
-    if (tagVersion !== baseline.version) {
-        return finishPlan(state, {
-            decision: 'blocked',
-            classification: 'maintenance',
-            reason: `the release tag ${baseline.tag} points at package version ${tagVersion}; reconcile the published release before preparing another`,
-        });
+    for (const [path, label] of [
+        ['package.json', 'package'],
+        ['packages/setup/package.json', 'setup package'],
+    ]) {
+        const version = await tagManifestVersion(input.git, baseline.tag, path, options);
+        if (version === undefined) {
+            const reason = `the release tag ${baseline.tag} carries no readable ${path}; reconcile the published release before preparing another`;
+            return finishPlan(state, {
+                decision: 'blocked',
+                classification: 'maintenance',
+                reason,
+                blockers: [reason],
+            });
+        }
+        if (version !== baseline.version) {
+            const reason = `the release tag ${baseline.tag} points at ${label} version ${version}; reconcile the published release before preparing another`;
+            return finishPlan(state, {
+                decision: 'blocked',
+                classification: 'maintenance',
+                reason,
+                blockers: [reason],
+            });
+        }
     }
     const headVersion = manifestVersion(await readRevisionFile(input.git, head, 'package.json', options), `origin/${TARGET_BRANCH} package.json`);
     const setupVersion = manifestVersion(await readRevisionFile(input.git, head, 'packages/setup/package.json', options), `origin/${TARGET_BRANCH} packages/setup/package.json`);

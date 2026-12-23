@@ -1,4 +1,5 @@
 import { type CommandRunner } from './command.js';
+import { type ReleaseObservation } from './release-status.js';
 export type ReleaseBump = 'patch' | 'minor';
 export type ReleaseClassification = 'empty' | 'breaking' | 'feature' | 'maintenance';
 export type ReleaseDecision = 'no_changes' | 'planned' | 'blocked';
@@ -50,6 +51,17 @@ export interface ReleaseWindowPlan {
     readonly competingReleasePullRequest?: number;
     readonly bump?: ReleaseBump;
     readonly version?: string;
+    /** An unfinished previous release that blocks a new release. */
+    readonly recovery?: ReleaseRecovery;
+}
+/** The read-only recovery state of the previous release, without persisting or escalating. */
+export interface ReleaseRecovery {
+    readonly phase: ReleaseObservation['phase'];
+    readonly reason: string;
+    readonly recoveryStage?: ReleaseObservation['recoveryStage'];
+    readonly incident?: string;
+    readonly version?: string;
+    readonly tag?: string;
 }
 export interface ReleasePlannerInput {
     readonly root: string;

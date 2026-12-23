@@ -25,6 +25,8 @@ const FAILED_CONCLUSIONS = new Set([
     'action_required',
 ]);
 const RECOVERY_TITLE = /^release recovery ([0-9a-f]{40}) (release|close-issues|publish)$/u;
+const RECOVERY_PAGE_SIZE = 100;
+const RECOVERY_MAX_PAGES = 1000;
 function fail(message) {
     throw new Error(`backlog release status: ${message}`);
 }
@@ -58,18 +60,19 @@ function workflowRunFrom(value) {
     };
 }
 function runNumericId(entry) {
-    const id = entry.databaseId;
+    const id = entry.databaseId ?? entry.id;
     const value = typeof id === 'number' ? id : typeof id === 'string' && /^\d+$/u.test(id) ? Number(id) : NaN;
     return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 function runCreatedAt(entry) {
-    if (typeof entry.createdAt !== 'string')
+    const raw = entry.createdAt ?? entry.created_at;
+    if (typeof raw !== 'string')
         return undefined;
-    const at = Date.parse(entry.createdAt);
+    const at = Date.parse(raw);
     return Number.isNaN(at) ? undefined : at;
 }
 function runAttempt(entry) {
-    const raw = entry.attempt;
+    const raw = entry.attempt ?? entry.run_attempt;
     const value = typeof raw === 'number'
         ? raw
         : typeof raw === 'string' && /^[1-9]\d*$/u.test(raw)
@@ -142,6 +145,78 @@ function runLaterThan(candidate, original) {
     if (candidateAt !== undefined && originalAt !== undefined)
         return candidateAt > originalAt;
     return false;
+}
+function runAtOrBefore(candidate, original) {
+    const candidateId = runNumericId(candidate);
+    const originalId = runNumericId(original);
+    if (candidateId !== undefined && originalId !== undefined)
+        return candidateId <= originalId;
+    const candidateAt = runCreatedAt(candidate);
+    const originalAt = runCreatedAt(original);
+    if (candidateAt !== undefined && originalAt !== undefined)
+        return candidateAt <= originalAt;
+    return false;
+}
+function normalizeRecoveryRun(entry) {
+    return {
+        ...entry,
+        ...(entry.id !== undefined && entry.databaseId === undefined ? { databaseId: entry.id } : {}),
+        ...(typeof entry.html_url === 'string' && entry.url === undefined
+            ? { url: entry.html_url }
+            : {}),
+        ...(typeof entry.display_title === 'string' && entry.displayTitle === undefined
+            ? { displayTitle: entry.display_title }
+            : {}),
+        ...(typeof entry.head_sha === 'string' && entry.headSha === undefined
+            ? { headSha: entry.head_sha }
+            : {}),
+        ...(typeof entry.created_at === 'string' && entry.createdAt === undefined
+            ? { createdAt: entry.created_at }
+            : {}),
+        ...(entry.run_attempt !== undefined && entry.attempt === undefined
+            ? { attempt: entry.run_attempt }
+            : {}),
+    };
+}
+async function readRecoveryPage(input) {
+    const repository = input.repository !== '' ? input.repository : '{owner}/{repo}';
+    const endpoint = `repos/${repository}/actions/workflows/release.yml/runs?event=workflow_dispatch&per_page=${String(RECOVERY_PAGE_SIZE)}&page=${String(input.page)}`;
+    const listed = await input.gh.run('gh', ['api', endpoint], input.options);
+    if (listed.exitCode !== 0 || listed.timedOut === true) {
+        return {
+            ok: false,
+            reason: `the release workflow workflow_dispatch runs for ${input.commit} could not be read${listed.timedOut === true ? ' (timed out)' : ''}: ${firstLine(listed.stderr) || `exit ${String(listed.exitCode)}`}`,
+        };
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(listed.stdout);
+    }
+    catch {
+        return {
+            ok: false,
+            reason: `the release workflow workflow_dispatch runs for ${input.commit} returned unreadable JSON`,
+        };
+    }
+    if (!isRecord(parsed) || !Array.isArray(parsed.workflow_runs)) {
+        return {
+            ok: false,
+            reason: `the release workflow workflow_dispatch runs for ${input.commit} returned no run list`,
+        };
+    }
+    const total = parsed.total_count;
+    if (total !== undefined &&
+        (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0)) {
+        return {
+            ok: false,
+            reason: `the release workflow workflow_dispatch runs for ${input.commit} returned an invalid total count`,
+        };
+    }
+    return {
+        ok: true,
+        runs: parsed.workflow_runs,
+        ...(total === undefined ? {} : { totalCount: total }),
+    };
 }
 function parseIssueNumberList(raw) {
     const tokens = raw === '' ? [] : raw.split(',').map((token) => token.trim());
@@ -537,72 +612,98 @@ export async function observeRelease(input) {
         run: originalPushRun,
     });
     let chosenRecovery;
+    let recoveryHistoryUnavailable;
     if (commit !== undefined &&
         (workflowRun?.conclusion !== 'success' || closeoutEvidence.status !== 'confirmed')) {
-        const recovery = await input.gh.run('gh', [
-            'run',
-            'list',
-            '--workflow',
-            'release.yml',
-            '--event',
-            'workflow_dispatch',
-            '--limit',
-            '50',
-            '--json',
-            'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt,attempt',
-        ], ghOptions);
-        if (recovery.exitCode !== 0) {
-            if (closeoutEvidence.status !== 'confirmed' && !uncertain.includes('workflow')) {
-                uncertain.push('workflow');
+        let fetched = 0;
+        for (let page = 1;; page += 1) {
+            if (page > RECOVERY_MAX_PAGES) {
+                recoveryHistoryUnavailable = `the release workflow workflow_dispatch history for ${commit} exceeded ${String(RECOVERY_MAX_PAGES * RECOVERY_PAGE_SIZE)} runs before reaching the release boundary or closeout proof`;
+                break;
             }
-        }
-        else {
-            try {
-                const parsed = JSON.parse(recovery.stdout);
-                if (Array.isArray(parsed)) {
-                    for (const entry of parsed.filter(isRecord)) {
-                        if (entry.event !== 'workflow_dispatch' ||
-                            entry.status !== 'completed' ||
-                            entry.conclusion !== 'success' ||
-                            typeof entry.displayTitle !== 'string') {
-                            continue;
-                        }
-                        const match = RECOVERY_TITLE.exec(entry.displayTitle.trim());
-                        if (match === null || match[1] !== commit)
-                            continue;
-                        const recovered = workflowRunFrom(entry);
-                        if (recovered === undefined)
-                            continue;
-                        if (originalPushRun !== undefined && !runLaterThan(entry, originalPushRun))
-                            continue;
-                        if (chosenRecovery === undefined || runLaterThan(entry, chosenRecovery)) {
-                            chosenRecovery = entry;
-                            workflowRun = recovered;
-                        }
-                        if (closeoutEvidence.status !== 'confirmed') {
-                            const proof = await runCloseoutEvidence({
-                                gh: input.gh,
-                                options: ghOptions,
-                                run: entry,
-                            });
-                            if (proof.status === 'confirmed')
-                                closeoutEvidence = proof;
-                            else if (closeoutEvidence.status === 'not_completed' &&
-                                proof.status === 'unavailable') {
-                                closeoutEvidence = proof;
-                            }
-                        }
+            const recovery = await readRecoveryPage({
+                gh: input.gh,
+                options: ghOptions,
+                repository,
+                commit,
+                page,
+            });
+            if (!recovery.ok) {
+                recoveryHistoryUnavailable = recovery.reason;
+                break;
+            }
+            fetched += recovery.runs.length;
+            let reachedBoundary = false;
+            let proofConfirmed = false;
+            for (const raw of recovery.runs) {
+                if (!isRecord(raw)) {
+                    recoveryHistoryUnavailable = `the release workflow workflow_dispatch history for ${commit} returned a malformed run entry`;
+                    break;
+                }
+                const entry = normalizeRecoveryRun(raw);
+                if (originalPushRun !== undefined) {
+                    if (runAtOrBefore(entry, originalPushRun)) {
+                        reachedBoundary = true;
+                        break;
+                    }
+                    if (!runLaterThan(entry, originalPushRun))
+                        continue;
+                }
+                if (entry.event !== 'workflow_dispatch' ||
+                    entry.status !== 'completed' ||
+                    entry.conclusion !== 'success' ||
+                    typeof entry.displayTitle !== 'string') {
+                    continue;
+                }
+                const match = RECOVERY_TITLE.exec(entry.displayTitle.trim());
+                if (match === null || match[1] !== commit)
+                    continue;
+                const recovered = workflowRunFrom(entry);
+                if (recovered === undefined)
+                    continue;
+                if (chosenRecovery === undefined || runLaterThan(entry, chosenRecovery)) {
+                    chosenRecovery = entry;
+                    workflowRun = recovered;
+                }
+                if (closeoutEvidence.status !== 'confirmed') {
+                    const proof = await runCloseoutEvidence({
+                        gh: input.gh,
+                        options: ghOptions,
+                        run: entry,
+                    });
+                    if (proof.status === 'confirmed') {
+                        closeoutEvidence = proof;
+                        proofConfirmed = true;
+                        break;
+                    }
+                    else if (closeoutEvidence.status === 'not_completed' &&
+                        proof.status === 'unavailable') {
+                        closeoutEvidence = proof;
                     }
                 }
-                else if (closeoutEvidence.status !== 'confirmed' && !uncertain.includes('workflow')) {
-                    uncertain.push('workflow');
+            }
+            if (recoveryHistoryUnavailable !== undefined)
+                break;
+            if (proofConfirmed || reachedBoundary)
+                break;
+            if (recovery.totalCount !== undefined) {
+                if (fetched > recovery.totalCount) {
+                    recoveryHistoryUnavailable = `the release workflow workflow_dispatch history for ${commit} returned more runs than its total count`;
+                    break;
+                }
+                if (fetched === recovery.totalCount)
+                    break;
+                if (recovery.runs.length < RECOVERY_PAGE_SIZE) {
+                    recoveryHistoryUnavailable = `the release workflow workflow_dispatch history for ${commit} is truncated at ${String(fetched)} of ${String(recovery.totalCount)} runs before closeout proof`;
+                    break;
                 }
             }
-            catch {
-                if (closeoutEvidence.status !== 'confirmed' && !uncertain.includes('workflow')) {
-                    uncertain.push('workflow');
-                }
+            else if (recovery.runs.length < RECOVERY_PAGE_SIZE) {
+                break;
             }
+        }
+        if (recoveryHistoryUnavailable !== undefined && closeoutEvidence.status !== 'confirmed') {
+            closeoutEvidence = { status: 'unavailable', reason: recoveryHistoryUnavailable };
         }
     }
     if (closeoutEvidence.status === 'unavailable' && !uncertain.includes('workflow')) {
@@ -611,6 +712,7 @@ export async function observeRelease(input) {
     // Closeout is proved only by a close-issues job success in the original push
     // run or a verified later recovery dispatch for the original SHA.
     const closeoutConfirmed = closeoutEvidence.status === 'confirmed';
+    const recoveryHistoryUnresolved = recoveryHistoryUnavailable !== undefined && !closeoutConfirmed;
     const persistedFailureRun = state.workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(state.workflowRun.conclusion)
         ? state.workflowRun
         : undefined;
@@ -625,7 +727,7 @@ export async function observeRelease(input) {
                 : undefined;
     const workflowForState = failureRun ?? workflowRun ?? state.workflowRun;
     const tagAtCommit = tag.exists && tag.conflict === undefined && tag.target === commit;
-    if (uncertain.length > 0 && failureRun === undefined) {
+    if (uncertain.length > 0 && (failureRun === undefined || recoveryHistoryUnresolved)) {
         return {
             found: true,
             phase: state.phase,
