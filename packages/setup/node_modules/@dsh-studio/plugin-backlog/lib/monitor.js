@@ -527,9 +527,20 @@ function decideEntry(entry, input) {
     const remarks = outstandingRemarks(entry, input.identity);
     const archive = kind.kind === 'implementation' ? entry.monitor?.archive : undefined;
     const conflictObligation = kind.kind === 'implementation' && entry.integrationStatus?.state === 'review-required';
+    const conflictAttempt = conflictObligation ? entry.integrationStatus?.conflictAt : undefined;
+    const newBaseConflict = kind.kind === 'implementation' &&
+        conflictObligation &&
+        entry.pullRequest.mergeable === 'CONFLICTING' &&
+        entry.localConflictResolution === 'resolved' &&
+        entry.localBranchHead === head &&
+        conflictAttempt !== undefined &&
+        head !== conflictAttempt.branchHead &&
+        typeof entry.pullRequest.baseRefOid === 'string' &&
+        COMMIT.test(entry.pullRequest.baseRefOid) &&
+        entry.pullRequest.baseRefOid !== conflictAttempt.baseHead;
     const conflictDetected = kind.kind === 'implementation' &&
         (conflictObligation || entry.pullRequest.mergeable === 'CONFLICTING');
-    const remarksDeferred = conflictDetected && entry.localConflictResolution !== 'resolved';
+    const remarksDeferred = conflictDetected && (entry.localConflictResolution !== 'resolved' || newBaseConflict);
     const base = {
         number: entry.pullRequest.number,
         kind: kind.kind,
@@ -602,14 +613,12 @@ function decideEntry(entry, input) {
         };
     }
     if (conflictObligation) {
-        if (archive !== undefined) {
+        if (archive !== undefined && entry.localConflictResolution === 'resolved') {
             return {
                 ...base,
                 action: 'unarchive',
                 reasons: [
-                    entry.localConflictResolution === 'resolved'
-                        ? 'the archived branch carries a completed local conflict resolution; restore the active change, keep the conflict obligation, and publish the resolution by an ordinary push'
-                        : 'a recorded post-archive conflict obligation requires restoring the active change for a fresh integration review',
+                    'the archived branch carries a completed local conflict resolution; restore the active change, keep the conflict obligation, and publish the resolution by an ordinary push',
                 ],
                 ignored,
             };
@@ -650,6 +659,37 @@ function decideEntry(entry, input) {
                     ignored,
                 };
             }
+            if (newBaseConflict) {
+                return {
+                    ...base,
+                    action: 'update',
+                    reasons: [
+                        'the branch conflicts with its advanced base after an earlier resolution was published; the ordinary managed update merges the new base before checks or remarks',
+                    ],
+                    ignored,
+                };
+            }
+        }
+        else if (entry.localConflictResolution === 'unverifiable') {
+            if (archive !== undefined) {
+                return {
+                    ...base,
+                    action: 'unarchive',
+                    reasons: [
+                        'a recorded post-archive conflict obligation requires restoring the active change for a fresh integration review',
+                    ],
+                    ignored,
+                };
+            }
+            return {
+                ...base,
+                action: 'wait',
+                remarksDeferred: true,
+                reasons: [
+                    'the local conflict resolution of the change worktree cannot be verified; repair the worktree before publishing',
+                ],
+                ignored,
+            };
         }
         else {
             const attempt = status.conflictAt;
@@ -665,40 +705,37 @@ function decideEntry(entry, input) {
                     ignored,
                 };
             }
-            if (head === attemptHead) {
-                if (entry.localConflictResolution === 'unverifiable') {
-                    return {
-                        ...base,
-                        action: 'wait',
-                        remarksDeferred: true,
-                        reasons: [
-                            'the local conflict resolution of the change worktree cannot be verified; repair the worktree before publishing',
-                        ],
-                        ignored,
-                    };
-                }
-                if (!conflictEscalated(entry.monitor, attempt)) {
-                    return {
-                        ...base,
-                        action: 'escalate',
-                        remarksDeferred: true,
-                        escalation: { baseHead: attempt.baseHead, branchHead: attempt.branchHead },
-                        reasons: [
-                            'the base merge conflicts with the branch; the conflict obligation is recorded and the branch is unchanged, so the owner is escalated once to resolve it',
-                        ],
-                        ignored,
-                    };
-                }
+            if (!conflictEscalated(entry.monitor, attempt)) {
                 return {
                     ...base,
-                    action: 'wait',
+                    action: 'escalate',
                     remarksDeferred: true,
+                    escalation: { baseHead: attempt.baseHead, branchHead: attempt.branchHead },
                     reasons: [
-                        'the recorded conflict obligation waits for a completed resolution on the branch',
+                        'the base merge conflicts with the branch; the conflict obligation is recorded and the branch is unchanged, so the owner is escalated once to resolve it',
                     ],
                     ignored,
                 };
             }
+            if (archive !== undefined) {
+                return {
+                    ...base,
+                    action: 'unarchive',
+                    reasons: [
+                        'a recorded post-archive conflict obligation requires restoring the active change for a fresh integration review',
+                    ],
+                    ignored,
+                };
+            }
+            return {
+                ...base,
+                action: 'wait',
+                remarksDeferred: true,
+                reasons: [
+                    'the recorded conflict obligation waits for a completed resolution on the branch',
+                ],
+                ignored,
+            };
         }
     }
     if (entry.pullRequest.mergeable === 'CONFLICTING') {
