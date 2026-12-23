@@ -192,9 +192,7 @@ the exact spec synchronization derived from the reviewed deltas. Verify that eve
 implementation input is unchanged. Record the verified H1-to-H2 relationship through the
 existing archive handoff and commit identities.
 
-A clean base update or implementation commit after H2 invalidates the standing H1 archive
-authorization. Keep H2 immutable, record no new successor, and restore the active change for
-fresh reviews and approval.
+A clean base update or implementation commit after H2 invalidates the standing H1 archive authorization. Keep H2 immutable, record no new successor, and restore the active change for fresh owner approval. A verified clean automatic archive, clean base update, and unarchive chain that introduces no implementation or plan edit preserves the standing integration PASS and starts no additional integration round; an implementation edit or conflict resolution still requires fresh integration review and approval.
 
 Reconstruct the verified transitions from their pinned Git commits when the gate needs to
 compare the current candidate with the reviewed inputs. Compare the reviewed contribution
@@ -306,12 +304,7 @@ Use the ordinary full prompt when a baseline is unavailable, the plan changed, t
 is unsafe or out of bounds, or a live-worktree fallback cannot prove the comparison. Preserve
 the hard inventory limit and its existing `ERROR` behavior.
 
-A focused PASS must confirm every prior finding ID, close every prior P0, and contain no new P0.
-Open and new P1 observations are permitted and recorded without requiring another integration
-round. The same authoritative severity validation applies across intermediate findings, so an
-attempted downgrade cannot supply a baseline for a later PASS. Both full and focused rounds use
-the same integration unit and reviewer thread. Only the new current verdict can cover the
-resolution.
+A focused PASS must confirm every prior finding ID, close every prior P0, contain no new P0, and include a complete conformance table whose every prior requirement is met with no confirmed scenario violation or gap. Only non-blocking P1 observations with no conformance violation are permitted and recorded without requiring another integration round; a confirmed scenario violation remains FINDINGS regardless of severity, and a missing or invalid prior conformance table requires a full round. The same authoritative severity validation applies across intermediate findings, so an attempted downgrade cannot supply a baseline for a later PASS. Both full and focused rounds use the same integration unit and reviewer thread. Only the new current verdict can cover the resolution.
 
 ### D8. Authorize the exact merge immediately before execution
 
@@ -415,9 +408,7 @@ moved. Proposal PR updates keep their own path without requiring the implementat
 service. Workflow service adapters validate their method contracts and forward the resolved
 change worktree.
 
-A clean base update or local implementation commit on top of the archived head never becomes a
-recorded clean successor. The monitor records no new `branchHead` and the next decision restores
-the active change for fresh reviews and approval.
+A clean base update or local implementation commit on top of the archived head never becomes a recorded clean successor. The monitor records no new `branchHead` and the next decision restores the active change for fresh owner approval. When the archive, clean base update, and unarchive chain is verified and introduces no implementation or plan edit, the standing integration PASS remains valid and zero additional integration rounds are requested; any implementation edit or conflict resolution still requires fresh integration review and approval.
 
 Conflict handling precedes waiting for checks on a stale presentation and precedes remark
 processing. An unresolved conflict escalates once without consuming an outstanding remark; the
@@ -521,10 +512,7 @@ implementation edit or a moved head cannot pass under an earlier authorization.
 **Severity and defect budget.** Apply the existing review severity rubric. A reproducible
 in-envelope data-loss failure, gate or security bypass, activation contradicting a recorded
 stop, or main-path crash is P0. At most two open P1 observations per round may be deferred to
-the change's `issues.md` with evidence and follow-up. The focused integration contract keeps the
-existing review threshold: every prior finding ID must be confirmed, every prior P0 must be
-closed, no new P0 may appear, and recorded severities must be preserved. Open and new P1
-observations are permitted and recorded without forcing another round.
+the change's `issues.md` with evidence and follow-up. The focused integration contract keeps the existing review threshold: every prior finding ID must be confirmed, every prior P0 must be closed, no new P0 may appear, and recorded severities must be preserved. Only non-blocking P1 observations with no conformance violation or gap are permitted and recorded without forcing another round; a confirmed scenario violation remains FINDINGS regardless of severity.
 
 ## Risks / Trade-offs
 

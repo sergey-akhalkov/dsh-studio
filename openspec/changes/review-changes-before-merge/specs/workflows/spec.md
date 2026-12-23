@@ -163,10 +163,7 @@ A settled verdict is not liveness.
 
 ### Requirement: Review round restart eligibility
 
-A fresh review round SHALL be eligible only when a whole-scope unit's live reviewed digest differs
-from the settled verdict's digest, the unit's covered checked-task set or task text changed, a
-resolved merge conflict is outside the integration verdict's coverage, or a `workflows start`
-explicitly requests that unit. An integration round MUST also satisfy integration readiness.
+A fresh review round SHALL be eligible only when a whole-scope unit's live reviewed digest differs from the settled verdict's digest, the unit's covered checked-task set or task text changed, a resolved merge conflict is outside the integration verdict's coverage, or a `workflows start` explicitly requests that unit together with one of those changed conditions or a recorded owner-authorized exception. An unchanged settled FINDINGS or terminal ERROR MUST remain settled until its reviewed inputs change, a new uncovered conflict resolution exists, or an owner-authorized exception is recorded. An integration round MUST also satisfy integration readiness.
 A historical task or section `PASS` MUST NOT become due because a later write changed the worktree.
 An attempt that ended without a verdict — interrupted by a host restart, cancelled, or a failed
 start — MUST NOT count as a settled round. The next start for that unit SHALL resume the
@@ -190,7 +187,14 @@ engine starts no round automatically. The due unit is reported with its explicit
 #### Scenario: Explicit start begins a fresh round
 
 - **WHEN** a user or the model calls `workflows start` for a unit settled on `FINDINGS` or a terminal `ERROR`
-- **THEN** one eligible round starts for that unit and no automatic path is required, while a unit settled on a matching `PASS` still reuses that record instead of re-reviewing it
+- **AND** its reviewed digest or coverage changed, a new conflict resolution is outside coverage, or an owner-authorized exception is recorded
+- **THEN** one eligible round starts for that unit and no automatic path is required
+- **AND** a unit settled on a matching `PASS` still reuses that record instead of re-reviewing it
+
+#### Scenario: Explicit start does not re-review unchanged findings
+
+- **WHEN** a user or the model calls `workflows start` for a unit settled on `FINDINGS` or a terminal `ERROR` with unchanged reviewed digest and coverage, no new conflict resolution, and no owner-authorized exception
+- **THEN** no new reviewer starts for that unit
 
 #### Scenario: An explicit start settles after its verdict
 
@@ -233,9 +237,7 @@ A due `integration-review` SHALL use a focused prompt when its latest authoritat
 `FINDINGS` is at a different digest or predates a resolution requiring review, covers the same
 frozen plan, and yields a complete diff from its reviewed tree to the current frozen tree within
 all existing bounds. A verified empty diff is eligible for a required post-conflict round.
-Otherwise the round SHALL be full. The prior verdict supplies context only. A focused `PASS`
-MUST bind the current digest and any reviewed resolution, confirm all prior IDs, close every
-prior P0, and contain no new P0. Open and new P1 observations SHALL be permitted and recorded.
+Otherwise the round SHALL be full. The prior verdict supplies context only. A focused `PASS` MUST bind the current digest and any reviewed resolution, confirm all prior IDs, close every prior P0, contain no new P0, and carry a complete conformance table with every prior requirement met and no confirmed scenario violation or gap. Only non-blocking P1 observations with no conformance violation SHALL be permitted and recorded; a confirmed scenario violation SHALL produce `FINDINGS` regardless of severity, and a missing or invalid prior conformance table SHALL require a full round.
 
 #### Scenario: Small edit after a clean PASS
 
@@ -276,14 +278,24 @@ prior P0, and contain no new P0. Open and new P1 observations SHALL be permitted
 
 #### Scenario: Open and new P1 observations permit focused PASS
 
-- **WHEN** every prior P0 is closed, a prior P1 is correctly confirmed and repeated, and the reviewer identifies a new P1 without a new P0
+- **WHEN** every prior P0 is closed, a prior P1 is correctly confirmed and repeated, the reviewer identifies a new non-blocking P1 with no conformance violation or gap, and the complete conformance table marks every prior requirement met
 - **THEN** the executor accepts `PASS` for the current digest and retains both P1 observations in the local record
 - **AND** neither observation requires another integration round
 
 #### Scenario: A clean baseline permits a new P1
 
-- **WHEN** a focused integration review has an empty prior inventory and identifies only a new P1
+- **WHEN** a focused integration review has an empty prior inventory, carries a valid complete all-met conformance table, and identifies only a new non-blocking P1 with no conformance violation or gap
 - **THEN** the executor accepts a matching `PASS` with `previous: []` and the new P1 finding
+
+#### Scenario: A confirmed scenario violation remains FINDINGS regardless of severity
+
+- **WHEN** a focused integration review finds a confirmed violation of an approved requirement or scenario, even when recorded with severity P1, or its conformance table has an unmet requirement or gap
+- **THEN** the executor rejects `PASS` as invalid output and records `FINDINGS`
+
+#### Scenario: Missing or invalid prior conformance table receives a full review
+
+- **WHEN** a focused integration candidate has no valid complete prior conformance table
+- **THEN** the reviewer receives the ordinary full integration prompt and the verdict must carry the complete conformance table
 
 #### Scenario: Focused integration preserves severity across intermediate findings
 
@@ -535,7 +547,14 @@ Backlog automation SHALL use the same integration readiness, conflict obligation
 #### Scenario: Archived head change restores the active change
 
 - **WHEN** a clean base update or local implementation commit moves an archived head
-- **THEN** `branchHead` is not recorded, the revision is never classified as a clean successor, and the next decision restores the active change with `unarchive` even when a completed local resolution is unpublished, preserving the review obligation until the restored branch is published
+- **THEN** `branchHead` is not recorded, the revision is never classified as a clean successor, and the next decision restores the active change with `unarchive` even when a completed local resolution is unpublished, preserving any outstanding conflict-review obligation until the restored branch is published
+
+#### Scenario: Clean archive, base update, and unarchive chain preserves integration PASS
+
+- **WHEN** an implementation has a current integration `PASS` at H1, the standard archive creates H2, a clean automatic base update introduces no implementation or plan edit, and mandatory unarchive restores the active change without implementation changes
+- **THEN** the verified exact chain preserves the standing integration `PASS`
+- **AND** the monitor requests its mandatory fresh owner approval but zero additional integration rounds
+- **AND** an implementation edit or resolved conflict still requires a fresh integration review and approval
 
 #### Scenario: Conflict precedes checks and remarks
 
