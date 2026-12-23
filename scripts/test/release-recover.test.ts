@@ -1274,4 +1274,129 @@ describe('verified release recovery', () => {
       expect(rejected.outputs).toEqual({})
     }
   })
+  it('recovers rendered notes with fixed-point entity cleanup and control separators', () => {
+    const direct = 'd4'.repeat(20)
+    const evidence = {
+      version: '1.2.4',
+      repository: 'owner/repo',
+      baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+      head: PARENT,
+      changes: [],
+      pullRequests: [
+        { number: 42, title: 'Fix &amp;nbsp; decoding', automation: false },
+        { number: 43, title: 'https&amp;colon;//example.com', automation: false },
+        { number: 44, title: 'Fixed&#9;CSV export.', automation: false },
+        { number: 45, title: 'Fixed export.\thttps://example.com', automation: false },
+      ],
+      commits: [
+        { sha: direct, subject: 'Fix &amp;lt;tag&amp;gt; encoding', path: 'direct' as const },
+        { sha: BASE, subject: 'https&amp;colon;//example.com', path: 'direct' as const },
+        { sha: SHA, subject: 'Fixed&#9;CSV export.', path: 'direct' as const },
+      ],
+      changedFiles: [],
+      filesTruncated: false,
+      issues: [],
+    }
+    for (const [draft, cleaned] of [
+      ['Fixed\tCSV export.', 'Fixed CSV export.'],
+      ['Fixed&#9;CSV export.', 'Fixed CSV export.'],
+      ['Fixed export.\thttps://example.com', 'Fixed export.'],
+    ] as const) {
+      const notes = renderReleaseNotes(evidence, draft)
+      expect(notes).toContain(`\n\n${cleaned}\n\n`)
+      expect(notes).toContain(
+        '## Changes\n\n- #42 Fix decoding\n- #43\n- #44 Fixed CSV export.\n- #45 Fixed export.\n',
+      )
+      expect(notes).toContain(
+        `## Direct commits\n\n- \`${direct.slice(0, 12)}\` Fix encoding\n- \`${BASE.slice(0, 12)}\`\n- \`${SHA.slice(0, 12)}\` Fixed CSV export.\n`,
+      )
+      expect(notes).not.toMatch(/&(?:amp|nbsp|colon|lt);/u)
+      const valid = recoverPublish(notes)
+      expect(valid.code).toBe(0)
+      expect(valid.outputs).toMatchObject({ publish: 'true', resume: 'true' })
+    }
+  })
+
+  it('recovers rendered notes with fixed-point cleanup for pinned exclusions', () => {
+    const proposalA = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const proposalB = 'openspec/changes/archive/2026-11-25-beta/proposal.md'
+    const message = releaseCommitMessage({
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+      head: PARENT,
+      excludedIssues: [8],
+    })
+    const direct = 'd4'.repeat(20)
+    const notes = renderReleaseNotes(
+      {
+        version: '1.2.4',
+        repository: 'owner/repo',
+        baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+        head: PARENT,
+        changes: [],
+        pullRequests: [{ number: 43, title: 'https&amp;colon;//example.com', automation: false }],
+        commits: [
+          { sha: direct, subject: 'Fix &amp;lt;tag&amp;gt; encoding', path: 'direct' as const },
+        ],
+        changedFiles: [],
+        filesTruncated: false,
+        issues: [7],
+      },
+      'Fixed\tCSV export.',
+    )
+    expect(notes).toContain(
+      '## Completed issues\n\n- [#7](https://github.com/owner/repo/issues/7)\n\n',
+    )
+    expect(notes).not.toContain('/issues/8')
+    expect(notes).toContain('## Changes\n\n- #43\n')
+    expect(notes).toContain(`- \`${direct.slice(0, 12)}\` Fix encoding\n`)
+    const result = check({
+      sha: SHA,
+      stage: 'publish',
+      command: fixture({
+        message,
+        log: `${proposalA}\n${proposalB}\n`,
+        tags: { 'v1.2.3': BASE },
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+          [`parent:${proposalA}`]: '# Proposal\n\nFixes #7\n',
+          [proposalA]: '# Proposal\n\nFixes #7\n',
+          [`parent:${proposalB}`]: '# Proposal\n\nFixes #8\n',
+          [proposalB]: '# Proposal\n\nFixes #8\n',
+          'docs/release-notes/v1.2.4.md': notes,
+        },
+      }),
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toMatchObject({ publish: 'true', resume: 'true' })
+  })
+
+  it('rejects hidden-block-only rendered notes and recovers inline-comment notes', () => {
+    const evidence = {
+      version: '1.2.4',
+      repository: 'owner/repo',
+      baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+      head: PARENT,
+      changes: [],
+      pullRequests: [],
+      commits: [],
+      changedFiles: [],
+      filesTruncated: false,
+      issues: [],
+    }
+    for (const draft of ['<!--\nFixed export.\n-->', '~~~text release notes\n~~~']) {
+      const notes = renderReleaseNotes(evidence, draft)
+      expect(notes).not.toContain('Fixed export.')
+      const rejected = recoverPublish(notes)
+      expect(rejected.code).toBe(1)
+      expect(rejected.outputs).toEqual({})
+      expect(rejected.errors.join(' ')).toContain('meaningful English summary')
+    }
+    const inline = renderReleaseNotes(evidence, 'Fixed export. <!-- done -->')
+    expect(inline).toContain('\n\nFixed export.\n\n')
+    const accepted = recoverPublish(inline)
+    expect(accepted.code).toBe(0)
+    expect(accepted.outputs).toMatchObject({ publish: 'true', resume: 'true' })
+  })
 })
