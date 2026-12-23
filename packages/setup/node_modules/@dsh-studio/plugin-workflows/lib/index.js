@@ -2791,10 +2791,11 @@ export function apply(ctx, config = {}, observers) {
             for (const [queueKey, obligation] of [...timeoutOutcomeQueue]) {
                 if (pluginDisposed)
                     return;
-                // Never compete with a close preparation for admission: pending
-                // historical writes must not delay the next turn's close into burning
-                // its fresh refusal budget on repeated pending probes.
-                if ([...closePreparations.values()].some((prepared) => prepared.state === 'preparing' || prepared.state === 'ready')) {
+                // Never compete with a close preparation in the same workspace for
+                // admission: pending historical writes must not delay the next turn's
+                // close into burning its fresh refusal budget on pending probes.
+                if ([...closePreparations.values()].some((prepared) => prepared.state === 'preparing' &&
+                    sameWorkspace(prepared.workspace, obligation.workspace))) {
                     continue;
                 }
                 let release;
@@ -7515,11 +7516,10 @@ export function apply(ctx, config = {}, observers) {
                 const activePreparation = continuation === undefined
                     ? undefined
                     : closePreparations.get(`${workspaceStoreKey(activeWorkspace)}\u0000${sessionId}\u0000${String(payload.turn)}\u0000${String(pendingGeneration)}`);
-                const syntheticPendingStep = retryingOwnPendingRefusal ||
-                    (continuation !== undefined &&
-                        activePreparation !== undefined &&
-                        activePreparation.attempt === continuation.attempt &&
-                        activePreparation.generation === pendingGeneration);
+                const syntheticPendingStep = continuation !== undefined &&
+                    activePreparation !== undefined &&
+                    activePreparation.attempt === continuation.attempt &&
+                    activePreparation.generation === pendingGeneration;
                 if (retryingOwnPendingRefusal)
                     ownPendingRetryTurns.delete(pendingRetryKey);
                 if (syntheticPendingStep) {
@@ -10064,6 +10064,11 @@ export function apply(ctx, config = {}, observers) {
             return undefined;
         if (prior?.status === 'failed' && prior.reason === TIMEOUT_OBLIGATION_REASON)
             return undefined;
+        if (prior !== undefined &&
+            (timeoutOutcomeBlocks(workspace, prior.dedupeKey) ||
+                prior.triggerKeys?.some((key) => timeoutOutcomeBlocks(workspace, key)) === true)) {
+            return undefined;
+        }
         const runId = resumed.run.id;
         // A recreated agent clears the session fence; a run-level fence from the
         // same disposal is stale once that session is live again.
@@ -13025,6 +13030,49 @@ export function apply(ctx, config = {}, observers) {
                 await ensureCheckedFactsCurrent();
                 if (stoppedNow())
                     return { kind: 'stopped' };
+                const prepareLateWholeFacts = async () => {
+                    if (finalStep.review?.scope === 'task' ||
+                        typeof change !== 'string' ||
+                        change === '' ||
+                        preparedReviewKey === undefined) {
+                        return false;
+                    }
+                    const candidates = liveReviewCandidates({
+                        workspace: input.workspace,
+                        definition: input.definition,
+                        change,
+                        reviewKey: preparedReviewKey,
+                        session: input.sessionId,
+                        runs,
+                    });
+                    if (candidates.length === 0)
+                        return false;
+                    const currentPlan = reviewPlanPath === undefined ? undefined : await planVersionOf(reviewPlanPath);
+                    if (preparedWholeFacts === undefined ||
+                        preparedWholeFacts.revision !== reviewedInputsRevision() ||
+                        preparedWholeFacts.planVersion !== currentPlan ||
+                        preparedWholeFacts.digest === undefined) {
+                        preparedWholeFacts = await prepareWholeFacts();
+                        if (checkedIntegrationRevision !== undefined &&
+                            (preparedWholeFacts.revision !== checkedIntegrationRevision ||
+                                preparedWholeFacts.planVersion !== checkedIntegrationPlan)) {
+                            throw new ReviewInputsMovedError();
+                        }
+                        await ensureCheckedFactsCurrent();
+                        if (stoppedNow())
+                            return true;
+                    }
+                    return true;
+                };
+                const lateCandidates = await prepareLateWholeFacts();
+                if (stoppedNow())
+                    return { kind: 'stopped' };
+                if (lateCandidates && preparedWholeFacts?.digest === undefined) {
+                    return {
+                        kind: 'refused',
+                        reason: `the reviewed-inputs digest for "${change}" is unavailable; retry the start after the repository is readable`,
+                    };
+                }
                 const finalCoverage = await liveReviewCoverage({
                     workspace: input.workspace,
                     auth: input.auth,
@@ -13056,37 +13104,65 @@ export function apply(ctx, config = {}, observers) {
             if (expiredBeforeStart())
                 return deadlineResult();
             if (integrationReview) {
-                const readiness = await prepareOutside(() => integrationReadinessOfUncached(input.workspace, change, undefined, input.signal));
-                if (stoppedNow())
-                    return { kind: 'stopped' };
-                if (!readiness.ready) {
-                    return {
-                        kind: 'refused',
-                        reason: `integration review for "${change}" is not ready: ${readiness.detail}; ${readiness.remedy}`,
-                    };
-                }
                 await ensureCheckedFactsCurrent();
                 if (stoppedNow())
                     return { kind: 'stopped' };
             }
-            if (finalStep !== undefined &&
-                finalStep.review !== undefined &&
-                finalStep.review.scope !== 'task' &&
-                typeof change === 'string' &&
-                change !== '' &&
-                preparedReviewKey !== undefined) {
-                const candidates = liveReviewCandidates({
+            if (integrationReview && finalStep !== undefined && finalStep.review !== undefined) {
+                if (finalStep.review.scope !== 'task' &&
+                    typeof change === 'string' &&
+                    change !== '' &&
+                    preparedReviewKey !== undefined) {
+                    const candidates = liveReviewCandidates({
+                        workspace: input.workspace,
+                        definition: input.definition,
+                        change,
+                        reviewKey: preparedReviewKey,
+                        session: input.sessionId,
+                        runs,
+                    });
+                    const currentPlan = reviewPlanPath === undefined ? undefined : await planVersionOf(reviewPlanPath);
+                    if (candidates.length > 0 &&
+                        (preparedWholeFacts === undefined ||
+                            preparedWholeFacts.revision !== reviewedInputsRevision() ||
+                            preparedWholeFacts.planVersion !== currentPlan ||
+                            preparedWholeFacts.digest === undefined)) {
+                        preparedWholeFacts = await prepareWholeFacts();
+                        await ensureCheckedFactsCurrent();
+                        if (stoppedNow())
+                            return { kind: 'stopped' };
+                    }
+                    if (candidates.length > 0 && preparedWholeFacts?.digest === undefined) {
+                        return {
+                            kind: 'refused',
+                            reason: `the reviewed-inputs digest for "${change}" is unavailable; retry the start after the repository is readable`,
+                        };
+                    }
+                }
+                const finalKey = reviewKeyOfContext(finalStep, context) ?? preparedReviewKey ?? reviewKey;
+                const finalCheck = await liveReviewCoverage({
                     workspace: input.workspace,
+                    auth: input.auth,
                     definition: input.definition,
-                    change,
-                    reviewKey: preparedReviewKey,
+                    step: finalStep,
+                    change: change,
+                    reviewKey: finalKey,
+                    ids: coveredIdsOf(context),
+                    section: context.section !== undefined,
                     session: input.sessionId,
                     runs,
+                    ...(finalStep.review.scope !== 'task' && preparedWholeFacts !== undefined
+                        ? { wholeFacts: preparedWholeFacts }
+                        : {}),
                 });
-                if (candidates.length > 0 && preparedWholeFacts?.digest === undefined) {
+                if (stoppedNow())
+                    return { kind: 'stopped' };
+                if (finalCheck.complete !== undefined)
+                    return { kind: 'live', run: finalCheck.complete };
+                if (finalCheck.partial !== undefined) {
                     return {
                         kind: 'refused',
-                        reason: `the reviewed-inputs digest for "${change}" is unavailable; retry the start after the repository is readable`,
+                        reason: overlapRefusal(finalCheck.partial, context.section !== undefined),
                     };
                 }
             }
@@ -13253,6 +13329,12 @@ export function apply(ctx, config = {}, observers) {
                     reviewPlanPath !== undefined &&
                     (await planVersionOf(reviewPlanPath)) !== expectedPlan) {
                     throw new ReviewInputsMovedError();
+                }
+                if (conflictReview && earlyChange !== undefined) {
+                    const currentConflict = await currentConflictAt(input.workspace, earlyChange).catch(() => undefined);
+                    if (!sameConflictIdentity(currentConflict, preparedConflictAt)) {
+                        throw new ReviewInputsMovedError();
+                    }
                 }
             }
             if (stoppedNow())
