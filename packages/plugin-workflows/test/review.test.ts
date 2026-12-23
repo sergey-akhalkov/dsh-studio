@@ -4233,7 +4233,7 @@ describe('integration review worktree binding', () => {
     const step = definition.steps[0]
     if (step === undefined) throw new Error('integration step missing')
     const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
-    const result = await runReviewStep({
+    await runReviewStep({
       run: integrationRun(root),
       definition,
       step,

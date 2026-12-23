@@ -1209,7 +1209,14 @@ Added body.
       await write(root, 'openspec/changes/auth/specs/workflows/spec.md', delta)
       const reviewed = await commit(root, 'reviewed sibling scenarios')
       await specPass(root)
-      await integrationPass(root, reviewed)
+      const derived = await readExpectedConformance(join(root, 'openspec', 'changes', 'auth'))
+      if (!derived.ok) throw new Error(derived.error)
+      const rows = derived.expected.ids.map((id) => ({
+        id,
+        status: 'met',
+        evidence: 'src/engine.ts; vitest',
+      }))
+      await integrationPass(root, reviewed, { conformance: rows })
       git(root, 'branch', 'work', reviewed)
       git(root, 'checkout', 'work')
       await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
