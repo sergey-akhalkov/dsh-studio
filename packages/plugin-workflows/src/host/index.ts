@@ -1739,12 +1739,13 @@ function settledWholeScopeOf(
   step: Step,
   change: string,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<SettledReviewRound | undefined> {
   if (!CHANGE_NAME.test(change)) return Promise.resolve(undefined)
   return cachedReviewFact(
     workspace,
     `settled-whole:${workspace}:${definition.id}:${step.id}:${change}`,
-    () => settledWholeScopeOfUncached(workspace, definition, step, change, timeoutMs),
+    () => settledWholeScopeOfUncached(workspace, definition, step, change, timeoutMs, signal),
   )
 }
 
@@ -1754,12 +1755,13 @@ async function settledWholeScopeOfUncached(
   step: Step,
   change: string,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<SettledReviewRound | undefined> {
   if (!CHANGE_NAME.test(change)) return undefined
   const bindsWorktree =
     step.evidence?.kind === 'record' && step.evidence.digest === 'current-worktree'
   const digests = async (): Promise<readonly string[]> => {
-    const specDigest = await workerSpecDigest(workspace, change)
+    const specDigest = await workerSpecDigest(workspace, change, signal)
     if (specDigest === undefined) return []
     if (!bindsWorktree) return [specDigest]
     const tree = await reviewInputTree(
@@ -1774,7 +1776,7 @@ async function settledWholeScopeOfUncached(
   // file moving the full tree must not make the unit due again.
   const scopeDigests = async (): Promise<readonly string[]> => {
     if (!bindsWorktree) return []
-    const digest = await currentWholeScopeDigest(workspace, step, change, timeoutMs)
+    const digest = await currentWholeScopeDigest(workspace, step, change, timeoutMs, signal)
     return digest === undefined ? [] : [digest]
   }
   const conflictAt =
@@ -21995,8 +21997,10 @@ export function apply(
             readonly conflictAt?: MergeConflictIdentity
           }> = []
           for (const change of dispatchChanges) {
+            if (stopped()) return
             if (planStates.get(change) !== 'complete') continue
             for (const definition of definitions) {
+              if (stopped()) return
               if (!completionTriggered(definition.id)) continue
               const step = definition.steps.find((entry) => entry.executor === 'review')
               if (step === undefined) continue
@@ -22006,15 +22010,20 @@ export function apply(
                 step,
                 change,
                 reviewTimeoutMs(),
+                attemptAbortSignal,
               ).catch(() => undefined)
+              if (stopped()) return
               if (settled?.verdict === 'PASS') continue
               const digest = await currentWholeScopeDigest(
                 workspace,
                 step,
                 change,
                 reviewTimeoutMs(),
+                attemptAbortSignal,
               ).catch(() => undefined)
+              if (stopped()) return
               const conflictAt = await currentConflictAt(workspace, change).catch(() => undefined)
+              if (stopped()) return
               completionDue.push({
                 change,
                 definition,

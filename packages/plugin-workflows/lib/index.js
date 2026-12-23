@@ -1027,17 +1027,17 @@ function workerSpecDigest(workspace, change, signal) {
 function workerWorktreeDigest(workspace, signal) {
     return workerWorktreeDigestFor(heavyTasksForWorkspace(workspace), workspace, signal);
 }
-function settledWholeScopeOf(workspace, definition, step, change, timeoutMs) {
+function settledWholeScopeOf(workspace, definition, step, change, timeoutMs, signal) {
     if (!CHANGE_NAME.test(change))
         return Promise.resolve(undefined);
-    return cachedReviewFact(workspace, `settled-whole:${workspace}:${definition.id}:${step.id}:${change}`, () => settledWholeScopeOfUncached(workspace, definition, step, change, timeoutMs));
+    return cachedReviewFact(workspace, `settled-whole:${workspace}:${definition.id}:${step.id}:${change}`, () => settledWholeScopeOfUncached(workspace, definition, step, change, timeoutMs, signal));
 }
-async function settledWholeScopeOfUncached(workspace, definition, step, change, timeoutMs) {
+async function settledWholeScopeOfUncached(workspace, definition, step, change, timeoutMs, signal) {
     if (!CHANGE_NAME.test(change))
         return undefined;
     const bindsWorktree = step.evidence?.kind === 'record' && step.evidence.digest === 'current-worktree';
     const digests = async () => {
-        const specDigest = await workerSpecDigest(workspace, change);
+        const specDigest = await workerSpecDigest(workspace, change, signal);
         if (specDigest === undefined)
             return [];
         if (!bindsWorktree)
@@ -1050,7 +1050,7 @@ async function settledWholeScopeOfUncached(workspace, definition, step, change, 
     const scopeDigests = async () => {
         if (!bindsWorktree)
             return [];
-        const digest = await currentWholeScopeDigest(workspace, step, change, timeoutMs);
+        const digest = await currentWholeScopeDigest(workspace, step, change, timeoutMs, signal);
         return digest === undefined ? [] : [digest];
     };
     const conflictAt = step.review?.phase === 'integration'
@@ -18081,19 +18081,29 @@ export function apply(ctx, config = {}, observers) {
                     };
                     const completionDue = [];
                     for (const change of dispatchChanges) {
+                        if (stopped())
+                            return;
                         if (planStates.get(change) !== 'complete')
                             continue;
                         for (const definition of definitions) {
+                            if (stopped())
+                                return;
                             if (!completionTriggered(definition.id))
                                 continue;
                             const step = definition.steps.find((entry) => entry.executor === 'review');
                             if (step === undefined)
                                 continue;
-                            const settled = await settledWholeScopeOf(workspace, definition, step, change, reviewTimeoutMs()).catch(() => undefined);
+                            const settled = await settledWholeScopeOf(workspace, definition, step, change, reviewTimeoutMs(), attemptAbortSignal).catch(() => undefined);
+                            if (stopped())
+                                return;
                             if (settled?.verdict === 'PASS')
                                 continue;
-                            const digest = await currentWholeScopeDigest(workspace, step, change, reviewTimeoutMs()).catch(() => undefined);
+                            const digest = await currentWholeScopeDigest(workspace, step, change, reviewTimeoutMs(), attemptAbortSignal).catch(() => undefined);
+                            if (stopped())
+                                return;
                             const conflictAt = await currentConflictAt(workspace, change).catch(() => undefined);
+                            if (stopped())
+                                return;
                             completionDue.push({
                                 change,
                                 definition,
