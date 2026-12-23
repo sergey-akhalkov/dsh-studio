@@ -89,6 +89,8 @@ interface Scenario {
   readonly tagVersion?: string
   readonly headVersion?: string
   readonly setupVersion?: string
+  readonly tagSetupVersion?: string
+  readonly missingTagSetup?: boolean
   readonly headEqualsTag?: boolean
   readonly ancestor?: boolean
   readonly commits?: ReadonlyArray<{ sha: string; subject: string; body?: string }>
@@ -156,7 +158,10 @@ function scenarioFixture(input: Scenario): {
         return ok(JSON.stringify({ version }))
       }
       if (path === 'packages/setup/package.json') {
-        return ok(JSON.stringify({ version: input.setupVersion ?? '6.1.0' }))
+        if (revision !== head && input.missingTagSetup === true) return failed('no such path')
+        const version =
+          revision === head ? (input.setupVersion ?? '6.1.0') : (input.tagSetupVersion ?? '6.1.0')
+        return ok(JSON.stringify({ version }))
       }
       const archivedEntry = archived.find((entry) => path.startsWith(`${entry.directory}/`))
       if (
@@ -1795,6 +1800,63 @@ describe('release window planning', () => {
     expect(plan.decision).toBe('blocked')
     expect(plan.reason).toContain(expected)
     expect(plan.version).toBeUndefined()
+  })
+
+  it('blocks when the base tag setup manifest contradicts a consistent remote head', async () => {
+    const fixture = scenarioFixture({
+      tag: 'v7.10.0',
+      tagVersion: '7.10.0',
+      tagSetupVersion: '7.9.9',
+      headVersion: '7.10.0',
+      setupVersion: '7.10.0',
+      commits: DIRECT_COMMIT,
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.version).toBeUndefined()
+    expect(plan.blockers.join(' ')).toContain('points at setup package version 7.9.9')
+    expect(plan.reason).toContain('points at setup package version 7.9.9')
+    expect(
+      fixture.git.calls.some(
+        (call) =>
+          call.command === 'git' &&
+          call.args[0] === 'show' &&
+          call.args[1] === 'v7.10.0:packages/setup/package.json',
+      ),
+    ).toBe(true)
+  })
+
+  it('blocks when the base tag setup manifest is missing', async () => {
+    const fixture = scenarioFixture({
+      tag: 'v7.10.0',
+      tagVersion: '7.10.0',
+      headVersion: '7.10.0',
+      setupVersion: '7.10.0',
+      missingTagSetup: true,
+      commits: DIRECT_COMMIT,
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.version).toBeUndefined()
+    expect(plan.blockers.join(' ')).toContain('carries no readable packages/setup/package.json')
   })
 
   it('blocks when the release tag is not on the remote history', async () => {
