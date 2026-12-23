@@ -37,8 +37,8 @@ Before implementation, reproduce #75 on the baseline using the isolated lifecycl
 ## 4. Integration checks (serial) — owns `packages/plugin-workflows/lib/**`, `packages/setup/node_modules/@dsh-studio/plugin-workflows/**`, `resource:repo-gate`
 
 - [x] 4.1 With all implementation lanes integrated and no live review running, regenerate tracked output through `pnpm build` and `pnpm gen`. Inspect the generated diff and verify `pnpm gen:check` passes without hand-edited output or unrelated changes.
-- [ ] 4.2 Run `pnpm verify:changed` with `VITEST_MAX_WORKERS` unset. Verify all affected suites pass, including the full multi-session lifecycle, held-lock, admission, journal, API and client regressions. Resolve failures in their owning suites without reducing the worker pool or weakening timing assertions.
-- [ ] 4.3 Run `openspec validate fix-workflows-turn-close-progress --strict` and `pnpm validate:repo`. Stage only the intended changes, then verify `pnpm build`, `git diff --exit-code`, `git diff --cached --check` and `pnpm gen:check` leave no generated drift.
+- [x] 4.2 Run `pnpm verify:changed` with `VITEST_MAX_WORKERS` unset. Verify all affected suites pass, including the full multi-session lifecycle, held-lock, admission, journal, API and client regressions. Resolve failures in their owning suites without reducing the worker pool or weakening timing assertions.
+- [x] 4.3 Run `openspec validate fix-workflows-turn-close-progress --strict` and `pnpm validate:repo`. Stage only the intended changes, then verify `pnpm build`, `git diff --exit-code`, `git diff --cached --check` and `pnpm gen:check` leave no generated drift.
 
 ### Workflow follow-up
 
