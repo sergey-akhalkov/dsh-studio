@@ -194,7 +194,7 @@ export function proposalSummary(text) {
 function compatibilityConcerns(text) {
     const concerns = [];
     for (const line of markdownProseLines(text)) {
-        const match = /^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:unresolved\s+)?compatibility concern:\s*(.+)$/iu.exec(line);
+        const match = /^(?:unresolved\s+)?compatibility concern:\s*(.+)$/iu.exec(declarationLine(line));
         if (match?.[1] !== undefined && match[1].trim() !== '')
             concerns.push(match[1].trim());
     }
@@ -219,24 +219,36 @@ function negatedBreaking(text) {
 const LIST_MARKER = /^(\s*)(?:[-*+]|\d+[.)])\s+/u;
 const BREAKING_DECLARATION = /^BREAKING(?:\s+CHANGE|[ -]CHANGE)?\b\s*(?:\([^)]*\))?\s*(?:[:—–-]\s*)?(.*)$/iu;
 /** Markdown prose with list and emphasis markers removed for declaration parsing. */
-function breakingProse(text) {
+function declarationProse(text) {
     return text.replace(/[*_]+/gu, '').trim();
+}
+/** One declaration line with its list marker and Markdown emphasis removed. */
+function declarationLine(line) {
+    return declarationProse(line.replace(LIST_MARKER, ''));
 }
 /** Whether text carries an explicit non-negated BREAKING declaration. */
 function hasBreakingDeclaration(text) {
+    const rawLines = text.split(/\r?\n/u);
     const lines = markdownProseLines(text);
     const continuation = (index, initial, listIndent) => {
         let combined = initial;
         if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '')
             return combined;
-        for (const next of lines.slice(index + 1)) {
+        for (let nextIndex = index + 1; nextIndex < lines.length; nextIndex += 1) {
+            const next = lines[nextIndex] ?? '';
             const trimmed = next.trim();
-            if (trimmed === '' || /^#/u.test(trimmed))
+            if (trimmed === '') {
+                // A masked comment or fenced line ends the declaration, unlike a real blank line.
+                if ((rawLines[nextIndex] ?? '').trim() !== '')
+                    break;
+                continue;
+            }
+            if (/^#/u.test(trimmed))
                 break;
             const sibling = listIndent === undefined ? null : LIST_MARKER.exec(next);
             if (sibling !== null && listIndent !== undefined && (sibling[1] ?? '').length <= listIndent)
                 break;
-            combined += ` ${breakingProse(trimmed.replace(/^(?:[-*+]|\d+[.)])\s+/u, ''))}`;
+            combined += ` ${declarationLine(trimmed)}`;
             if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '')
                 break;
         }
@@ -245,7 +257,7 @@ function hasBreakingDeclaration(text) {
     for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index] ?? '';
         const listMarker = LIST_MARKER.exec(line);
-        const content = breakingProse(line.replace(LIST_MARKER, ''));
+        const content = declarationLine(line);
         const declaration = BREAKING_DECLARATION.exec(content);
         if (declaration === null)
             continue;

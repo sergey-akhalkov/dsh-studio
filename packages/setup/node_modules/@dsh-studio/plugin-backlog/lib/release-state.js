@@ -510,6 +510,9 @@ function validateState(raw, file) {
                         raw.workflowRun.conclusion === null
                         ? { conclusion: raw.workflowRun.conclusion }
                         : {}),
+                    ...(typeof raw.workflowRun.createdAt === 'string'
+                        ? { createdAt: raw.workflowRun.createdAt }
+                        : {}),
                 },
             }
             : {}),

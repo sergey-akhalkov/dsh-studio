@@ -27,6 +27,7 @@ export interface ReleaseWorkflowRun {
     readonly name?: string;
     readonly status?: string;
     readonly conclusion?: string | null;
+    readonly createdAt?: string;
 }
 export interface ReleaseEscalation {
     readonly marker: string;

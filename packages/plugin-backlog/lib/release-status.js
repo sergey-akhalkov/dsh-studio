@@ -57,6 +57,7 @@ function workflowRunFrom(value) {
         ...(typeof value.name === 'string' ? { name: value.name } : {}),
         ...(status === undefined ? {} : { status }),
         ...(conclusion === undefined ? {} : { conclusion }),
+        ...(typeof value.createdAt === 'string' ? { createdAt: value.createdAt } : {}),
     };
 }
 function runNumericId(entry) {
@@ -638,6 +639,19 @@ export async function observeRelease(input) {
     });
     const originalAttemptFailed = originalCloseoutEvidence.status !== 'confirmed' &&
         originalCloseoutEvidence.failureObserved === true;
+    const persistedFailureRun = state.workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(state.workflowRun.conclusion)
+        ? state.workflowRun
+        : undefined;
+    // A saved failed push run is still a boundary when the current push-run list omits it.
+    const savedFailureBoundary = state.phase === 'completed' || persistedFailureRun === undefined
+        ? undefined
+        : { ...persistedFailureRun };
+    let recoveryBoundary = savedFailureBoundary ?? originalPushRun;
+    if (savedFailureBoundary !== undefined &&
+        originalPushRun !== undefined &&
+        runLaterThan(originalPushRun, savedFailureBoundary)) {
+        recoveryBoundary = originalPushRun;
+    }
     let closeoutEvidence = originalCloseoutEvidence;
     let chosenRecovery;
     let recoveryHistoryUnavailable;
@@ -669,12 +683,12 @@ export async function observeRelease(input) {
                     break;
                 }
                 const entry = normalizeRecoveryRun(raw);
-                if (originalPushRun !== undefined) {
-                    if (runAtOrBefore(entry, originalPushRun)) {
+                if (recoveryBoundary !== undefined) {
+                    if (runAtOrBefore(entry, recoveryBoundary)) {
                         reachedBoundary = true;
                         break;
                     }
-                    if (!runLaterThan(entry, originalPushRun))
+                    if (!runLaterThan(entry, recoveryBoundary))
                         continue;
                 }
                 if (entry.event !== 'workflow_dispatch' ||
@@ -740,9 +754,6 @@ export async function observeRelease(input) {
     // Closeout is proved only by a close-issues job success in the original push
     // run or a verified later recovery dispatch for the original SHA.
     const closeoutConfirmed = closeoutEvidence.status === 'confirmed';
-    const persistedFailureRun = state.workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(state.workflowRun.conclusion)
-        ? state.workflowRun
-        : undefined;
     const attemptFailureRun = originalAttemptFailed && pushWorkflowRun !== undefined
         ? { ...pushWorkflowRun, conclusion: 'failure' }
         : undefined;
