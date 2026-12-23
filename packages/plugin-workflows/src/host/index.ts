@@ -8734,7 +8734,10 @@ export function apply(
     // Snapshot only after the events already queued for this session have run,
     // and keep the telemetry append outside the event queue so a slow journal
     // write never delays the next step or reorders observed events.
-    const previous = recordQueues.get(session) ?? Promise.resolve()
+    const previous = Promise.all([
+      recordQueues.get(session) ?? Promise.resolve(),
+      deferredRecordQueues.get(session) ?? Promise.resolve(),
+    ]).then(() => undefined)
     void previous
       .catch(() => undefined)
       .then(async () => {
@@ -9038,11 +9041,6 @@ export function apply(
                 deferredRecordQueues.delete(inputSession)
               }
             })
-            // Pre-step registration stays in publication order with the phase
-            // telemetry flushed by the next pre-step; every other queued event
-            // lets the short registration chain resolve so ordinary tool
-            // results and close handlers never wait for heavy preparation.
-            if (event.kind === 'agent.turn-start') await task
             return
           }
           const outcome = await runApplication(resolvedInput, false, signal, isCancelled)
