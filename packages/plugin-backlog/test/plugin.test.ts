@@ -7,12 +7,13 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 // Any registration-time spawn would land here and fail this suite.
 const spawned = vi.hoisted(() => [] as string[])
-vi.mock('node:child_process', () => ({
-  execFile: (command: unknown) => {
+vi.mock('node:child_process', () => {
+  const refuse = (command: unknown): never => {
     spawned.push(String(command))
     throw new Error(`registration must not spawn ${String(command)}`)
-  },
-}))
+  }
+  return { execFile: refuse, spawn: refuse }
+})
 
 // Installed before the first dynamic import below, so a module-level network
 // call is caught even on the first load.
