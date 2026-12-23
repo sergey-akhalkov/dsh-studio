@@ -123,7 +123,7 @@ function planStub(extra?: {
           const statuses = extra?.statuses ?? []
           return ok(JSON.stringify(statuses.slice((page - 1) * perPage, page * perPage)))
         }
-        if (endpoint.includes('/actions/workflows/release.yml/runs?')) {
+        if ((args[1] ?? '').includes('/actions/workflows/release.yml/runs?')) {
           const recoveryRuns = extra?.recoveryRuns ?? []
           return ok(
             JSON.stringify({

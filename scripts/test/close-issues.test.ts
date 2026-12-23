@@ -1656,6 +1656,192 @@ describe('close-issues apply', () => {
     expect(lines).toEqual(['#7: closed as completed'])
   })
 
+  it('finishes an interrupted closeout after its marker from a full-size GitHub recovery page projected by --jq', () => {
+    const rawRuns = Array.from({ length: 100 }, (_, index) => {
+      const id = 5000 - index
+      return {
+        id,
+        name: 'release',
+        head_branch: 'main',
+        head_sha: SHA,
+        path: '.github/workflows/release.yml',
+        display_title: index === 0 ? `release recovery ${SHA} close-issues` : 'release validation',
+        run_number: 100 + index,
+        event: 'workflow_dispatch',
+        status: 'completed',
+        conclusion: 'success',
+        workflow_id: 42,
+        check_suite_id: 43,
+        check_suite_node_id: 'node',
+        url: `https://api.github.com/repos/o/r/actions/runs/${String(id)}`,
+        html_url: `https://github.com/o/r/actions/runs/${String(id)}`,
+        pull_requests: [],
+        created_at: new Date(Date.parse('2026-12-14T06:20:00.000Z') - index * 1000).toISOString(),
+        updated_at: new Date(Date.parse('2026-12-14T06:20:00.000Z') - index * 1000).toISOString(),
+        actor: { login: 'owner', id: 1, type: 'User', avatar_url: 'https://avatars.example/owner' },
+        run_attempt: 1,
+        referenced_workflows: [],
+        jobs_url: `https://api.github.com/repos/o/r/actions/runs/${String(id)}/jobs`,
+        logs_url: `https://api.github.com/repos/o/r/actions/runs/${String(id)}/logs`,
+        check_suite_url: 'https://api.github.com/repos/o/r/check-suites/43',
+        artifacts_url: `https://api.github.com/repos/o/r/actions/runs/${String(id)}/artifacts`,
+        cancel_url: `https://api.github.com/repos/o/r/actions/runs/${String(id)}/cancel`,
+        rerun_url: `https://api.github.com/repos/o/r/actions/runs/${String(id)}/rerun`,
+        previous_attempt_url: null,
+        workflow_url: 'https://api.github.com/repos/o/r/actions/workflows/release.yml',
+        head_commit: {
+          id: SHA,
+          tree_id: 'f'.repeat(40),
+          message: 'release commit detail '.repeat(500),
+          timestamp: '2026-12-14T06:00:00.000Z',
+          author: { name: 'owner', email: 'owner@example.test' },
+          committer: { name: 'owner', email: 'owner@example.test' },
+        },
+        repository: { id: 1, name: 'repo', full_name: 'o/r', private: false },
+        head_repository: { id: 1, name: 'repo', full_name: 'o/r', private: false },
+      }
+    })
+    const rawPage = { total_count: rawRuns.length, workflow_runs: rawRuns }
+    expect(Buffer.byteLength(JSON.stringify(rawPage))).toBeGreaterThan(1024 * 1024)
+    const projectedFields = [
+      'id',
+      'status',
+      'conclusion',
+      'html_url',
+      'display_title',
+      'event',
+      'head_sha',
+      'name',
+      'run_attempt',
+      'created_at',
+    ]
+    const jqExpressions: string[] = []
+    const projectedPage = (): string => {
+      const projected = {
+        total_count: rawPage.total_count,
+        workflow_runs: rawRuns.map((run) => ({
+          id: run.id,
+          status: run.status,
+          conclusion: run.conclusion,
+          html_url: run.html_url,
+          display_title: run.display_title,
+          event: run.event,
+          head_sha: run.head_sha,
+          name: run.name,
+          run_attempt: run.run_attempt,
+          created_at: run.created_at,
+        })),
+      }
+      const output = JSON.stringify(projected)
+      expect(Buffer.byteLength(output)).toBeLessThan(1024 * 1024)
+      return output
+    }
+    const issue = reopenedIssue()
+    const calls: string[][] = []
+    const command: Command = (name, args) => {
+      calls.push([name, ...args])
+      if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && isStatusesApi(args)) return ok('[]')
+      if (name === 'gh' && isRecoveryHistoryApi(args)) {
+        const jqAt = args.indexOf('--jq')
+        if (jqAt === -1) {
+          return { status: null, stdout: '', stderr: 'spawnSync gh ENOBUFS' }
+        }
+        jqExpressions.push(args[jqAt + 1] ?? '')
+        return ok(projectedPage())
+      }
+      if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
+      if (name === 'gh' && args[0] === 'run' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            jobs: [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+          }),
+        )
+      }
+      if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+        return ok(JSON.stringify(issue))
+      }
+      if (name === 'gh' && args[0] === 'issue' && args[1] === 'close') {
+        issue.state = 'CLOSED'
+        return ok('')
+      }
+      if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            tagName: 'v2.0.0',
+            isDraft: false,
+            url: 'https://github.com/o/r/releases/tag/v2.0.0',
+          }),
+        )
+      }
+      return ok('')
+    }
+    const lines: string[] = []
+    applyPlan(reopeningPlan(), 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('CLOSED')
+    expect(issue.comments).toHaveLength(1)
+    expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'comment')).toHaveLength(0)
+    expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'close')).toHaveLength(1)
+    expect(lines).toEqual(['#7: closed as completed'])
+    expect(jqExpressions.length).toBeGreaterThan(0)
+    for (const expression of jqExpressions) {
+      expect(expression).toContain('.total_count')
+      expect(expression).toContain('.workflow_runs[]')
+      for (const field of projectedFields) expect(expression).toContain(field)
+    }
+  })
+
+  it('keeps the newest persisted failure boundary across pages so a recovery between failures is not accepted', () => {
+    const issue = reopenedIssue()
+    const statuses = [
+      {
+        context: 'dsh-studio/closeout',
+        state: 'failure',
+        created_at: '2026-12-14T06:20:00.000Z',
+      },
+      ...Array.from({ length: 99 }, (_, index) => ({
+        context: `ci/other-${String(index)}`,
+        state: 'success',
+        created_at: new Date(Date.parse('2026-12-14T06:19:59.000Z') - index * 1000).toISOString(),
+      })),
+      {
+        context: 'dsh-studio/closeout',
+        state: 'failure',
+        created_at: '2026-12-14T06:10:00.000Z',
+      },
+    ]
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'close-issues',
+      issue,
+      pushRun: false,
+      statuses,
+      recoveryRuns: [
+        {
+          id: 11,
+          status: 'completed',
+          conclusion: 'success',
+          created_at: '2026-12-14T06:15:00.000Z',
+          html_url: 'https://github.com/o/r/actions/runs/11',
+          display_title: `release recovery ${SHA} close-issues`,
+          event: 'workflow_dispatch',
+          head_sha: SHA,
+          name: 'release',
+          run_attempt: 1,
+        },
+      ],
+      jobOutcomes: { '11:1': 'success' },
+    })
+    const lines: string[] = []
+    applyPlan(reopeningPlan(), 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('CLOSED')
+    expect(issue.comments).toHaveLength(1)
+    expect(calls.filter((call) => call[0] === 'gh' && isStatusesApi(call.slice(1)))).toHaveLength(2)
+    expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'comment')).toHaveLength(0)
+    expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'close')).toHaveLength(1)
+    expect(calls.some((call) => call[1] === 'run' && call[2] === 'view')).toBe(false)
+    expect(lines).toEqual(['#7: closed as completed'])
+  })
+
   it('refuses a --to after the release tag without commenting or closing issues', async () => {
     const root = await gitRepo()
     await commitArchive(root, '2026-11-01-old', '# Proposal\n')

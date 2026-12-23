@@ -72,6 +72,7 @@ interface Scenario {
   readonly runs?: readonly Readonly<Record<string, unknown>>[]
   readonly recoveryRuns?: readonly Readonly<Record<string, unknown>>[]
   readonly recoveryTotalCount?: number
+  readonly recoveryPageBody?: string
   readonly recoveryPageError?: { readonly page: number; readonly result: CommandResult }
   readonly statuses?: readonly Readonly<Record<string, unknown>>[]
   readonly jobs?: Readonly<Record<string, readonly Readonly<Record<string, unknown>>[]>>
@@ -162,12 +163,13 @@ function fixture(input: Scenario = {}) {
       const all = input.statuses ?? []
       return ok(JSON.stringify(all.slice((page - 1) * perPage, page * perPage)))
     }
-    if (args[0] === 'api' && (args.at(-1) ?? '').includes('/actions/workflows/release.yml/runs?')) {
-      const endpoint = args.at(-1) ?? ''
+    if (args[0] === 'api' && (args[1] ?? '').includes('/actions/workflows/release.yml/runs?')) {
+      const endpoint = args[1] ?? ''
       const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1))
       const page = Number(query.get('page') ?? '1')
       const perPage = Number(query.get('per_page') ?? '100')
       if (input.recoveryPageError?.page === page) return input.recoveryPageError.result
+      if (input.recoveryPageBody !== undefined) return ok(input.recoveryPageBody)
       const all =
         input.recoveryRuns ??
         (input.runs ?? []).filter((entry) => entry.event === 'workflow_dispatch')
@@ -3097,13 +3099,33 @@ describe('release reconciliation', () => {
     expect(result.observation.workflowRun).toMatchObject({ id: 8, conclusion: 'success' })
     expect(result.observation.issues).toMatchObject({ open: [7], closed: 0 })
     expect(await readReleaseState(root)).toMatchObject({ phase: 'completed' })
-    expect(
-      stub.gh.calls.filter(
-        (call) =>
-          call.args[0] === 'api' &&
-          (call.args[1] ?? '').includes('/actions/workflows/release.yml/runs?'),
-      ),
-    ).toHaveLength(2)
+    const recoveryCalls = stub.gh.calls.filter(
+      (call) =>
+        call.args[0] === 'api' &&
+        (call.args[1] ?? '').includes('/actions/workflows/release.yml/runs?'),
+    )
+    expect(recoveryCalls).toHaveLength(2)
+    for (const call of recoveryCalls) {
+      const jqAt = call.args.indexOf('--jq')
+      expect(jqAt).toBeGreaterThan(1)
+      const expression = call.args[jqAt + 1] ?? ''
+      expect(expression).toContain('.total_count')
+      expect(expression).toContain('.workflow_runs[]')
+      for (const field of [
+        'id',
+        'status',
+        'conclusion',
+        'html_url',
+        'display_title',
+        'event',
+        'head_sha',
+        'name',
+        'run_attempt',
+        'created_at',
+      ]) {
+        expect(expression).toContain(field)
+      }
+    }
   })
 
   it.each([
@@ -3209,6 +3231,54 @@ describe('release reconciliation', () => {
     expect(result.incident).toBeUndefined()
     expect(await readReleaseState(root)).toMatchObject({ phase: 'published' })
   })
+
+  it.each([
+    ['unreadable JSON', '{'],
+    ['no run list', JSON.stringify({ total_count: 0 })],
+    ['malformed run entry', JSON.stringify({ total_count: 1, workflow_runs: [42] })],
+    ['invalid total count', JSON.stringify({ total_count: '1', workflow_runs: [] })],
+  ] as const)(
+    'keeps the last confirmed phase when the projected recovery page is %s before closeout proof',
+    async (_label, recoveryPageBody) => {
+      const root = await tempRoot()
+      await updateReleaseState(root, () => stateFixture({ phase: 'published' }))
+      const stub = fixture({
+        remoteMain: COMMIT,
+        tag: COMMIT,
+        release: {},
+        run: {
+          databaseId: 5,
+          status: 'completed',
+          conclusion: 'success',
+          url: 'https://github.com/owner/repo/actions/runs/5',
+          name: 'release',
+          headSha: COMMIT,
+          event: 'push',
+          displayTitle: 'release',
+        },
+        jobs: {
+          '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+        },
+        issues: { 7: { number: 7, state: 'CLOSED', labels: [] } },
+        recoveryPageBody,
+      })
+      const result = await statusRelease({
+        root,
+        git: stub.git,
+        gh: stub.gh,
+        token: 'token',
+        repository: 'owner/repo',
+        now: NOW,
+      })
+      expect(result.phase).toBe('published')
+      expect(result.observation.recoveryStage).toBeUndefined()
+      expect(result.observation.uncertain).toContain('workflow')
+      expect(result.reason).toContain('could not be confirmed')
+      expect(result.decision?.decision).toBe('observe')
+      expect(result.incident).toBeUndefined()
+      expect(await readReleaseState(root)).toMatchObject({ phase: 'published' })
+    },
+  )
 
   it('stops recovery history paging at the original release run', async () => {
     const root = await tempRoot()
@@ -3586,6 +3656,84 @@ describe('release reconciliation', () => {
         (call) => call.args[0] === 'api' && (call.args[1] ?? '').includes('/statuses?'),
       ),
     ).toHaveLength(2)
+  })
+
+  it('keeps the newest failure status on page 1 as the boundary when an older failure is on page 2 and a recovery falls between them', async () => {
+    const root = await tempRoot()
+    const advanced = 'f6'.repeat(20)
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const newerAt = new Date(NOW - 2 * 60_000).toISOString()
+    const recoveryAt = new Date(NOW - 4 * 60_000).toISOString()
+    const olderAt = new Date(NOW - 6 * 60_000).toISOString()
+    const stub = fixture({
+      remoteMain: advanced,
+      tag: COMMIT,
+      presentOnMain: true,
+      log: `${COMMIT}\u001f${message}\u001e\n`,
+      diffLog: `${proposal}\n`,
+      files: { [`${HEAD}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
+      release: {},
+      statuses: [
+        { context: 'dsh-studio/closeout', state: 'failure', created_at: newerAt },
+        ...Array.from({ length: 99 }, (_, index) => ({
+          context: `ci/other-${String(index)}`,
+          state: 'success',
+          created_at: new Date(Date.parse(newerAt) - (index + 1) * 1000).toISOString(),
+        })),
+        { context: 'dsh-studio/closeout', state: 'failure', created_at: olderAt },
+      ],
+      runs: [],
+      recoveryRuns: [
+        {
+          id: 11,
+          status: 'completed',
+          conclusion: 'success',
+          created_at: recoveryAt,
+          html_url: 'https://github.com/owner/repo/actions/runs/11',
+          name: 'release',
+          head_sha: advanced,
+          display_title: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+          run_attempt: 1,
+        },
+      ],
+      jobs: {
+        '11:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+      },
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.found).toBe(true)
+    expect(result.phase).toBe('failed')
+    expect(result.observation.phase).toBe('failed')
+    expect(result.observation.recoveryStage).toBe('close-issues')
+    expect(result.observation.incident).toBe('ci-failed')
+    expect(result.decision?.decision).toBe('escalate')
+    expect(
+      stub.gh.calls.filter(
+        (call) => call.args[0] === 'api' && (call.args[1] ?? '').includes('/statuses?'),
+      ),
+    ).toHaveLength(2)
+    expect(
+      stub.gh.calls.some(
+        (call) =>
+          call.args[0] === 'issue' && ['comment', 'close', 'edit'].includes(call.args[1] ?? ''),
+      ),
+    ).toBe(false)
+    expect(
+      stub.gh.calls.some(
+        (call) => call.args[0] === 'run' && call.args[1] === 'view' && call.args[2] === '11',
+      ),
+    ).toBe(false)
+    expect(await readReleaseState(root)).toMatchObject({ phase: 'failed' })
   })
 
   it('keeps closeout completed when a persisted success is followed by a newer failure status and reopened issue', async () => {
