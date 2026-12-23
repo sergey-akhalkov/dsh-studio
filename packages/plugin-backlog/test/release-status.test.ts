@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
+import { releaseMonitorDecision } from '../src/host/release-monitor.ts'
 import { publishPreparedRelease } from '../src/host/release-publish.ts'
 import {
   initialReleaseState,
@@ -1756,7 +1757,7 @@ describe('release reconciliation', () => {
     })
   })
 
-  it('keeps closeout recovery when a rerun skips the failed close-issues job after local state is lost', async () => {
+  it('preserves the failed original push attempt when a rerun skips closeout after local state is lost', async () => {
     const root = await tempRoot()
     const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
     const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
@@ -1796,14 +1797,15 @@ describe('release reconciliation', () => {
       now: NOW,
     })
     expect(result.found).toBe(true)
-    expect(result.phase).toBe('closing_issues')
-    expect(result.decision?.decision).toBe('observe')
-    expect(result.incident).toBeUndefined()
+    expect(result.phase).toBe('failed')
+    expect(result.decision?.decision).toBe('escalate')
+    expect(result.incident?.status).toBe('created')
     expect(result.observation.recoveryStage).toBe('close-issues')
-    expect(result.observation.issues).toMatchObject({ total: 1, open: [7], closed: 0 })
+    expect(result.observation.workflowRun).toMatchObject({ id: 5, conclusion: 'failure' })
     expect(await readReleaseState(root)).toMatchObject({
-      phase: 'closing_issues',
-      workflowRun: { id: 5, conclusion: 'success' },
+      phase: 'failed',
+      workflowRun: { id: 5, conclusion: 'failure' },
+      lastErrorStage: 'ci',
     })
     // Inspect newest attempts first so a skipped rerun cannot hide an earlier close-issues failure.
     expect(
@@ -1811,6 +1813,156 @@ describe('release reconciliation', () => {
         .filter((call) => call.args[0] === 'run' && call.args[1] === 'view')
         .map((call) => call.args[call.args.indexOf('--attempt') + 1]),
     ).toEqual(['2', '1'])
+  })
+
+  it('preserves a confirmed original CI failure when a successful rerun skips closeout', async () => {
+    const root = await tempRoot()
+    const failedRun = {
+      id: 5,
+      status: 'completed',
+      conclusion: 'failure',
+      url: 'https://github.com/owner/repo/actions/runs/5',
+      name: 'release',
+    }
+    const reason = `the release workflow concluded failure (${failedRun.url})`
+    await updateReleaseState(root, () =>
+      stateFixture({
+        phase: 'failed',
+        workflowRun: failedRun,
+        lastErrorStage: 'ci',
+        lastError: reason,
+      }),
+    )
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      release: {},
+      runs: [
+        {
+          databaseId: 5,
+          attempt: 2,
+          status: 'completed',
+          conclusion: 'success',
+          url: failedRun.url,
+          name: 'release',
+          headSha: COMMIT,
+          event: 'push',
+          displayTitle: 'release',
+        },
+      ],
+      jobs: {
+        '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+        '5:2': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+      },
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const observation = await observeRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(observation.phase).toBe('failed')
+    expect(observation.reason).toBe(reason)
+    expect(observation.recoveryStage).toBe('close-issues')
+    expect(observation.workflowRun).toMatchObject({ id: 5, conclusion: 'failure' })
+    expect(observation.state).toMatchObject({
+      phase: 'failed',
+      lastErrorStage: 'ci',
+      workflowRun: { id: 5, conclusion: 'failure' },
+    })
+    const observedState = observation.state
+    if (observedState === undefined) throw new Error('expected an observed release state')
+    expect(releaseMonitorDecision(observedState, NOW)).toMatchObject({ decision: 'escalate' })
+    const reconciled = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(reconciled.phase).toBe('failed')
+    expect(reconciled.decision?.decision).toBe('escalate')
+    expect(reconciled.incident?.status).toBe('created')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      workflowRun: { id: 5, conclusion: 'failure' },
+      lastErrorStage: 'ci',
+      lastError: reason,
+    })
+  })
+
+  it('clears a confirmed original CI failure after a successful close-issues recovery dispatch', async () => {
+    const root = await tempRoot()
+    const url = 'https://github.com/owner/repo/actions/runs/5'
+    await updateReleaseState(root, () =>
+      stateFixture({
+        phase: 'failed',
+        workflowRun: { id: 5, status: 'completed', conclusion: 'failure', url, name: 'release' },
+        lastErrorStage: 'ci',
+        lastError: `the release workflow concluded failure (${url})`,
+      }),
+    )
+    const stub = fixture({
+      remoteMain: COMMIT,
+      tag: COMMIT,
+      release: {},
+      runs: [
+        {
+          databaseId: 5,
+          attempt: 2,
+          status: 'completed',
+          conclusion: 'success',
+          url,
+          name: 'release',
+          headSha: COMMIT,
+          event: 'push',
+          displayTitle: 'release',
+        },
+      ],
+      recoveryRuns: [
+        {
+          databaseId: 8,
+          status: 'completed',
+          conclusion: 'success',
+          url: 'https://github.com/owner/repo/actions/runs/8',
+          name: 'release',
+          headSha: COMMIT,
+          displayTitle: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+        },
+      ],
+      jobs: {
+        '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+        '5:2': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+        '8:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+      },
+      issues: { 7: { number: 7, state: 'CLOSED', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.phase).toBe('completed')
+    expect(result.decision?.decision).toBe('none')
+    expect(result.incident).toBeUndefined()
+    expect(result.observation.workflowRun).toMatchObject({ id: 8, conclusion: 'success' })
+    expect(result.observation.recoveryStage).toBeUndefined()
+    expect(result.observation.issues).toMatchObject({ total: 1, closed: 1, open: [] })
+    const saved = await readReleaseState(root)
+    expect(saved).toMatchObject({
+      phase: 'completed',
+      workflowRun: { id: 8, conclusion: 'success' },
+    })
+    expect(saved?.lastError).toBeUndefined()
+    expect(saved?.lastErrorStage).toBeUndefined()
   })
 
   it('preserves a confirmed CI failure when a later observation returns no runs', async () => {
