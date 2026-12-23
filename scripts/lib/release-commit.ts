@@ -1,4 +1,4 @@
-import { validateReleaseNotesDocument } from '../../packages/plugin-backlog/src/host/release-notes.ts'
+import { validateReleaseNotesDocument } from '../../packages/plugin-backlog/lib/release-notes.js'
 import { archivedChangesFrom, planFromChanges } from './release-window.ts'
 
 /**
