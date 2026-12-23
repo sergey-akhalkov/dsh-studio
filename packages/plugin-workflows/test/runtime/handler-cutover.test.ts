@@ -435,7 +435,7 @@ describe('handler zero-latency cutover', () => {
     }
   })
 
-  it('freezes first-close-attempt obligations when the turn ends by pending cap before timeout', async () => {
+  it('clears preliminary obligations when the turn ends by pending cap before timeout', async () => {
     const realSetTimeout = globalThis.setTimeout
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
@@ -490,46 +490,28 @@ describe('handler zero-latency cutover', () => {
         await release().catch(() => undefined)
       }
       const runsDirectory = join(workspace, '.dsh', 'workflows', 'runs')
-      let failed: Array<{
-        definition: { id: string }
-        status: string
-        reason?: string
-        session: string
-        dedupeKey?: string
-        steps: Array<{ state: string; reason?: string }>
-      }> = []
-      for (let attempt = 0; attempt < 120; attempt += 1) {
-        const files = await readdir(runsDirectory).catch(() => [] as string[])
-        const runs = await Promise.all(
-          files
-            .filter((file) => file.endsWith('.json'))
-            .map(
-              async (file) =>
-                JSON.parse(await readFile(join(runsDirectory, file), 'utf8')) as {
-                  definition: { id: string }
-                  status: string
-                  reason?: string
-                  session: string
-                  dedupeKey?: string
-                  steps: Array<{ state: string; reason?: string }>
-                },
-            ),
-        )
-        failed = runs.filter(
-          (run) =>
-            run.status === 'failed' && run.reason === 'unfulfilled (close preparation timeout)',
-        )
-        if (failed.length >= 2) break
-        await new Promise((resolve) => realSetTimeout(resolve, 25))
-      }
-      expect(failed.map((run) => run.definition.id).sort()).toEqual(['retro', 'verify'])
-      for (const run of failed) {
-        expect(run.session).toBe('session-1')
-        expect(run.dedupeKey).toContain('\u0000turn\u0000session-1\u00001')
-        expect(
-          run.steps.every((step) => step.state === 'failed' && step.reason === run.reason),
-        ).toBe(true)
-      }
+      await new Promise((resolve) => realSetTimeout(resolve, 150))
+      const files = await readdir(runsDirectory).catch(() => [] as string[])
+      const runs = await Promise.all(
+        files
+          .filter((file) => file.endsWith('.json'))
+          .map(
+            async (file) =>
+              JSON.parse(await readFile(join(runsDirectory, file), 'utf8')) as {
+                definition: { id: string }
+                status: string
+                reason?: string
+                session: string
+                dedupeKey?: string
+                steps: Array<{ state: string; reason?: string }>
+              },
+          ),
+      )
+      const failed = runs.filter(
+        (run) =>
+          run.status === 'failed' && run.reason === 'unfulfilled (close preparation timeout)',
+      )
+      expect(failed).toEqual([])
       const journalText = await readFile(
         join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl'),
         'utf8',

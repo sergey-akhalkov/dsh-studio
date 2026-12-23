@@ -390,6 +390,9 @@ describe('turn-close timeout repair', () => {
         expect(await timeoutFailures(workspace)).toHaveLength(0)
         turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
         await vi.advanceTimersByTimeAsync(100)
+        expect(await timeoutFailures(workspace)).toHaveLength(0)
+        await emitIdle(host)
+        await vi.advanceTimersByTimeAsync(100)
       } finally {
         await release().catch(() => undefined)
         release = undefined
@@ -435,7 +438,8 @@ describe('turn-close timeout repair', () => {
         release = undefined
         vi.useRealTimers()
       }
-      await waitUntil(async () => (await timeoutFailures(workspace)).length === 2, 'idle finalize')
+      await new Promise((resolve) => realSetTimeout(resolve, 150))
+      expect(await timeoutFailures(workspace)).toHaveLength(0)
       const journalText = await readFile(
         join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl'),
         'utf8',
@@ -626,7 +630,7 @@ describe('turn-close timeout repair', () => {
     }
   }, 30_000)
 
-  it('delivers an established independent refusal after expiry during the optional refresh', async () => {
+  it('delivers an established independent refusal while the optional prompt refresh is unfinished', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     apply(host.ctx as never, { verify: { commands: ['pnpm check'] }, reviewAutostart: false })
@@ -706,16 +710,39 @@ describe('turn-close timeout repair', () => {
       })
       try {
         const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
-        turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
+        const nextAttempt = (): {
+          agent: typeof host.agent
+          turn: number
+          signal: AbortSignal
+        } => ({
+          agent: host.agent,
+          turn: 1,
+          signal: stop.signal,
+        })
+        turnStopping?.(nextAttempt())
         await vi.advanceTimersByTimeAsync(1)
         await waitUntil(() => heavyGate.reached, 'refresh read gate')
         const persisted = await readAuthenticatedRun(workspace, 'run-stale-retro', auth())
         expect(persisted?.turnBlocks).toBe(1)
         await vi.advanceTimersByTimeAsync(31_000)
         await new Promise((resolve) => realSetTimeout(resolve, 100))
+        const refusalText = (texts: readonly string[]): string[] =>
+          texts.filter((text) =>
+            text.includes('the checkpoint is older than the configured step interval'),
+          )
+        expect(
+          steerTexts(host.steers).filter((text) => text.includes('close preparation timeout')),
+        ).toHaveLength(0)
+        expect(refusalText(steerTexts(host.steers))).toHaveLength(0)
+        expect(heavyGate.reached).toBe(true)
+        // Reaching the decision does not wait for the optional refresh: the
+        // next close consumes and delivers the established refusal now.
+        turnStopping?.(nextAttempt())
+        await new Promise((resolve) => realSetTimeout(resolve, 50))
+        expect(refusalText(steerTexts(host.steers))).toHaveLength(1)
         releaseOpen?.()
         releaseOpen = undefined
-        await new Promise((resolve) => realSetTimeout(resolve, 100))
+        await new Promise((resolve) => realSetTimeout(resolve, 150))
       } finally {
         heavyGate.armed = false
         releaseOpen?.()
@@ -723,16 +750,16 @@ describe('turn-close timeout repair', () => {
         vi.useRealTimers()
       }
       const texts = steerTexts(host.steers)
-      expect(texts.filter((text) => text.includes('close preparation timeout'))).toHaveLength(1)
+      expect(texts.filter((text) => text.includes('close preparation timeout'))).toHaveLength(0)
       expect(
-        texts.some((text) =>
+        texts.filter((text) =>
           text.includes('the checkpoint is older than the configured step interval'),
         ),
-      ).toBe(true)
+      ).toHaveLength(1)
       const journalText = await readFile(journalPath, 'utf8').catch(() => '')
       expect(
         journalText.split('\n').filter((line) => line.includes('agent/turn-close-timeout')),
-      ).toHaveLength(1)
+      ).toHaveLength(0)
     } finally {
       heavyGate.armed = false
       releaseOpen?.()

@@ -3517,6 +3517,8 @@ export function apply(
   const recordedTurnStopPayloads = new WeakSet<object>()
   /** Synthetic close observations recorded through the normal event queue. */
   const syntheticStopEvents = new WeakSet<object>()
+  /** Attempt controllers for genuine stop observations waiting on a close preparation. */
+  const stopObservationControllers = new Map<string, AbortController>()
   /** Turns whose active step is a Workflows-owned close continuation. */
   const syntheticCloseTurns = new Set<string>()
   /** Delivered pending/timeout continuations bound to their exact message identity. */
@@ -3809,12 +3811,17 @@ export function apply(
     turn: number,
   ): void => {
     if (workspace !== undefined) {
-      capturedTimeoutObligations.delete(timeoutTurnKey(workspace, sessionId, turn))
+      const turnKey = timeoutTurnKey(workspace, sessionId, turn)
+      capturedTimeoutObligations.delete(turnKey)
+      closeTurnFacts.delete(turnKey)
       return
     }
     const suffix = `\u0000${sessionId}\u0000${String(turn)}`
     for (const key of [...capturedTimeoutObligations.keys()]) {
       if (key.endsWith(suffix)) capturedTimeoutObligations.delete(key)
+    }
+    for (const key of [...closeTurnFacts.keys()]) {
+      if (key.endsWith(suffix)) closeTurnFacts.delete(key)
     }
   }
   const timeoutObligationStillUnfulfilled = (obligation: TimeoutObligation): boolean => {
@@ -3986,14 +3993,16 @@ export function apply(
     endedTurn: number,
   ): void => {
     const turnKey = timeoutTurnKey(workspace, sessionId, endedTurn)
-    const captured = capturedTimeoutObligations.get(turnKey)
     const expired = expiredTimeoutObligations.get(turnKey)
-    if (captured === undefined && expired === undefined) return
+    // Preliminary facts belong to an attempt that has not expired: a turn end,
+    // idle, retry or later turn only clears them. Only obligations frozen by a
+    // real deadline expiry may become historical failures.
     capturedTimeoutObligations.delete(turnKey)
+    closeTurnFacts.delete(turnKey)
+    if (expired === undefined) return
     expiredTimeoutObligations.delete(turnKey)
     const obligations = new Map<string, TimeoutObligation>()
-    for (const obligation of captured ?? []) obligations.set(obligation.dedupeKey, obligation)
-    for (const obligation of expired ?? []) obligations.set(obligation.dedupeKey, obligation)
+    for (const obligation of expired) obligations.set(obligation.dedupeKey, obligation)
     for (const obligation of obligations.values()) {
       if (!timeoutObligationStillUnfulfilled(obligation)) continue
       const outcomeKey = timeoutOutcomeKey(workspace, obligation.dedupeKey)
@@ -6808,8 +6817,8 @@ export function apply(
     deferReviewDispatch = false,
     skipRecovery = false,
     requestedAt?: number,
-    deferredStop = false,
     appendGate?: { readonly wait: readonly Promise<void>[]; readonly done?: () => void },
+    attemptSignal?: AbortSignal,
   ): Promise<boolean> =>
     withReviewFacts(reviewFactsRevision, () =>
       recordNowBody(
@@ -6820,8 +6829,8 @@ export function apply(
         deferReviewDispatch,
         skipRecovery,
         requestedAt,
-        deferredStop,
         appendGate,
+        attemptSignal,
       ),
     )
   const recordNowBody = async (
@@ -6832,12 +6841,12 @@ export function apply(
     deferReviewDispatch = false,
     skipRecovery = false,
     requestedAt?: number,
-    deferredStop = false,
     appendGate?: { readonly wait: readonly Promise<void>[]; readonly done?: () => void },
+    attemptSignal?: AbortSignal,
   ): Promise<boolean> => {
     // A stopped turn starts no review: every asynchronous step below re-checks
     // the caller's signal before a trigger may create or persist a run.
-    const stopped = (): boolean => cancelled?.() === true
+    const stopped = (): boolean => cancelled?.() === true || attemptSignal?.aborted === true
     const syntheticStop = syntheticStopEvents.has(event)
     const eventRequestedAt = requestedAt ?? journal.time()
     const health = healthFor(workspace)
@@ -7052,11 +7061,6 @@ export function apply(
       watchChanges(workspace)
       return true
     }
-    if (!deferredStop) {
-      const pendingDeferred = deferredRecordQueues.get(input.session)
-      if (pendingDeferred !== undefined) await pendingDeferred.catch(() => undefined)
-      if (stopped()) return false
-    }
     if (!skipRecovery) await recoverIfNeeded(workspace)
     // A watcher event must never persist a partial map over the rows a restart
     // had already saved for other changes.
@@ -7110,12 +7114,13 @@ export function apply(
           return await acquireAdmission(workspace, {
             session: input.session,
             ...(input.turn === undefined ? {} : { turn: input.turn }),
+            ...(attemptSignal === undefined ? {} : { signal: attemptSignal }),
           })
         } catch (error) {
           lastError = error
           const message = error instanceof Error ? error.message : String(error)
           if (
-            cancelled?.() === true ||
+            stopped() ||
             message.includes('held by another process') ||
             message.includes('lock wait was stopped')
           ) {
@@ -7353,7 +7358,7 @@ export function apply(
         ) {
           readinessByChange.set(
             conditionChange,
-            await integrationReadinessOf(workspace, conditionChange).then(
+            await integrationReadinessOf(workspace, conditionChange, undefined, attemptSignal).then(
               (readiness) => readiness.ready,
               () => false,
             ),
@@ -7704,6 +7709,7 @@ export function apply(
                       explicit: false,
                       requestedAt: eventRequestedAt,
                       cancelled,
+                      ...(attemptSignal === undefined ? {} : { signal: attemptSignal }),
                       ...(deferReviewDispatch ? { deferred: REVIEW_START_DEFERRED_REASON } : {}),
                       runs: knownRuns,
                       historyComplete: stableKnown.stable,
@@ -7956,6 +7962,7 @@ export function apply(
                     return target === undefined ? {} : { targetId: target }
                   })(),
                   cancelled,
+                  ...(attemptSignal === undefined ? {} : { signal: attemptSignal }),
                   ...(deferReviewDispatch && reviewStepOf(definition) !== undefined
                     ? { deferred: REVIEW_START_DEFERRED_REASON }
                     : {}),
@@ -8064,6 +8071,7 @@ export function apply(
             pending.dueStep,
             pending.contextName,
             reviewTimeoutMs(),
+            attemptSignal,
           ).catch(() => undefined)
           const conflictAt =
             pending.dueStep.review?.phase === 'integration'
@@ -8134,12 +8142,20 @@ export function apply(
   /** Deferred stop observations whose journal record has not appended yet. */
   const pendingStopJournalAppends = new Map<string, Set<Promise<void>>>()
   /** Ordered processing boundary of observed records, per session. */
-  type RecordTicketOutcome = 'pending' | 'applied' | 'skipped'
+  type RecordTicketOutcome = 'pending' | 'applied' | 'skipped' | 'failed'
   const recordTicketStates = new Map<
     string,
     { issued: number; completed: number; tickets: RecordTicketOutcome[] }
   >()
   const recordBoundaryWaiters = new Map<string, Set<() => void>>()
+  interface FailedRecordApplication {
+    readonly ticket: number
+    readonly workspace: string
+    readonly session: string
+    readonly turn: number | undefined
+    replay: (signal?: AbortSignal) => Promise<'applied' | 'skipped' | 'failed'>
+  }
+  const failedRecordApplications = new Map<string, Map<number, FailedRecordApplication>>()
   const recordTicketStateFor = (
     session: string,
   ): { issued: number; completed: number; tickets: RecordTicketOutcome[] } => {
@@ -8158,20 +8174,50 @@ export function apply(
   const resolveRecordTicket = (
     session: string,
     ticket: number,
-    outcome: 'applied' | 'skipped',
+    outcome: 'applied' | 'skipped' | 'failed',
   ): void => {
     const state = recordTicketStateFor(session)
-    if (state.tickets[ticket] !== 'pending') return
+    const current = state.tickets[ticket]
+    if (current === undefined) return
+    if (current !== 'pending' && !(current === 'failed' && outcome !== 'failed')) return
     state.tickets[ticket] = outcome
     let advanced = false
     while (
       state.tickets[state.completed] === 'applied' ||
-      state.tickets[state.completed] === 'skipped'
+      state.tickets[state.completed] === 'skipped' ||
+      state.tickets[state.completed] === 'failed'
     ) {
       state.completed += 1
       advanced = true
     }
     if (advanced) notifyRecordBoundary(session)
+  }
+  const rememberFailedRecordApplication = (entry: FailedRecordApplication): void => {
+    let entries = failedRecordApplications.get(entry.session)
+    if (entries === undefined) {
+      entries = new Map()
+      failedRecordApplications.set(entry.session, entries)
+    }
+    entries.set(entry.ticket, entry)
+  }
+  const forgetFailedRecordApplication = (session: string, ticket: number): void => {
+    const entries = failedRecordApplications.get(session)
+    if (entries === undefined) return
+    entries.delete(ticket)
+    if (entries.size === 0) failedRecordApplications.delete(session)
+  }
+  const forgetFailedRecordApplicationsForTurn = (
+    session: string,
+    turn: number | undefined,
+  ): void => {
+    const entries = failedRecordApplications.get(session)
+    if (entries === undefined) return
+    for (const [ticket, entry] of [...entries]) {
+      if (entry.turn === turn || (turn === undefined && entry.turn === undefined)) {
+        entries.delete(ticket)
+      }
+    }
+    if (entries.size === 0) failedRecordApplications.delete(session)
   }
   const waitForRecordBoundary = (
     session: string,
@@ -8264,6 +8310,13 @@ export function apply(
       // already-expired preparation keeps its historical obligations.
       cancelPendingTimeoutObligations(stoppedWorkspace, stoppedSessionId, stoppedTurn)
       cancelClosePreparationForTurn(stoppedSessionId, stoppedTurn)
+      forgetFailedRecordApplicationsForTurn(stoppedSessionId, stoppedTurn)
+      for (const [key, controller] of [...stopObservationControllers]) {
+        const parts = key.split('\u0000')
+        if (parts[1] !== stoppedSessionId || parts[2] !== String(stoppedTurn)) continue
+        controller.abort()
+        stopObservationControllers.delete(key)
+      }
       revokeGateMessagesFor(
         (entry) => entry.sessionId === stoppedSessionId && entry.turn === stoppedTurn,
       )
@@ -8369,6 +8422,90 @@ export function apply(
       .catch(() => undefined)
   }
 
+  type RecordApplyOutcome = 'applied' | 'skipped' | 'failed'
+  /**
+   * Classify without running the event: observational and synthetic events
+   * stay in the short registration queue; significant applications take the
+   * per-session application FIFO so they cannot block ordinary tool results.
+   */
+  const eventNeedsApplicationQueue = async (
+    workspace: string,
+    input: JournalInput,
+    event: ObservedEvent,
+  ): Promise<boolean> => {
+    if (syntheticStopEvents.has(event)) return false
+    if (event.kind === 'fs.change') return true
+    try {
+      await loadDefinitions(workspace)
+      const activeTriggerKinds = new Set(
+        (definitionsByWorkspace.get(workspace) ?? [])
+          .filter((definition) => definition.trigger.mode === 'active')
+          .map((definition) => definition.trigger.kind),
+      )
+      const definitionEvents = definitionEventsOf(input, event, workspace)
+      return !definitionEvents.every(
+        (definitionEvent) => !activeTriggerKinds.has(definitionEvent.kind),
+      )
+    } catch {
+      return true
+    }
+  }
+  /**
+   * Re-apply failed significant observations in ticket order before a close
+   * gate relies on their boundary. The replay stays within the attempt's
+   * remaining deadline and never changes durable state after Stop/disposal.
+   */
+  const reconcileFailedRecordApplications = async (
+    session: string,
+    workspace: string,
+    boundary: number,
+    deadline: number,
+    signal: AbortSignal | undefined,
+    stopped: () => boolean,
+    turn: number,
+  ): Promise<void> => {
+    const entries = failedRecordApplications.get(session)
+    if (entries === undefined) return
+    const pending = [...entries.values()]
+      .filter((entry) => entry.ticket < boundary && entry.workspace === workspace)
+      .sort((left, right) => left.ticket - right.ticket)
+    for (const entry of pending) {
+      if (stopped() || pluginDisposed || turnCancelled(session, turn) || turnEnded(session, turn)) {
+        break
+      }
+      if (Date.now() >= deadline) break
+      const remaining = Math.max(1, deadline - Date.now())
+      const timeoutController = new AbortController()
+      const timer = setTimeout(() => timeoutController.abort(), remaining)
+      timer.unref?.()
+      const replaySignal =
+        signal === undefined
+          ? timeoutController.signal
+          : AbortSignal.any([signal, timeoutController.signal])
+      try {
+        const outcome = await entry.replay(replaySignal)
+        if (outcome === 'applied') {
+          forgetFailedRecordApplication(session, entry.ticket)
+          resolveRecordTicket(session, entry.ticket, 'applied')
+        } else if (outcome === 'skipped') {
+          const abortedByAttempt =
+            signal?.aborted === true || stopped() || timeoutController.signal.aborted
+          if (!abortedByAttempt) {
+            forgetFailedRecordApplication(session, entry.ticket)
+            resolveRecordTicket(session, entry.ticket, 'skipped')
+          }
+          if (abortedByAttempt) break
+        } else {
+          break
+        }
+      } catch (error) {
+        publishListenerError(workspace, error)
+        break
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+  }
   const record = (
     workspace: string,
     input:
@@ -8383,12 +8520,14 @@ export function apply(
     deferReviewDispatch = false,
     skipRecovery = false,
     requestedAt?: number,
+    signal?: AbortSignal,
   ): Promise<void> => {
     // The originating event's arrival precedes any wait behind an earlier event.
     const arrivalAt = requestedAt ?? journal.time()
     batchClaims.begin(workspace, event.batch)
     const inputSession = input.session
     const inputTurn = input.turn
+    const isCancelled = (): boolean => cancelled?.() === true || signal?.aborted === true
     // Observed to queued: the wait behind earlier events of the same session.
     const trace = phaseTrace(inputSession)
     const queueWait = trace?.begin('queue-wait')
@@ -8424,83 +8563,131 @@ export function apply(
       appendGate = { wait: earlierStops }
     }
     const stop =
-      cancelled === undefined
+      cancelled === undefined && signal === undefined
         ? undefined
-        : cancelled()
+        : isCancelled()
           ? { woken: Promise.resolve(), done: (): void => undefined }
-          : parkStop(inputSession, inputTurn)
-    const applyObserved = async (
+          : parkStop(inputSession, inputTurn, signal)
+    const releaseOrder = (): void => finishStopAppend?.()
+    let ticketSettled = false
+    const settleTicket = (outcome: 'applied' | 'skipped' | 'failed'): void => {
+      if (ticketSettled) return
+      ticketSettled = true
+      resolveRecordTicket(inputSession, ticket, outcome)
+    }
+    let batchClaimFinished = false
+    const finishBatchClaim = (): void => {
+      if (batchClaimFinished) return
+      batchClaimFinished = true
+      batchClaims.finish(workspace, event.batch)
+    }
+    const runApplication = async (
       resolvedInput: JournalInput,
-      deferredStop: boolean,
-    ): Promise<'applied' | 'skipped' | 'failed'> => {
-      if (cancelled?.() === true) return 'skipped'
-      try {
-        const applied = await recordNow(
+      wrapOwnClose: boolean,
+      attemptSignal: AbortSignal | undefined,
+      guard: () => boolean,
+    ): Promise<RecordApplyOutcome> => {
+      if (guard()) return 'skipped'
+      const execute = (): Promise<boolean> =>
+        recordNow(
           workspace,
           resolvedInput,
           event,
-          cancelled,
+          guard,
           deferReviewDispatch,
           skipRecovery,
           arrivalAt,
-          deferredStop,
           appendGate,
+          attemptSignal,
         )
+      try {
+        const applied = wrapOwnClose
+          ? await runOwnClosePreparation(execute)
+          : await execute()
         if (applied) return 'applied'
-        return cancelled?.() === true ? 'skipped' : 'failed'
+        return guard() ? 'skipped' : 'failed'
       } catch (error) {
         publishListenerError(workspace, error)
-        return cancelled?.() === true ? 'skipped' : 'failed'
+        return guard() ? 'skipped' : 'failed'
       }
     }
-    const releaseOrder = (): void => finishStopAppend?.()
-    // The chain always waits for its predecessor so surviving events stay in
-    // order; a stopped caller leaves early, and its abandoned slot is skipped
-    // when the predecessor finally clears.
+    const replayOf =
+      (resolvedInput: JournalInput) =>
+      (replaySignal?: AbortSignal): Promise<RecordApplyOutcome> => {
+        const guard = (): boolean => cancelled?.() === true || replaySignal?.aborted === true
+        return runApplication(resolvedInput, deferredStop, replaySignal, guard)
+      }
+    const rememberFailure = (resolvedInput: JournalInput): void => {
+      rememberFailedRecordApplication({
+        ticket,
+        workspace,
+        session: inputSession,
+        turn: inputTurn,
+        replay: replayOf(resolvedInput),
+      })
+    }
+    // The registration chain stays short: it waits only for earlier
+    // registrations, never for a heavy significant application.
     const chain = previous
       .catch(() => undefined)
       .then(async () => {
         stop?.done()
         if (queueWait !== undefined) trace?.end(queueWait)
+        let queued = false
         try {
-          if (cancelled?.() === true) {
+          if (isCancelled()) {
             releaseOrder()
-            resolveRecordTicket(inputSession, ticket, 'skipped')
+            settleTicket('skipped')
             return
           }
           const resolvedInput = 'prepare' in input ? await input.prepare() : input
-          if (cancelled?.() === true) {
+          if (isCancelled()) {
             releaseOrder()
-            resolveRecordTicket(inputSession, ticket, 'skipped')
+            settleTicket('skipped')
             return
           }
-          if (deferredStop) {
-            // Heavy close trigger application runs outside the session's
-            // serialized observation queue; the close boundary still waits for
-            // this deferred ticket before evaluating its gates.
-            const previousDeferred = deferredRecordQueues.get(inputSession) ?? Promise.resolve()
-            const task = previousDeferred
+          const needsApplication =
+            deferredStop || (await eventNeedsApplicationQueue(workspace, resolvedInput, event))
+          if (isCancelled()) {
+            releaseOrder()
+            settleTicket('skipped')
+            return
+          }
+          if (needsApplication) {
+            queued = true
+            const previousApplication =
+              deferredRecordQueues.get(inputSession) ?? Promise.resolve()
+            const task = previousApplication
               .catch(() => undefined)
               .then(async () => {
-                const outcome = await runOwnClosePreparation(() =>
-                  applyObserved(resolvedInput, true),
-                )
+                let outcome: RecordApplyOutcome
+                try {
+                  outcome = await runApplication(resolvedInput, deferredStop, signal, isCancelled)
+                } catch (error) {
+                  publishListenerError(workspace, error)
+                  outcome = isCancelled() ? 'skipped' : 'failed'
+                }
                 if (outcome === 'failed') {
                   releaseOrder()
                   publishListenerError(
                     workspace,
                     new Error(
-                      'the close observation could not be applied; the close boundary waits for reconciliation',
+                      'the observation could not be applied; the close boundary waits for reconciliation',
                     ),
                   )
-                  return
+                  rememberFailure(resolvedInput)
+                } else if (outcome === 'skipped') {
+                  releaseOrder()
                 }
-                if (outcome === 'skipped') releaseOrder()
-                resolveRecordTicket(inputSession, ticket, outcome)
+                settleTicket(outcome)
+                finishBatchClaim()
               })
               .catch((error: unknown) => {
                 releaseOrder()
                 publishListenerError(workspace, error)
+                rememberFailure(resolvedInput)
+                settleTicket('failed')
+                finishBatchClaim()
               })
             deferredRecordQueues.set(inputSession, task)
             void task.then(() => {
@@ -8510,7 +8697,7 @@ export function apply(
             })
             return
           }
-          const outcome = await applyObserved(resolvedInput, false)
+          const outcome = await runApplication(resolvedInput, false, signal, isCancelled)
           if (outcome === 'failed') {
             releaseOrder()
             publishListenerError(
@@ -8519,15 +8706,17 @@ export function apply(
                 'the observation could not be applied; the close boundary waits for reconciliation',
               ),
             )
-            return
+            rememberFailure(resolvedInput)
+          } else if (outcome === 'skipped') {
+            releaseOrder()
           }
-          if (outcome === 'skipped') releaseOrder()
-          resolveRecordTicket(inputSession, ticket, outcome)
+          settleTicket(outcome)
         } catch (error) {
           releaseOrder()
           publishListenerError(workspace, error)
+          settleTicket(isCancelled() ? 'skipped' : 'failed')
         } finally {
-          batchClaims.finish(workspace, event.batch)
+          if (!queued) finishBatchClaim()
         }
       })
       .catch(() => undefined)
@@ -9433,16 +9622,31 @@ export function apply(
           )
         }
         const stopEvent: ObservedEvent = { kind: 'agent.turn-stop', subject: 'stop-attempt' }
-        if (
-          syntheticCloseTurns.has(closeStepEpochKey(workspace, String(session.id), payload.turn))
-        ) {
+        const stopSession = String(session.id)
+        const syntheticStop = syntheticCloseTurns.has(
+          closeStepEpochKey(workspace, stopSession, payload.turn),
+        )
+        if (syntheticStop) {
           syntheticStopEvents.add(stopEvent)
+        }
+        let attemptSignal: AbortSignal | undefined
+        if (!syntheticStop) {
+          const controller = new AbortController()
+          const generation = sessionGeneration(stopSession)
+          const baseKey = `${workspaceStoreKey(workspace)}\u0000${stopSession}\u0000${String(payload.turn)}\u0000${String(generation)}`
+          const previousController = stopObservationControllers.get(baseKey)
+          if (previousController !== undefined && !previousController.signal.aborted) {
+            previousController.abort()
+          }
+          stopObservationControllers.delete(baseKey)
+          stopObservationControllers.set(baseKey, controller)
+          attemptSignal = controller.signal
         }
         void record(
           workspace,
           {
             at: journal.time(),
-            session: String(session.id),
+            session: stopSession,
             turn: payload.turn,
             kind: 'agent/turn-stopping',
             subject: 'stop-attempt',
@@ -9451,10 +9655,11 @@ export function apply(
             truncated: false,
           },
           stopEvent,
-          () => payload.signal?.aborted === true,
+          () => payload.signal?.aborted === true || turnCancelled(stopSession, payload.turn),
           false,
           false,
           eventRequestedAt,
+          attemptSignal,
         )
       } catch (error) {
         // An observer never fails a turn, but its failure stays visible.
@@ -19729,6 +19934,7 @@ export function apply(
       readonly totalChanges?: number
     }) => void = () => undefined,
     attemptSignal?: AbortSignal,
+    established?: (proposal: CloseDeliveryProposal | undefined) => void,
   ): Promise<CloseDeliveryProposal | undefined> => {
     const sessionId = String(payload.agent.session.id)
     const base = reviewRefusals.get(sessionId)
@@ -19761,24 +19967,28 @@ export function apply(
       lastSteer = text
       steer(text)
     }
+    const proposal = (): CloseDeliveryProposal | undefined =>
+      sharedTexts.length === 0 && !tighten
+        ? undefined
+        : {
+            maxBlocks:
+              cap ?? definitionsRegistry.installed('task-review')?.definition.settings.maxBlocks ?? 3,
+            texts: sharedTexts,
+            tighten,
+          }
     return runOwnClosePreparation(() =>
       withReviewFacts(reviewFactsRevision, async () => {
         await evaluateTurnCloseRulesBody(
           payload,
           wrappedSteer,
           expectedGeneration,
-        expired,
-        progress,
-        deliveryFor,
-        attemptSignal,
-      )
-        if (sharedTexts.length === 0 && !tighten) return undefined
-        return {
-          maxBlocks:
-            cap ?? definitionsRegistry.installed('task-review')?.definition.settings.maxBlocks ?? 3,
-          texts: sharedTexts,
-          tighten,
-        }
+          expired,
+          progress,
+          deliveryFor,
+          attemptSignal,
+          () => established?.(proposal()),
+        )
+        return proposal()
       }),
     )
   }
@@ -19799,6 +20009,7 @@ export function apply(
     deliveryFor: (maxBlocks: number) => ReviewDelivery = (maxBlocks) =>
       reviewDeliveryFor(reviewRefusals, String(payload.agent.session.id), payload.turn, maxBlocks),
     attemptSignal?: AbortSignal,
+    rulesEstablished?: () => void,
   ): Promise<void> => {
     try {
       if (payload.agent.session.header.origin === 'subagent') return
@@ -19906,19 +20117,19 @@ export function apply(
       if (sessionGenerationAtEntry !== sessionGeneration(String(payload.agent.session.id))) {
         // The session ended while this close awaited its queue or store; the
         // new agent owns the next close, not this stale one.
-        await refreshPromptRuns(workspace)
+        void refreshPromptRuns(workspace).catch(() => undefined)
         return
       }
       if (stopped()) {
         // The user stopped the turn during the wait: persist nothing, start
         // nothing, and let the next turn own the obligation.
-        await refreshPromptRuns(workspace)
+        void refreshPromptRuns(workspace).catch(() => undefined)
         return
       }
       if (!snapshot.stable) {
         // Never dispatch or persist from a listing a cancel/dispose can race.
         // Fail open like an internal error; the next stop retries the read.
-        await refreshPromptRuns(workspace)
+        void refreshPromptRuns(workspace).catch(() => undefined)
         return
       }
       // The snapshot array is shared with the cache: copy before settling it.
@@ -19933,7 +20144,7 @@ export function apply(
         await pendingBaseline.pending.catch(() => undefined)
       }
       if (stopped()) {
-        await refreshPromptRuns(workspace)
+        void refreshPromptRuns(workspace).catch(() => undefined)
         return
       }
       // A recovered task review whose coverage became complete after startup
@@ -21494,7 +21705,7 @@ export function apply(
       if (stopped()) {
         for (const id of dispatchStarting) reviewStarting.delete(id)
         dispatchStarting.clear()
-        await refreshPromptRuns(workspace)
+        void refreshPromptRuns(workspace).catch(() => undefined)
         return
       }
       // The owner's first live event after a reload may be this close: adopt a
@@ -22307,7 +22518,11 @@ export function apply(
           }
         }
       }
-      await refreshPromptRuns(workspace)
+      // Rule evaluation is complete: seal the result before the optional
+      // prompt refresh, which must never consume the close deadline or delay
+      // delivery of an established refusal.
+      rulesEstablished?.()
+      void refreshPromptRuns(workspace).catch(() => undefined)
     } catch (error) {
       publishListenerError(workspaceFor(services, payload.agent.session), error)
     }
@@ -22336,6 +22551,7 @@ export function apply(
     readonly deadline: number
     readonly revision: string
     readonly controller: AbortController
+    readonly observationController?: AbortController
     readonly token: number
     state: ClosePreparationState
     phase: string
@@ -22363,6 +22579,11 @@ export function apply(
     if (prepared.state !== 'preparing' && prepared.state !== 'ready') return
     prepared.state = state
     prepared.controller.abort()
+    // Superseding a preparation because of new genuine activity must not cancel
+    // the stop observation's own trigger application; that application may
+    // create the genuine obligations the successor close has to evaluate.
+    // Stop, disposal and the preparation deadline do cancel it.
+    if (state !== 'superseded') prepared.observationController?.abort()
     if (prepared.watchdog !== undefined) {
       clearTimeout(prepared.watchdog)
       prepared.watchdog = undefined
@@ -22370,6 +22591,10 @@ export function apply(
     if (closePreparations.get(prepared.baseKey) === prepared) {
       preparedTurnCloses.delete(prepared.baseKey)
     }
+    if (stopObservationControllers.get(prepared.baseKey) === prepared.controller) {
+      stopObservationControllers.delete(prepared.baseKey)
+    }
+    forgetFailedRecordApplicationsForTurn(prepared.sessionId, prepared.turn)
     preparedTurnCloses.finish(prepared.baseKey, prepared.token)
     if (state === 'cancelled' || state === 'superseded') {
       const retireObserver = observers?.turnClosePrepared
@@ -22391,6 +22616,7 @@ export function apply(
       if (prepared.sessionId !== sessionId) continue
       retireClosePreparation(prepared, 'cancelled')
     }
+    failedRecordApplications.delete(sessionId)
   }
   function cancelAllClosePreparations(): void {
     for (const prepared of [...closePreparations.values()]) {
@@ -22516,6 +22742,8 @@ export function apply(
           if (oldest !== undefined) closeRequestGenerations.delete(oldest)
         }
         const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`
+        const observationController = stopObservationControllers.get(baseKey)
+        stopObservationControllers.delete(baseKey)
         const externalRevision = closeExternalRevision(workspace, sessionId, turn)
         submitRuntimeEvent(
           workspace,
@@ -22587,9 +22815,9 @@ export function apply(
           existingPreparation.generation === generation &&
           existingPreparation.revision === externalRevision
         ) {
-          if (existingPreparation.timedOut === true) {
-            finalizeTimeoutObligations(workspace, sessionId, turn)
-          }
+          // An unchanged retry only consumes the terminal outcome; historical
+          // timeout failures wait for the originating turn's confirmed end.
+          observationController?.abort()
           return
         }
         if (consumePreparedClose(closeRevision)) return
@@ -22604,7 +22832,14 @@ export function apply(
             preparation.state === 'preparing'
           ) {
             // An unchanged retry joins the one current attempt and its deadline.
+            if (
+              observationController !== undefined &&
+              observationController !== preparation.controller
+            ) {
+              observationController.abort()
+            }
           } else if (preparation.state === 'cancelled') {
+            observationController?.abort()
             return
           } else {
             if (
@@ -22637,6 +22872,9 @@ export function apply(
             turn,
             generation,
             controller: new AbortController(),
+            ...(observationController === undefined || observationController.signal.aborted
+              ? {}
+              : { observationController }),
             token,
             state: 'preparing',
             revision: externalRevision,
@@ -22672,6 +22910,43 @@ export function apply(
             timedOut ||
             prepared.controller.signal.aborted ||
             closePreparations.get(baseKey) !== prepared
+          const collected: string[] = []
+          let sealedSteers: string[] | undefined
+          let sealedProposal: CloseDeliveryProposal | undefined
+          let establishedDelivered = false
+          const submitEstablished = (): void => {
+            if (establishedDelivered || turnStopped()) return
+            const base = sealedSteers ?? collected
+            if (base.length === 0) return
+            let deliverable = [...base]
+            if (sealedProposal !== undefined) {
+              const shared = sealedProposal
+              const delivery = reviewDeliveryFor(reviewRefusals, sessionId, turn, shared.maxBlocks)
+              delivery.tighten(shared.maxBlocks)
+              const sharedTexts = new Set(shared.texts)
+              const filtered: string[] = []
+              for (const text of deliverable) {
+                if (!sharedTexts.has(text)) {
+                  filtered.push(text)
+                  continue
+                }
+                if (delivery.remaining() <= 0) continue
+                delivery.spend()
+                filtered.push(text)
+              }
+              deliverable = filtered
+            }
+            establishedDelivered = true
+            if (deliverable.length === 0) return
+            deliverTurnCloseSteers(payload.agent, stopSignal, deliverable, {
+              workspace,
+              sessionId,
+              turn,
+              generation,
+              kind: 'timeout',
+              attempt,
+            })
+          }
           const expire = (): void => {
             if (timedOut || pluginDisposed) return
             if (closePreparations.get(baseKey) !== prepared || prepared.state !== 'preparing') {
@@ -22732,6 +23007,10 @@ export function apply(
                 kind: 'timeout',
                 attempt,
               })
+              // An established refusal is sealed independently of the
+              // optional refresh and the unfinished attempt; deliver it now
+              // with the shared budget charged at actual submission.
+              submitEstablished()
             }
             const timeoutObserver = observers?.turnClosePrepared
             notifyObserver(
@@ -22757,8 +23036,17 @@ export function apply(
                 prepared.queueWaitMs = Math.max(0, journal.time() - startedAt)
                 if (stopped()) return
               }
+              await reconcileFailedRecordApplications(
+                sessionId,
+                workspace,
+                requiredBoundary,
+                deadline,
+                prepared.controller.signal,
+                stopped,
+                turn,
+              )
+              if (stopped()) return
               prepared.phase = 'gate-evaluation'
-              const collected: string[] = []
               const closeDelivery = await evaluateTurnCloseRules(
                 payload,
                 (text) => {
@@ -22777,47 +23065,25 @@ export function apply(
                   }
                 },
                 prepared.controller.signal,
+                (proposal) => {
+                  if (sealedSteers !== undefined) return
+                  sealedSteers = [...collected]
+                  sealedProposal = proposal
+                },
               )
-              const deliverEstablished = (): void => {
-                if (collected.length === 0) return
-                let deliverable = [...collected]
-                if (closeDelivery !== undefined) {
-                  const shared = closeDelivery
-                  const delivery = reviewDeliveryFor(reviewRefusals, sessionId, turn, shared.maxBlocks)
-                  delivery.tighten(shared.maxBlocks)
-                  const sharedTexts = new Set(shared.texts)
-                  const filtered: string[] = []
-                  for (const text of deliverable) {
-                    if (!sharedTexts.has(text)) {
-                      filtered.push(text)
-                      continue
-                    }
-                    if (delivery.remaining() <= 0) continue
-                    delivery.spend()
-                    filtered.push(text)
-                  }
-                  deliverable = filtered
-                }
-                if (deliverable.length === 0) return
-                deliverTurnCloseSteers(payload.agent, stopSignal, deliverable, {
-                  workspace,
-                  sessionId,
-                  turn,
-                  generation,
-                  kind: 'timeout',
-                  attempt,
-                })
+              if (sealedSteers === undefined) {
+                sealedSteers = [...collected]
+                if (sealedProposal === undefined) sealedProposal = closeDelivery
               }
               if (stopped()) {
                 // A refusal already computed and persisted before expiry is
                 // delivered separately; unfinished preparation is discarded.
                 if (
-                  collected.length > 0 &&
                   prepared.timedOut &&
                   !turnStopped() &&
                   closePreparations.get(baseKey) === prepared
                 ) {
-                  deliverEstablished()
+                  submitEstablished()
                 }
                 return
               }

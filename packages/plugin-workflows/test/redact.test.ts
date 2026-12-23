@@ -526,10 +526,17 @@ describe('redaction', () => {
 
   it('keeps the full tool name at the 4096-byte boundary after omitting evaluations', () => {
     const cases = [
-      { count: 42, callId: 'call-1234567890123', summary: 'ok' },
-      { count: 76, callId: 'call-123456789012', summary: 'read ok; output omitted' },
+      { count: 42, callId: 'call-1234567890123', summary: 'ok', retained: 'ok', omitted: 6 },
+      {
+        count: 76,
+        callId: 'call-123456789012',
+        summary: 'read ok; output omitted',
+        retained: '',
+        omitted: 40,
+      },
+      { count: 42, callId: 'call-1234567890123', summary: '…', retained: '', omitted: 6 },
     ]
-    for (const { count, callId, summary } of cases) {
+    for (const { count, callId, summary, retained, omitted } of cases) {
       const triggers = Array.from({ length: count }, (_, index) => ({
         id: `definition:workflow-${String(index)}-${'x'.repeat(32)}`,
         matched: false,
@@ -553,9 +560,10 @@ describe('redaction', () => {
         MAX_RECORD_BYTES,
       )
       expect(bounded.subject).toBe('read')
+      expect(bounded.summary).toBe(retained)
       expect(bounded.callId).toBe(callId)
       expect(bounded.ok).toBe(true)
-      expect(bounded.omittedCount ?? 0).toBeGreaterThan(0)
+      expect(bounded.omittedCount).toBe(omitted)
     }
   })
 })

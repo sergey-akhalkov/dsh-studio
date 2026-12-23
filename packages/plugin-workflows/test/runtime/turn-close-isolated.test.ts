@@ -26,6 +26,18 @@ import type { HandlerSpan } from '../../src/host/runtime/contracts.ts'
 
 type Listener = (...args: unknown[]) => unknown
 type CloseState = 'started' | 'ready' | 'failed' | 'consumed' | 'superseded' | 'cancelled'
+type SteerMessage = {
+  readonly id?: string
+  readonly role?: string
+  readonly content?: ReadonlyArray<{ readonly type?: string; readonly text?: string }>
+  readonly source?: unknown
+}
+type Steer = {
+  readonly session: string
+  readonly id: string
+  readonly text: string
+  readonly message: SteerMessage
+}
 
 const KEY = 'a'.repeat(64)
 const realSetTimeout = globalThis.setTimeout
@@ -74,7 +86,7 @@ function fakeHost(ws: string, sessionIds: readonly string[]) {
   const disposers: Array<() => void> = []
   const provided = new Map<string, unknown>()
   const tools = new Map<string, unknown>()
-  const steers: Array<{ session: string; id: string; text: string }> = []
+  const steers: Steer[] = []
   const removed: string[] = []
   const add = (name: string, listener: Listener): (() => void) => {
     const list = listeners.get(name) ?? []
@@ -97,11 +109,12 @@ function fakeHost(ws: string, sessionIds: readonly string[]) {
         snapshotEvents: () => [],
       },
       ctx: { on: (name: string, listener: Listener) => add(name, listener) },
-      steer: (message: { id?: string; content?: Array<{ text?: string }> }) => {
+      steer: (message: SteerMessage) => {
         steers.push({
           session: id,
           id: String(message.id ?? ''),
           text: (message.content ?? []).map((block) => block.text ?? '').join(''),
+          message,
         })
       },
       inject: () => {},
@@ -186,6 +199,30 @@ function agentOf(host: ReturnType<typeof fakeHost>, id: string): Record<string, 
   const agent = host.agents.get(id)
   if (agent === undefined) throw new Error(`missing agent ${id}`)
   return agent
+}
+
+function gateMessage(steer: Steer): Record<string, unknown> {
+  return {
+    id: steer.id,
+    role: 'user',
+    content: steer.message.content ?? [{ type: 'text', text: steer.text }],
+    source: { kind: 'workflows-gate' },
+  }
+}
+
+function takePendingCloseSteer(
+  host: ReturnType<typeof fakeHost>,
+  session: string,
+  consumed: Set<string>,
+): Steer | undefined {
+  const entry = host.steers.find(
+    (steer) =>
+      steer.session === session &&
+      !consumed.has(steer.id) &&
+      steer.text.includes('workflows state is being prepared; retry close'),
+  )
+  if (entry !== undefined) consumed.add(entry.id)
+  return entry
 }
 
 async function driveSession(
@@ -382,15 +419,13 @@ async function waitForState(
 async function callTurnStoppingSequentially(
   host: ReturnType<typeof fakeHost>,
   payload: unknown,
-): Promise<{ readonly elapsed: number[]; readonly result: unknown }> {
-  const elapsed: number[] = []
+): Promise<{ readonly elapsed: number; readonly result: unknown }> {
+  const startedAt = performance.now()
   let result: unknown
   for (const listener of [...(host.listeners.get('agent/turn-stopping') ?? [])]) {
-    const startedAt = performance.now()
     result = await listener(payload)
-    elapsed.push(performance.now() - startedAt)
   }
-  return { elapsed, result }
+  return { elapsed: performance.now() - startedAt, result }
 }
 
 describe('isolated turn-close Host lifecycle', () => {
@@ -419,6 +454,8 @@ describe('isolated turn-close Host lifecycle', () => {
     }
     const host = fakeHost(workspace, ['warmup', 'session-a', 'session-b'])
     apply(host.ctx as never, {}, observers)
+    const registeredCloseListeners = host.listeners.get('agent/turn-stopping')?.length ?? 0
+    expect(registeredCloseListeners).toBeGreaterThan(0)
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
 
     await driveSession(host, 'warmup', 'call-warmup')
@@ -444,17 +481,46 @@ describe('isolated turn-close Host lifecycle', () => {
 
     const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 10_000, pollMs: 5 })
     const closeReturns: number[] = []
+    let closeAttempts = 0
     const signals = {
       'session-a': new AbortController(),
       'session-b': new AbortController(),
     }
+    const consumedGateIds = new Set<string>()
+    const nextSteps = { 'session-a': 3, 'session-b': 3 }
+    const emitGateContinuation = async (
+      session: keyof typeof nextSteps,
+      gate: Steer,
+    ): Promise<void> => {
+      const step = nextSteps[session]
+      nextSteps[session] = step + 1
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: agentOf(host, session),
+          turn: 1,
+          step,
+          messages: [gateMessage(gate)],
+          signal: signals[session].signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+    }
+    const attemptClose = async (session: keyof typeof nextSteps): Promise<void> => {
+      const payload = {
+        agent: agentOf(host, session),
+        turn: 1,
+        signal: signals[session].signal,
+      }
+      const attempt = await callTurnStoppingSequentially(host, payload)
+      expect(attempt.result).toBeUndefined()
+      closeReturns.push(attempt.elapsed)
+      closeAttempts += 1
+    }
     try {
       for (const session of ['session-a', 'session-b'] as const) {
-        const payload = { agent: agentOf(host, session), turn: 1, signal: signals[session].signal }
         const steersBefore = host.steers.length
-        const initial = await callTurnStoppingSequentially(host, payload)
-        expect(initial.result).toBeUndefined()
-        closeReturns.push(...initial.elapsed)
+        await attemptClose(session)
         expect(
           host.steers
             .slice(steersBefore)
@@ -462,18 +528,15 @@ describe('isolated turn-close Host lifecycle', () => {
             .map((entry) => entry.text)
             .join('\n'),
         ).toContain('workflows state is being prepared; retry close')
-        const startedBefore = closeStatesObserved(closeEvents, session, 1).filter(
-          (state) => state === 'started',
-        ).length
         // Unchanged retries join the one in-flight attempt without starting another.
-        for (let attempt = 0; attempt < 4; attempt += 1) {
-          const retry = await callTurnStoppingSequentially(host, payload)
-          expect(retry.result).toBeUndefined()
-          closeReturns.push(...retry.elapsed)
+        for (let retry = 0; retry < 3; retry += 1) {
+          const gate = takePendingCloseSteer(host, session, consumedGateIds)
+          if (gate === undefined) {
+            throw new Error(`${session}: expected a pending close gate message for retry`)
+          }
+          await emitGateContinuation(session, gate)
+          await attemptClose(session)
         }
-        expect(
-          closeStatesObserved(closeEvents, session, 1).filter((state) => state === 'started'),
-        ).toHaveLength(startedBefore)
       }
       expect(
         closeStatesObserved(closeEvents, 'session-a', 1).filter((state) => state === 'started'),
@@ -493,14 +556,9 @@ describe('isolated turn-close Host lifecycle', () => {
     }
 
     await waitForState(closeEvents, 'session-a', 1, 'ready')
-    const retryPayload = {
-      agent: agentOf(host, 'session-a'),
-      turn: 1,
-      signal: signals['session-a'].signal,
-    }
-    const finalRetry = await callTurnStoppingSequentially(host, retryPayload)
-    expect(finalRetry.result).toBeUndefined()
-    closeReturns.push(...finalRetry.elapsed)
+    const finalGate = takePendingCloseSteer(host, 'session-a', consumedGateIds)
+    if (finalGate !== undefined) await emitGateContinuation('session-a', finalGate)
+    await attemptClose('session-a')
     await waitForState(closeEvents, 'session-a', 1, 'consumed')
     await sleep(150)
 
@@ -565,11 +623,14 @@ describe('isolated turn-close Host lifecycle', () => {
       }
     })
     const closeValues = {
+      attempts: closeAttempts,
+      listeners: registeredCloseListeners,
       own: closeOwn.map((value) => Math.round(value * 100) / 100),
       returns: closeReturns.map((value) => Math.round(value * 100) / 100),
     }
-    // Every registered close listener is measured on each pass, so returns match handler spans.
-    expect(closeReturns).toHaveLength(closeOwn.length)
+    // One full sequential return sample per fresh attempt; every registered listener records one span per attempt.
+    expect(closeReturns).toHaveLength(closeAttempts)
+    expect(closeOwn).toHaveLength(closeAttempts * registeredCloseListeners)
     expect(percentile(ordinary, 0.95), JSON.stringify(detail)).toBeLessThanOrEqual(2)
     expect(Math.max(...ordinary), JSON.stringify(detail)).toBeLessThanOrEqual(10)
     expect(percentile(closeOwn, 0.95), JSON.stringify(closeValues)).toBeLessThanOrEqual(5)
@@ -578,16 +639,22 @@ describe('isolated turn-close Host lifecycle', () => {
     expect(Math.max(...closeReturns), JSON.stringify(closeValues)).toBeLessThanOrEqual(15)
   })
 
-  it('measures every sequential turn-stopping listener including awaited async delay', async () => {
+  it('measures every sequential turn-stopping listener including two awaited async delays', async () => {
     const host = fakeHost(workspace, [])
     const order: string[] = []
+    const subLimitDelayMs = 9
     host.ctx.on('agent/turn-stopping', () => {
       order.push('first')
     })
     host.ctx.on('agent/turn-stopping', async () => {
-      order.push('delayed-start')
-      await sleep(30)
-      order.push('delayed-end')
+      order.push('delayed1-start')
+      await sleep(subLimitDelayMs)
+      order.push('delayed1-end')
+    })
+    host.ctx.on('agent/turn-stopping', async () => {
+      order.push('delayed2-start')
+      await sleep(subLimitDelayMs)
+      order.push('delayed2-end')
     })
     host.ctx.on('agent/turn-stopping', () => {
       order.push('last')
@@ -596,11 +663,17 @@ describe('isolated turn-close Host lifecycle', () => {
 
     const { elapsed, result } = await callTurnStoppingSequentially(host, {})
 
-    expect(order).toEqual(['first', 'delayed-start', 'delayed-end', 'last'])
+    expect(order).toEqual([
+      'first',
+      'delayed1-start',
+      'delayed1-end',
+      'delayed2-start',
+      'delayed2-end',
+      'last',
+    ])
     expect(result).toBe('last-result')
-    expect(elapsed).toHaveLength(3)
-    // The strict close maximum is 15 ms: an async delay must not hide behind a pre-await sample.
-    expect(elapsed[1]).toBeGreaterThan(15)
+    // Each 9 ms delay is below the 15 ms close maximum on its own; their awaited sum exceeds it.
+    expect(elapsed).toBeGreaterThan(15)
   })
 
   it('times out an 18-involved-change close under held admission with one warning and releases without reload', async () => {
@@ -663,24 +736,44 @@ describe('isolated turn-close Host lifecycle', () => {
       await sleep(10)
     }
     const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 10_000, pollMs: 5 })
-    const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
-    expect(turnStopping).toBeDefined()
     vi.useFakeTimers({
       toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
     })
     try {
-      const payload = { agent, turn: 1, signal: stop.signal }
       const steersBefore = host.steers.length
-      const returned = turnStopping?.(payload)
-      expect(returned).toBeUndefined()
+      const initial = await callTurnStoppingSequentially(host, {
+        agent,
+        turn: 1,
+        signal: stop.signal,
+      })
+      expect(initial.result).toBeUndefined()
+      expect(initial.elapsed).toBeLessThan(100)
       expect(
         host.steers
           .slice(steersBefore)
           .some((entry) => entry.text.includes('workflows state is being prepared')),
       ).toBe(true)
-      const ownStart = performance.now()
-      turnStopping?.(payload)
-      expect(performance.now() - ownStart).toBeLessThan(100)
+      const consumedGateIds = new Set<string>()
+      const gate = takePendingCloseSteer(host, session, consumedGateIds)
+      if (gate === undefined) throw new Error('expected a pending close gate message')
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent,
+          turn: 1,
+          step: 2,
+          messages: [gateMessage(gate)],
+          signal: stop.signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      const retry = await callTurnStoppingSequentially(host, {
+        agent,
+        turn: 1,
+        signal: stop.signal,
+      })
+      expect(retry.result).toBeUndefined()
+      expect(retry.elapsed).toBeLessThan(100)
       await vi.advanceTimersByTimeAsync(30_500)
       await sleep(150)
       const warnings = host.steers.filter((entry) =>
@@ -701,7 +794,13 @@ describe('isolated turn-close Host lifecycle', () => {
         await readFile(join(workspace, '.dsh', 'workflows', 'health.json'), 'utf8'),
       ) as { closeWarning?: { session?: string; turn?: number; totalChanges?: number } }
       expect(health.closeWarning).toMatchObject({ session, turn: 1, totalChanges: 18 })
-      expect(closeStatesObserved(closeEvents, session, 1)).toContain('failed')
+      const timeoutStates = closeStatesObserved(closeEvents, session, 1)
+      expect(timeoutStates.filter((state) => state === 'started')).toHaveLength(1)
+      expect(timeoutStates.filter((state) => state === 'failed')).toHaveLength(1)
+      expect(timeoutStates).not.toContain('ready')
+      expect(timeoutStates).not.toContain('consumed')
+      expect(timeoutStates).not.toContain('cancelled')
+      expect(timeoutStates).not.toContain('superseded')
       expect(spans.filter((span) => span.handler === 'agent/turn-stopping').length).toBeGreaterThan(
         0,
       )
@@ -758,11 +857,24 @@ describe('isolated turn-close Host lifecycle', () => {
     )
     await sleep(120)
     const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 10_000, pollMs: 5 })
-    const payload = { agent, turn: 1, signal: stop.signal }
+    const consumedGateIds = new Set<string>()
     try {
-      await host.emit('agent/turn-stopping', payload)
+      await host.emit('agent/turn-stopping', { agent, turn: 1, signal: stop.signal })
       await sleep(60)
-      await host.emit('agent/turn-stopping', payload)
+      const gate = takePendingCloseSteer(host, session, consumedGateIds)
+      if (gate === undefined) throw new Error('expected a pending close gate message')
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent,
+          turn: 1,
+          step: 2,
+          messages: [gateMessage(gate)],
+          signal: stop.signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      await host.emit('agent/turn-stopping', { agent, turn: 1, signal: stop.signal })
       expect(
         closeStatesObserved(closeEvents, session, 1).filter((state) => state === 'started'),
       ).toHaveLength(1)
@@ -770,13 +882,30 @@ describe('isolated turn-close Host lifecycle', () => {
       await release().catch(() => undefined)
     }
     await waitForState(closeEvents, session, 1, 'ready', 15_000)
-    await host.emit('agent/turn-stopping', payload)
+    const finalPending = takePendingCloseSteer(host, session, consumedGateIds)
+    if (finalPending !== undefined) {
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent,
+          turn: 1,
+          step: 3,
+          messages: [gateMessage(finalPending)],
+          signal: stop.signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+    }
+    await host.emit('agent/turn-stopping', { agent, turn: 1, signal: stop.signal })
     await waitForState(closeEvents, session, 1, 'consumed', 5_000)
     await sleep(100)
     const states = closeStatesObserved(closeEvents, session, 1)
     expect(states.filter((state) => state === 'started')).toHaveLength(1)
     expect(states.filter((state) => state === 'ready')).toHaveLength(1)
+    expect(states.filter((state) => state === 'consumed')).toHaveLength(1)
     expect(states).not.toContain('failed')
+    expect(states).not.toContain('cancelled')
+    expect(states).not.toContain('superseded')
     expect(host.steers.some((entry) => entry.text.includes('close preparation timeout'))).toBe(
       false,
     )

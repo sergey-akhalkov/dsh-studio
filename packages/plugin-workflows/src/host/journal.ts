@@ -439,9 +439,9 @@ export function capRecord(
     if (fits(withSubject)) return withSubject
     // The tool name is more valuable than a partial summary: keep the full
     // subject and drop the summary before accepting an elided subject.
+    const withEmptySummary = { ...withSubject, summary: '' }
+    if (fits(withEmptySummary)) return withEmptySummary
     if (value.summary !== record.summary) {
-      const withEmptySummary = { ...withSubject, summary: '' }
-      if (fits(withEmptySummary)) return withEmptySummary
       const withOriginalSummary = { ...value, summary: record.summary }
       if (fits(withOriginalSummary)) return withOriginalSummary
     }
