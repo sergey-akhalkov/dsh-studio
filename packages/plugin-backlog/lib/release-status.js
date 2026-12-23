@@ -722,9 +722,12 @@ export async function observeRelease(input) {
                     if (closeoutEvidence.status === 'not_completed' && proof.status === 'unavailable') {
                         closeoutEvidence = proof;
                     }
-                    // The latest verified recovery dispatch decides; older success is stale.
-                    latestRecoveryDecided = true;
-                    break;
+                    // Without a failure boundary the latest verified recovery dispatch decides.
+                    // With a boundary, keep scanning strictly later runs for confirmed closeout proof.
+                    if (recoveryBoundary === undefined) {
+                        latestRecoveryDecided = true;
+                        break;
+                    }
                 }
             }
             if (recoveryHistoryUnavailable !== undefined)
@@ -754,8 +757,8 @@ export async function observeRelease(input) {
     if (closeoutEvidence.status === 'unavailable' && !uncertain.includes('workflow')) {
         uncertain.push('workflow');
     }
-    // Closeout is proved only by a close-issues job success in the original push
-    // run or the latest verified later recovery dispatch for the original SHA.
+    // Closeout is proved by a close-issues job success in the original push run or
+    // any verified recovery dispatch after the original push/failure boundary.
     const closeoutConfirmed = closeoutEvidence.status === 'confirmed';
     const attemptFailureRun = originalAttemptFailed && pushWorkflowRun !== undefined
         ? { ...pushWorkflowRun, conclusion: 'failure' }
