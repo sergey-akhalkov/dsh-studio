@@ -163,7 +163,7 @@ A settled verdict is not liveness.
 
 ### Requirement: Review round restart eligibility
 
-A fresh review round SHALL be eligible only when a whole-scope unit's live reviewed digest differs from the settled verdict's digest, the unit's covered checked-task set or task text changed, a resolved merge conflict is outside the integration verdict's coverage, or a `workflows start` explicitly requests that unit together with one of those changed conditions or a recorded owner-authorized exception. An unchanged settled FINDINGS or terminal ERROR MUST remain settled until its reviewed inputs change, a new uncovered conflict resolution exists, or an owner-authorized exception is recorded. An integration round MUST also satisfy integration readiness.
+A fresh review round SHALL be eligible only when a reviewed unit's live reviewed inputs changed relative to the settled verdict, including a whole-scope digest or covered source/task inputs for a task or section settled on `FINDINGS` or terminal `ERROR`, its covered checked-task set or task text changed, a resolved merge conflict is outside the integration verdict's coverage, or a `workflows start` explicitly requests that unit together with one of those changed conditions or a recorded owner-authorized exception. A historical `PASS` MUST remain settled at its reviewed inputs; an unchanged settled `FINDINGS` or terminal `ERROR` MUST remain settled until its reviewed inputs change, a new uncovered conflict resolution exists, or an owner-authorized exception is recorded. An integration round MUST also satisfy integration readiness.
 A historical task or section `PASS` MUST NOT become due because a later write changed the worktree.
 An attempt that ended without a verdict — interrupted by a host restart, cancelled, or a failed
 start — MUST NOT count as a settled round. The next start for that unit SHALL resume the
@@ -290,7 +290,8 @@ Otherwise the round SHALL be full. The prior verdict supplies context only. A fo
 #### Scenario: A confirmed scenario violation remains FINDINGS regardless of severity
 
 - **WHEN** a focused integration review finds a confirmed violation of an approved requirement or scenario, even when recorded with severity P1, or its conformance table has an unmet requirement or gap
-- **THEN** the executor rejects `PASS` as invalid output and records `FINDINGS`
+- **THEN** the reviewer MUST return `FINDINGS`
+- **AND** if the reviewer instead returns `PASS`, the executor preserves the existing invalid-output validation, records `ERROR` without publishing `PASS`, and requires a full round
 
 #### Scenario: Missing or invalid prior conformance table receives a full review
 
