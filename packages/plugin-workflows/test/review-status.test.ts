@@ -1145,7 +1145,7 @@ describe('review summaries', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest: 'b'.repeat(64) }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest: 'b'.repeat(64) }),
     )
     const archivedName = `2026-11-18-${CHANGE}`
     await mkdir(join(workspace, 'openspec', 'changes', 'archive'), { recursive: true })
@@ -1339,6 +1339,7 @@ function shippedIntegrationEvidence(): RecordEvidence {
 const INTEGRATION_RECORD = `.dsh/workflows/records/integration-review/${CHANGE}/integration.json`
 
 function integrationValue(
+  workspace: string,
   digest: string,
   overrides: Record<string, unknown> = {},
 ): Record<string, unknown> {
@@ -1349,6 +1350,7 @@ function integrationValue(
     scope: 'whole',
     verdict: 'PASS',
     digest,
+    workspace,
     findings: [],
     conformance: [],
     reviewer: 'codex',
@@ -1418,7 +1420,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest }),
     )
     const summary = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
@@ -1442,7 +1444,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue(await treeDigestOf(workspace, specDigest)),
+      integrationValue(workspace, await treeDigestOf(workspace, specDigest)),
     )
     const summary = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
@@ -1461,7 +1463,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('f'.repeat(64), { scopeDigest, reviewedHead: reviewed }),
+      integrationValue(workspace, 'f'.repeat(64), { scopeDigest, reviewedHead: reviewed }),
     )
     git('checkout', '-b', 'work')
     git('branch', 'base')
@@ -1541,7 +1543,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead: branchHead }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest, reviewedHead: branchHead }),
     )
     const mergePath = `.dsh/workflows/records/integration-review/${CHANGE}/merge.json`
     const conflictAt = { baseHead, branchHead }
@@ -1562,7 +1564,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), {
+      integrationValue(workspace, 'a'.repeat(64), {
         scopeDigest,
         reviewedHead: branchHead,
         resolutionRevision: { head: branchHead, conflictAt },
@@ -1579,7 +1581,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), {
+      integrationValue(workspace, 'a'.repeat(64), {
         scopeDigest: resolvedScopeDigest,
         reviewedHead: resolutionHead,
         resolutionRevision: { head: resolutionHead, conflictAt },
@@ -1621,7 +1623,12 @@ describe('integration review summary', () => {
       await writeJson(
         workspace,
         INTEGRATION_RECORD,
-        integrationValue('a'.repeat(64), { ...digestField, reviewedHead, verdict, ...extra }),
+        integrationValue(workspace, 'a'.repeat(64), {
+          ...digestField,
+          reviewedHead,
+          verdict,
+          ...extra,
+        }),
       )
       const before = await reviewSummary(workspace, CHANGE, undefined, {
         integration: shippedIntegrationEvidence(),
@@ -1646,7 +1653,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest }),
     )
     await writeJson(workspace, 'openspec/review-approval.json', {
       version: 1,
@@ -1667,7 +1674,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('b'.repeat(64), {
+      integrationValue(workspace, 'b'.repeat(64), {
         scopeDigest,
         verdict: 'FINDINGS',
         findings: [{ severity: 'P1', title: 'A gap', evidence: 'x', fix: 'y' }],
@@ -1684,7 +1691,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('c'.repeat(64), {
+      integrationValue(workspace, 'c'.repeat(64), {
         scopeDigest,
         verdict: 'ERROR',
         error: 'provider did not start',
@@ -1703,7 +1710,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('d'.repeat(64), {
+      integrationValue(workspace, 'd'.repeat(64), {
         scopeDigest: 'e'.repeat(64),
       }),
     )
@@ -1760,7 +1767,11 @@ describe('integration review summary', () => {
       { reviewer: '' },
       { reviewer: null },
     ]) {
-      await writeJson(workspace, INTEGRATION_RECORD, integrationValue('a'.repeat(64), override))
+      await writeJson(
+        workspace,
+        INTEGRATION_RECORD,
+        integrationValue(workspace, 'a'.repeat(64), override),
+      )
       const summary = await reviewSummary(workspace, CHANGE, undefined, {
         integration: shippedIntegrationEvidence(),
       })
@@ -1778,7 +1789,9 @@ describe('integration review summary', () => {
       workspace,
       INTEGRATION_RECORD,
       JSON.stringify(
-        integrationValue('a'.repeat(64), { padding: 'x'.repeat(MAX_REVIEW_RECORD_BYTES) }),
+        integrationValue(workspace, 'a'.repeat(64), {
+          padding: 'x'.repeat(MAX_REVIEW_RECORD_BYTES),
+        }),
       ),
     )
     const summary = await reviewSummary(workspace, CHANGE, undefined, {
@@ -1862,7 +1875,7 @@ describe('integration review summary committed inputs', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest, reviewedHead }),
     )
     const summary = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
@@ -1879,7 +1892,7 @@ describe('integration review summary committed inputs', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest, reviewedHead }),
     )
     await commitEngine(workspace, 'export const engine = 2\n')
     await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 1\n')
@@ -1903,7 +1916,7 @@ describe('integration review summary committed inputs', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead: sideHead }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest, reviewedHead: sideHead }),
     )
     const summary = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
@@ -1919,7 +1932,7 @@ describe('integration review summary committed inputs', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead: 'not-a-commit' }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest, reviewedHead: 'not-a-commit' }),
     )
     const summary = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
@@ -1935,7 +1948,7 @@ describe('integration review summary committed inputs', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest }),
     )
     const before = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),

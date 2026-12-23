@@ -418,6 +418,7 @@ async function prepareArchivedCandidate(
       change,
       phase: 'integration',
       scope: 'whole',
+      workspace: worktree,
       digest: scopeDigest,
       scopeDigest,
       reviewedHead: activeHead,

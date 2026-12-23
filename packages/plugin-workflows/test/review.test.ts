@@ -2830,6 +2830,7 @@ describe('integration review worktree binding', () => {
       findings: prior.findings ?? [],
       conformance: [],
       ...(prior.reviewedTree === null ? {} : { reviewedTree: prior.reviewedTree ?? tree }),
+      workspace: root,
       target: { provider: 'codex-subagent' },
       reviewer: 'codex',
       time: '2026-11-14T00:00:00.000Z',

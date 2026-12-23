@@ -253,9 +253,28 @@ export declare function verifyIntegrationCoverage(input: {
     readonly branchHead?: string;
     readonly baseHead?: string;
     readonly baseRef?: string;
+    /** Allow a matching scoped PASS across commits outside the owned surface. */
+    readonly allowScopedHeadAdvance?: boolean;
     readonly runGit?: GitRunner;
     readonly signal?: AbortSignal;
 }): Promise<IntegrationCoverageResult>;
+/**
+ * Whether a scoped integration PASS still covers the current reviewed inputs
+ * after HEAD moved only outside the change's owned surface. Status and start
+ * suppression use this narrower currency rule; final merge authorization keeps
+ * the strict clean-transition check.
+ */
+export declare function verifyScopedIntegrationCurrent(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly record: Readonly<Record<string, unknown>>;
+    readonly branchHead?: string;
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<{
+    readonly ok: boolean;
+    readonly detail?: string;
+}>;
 /**
  * The fail-closed decision an agent or automation obtains immediately before a
  * managed change merge. It re-reads the branch and base, the authoritative

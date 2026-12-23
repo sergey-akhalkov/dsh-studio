@@ -1,6 +1,16 @@
-import { mkdir, mkdtemp, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { CHANGE_NAME } from './command-parse.js'
 import {
   cleanTransitionWorktreeCurrent,
@@ -8,6 +18,8 @@ import {
   MAX_REVIEW_RECORD_BYTES,
   readWorkspaceFile,
   reviewedDigestError,
+  reviewedRevisionError,
+  scopedCurrentWorktreeDigest,
   verifyEvidence,
   workspaceFilePresence,
 } from './evidence.js'
@@ -1027,9 +1039,12 @@ export async function runManagedBaseUpdate(input: {
     } catch {
       failed = true
     }
+    // Diagnostics, obligation persistence, and recovery after the modifying
+    // merge must survive a cancelled caller signal.
+    const cleanupSignal = new AbortController().signal
     if (failed) {
-      const unmergedAfter = await unmergedPaths(workspace, runGit, input.signal)
-      const pendingAfter = await mergeHeadState(workspace, runGit, input.signal)
+      const unmergedAfter = await unmergedPaths(workspace, runGit, cleanupSignal)
+      const pendingAfter = await mergeHeadState(workspace, runGit, cleanupSignal)
       // Only the attempt that just started from a verified clean state owns its
       // MERGE_HEAD. A foreign or unreadable MERGE_HEAD is never aborted.
       const ownAttempt =
@@ -1069,7 +1084,7 @@ export async function runManagedBaseUpdate(input: {
           }
         }
         try {
-          await runGit(['merge', '--abort'], workspace, input.signal)
+          await runGit(['merge', '--abort'], workspace, cleanupSignal)
         } catch {
           return {
             ok: false,
@@ -1078,7 +1093,7 @@ export async function runManagedBaseUpdate(input: {
             conflict: obligation,
           }
         }
-        const restored = await resolveCommit(workspace, 'HEAD', runGit, input.signal)
+        const restored = await resolveCommit(workspace, 'HEAD', runGit, cleanupSignal)
         if (restored !== branchHead) {
           return {
             ok: false,
@@ -1095,7 +1110,7 @@ export async function runManagedBaseUpdate(input: {
           conflict: obligation,
         }
       }
-      const restored = await resolveCommit(workspace, 'HEAD', runGit, input.signal)
+      const restored = await resolveCommit(workspace, 'HEAD', runGit, cleanupSignal)
       return {
         ok: false,
         reason:
@@ -1104,14 +1119,14 @@ export async function runManagedBaseUpdate(input: {
             : 'the failed merge left the branch at an unexpected head; recover it before another attempt',
       }
     }
-    const updated = await resolveCommit(workspace, 'HEAD', runGit, input.signal)
+    const updated = await resolveCommit(workspace, 'HEAD', runGit, cleanupSignal)
     if (updated === undefined || updated === branchHead) {
       return { ok: false, reason: 'the merge did not create a readable merge commit' }
     }
     const invalid = await verifyMergeCommit(
       { workspace, previousHead: branchHead, baseHead, commit: updated },
       runGit,
-      input.signal,
+      cleanupSignal,
     )
     if (invalid !== undefined) {
       const recorded = await writeMergeState(workspace, change, {
@@ -1669,6 +1684,8 @@ export async function verifyIntegrationCoverage(input: {
   readonly branchHead?: string
   readonly baseHead?: string
   readonly baseRef?: string
+  /** Allow a matching scoped PASS across commits outside the owned surface. */
+  readonly allowScopedHeadAdvance?: boolean
   readonly runGit?: GitRunner
   readonly signal?: AbortSignal
 }): Promise<IntegrationCoverageResult> {
@@ -1725,6 +1742,24 @@ export async function verifyIntegrationCoverage(input: {
       runGit,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
+    if (clean.ok) return { ok: true, cleanTransition: true, record }
+    if (input.allowScopedHeadAdvance === true) {
+      const scoped = await verifyScopedIntegrationCurrent({
+        workspace,
+        change,
+        record,
+        branchHead,
+        runGit,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      if (scoped.ok) return { ok: true, cleanTransition: false, record }
+      return {
+        ok: false,
+        cleanTransition: false,
+        detail: scoped.detail ?? clean.detail,
+        record,
+      }
+    }
     return {
       ok: clean.ok,
       cleanTransition: clean.ok,
@@ -1759,6 +1794,79 @@ export async function verifyIntegrationCoverage(input: {
   return { ok: true, cleanTransition: false, record }
 }
 
+/**
+ * Whether a scoped integration PASS still covers the current reviewed inputs
+ * after HEAD moved only outside the change's owned surface. Status and start
+ * suppression use this narrower currency rule; final merge authorization keeps
+ * the strict clean-transition check.
+ */
+export async function verifyScopedIntegrationCurrent(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly record: Readonly<Record<string, unknown>>
+  readonly branchHead?: string
+  readonly runGit?: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<{ readonly ok: boolean; readonly detail?: string }> {
+  const runGit = input.runGit ?? defaultGit
+  const { workspace, change, record } = input
+  if (!CHANGE_NAME.test(change)) {
+    return { ok: false, detail: `"${bounded(change)}" is not a valid change name` }
+  }
+  if (record.verdict !== 'PASS') {
+    return { ok: false, detail: `the current integration verdict is ${String(record.verdict)}` }
+  }
+  const ownership = await integrationWorkspaceError(record, workspace)
+  if (ownership !== undefined) return { ok: false, detail: ownership }
+  if (typeof record.scopeDigest !== 'string' || !STATE_ID.test(record.scopeDigest)) {
+    return { ok: false, detail: 'the integration PASS carries no scoped worktree digest' }
+  }
+  const reviewedHead =
+    typeof record.reviewedHead === 'string' && STATE_ID.test(record.reviewedHead)
+      ? record.reviewedHead
+      : undefined
+  if (reviewedHead === undefined) {
+    return {
+      ok: false,
+      detail: 'the integration record does not name the reviewed branch revision',
+    }
+  }
+  const branchHead =
+    input.branchHead ?? (await resolveCommit(workspace, 'HEAD', runGit, input.signal))
+  if (branchHead === undefined) {
+    return { ok: false, detail: 'the current branch head cannot be resolved' }
+  }
+  const current = await currentSpecDigest(workspace, change)
+  const scoped = await scopedCurrentWorktreeDigest(workspace, change, current, runGit)
+  if (scoped === undefined || scoped !== record.scopeDigest) {
+    return {
+      ok: false,
+      detail: 'the whole-worktree record is stale for the change’s reviewed paths or artifacts',
+    }
+  }
+  const revision = await reviewedRevisionError({
+    workspace,
+    change,
+    reviewedHead,
+    record,
+    runGit,
+  })
+  if (revision !== undefined) return { ok: false, detail: revision }
+  const merge = await readMergeState(workspace, change)
+  if (!merge.ok) return { ok: false, detail: bounded(merge.reason) }
+  const resolution = resolutionError(record, merge.state)
+  if (resolution !== undefined) return { ok: false, detail: resolution }
+  if (merge.state?.state === 'review-required') {
+    const unresolved = await mergeResolutionError(
+      { workspace, state: merge.state, head: branchHead },
+      runGit,
+      input.signal,
+    )
+    if (unresolved !== undefined) return { ok: false, detail: unresolved }
+  }
+  return { ok: true }
+}
+
 function denial(reason: string): MergeAuthorization {
   return { ok: false, reason: `the managed merge is refused: ${reason}` }
 }
@@ -1766,6 +1874,36 @@ function denial(reason: string): MergeAuthorization {
 function bounded(text: string): string {
   const single = text.replace(/\s+/gu, ' ').trim()
   return single.length <= 320 ? single : `${single.slice(0, 319)}…`
+}
+
+/** The canonical case-folded workspace path, or undefined when it cannot be resolved. */
+async function canonicalWorkspacePath(value: string): Promise<string | undefined> {
+  if (!isAbsolute(value)) return undefined
+  const real = await realpath(value).catch(() => undefined)
+  if (real === undefined) return undefined
+  const unified = real.replaceAll('\\', '/').replace(/\/+$/u, '')
+  return process.platform === 'win32' ? unified.toLowerCase() : unified
+}
+
+/** Why an integration record does not belong to this canonical worktree, if it does not. */
+async function integrationWorkspaceError(
+  record: Readonly<Record<string, unknown>>,
+  workspace: string,
+): Promise<string | undefined> {
+  const recorded = record.workspace
+  if (typeof recorded !== 'string' || recorded.trim() === '') {
+    return 'the integration record names no workspace'
+  }
+  const [current, owning] = await Promise.all([
+    canonicalWorkspacePath(workspace),
+    canonicalWorkspacePath(recorded),
+  ])
+  if (current === undefined) return 'the current workspace cannot be resolved canonically'
+  if (owning === undefined) {
+    return 'the integration record workspace cannot be resolved canonically'
+  }
+  if (current !== owning) return 'the integration record belongs to another workspace'
+  return undefined
 }
 
 /** The integration review PASS record, or the reason it cannot authorize a merge. */
@@ -1800,6 +1938,8 @@ async function integrationRecord(
   if (parsed.phase !== 'integration' || parsed.scope !== 'whole') {
     return { error: 'the integration record is not a whole-scope integration verdict' }
   }
+  const ownership = await integrationWorkspaceError(parsed, workspace)
+  if (ownership !== undefined) return { error: ownership }
   return { record: parsed }
 }
 
