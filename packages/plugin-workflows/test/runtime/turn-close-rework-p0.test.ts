@@ -54,7 +54,9 @@ describe('design-return journal regressions', () => {
     const retro = (record.triggers ?? []).filter(
       (entry) => typeof entry === 'object' && entry.id === 'definition:retro',
     ) as Array<{ id: string; matched: boolean; reason: string; count?: number }>
-    expect(retro.some((entry) => entry.matched && entry.reason === 'would-fire' && entry.count === 5)).toBe(true)
+    expect(
+      retro.some((entry) => entry.matched && entry.reason === 'would-fire' && entry.count === 5),
+    ).toBe(true)
     expect(retro.some((entry) => !entry.matched && entry.reason === 'filter-mismatch')).toBe(true)
   })
 })
