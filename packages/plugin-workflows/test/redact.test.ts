@@ -523,4 +523,39 @@ describe('redaction', () => {
     expect(bounded.summary).toBe('')
     expect(bounded.truncated).toBe(false)
   })
+
+  it('keeps the full tool name at the 4096-byte boundary after omitting evaluations', () => {
+    const cases = [
+      { count: 42, callId: 'call-1234567890123', summary: 'ok' },
+      { count: 76, callId: 'call-123456789012', summary: 'read ok; output omitted' },
+    ]
+    for (const { count, callId, summary } of cases) {
+      const triggers = Array.from({ length: count }, (_, index) => ({
+        id: `definition:workflow-${String(index)}-${'x'.repeat(32)}`,
+        matched: false,
+        reason: 'event-mismatch',
+      }))
+      const { record: bounded, truncated } = new Journal().record({
+        at: 1_762_500_000_000,
+        session: '00000000-0000-4000-8000-000000000000',
+        turn: 2,
+        kind: 'tools/result',
+        subject: 'read',
+        callId,
+        ok: true,
+        summary,
+        bytes: 2,
+        truncated: false,
+        triggers,
+      })
+      expect(truncated).toBe(true)
+      expect(Buffer.byteLength(JSON.stringify(bounded), 'utf8')).toBeLessThanOrEqual(
+        MAX_RECORD_BYTES,
+      )
+      expect(bounded.subject).toBe('read')
+      expect(bounded.callId).toBe(callId)
+      expect(bounded.ok).toBe(true)
+      expect(bounded.omittedCount ?? 0).toBeGreaterThan(0)
+    }
+  })
 })

@@ -433,16 +433,19 @@ export function capRecord(
   const fits = (value: JournalRecord): boolean =>
     Buffer.byteLength(JSON.stringify(value), 'utf8') <= maxBytes
   const restoreMetadata = (value: JournalRecord): JournalRecord => {
-    let restored = value
-    if (restored.subject !== record.subject) {
-      const withSubject = { ...restored, subject: record.subject }
-      if (fits(withSubject)) restored = withSubject
+    const withBoth = { ...value, subject: record.subject, summary: record.summary }
+    if (fits(withBoth)) return withBoth
+    const withSubject = { ...value, subject: record.subject }
+    if (fits(withSubject)) return withSubject
+    // The tool name is more valuable than a partial summary: keep the full
+    // subject and drop the summary before accepting an elided subject.
+    if (value.summary !== record.summary) {
+      const withEmptySummary = { ...withSubject, summary: '' }
+      if (fits(withEmptySummary)) return withEmptySummary
+      const withOriginalSummary = { ...value, summary: record.summary }
+      if (fits(withOriginalSummary)) return withOriginalSummary
     }
-    if (restored.summary !== record.summary) {
-      const withSummary = { ...restored, summary: record.summary }
-      if (fits(withSummary)) restored = withSummary
-    }
-    return restored
+    return value
   }
   if (fits(record)) return { record, truncated: false }
   let candidate: JournalRecord = { ...record, truncated: true }
