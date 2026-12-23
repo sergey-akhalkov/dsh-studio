@@ -245,10 +245,10 @@ function plainText(text: string): string {
   return decodeEntities(text)
     .replace(/<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu, ' ')
     .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
+    .replace(MARKDOWN_EMPHASIS, '')
     .replace(SUMMARY_LINKS, ' ')
     .replace(INVISIBLE, '')
     .replace(MARKDOWN_CONTROL, ' ')
-    .replace(MARKDOWN_EMPHASIS, '')
 }
 
 /** Markdown setext, thematic-break, and table rules that can turn or split prose into structure. */
