@@ -870,7 +870,7 @@ describe('close-issues apply', () => {
     expect(lines.some((line) => line.includes('skipped, closeout already completed'))).toBe(false)
   })
 
-  it('applies closeout when the push run vanished and a skipped recovery follows an earlier successful recovery', () => {
+  it('does not re-close an unmarked reopened issue when a skipped recovery follows an earlier successful recovery without a boundary', () => {
     const plan = planFromChanges([
       {
         name: 'demo',
@@ -948,9 +948,11 @@ describe('close-issues apply', () => {
     }
     const lines: string[] = []
     applyPlan(plan, 'v2.0.0', command, (line) => lines.push(line))
-    expect(issue.state).toBe('CLOSED')
-    expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'close')).toHaveLength(1)
-    expect(lines.some((line) => line.includes('skipped, closeout already completed'))).toBe(false)
+    expect(issue.state).toBe('OPEN')
+    expect(
+      calls.some((call) => call[1] === 'issue' && (call[2] === 'comment' || call[2] === 'close')),
+    ).toBe(false)
+    expect(lines).toEqual(['#7: skipped, closeout history is ambiguous'])
   })
   it.each([
     ['missing labels', '{"state":"OPEN","comments":[],"url":"https://github.com/o/r/issues/7"}'],
@@ -1582,6 +1584,49 @@ describe('close-issues apply', () => {
     expect(lines).toEqual(['#7: skipped, closeout history is ambiguous'])
   })
 
+  it('does not re-close an originally closed unmarked issue reopened under ambiguous recovery history', () => {
+    const issue = {
+      state: 'OPEN',
+      labels: [],
+      comments: [],
+      url: 'https://github.com/o/r/issues/7',
+    }
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'close-issues',
+      issue,
+      pushRun: false,
+      recoveryRuns: [
+        {
+          id: 11,
+          status: 'completed',
+          conclusion: 'success',
+          display_title: `release recovery ${SHA} close-issues`,
+          event: 'workflow_dispatch',
+          head_sha: SHA,
+          name: 'release',
+          run_attempt: 1,
+        },
+        {
+          id: 8,
+          status: 'completed',
+          conclusion: 'success',
+          display_title: `release recovery ${SHA} close-issues`,
+          event: 'workflow_dispatch',
+          head_sha: SHA,
+          name: 'release',
+          run_attempt: 1,
+        },
+      ],
+      jobOutcomes: { '11:1': 'skipped', '8:1': 'success' },
+    })
+    const lines: string[] = []
+    applyPlan(reopeningPlan(), 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('OPEN')
+    expect(
+      calls.some((call) => call[1] === 'issue' && (call[2] === 'comment' || call[2] === 'close')),
+    ).toBe(false)
+    expect(lines).toEqual(['#7: skipped, closeout history is ambiguous'])
+  })
   it('finishes a genuinely interrupted closeout after its marker comment without a second comment', () => {
     const issue = reopenedIssue()
     const { command, calls } = recoveryCloseoutCommand({
