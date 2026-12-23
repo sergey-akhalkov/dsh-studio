@@ -3591,7 +3591,7 @@ export function apply(ctx, config = {}, observers) {
         try {
             let loaded;
             let moved = false;
-            for (let attempt = 0; attempt < 4; attempt += 1) {
+            for (let attempt = 0; attempt < 2; attempt += 1) {
                 const revision = promptRunsRevisions.get(key) ?? 0;
                 const runs = await loadPromptRuns(workspace, auth);
                 if (runs !== undefined)
